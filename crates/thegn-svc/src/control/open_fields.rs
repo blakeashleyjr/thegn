@@ -49,9 +49,6 @@
 //!   `OpenSpec` from the client today, so there is nothing to echo yet; a field
 //!   that reaches one of these paths must route its reply through the same
 //!   refusal as `open`.
-//! - The gRPC `SessionInfo` (`proto/thegn/control/v1/control.proto`) has no
-//!   `honoured` field and `OpenSessionRequest` has no security-field member, so
-//!   a gRPC open cannot carry a security field today.
 
 /// A security-relevant `OpenSpec` extension, named by its `OpenSpec` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,7 +216,7 @@ mod tests {
     #[test]
     fn secret_env_file_path_requires_a_daemon_acknowledgement() {
         let spec = OpenSpec {
-            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            secret_env_file_path: Some("/state/thegn/run/sandbox-env/pane.env".into()),
             ..Default::default()
         };
         assert_eq!(spec.security_fields(), vec![OpenField::SecretEnvFile]);

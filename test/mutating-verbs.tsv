@@ -43,7 +43,7 @@ FolderAssign	yes	sidebar;worktrees	expected folder (repo must match the worktree
 ForkSession	yes	sessions	none:source session; a retry forks again (R8 P1: needs a key)	by-key	no	no
 ForwardsAdd	yes	shares	none:a port the service already forwards is refused with conflict, so a retry never binds a second listener	naturally	no	no
 ForwardsRemove	yes	shares	none:a retry finds nothing to remove and answers removed=false	naturally	no	no
-GitCommit	yes	panel:git	expected_index_tree (HTTP only: gRPC and CLI commit what is staged now)	by-precondition	no	no
+GitCommit	yes	panel:git	expected_index_tree (HTTP only: the CLI commits what is staged now)	by-precondition	no	no
 GitDiscard	yes	panel:git;sidebar	expected_blob per file	by-precondition	yes	no
 GitStage	yes	panel:git	none:paths only; staging twice is harmless; takes the worktree reservation	naturally	no	no
 GitStageLines	yes	panel:git;sidebar	diff_id fingerprint	by-precondition	no	no

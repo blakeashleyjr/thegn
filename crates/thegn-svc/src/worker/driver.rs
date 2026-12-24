@@ -18,6 +18,9 @@ pub struct DriverConfig {
     pub poll: Duration,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
+    /// How long [`reattach_all`] waits for its reconcile step, which calls the
+    /// provider over the network.
+    pub reconcile_timeout: Duration,
 }
 
 impl Default for DriverConfig {
@@ -26,6 +29,7 @@ impl Default for DriverConfig {
             poll: Duration::from_secs(5),
             backoff_base: Duration::from_secs(2),
             backoff_max: Duration::from_secs(120),
+            reconcile_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -79,10 +83,10 @@ impl WorkerRuntime {
                 .await
             {
                 Ok(()) | Err(ProviderError::NotFound) => {
-                    self.ledger.set_cancel_pending(id, false).await?;
                     self.ledger
                         .apply_state(id, WorkerState::Cancelled, false, None, None)
                         .await?;
+                    self.ledger.set_cancel_pending(id, false).await?;
                     return Ok(Tick::Done);
                 }
                 Err(ProviderError::RateLimited { retry_after }) => {
@@ -323,18 +327,29 @@ pub fn spawn_driver(runtime: &WorkerRuntime, id: String, config: DriverConfig) -
 /// After a restart: resolve crash-window intents, reclaim stale slot leases,
 /// then drive every
 /// live worker of this provider and any terminal worker with events to drain.
+///
+/// Only the reconcile step is bounded by `config.reconcile_timeout`: when it
+/// expires, slots are still reaped and recorded workers still driven, and
+/// unresolved intents stay in the ledger for their drivers or the next pass.
 pub async fn reattach_all(
     runtime: &WorkerRuntime,
     config: DriverConfig,
 ) -> anyhow::Result<Vec<(String, JoinHandle<()>)>> {
-    if runtime.provider.caps().contains(WorkerCaps::INVENTORY)
-        && let Err(error) = runtime.reconcile().await
-    {
-        tracing::warn!(
-            code = error.stable_code(),
-            "worker reconcile at reattach failed: {}",
-            error.safe_summary()
-        );
+    if runtime.provider.caps().contains(WorkerCaps::INVENTORY) {
+        match tokio::time::timeout(config.reconcile_timeout, runtime.reconcile()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(
+                code = error.stable_code(),
+                "worker reconcile at reattach failed: {}",
+                error.safe_summary()
+            ),
+            Err(_) => tracing::warn!(
+                target: "thegn::worker",
+                environment = runtime.environment.as_deref().unwrap_or_default(),
+                timeout_ms = config.reconcile_timeout.as_millis() as u64,
+                "worker reconcile at reattach timed out; driving recorded workers without it"
+            ),
+        }
     }
     // The slot reaper: leases whose worker is terminal or gone are reclaimed.
     match runtime.ledger.reap_slots().await {

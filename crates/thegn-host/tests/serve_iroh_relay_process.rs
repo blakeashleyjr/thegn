@@ -1,9 +1,8 @@
 //! MVP exit test step 5, automated (THE-3153): a phone device paired over
 //! Iroh holds a bearer that is bound to the Iroh endpoint that redeemed it.
 //! Replaying that bearer from anywhere else must be refused: HTTP over the
-//! TCP listener, gRPC over the TCP listener, and HTTP from a second Iroh
-//! endpoint with a different key. The bound endpoint must keep working
-//! afterwards.
+//! TCP listener, and HTTP from a second Iroh endpoint with a different key.
+//! The bound endpoint must keep working afterwards.
 //!
 //! The file keeps the `serve_iroh_relay_process` name the issue asks for, but
 //! runs `serve --iroh-direct`: relay mode needs a reachable relay server, and
@@ -485,34 +484,6 @@ async fn tcp_http_status(tcp: SocketAddr, path: &str, token: &str) -> u16 {
         .as_u16()
 }
 
-async fn grpc_me(tcp: SocketAddr, token: &str) -> Result<(), tonic::Status> {
-    use thegn_svc::control::grpc::proto;
-
-    let channel = tonic::transport::Endpoint::from_shared(format!("http://{tcp}"))
-        .expect("gRPC endpoint URI")
-        .connect()
-        .await
-        .expect("gRPC channel over the TCP listener");
-    let mut client = proto::control_client::ControlClient::new(channel);
-    let mut request = tonic::Request::new(proto::MeRequest {});
-    request.set_timeout(Duration::from_secs(5));
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    client.me(request).await.map(drop)
-}
-
-async fn assert_grpc_refused(tcp: SocketAddr, token: &str, what: &str) {
-    let status = grpc_me(tcp, token)
-        .await
-        .expect_err("gRPC must refuse a device bearer");
-    assert_eq!(status.code(), tonic::Code::Unauthenticated, "{what}: {status:?}");
-    assert!(
-        status.message().contains("device credentials"),
-        "{what}: {status:?}"
-    );
-}
-
 fn assert_refused(status: u16, what: &str) {
     assert!(
         matches!(status, 401 | 403),
@@ -528,13 +499,6 @@ async fn stolen_device_bearer_is_refused_on_tcp_http() {
         let status = tcp_http_status(paired.tcp, path, &paired.token).await;
         assert_refused(status, &format!("TCP HTTP GET {path}"));
     }
-    paired.finish();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn stolen_device_bearer_is_refused_on_grpc() {
-    let paired = paired_device().await;
-    assert_grpc_refused(paired.tcp, &paired.token, "standalone replay").await;
     paired.finish();
 }
 
@@ -566,7 +530,6 @@ async fn bound_peer_still_works_after_replay_attempts() {
         let status = tcp_http_status(paired.tcp, path, &paired.token).await;
         assert_refused(status, &format!("TCP HTTP GET {path}"));
     }
-    assert_grpc_refused(paired.tcp, &paired.token, "gRPC replay").await;
     let (second_peer_replay, _) = iroh_http(
         KEY_B,
         &paired.iroh,
@@ -578,7 +541,7 @@ async fn bound_peer_still_works_after_replay_attempts() {
     .await;
     assert_refused(
         second_peer_replay,
-        "second Iroh peer GET /v1/me after TCP and gRPC replays",
+        "second Iroh peer GET /v1/me after TCP replays",
     );
 
     let (status, body) = iroh_http(
@@ -627,9 +590,8 @@ async fn bound_peer_still_works_after_replay_attempts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn bound_peer_remains_usable_after_grpc_replay_refusal() {
+async fn bound_peer_remains_usable_over_iroh_http() {
     let paired = paired_device().await;
-    assert_grpc_refused(paired.tcp, &paired.token, "gRPC replay").await;
 
     let (status, body) = iroh_http(
         KEY_A,
@@ -640,7 +602,7 @@ async fn bound_peer_remains_usable_after_grpc_replay_refusal() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "bound peer GET /v1/me after gRPC replay: {body}");
+    assert_eq!(status, 200, "bound peer GET /v1/me over Iroh HTTP: {body}");
 
     let (status, body) = iroh_http(
         KEY_A,
@@ -653,7 +615,7 @@ async fn bound_peer_remains_usable_after_grpc_replay_refusal() {
     .await;
     assert_eq!(
         status, 200,
-        "bound peer GET /v1/sessions after gRPC replay: {body}"
+        "bound peer GET /v1/sessions over Iroh HTTP: {body}"
     );
     paired.finish();
 }

@@ -1,0 +1,702 @@
+# Config keys (top level, or `section.key` one level deep) that have NO
+# `THEGN_<SECTION>_<KEY>` environment override in `Config::env_overlay`.
+#
+# Most section-scoped keys are structured config rather than knobs and are
+# fine here forever; a key that *should* be env-settable (anything a CI job or
+# a sandbox launcher would want to flip) gets its one line in `env_overlay`
+# and leaves this list. New keys must be pinned here with a reason, or given
+# a knob — the test fails either way if you forget.
+#
+# SHRINK-ONLY. Enforced by crates/thegn-core/tests/env_overlay_coverage.rs;
+# regenerate with `just ratchet-update` (THEGN_RATCHET_UPDATE=1).
+
+# lead.* — Lead is configured per machine; no CI job flips it.
+# inbox.* — global-only config (THE-2214): the switch that lets the daemon poll
+# third-party accounts is a reviewed file setting, never an ambient launcher knob.
+# inbox.slack_socket.* — the token is a SecretRef and the workspace allowlist is
+# reviewed file-only admission policy, never an ambient launcher override.
+# secrets.key_source — trusted credential-custody policy must come from reviewed
+# config, never an ambient process override that could change sealing authority.
+# autopilot.* — issue pickup is a trusted file/workspace policy, not a
+# launcher/environment switch; enabling it can run commands and make forge
+# writes, so every key stays file-only.
+# jobs.runner — names the env that executes remote build/test recipes: an
+# explicit reviewed file choice, never an ambient launcher switch.
+# jobs.admission_timeout_secs — owner policy for how long a routed build waits on its
+# runner; a reviewed file choice, never an ambient launcher switch.
+# jobs.{attempt_deadline,transfer_budget}_secs — owner policy bounding what one
+# provider job may spend; a reviewed file choice, never an ambient launcher switch.
+# sidebar.emphasize — a per-user visual preference, not an ambient launcher override.
+# mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
+# run; a reviewed file choice, never an ambient launcher switch.
+# mcp.terminal_search — terminal output can contain private text; enabling
+# MCP access requires a reviewed config-file opt-in, never an ambient env knob.
+# agents/tools.{harness,model,permissions} — per-ENTRY launch settings of a
+# list item, like `provider`; an env knob cannot address one entry of a list.
+# agents.drawer_* — structured per-entry drawer metadata; list entries have no
+# stable index-addressable THEGN_* environment override.
+# automations.* — trusted global/profile automation policy is intentionally
+# file-scoped; exposing it through process environment would make automation
+# behavior depend on unreviewed launcher state.
+# usage.codex_homes — a list of credential-home paths: structured per-user
+# config that selects which logins are read, never an ambient launcher switch.
+# diagnostics.crash_sink — reserved provider-seam kind (Sentry-protocol crash
+# forwarding); not implemented, rejected at config-validate, so no runtime knob.
+# lifecycle.snapshot.conditional_create — nested S3 compatibility policy is a
+# reviewed config setting, not an ambient launcher override.
+# git_commands.{argv,template_policy,timeout_secs} — trusted per-entry command
+# configuration, like command/context below. An ambient THEGN_* knob cannot
+# address one list entry or widen its shell-template admission policy.
+# {merge,pr}_queue.agent_sandbox / agent_isolation_floor / agent_on_floor_miss —
+# the isolation the queues' agent handoff runs under. Per-queue policy chosen
+# alongside agent_command in config (and clamped by `[sandbox]`), not a launcher
+# knob; ordinary `[merge_queue]`/`[pr_queue]` policy is config-only, so these
+# follow their neighbours. Gate command deadlines have explicit environment
+# overrides because operators may bound a single launch independently.
+# model_proxy.* — the proxy is FILE-ONLY config, like [usage]:
+# a listen socket, a routing strategy and streaming budgets are deployment
+# facts of a checked-in config, not per-launch knobs, and the section is the
+# credential-adjacent one (providers carry SecretRefs) — an env override of
+# `listen` or `routing` would let a launcher silently re-point an agent's
+# model traffic. `enabled` stays file-only for the same reason: turning the
+# proxy on is a deliberate act under a fresh section name, not an env flip.
+# plugins.api — existing per-plugin compatibility declaration, newly visible
+# to scalar coverage after its schema correction. There is no entry-addressable
+# ambient version override; keep it file-defined with the other manifest fields.
+# plugins.trusted_native is trust policy and must never be granted by an ambient environment variable.
+# Structured tuning for the tree-sitter entity index / repo map, not launcher
+# knobs: crawl and render budgets belong in config beside the rest of
+# [semantic] (same shape as the drawer.* and worktree_templates.* pins).
+# serve.* controls the remote-control trust boundary. Keep endpoint/topology,
+# local-admin/CORS/pairing policy, and especially the plaintext escape hatch in
+# reviewed global config (or the dedicated CLI flags) rather than ambient
+# process environment that a repository shell/direnv could inherit and widen.
+# browser_bundle_dir is an explicit packaging override: it only selects the
+# public static files mounted by `thegn serve`, so it has its own env knob.
+# serve.device_token_* is credential-lifetime policy reviewed in file config,
+# not an ambient launcher knob.
+# serve.health_bind — a separate unauthenticated probe listener belongs to the
+# reviewed remote-serving trust boundary, never an ambient launcher override.
+# serve.iroh.* — serve authority is global user config only.
+# tools.drawer_* — structured per-entry drawer metadata; list entries have no
+# stable index-addressable THEGN_* environment override.
+# Voice is an explicit, structured consent surface. In particular, argv
+# arrays are config-only so a launcher cannot silently redirect microphone
+# audio or transcription through an environment alias.
+# client.* is reviewed host identity, consent, and placement policy; ambient
+# overrides must not silently change which machine receives client operations.
+
+accounts.dir
+accounts.name
+privacy.guard
+privacy.hooks
+accounts.provider
+actions.action
+actions.hint
+actions.key
+actions.menu
+actions.name
+actions.run
+activity.agent_programs
+activity.cpu_percent
+activity.enabled
+activity.output_hint_ttl_secs
+activity.quiet_grace_secs
+activity.red_requires_agent
+activity.resume_grace_secs
+activity.spawn_grace_secs
+activity.unsolicited_gap_secs
+client.consent.clipboard
+client.consent.notify
+client.consent.open
+client.consent.open_roots
+client.host_label
+client.report_presence
+client.scope.appearance
+client.scope.clipboard
+client.scope.media
+client.scope.notifications
+client.scope.open
+client.scope.perf_monitor
+client.scope.presence
+client.scope.voice
+agents.command
+agents.drawer_cwd
+agents.drawer_scope
+agents.harness
+agents.model
+agents.name
+agents.permissions
+agents.provider
+agents.resume
+agents.route_via_proxy
+automations.action_timeout_secs
+automations.audit_retention_per_rule
+automations.enabled
+automations.max_concurrent
+automations.max_concurrent_lanes
+automations.max_spawns_per_day
+automations.queue_capacity
+autopilot.agent
+autopilot.agent_command
+autopilot.agent_timeout_secs
+autopilot.assignee
+autopilot.done_on_merge
+autopilot.enabled
+autopilot.max_attempts
+autopilot.max_concurrent
+autopilot.open_as
+autopilot.pickup_status
+autopilot.trigger_label
+bars.bottom_left
+bars.bottom_right
+bars.clock_format
+bars.date_format
+bars.fleet_always_show
+bars.top_left
+bars.top_right
+calendar.agenda_rows
+calendar.enabled
+calendar.home_zone
+calendar.horizon_future_days
+calendar.horizon_past_days
+calendar.max_events
+calendar.refresh_interval_secs
+calendar.reminder_default_mins
+calendar.reminders_enabled
+calendar.show_agenda
+calendar.show_event_markers
+calendar.show_six_weeks
+calendar.show_week_numbers
+calendar.time_format
+calendar.ttl_secs
+calendar.week_start
+ci.log_cache_runs
+ci.log_max_bytes
+ci.log_tail_lines
+ci.max_runs
+ci.poll_interval_secs
+ci.provider
+ci.ttl_secs
+# clipboard.allow_pane_writes is a local-only safety choice and has no env override.
+clipboard.allow_pane_writes
+# clipboard.copy_on_select, clipboard.word_separators — per-user mouse
+# preferences, not ambient launcher overrides.
+clipboard.copy_on_select
+clipboard.image_paste
+clipboard.keep_hours
+clipboard.max_image_bytes
+clipboard.persist_registers
+clipboard.remote_dir
+clipboard.word_separators
+confirm_delete
+daemon.enabled
+daemon.headless_producers
+daemon.input_hold_cap_secs
+daemon.input_hold_quiet_secs
+daemon.idle_exit_secs
+daemon.lease_grace_secs
+daemon.socket
+daemon.stream_gap_window_secs
+diagnostics.crash_sink
+drawer.command
+drawer.config_home
+drawer.contain
+drawer.cpu_quota
+drawer.git_status
+drawer.height
+drawer.image_previews
+drawer.kind
+drawer.memory_max
+drawer.memory_swap_max
+drawer.pool_limit
+drawer.prewarm
+drawer.width
+forges.host
+forges.kind
+forges.name
+forges.token
+forward.allow_external_bind
+forward.auto
+forward.bind
+forward.browser
+forward.ignore
+forward.only
+forward.open_on_detect
+forward.poll_secs
+forward.range
+forward.reverse_idle_secs
+forward.reverse_lifetime_secs
+forward.reverse_max_connections
+forward.reverse_max_connections_total
+forward.reverse_write_stall_secs
+git.auto_fetch
+git.auto_fetch_colocated
+git.auto_fetch_interval_secs
+git.auto_fetch_min_interval_secs
+git.auto_fetch_notify
+git.merge_guard
+git.override_gpg
+git_commands.argv
+git_commands.command
+git_commands.context
+git_commands.description
+git_commands.key
+git_commands.output
+git_commands.template_policy
+git_commands.timeout_secs
+hooks.post_create
+hooks.post_destroy
+hooks.pre_create
+hooks.pre_destroy
+hooks.session_end
+hooks.session_start
+host_discovery.kind
+inbox.enabled
+inbox.poll_interval_secs
+inbox.slack_socket.enabled
+inbox.slack_socket.app_token
+inbox.slack_socket.bot_user_id
+inbox.slack_socket.allowed_workspaces
+issues.filter_assignee_me
+issues.max_issues
+issues.move_on_merge
+issues.provider
+issues.providers
+issues.ttl_secs
+jobs.admission_timeout_secs
+jobs.attempt_deadline_secs
+jobs.runner
+jobs.transfer_budget_secs
+keymap_preset
+lead.account
+lead.agent
+lead.macos_keychain
+lead.mcp_profile
+lead.network
+lead.notes_dir
+lead.outward_allow
+lead.preview
+lead.scopes
+lead.skill
+lead.token_ttl_secs
+lifecycle.cost_ceiling_per_hour
+lifecycle.cost_per_warm_hour
+lifecycle.eager
+lifecycle.enabled
+lifecycle.hibernate_after_secs
+lifecycle.idle_ttl_secs
+lifecycle.keep_active_warm
+lifecycle.keep_busy_warm
+lifecycle.max_warm
+lifecycle.serve_cached_glyphs
+lifecycle.snapshot.conditional_create
+limits.discover_timeout_secs
+limits.isolated_target_dir
+limits.test_cpu_quota
+limits.test_max_parallel
+limits.test_mem_max
+limits.test_nice
+limits.test_timeout_secs
+lsp.enabled
+lsp.hover
+lsp.require_containment
+mcp.serve.allowed_envs
+mcp.terminal_search
+mcp_proxy.cooldown_secs
+mcp_proxy.enabled
+mcp_proxy.failure_threshold
+mcp_proxy.health_interval_secs
+mcp_proxy.request_timeout_secs
+media.backend
+media.default_action
+media.enabled
+media.overlay_on_badge_click
+media.players_priority
+media.poll_interval_secs
+media.seek_step_secs
+media.seek_step_video_secs
+media.show_art
+media.volume_step
+merge_queue.agent
+merge_queue.agent_command
+merge_queue.agent_isolation_floor
+merge_queue.agent_max_attempts
+merge_queue.agent_on_floor_miss
+merge_queue.agent_sandbox
+merge_queue.agent_timeout_secs
+merge_queue.auto_land
+merge_queue.bisect_on_red
+merge_queue.conflict_handoff
+merge_queue.diagnosis_max_gates
+merge_queue.diagnosis_timeout_secs
+merge_queue.enabled
+merge_queue.failed_folder
+merge_queue.gate_command
+merge_queue.gate_on
+merge_queue.gate_reuse_worktree
+merge_queue.gate_sandbox
+merge_queue.gate_setup_command
+merge_queue.gate_target_dir
+merge_queue.land_message
+merge_queue.land_strategy
+merge_queue.merged_folder
+merge_queue.merged_ttl_secs
+merge_queue.on_landed
+merge_queue.organize_folders
+merge_queue.queued_folder
+merge_queue.regenerate_command
+merge_queue.regenerate_paths
+merge_queue.remote_mode
+merge_queue.require_enqueue
+merge_queue.rerere
+merge_queue.sign_commits
+merge_queue.snapshot_dirty
+merge_queue.strip_paths
+merge_queue.target_branch
+model_proxy.enabled
+model_proxy.first_byte_timeout_secs
+model_proxy.heartbeat_secs
+model_proxy.idle_timeout_secs
+model_proxy.last_resort
+model_proxy.listen
+model_proxy.routing
+model_proxy.usage_aware
+monitor.default_scale
+monitor.default_style
+monitor.default_window
+monitor.gpu
+monitor.proc_rows
+monitor.process_io
+monitor.processes
+monitor.system
+monitor.window_ladder
+network.mode
+network.offline_after_failures
+network.recovery_probe_secs
+notifications.active_mode
+notifications.agent_error_signatures
+notifications.desktop
+notifications.desktop_min_urgency
+notifications.github_mentions
+notifications.process_exit
+notifications.surface_self_log_errors
+palette.content_max_results
+palette.content_search_hidden
+palette.file_max_results
+palette.symbol_max_results
+panel.collapse_on_escape
+panel.context_hints
+panel.half_ratio
+panel.layout_hints
+# panel.plain_terminal is a local UI default. The explicit per-cwd preference
+# is persisted by the panel toggle, so inheriting this through the environment
+# would override a user's runtime choice.
+panel.plain_terminal
+panel.sections
+panel.width
+pins.args
+pins.command
+pins.corner
+pins.corner_height
+pins.corner_width
+pins.cwd
+pins.label
+pins.location
+pins.name
+pins.ratio
+pins.restart
+pins.scope
+pins.singleton
+pins.start
+pins.workspace
+pipeline.exec_env
+placement.enabled
+placement.headroom_ttl_secs
+placement.independent_safety_pct
+placement.max_monthly_spend
+placement.mem_overcommit
+placement.mode
+placement.on_exhaustion
+placement.overcommit
+placement.pack_strategy
+placement.preset
+placement.spillover_envs
+placement.strictest_allowed_mode
+plugins.api
+# plugins.background is per-plugin permission and must never be granted by an ambient environment variable.
+plugins.background
+plugins.capabilities
+plugins.command
+plugins.cwd
+plugins.enabled
+plugins.id
+plugins.mode
+plugins.name
+plugins.scopes
+plugins.timeout_secs
+plugins.trusted_native
+plugins.version
+pr.ttl_secs
+pr_queue.agent
+pr_queue.agent_command
+pr_queue.agent_isolation_floor
+pr_queue.agent_max_attempts
+pr_queue.agent_on_floor_miss
+pr_queue.agent_sandbox
+pr_queue.agent_timeout_secs
+pr_queue.auto_enqueue
+pr_queue.delete_branch_on_merge
+pr_queue.enabled
+pr_queue.failed_folder
+pr_queue.merge_method
+pr_queue.merge_mode
+pr_queue.organize_folders
+pr_queue.own_prs_only
+pr_queue.pause_on_foreign_push
+pr_queue.poll_interval_secs
+pr_queue.queued_folder
+pr_queue.require_approval
+pr_queue.require_checks
+pr_queue.reset_attempts_on_push
+pr_queue.watch
+presets.commands
+presets.cwd
+presets.description
+presets.layout
+presets.mode
+presets.name
+profile_order
+recording.dir
+recording.max_bytes
+remote.connect_timeout_secs
+remote.control_persist_secs
+remote.heal_backoff_secs
+remote.keepalive_count_max
+remote.keepalive_interval_secs
+remote.retry_attempts
+remote.retry_base_delay_ms
+remote.retry_max_delay_ms
+remote.tcp_keepalive
+replay.enabled
+replay.idle_threshold_ms
+replay.keyframe_interval_bytes
+replay.keyframe_interval_ms
+replay.max_bytes_per_pane
+replay.max_duration_secs
+replay.persist
+repo_roots
+sandbox.auto_caches
+sandbox.backend_chain
+sandbox.compose
+sandbox.default_backend
+sandbox.default_env
+sandbox.devcontainer
+sandbox.devenv
+sandbox.devshell
+sandbox.env_passthrough
+sandbox.failover
+sandbox.file_access
+sandbox.gpu
+sandbox.init_script
+sandbox.main_env
+sandbox.mounts
+sandbox.network_allow
+sandbox.network_audit
+sandbox.network_block
+sandbox.oci_host
+sandbox.oci_runtime
+sandbox.ports
+sandbox.prepare
+sandbox.shell
+search.include_hidden
+search.max_results
+search.respect_gitignore
+search.structural
+secrets.key_source
+semantic.index_max_files
+semantic.map_budget_lines
+semantic.worktree_index
+serve.advertise_host
+serve.advertise_port
+serve.bind
+serve.cors_origins
+serve.device_token_idle_days
+serve.device_token_max_days
+serve.health_bind
+serve.iroh.listen
+serve.iroh.relay
+serve.iroh.relay_urls
+serve.local_admin
+serve.require_approval
+serve.topology
+serve.unsafe_allow_plaintext_non_loopback
+session.focus_on_create
+session.resident_pool_limit
+session.restore_grace_secs
+session.scrollback_lines
+share.allow_public
+share.on_error
+share.peer
+share.provider
+share.public
+share.ready_timeout_secs
+share.team
+share.visibility
+stats.battery_charging_icon
+stats.battery_icon
+stats.battery_warn
+stats.cpu_icon
+stats.disk_free_critical
+stats.disk_free_warn
+stats.disk_icon
+stats.disk_path
+stats.freq_icon
+stats.gpu_icon
+stats.load_icon
+stats.mem_icon
+stats.net_icon
+stats.refresh_rates
+stats.refresh_secs
+stats.swap_icon
+stats.temp_icon
+stats.uptime_icon
+strip.ratio
+strip.visible
+tasks.args
+tasks.command
+tasks.cwd
+tasks.kind
+tasks.matcher
+tasks.name
+tasks.scope
+theme.mascot
+theme.mascot_motion
+theme.pane_padding
+theme.preset
+theme.undercurl
+toolchain.deno
+toolchain.extra
+toolchain.go
+toolchain.jvm
+toolchain.mise.inject
+toolchain.mode
+toolchain.node
+toolchain.python
+toolchain.ruby
+tools.command
+tools.drawer_cwd
+tools.drawer_scope
+tools.harness
+tools.model
+tools.name
+tools.permissions
+tools.provider
+tools.resume
+tools.route_via_proxy
+ui.confirm_delete_project
+ui.confirm_quit
+ui.dismiss_overlay_on_click_outside
+ui.full_mode_chip
+ui.fullscreen_keep_masthead
+ui.fullscreen_keep_statusbar
+ui.language
+ui.sidebar_batch_group_min
+ui.sidebar_behind_badge
+ui.sidebar_commit_badge
+ui.sidebar_detail_branch
+ui.sidebar_detail_branch_stat
+ui.sidebar_detail_fields
+ui.sidebar_detail_pr
+ui.sidebar_detail_when
+ui.sidebar_dividers
+sidebar.emphasize
+ui.sidebar_external_worktrees
+# Structured pattern list is config-only; no scalar env overlay.
+sidebar.harness_worktrees
+ui.sidebar_harness_worktree_patterns
+ui.sidebar_finished_pipeline_days
+ui.sidebar_focus_detail
+ui.sidebar_freeze_sort
+ui.sidebar_group_row_limit
+ui.sidebar_icon_ahead
+ui.sidebar_icon_behind
+ui.sidebar_icon_status
+ui.sidebar_nav_skips_collapsed
+ui.sidebar_other_group_collapsed
+ui.sidebar_other_group_label
+ui.sidebar_project_sort
+ui.sidebar_show_ahead_behind
+ui.sidebar_show_behind_base
+ui.sidebar_show_commits
+ui.sidebar_show_diff_stat
+ui.sidebar_show_jj
+ui.sidebar_show_pr_chip
+ui.sidebar_show_status_icon
+ui.sidebar_show_submodules
+ui.sidebar_terminals_section
+ui.sidebar_wide_ratio
+ui.sidebar_width
+ui.tab_title_from_terminal
+usage.allow_network
+usage.codex_homes
+usage.crit_percent
+usage.discover_profiles
+usage.enabled
+usage.history_days
+usage.hidden
+usage.poll_interval_secs
+usage.profile_roots
+usage.providers
+usage.statusbar
+# Statusbar selection is a user configuration choice; environment overrides
+# would make the active gauge account/window change outside the profile config.
+usage.statusbar_account
+usage.statusbar_window
+usage.token_rollups
+usage.warn_percent
+voice.capture_command
+voice.command
+voice.credential
+voice.enabled
+voice.endpoint
+voice.kind
+voice.language
+voice.live_preview
+voice.max_seconds
+voice.model
+voice.model_path
+voice.timeout_seconds
+voice.vocabulary
+# workers.* — routing, spend limits, and model defaults are reviewed operator
+# policy; they must not vary through ambient launcher environment.
+workers.agents_may_raise_budget
+workers.allow_metered
+workers.default_budget_usd
+workers.default_effort
+workers.default_model
+workers.max_active
+workers.min_headroom_pct
+workers.metered_daily_usd
+workers.route
+watch.pr_interval_secs
+weather.api_key
+weather.forecast_days
+weather.hard_expiry_secs
+weather.location
+weather.provider
+weather.refresh_interval_secs
+weather.show_forecast
+weather.stale_after_secs
+weather.timeout_secs
+weather.units
+window_margin
+worktree_templates.agent
+worktree_templates.base
+worktree_templates.branch_prefix
+worktree_templates.commands
+worktree_templates.layout
+worktree_templates.name
+worktree_templates.pins
+worktree_templates.preset
+worktree_templates.sandbox

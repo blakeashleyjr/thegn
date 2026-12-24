@@ -14,8 +14,9 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, EnvProviderKind};
+use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, EnvProviderKind, JobsConfig};
 use thegn_core::remote::SshTarget;
 use thegn_svc::provider::Provider;
 use thegn_svc::selected_job::{ExactCommitSource, SelectedJobResult, SelectedRunner};
@@ -339,7 +340,7 @@ fn build_inner(
     if env.placement == thegn_core::config::PlacementMode::Ssh {
         return build_ssh(cfg, env_name, env, project, root, exact_source);
     }
-    build_from(env_name, &env.provider, project, root, handle)
+    build_from(env_name, &env.provider, &cfg.jobs, project, root, handle)
 }
 
 fn build_ssh(
@@ -413,10 +414,12 @@ pub(crate) fn effective_ssh_target(
     Ok(target)
 }
 
-/// `build` from the env's provider table.
+/// `build` from the env's provider table, with the attempt budgets `jobs` and
+/// the table resolve to.
 pub(crate) fn build_from(
     env_name: &str,
     pc: &EnvProviderConfig,
+    jobs: &JobsConfig,
     project: &str,
     root: &Path,
     handle: tokio::runtime::Handle,
@@ -426,6 +429,9 @@ pub(crate) fn build_from(
         env: env.clone(),
         detail,
     };
+    let (deadline, transfer_budget) = jobs.attempt_budgets_secs(pc);
+    let deadline = Duration::from_secs(deadline);
+    let transfer_budget = Duration::from_secs(transfer_budget);
     match EnvProviderKind::of(&pc.provider) {
         EnvProviderKind::Sprites => {
             // The binding needs no secret, so it is checked first: a missing
@@ -456,11 +462,12 @@ pub(crate) fn build_from(
                 .map_err(|error| invalid(format!("cannot derive the account: {error:#}")))?;
             let binding = sprites_job::ProjectBinding::new(project, &account, sprite)
                 .map_err(|error| invalid(format!("{error:#}")))?;
-            sprites_job::SpritesSelectedRunner::new(
+            sprites_job::SpritesSelectedRunner::new_with_options(
                 provider,
                 binding,
                 Box::new(sprites_job::DirSnapshot::new(root)),
                 handle,
+                sprites_job::AttemptOptions::with_budgets(deadline, transfer_budget),
             )
             .map(|runner| Runner::Sprites(Box::new(runner)))
             .map_err(|error| provider_error(&env, format!("{error:#}")))
@@ -489,11 +496,12 @@ pub(crate) fn build_from(
             };
             let binding = vercel_job::JobBinding::new(project, team, vercel_project)
                 .map_err(|error| invalid(format!("{error:#}")))?;
-            vercel_job::VercelSelectedRunner::new(
+            vercel_job::VercelSelectedRunner::new_with_options(
                 provider,
                 binding,
                 Box::new(vercel_job::DirSnapshot::new(root)),
                 handle,
+                vercel_job::AttemptOptions::with_budgets(deadline, transfer_budget),
             )
             .map(|runner| Runner::Vercel(Box::new(runner)))
             .map_err(|error| provider_error(&env, format!("{error:#}")))
@@ -623,18 +631,26 @@ pub(crate) fn spawn_startup_reconcile(cfg: &Config) {
     if targets.is_empty() {
         return;
     }
+    let jobs = cfg.jobs.clone();
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || reconcile_all(&targets, &handle));
+    tokio::task::spawn_blocking(move || reconcile_all(&targets, &jobs, &handle));
 }
 
 /// One pass over every target env's ledgers. A ledger (kind, project) is
 /// settled once, by the first env that can build a runner for it; an env whose
 /// provider config or credentials no longer resolve is skipped with a log and
 /// never fails the pass.
-fn reconcile_all(targets: &[(String, EnvProviderConfig)], handle: &tokio::runtime::Handle) {
+///
+/// Recovery judges a live row's staleness by the budgets `jobs` holds now, not
+/// the ones its owner started with.
+fn reconcile_all(
+    targets: &[(String, EnvProviderConfig)],
+    jobs: &JobsConfig,
+    handle: &tokio::runtime::Handle,
+) {
     let mut done: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (env_name, pc) in targets {
-        reconcile_configured(env_name, pc, handle, &mut done);
+        reconcile_configured(env_name, pc, jobs, handle, &mut done);
     }
 }
 
@@ -643,6 +659,7 @@ fn reconcile_all(targets: &[(String, EnvProviderConfig)], handle: &tokio::runtim
 fn reconcile_configured(
     env_name: &str,
     pc: &EnvProviderConfig,
+    jobs: &JobsConfig,
     handle: &tokio::runtime::Handle,
     done: &mut std::collections::HashSet<(String, String)>,
 ) {
@@ -652,7 +669,8 @@ fn reconcile_configured(
         if done.contains(&ledger) || !has_pending_work(kind, &project) {
             continue;
         }
-        let runner = match build_from(env_name, pc, &project, Path::new("."), handle.clone()) {
+        let runner = match build_from(env_name, pc, jobs, &project, Path::new("."), handle.clone())
+        {
             Ok(runner) => runner,
             Err(error) => {
                 tracing::warn!(

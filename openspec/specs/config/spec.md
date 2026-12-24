@@ -796,6 +796,23 @@ validation SHALL continue reporting the complete diagnostic set. Config log
 reconciliation SHALL preserve default third-party warning suppression and SHALL
 NOT override explicit user logging directives.
 
+A CLI invocation SHALL NOT print static post-load config warnings (preset and
+pipeline-edge warnings, retired top-level sections such as `[observe]`); they
+SHALL be logged at debug level only, and no state is written to emit or
+suppress them. `thegn config validate` (also spelled `thegn config doctor`)
+SHALL list each of them with the file that supplies it, every time, until it is
+fixed, and SHALL list every refused trusted `[project.*]` overlay for the
+current repository and for each checkout the queues recorded as refused.
+
+The interactive host SHALL identify a refused trusted `[project.*]` overlay
+once, by the checkout and the refusal text, however many queues report it: the
+PR queue and the merge queue SHALL produce identical text, SHALL toast it at
+most once per session even after the toast expires, and SHALL keep one unread
+inbox row carrying the full text and the fix until the overlay resolves cleanly.
+A configuration reload that leaves the diagnostic in place SHALL NOT re-arm it;
+a fixed overlay SHALL resolve its inbox row, and a reintroduced one SHALL file
+a fresh row.
+
 #### Scenario: Unchanged legacy configuration is loaded repeatedly
 
 - **WHEN** background hydration reloads an unchanged source with legacy keys
@@ -806,6 +823,21 @@ NOT override explicit user logging directives.
 
 - **WHEN** the source content or actionable diagnostic changes
 - **THEN** the new warning is emitted rather than hidden by an earlier warning
+
+#### Scenario: A static CLI warning does not repeat
+
+- **WHEN** a config file carries an unreachable pipeline stage or an `[observe]`
+  section and ten CLI commands run
+- **THEN** none of them prints the warning, and `thegn config doctor` lists it
+  with the file that supplies it on every run
+
+#### Scenario: A refused overlay is reported once across both queues
+
+- **WHEN** a trusted `[project.<key>]` block without `repo_path` is refused and
+  the PR queue and merge queue recompute the refusal across ten passes
+- **THEN** both queues report identical text, there is at most one toast and one
+  unread inbox row, and `thegn config doctor` lists the refusal with its fix
+  from any directory
 
 #### Scenario: Log level reconciles without an explicit environment filter
 

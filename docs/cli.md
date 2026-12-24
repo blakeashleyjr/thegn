@@ -42,10 +42,8 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 writable per-issue handoff directory. It matches the path from
 `just agent-context THE-123` and does not open the state database.
 
-The gRPC control service also exposes `AgentSessions`, `SessionsRecord` and
-`WorktreesCreate`; their capability ids and request/response details are in the
-[gRPC method reference](api/grpc.md). Launch presets stay CLI-only because
-their configuration and environment resolve in the local compositor.
+Launch presets stay CLI-only because their configuration and environment
+resolve in the local compositor.
 
 ### Channels
 
@@ -287,8 +285,8 @@ Inspect it with `thegn sandbox profile show`; change it with
 confirmation prompt; a failed sandbox pull still refuses removal and keeps the
 sandbox and worktree row. `--discard-sandbox` permits losing unpulled or
 uncommitted sandbox work and prompts with the sandbox name unless paired with
-`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox` and warns on
-stderr. The combined flags keep the legacy forced-removal behavior for
+`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox --discard-changes`
+and warns on stderr. The combined flags keep the legacy forced-removal behavior for
 blocking hooks and offline remote branch resolution. A provider-confirmed
 not-found sandbox is reported as already gone and does not block removal. Git
 removes the worktree before the command cleans every DB row, including tab
@@ -327,6 +325,19 @@ Queued or running fleet lanes, merge-queue rows, live sessions and dispatches
 keep their worktrees. Only `.thegn/` metadata dirt is disposable: apply removes that
 directory after checking its canonical path is inside the worktree, then removes
 the worktree without force.
+
+Worktrees are inspected in parallel, and progress goes to stderr. `--json` writes
+NDJSON as results arrive, in no particular path order. Each worktree gets one line:
+
+```json
+{"type":"worktree","path":"/w/a","action":"remove","class":"ancestor","reason":"merged","delete_branch":false,"branch_retained":null,"size_bytes":null}
+{"type":"worktree","path":"/w/b","action":"keep","class":"unique","reason":"not-merged","dirty_path":null}
+```
+
+`action` is `remove` (dry run), `removed`, `failed` or `keep`. The last line is
+`{"type":"summary","target":…,"applied":…,"removed":…,"kept":…,"skipped":…,"failed":…}`,
+where the last four are counts. If a run is interrupted, the lines already
+written stay valid and the summary line is missing.
 
 `wt new --batch FILE` creates one lane for each non-comment, non-blank line in
 the file. Each line is `<name>` or `<name> <base>`; a per-line base overrides
@@ -533,6 +544,7 @@ only with `--brief-file`. `--agent` selects a configured agent/tool or a bare
 harness id; `--backend <name>` pins a backend and `--env <name>` persists the
 worktree's environment pin, the same pin changed by `env set`. `--track <issue>` records the run in the dispatch roster;
 `--account <name>` qualifies that identity and requires `--track`.
+`--supersede` abandons the issue's active row, even a live one, and requires `--track`.
 `--wait` waits for completion (default timeout 3600 seconds); an explicit
 `--timeout <secs>` requires `--wait` and changes that limit. `--pull` fetches provider sandbox commits after exit, and
 `--keep-running` leaves supported machines running; both require `--wait`.
@@ -658,7 +670,8 @@ workers without trusted typed exit evidence are parked for human review), `agent
 model / env keys / permission count of every entry and pipeline stage), and
 `wt new --json` (`{branch, path, root, base}`). Treat the shapes as a stable
 API. (Two pre-existing surfaces keep their historical shapes: `notify list
---json` is NDJSON, `doctor --json` is one object.) A few list surfaces are
+--json` is NDJSON, `doctor --json` is one object. `wt prune --json` is NDJSON so
+that an interrupted run keeps its results.) A few list surfaces are
 text-only today — `zone list`, `mcp list`, and `theme list` have no `--json`.
 
 `merge list --json` rows add a `claim` object (`null` when unclaimed) and a

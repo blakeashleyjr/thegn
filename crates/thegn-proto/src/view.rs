@@ -56,23 +56,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::control_dto::{SessionInfo, WorktreeInfo};
 use crate::control_wire::{EventFrame, MAX_WIRE_PAYLOAD};
 
-/// `Hello.features` entry advertising the view stream.
-pub const FEATURE_VIEWS_V1: &str = "views.v1";
-/// `Hello.features` entry advertising the typed sidebar stream.
-pub const FEATURE_SIDEBAR_V1: &str = "sidebar.v1";
-/// `Hello.features` entry advertising rich pull-request review views.
-pub const FEATURE_REVIEW_V1: &str = "review.v1";
-/// `Hello.features` entry advertising the personal notification inbox view.
-pub const FEATURE_NOTIFICATIONS_V1: &str = "notifications.v1";
-/// `Hello.features` entry advertising the monthly calendar view.
-pub const FEATURE_CALENDAR_V1: &str = "calendar.v1";
-/// `Hello.features` entry advertising the pipeline board view.
-pub const FEATURE_PIPELINE_V1: &str = "pipeline.v1";
-/// `Hello.features` entry advertising the open share/forward view.
-pub const FEATURE_SHARES_V1: &str = "shares.v1";
-/// `Hello.features` entry advertising the plugin counters and status-bar
-/// segments view.
-pub const FEATURE_PLUGINS_V1: &str = "plugins.v1";
+pub use crate::features::{
+    FEATURE_CALENDAR_V1, FEATURE_NOTIFICATIONS_V1, FEATURE_PIPELINE_V1, FEATURE_PLUGINS_V1,
+    FEATURE_REVIEW_V1, FEATURE_SHARES_V1, FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1,
+};
 
 /// Body schema number carried by every snapshot. Bumped only when an existing
 /// field changes meaning; additive fields never bump it.
@@ -143,6 +130,8 @@ pub enum TopicId {
     Pipeline,
     /// Open ingress shares and port forwards (contains sensitive URLs).
     Shares,
+    /// The Lead's status: state, approvals, lanes, last action.
+    Lead,
     /// Plugin runtime counters and status-bar segments.
     Plugins,
     /// A topic this build does not know (forward compatibility).
@@ -187,6 +176,7 @@ impl TopicId {
             }
             "pipeline" => TopicId::Pipeline,
             "shares" => TopicId::Shares,
+            "lead" => TopicId::Lead,
             "plugins" => TopicId::Plugins,
             "sidebar" => TopicId::Sidebar,
             _ => match raw.strip_prefix("panel:") {
@@ -235,6 +225,7 @@ impl TopicId {
             TopicId::Calendar { year, month } => format!("calendar:{year:04}-{month:02}"),
             TopicId::Pipeline => "pipeline".into(),
             TopicId::Shares => "shares".into(),
+            TopicId::Lead => "lead".into(),
             TopicId::Plugins => "plugins".into(),
             TopicId::Sidebar => "sidebar".into(),
             TopicId::Panel(path) => format!("panel:{}", percent_encode(path)),
@@ -272,6 +263,7 @@ impl TopicId {
             TopicId::Calendar { .. } => "calendar",
             TopicId::Pipeline => "pipeline",
             TopicId::Shares => "shares",
+            TopicId::Lead => "lead",
             TopicId::Plugins => "plugins",
             TopicId::Sidebar => "sidebar",
             TopicId::Panel(_) => "panel",
@@ -1312,6 +1304,38 @@ pub struct PipelineView {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LeadMeterView {
+    pub used: u32,
+    pub limit: u32,
+}
+
+/// The daemon's current Lead status and bounded activity facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LeadStatusView {
+    pub configured: bool,
+    pub login: bool,
+    pub listener: bool,
+    /// LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.
+    pub state: String,
+    pub paused: Option<bool>,
+    pub tab_sessions: u32,
+    pub headless_running: bool,
+    pub in_flight_until: Option<i64>,
+    pub approvals: Option<u32>,
+    pub first_request: Option<String>,
+    pub lanes: Option<LeadMeterView>,
+    pub automation_lanes: Option<u32>,
+    pub spawns: Option<LeadMeterView>,
+    pub last: Option<String>,
+    pub last_at: Option<i64>,
+    pub error: Option<String>,
+    pub token_ttl_secs: u64,
+    pub truncated: bool,
+}
+
 /// One live share or port forward visible in the TUI's open-shares overlay.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1580,6 +1604,13 @@ impl ViewBody for PipelineView {
     }
 }
 
+impl ViewBody for LeadStatusView {
+    fn shrink(&mut self) -> bool {
+        self.first_request.take().is_some() || self.last.take().is_some()
+    }
+    fn mark_truncated(&mut self) { self.truncated = true; }
+}
+
 impl ViewBody for SharesView {
     fn shrink(&mut self) -> bool {
         halve(&mut self.items)
@@ -1707,6 +1738,7 @@ pub enum ViewData {
     Calendar(CalendarView),
     Pipeline(PipelineView),
     Shares(SharesView),
+    Lead(LeadStatusView),
     Plugins(PluginsView),
     /// The service could not fit the body into one frame even after cutting
     /// rows ([`TRUNCATED_BODY`]). Distinct from an empty body: draw "too large",
@@ -1760,6 +1792,7 @@ impl ViewData {
             TopicId::Calendar { .. } => ViewData::Calendar(typed(body)?),
             TopicId::Pipeline => ViewData::Pipeline(typed(body)?),
             TopicId::Shares => ViewData::Shares(typed(body)?),
+            TopicId::Lead => ViewData::Lead(typed(body)?),
             TopicId::Plugins => ViewData::Plugins(typed(body)?),
             TopicId::Unknown(_) => ViewData::Unknown(typed(body)?),
         })
@@ -1913,6 +1946,13 @@ impl ViewCache {
     pub fn usage(&self) -> Option<&UsageView> {
         match self.get(&TopicId::Usage)? {
             ViewData::Usage(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn lead(&self) -> Option<&LeadStatusView> {
+        match self.get(&TopicId::Lead)? {
+            ViewData::Lead(view) => Some(view),
             _ => None,
         }
     }
@@ -2127,6 +2167,7 @@ mod tests {
             TopicId::Metrics,
             TopicId::Usage,
             TopicId::Notifications,
+            TopicId::Lead,
             TopicId::Calendar {
                 year: 2026,
                 month: 3,
@@ -2256,6 +2297,10 @@ mod tests {
             (
                 "shares",
                 r#"{"items":[{"kind":"share","target":"3000","url":"https://share.invalid/x","expires_at_ms":null,"worktree":"/tmp/wt"}],"truncated":false}"#,
+            ),
+            (
+                "lead",
+                r#"{"configured":true,"state":"working","paused":false,"tab_sessions":1,"headless_running":false,"in_flight_until":null,"approvals":0,"first_request":null,"lanes":{"used":1,"limit":2},"automation_lanes":0,"spawns":{"used":1,"limit":24},"last":null,"last_at":null,"error":null,"token_ttl_secs":0,"truncated":false}"#,
             ),
             (
                 "plugins",

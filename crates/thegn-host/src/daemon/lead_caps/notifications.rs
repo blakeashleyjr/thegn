@@ -83,7 +83,7 @@ pub(crate) async fn ack(svc: &DaemonService, req: serde_json::Value) -> JsonResu
     if let AckTarget::One(id) = target {
         feed::notification(&svc.events, id);
     }
-    encode(&serde_json::json!({ "acked": acked }))
+    encode(&thegn_core::notification_query::NotificationsAckReply { acked })
 }
 
 #[cfg(test)]

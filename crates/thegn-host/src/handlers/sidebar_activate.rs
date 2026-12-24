@@ -7,7 +7,7 @@ use crate::compositor::Rect;
 use crate::panes::Panes;
 use crate::run::{
     DrawerRuntime, SidebarState, SwitchStart, WorkspacePool, persist_active_focus,
-    persist_session_layout, refresh_tab_model, switch_workspace,
+    persist_session_layout_cached, refresh_tab_model, switch_workspace,
 };
 
 // A pending switch carries its whole request; activations are made one at a time and consumed at once.
@@ -277,7 +277,10 @@ pub(crate) fn activate_row_target(
     // by the switch path; an in-workspace Tab arm only needs the cheap,
     // off-loop active-pointer write.
     if structural {
-        persist_session_layout(session, panes);
+        // The cached hints, never a live `/proc` probe of every pane: this runs
+        // on the loop (and is the Lead jump's activation path), and the new or
+        // migrated group's panes are not running anything worth a fresh read.
+        persist_session_layout_cached(session);
     } else {
         persist_active_focus(session);
     }
