@@ -431,16 +431,44 @@ finish. The steps, in order:
 
 Cleanup is reported `done` only when the sandbox delete is confirmed.
 Otherwise it stays `pending` with the sandbox name in the record. The job
-ledger's reconcile settles it (there is no command for it yet); only a row past
-its deadline, transfer budget and a safety margin is touched, and a row that
-changed in the meantime is left alone. The env reaper does not delete job
-sandboxes early: it stops them at `max_lifetime_secs` and deletes them seven
+ledger's reconcile settles it when the daemon starts (see below). An unfinished
+row is touched only past its deadline, transfer budget and a safety margin, and
+a row that changed in the meantime is left alone. The env reaper does not delete
+job sandboxes early: it stops them at `max_lifetime_secs` and deletes them seven
 days later. Spend is an estimate from elapsed time at a configured rate, also
 for an attempt rejected after its sandbox was created; an attempt whose sandbox
 may still exist, or an unpriced one, keeps its whole cap committed.
 
-This is the executor only. Wiring a project's runner choice to it, live runs
-and the usage report for job sandboxes are not done yet.
+`thegn job run` uses this executor when the selected runner names an
+`[env.<name>]` whose `[env.<name>.provider]` has `provider = "vercel"`. The
+runner is `--runner`, else `[project.<slug>.jobs] runner`, else
+`[jobs] runner`. The same provider table needs `team_id` and `project_id`;
+without one of them the run is refused and the missing field is named. The run
+and its receipt show the alias `vercel-<project>`.
+`thegn job route` shows the chosen env and why it was chosen. See [[cli]].
+
+When the daemon starts, it makes one background pass over the job ledgers of
+every Sprites and Vercel env, with the configured `[jobs] runner` first. For
+each project ledger with an unfinished attempt or a pending cleanup, it builds
+the runner and reconciles the rows recorded for that runner's binding, which for
+Vercel is the env's team and project. An
+env whose config or token no longer resolves is skipped with a log line (target
+`thegn::jobs`). Each ledger is handled once per start, by the first env whose
+runner can be built; rows it cannot settle wait for a later start. The pass then
+reattaches to orphaned Sprites attempts. Vercel has no session to follow, so the
+reconcile is its whole recovery. Nothing is dispatched again.
+
+Ctrl-C on a running `thegn job run` cancels the attempt. Before dispatch, the
+command is never started. After dispatch, thegn kills the command, stops and
+deletes the sandbox, and records the attempt as cancelled with its cleanup
+status. A second Ctrl-C leaves at once; the attempt may then keep running until
+its deadline, and a later reconcile settles its row.
+
+Still missing for Vercel jobs:
+
+- A usage report for job sandboxes.
+- A separate command to reconcile or cancel an attempt by hand.
+- Config keys for the job and sandbox budgets (THE-4003).
 
 ## Unverified
 
