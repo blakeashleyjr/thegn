@@ -1569,7 +1569,10 @@ fn add_worktree(cfg: &Config, wt: &Path) -> String {
             root.display()
         );
     }
-    let target = integrate::resolve_target(mq, &root);
+    let target = match integrate::resolve_target_checked(mq, &root) {
+        Ok(target) => target,
+        Err(error) => return format!("Add failed: merge target unavailable: {error}"),
+    };
     let branch = match crate::merge_ops::branch_of(wt) {
         Ok(Some(branch)) => branch,
         Ok(None) => return "Add failed: not on a branch (detached HEAD?)".into(),
@@ -1608,7 +1611,10 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
             root.display()
         );
     }
-    let target = integrate::resolve_target(mq, &root);
+    let target = match integrate::resolve_target_checked(mq, &root) {
+        Ok(target) => target,
+        Err(error) => return format!("Add failed: merge target unavailable: {error}"),
+    };
     let cands = match integrate::candidate_branches(mq, &root, &target) {
         Ok(c) => c,
         Err(e) => return format!("Add failed: {e}"),

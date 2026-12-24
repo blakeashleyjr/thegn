@@ -1055,7 +1055,7 @@ fn add_with(
         // with "not inside a git repository", pointing at the wrong thing.
         let root = repo_root()?;
         let mq = &cfg.repo_merge_queue(&root);
-        let target = integrate::resolve_target(mq, &root);
+        let target = crate::merge_ops::write_target(mq, &root)?;
         let cands = integrate::candidate_branches(mq, &root, &target)?;
         for s in &cands.skipped_dirty {
             if !quiet {
@@ -1420,6 +1420,13 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             return Err(drain_checked(json, || Err(error), super::emit_json)?);
         }
     }
+    // Resolve before `--all` enqueues or any row is re-stamped: a failed probe
+    // must not write `HEAD` into the queue (THE-4178).
+    let target = drain_checked(
+        json,
+        || crate::merge_ops::write_target(mq, &root),
+        super::emit_json,
+    )?;
     // `--json` means EXACTLY one document on stdout (see `cmd::emit_json`), so
     // every human line below is suppressed under it — including the enqueue
     // chatter from `--all`, the banner, per-branch progress, and the push
@@ -1433,7 +1440,6 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         };
     }
     let had_add_refusals = add_refusal_warning.is_some();
-    let target = integrate::resolve_target(mq, &root);
     let rows = match rows_for_repo(&root) {
         Ok(rows) => rows,
         Err(error) if json => {
@@ -2332,6 +2338,13 @@ mod queue_error_tests {
         assert!(
             body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);")
         );
+        // THE-4178: the target resolves (checked) before anything enqueues or
+        // re-stamps a row.
+        assert!(body.contains("|| crate::merge_ops::write_target(mq, &root),"));
+        assert!(!body.contains("integrate::resolve_target("));
+        let resolve = body.find("write_target(").expect("resolves target");
+        assert!(resolve < body.find("add_for_drain(").expect("enqueues"));
+        assert!(resolve < body.find("set_merge_target(").expect("restamps"));
     }
 
     #[test]
@@ -3257,6 +3270,24 @@ mod legacy_queue_tests {
         std::fs::write(path.join("base.txt"), "base\n").unwrap();
         git(path, &["add", "-A"]);
         git(path, &["commit", "-q", "-m", "base"]);
+    }
+
+    #[test]
+    fn write_target_refuses_instead_of_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let mq = Config::default().merge_queue;
+        assert_eq!(crate::merge_ops::write_target(&mq, &repo).unwrap(), "main");
+        // origin/HEAD pointing at a non-remote ref makes the probe fail.
+        git(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main"],
+        );
+        let error = crate::merge_ops::write_target(&mq, &repo)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("merge target unavailable"), "{error}");
     }
 
     #[test]

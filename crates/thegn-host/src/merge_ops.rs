@@ -825,6 +825,13 @@ fn resolve_repo_root(worktree: &Path) -> Result<PathBuf> {
         .with_context(|| format!("{}: not inside a git repository", worktree.display()))
 }
 
+/// The target an enqueue writes into a row. Refuses rather than falling back to
+/// `HEAD` when the default-branch probe fails (THE-4178).
+pub(crate) fn write_target(mq: &thegn_core::config::MergeQueueConfig, root: &Path) -> Result<String> {
+    integrate::resolve_target_checked(mq, root)
+        .map_err(|error| anyhow::anyhow!("merge target unavailable: {error}"))
+}
+
 /// Enqueue a single worktree's current branch onto the merge queue, applying the
 /// sidebar-folder lifecycle. Returns a short human message describing the
 /// outcome (queued / skipped). Errors only on a genuinely broken worktree
@@ -844,7 +851,7 @@ pub fn enqueue_worktree_with(
     // Takes the whole `Config` rather than a `MergeQueueConfig`: only here is the
     // repo root known, and the per-repo layer can't be applied without it.
     let mq = &cfg.repo_merge_queue(&root);
-    let target = integrate::resolve_target(mq, &root);
+    let target = write_target(mq, &root)?;
     let branch = branch_of(worktree)
         .map_err(|reason| {
             anyhow::anyhow!("{}: branch could not be read: {reason}", worktree.display())
@@ -869,7 +876,7 @@ pub(crate) fn enqueue_worktree_with_lead(
     let worktree = &resolve_enqueue_path(worktree)?;
     let root = resolve_repo_root(worktree)?;
     let mq = &cfg.repo_merge_queue(&root);
-    let target = integrate::resolve_target(mq, &root);
+    let target = write_target(mq, &root)?;
     let branch = branch_of(worktree)
         .map_err(|reason| {
             anyhow::anyhow!("{}: branch could not be read: {reason}", worktree.display())
@@ -999,7 +1006,7 @@ pub(crate) fn prepare_remote_enqueue(
         anyhow::bail!("{}: {refusal}", overlay_root.display());
     }
     let mq = cfg.repo_merge_queue(&overlay_root);
-    let target = integrate::resolve_target(&mq, repo_root);
+    let target = write_target(&mq, repo_root)?;
     Ok(PreparedRemoteEnqueue { registered, target })
 }
 
@@ -1993,6 +2000,45 @@ mod tests {
         assert!(
             enqueue_worktree_with_lead(&cfg, &db, &alias, "linear:TEST", LeadProof::Unbound,)
                 .is_err()
+        );
+        assert!(db.list_merge_queue().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enqueue_refuses_when_default_branch_probe_fails() {
+        let (_temp, repo, worktree, db, cfg) = local_candidate_fixture();
+        enqueue_worktree(&cfg, &db, &worktree).unwrap();
+        let before = db.list_merge_queue().unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].target_branch, "main");
+        // origin/HEAD pointing at a non-remote ref makes the probe fail.
+        git(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main"],
+        );
+        let error = enqueue_worktree(&cfg, &db, &worktree).unwrap_err();
+        assert!(
+            error.to_string().contains("merge target unavailable"),
+            "{error}"
+        );
+        let after = db.list_merge_queue().unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].target_branch, "main");
+    }
+
+    #[test]
+    fn enqueue_with_lead_refuses_when_default_branch_probe_fails() {
+        let (_temp, repo, worktree, db, cfg) = local_candidate_fixture();
+        git(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main"],
+        );
+        let error =
+            enqueue_worktree_with_lead(&cfg, &db, &worktree, "linear:TEST", LeadProof::Unbound)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("merge target unavailable"),
+            "{error}"
         );
         assert!(db.list_merge_queue().unwrap().is_empty());
     }
