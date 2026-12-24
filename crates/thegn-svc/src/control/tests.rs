@@ -7378,6 +7378,83 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     server.abort();
 }
 
+fn pair_request(code: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(r#"{{"code":"{code}","label":"phone"}}"#)))
+        .unwrap()
+}
+
+/// THE-4122: a flood of well-formed but unknown codes is refused with 429
+/// before it reaches the control store, and a valid code still redeems once
+/// the bucket has refilled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_flood_is_rate_limited_before_the_store() {
+    use thegn_core::store::ControlStore;
+
+    let (r, store) = counting_rig(false);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..50 {
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let app = router(r.state.clone());
+        set.spawn(async move {
+            let res = app.oneshot(pair_request(&code.token)).await.unwrap();
+            let retry_after = res.headers().contains_key("retry-after");
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, retry_after, body)
+        });
+    }
+    let mut limited = 0;
+    while let Some(joined) = set.join_next().await {
+        let (status, retry_after, body) = joined.unwrap();
+        match status {
+            StatusCode::UNAUTHORIZED => {}
+            StatusCode::TOO_MANY_REQUESTS => {
+                limited += 1;
+                assert!(retry_after, "a 429 carries Retry-After");
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["code"], "rate_limited");
+            }
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert!(limited >= 30, "at most the burst is admitted, got {limited} 429s");
+    assert!(
+        store.lock().unwrap().pairing_lookups() <= 20,
+        "refused attempts must not read the store"
+    );
+
+    // Real time: the limiter uses std::time::Instant.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let res = router(r.state.clone())
+        .oneshot(pair_request(&code.token))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("token").and_then(|t| t.as_str()).is_some());
+}
+
 #[tokio::test]
 async fn device_pair_reply_reports_unapproved_and_policy_summary() {
     use thegn_core::device_policy::DevicePolicy;

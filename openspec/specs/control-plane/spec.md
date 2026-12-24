@@ -429,6 +429,13 @@ and unavailable pairing data SHALL remain unknown and make the overall posture
 incomplete unless a known finding already determines the result. An absent
 state database SHALL report an empty pairing set.
 
+#### Scenario: Pairing redeem flood is admission-limited
+
+- **WHEN** unauthenticated `POST /v1/pair` requests exceed 10 per second
+  (burst 20) or 2 concurrent redeems on one listener state
+- **THEN** the excess requests get `429 rate_limited` with `Retry-After` and
+  do not read the control store
+
 #### Scenario: Headless Sprites credentials are implicit
 
 - **WHEN** doctor inspects a Sprites provider env whose `model_credentials` was

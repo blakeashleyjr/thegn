@@ -117,6 +117,66 @@ struct EventStreamCounts {
     active: AtomicUsize,
     rejected: AtomicUsize,
     host_policy: Option<HostPolicy>,
+    pair: PairLimiter,
+}
+
+/// Unauthenticated `/v1/pair` admission (THE-4122): refill rate, burst, and
+/// concurrent redeems that may hold the control store at once.
+const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
+const PAIR_REDEEM_BURST: f64 = 20.0;
+const PAIR_REDEEM_CONCURRENCY: usize = 2;
+
+struct PairBucket {
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+/// Token bucket plus a concurrency semaphore guarding the pairing redeem.
+struct PairLimiter {
+    bucket: Mutex<PairBucket>,
+    inflight: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PairLimiter {
+    fn default() -> Self {
+        Self {
+            bucket: Mutex::new(PairBucket {
+                tokens: PAIR_REDEEM_BURST,
+                last: std::time::Instant::now(),
+            }),
+            inflight: Arc::new(tokio::sync::Semaphore::new(PAIR_REDEEM_CONCURRENCY)),
+        }
+    }
+}
+
+impl PairLimiter {
+    /// Refill for the time since `last`, then take one token. Pure in `now`
+    /// so tests need not sleep.
+    fn take_token_at(&self, now: std::time::Instant) -> bool {
+        let mut b = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+        b.tokens = (b.tokens + elapsed * PAIR_REDEEMS_PER_SEC).min(PAIR_REDEEM_BURST);
+        if now > b.last {
+            b.last = now;
+        }
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// One admission: a concurrency permit first, then a token. A refused
+    /// token releases the permit. Never blocks or awaits.
+    fn try_admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = Arc::clone(&self.inflight).try_acquire_owned().ok()?;
+        self.take_token_at(std::time::Instant::now())
+            .then_some(permit)
+    }
 }
 
 impl EventStreamMetrics {
@@ -132,6 +192,12 @@ impl EventStreamMetrics {
     /// The Host policy this listener enforces, if any.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
         self.0.host_policy.as_ref()
+    }
+
+    /// Admission for one unauthenticated pairing redeem (THE-4122).
+    /// `None` means refuse with 429.
+    fn admit_pair_redeem(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.pair.try_admit()
     }
 
     pub fn active(&self) -> usize {
@@ -1644,6 +1710,7 @@ fn validate_pair_label(label: &str) -> Result<(), &'static str> {
 
 /// Unauthenticated by design: possession of the single-use pairing code is the
 /// credential. A wrong code neither reveals nor consumes anything.
+/// Admission-limited per listener by `PairLimiter`.
 pub(super) async fn pair(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1653,6 +1720,11 @@ pub(super) async fn pair(
     if let Err(message) = validate_pair_label(&body.label) {
         return bad_request(message);
     }
+    // Unauthenticated and store-bound: admit before the blocking pool or the
+    // store mutex so a flood cannot starve bearer auth (THE-4122).
+    let Some(permit) = state.event_streams.admit_pair_redeem() else {
+        return rate_limited_response("too many pairing attempts; retry shortly");
+    };
     // Store I/O (lookup, consume, mint) runs on the blocking pool: this route
     // is unauthenticated and must not tie up an async worker on SQLite.
     let store = Arc::clone(&state.store);
@@ -1673,6 +1745,7 @@ pub(super) async fn pair(
             now_ms(),
         );
         drop(store);
+        drop(permit);
         if let Ok(Some(m)) = &minted {
             api.publish_pairing(
                 &m.row.pairing_id,
@@ -6139,6 +6212,45 @@ mod tests {
         assert_eq!(metrics.rejected(), 1);
         drop(held);
         assert!(metrics.try_admit(&admitted).is_some());
+    }
+
+    #[test]
+    fn pair_limiter_allows_burst_then_refuses() {
+        let l = PairLimiter::default();
+        let t0 = l.bucket.lock().unwrap().last;
+        for _ in 0..20 {
+            assert!(l.take_token_at(t0));
+        }
+        assert!(!l.take_token_at(t0));
+    }
+
+    #[test]
+    fn pair_limiter_refills_at_rate() {
+        let l = PairLimiter::default();
+        let t0 = l.bucket.lock().unwrap().last;
+        for _ in 0..20 {
+            assert!(l.take_token_at(t0));
+        }
+        let t1 = t0 + std::time::Duration::from_millis(150);
+        assert!(l.take_token_at(t1));
+        assert!(!l.take_token_at(t1));
+        let t2 = t1 + std::time::Duration::from_secs(10);
+        let granted = (0..40).filter(|_| l.take_token_at(t2)).count();
+        assert_eq!(granted, 20, "refill is capped at the burst");
+    }
+
+    #[test]
+    fn pair_limiter_caps_concurrency() {
+        let l = PairLimiter::default();
+        let a = l.try_admit().expect("first permit");
+        let _b = l.try_admit().expect("second permit");
+        assert!(l.try_admit().is_none(), "third concurrent redeem refused");
+        assert!(
+            (l.bucket.lock().unwrap().tokens - 18.0).abs() < 0.5,
+            "a concurrency refusal must not spend a token"
+        );
+        drop(a);
+        assert!(l.try_admit().is_some());
     }
 
     #[test]
