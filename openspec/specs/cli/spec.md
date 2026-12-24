@@ -620,6 +620,15 @@ include raw provider text in the diagnostic.
   reports whether teardown succeeded or the session may still be running, and
   keeps raw daemon or database diagnostics out of the public message
 
+#### Scenario: A tracked open whose reply is lost leaves no unowned worker
+
+- **WHEN** the daemon binds a session to a tracked reservation and the client
+  loses the open's reply to a dropped connection or a timeout
+- **THEN** the command closes the reservation `failed` and kills the session
+  bound to it
+- **AND** if that kill fails, the refusal names the row and says the session may
+  still be running
+
 #### Scenario: A tracked wait closes its row at the observed exit
 
 - **WHEN** `thegn agent run --track <issue> --wait` observes its session exit

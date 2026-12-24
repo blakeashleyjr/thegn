@@ -102,7 +102,9 @@ fields; finished rows use `final_state` instead of `state`.
 | `thegn session record <id>`                     | record its output to a `.cast` file; `--stop` finalizes, `--status` reports                         |
 
 `session open` prints an id only for a session the daemon holds: it confirms
-the id against the session list first (one extra round trip). A stage-launch
+the id against the session list first (one extra round trip, retried briefly if
+the connection drops). If the list stays unreadable, a plain open names the
+session it started, which may still be running. A stage-launch
 replay whose session the daemon no longer knows is refused as a conflict rather
 than answered with the stale id. `session attach` exits non-zero when the
 session vanished; it exits zero only after seeing the session exit, or when the
@@ -319,7 +321,8 @@ to another session, only the new session is torn down and its own reservation
 is failed; a concurrent verdict or competing session binding is preserved.
 The refusal names the dispatch row, the validated new session id, and whether
 teardown succeeded; if teardown failed, it says the session may still be
-running and which row to inspect. A headless worker that exits before
+running and which row to inspect. If the daemon's reply to the open is lost, the
+row is closed `failed` and any session already bound to it is stopped. A headless worker that exits before
 publication completes can outpace the daemon's bounded exit lookup; the row is
 then left for reconciliation. `--track` cannot be combined with `--issue` or
 `--resume-work`; `--stage` may still layer launch settings onto the plain open.

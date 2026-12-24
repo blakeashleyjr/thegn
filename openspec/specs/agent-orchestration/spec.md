@@ -291,7 +291,8 @@ instead of treating it as unbounded.
 Every pipeline helper that creates a new worker, including a finisher created
 by `session open --resume-work`, MUST use the same atomic admission policy. A
 spawning or running source with no exit stamp MUST NOT be resumed because its
-worker may still be live. An eligible queued, parked, or positively exited
+worker may still be live; the same holds for a queued source that already names
+a session. An eligible queued, parked, or positively exited
 source SHALL be deliberately reconciled before its finisher competes for the
 freed slot. Reconciliation and admission MUST commit together: a duplicate or
 capacity refusal rolls the source back unchanged, and a concurrent supervisor
@@ -337,8 +338,8 @@ output MUST NOT be replayed into the finisher prompt.
 
 #### Scenario: Resume cannot duplicate a possibly-live worker
 
-- **WHEN** a supervisor asks to resume a spawning or running row whose worker
-  has no recorded exit
+- **WHEN** a supervisor asks to resume a spawning or running row, or a queued
+  row with a bound session, whose worker has no recorded exit
 - **THEN** the finisher is refused without creating a row or a session
 
 #### Scenario: A source relaunched after the resume preflight is preserved

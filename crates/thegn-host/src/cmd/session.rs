@@ -1467,6 +1467,61 @@ async fn publish_tracked_open(
     Err(diagnostic.context(crate::PublicRefusal(public)))
 }
 
+/// Close the reservation of a tracked open that returned an error. The error
+/// does not prove that nothing started: the daemon binds the session to the row
+/// before it answers, so a reply lost to a dropped connection or a timeout
+/// leaves a live worker. Stop the session bound to the row, or a retry (which
+/// the now-failed row no longer blocks) would run a second worker beside it.
+/// The row is closed first, so the session is read after any bind that won.
+async fn reconcile_failed_tracked_open(
+    db: &Db,
+    client: &ControlClient,
+    row_id: i64,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if let Err(cleanup) = crate::cmd::session_track::fail_reservation(
+        db,
+        row_id,
+        "tracked session open did not complete",
+    ) {
+        return error.context(format!(
+            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
+        ));
+    }
+    let session = match db.get_dispatch(row_id) {
+        Ok(row) => row
+            .and_then(|row| row.session_id)
+            .filter(|session| !session.is_empty()),
+        Err(read) => {
+            return error.context(format!(
+                "dispatch {row_id} was closed failed, but its session could not be read: {read:#}"
+            ));
+        }
+    };
+    let Some(session) = session else {
+        return error;
+    };
+    match client.kill(&session).await {
+        Ok(()) => {
+            let context =
+                format!("dispatch {row_id} open failed ({error}); its bound session was stopped");
+            error.context(context)
+        }
+        Err(kill) => {
+            tracing::warn!(
+                row_id,
+                session = %session,
+                error = %format!("{kill:#}"),
+                "tracked open failed and teardown of its bound session failed; \
+                 the worker may still be running under a failed row"
+            );
+            // The refusal is the message; the open error stays in the chain.
+            let refusal = stage_open_teardown_failed_refusal(row_id, &session).to_string();
+            error.context(crate::PublicRefusal(refusal))
+        }
+    }
+}
+
 /// Fail a tracked reservation only while it is still ours: an unbound run or
 /// the exact run that bound this open's session id. A competing binding or a
 /// concurrent verdict is left untouched.
@@ -1639,21 +1694,12 @@ pub(crate) async fn open_plain(
     let info = match client.open(&spec).await {
         Ok(info) => info,
         Err(error) => {
-            if let Some((db, row_id)) = &tracked {
-                match crate::cmd::session_track::fail_reservation(
-                    db,
-                    *row_id,
-                    "daemon refused to open the reserved tracked session",
-                ) {
-                    Ok(()) => return Err(error),
-                    Err(cleanup) => {
-                        return Err(error.context(format!(
-                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
-                        )));
-                    }
+            return Err(match &tracked {
+                Some((db, row_id)) => {
+                    reconcile_failed_tracked_open(db, client, *row_id, error).await
                 }
-            }
-            return Err(error);
+                None => error,
+            });
         }
     };
     if let Some((db, row_id)) = &tracked {
@@ -1662,7 +1708,10 @@ pub(crate) async fn open_plain(
     // Preserve the daemon's returned identity before consulting its roster.
     // Native opens can briefly be absent from that snapshot; for tracked runs
     // the durable dispatch row prevents a retry from opening duplicate work.
-    confirm_opened(client, &info.id).await?;
+    let sessions = roster_after_open(client)
+        .await
+        .map_err(|error| unconfirmed_open_error(error, &info.id))?;
+    ensure_listed(&sessions, &info.id)?;
     Ok((info, tracked.map(|(_, row_id)| row_id)))
 }
 
@@ -2941,6 +2990,19 @@ fn resume_row_checks(row_id: i64, row: Option<&thegn_core::issue::AgentDispatch>
             row.status.as_str()
         );
     }
+    // The daemon binds the session while the row is still `queued`; the opener
+    // moves it to `running` afterwards. An opener that died in between leaves
+    // a live worker on a `queued` row.
+    if row.status == AgentDispatchStatus::Queued
+        && row.session_id.as_deref().is_some_and(|s| !s.is_empty())
+        && row.exit_code.is_none()
+        && row.exited_at_ms.is_none()
+    {
+        anyhow::bail!(
+            "dispatch {row_id} is queued with a bound session and no exit stamp — its worker may \
+             still be live; wait for its exit or close it deliberately before --resume-work"
+        );
+    }
     if row.status == AgentDispatchStatus::Unknown {
         anyhow::bail!(
             "dispatch {row_id} has an unknown status — reconcile the roster row before --resume-work"
@@ -3097,9 +3159,9 @@ fn git_text(worktree: &Path, args: &[&str]) -> Result<String> {
 
 /// The `--resume-work` composition (THE-86): turn an eligible failed, parked,
 /// queued, or positively exited pipeline row into a fresh finisher dispatch.
-/// An unstamped `spawning`/`running` row is refused because its worker may
-/// still be live. An exit-0 row with no committed artifact remains eligible:
-/// that is precisely the "session exit ≠ done" failure the done gate catches.
+/// An unstamped `spawning`/`running` row, or a `queued` row that already names
+/// a session, is refused because its worker may still be live. An exit-0 row
+/// with no committed artifact remains eligible: that is precisely the "session exit ≠ done" failure the done gate catches.
 /// A row the Lead already closed (`done` / `merged` / `abandoned`) is refused
 /// because a finished or retired verdict is not a resume point
 /// (`resume_row_checks`).
@@ -3433,15 +3495,62 @@ impl std::fmt::Display for SessionRequestError {
 
 impl std::error::Error for SessionRequestError {}
 
+/// Attempts at the roster read that confirms an open, and the pause between
+/// them.
+const CONFIRM_ATTEMPTS: u32 = 3;
+const CONFIRM_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The session list read that confirms a just-opened session. The session is
+/// already running here, so a lost read is retried: giving up on the first one
+/// would stop a healthy stage worker, or orphan a plain one whose id the caller
+/// never learns. A daemon that answers with a refusal is not retried.
+async fn roster_after_open(client: &ControlClient) -> Result<Vec<thegn_svc::control::SessionInfo>> {
+    let mut attempt = 1;
+    loop {
+        match client.sessions().await {
+            Err(error)
+                if attempt < CONFIRM_ATTEMPTS
+                    && crate::daemon::stage_launch::open_error_is_ambiguous(&error) =>
+            {
+                tracing::debug!(
+                    attempt,
+                    error = %format!("{error:#}"),
+                    "session confirmation read failed; retrying"
+                );
+                attempt += 1;
+                tokio::time::sleep(CONFIRM_RETRY_DELAY).await;
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Refuse an id the daemon does not list (live or tombstone).
-async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
-    if client.sessions().await?.iter().any(|info| info.id == id) {
+fn ensure_listed(sessions: &[thegn_svc::control::SessionInfo], id: &str) -> Result<()> {
+    if sessions.iter().any(|info| info.id == id) {
         return Ok(());
     }
     anyhow::bail!(
         "the daemon returned session {} but does not list it; nothing to attach to (run `thegn session list`)",
         display_cell(id)
     )
+}
+
+async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
+    ensure_listed(&roster_after_open(client).await?, id)
+}
+
+/// A plain open that could not be confirmed leaves its session running, so the
+/// error names that session instead of losing the only copy of its id.
+fn unconfirmed_open_error(error: anyhow::Error, id: &str) -> anyhow::Error {
+    let who = match safe_daemon_session_name(id) {
+        Some(session) => format!("session {session}"),
+        None => "the new session".to_string(),
+    };
+    error.context(crate::PublicRefusal(format!(
+        "{who} was opened, but the daemon's session list could not be read to confirm it; \
+         it may still be running (run `thegn session list`)"
+    )))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4526,6 +4635,27 @@ mod resume_work_tests {
             let msg = resume_row_checks(7, Some(&r)).unwrap_err().to_string();
             assert!(msg.contains("may still be live"), "{msg}");
             assert!(msg.contains("no exit stamp"), "{msg}");
+        }
+    }
+
+    /// The daemon binds a session while the row is still `queued`. If the
+    /// opener dies before publishing, the row names a live worker.
+    #[test]
+    fn a_queued_row_with_an_unexited_bound_session_cannot_spawn_a_second_worker() {
+        let mut r = row(Some("code"));
+        r.status = AgentDispatchStatus::Queued;
+        r.session_id = Some("s-live".into());
+        let msg = resume_row_checks(7, Some(&r)).unwrap_err().to_string();
+        assert!(msg.contains("may still be live"), "{msg}");
+
+        r.exited_at_ms = Some(123);
+        assert_eq!(resume_row_checks(7, Some(&r)).unwrap(), "code");
+
+        // Never bound: the opener died before the daemon started anything.
+        r.exited_at_ms = None;
+        for unbound in [None, Some(String::new())] {
+            r.session_id = unbound;
+            assert_eq!(resume_row_checks(7, Some(&r)).unwrap(), "code");
         }
     }
 
@@ -6561,6 +6691,202 @@ mod hunt2_host_36_tests {
     }
 }
 
+#[cfg(test)]
+mod hunt3_host_36_tests {
+    use super::{PlainOpen, confirm_opened, open_plain};
+    use thegn_core::config::Config;
+    use thegn_core::db::Db;
+    use thegn_core::issue::AgentDispatchStatus;
+    use thegn_core::store::NotificationStore as _;
+    use thegn_svc::control::SessionInfo;
+    use thegn_svc::control::client::{ControlAddr, ControlClient};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// Close the connection without answering.
+        Drop,
+        /// Bind `s-bound` to the only dispatch row, then close unanswered: the
+        /// open worked and its reply was lost.
+        BindThenDrop,
+        Answer(&'static str, &'static str),
+    }
+
+    async fn listener_client() -> (tokio::net::TcpListener, ControlClient) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "test-token".into(),
+        });
+        (listener, client)
+    }
+
+    /// Serve one connection per reply, returning each request line. Stops early
+    /// when the client makes no further request.
+    async fn serve(listener: tokio::net::TcpListener, replies: Vec<Reply>) -> Vec<String> {
+        let mut lines = Vec::new();
+        for reply in replies {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept()).await;
+            let Ok(Ok((mut stream, _))) = accepted else {
+                break;
+            };
+            // Read the whole request: closing with unread bytes would reset
+            // the connection under a reply that was sent.
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before sending its request");
+                request.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&request);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+                if body.len() >= length {
+                    break;
+                }
+            }
+            lines.push(
+                String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            match reply {
+                Reply::Drop => {}
+                Reply::BindThenDrop => {
+                    let db = Db::open().unwrap();
+                    let row = db.list_dispatches().unwrap()[0].id;
+                    assert!(db.bind_dispatch_session(row, "s-bound").unwrap());
+                }
+                Reply::Answer(status, body) => {
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        }
+        lines
+    }
+
+    fn plain(worktree: &std::path::Path, track: Option<&'static str>) -> PlainOpen<'static> {
+        PlainOpen {
+            agent: Some("claude".into()),
+            backend: None,
+            stage: None,
+            worktree: Some(worktree.to_string_lossy().into_owned()),
+            prompt: "do the work".into(),
+            headless: true,
+            bind: false,
+            adopt: false,
+            track,
+            supersede: false,
+            permissions: Vec::new(),
+            widen_permissions: false,
+        }
+    }
+
+    fn session_json(id: &str) -> &'static str {
+        let info = SessionInfo {
+            id: id.into(),
+            ..Default::default()
+        };
+        Box::leak(serde_json::to_string(&info).unwrap().into_boxed_str())
+    }
+
+    async fn lost_open_reply(kill_status: &'static str) -> (String, Vec<String>) {
+        let _state = crate::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let (listener, client) = listener_client().await;
+        let server = tokio::spawn(serve(
+            listener,
+            vec![Reply::BindThenDrop, Reply::Answer(kill_status, "{}")],
+        ));
+
+        let error = open_plain(
+            &Config::default(),
+            &client,
+            plain(temp.path(), Some("linear:THE-91")),
+        )
+        .await
+        .expect_err("the open reply was lost");
+
+        let db = Db::open().unwrap();
+        assert_eq!(
+            db.list_dispatches().unwrap()[0].status,
+            AgentDispatchStatus::Failed
+        );
+        (crate::user_error_message(&error), server.await.unwrap())
+    }
+
+    /// The daemon bound the session and the connection then dropped. The row
+    /// is closed, so nothing else would ever stop that worker.
+    #[tokio::test]
+    async fn tracked_open_with_a_lost_reply_stops_the_bound_session() {
+        let (_, lines) = lost_open_reply("200 OK").await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("POST /v1/sessions "), "{lines:?}");
+        assert!(
+            lines[1].starts_with("DELETE /v1/sessions/s-bound "),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tracked_open_with_a_lost_reply_reports_a_failed_teardown() {
+        let (message, _) = lost_open_reply("500 Internal Server Error").await;
+        assert!(message.contains("s-bound"), "{message}");
+        assert!(message.contains("may still be running"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn confirming_an_open_survives_one_dropped_roster_read() {
+        let (listener, client) = listener_client().await;
+        let roster: &'static str = Box::leak(format!("[{}]", session_json("s-1")).into_boxed_str());
+        let server = tokio::spawn(serve(
+            listener,
+            vec![Reply::Drop, Reply::Answer("200 OK", roster)],
+        ));
+
+        confirm_opened(&client, "s-1")
+            .await
+            .expect("the second read lists the session");
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_plain_open_names_its_running_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (listener, client) = listener_client().await;
+        let mut replies = vec![Reply::Answer("200 OK", session_json("s-plain"))];
+        replies.extend([Reply::Drop; super::CONFIRM_ATTEMPTS as usize]);
+        let server = tokio::spawn(serve(listener, replies));
+
+        let error = open_plain(&Config::default(), &client, plain(temp.path(), None))
+            .await
+            .expect_err("the session list never answers");
+
+        let message = crate::user_error_message(&error);
+        assert!(message.contains("session s-plain"), "{message}");
+        assert!(message.contains("may still be running"), "{message}");
+        let lines = server.await.unwrap();
+        assert!(
+            !lines.iter().any(|line| line.starts_with("DELETE ")),
+            "an unconfirmed plain session is not stopped: {lines:?}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod perf_host_36_tests {
