@@ -6,11 +6,14 @@
 //! confirm what a given terminal gets without launching the compositor.
 
 use anyhow::Result;
+use clap::Subcommand;
+use std::path::PathBuf;
 use thegn_core::capabilities::{Capabilities, IsolationClass};
 use thegn_core::config::{
     Config, EnvProviderKind, FileAccess, IsolationFloor, SandboxBackend, SandboxGitMode,
     SandboxProfile,
 };
+
 use thegn_core::db::Db;
 use thegn_core::hooks::HookEvent;
 use thegn_core::managed_tool::{ManagedTool, Resolution};
@@ -24,6 +27,17 @@ use thegn_core::termcaps::{ColorDepth, TermCaps, TermEnv, UnicodeLevel};
 use thegn_svc::worker::doctor::DoctorRow;
 
 use super::config_health::ConfigHealth;
+
+/// Sub-verbs of `thegn doctor`. `bundle` lives here (not under `thegn debug`).
+#[derive(Subcommand, Clone)]
+pub enum Action {
+    /// Write a redacted debug support bundle (doctor JSON, redacted config,
+    /// bounded log tails, crash reports) as one tar.gz, printing a manifest.
+    Bundle {
+        #[command(flatten)]
+        args: crate::cmd::bundle::BundleArgs,
+    },
+}
 
 fn color_str(d: ColorDepth) -> &'static str {
     match d {
@@ -5226,6 +5240,91 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
 #[expect(
     clippy::too_many_arguments,
     reason = "the doctor CLI entry mirrors its flags; one caller"
+)]
+pub fn run_cli(
+    cfg: &Config,
+    json: bool,
+    strict: bool,
+    fix: bool,
+    fix_terminal: bool,
+    full: bool,
+    action: Option<Action>,
+    config_path: PathBuf,
+    repo_context: Option<PathBuf>,
+    cli_overrides: &[String],
+) -> Result<()> {
+    validate_cli_options(fix, fix_terminal, json, action.is_some())?;
+    match action {
+        Some(Action::Bundle { args }) => {
+            crate::cmd::bundle::run(cfg, args, config_path, repo_context)
+        }
+        None => run(
+            cfg,
+            json,
+            strict,
+            fix,
+            fix_terminal,
+            full,
+            config_path,
+            repo_context,
+            cli_overrides,
+        ),
+    }
+}
+
+fn validate_cli_options(
+    fix: bool,
+    fix_terminal: bool,
+    json: bool,
+    has_action: bool,
+) -> Result<()> {
+    if (fix || fix_terminal) && has_action {
+        anyhow::bail!("doctor fix options cannot be combined with a subcommand");
+    }
+    if fix && fix_terminal {
+        anyhow::bail!("--fix and --fix-terminal cannot be combined");
+    }
+    if fix_terminal && json {
+        anyhow::bail!("--fix-terminal cannot be combined with --json");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod run_cli_tests {
+    use super::validate_cli_options;
+
+    #[test]
+    fn fix_options_with_a_subcommand_are_refused() {
+        let error = validate_cli_options(true, false, false, true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "doctor fix options cannot be combined with a subcommand"
+        );
+    }
+
+    #[test]
+    fn fix_and_fix_terminal_are_refused_together() {
+        let error = validate_cli_options(true, true, false, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--fix and --fix-terminal cannot be combined"
+        );
+    }
+
+    #[test]
+    fn fix_terminal_with_json_is_refused() {
+        let error = validate_cli_options(false, true, true, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--fix-terminal cannot be combined with --json"
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the doctor report entry mirrors its flags; one caller"
 )]
 pub fn run(
     cfg: &Config,
