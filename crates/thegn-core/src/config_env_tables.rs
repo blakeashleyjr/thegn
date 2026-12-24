@@ -442,6 +442,14 @@ pub struct EnvProviderConfig {
     /// no ceiling.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub max_lifetime_secs: u64,
+    /// Sprites and Vercel job runners: this env's override of `[jobs]
+    /// attempt_deadline_secs` (floor 60). `0` ⇒ inherit.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub job_attempt_deadline_secs: u64,
+    /// Sprites and Vercel job runners: this env's override of `[jobs]
+    /// transfer_budget_secs` (floor 30). `0` ⇒ inherit.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub job_transfer_budget_secs: u64,
     /// Hibernation (snapshot-then-destroy on idle) for this env's claimed
     /// sandboxes: `auto` (default — on for commodity VPS, off for
     /// scale-to-zero providers), `on`, or `off`. See `[lifecycle]`
@@ -552,6 +560,8 @@ impl EnvProviderConfig {
             && self.max_instances == 0
             && self.max_active == 0
             && self.max_lifetime_secs == 0
+            && self.job_attempt_deadline_secs == 0
+            && self.job_transfer_budget_secs == 0
             && self.hibernate == HibernateMode::Auto
             && self.hibernate_idle_secs == 0
             && self.team_id.is_empty()
