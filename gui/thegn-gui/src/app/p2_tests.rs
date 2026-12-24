@@ -102,7 +102,7 @@ fn session_action(fx: &[Effect]) -> Option<SessionActionCall> {
             i.id.clone(),
             i.session.clone(),
             i.worktree.clone(),
-            i.args.clone(),
+            i.args.to_value(),
             i.req,
         )),
         _ => None,

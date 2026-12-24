@@ -7247,7 +7247,7 @@ impl ControlApi for DaemonService {
             }
             // Cheap, DB-free validation first, so a bad request never pays for
             // (or is slowed by) the git resolution below.
-            let action = req.action()?;
+            let action = FolderAction::of(&req)?;
             let folder = match action {
                 FolderAction::Assign(name) => {
                     Some(wt::validate_folder_name(name).map_err(map_folder_assign_error)?)
@@ -12135,7 +12135,7 @@ esac
         use std::os::unix::fs::PermissionsExt;
 
         let state = crate::testenv::IsolatedState::new();
-        let secret_dir = state.state_home().join("thegn/sandbox-env");
+        let secret_dir = state.state_home().join("thegn/run/sandbox-env");
         std::fs::create_dir_all(&secret_dir).expect("create secret directory");
         std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
             .expect("restrict secret directory");

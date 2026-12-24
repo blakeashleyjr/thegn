@@ -345,9 +345,11 @@ every spawn it asks for while paused is refused.
 restarted. The Lead can pause, but it cannot halt sessions or resume: both
 are operator-only (admin scope, never over MCP).
 
-`thegn lead status [--json]` prints the flag, budget usage, pending approvals
-and live automation lanes. It reads the database directly, so it still answers
-with the daemon down (pending approvals then show as unavailable).
+`thegn lead status [--json]` prints Lead status, the flag, budget usage,
+pending approvals and live automation lanes. Lead status comes from the daemon
+view topic; unfinished headless turns are shown as working for the configured
+automation action timeout plus 60 seconds. The other automation sections
+continue to answer with the daemon down.
 The `thegn lead` operator commands are available on the dev channel; stable
 installs refuse them with guidance to use a dev build.
 

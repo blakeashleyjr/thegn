@@ -5,6 +5,7 @@ crates/thegn-proto/src/control_dto.rs::BindingSetReq
 crates/thegn-proto/src/control_dto.rs::BindingsQuery
 crates/thegn-proto/src/control_dto.rs::CiTriggerReq
 crates/thegn-proto/src/control_dto.rs::ConnectionActionReq
+crates/thegn-proto/src/control_dto.rs::FolderAssignReq
 crates/thegn-proto/src/control_dto.rs::ForwardAddReq
 crates/thegn-proto/src/control_dto.rs::ForwardRemoveReq
 crates/thegn-proto/src/control_dto.rs::GitDiffQuery
@@ -15,6 +16,7 @@ crates/thegn-proto/src/control_dto.rs::GitStageLinesReq
 crates/thegn-proto/src/control_dto.rs::GitSyncReq
 crates/thegn-proto/src/control_dto.rs::GitUnstageReq
 crates/thegn-proto/src/control_dto.rs::InfoQuery
+crates/thegn-proto/src/control_dto.rs::IssuesQuery
 crates/thegn-proto/src/control_dto.rs::LaunchOpenReq
 crates/thegn-proto/src/control_dto.rs::NotifyMarkAllReadReq
 crates/thegn-proto/src/control_dto.rs::NotifyMarkReadReq
@@ -22,10 +24,13 @@ crates/thegn-proto/src/control_dto.rs::PlacementInspectQuery
 crates/thegn-proto/src/control_dto.rs::PoolTargetReq
 crates/thegn-proto/src/control_dto.rs::PrQueueAddReq
 crates/thegn-proto/src/control_dto.rs::PrQueueRefreshReq
+crates/thegn-proto/src/control_dto.rs::SandboxProfileQuery
 crates/thegn-proto/src/control_dto.rs::SearchQueryReq
 crates/thegn-proto/src/control_dto.rs::SearchReplaceReq
 crates/thegn-proto/src/control_dto.rs::ShareStartReq
+crates/thegn-proto/src/control_dto.rs::SessionSearchQuery
 crates/thegn-proto/src/control_dto.rs::ShareStopReq
+crates/thegn-proto/src/control_dto.rs::ZoneListReq
 crates/thegn-proto/src/control_dto.rs::SidebarReorderReq
 crates/thegn-proto/src/control_dto.rs::WorkspaceAddReq
 crates/thegn-proto/src/control_dto.rs::WorkspaceRemoveReq
