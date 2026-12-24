@@ -44,6 +44,8 @@ use super::{
     ForkSpec, LaunchOpenReq, LayoutDelta, LayoutUpdate, OpenSpec, PlacementInspectQuery,
     PreviewFetchRequest, RecordSpec, SessionModel, SplitDir, WaitCondition,
 };
+// Declared in `thegn-proto` so clients build the same requests; still named here.
+pub use super::{CommitBody, IssuesQuery, MergeBody, PrQueueQuery, StageBody, WorktreeQuery};
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
 fn audit_resource(target: &str) -> &str {
@@ -115,6 +117,66 @@ struct EventStreamCounts {
     active: AtomicUsize,
     rejected: AtomicUsize,
     host_policy: Option<HostPolicy>,
+    pair: PairLimiter,
+}
+
+/// Unauthenticated `/v1/pair` admission (THE-4122): refill rate, burst, and
+/// concurrent redeems that may hold the control store at once.
+const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
+const PAIR_REDEEM_BURST: f64 = 20.0;
+const PAIR_REDEEM_CONCURRENCY: usize = 2;
+
+struct PairBucket {
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+/// Token bucket plus a concurrency semaphore guarding the pairing redeem.
+struct PairLimiter {
+    bucket: Mutex<PairBucket>,
+    inflight: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PairLimiter {
+    fn default() -> Self {
+        Self {
+            bucket: Mutex::new(PairBucket {
+                tokens: PAIR_REDEEM_BURST,
+                last: std::time::Instant::now(),
+            }),
+            inflight: Arc::new(tokio::sync::Semaphore::new(PAIR_REDEEM_CONCURRENCY)),
+        }
+    }
+}
+
+impl PairLimiter {
+    /// Refill for the time since `last`, then take one token. Pure in `now`
+    /// so tests need not sleep.
+    fn take_token_at(&self, now: std::time::Instant) -> bool {
+        let mut b = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+        b.tokens = (b.tokens + elapsed * PAIR_REDEEMS_PER_SEC).min(PAIR_REDEEM_BURST);
+        if now > b.last {
+            b.last = now;
+        }
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// One admission: a concurrency permit first, then a token. A refused
+    /// token releases the permit. Never blocks or awaits.
+    fn try_admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = Arc::clone(&self.inflight).try_acquire_owned().ok()?;
+        self.take_token_at(std::time::Instant::now())
+            .then_some(permit)
+    }
 }
 
 impl EventStreamMetrics {
@@ -130,6 +192,12 @@ impl EventStreamMetrics {
     /// The Host policy this listener enforces, if any.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
         self.0.host_policy.as_ref()
+    }
+
+    /// Admission for one unauthenticated pairing redeem (THE-4122).
+    /// `None` means refuse with 429.
+    fn admit_pair_redeem(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.pair.try_admit()
     }
 
     pub fn active(&self) -> usize {
@@ -1642,6 +1710,7 @@ fn validate_pair_label(label: &str) -> Result<(), &'static str> {
 
 /// Unauthenticated by design: possession of the single-use pairing code is the
 /// credential. A wrong code neither reveals nor consumes anything.
+/// Admission-limited per listener by `PairLimiter`.
 pub(super) async fn pair(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1651,6 +1720,11 @@ pub(super) async fn pair(
     if let Err(message) = validate_pair_label(&body.label) {
         return bad_request(message);
     }
+    // Unauthenticated and store-bound: admit before the blocking pool or the
+    // store mutex so a flood cannot starve bearer auth (THE-4122).
+    let Some(permit) = state.event_streams.admit_pair_redeem() else {
+        return rate_limited_response("too many pairing attempts; retry shortly");
+    };
     // Store I/O (lookup, consume, mint) runs on the blocking pool: this route
     // is unauthenticated and must not tie up an async worker on SQLite.
     let store = Arc::clone(&state.store);
@@ -1671,6 +1745,7 @@ pub(super) async fn pair(
             now_ms(),
         );
         drop(store);
+        drop(permit);
         if let Ok(Some(m)) = &minted {
             api.publish_pairing(
                 &m.row.pairing_id,
@@ -2301,20 +2376,7 @@ fn device_visible_sessions(
         .collect()
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SessionSearchQuery {
-    pub query: String,
-    #[serde(default = "default_search_scope")]
-    pub scope: String,
-    #[serde(default)]
-    pub regex: bool,
-    pub worktree: Option<String>,
-}
-
-fn default_search_scope() -> String {
-    "workspace".to_string()
-}
+pub use thegn_core::control_dto::SessionSearchQuery;
 
 pub(super) async fn search_sessions(
     State(state): State<ControlState>,
@@ -3301,7 +3363,7 @@ pub(super) async fn assign_worktree_folder(
     if let Err(r) = authed_target(&state, &headers, Verb::FolderAssign, &body.0.worktree).await {
         return r;
     }
-    if let Err(e) = body.0.action() {
+    if let Err(e) = super::FolderAction::of(&body.0) {
         return e.into_response();
     }
     match state.api.folder_assign(body.0).await {
@@ -3697,41 +3759,6 @@ pub(super) async fn notify_mark_all_read(
 }
 
 // ── agent orchestration: issues (THE-57) ─────────────────────────────────────
-
-/// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
-/// filters a batch by, plus optional repo context. Statuses is a
-/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
-/// `open` for backlog, todo, and in-progress issues; `state` aliases `status`.
-/// Unknown query parameters and status names are rejected. `repo`, when
-/// present, applies that repository's `[issues]` overlay (a filesystem path on
-/// the daemon host).
-/// `team` selects a Linear team key or ID within the configured team pin;
-/// `label` accepts comma-separated Linear label names and matches any supplied
-/// name. Cursor continuation is currently unsupported by the daemon route.
-#[derive(Default, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct IssuesQuery {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    team: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-    /// Reserved continuation cursor; nonempty values are currently rejected.
-    #[serde(default)]
-    cursor: Option<String>,
-    /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
-    #[serde(default)]
-    repo: Option<String>,
-}
 
 /// Repo and account context, for `issues.get` / `update` / `comment` — they take no
 /// status/limit/project/query/cursor filters, so those must not even parse.
@@ -4184,11 +4211,6 @@ pub(super) async fn dispatch_note(
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct WorktreeQuery {
-    worktree: String,
-}
-
 pub(super) async fn git_status(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -4203,12 +4225,6 @@ pub(super) async fn git_status(
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct StageBody {
-    worktree: String,
-    paths: Vec<String>,
-}
-
 pub(super) async fn git_stage(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -4221,16 +4237,6 @@ pub(super) async fn git_stage(
         Ok(()) => axum::Json(json!({ "staged": body.paths.len() })).into_response(),
         Err(e) => e.into_response(),
     }
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct CommitBody {
-    worktree: String,
-    message: String,
-    /// Refuse (`failed_precondition`) unless the staged index is this tree, as
-    /// `panel:<wt>:git` reported it. Absent commits whatever is staged.
-    #[serde(default)]
-    expected_index_tree: Option<String>,
 }
 
 pub(super) async fn git_commit(
@@ -4256,12 +4262,6 @@ pub(super) async fn git_commit(
 }
 
 // ── merge queue ───────────────────────────────────────────────────────────────
-
-/// POST body for the merge add/clear verbs — scoped to one worktree's repo.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct MergeBody {
-    worktree: String,
-}
 
 pub(super) async fn merge_list(
     State(state): State<ControlState>,
@@ -4356,12 +4356,6 @@ pub(super) async fn pr_status(State(state): State<ControlState>, headers: Header
         Ok(rows) => axum::Json(json!({ "prs": rows })).into_response(),
         Err(e) => e.into_response(),
     }
-}
-
-/// `?repo=/absolute/repository/root` — read the persisted PR queue for one repo.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct PrQueueQuery {
-    repo: String,
 }
 
 pub(super) async fn pr_queue_list(
@@ -6218,6 +6212,45 @@ mod tests {
         assert_eq!(metrics.rejected(), 1);
         drop(held);
         assert!(metrics.try_admit(&admitted).is_some());
+    }
+
+    #[test]
+    fn pair_limiter_allows_burst_then_refuses() {
+        let l = PairLimiter::default();
+        let t0 = l.bucket.lock().unwrap().last;
+        for _ in 0..20 {
+            assert!(l.take_token_at(t0));
+        }
+        assert!(!l.take_token_at(t0));
+    }
+
+    #[test]
+    fn pair_limiter_refills_at_rate() {
+        let l = PairLimiter::default();
+        let t0 = l.bucket.lock().unwrap().last;
+        for _ in 0..20 {
+            assert!(l.take_token_at(t0));
+        }
+        let t1 = t0 + std::time::Duration::from_millis(150);
+        assert!(l.take_token_at(t1));
+        assert!(!l.take_token_at(t1));
+        let t2 = t1 + std::time::Duration::from_secs(10);
+        let granted = (0..40).filter(|_| l.take_token_at(t2)).count();
+        assert_eq!(granted, 20, "refill is capped at the burst");
+    }
+
+    #[test]
+    fn pair_limiter_caps_concurrency() {
+        let l = PairLimiter::default();
+        let a = l.try_admit().expect("first permit");
+        let _b = l.try_admit().expect("second permit");
+        assert!(l.try_admit().is_none(), "third concurrent redeem refused");
+        assert!(
+            (l.bucket.lock().unwrap().tokens - 18.0).abs() < 0.5,
+            "a concurrency refusal must not spend a token"
+        );
+        drop(a);
+        assert!(l.try_admit().is_some());
     }
 
     #[test]

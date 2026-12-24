@@ -443,7 +443,11 @@ The environment command family also includes `env list [--json]`, `show`,
 seconds. Worktree-scoped verbs accept the shared `--worktree <path>` selector.
 
 `env test <name>` checks a provider environment token. `env rm <name>` removes
-an environment definition. `env create <name> --provider <kind>` creates or
+an environment definition and forgets only the token thegn stored for it; shared
+and foreign credentials stay. It fails when no global `[env.<name>]` table
+exists, or, with a retry command, when the stored token may remain after the
+definition is gone or when surviving config could not be read to verify that no
+other reference remains (the token is then kept). `env create <name> --provider <kind>` creates or
 updates one; additional provider settings are available as flags. `env forward
 <port|local:remote>` forwards a port to localhost. `env clear [--worktree <path>]`
 clears a worktree selection, while `env clear --workspace [--yes]` clears the
@@ -754,6 +758,13 @@ For a direct IP invitation, use:
 thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
+
+`--out` creates a missing parent directory owner-only (0700) and never
+overwrites an existing file. When `THEGN_ADMIN_WRAPPER` is set, as in the server
+image, the startup banner prints the command through that wrapper with
+`read,write,git,exec` scopes, a 10-minute code and
+`--out /data/tmp/desktop.invite`. Remove a used or expired invitation file
+before running it again.
 
 To pair a phone by scanning, add `--qr`. The command prints a one-line
 warning and then the invitation as a terminal QR code; `--out` becomes

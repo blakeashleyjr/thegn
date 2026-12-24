@@ -15,6 +15,13 @@
   gid = "1000";
   runtimeDir = "/run/user/${uid}";
 
+  # mosh-server refuses to start without a UTF-8 native locale. Build only the
+  # locales the image needs: the full glibcLocales archive is far larger.
+  locales = pkgs.glibcLocales.override {
+    allLocales = false;
+    locales = ["C.UTF-8/UTF-8" "en_US.UTF-8/UTF-8"];
+  };
+
   bridgeAlias = pkgs.runCommand "thegn-server-bridge-alias" {} ''
     mkdir -p $out/bin
     ln -s ${thegnMusl}/bin/thegn $out/bin/thegn-musl
@@ -44,6 +51,10 @@
       pkgs.tini
       pkgs.su-exec
       pkgs.coreutils
+      pkgs.mosh
+      pkgs.ncurses
+      pkgs.procps
+      (pkgs.lib.getBin pkgs.sqlite)
     ];
     pathsToLink = ["/bin" "/share"];
   };
@@ -119,6 +130,10 @@ in
         "THEGN_ADMIN_WRAPPER=/bin/thegn-admin"
         "PATH=/bin:/usr/bin"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        "LANG=C.UTF-8"
+        "LOCALE_ARCHIVE=${locales}/lib/locale/locale-archive"
+        # ncurses has no `xterm-ghostty` entry, so Ghostty's own comes first.
+        "TERMINFO_DIRS=${pkgs.ghostty.terminfo}/share/terminfo:/share/terminfo"
       ];
       Labels = {
         "thegn.managed" = "true";
