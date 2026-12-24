@@ -18,6 +18,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{RowKey, RowKind, SidebarRow};
 
+/// The digit hint (1..=9) for each sidebar row: worktree rows numbered in order, repo rows
+/// numbered in order, everything else `None`. Matches `summon_worktree` / `summon_project`.
+pub fn summon_digits(rows: &[SidebarRow]) -> Vec<Option<u8>> {
+    let (mut worktree, mut repo) = (0usize, 0usize);
+    rows.iter()
+        .map(|row| match &row.key {
+            RowKey::Worktree(_) => {
+                worktree += 1;
+                (worktree <= 9).then_some(worktree as u8)
+            }
+            RowKey::Repo(_) => {
+                repo += 1;
+                (repo <= 9).then_some(repo as u8)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// How urgently a worktree wants the user, most urgent first (`Ord`): the
 /// TUI's attention tiers. Ascending order puts the most urgent first.
 #[derive(
@@ -521,6 +540,40 @@ mod tests {
             },
             depth: if folder.is_some() { 2 } else { 1 },
         }
+    }
+
+    #[test]
+    fn summon_digits_numbers_worktrees_and_repos() {
+        let rows = vec![
+            repo("/a"),
+            wt("/a", "x", "x", None),
+            wt("/a", "y", "y", None),
+            SidebarRow {
+                key: RowKey::Session("s".into()),
+                kind: RowKind::Session {
+                    id: "s".into(),
+                    label: "shell".into(),
+                    state: crate::model::SessionState::Live,
+                    worktree: None,
+                },
+                depth: 1,
+            },
+            repo("/b"),
+            wt("/b", "z", "z", None),
+        ];
+        assert_eq!(
+            summon_digits(&rows),
+            vec![Some(1), Some(1), Some(2), None, Some(2), Some(3)]
+        );
+    }
+
+    #[test]
+    fn summon_digits_stop_after_nine_worktrees() {
+        let mut rows = vec![repo("/a")];
+        rows.extend((1..=10).map(|n| wt("/a", &format!("wt-{n}"), "branch", None)));
+        let digits = summon_digits(&rows);
+        assert_eq!(digits[1..10], (1..=9).map(Some).collect::<Vec<_>>());
+        assert_eq!(digits[10], None);
     }
 
     fn folder(root: &str, name: &str, collapsed: bool) -> SidebarRow {

@@ -1631,7 +1631,12 @@ impl Host for RealHost {
 /// sees `[lead]` the way this process does, and the config source (`--config`,
 /// `--set`) so it reads the config setup wrote. Stable needs no channel (the
 /// setup's `preview = true` marker keeps `[lead]`), and nothing here forces dev.
-fn pane_argv_for(exe: &str, dev: bool, source: &ConfigArgs, verb: &[&str]) -> Vec<String> {
+pub(crate) fn pane_argv_for(
+    exe: &str,
+    dev: bool,
+    source: &ConfigArgs,
+    verb: &[&str],
+) -> Vec<String> {
     let mut argv = Vec::new();
     if dev {
         argv.push("env".to_string());

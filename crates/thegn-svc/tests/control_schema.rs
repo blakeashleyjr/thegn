@@ -37,9 +37,7 @@ use thegn_core::overview::{
     CalendarView, CiView, NotificationCounts, OverviewReply, OverviewRequest, QueueView,
     RosterView, WorktreeView,
 };
-use thegn_core::producer_status::{
-    InboxAccountStatus, ProducerKindStatus, ProducersStatusReply,
-};
+use thegn_core::producer_status::{InboxAccountStatus, ProducerKindStatus, ProducersStatusReply};
 use thegn_core::store::AutomationRunRow;
 use thegn_core::worker_api::{
     WorkerApproveReply, WorkerApproveRequest, WorkerApprovalView, WorkerCancelReply,
@@ -48,9 +46,9 @@ use thegn_core::worker_api::{
     WorkerStatusReply, WorkerTranscriptReply, WorkerTranscriptRequest, WorkerView, WorkerArtifactView,
 };
 use thegn_core::view::{
-    LeadMeterView, LeadStatusView, PanelView, PipelineRowView, PipelineView, SessionsView,
-    ShareViewItem, SharesView, StatusView,
-    ViewCommand, ViewReply, WorktreesView,
+    ContainerViewItem, ContainersView, LeadMeterView, LeadStatusView, PanelView, PipelineRowView,
+    PipelineView, SessionsView, ShareViewItem, SharesView, StatusView, ViewCommand, ViewReply,
+    WorktreesView,
 };
 use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
@@ -218,6 +216,8 @@ fn wire_schema() -> serde_json::Value {
         PipelineView,
         ShareViewItem,
         SharesView,
+        ContainerViewItem,
+        ContainersView,
         PluginCountersView,
         PluginSegmentView,
         PluginsView,

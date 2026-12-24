@@ -113,6 +113,8 @@ pub(super) struct FakeApi {
     refuse_attach: std::sync::atomic::AtomicBool,
     /// Frame senders of live view subscriptions.
     view_frames: Mutex<Vec<tokio::sync::mpsc::Sender<EventFrame>>>,
+    /// Answer `workers_call` with an empty reply instead of the trait's 501.
+    workers_ok: std::sync::atomic::AtomicBool,
     /// How long `worktree_create` takes (ms): lets a test drop the caller
     /// while the handler is still running.
     create_delay_ms: std::sync::atomic::AtomicU64,
@@ -226,6 +228,22 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn workers_call(
+        &self,
+        _verb: thegn_core::control::Verb,
+        _req: serde_json::Value,
+        _caller: Option<super::LeadCaller>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        let ok = self.workers_ok.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if ok {
+                Ok(serde_json::json!({}))
+            } else {
+                Err(super::ControlError::Unimplemented("workers"))
+            }
+        })
+    }
+
     fn approvals_list(
         &self,
         _req: serde_json::Value,
@@ -3189,6 +3207,76 @@ async fn device_snapshot_outside_allowlist_is_403() {
 }
 
 #[tokio::test]
+async fn device_snapshot_in_workspace_worktree_created_after_pairing_is_ok() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/repo/wt-new"), false);
+
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s1", "snapshot"]);
+}
+
+#[tokio::test]
+async fn device_snapshot_in_other_workspace_is_403() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/other", "/other/wt", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/other/wt"), false);
+
+    let response =
+        device_call_response(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.starts_with("device-policy: "));
+}
+
+#[tokio::test]
+async fn device_sessions_list_includes_workspace_worktree() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    *r.api.sessions.lock().unwrap() = vec![device_session("s1", Some("/repo/wt-new"))];
+
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["sessions"][0]["id"], "s1");
+}
+
+#[tokio::test]
 async fn device_unknown_session_and_forbidden_session_look_the_same() {
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
@@ -5811,6 +5899,7 @@ async fn device_me_includes_policy_summary() {
             .into_iter()
             .collect(),
         worktrees: vec!["/w/a/".into(), "/w/b".into()],
+        workspaces: Vec::new(),
         max_input_bytes: 1_500,
         input_agent_panes_only: false,
     };
@@ -5833,6 +5922,7 @@ async fn device_me_includes_policy_summary() {
         body["device"]["worktrees"],
         serde_json::json!(["/w/a/", "/w/b"])
     );
+    assert_eq!(body["device"]["workspaces"], serde_json::json!([]));
     assert_eq!(body["device"]["max_input_bytes"], policy.max_input_bytes);
     assert_eq!(
         body["device"]["input_agent_panes_only"],
@@ -5853,6 +5943,7 @@ async fn device_me_includes_policy_summary() {
             "kind",
             "max_input_bytes",
             "worktrees",
+            "workspaces",
         ]
     );
     assert!(body.get("expires_at").is_some());
@@ -5979,6 +6070,45 @@ async fn http_lead_request_reads_the_pairing_row_once() {
         store.lock().unwrap().auth_reads(),
         1,
         "a Lead HTTP request reads its pairing row once"
+    );
+}
+
+/// The event stream's liveness-tick slide waits for a held control store on
+/// the blocking pool, so other tasks on the executor keep running, and the
+/// slide is written before it returns.
+#[tokio::test(flavor = "current_thread")]
+async fn event_stream_lead_slide_waits_for_store_without_blocking_executor() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let mut ctx =
+        auth::verify(&*r.db.lock().unwrap(), &minted.token, now).expect("lead token verifies");
+    ctx.lead_confined = true;
+
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        super::http::slide_lead_on_recheck(&r.state.store, &ctx, 3_600).await;
+    })
+    .await;
+
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        row.expires_at.unwrap() > now + 20_000,
+        "the slide is written by the time it returns"
     );
 }
 
@@ -11176,6 +11306,137 @@ async fn lead_input_with_control_bytes_is_refused_audited_and_never_dispatched()
         assert_eq!(rec.get("resource").map(String::as_str), Some("w1"));
         assert!(rec.values().all(|v| !v.contains("secret")), "{rec:?}");
     }
+}
+
+/// THE-4058: a Lead `workers.spawn` leaves one log event with redacted
+/// arguments, read back as "opened worker <x>"; a call the daemon then fails is
+/// logged as failed with the reply's text, never as done.
+#[tokio::test]
+async fn a_lead_worker_spawn_is_logged_once_with_redacted_args() {
+    use super::lead_audit::captured;
+    let mut r = rig(false);
+    r.state.lead_listener = true;
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let body = serde_json::json!({
+        "env": "cloud", "worktree": "/w/feature", "prompt": "secret plan",
+    });
+    r.api
+        .workers_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = post_json(&r, "/v1/workers/spawn", &lead, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.label, LEAD_LABEL);
+    assert_eq!(event.outcome, "ok");
+    assert_eq!(event.refusal, None);
+    assert_eq!(
+        thegn_core::lead_events::describe(&event.capability, &event.resource, &event.outcome),
+        "opened worker feature"
+    );
+    let args = event.args.as_deref().unwrap();
+    assert!(
+        args.contains("sha256:") && !args.contains("secret plan"),
+        "{args}"
+    );
+
+    r.api
+        .workers_ok
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = post_json(&r, "/v1/workers/spawn", &lead, body).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].outcome, "error");
+    assert_eq!(events[0].refusal, Some(refusal_text(&reply)));
+}
+
+/// THE-4058: a refusal is logged with the text the Lead was given, and the
+/// reply still reaches it; successful reads and other callers leave no event.
+#[tokio::test]
+async fn lead_refusals_are_logged_with_their_text_and_other_callers_are_not() {
+    use super::lead_audit::captured;
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let raw = serde_json::json!({"argv": ["/bin/sh"], "rows": 24, "cols": 80});
+    let (status, reply) = post_json(&r, "/v1/sessions", &lead, raw.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].capability, "sessions.open");
+    assert_eq!(events[0].outcome, "lead_confined");
+    let refusal = events[0].refusal.as_deref().unwrap();
+    assert!(refusal.starts_with(thegn_core::lead_confine::REFUSAL_PREFIX));
+    assert_eq!(refusal, refusal_text(&reply));
+
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions", Some(&lead)).await,
+        StatusCode::OK
+    );
+    let write = token(&r, "read,write");
+    let (status, _) = post_json(&r, "/v1/sessions", &write, raw).await;
+    assert_eq!(status, StatusCode::OK);
+    let events = captured::take();
+    assert!(events.is_empty(), "{events:?}");
+}
+
+/// THE-4058: a keyed retry is answered from the store and adds no event, so
+/// the request path never becomes the resource ("opened agent in sessions").
+#[tokio::test]
+async fn a_keyed_lead_retry_is_logged_once_and_never_names_the_route() {
+    use super::lead_audit::captured;
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let key = "k".repeat(20);
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let (status, reply) =
+            post_input_keyed_path(&r, &lead, Some(&key), "/v1/sessions", agent_open_body()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        events.extend(captured::take());
+    }
+    assert_eq!(r.api.calls(), [format!("open_confined:{LEAD_LABEL}")]);
+    let described: Vec<_> = events
+        .iter()
+        .map(|event| {
+            thegn_core::lead_events::describe(&event.capability, &event.resource, &event.outcome)
+        })
+        .collect();
+    assert_eq!(described, ["opened agent in feature"]);
+}
+
+/// THE-4058: a keyed call refused for scope, before its handler runs, is
+/// logged with the reply's text and no resource.
+#[tokio::test]
+async fn a_keyed_lead_scope_refusal_is_logged_with_its_text() {
+    use super::lead_audit::captured;
+    let mut r = rig(false);
+    r.state.lead_listener = true;
+    let lead = token_with_label(&r, "read", LEAD_LABEL.to_string());
+    let key = "k".repeat(20);
+    for (path, body, capability) in [
+        ("/v1/sessions", agent_open_body(), "sessions.open"),
+        (
+            "/v1/actions/invoke",
+            serde_json::json!({"id": "mark-all-read"}),
+            "actions.invoke",
+        ),
+    ] {
+        let (status, reply) = post_input_keyed_path(&r, &lead, Some(&key), path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {reply}");
+        let events = captured::take();
+        assert_eq!(events.len(), 1, "{path}: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.capability, capability);
+        assert_eq!(event.outcome, "no_scope");
+        assert_eq!(event.resource, "");
+        assert!(!refusal_text(&reply).is_empty(), "{path}: {reply}");
+        assert_eq!(event.refusal, Some(refusal_text(&reply)));
+        let args = event.args.as_deref().unwrap();
+        assert!(!args.contains("review the diff"), "{args}");
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }
 
 /// Regression guard: a normal Write token's input (control bytes included)

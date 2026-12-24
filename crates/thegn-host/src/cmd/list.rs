@@ -17,6 +17,13 @@ fn is_managed(path: &str, branch: &str, cfg: &Config) -> bool {
         || branch.starts_with(&cfg.branch_prefix)
 }
 
+/// A worktree this instance made stays managed after its `worktrees_dir` or
+/// `branch_prefix` changes.
+pub(super) fn is_ours(root: &Path, path: &str) -> bool {
+    use thegn_core::worktree_owner::{Ownership, ownership};
+    ownership(root, Path::new(path)) == Ownership::Ours
+}
+
 fn age_label(created_at: i64) -> String {
     if created_at <= 0 {
         "?".to_string()
@@ -133,7 +140,7 @@ pub(crate) fn collect_with_db(cfg: &Config, db: &Db) -> Result<Vec<WorktreeView>
             let wt_branch = branch.as_deref().unwrap_or("");
             if !remote_registry_paths.contains(&wt_path)
                 && wt_path != repo_path.as_str()
-                && is_managed(&wt_path, wt_branch, cfg)
+                && (is_managed(&wt_path, wt_branch, cfg) || is_ours(Path::new(repo_path), &wt_path))
             {
                 out.push(view(
                     &wt_path,

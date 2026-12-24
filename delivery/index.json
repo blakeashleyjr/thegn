@@ -341,6 +341,18 @@
       "summary": "A capability-gated provider-neutral tracker model remains strategic greenfield work."
     },
     {
+      "change": "add-gui-predictive-echo",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4439",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Share the TUI predictive-echo model with the graphical client and render gated dimmed predictions for delayed remote echoes."
+    },
+    {
       "change": "add-host-as-resource",
       "lifecycle": "active",
       "disposition": "strategic-unstarted",
@@ -1985,6 +1997,18 @@
       "summary": "Return the bound device policy summary from /v1/me while leaving ordinary replies unchanged; remote verification remains open."
     },
     {
+      "change": "device-policy-workspaces",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4214",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Allow device policies to include registered worktrees by exact workspace root."
+    },
+    {
       "change": "device-session-target-fence",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2550,6 +2574,18 @@
         }
       ],
       "summary": "The native GUI Iroh transport supports caller-persisted peer identity and static stream classes; RT-5 session integration, timed-out upgrade and deadline regression coverage, and central verification remain pending. The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
+    },
+    {
+      "change": "gui-gpu-device-loss",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4424",
+          "project": "Host Lifecycle & Reliability"
+        }
+      ],
+      "summary": "Record wgpu errors without aborting and recover desktop rendering from device loss on the existing window."
     },
     {
       "change": "harden-git-control-pins",
@@ -3647,6 +3683,18 @@
       "summary": "Live health, restart/OOM classification and events for every remote sandbox."
     },
     {
+      "change": "remote-tui-system-tab",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-3749",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The containers topic and initial System locality labels are in place; ownership, truthful service projection, remote controls, and the remaining M2 service verbs and tests remain open."
+    },
+    {
       "change": "remote-worktree-command-snapshot",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3992,6 +4040,18 @@
         }
       ],
       "summary": "Idle background measurement lanes and a self-maintaining state database."
+    },
+    {
+      "change": "separate-worktree-ownership-per-instance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4036",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Separate per-instance worktree stores and ownership; creation rollback, effective store admission, foreign registration pruning, discovery and registry reconciliation still need reviewer-requested fixes and central regression evidence."
     },
     {
       "change": "serialize-validate-frp-configuration",
@@ -5004,6 +5064,18 @@
       ],
       "summary": "Deleting a worktree stops its pane programs before the folder goes, and refuses the main checkout and Git-locked worktrees up front.",
       "delivered_at": "2026-11-25"
+    },
+    {
+      "change": "lead-stable-preview-gate",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4043",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "One effective-config Lead predicate: stable with preview runs thegn lead, and the kill switch is never channel-gated."
     }
   ]
 }
