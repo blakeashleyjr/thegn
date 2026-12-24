@@ -17,27 +17,27 @@
 //! artifacts by its source path and rebuilds a file whose timestamp moved, so
 //! a fresh directory per job would rebuild (and keep) every workspace crate.
 
+use thegn_core::remote::{REMOTE_PATH_DIRS, REMOTE_PATH_PRELUDE};
+
 /// Where the builder's state lives, relative to its `$HOME` (also the prefix of
 /// the push URL, which git resolves relative to the login directory).
 pub const REMOTE_DIR: &str = ".thegn/jobs";
 
-/// The first lines of every script: the base directory, and a `PATH` that finds
-/// git and cargo in the usual places a non-interactive ssh shell misses
-/// (Homebrew, rustup, Nix).
+/// The first lines of every script: the base directory, followed by the shared
+/// remote PATH prelude for git and cargo.
 const PRELUDE: &str = r#"umask 077
 base="$HOME/.thegn/jobs"
-PATH="$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin"
-export PATH
 "#;
 
 /// The same search path as a snippet for `git push --receive-pack`.
-pub const RECEIVE_PACK: &str = "PATH=\"$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:\
-$HOME/.nix-profile/bin:/run/current-system/sw/bin\" git receive-pack";
+pub fn receive_pack() -> String {
+    format!("PATH=\"{REMOTE_PATH_DIRS}\" git receive-pack")
+}
 
 /// Create the bare repo (once) and the state directories. Arguments: project.
 pub fn prepare() -> String {
     format!(
-        r#"{PRELUDE}set -e
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}set -e
 repo="$base/repos/$1.git"
 mkdir -p "$base/repos" "$base/queue" "$base/runs/$1" "$base/target" "$base/work"
 chmod 700 "$HOME/.thegn" "$base" "$base/repos" "$base/queue" \
@@ -51,7 +51,7 @@ echo thegn-ssh-ready
 /// Join the FIFO queue. Arguments: queue entry name.
 pub fn enqueue() -> String {
     format!(
-        r#"{PRELUDE}mkdir -p "$base/queue" && : >"$base/queue/$1" && echo queued
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}mkdir -p "$base/queue" && : >"$base/queue/$1" && echo queued
 "#
     )
 }
@@ -62,7 +62,7 @@ pub fn enqueue() -> String {
 /// Arguments: queue entry name, capacity.
 pub fn admit() -> String {
     format!(
-        r#"{PRELUDE}q="$base/queue"
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}q="$base/queue"
 [ -e "$q/$1" ] || {{ echo LOST; exit 0; }}
 touch "$q/$1"
 find "$q" -type f -mmin +2 -exec rm -f {{}} + 2>/dev/null
@@ -81,7 +81,7 @@ exit 0
 /// Leave the queue without having started. Arguments: queue entry name.
 pub fn dequeue() -> String {
     format!(
-        r#"{PRELUDE}rm -f "$base/queue/$1"
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}rm -f "$base/queue/$1"
 echo dequeued
 "#
     )
@@ -101,7 +101,7 @@ echo dequeued
 /// the lock and the queue entry are released.
 pub fn launch() -> String {
     format!(
-        r#"{PRELUDE}fail() {{ echo "launch-failed: $1"; exit 125; }}
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}fail() {{ echo "launch-failed: $1"; exit 125; }}
 project=$1; job=$2; commit=$3; key=$4
 shift 4
 repo="$base/repos/$project.git"
@@ -186,7 +186,7 @@ echo "STARTED $pid"
 /// rotation, tail bytes returned.
 pub fn poll() -> String {
     format!(
-        r#"{PRELUDE}run="$base/runs/$1/$2"
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}run="$base/runs/$1/$2"
 [ -d "$run" ] || {{ echo "STATE missing"; exit 0; }}
 state=starting
 if [ -s "$run/exit" ]; then state=exited
@@ -225,7 +225,7 @@ exit 0
 /// Arguments: project, job id.
 pub fn kill() -> String {
     format!(
-        r#"{PRELUDE}run="$base/runs/$1/$2"
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}run="$base/runs/$1/$2"
 repo="$base/repos/$1.git"
 mkdir -p "$run"
 : >"$run/cancel"
@@ -293,7 +293,7 @@ exit 0
 /// run logs older than three days. Arguments: project, job id.
 pub fn clean() -> String {
     format!(
-        r#"{PRELUDE}repo="$base/repos/$1.git"
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}repo="$base/repos/$1.git"
 rm -f "$base/queue/$2"
 git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$2" 2>/dev/null
 for run in "$base/runs/$1"/*; do
@@ -313,7 +313,7 @@ exit 0
 /// `vm_stat` and `sysctl`. No arguments.
 pub fn gate() -> String {
     format!(
-        r#"{PRELUDE}if [ -r /proc/meminfo ]; then
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}if [ -r /proc/meminfo ]; then
     awk '/^MemAvailable:/ {{ print "FREE_RAM_KB " $2 }}' /proc/meminfo
 elif command -v vm_stat >/dev/null 2>&1; then
     vm_stat | awk '/page size of/ {{ ps = $8 }} /^Pages (free|inactive):/ {{ p += $3 }} END {{ if (ps > 0) print "FREE_RAM_KB " int(p * ps / 1024) }}'
@@ -333,7 +333,7 @@ exit 0
 /// there, and how much disk is free. No arguments.
 pub fn check() -> String {
     format!(
-        r#"{PRELUDE}if mkdir -p "$base/repos" 2>/dev/null && t="$base/repos/.w$$" && : >"$t" 2>/dev/null; then
+        r#"{PRELUDE}{REMOTE_PATH_PRELUDE}if mkdir -p "$base/repos" 2>/dev/null && t="$base/repos/.w$$" && : >"$t" 2>/dev/null; then
     rm -f "$t"; echo WRITABLE
 else
     echo READONLY
@@ -344,4 +344,35 @@ df -Pk "$base" 2>/dev/null | awk 'NR==2 {{ print "FREE_KB " $4 }}'
 exit 0
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_job_script_and_receive_pack_carry_the_shared_path() {
+        let scripts = [
+            prepare(),
+            enqueue(),
+            admit(),
+            dequeue(),
+            launch(),
+            poll(),
+            kill(),
+            clean(),
+            gate(),
+            check(),
+        ];
+        for script in scripts {
+            assert!(
+                script.contains(REMOTE_PATH_PRELUDE),
+                "job script missing shared PATH prelude"
+            );
+        }
+        assert_eq!(
+            receive_pack(),
+            format!("PATH=\"{REMOTE_PATH_DIRS}\" git receive-pack")
+        );
+    }
 }

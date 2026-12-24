@@ -225,14 +225,15 @@ pub(crate) fn check_daemon(f: &DaemonFacts) -> Check {
     )
 }
 
-/// `addr`: the result of reading and parsing `control-addr.json`.
+/// `addr`: the daemon-vouched, answering Lead listener address, or why there
+/// is none (`lead::setup::lead_listener_blocking`).
 pub(crate) fn check_listener(addr: Result<std::net::SocketAddr, String>) -> Check {
     match addr {
         Ok(a) => check("listener", Level::Ok, format!("Lead listener at {a}"), None),
         Err(e) => check(
             "listener",
             Level::Fail,
-            format!("Lead listener address unusable: {e}"),
+            format!("Lead listener not usable: {e}"),
             Some("restart the daemon from the Lead setup (Alt i), then reopen thegn"),
         ),
     }
@@ -243,8 +244,8 @@ pub(crate) fn check_login(has_credentials: bool) -> Check {
         "login",
         has_credentials,
         Level::Warn,
-        "the Lead's private harness home has credentials",
-        "no credentials in the Lead's private harness home",
+        "the Lead's agent is logged in",
+        "the Lead's agent has no login",
         Some("`thegn lead login`"),
     )
 }
@@ -393,6 +394,19 @@ pub(crate) fn check_supervisor(f: &SupervisorFacts) -> Check {
             None,
         )
     }
+}
+
+/// `[pipeline.transport_retry]`: `Some` only when enabled, because it is inert
+/// until typed exit categories land (LD-38).
+pub(crate) fn check_transport_retry(warning: Option<String>) -> Option<Check> {
+    warning.map(|text| {
+        check(
+            "transport_retry",
+            Level::Warn,
+            text,
+            Some("set [pipeline.transport_retry] enabled = false, or remove the key (default is off)"),
+        )
+    })
 }
 
 pub(crate) struct MergeFacts {
@@ -762,23 +776,18 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         // the slow checks below.
         daemon_slot = Some(checks.len());
         let state = thegn_core::util::xdg_state_home();
-        let addr_path = state
-            .join(crate::lead::mcp::CONTROL_DIR_REL)
-            .join(crate::lead::mcp::CONTROL_ADDR_FILE);
-        checks.push(check_listener(
-            std::fs::read(&addr_path)
-                .map_err(|e| format!("{}: {e}", addr_path.display()))
-                .and_then(|b| {
-                    crate::lead::mcp::parse_control_addr(&b).map_err(|e| format!("{e:#}"))
-                }),
-        ));
+        // The same readiness source the in-app setup uses: the verified daemon
+        // must vouch for the published address, and it must answer.
+        checks.push(check_listener(crate::lead::setup::lead_listener_blocking(
+            &state,
+            &cfg.daemon,
+        )));
         let harness_id = harness.as_deref().unwrap_or("claude");
-        let creds = state
-            .join("thegn")
-            .join(thegn_core::lead_sandbox::HARNESS_HOME_DIR)
-            .join(harness_id)
-            .join(".credentials.json");
-        checks.push(check_login(creds.is_file()));
+        checks.push(check_login(crate::lead::login::logged_in(
+            harness_id,
+            &state,
+            lead.macos_keychain,
+        )));
         let mut offenders = Vec::new();
         if let Ok(roots) = crate::lead::launch::masked_roots(cfg) {
             let mut bins = Vec::new();
@@ -852,6 +861,11 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
                 missing_tasks,
                 test_timeout_secs: cfg.limits.test_timeout_secs,
             }));
+            checks.extend(check_transport_retry(
+                thegn_core::config_pipeline::transport_retry_inert_warning(
+                    &cfg.pipeline.transport_retry,
+                ),
+            ));
             let mq = &cfg.merge_queue;
             checks.push(check_merge(&MergeFacts {
                 gate_on: mq.gate_on,
@@ -1481,6 +1495,14 @@ mod tests {
             Level::Warn
         );
         assert_eq!(lv(&check_supervisor(&f(true, 2, vec![], 0))), Level::Warn);
+    }
+
+    #[test]
+    fn transport_retry_listed_only_when_enabled() {
+        assert!(check_transport_retry(None).is_none());
+        let c = check_transport_retry(Some("inert".into())).expect("listed");
+        assert_eq!(c.level, Level::Warn);
+        assert_eq!(c.id, "transport_retry");
     }
 
     #[test]

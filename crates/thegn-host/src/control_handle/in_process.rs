@@ -285,6 +285,7 @@ impl InProcessHost {
             server: server_label(),
             features: self.features(),
             scopes,
+            limits: Box::new(thegn_svc::control::http::shipped_limits()),
         })
     }
 

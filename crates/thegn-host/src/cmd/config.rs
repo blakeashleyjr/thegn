@@ -31,7 +31,10 @@ pub enum Action {
     /// file, preserving comments/formatting. The write counterpart to `get`.
     Set { key: String, value: String },
     /// Strictly validate the config file and active overlays; non-zero exit on
-    /// any problem.
+    /// any problem. `config doctor` is the same check: it lists every
+    /// outstanding warning (retired sections, pipeline/preset edges, refused
+    /// repo overlays) with the file that raised it.
+    #[command(visible_alias = "doctor")]
     Validate {
         /// Validate the repo-local overlay for this repository instead of the
         /// repository containing the current directory.
@@ -207,9 +210,7 @@ pub(crate) fn print_path(path: &Path) {
 
 /// Generate the schema from the type, without constructing effective configuration.
 pub(crate) fn print_schema() {
-    let schema = schemars::generate::SchemaSettings::draft07()
-        .into_generator()
-        .into_root_schema_for::<Config>();
+    let schema = thegn_core::config_schema::published();
     outln!("{}", serde_json::to_string_pretty(&schema).unwrap());
 }
 
@@ -1001,6 +1002,7 @@ mod tests {
             "merge_queue.gate_command",
             "merge_queue.auto_land",
             "merge_queue.regenerate_paths",
+            "merge_queue.strip_paths",
             "ui.language",
         ] {
             assert!(

@@ -40,6 +40,11 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+Successful lifecycle exits remain successful when diagnostic stderr exceeds
+its capture cap, because stderr is diagnostic and does not change the completed
+side effect. Actual supervision and pipe-read failures SHALL remain distinct
+from diagnostic truncation.
+
 ### Requirement: Kubernetes pod targets are safe resource operands
 
 A `k8s` placement SHALL accept the configured pod target as a bare pod name or

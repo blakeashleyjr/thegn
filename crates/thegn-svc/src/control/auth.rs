@@ -226,8 +226,8 @@ pub fn implicit_local_admin(
 /// Strip the `Bearer` auth scheme from an `Authorization` value and return the
 /// trimmed credential. The scheme is matched case-insensitively (RFC 9110
 /// §11.1: auth schemes are case-insensitive), so `bearer <t>` and
-/// `BEARER <t>` are accepted like `Bearer <t>`. Shared by the HTTP and gRPC
-/// adapters so both transports parse the header identically.
+/// `BEARER <t>` are accepted like `Bearer <t>`. Shared by the HTTP adapters
+/// so every route parses the header identically.
 pub fn strip_bearer_scheme(value: &str) -> Option<&str> {
     const SCHEME: &str = "bearer";
     let scheme = value.get(..SCHEME.len())?;
@@ -948,7 +948,11 @@ pub(super) mod tests {
     /// A [`Db`]-backed store whose full-table `pairings()` scan panics, so a
     /// redeem that still scans every row fails the test (THE-3333). It also
     /// counts `pairing_for_auth` reads, for the one-read-per-request tests.
-    pub(crate) struct NoScanStore(Db, std::sync::atomic::AtomicUsize);
+    pub(crate) struct NoScanStore(
+        Db,
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    );
 
     impl NoScanStore {
         pub(crate) fn new() -> Self {
@@ -956,11 +960,19 @@ pub(super) mod tests {
         }
 
         pub(crate) fn from_db(db: Db) -> Self {
-            Self(db, std::sync::atomic::AtomicUsize::new(0))
+            Self(
+                db,
+                std::sync::atomic::AtomicUsize::new(0),
+                std::sync::atomic::AtomicUsize::new(0),
+            )
         }
 
         pub(crate) fn auth_reads(&self) -> usize {
             self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        pub(crate) fn pairing_lookups(&self) -> usize {
+            self.2.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -1070,6 +1082,7 @@ pub(super) mod tests {
             panic!("redeem must look the code up by id, not scan every pairing row")
         }
         fn pairing_by_id(&self, pairing_id: &str) -> anyhow::Result<Option<PairingRow>> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.0.pairing_by_id(pairing_id)
         }
         fn pairing_for_auth(
@@ -1098,6 +1111,9 @@ pub(super) mod tests {
         }
         fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> anyhow::Result<bool> {
             self.0.bind_pairing_peer(pairing_id, peer)
+        }
+        fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> anyhow::Result<bool> {
+            self.0.has_live_bound_peer(peer, now_ms)
         }
         fn pending_pairing(
             &self,

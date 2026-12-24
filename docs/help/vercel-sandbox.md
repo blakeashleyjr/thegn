@@ -175,8 +175,9 @@ than `none`, `env create` has no flag for it, and a repo-local overlay cannot
 set it. On Vercel it defaults to `none`. Sprites accepts the same `none` and
 `upload` values; leaving it unset there asks once per project whether to
 forward, and a headless launch withholds with a hint instead of asking (see
-[[environments]]). Other providers refuse the key (use `[sandbox.home] agents`
-there).
+[[environments]]). Every other provider accepts only `none`, which withholds host
+model API keys and agent logins; leaving it unset there keeps uploading agent
+logins through `[sandbox.home] agents`.
 
 | Mode     | What leaves the machine                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------- |

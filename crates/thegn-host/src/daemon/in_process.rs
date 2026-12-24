@@ -113,15 +113,21 @@ impl DaemonService {
 /// A random id in the registry's shape. It never reaches the registry
 /// (in-process hosts register nothing) but keys lease rows if a later slice
 /// stores any, so two hosts sharing one database cannot collide.
+///
+/// [`IN_PROCESS_ID_PREFIX`] marks it as unregistered: no other process can tell
+/// from the registry whether this host is still running.
 fn in_process_id() -> String {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_err() {
         // No entropy: fall back to the pid, which is unique per live host.
-        return format!("inproc-{}", std::process::id());
+        return format!("{IN_PROCESS_ID_PREFIX}{}", std::process::id());
     }
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!("inproc-{hex}")
+    format!("{IN_PROCESS_ID_PREFIX}{hex}")
 }
+
+/// Prefix of every in-process host's id.
+pub(super) const IN_PROCESS_ID_PREFIX: &str = "inproc-";
 
 /// The identity a service puts in the `Hello` of every stream it serves, so a
 /// client can tell what answered. One definition for every listener and for the
@@ -421,6 +427,7 @@ mod tests {
             profile_root: state.root().join("profile"),
         });
         assert_eq!(svc.endpoint(), "", "nothing is bound yet");
+        assert_eq!(svc.dispatch_epoch(), None, "an unregistered host signs no run");
         let socket = state.root().join("ctl").join("tui-1-0.sock");
         thegn_svc::ipc::prepare_control_directory(socket.parent().unwrap(), true)
             .expect("private socket directory");

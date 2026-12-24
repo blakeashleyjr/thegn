@@ -349,6 +349,18 @@
       "summary": "Host substrate exists; readiness UI, warm volumes, and cloud lowering remain."
     },
     {
+      "change": "add-instance-config-overlay",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4037",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Second instance reads the shared workspace config with a per-instance overlay; keyring service follows the instance."
+    },
+    {
       "change": "add-issue-autopilot",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",
@@ -1859,6 +1871,18 @@
       "summary": "Bound sidebar, theme, and key-zone plugin contracts without claiming arbitrary rendering."
     },
     {
+      "change": "default-catalog-rows-to-every-surface",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3965",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Catalog rows reach every surface unless they state why not; plugin and MCP doors authorise by the caller's own scopes. Daemon-side principal binding, which would re-expose info.get and sessions.layout to plugins, remains open."
+    },
+    {
       "change": "defer-usage-token-rollup",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -2521,7 +2545,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
+      "summary": "The native GUI Iroh transport supports caller-persisted peer identity and static stream classes; RT-5 session integration, timed-out upgrade and deadline regression coverage, and central verification remain pending. The native GUI Iroh transport (caller-persisted peer identity, static stream classes, timed-out upgrade and deadline regressions) and the shared v1/v2 invitation parser are implemented; the direct and relay integration runs, RT-5 session integration and central verification remain pending."
     },
     {
       "change": "harden-git-control-pins",
@@ -2799,6 +2823,19 @@
         }
       ],
       "summary": "Daemon holds injected pane input during an unfinished attached-session draft; configured quiet release, bounded wait, and keystroke simulation are implemented, with Escape/Ctrl-C clearing deferred."
+    },
+    {
+      "change": "honour-explicit-model-credentials-none",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4103",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "An explicit model_credentials = \"none\" withholds host model keys and agent logins on every provider kind; an unset key keeps its existing grant.",
+      "delivered_at": "2026-12-23"
     },
     {
       "change": "ignore-thegn-metadata-when-pruning",
@@ -3369,6 +3406,18 @@
       "summary": "Provider provisioning runs the repository seed and the Nix and direnv installs at the same time."
     },
     {
+      "change": "publish-config-schema",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3989",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Commit the config schema for editors, with a snapshot test and an offline taplo check of the shipped configs, and serve it over MCP. The config, theme and keymap capabilities remain open: their ids need an owner decision."
+    },
+    {
       "change": "qualify-analytics-jsonl",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3908,9 +3957,13 @@
         {
           "issue": "THE-4033",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-4032",
+          "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
+      "summary": "Select stable or dev installations before startup and enforce instance root, profile, and control-socket coherence."
     },
     {
       "change": "select-sprites-api-generation",
@@ -4231,18 +4284,6 @@
       "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
-      "change": "the-2437-private-forwards",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-2437",
-          "project": "Client API & Remote Access"
-        }
-      ],
-      "summary": "Generation-bound SSH private forward lifecycle and loopback stream ownership; browser open/copy integration remains a later THE-2437 lane."
-    },
-    {
       "change": "the-2425-worktree-preview-identity",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -4253,6 +4294,18 @@
         }
       ],
       "summary": "Specify worktree-bound browser file previews, scoped file grants, isolated browser origins, bounded resources and release behavior; implementation and browser/provider qualification remain open."
+    },
+    {
+      "change": "the-2437-private-forwards",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2437",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Generation-bound SSH private forward lifecycle and loopback stream ownership; browser open/copy integration remains a later THE-2437 lane."
     },
     {
       "change": "the-250c-compose-runtime-attestation",
@@ -4634,6 +4687,30 @@
       "summary": "Add the isolated serve health probe, host-neutral server operating contract and runbook, and the validated Fly server recipe."
     },
     {
+      "change": "the-3730-mac-host-recipe",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3730",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Run thegn serve on a Mac as a kept-alive launchd agent with a loopback or tailnet health bind and a login-Keychain seal key source."
+    },
+    {
+      "change": "the-3731-aws-host-recipe",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3731",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Harden the AWS EC2 host recipe; private readiness qualification and live AWS deployment remain open."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -4782,9 +4859,13 @@
         {
           "issue": "THE-2988",
           "project": "Workspace Product & Observability"
+        },
+        {
+          "issue": "THE-4023",
+          "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Usage polling defaults off, credential and provider I/O require opt-in, and proxy budget checks stay independent of account gathering."
+      "summary": "Local usage and the statusbar gauge default on; live provider fetches remain separately consent-gated with one inline overlay hint, explicit opt-out, and independent proxy budget checks."
     },
     {
       "change": "validate-path-identities",
