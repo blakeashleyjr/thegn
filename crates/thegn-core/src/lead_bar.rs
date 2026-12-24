@@ -196,10 +196,7 @@ pub fn status_view(facts: LeadFacts) -> crate::view::LeadStatusView {
 }
 
 fn result_value<T, E>(result: &Result<T, E>) -> Option<&T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(_) => None,
-    }
+    result.as_ref().ok()
 }
 
 pub fn bar_from_view(view: Option<&crate::view::LeadStatusView>, local: &LeadLocal, now_secs: i64) -> LeadBar {

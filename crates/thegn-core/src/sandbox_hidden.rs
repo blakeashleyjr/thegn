@@ -768,7 +768,7 @@ mod tests {
         let f = fixture();
         let instance_state = f.home.join("instances/dev/state");
         let shell_state = f.home.join(".local/state/thegn");
-        std::fs::create_dir_all(&instance_state.join("thegn")).unwrap();
+        std::fs::create_dir_all(instance_state.join("thegn")).unwrap();
         std::fs::create_dir_all(&shell_state).unwrap();
         let env = |key: &str| -> Option<std::ffi::OsString> {
             (key == "THEGN_STATE_DIR").then(|| instance_state.clone().into_os_string())
