@@ -588,8 +588,10 @@ fn launch_spec_with(
                 "--dir".to_string(),
                 runtime_dir.to_string_lossy().into_owned(),
             ];
+            // Same set as `bwrap_argv`: includes the forge token names.
             for key in UNSET_ENV
                 .iter()
+                .chain(thegn_core::config_sandbox::GIT_TOKEN_ENV)
                 .map(|key| (*key).to_owned())
                 .chain(plan.unset_env.iter().cloned())
             {

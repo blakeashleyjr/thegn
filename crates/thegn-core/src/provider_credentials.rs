@@ -66,11 +66,14 @@ pub struct ModelGrant {
 
 /// The model-credential grant for a provider env. Vercel keeps its own
 /// TTY-upload path (`vercel_bridge` decides); Sprites are explicit: `upload`
-/// grants both channels and `none` grants neither. Every other kind retains
-/// the existing behavior for this batch.
+/// grants both channels and `none` grants neither. Every other kind withholds
+/// both channels only when `none` is set explicitly; an unset key keeps the
+/// historical full grant. `explicit` is whether the user wrote the key, because
+/// `none` is also the default for an unset one.
 pub fn model_grant(
     kind: crate::config::EnvProviderKind,
     mode: crate::config::ModelCredentials,
+    explicit: bool,
 ) -> ModelGrant {
     match kind {
         crate::config::EnvProviderKind::Vercel => ModelGrant {
@@ -88,6 +91,10 @@ pub fn model_grant(
                 env_keys: false,
                 login_files: false,
             },
+        },
+        _ if explicit && mode == crate::config::ModelCredentials::None => ModelGrant {
+            env_keys: false,
+            login_files: false,
         },
         _ => ModelGrant {
             env_keys: true,
@@ -180,42 +187,62 @@ mod tests {
     use crate::envplan::{ProvisionStep, Tier};
 
     #[test]
-    fn model_grant_is_explicit_for_sprites_and_unchanged_elsewhere() {
-        for (kind, mode, expected) in [
+    fn model_grant_honours_explicit_none_on_every_kind() {
+        let full = ModelGrant {
+            env_keys: true,
+            login_files: true,
+        };
+        let nothing = ModelGrant {
+            env_keys: false,
+            login_files: false,
+        };
+        for (kind, mode, explicit, expected) in [
             (
                 EnvProviderKind::Sprites,
                 ModelCredentials::None,
-                ModelGrant {
-                    env_keys: false,
-                    login_files: false,
-                },
+                true,
+                nothing,
             ),
             (
                 EnvProviderKind::Sprites,
                 ModelCredentials::Upload,
-                ModelGrant {
-                    env_keys: true,
-                    login_files: true,
-                },
+                true,
+                full,
+            ),
+            (
+                EnvProviderKind::Sprites,
+                ModelCredentials::Upload,
+                false,
+                full,
             ),
             (
                 EnvProviderKind::Vercel,
                 ModelCredentials::Upload,
-                ModelGrant {
-                    env_keys: false,
-                    login_files: false,
-                },
+                true,
+                nothing,
             ),
             (
-                EnvProviderKind::Fly,
+                EnvProviderKind::Vercel,
                 ModelCredentials::Upload,
-                ModelGrant {
-                    env_keys: true,
-                    login_files: true,
-                },
+                false,
+                nothing,
             ),
+            (EnvProviderKind::Fly, ModelCredentials::Upload, true, full),
+            (EnvProviderKind::Fly, ModelCredentials::None, true, nothing),
+            (EnvProviderKind::Fly, ModelCredentials::None, false, full),
+            (
+                EnvProviderKind::Machine0,
+                ModelCredentials::None,
+                true,
+                nothing,
+            ),
+            (EnvProviderKind::Custom, ModelCredentials::None, false, full),
         ] {
-            assert_eq!(model_grant(kind, mode), expected, "{kind:?} {mode}");
+            assert_eq!(
+                model_grant(kind, mode, explicit),
+                expected,
+                "{kind:?} {mode} explicit={explicit}"
+            );
         }
     }
 

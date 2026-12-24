@@ -2,8 +2,8 @@
 # Shared entry point for remote Android build and verification steps.
 set -euo pipefail
 
-KNOWN_STEPS="doctor rust-check rust-test"
-# Later issues add spike-apk, ffi-check, apk-debug and apk-release.
+KNOWN_STEPS="doctor rust-check rust-test apk-debug"
+# Later issues add spike-apk, ffi-check and apk-release.
 
 usage() {
   echo "usage: mobile/tools/step.sh <step> [args...]" >&2
@@ -83,5 +83,13 @@ rust-test)
   fi
   [ -f "$1" ] || { echo "step.sh: manifest not found: $1" >&2; exit 1; }
   exec cargo test --manifest-path "$1"
+  ;;
+apk-debug)
+  [ $# -eq 0 ] || usage
+  command -v gradle >/dev/null 2>&1 || {
+    echo "step.sh: apk-debug needs gradle on PATH" >&2
+    exit 1
+  }
+  exec bash gui/platform/android/build.sh
   ;;
 esac

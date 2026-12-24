@@ -265,6 +265,27 @@ impl AlacrittyEmulator {
         }
     }
 
+    pub(super) fn sel_replace_relative(
+        &mut self,
+        start: AbsPoint,
+        end: AbsPoint,
+    ) -> Option<SelectionRange> {
+        let mut term = self.term.lock();
+        let origin = term.selection.as_ref()?.to_range(&term)?.start.line;
+        let point = |p: AbsPoint| Point::new(origin + p.line, Column(p.col as usize));
+        let mut sel = Selection::new(SelectionType::Simple, point(start), Direction::Left);
+        sel.update(point(end), Direction::Right);
+        let range = sel.to_range(&term);
+        term.selection = Some(sel);
+        drop(term);
+        self.overlay_dirty = true;
+        range.map(|r| SelectionRange {
+            start: abs(r.start),
+            end: abs(r.end),
+            block: r.is_block,
+        })
+    }
+
     pub(super) fn sel_range(&self) -> Option<SelectionRange> {
         let term = self.term.lock();
         let r = term.selection.as_ref()?.to_range(&term)?;

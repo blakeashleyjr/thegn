@@ -160,7 +160,9 @@ fn resolve_bwrap(profile: SandboxProfile) -> Option<SandboxSpec> {
     let loc = GitLoc::from_db("/home/tester/wt", None);
     // Tolerant: on a host without bwrap the chain falls back to another backend
     // (or None); only assert when bwrap was actually selected.
-    resolve(&cfg, &loc, "test").filter(|s| s.backend == Backend::Bwrap)
+    resolve(&cfg, &loc, "test")
+        .expect("resolve")
+        .filter(|s| s.backend == Backend::Bwrap)
 }
 
 #[test]
