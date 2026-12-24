@@ -444,6 +444,7 @@ mod tests {
             server: "test".into(),
             scopes: vec![Scope::Read],
             features: vec!["feat-a".into()],
+            limits: Box::default(),
         })
     }
 
@@ -640,6 +641,7 @@ mod tests {
                 server: "future".into(),
                 scopes: vec![],
                 features: vec![],
+                limits: Box::default(),
             }))
             .unwrap_err();
         assert_eq!(
@@ -1128,6 +1130,7 @@ mod tests {
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read, Scope::Write],
                         features: vec![],
+                        limits: Box::default(),
                     }),
                 ),
                 (
@@ -1139,6 +1142,7 @@ mod tests {
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read],
                         features: vec!["example-feature".into()],
+                        limits: Box::default(),
                     }),
                 ),
                 (
@@ -1248,6 +1252,7 @@ mod tests {
                         server: "fixture-host thegn 0.1.0".into(),
                         scopes: vec![Scope::Read],
                         features: vec![],
+                        limits: Box::default(),
                     }),
                 ),
                 // Appended last so every previously published fixture index

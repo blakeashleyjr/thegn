@@ -554,6 +554,21 @@
           shellcheck.enable = true;
           yamllint.enable = true;
 
+          # Lane scratch must never be committed (THE-4278). `/.lane/` is in
+          # .gitignore, but ignore rules do not cover force-added or already-tracked
+          # paths. HUNT2-sec-core-6 re-added scratch that way (a9ac64d9a4,
+          # c9190eac84). `just ratchets` (and so `just lint`) runs the same script because the fold path
+          # runs no git hooks.
+          no-lane-scratch = {
+            enable = true;
+            name = "no tracked .lane/ scratch";
+            entry = "bash scripts/check-no-lane-scratch.sh";
+            language = "system";
+            pass_filenames = false;
+            always_run = true;
+            stages = ["pre-commit" "pre-merge-commit"];
+          };
+
           # ── Tiered gates ────────────────────────────────────────────────────
           # pre-commit stays CHEAP (formatting + shell/yaml lint) so commits are
           # near-instant. The correctness gates — clippy, the full test suite, and
@@ -648,21 +663,36 @@
         fi
       '';
 
+      # This checkout's debug build under its own name, with throwaway state.
+      thegnDebug = pkgs.writeShellScriptBin "thegn-debug" (builtins.readFile ./scripts/thegn-debug.sh);
+
       # Shared dev-shell shellHook (mold linker, sccache on a per-mount-ns socket,
       # CARGO_BUILD_JOBS headroom, pinned yazi, OpenSpec seeding). Used by BOTH the
       # full `default` shell and the trimmed `sprite-full` shell so they never drift.
       devShellHook = ''
         export THEGN_PRE_COMMIT_CONFIG="${preCommit.config.configFile}"
-        # NOTE: this puts the DEBUG build on PATH, while `just live` runs a
-        # release build of the dev instance. The two age independently and both print the same
-        # `thegn --version` (the crate version rarely moves), so "I rebuilt it"
-        # can be true of one and false of the other — that is how a v57 runtime
-        # came to drive a v62 database for hours on 2026-08-29.
-        # `thegn doctor` now prints the schema pair and BOTH binaries' paths;
-        # check it before trusting a rebuild, and note that a database newer
-        # than the binary is refused outright (THEGN_ALLOW_SCHEMA_DOWNGRADE=1
-        # restores the old tolerant read-only behaviour).
-        export PATH="$PWD/target/debug:$PATH"
+        # An already-running pane may carry an old debug build on PATH. Drop
+        # managed debug directories before exposing this environment.
+        thegn_old_ifs=$IFS
+        IFS=:
+        thegn_clean_path=
+        for thegn_path_entry in $PATH; do
+          IFS=$thegn_old_ifs
+          case "$thegn_path_entry" in
+            "$PWD"/target|"$PWD"/target/*) continue ;;
+          esac
+          if [ -n "$thegn_clean_path" ]; then thegn_clean_path="$thegn_clean_path:$thegn_path_entry"; else thegn_clean_path=$thegn_path_entry; fi
+          IFS=:
+        done
+        IFS=$thegn_old_ifs
+        export PATH="$thegn_clean_path"
+        thegn_path_command=$(command -v thegn || true)
+        case "$thegn_path_command" in
+          "$PWD"/target/*) echo "thegn dev shell: refusing debug binary on PATH: $thegn_path_command" >&2; return 1 ;;
+        esac
+        # Never put target/ on PATH: `thegn` means the installed stable binary,
+        # `thegn-dev` the dev instance, and `thegn-debug` (a package of this
+        # shell) this checkout's debug build with throwaway state.
         # Point pkg-config at the nix OpenSSL .pc files. Without this,
         # PKG_CONFIG_PATH is empty and pkg-config falls back to its host
         # default search path (/usr/lib/.../pkgconfig). This keeps any system
@@ -676,14 +706,18 @@
         # cheaper. Scoped to this triple so `check-cross` (macOS/Windows/wasm)
         # is unaffected; the packaged `nix build` never enters this shell.
         export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
-        # Compilation cache. sccache reuses per-crate rustc output across cold
-        # worktrees / branch switches; it and Cargo incremental are mutually
-        # exclusive, so CARGO_INCREMENTAL=0 lets it work (the fast single-crate
-        # iterative path is `just quick <crate>`).
+        # Compilation cache, split by crate kind. sccache (RUSTC_WRAPPER) caches
+        # registry/git dependencies, which Cargo never builds incrementally, so
+        # cold worktrees and branch switches reuse them. Workspace crates build
+        # with Cargo's dev-profile incremental (the default; do NOT export
+        # CARGO_INCREMENTAL=0). sccache declines to cache incremental units, and
+        # a crate a lane edits would miss the cache anyway, so this costs nothing
+        # and makes the second clippy/check after an edit fast. Cost: extra
+        # target/debug/incremental disk per worktree; throwaway gate targets
+        # lose nothing.
         # Host/dev-shell input only. `[sandbox].compiler_cache` is the sole
         # authority at the containment boundary and strips this by default.
         export RUSTC_WRAPPER=sccache
-        export CARGO_INCREMENTAL=0
         # Bound the sccache cache so it can't creep unbounded on the dev box
         # (the compile cache is disk; a full fs makes target/ writes fail with
         # ENOSPC/EROFS mid-build). Honor an already-set value.
@@ -1009,9 +1043,8 @@
         # zsh so a sandbox/sprite pane (which enters THIS devShell via
         # THEGN_DEVSHELL=sandbox) has a real login shell — the pane's shell probe
         # finds it instead of dropping to a bare `/bin/sh`.
-        packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu];
-        shellHook = ''
-          export PATH="$PWD/target/debug:$PATH"
+        packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu thegnDebug];
+        shellHook = devShellHook + ''
           echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
           echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
         '';
@@ -1122,7 +1155,7 @@
           # The same pinned yazi as the package, so the drawer's preview tools
           # resolve on PATH and `just host` runs the version thegn ships.
           ++ voiceNativeInputs
-          ++ [yaziPinned]
+          ++ [yaziPinned thegnDebug]
           ++ yaziDeps
           # Faster linker, wired via CARGO_TARGET_*_RUSTFLAGS in shellHook
           # below. Linux-only in nixpkgs — gate it so the shell evaluates on
@@ -1180,7 +1213,7 @@
             openspec
           ]
           ++ voiceNativeInputs
-          ++ [yaziPinned]
+          ++ [yaziPinned thegnDebug]
           ++ yaziDeps
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.mold];
         shellHook = devShellHook;

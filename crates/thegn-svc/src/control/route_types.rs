@@ -138,13 +138,13 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "{id, note_id, created_at_ms}",
     ),
     ("preview.fetch", "PreviewFetchRequest", "PreviewFetchReply"),
-    ("git.status", "WorktreeQuery", "{files:[GitFileStatus]}"),
+    ("git.status", "WorktreeQuery", "GitStatusReply"),
     ("git.stage", "StageBody", "{staged}"),
     ("git.commit", "CommitBody", "{commit}"),
     ("merge.list", "WorktreeQuery", "{queue}"),
     ("merge.add", "MergeBody", "{queued, message}"),
     ("merge.clear", "MergeBody", "{cleared}"),
-    ("pr.status", "—", "{prs:[PrStatusRow]}"),
+    ("pr.status", "—", "PrStatusReply"),
     ("pr_queue.list", "PrQueueQuery", "PrQueueListReply"),
     ("pr_queue.add", "PrQueueAddReq", "PrQueueAddReply"),
     (
@@ -162,7 +162,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "PlacementInspectQuery",
         "PlacementInspectReply",
     ),
-    ("ci.runs", "{worktree, limit}", "CiRunsReply"),
+    ("ci.runs", "CiRunsQuery", "CiRunsReply"),
     ("ci.logs", "{worktree, run, job, tail_lines}", "CiLogsReply"),
     ("ci.rerun", "CiRerunReq", "CiRerunReply"),
     ("ci.cancel", "CiCancelReq", "CiCancelReply"),
@@ -180,71 +180,66 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "AutomationTestReply",
     ),
     ("tools.run", "ToolRunRequest", "SessionInfo"),
-    // Lead tool surface (THE-2172). The typed DTOs live in thegn-core and are
-    // not pinned in the wire snapshot, so every cell is an inline shape.
-    ("overview.get", "{workspace, limit}", "{OverviewReply}"),
-    ("producers.status", "{}", "{ProducersStatusReply}"),
+    // Lead, automation, approval and worker DTOs (THE-3976).
+    ("overview.get", "OverviewRequest", "OverviewReply"),
+    ("producers.status", "EmptyRequest", "ProducersStatusReply"),
     (
         "notifications.list",
-        "{kind, unread, since, worktree, limit}",
-        "{notifications:[Notification], unread_total}",
+        "NotificationsListRequest",
+        "NotificationsListReply",
     ),
-    ("notifications.ack", "{id, all, worktree}", "{acked}"),
+    ("notifications.ack", "NotificationsAckRequest", "NotificationsAckReply"),
     (
         "automations.put",
-        "{rule: AutomationRuleConfig}",
-        "{id, created, inert_reason}",
+        "LeadRulePut",
+        "LeadRulePutReply",
     ),
-    ("automations.rm", "{name}", "{removed}"),
-    ("automations.enable", "{name, enabled}", "{name, enabled}"),
+    ("automations.rm", "LeadRuleRm", "LeadRuleRmReply"),
+    ("automations.enable", "LeadRuleEnable", "LeadRuleEnableReply"),
     (
         "automations.runs",
-        "{rule, limit}",
-        "{runs:[AutomationRunRow]}",
+        "AutomationRunsQuery",
+        "AutomationRunsReply",
     ),
     (
         "approvals.list",
-        "{issue_id, limit}",
-        "{approvals:[ApprovalView], pending:[PendingApproval]}",
+        "ApprovalsListRequest",
+        "ApprovalsListReply",
     ),
     (
         "approvals.request",
-        "{issue_id, stage, commit_sha, worktree, reason}",
-        "{requested, notification_id}",
+        "ApprovalRequest",
+        "ApprovalsRequestReply",
     ),
-    ("approvals.resolve", "{ApprovalResolve}", "{resolved}"),
-    ("merge.drain", "{worktree}", "{started, repo, pid}"),
+    ("approvals.resolve", "ApprovalResolve", "ApprovalResolvedReply"),
+    ("merge.drain", "MergeDrainRequest", "MergeDrainReply"),
     // Automation kill switch (THE-2197): no arguments.
-    ("automations.pause", "{}", "{paused}"),
-    ("automations.resume", "{}", "{paused}"),
+    ("automations.pause", "EmptyRequest", "AutomationsPauseReply"),
+    ("automations.resume", "EmptyRequest", "AutomationsPauseReply"),
     // b155 Lead spine.
-    ("approvals.redeem", "{nonce, decision}", "{resolved}"),
-    ("approvals.answer", "ApprovalAnswer", "{resolved, issue_id, stage}"),
-    ("automations.halt", "{keep_sessions}", "{paused, killed}"),
+    ("approvals.redeem", "ApprovalRedeem", "ApprovalAnswerReply"),
+    ("approvals.answer", "ApprovalAnswer", "ApprovalAnswerReply"),
+    ("automations.halt", "HaltRequest", "HaltReply"),
     // Agent-only cloud worker requests (THE-2878) are registered below;
     // response DTOs still need schema-backed snapshot coverage.
     (
         "workers.spawn",
-        "{env, worktree, prompt, billing, model, effort, budget_usd, issue_id}",
-        "{worker: WorkerView}",
+        "WorkerSpawnRequest",
+        "WorkerSpawnReply",
     ),
-    ("workers.list", "{env, active}", "{workers:[WorkerView]}"),
-    ("workers.status", "{id}", "{worker: WorkerView}"),
+    ("workers.list", "WorkerListRequest", "WorkerListReply"),
+    ("workers.status", "WorkerIdRequest", "WorkerStatusReply"),
     (
         "workers.transcript",
-        "{id, after_seq, limit}",
-        "{id, events:[WorkerEventView], next_after_seq}",
+        "WorkerTranscriptRequest",
+        "WorkerTranscriptReply",
     ),
-    ("workers.send", "{id, message}", "{sent}"),
-    ("workers.interrupt", "{id}", "{interrupted}"),
-    (
-        "workers.collect",
-        "{id}",
-        "{id, artifacts, bundle, landed, landed_note}",
-    ),
-    ("workers.cancel", "{id}", "{cancelled, worker: WorkerView}"),
-    ("workers.approve", "{id, request_id, allow}", "{approved}"),
-    ("mcp_proxy.profile_env", "{profile}", "{env}"),
+    ("workers.send", "WorkerSendRequest", "WorkerSendReply"),
+    ("workers.interrupt", "WorkerIdRequest", "WorkerInterruptReply"),
+    ("workers.collect", "WorkerIdRequest", "WorkerCollectReply"),
+    ("workers.cancel", "WorkerIdRequest", "WorkerCancelReply"),
+    ("workers.approve", "WorkerApproveRequest", "WorkerApproveReply"),
+    ("mcp_proxy.profile_env", "ProfileEnvRequest", "ProfileEnvReply"),
     (
         "mcp_proxy.status",
         "—",
@@ -400,7 +395,7 @@ mod tests {
     /// Shrink-only ratchet (THE-3969): replacing an inline shape with a named
     /// wire type lowers the count, so lower this pin in the same change. A new
     /// inline string raises the count and fails the test: add a DTO instead.
-    const INLINE_SHAPE_PIN: usize = 112;
+    const INLINE_SHAPE_PIN: usize = 56;
 
     #[test]
     fn inline_shape_count_is_pinned_and_shrink_only() {
@@ -412,7 +407,7 @@ mod tests {
         );
         assert_eq!(
             count, INLINE_SHAPE_PIN,
-            "inline shapes shrank to {count}: lower INLINE_SHAPE_PIN to match"
+            "inline shapes shrank to {count}: lower INLINE_SHAPE_PIN to match; never raise it"
         );
     }
 

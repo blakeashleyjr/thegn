@@ -395,9 +395,9 @@ bridge:
     @echo "bridge: installed → target/{debug,release}/thegn-musl ($(du -h target/release/thegn-musl | cut -f1), stripped)"
 
 # Run the native host compositor. Builds it first. Run from a real terminal —
-# it acquires raw mode and owns the screen.
+# it acquires raw mode and owns the screen. Throwaway state (scripts/thegn-debug.sh).
 host *args: build
-    "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Regenerate the help allowlists from the current state: test/help-ratchet.txt
 # (actions no page claims), test/help-prose-ratchet.txt (actions a page claims
@@ -791,6 +791,7 @@ check-features:
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
     cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
     cargo check -p tg-kit --features standalone
@@ -974,7 +975,7 @@ gui_purity_pat := 'Instant::now|SystemTime::now|std::env|rand::|thread_rng|rando
 gui_purity_paths := "gui/thegn-gui/src/app.rs gui/thegn-gui/src/app gui/thegn-gui/src/view gui/thegn-gui/src/surfaces gui/thegn-gui/src/ui ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
 gui_route_literal_pat := '"/v1/'
 gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
-cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\('
+cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\(|direct_peer::(redeem|me)\('
 cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
 shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/platform/iroh_transport.rs' ':!crates/thegn-client/src/tests.rs'"
@@ -1048,6 +1049,9 @@ ratchets:
     # Guardrail: pre-rename brand tokens must not come back — this is thegn.
     # Token list + allowlist live in the script. See test/brand-guard.sh.
     bash test/brand-guard.sh
+    # Lane scratch (.lane/) must never be tracked; see scripts/check-no-lane-scratch.sh (THE-4278).
+    bash scripts/check-no-lane-scratch.sh
+    bash test/check-no-lane-scratch-test.sh
     python3 -B test/privacy_guard.py
     # Guardrail: stale architecture claims (old emulator name, never-landed ssh crate,
     # removed per-file size limit, "e2e runs every push") must not come back.
@@ -1242,7 +1246,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-gate-timings
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -1557,9 +1561,9 @@ smoke-pkg:
 
 # --- run / install --------------------------------------------------------
 
-# Run a subcommand against the debug build, e.g. `just run list`.
+# Run a subcommand against the debug build, e.g. `just run list`. Throwaway state (scripts/thegn-debug.sh).
 run *args: build
-    env THEGN_NO_MIGRATE=1 "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Build and run the native host locally in an isolated state root.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
@@ -1618,12 +1622,12 @@ start-dev name="dev": build
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
-# Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
+# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch writes ~/.config/thegn-dev/overlay.toml with instance keys (dev ports shifted, secrets not copied) over the shared stable config. See `thegn help two-instances`.
 devel: build
-    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh"
+    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh" --debug
 
-# Print the dev instance's environment as `export` lines (no side effects):
-# `eval "$(just devel-env)"` targets the dev instance with CLI calls.
+# Print the dev instance's environment as `export` lines (no side effects), for
+# scripts. For CLI calls use `thegn-dev`; `thegn` on PATH stays stable.
 devel-env:
     @"$PWD/scripts/devel-launch.sh" --print-env
 
@@ -1909,6 +1913,11 @@ test-env-scrub:
 # Nix package identity and license metadata drift regression; pure Python.
 test-nix-metadata:
     python3 -B test/nix_metadata_test.py
+
+# Dev-shell compile-cache env: sccache stays wired, CARGO_INCREMENTAL is not
+# forced off (THE-4233). Static read of flake.nix; pure Python.
+test-devshell-env:
+    python3 -B test/devshell_env_test.py
 
 # The remote-parity TUI probe drives a real pty; every child gets a throwaway
 # HOME, config and state so the owner's thegn is never written. Pure Python.

@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use thegn_core::config::Config;
 
 pub use hub::{EnvSource, Hub, now_ms};
@@ -136,57 +135,7 @@ fn fetch_profile_env(addr: String, token: String, profile: &str) -> Result<Profi
         .with_context(|| format!("malformed mcp_proxy.profile_env reply for {profile:?}"))
 }
 
-/// One server's slot in a `mcp_proxy.profile_env` reply: its resolved env, or
-/// why it could not be resolved (never a value).
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerEnv {
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// The `mcp_proxy.profile_env` reply: `{servers: {name: {env}}}`.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileEnvReply {
-    #[serde(default)]
-    pub servers: BTreeMap<String, ServerEnv>,
-}
-
-/// Prints env keys only: the values are resolved secrets.
-impl std::fmt::Debug for ServerEnv {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerEnv")
-            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
-            .field("error", &self.error)
-            .finish()
-    }
-}
-
-/// Prints server names and env keys only (via [`ServerEnv`]'s `Debug`).
-impl std::fmt::Debug for ProfileEnvReply {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProfileEnvReply")
-            .field("servers", &self.servers)
-            .finish()
-    }
-}
-
-impl ProfileEnvReply {
-    /// Server `name`'s env, or the reason it has none. A server the daemon
-    /// did not answer for is an error (never resolved locally).
-    pub fn env_for(&self, name: &str) -> Result<BTreeMap<String, String>, String> {
-        match self.servers.get(name) {
-            Some(ServerEnv {
-                error: Some(error), ..
-            }) => Err(error.clone()),
-            Some(ServerEnv { env, error: None }) => Ok(env.clone()),
-            None => Err("the daemon returned no env for this server".to_string()),
-        }
-    }
-}
+pub use thegn_core::control_dto::{ProfileEnvReply, ProfileServerEnv as ServerEnv};
 
 /// Resolve one server's (placeholder-expanded) env secret refs to concrete
 /// values. Shared by the default hub (at spawn) and the daemon's
