@@ -166,6 +166,7 @@ mod loop_policy;
 mod lsp;
 mod lsp_admission;
 mod machine0_bridge;
+mod maintenance_status;
 mod managed_ssh_rotation;
 mod managed_tool;
 mod mascot;

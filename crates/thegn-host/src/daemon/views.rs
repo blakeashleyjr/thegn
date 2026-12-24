@@ -2083,6 +2083,7 @@ impl TopicBuilder for ServiceBuilder {
                         accepting: svc.accepting.load(Ordering::Acquire),
                         proto: thegn_core::control_wire::PROTO_VERSION,
                         features: features(),
+                        maintenance: crate::maintenance_status::snapshot(),
                         truncated: false,
                     })
                 }

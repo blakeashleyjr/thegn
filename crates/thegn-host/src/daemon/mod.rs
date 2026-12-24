@@ -2836,7 +2836,7 @@ async fn server_maintenance(
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     let cfg = view_config::current(&svc);
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+    let mut tick = tokio::time::interval(cfg.lifecycle.reaper_interval());
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut startup_tick = true;
     let mut disk_tick = tokio::time::interval(std::time::Duration::from_secs(
@@ -2867,6 +2867,7 @@ async fn server_maintenance(
                 if let Err(error) = pass {
                     tracing::warn!(target: "thegn::daemon", %error, "provider maintenance worker failed");
                 }
+                svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = disk_tick.tick() => {
                 let cfg = view_config::current(&svc);
@@ -2881,6 +2882,7 @@ async fn server_maintenance(
                     None,
                     None,
                 );
+                svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = loc_tick.tick() => {
                 let cfg = view_config::current(&svc);

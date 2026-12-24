@@ -16,7 +16,7 @@
 //!   with status `cold` or `warm` is destroyed through
 //!   `SpritesProvider::destroy` (which proves ownership again itself);
 //! - a `running` one is skipped and warned about once per sprite per process;
-//! - a `creating` record over an hour old whose sprite is absent, and a
+//! - a `creating` record past `[lifecycle] stale_create_secs` whose sprite is absent, and a
 //!   `ready` record over 60 s old whose sprite is absent, are removed (the
 //!   same rules as `thegn env reap --provider sprites`).
 //!
@@ -35,12 +35,15 @@ use thegn_svc::sprites::ledger::{self, LEDGER_PROVIDER, OwnerScope};
 use thegn_svc::vps::registry::{self, VpsRecord};
 
 const KIND: &str = "sprites";
-const TICK_INTERVAL: Duration = Duration::from_secs(300);
-/// A `creating` record with no sprite older than this is stale (as `env reap`).
-const STALE_CREATING_SECS: i64 = 3600;
 /// A `ready` record younger than this is never judged orphaned (a create that
 /// committed after the listing was taken).
+// mechanism: covers the race between the listing and a concurrent create's ledger write
 const ORPHAN_GRACE_SECS: i64 = 60;
+
+/// Reaper tick interval from `[lifecycle] reaper_interval_secs` (floored).
+pub(crate) fn tick_interval(cfg: &Config) -> Duration {
+    cfg.lifecycle.reaper_interval()
+}
 
 /// Sandbox names bound to registered worktrees (offline: never wakes).
 #[derive(Debug, Default)]
@@ -124,8 +127,9 @@ pub fn tick(cfg: &Config) {
     if !cfg.env.values().any(is_sprites_provider_env) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
-    let Some(token) = GATE.try_begin(TICK_INTERVAL) else {
+    static GATE: crate::reaper_policy::ReaperGate =
+        crate::reaper_policy::ReaperGate::new("sprites_reaper");
+    let Some(token) = GATE.try_begin(tick_interval(cfg)) else {
         if let Some(elapsed) =
             GATE.stalled_for(Instant::now(), crate::reaper_policy::STALL_WARN_AFTER)
         {
@@ -258,7 +262,12 @@ fn run_pass(cfg: &Config, envs: &[(String, EnvConfig)]) {
             max_lifetime_secs: env.provider.max_lifetime_secs,
         })
         .collect();
-    let summary = pass(&reap_envs, &bound, thegn_core::util::now_ms());
+    let summary = pass(
+        &reap_envs,
+        &bound,
+        thegn_core::util::now_ms(),
+        cfg.lifecycle.stale_create_secs(),
+    );
     for name in &summary.running {
         if first_running_warning(name) {
             thegn_core::msg::warn(&format!(
@@ -310,7 +319,7 @@ pub(crate) enum Decision {
     Destroy,
     /// Over its lifetime but `running`: never reaped, reported once.
     SkipRunning,
-    /// A `creating` record over an hour old whose sprite is absent.
+    /// A `creating` record past `stale_create_secs` whose sprite is absent.
     ForgetStaleCreating,
     /// A `ready` record past the grace whose sprite is absent.
     ForgetOrphan,
@@ -328,7 +337,9 @@ pub(crate) fn classify(
     row: Option<&SandboxInfo>,
     lifetime_secs: u64,
     now_ms: i64,
+    stale_create_secs: u64,
 ) -> Decision {
+    let stale_create_secs = i64::try_from(stale_create_secs).unwrap_or(i64::MAX);
     let now_s = now_ms.div_euclid(1000);
     let age_secs = if record.created_at > 0 {
         now_s.checked_sub(record.created_at)
@@ -374,7 +385,7 @@ pub(crate) fn classify(
             }
         }
         None => match age_secs {
-            Some(age) if record.state == "creating" && age > STALE_CREATING_SECS => {
+            Some(age) if record.state == "creating" && age > stale_create_secs => {
                 Decision::ForgetStaleCreating
             }
             Some(age) if record.state == "ready" && age > ORPHAN_GRACE_SECS => {
@@ -428,7 +439,12 @@ fn account_lifetime(envs: &[(bool, u64)]) -> u64 {
 
 /// The reap pass (testable core: no config, no stdout). The ledger is the
 /// process registry dir (tests isolate it with `IsolatedState`).
-pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summary {
+pub(crate) fn pass(
+    envs: &[ReapEnv<'_>],
+    bound: &BoundSet,
+    now_ms: i64,
+    stale_create_secs: u64,
+) -> Summary {
     struct Account<'e> {
         envs: Vec<String>,
         policy: Vec<(bool, u64)>,
@@ -505,7 +521,7 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
             {
                 tracing::debug!(target: "thegn::provider", sprite = %record.name, %error, "sprites ownership lease renewal failed");
             }
-            match classify(record, row, lifetime, now_ms) {
+            match classify(record, row, lifetime, now_ms, stale_create_secs) {
                 Decision::Keep => {}
                 Decision::SkipRunning => summary.running.push(record.name.clone()),
                 Decision::Destroy => {
@@ -573,6 +589,12 @@ mod tests {
 
     const NOW_MS: i64 = 1_800_000_000_000;
     const NOW_S: i64 = NOW_MS / 1000;
+    const STALE: u64 = 3600;
+
+    /// `super::pass` with the test stale-create threshold.
+    fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summary {
+        super::pass(envs, bound, now_ms, STALE)
+    }
 
     fn rec(name: &str, state: &str, created_at: i64) -> VpsRecord {
         VpsRecord {
@@ -596,6 +618,13 @@ mod tests {
             state: status.map(String::from),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stale_creating_flips_at_the_configured_threshold() {
+        let at = |age: i64| classify(&rec("a", "creating", NOW_S - age), None, 0, NOW_MS, 900);
+        assert_eq!(at(899), Decision::Keep);
+        assert_eq!(at(901), Decision::ForgetStaleCreating);
     }
 
     #[test]
@@ -717,7 +746,7 @@ mod tests {
         ];
         for (label, record, row, lifetime, want) in cases {
             assert_eq!(
-                classify(&record, row.as_ref(), lifetime, NOW_MS),
+                classify(&record, row.as_ref(), lifetime, NOW_MS, STALE),
                 want,
                 "{label}"
             );

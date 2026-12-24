@@ -1135,6 +1135,46 @@ pub struct LifecycleConfig {
     pub hibernate_after_secs: u64,
     /// `[lifecycle.snapshot]` — where hibernation snapshots live.
     pub snapshot: SnapshotStoreConfig,
+    /// Seconds between provider reaper passes (worker, VPS, Vercel, Sprites,
+    /// Fly) and the daemon maintenance tick. Values under 60 are raised to 60.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub reaper_interval_secs: u64,
+    /// Seconds a `creating` record may stay unfinished before the reapers judge
+    /// the create crashed and reap it (one key for every provider). Values
+    /// under 600 are raised to 600.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub stale_create_secs: u64,
+    /// Seconds to wait before retrying a failed hibernate for the same
+    /// worktree. Values under 60 are raised to 60.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub hibernate_retry_secs: u64,
+}
+
+// floor: a faster reaper tick hammers provider list APIs and the cross-process lease
+pub const REAPER_INTERVAL_FLOOR_SECS: u64 = 60;
+// floor: below this a VPS create still in flight is judged crashed and its record or machine reaped
+pub const STALE_CREATE_FLOOR_SECS: u64 = 600;
+// floor: retrying a failed hibernate faster than this re-runs a 10-minute capture back to back
+pub const HIBERNATE_RETRY_FLOOR_SECS: u64 = 60;
+
+impl LifecycleConfig {
+    /// Reaper tick interval with the floor applied. Callers use this, never the raw field.
+    #[must_use]
+    pub fn reaper_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.reaper_interval_secs.max(REAPER_INTERVAL_FLOOR_SECS))
+    }
+
+    /// Stale-create threshold in seconds with the floor applied.
+    #[must_use]
+    pub fn stale_create_secs(&self) -> u64 {
+        self.stale_create_secs.max(STALE_CREATE_FLOOR_SECS)
+    }
+
+    /// Failed-hibernate retry delay with the floor applied.
+    #[must_use]
+    pub fn hibernate_retry(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.hibernate_retry_secs.max(HIBERNATE_RETRY_FLOOR_SECS))
+    }
 }
 
 impl Default for LifecycleConfig {
@@ -1152,6 +1192,9 @@ impl Default for LifecycleConfig {
             pool: PoolConfig::default(),
             hibernate_after_secs: 3600,
             snapshot: SnapshotStoreConfig::default(),
+            reaper_interval_secs: 300,
+            stale_create_secs: 3600,
+            hibernate_retry_secs: 1800,
         }
     }
 }
@@ -1727,6 +1770,20 @@ mod tests {
         let l = LifecycleConfig::default();
         assert_eq!(l.hibernate_after_secs, 3600);
         assert_eq!(l.snapshot.backend, SnapshotBackend::Local);
+    }
+
+    #[test]
+    fn lifecycle_maintenance_keys_default_and_floor() {
+        let mut l = LifecycleConfig::default();
+        assert_eq!(l.reaper_interval().as_secs(), 300);
+        assert_eq!(l.stale_create_secs(), 3600);
+        assert_eq!(l.hibernate_retry().as_secs(), 1800);
+        l.reaper_interval_secs = 10;
+        l.stale_create_secs = 5;
+        l.hibernate_retry_secs = 1;
+        assert_eq!(l.reaper_interval().as_secs(), 60);
+        assert_eq!(l.stale_create_secs(), 600);
+        assert_eq!(l.hibernate_retry().as_secs(), 60);
     }
 
     #[test]
