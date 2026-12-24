@@ -19,7 +19,7 @@
 //! finished" story is a plain unit test with a recording transmitter; the live
 //! driver instantiates it with the client's `StreamSender`.
 
-use thegn_client::platform::monotonic_ms;
+use thegn_client::platform::input_clock_ms;
 use thegn_client::{ClientError, StreamSender};
 
 use super::PaneId;
@@ -95,7 +95,7 @@ impl<T: PaneTx> PaneChannel<T> {
     /// Send input now, or park it until the attach completes. After a
     /// reconnect the client library holds it (and drops it if stale).
     pub fn input(&mut self, pane: PaneId, bytes: Vec<u8>) -> Notice {
-        self.input_at(pane, bytes, monotonic_ms())
+        self.input_at(pane, bytes, input_clock_ms())
     }
 
     /// Send or park typed input while preserving its original age.
@@ -160,7 +160,7 @@ impl<T: PaneTx> PaneChannel<T> {
         for p in self.pending.drain() {
             let r = match p {
                 Pending::Input { bytes, typed_at_ms } => {
-                    if monotonic_ms().saturating_sub(typed_at_ms) > 3_000 {
+                    if input_clock_ms().saturating_sub(typed_at_ms) > 3_000 {
                         notes.push(format!(
                             "pane {pane}: discarded stale typed input while attaching"
                         ));
@@ -323,9 +323,8 @@ mod tests {
     fn initial_attach_drops_stale_typed_input_but_delivers_paste_as_paste() {
         let rec = Rec::default();
         let mut ch = PaneChannel::<Rec>::new(true);
-        // The clock counts from process start, so input typed at 0 is only
-        // stale once the process is older than the 3 s window.
-        while monotonic_ms() <= 3_000 {
+        // The input clock has an absolute origin, so input typed at 0 is stale.
+        while input_clock_ms() <= 3_000 {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         ch.input_at(1, b"stale".to_vec(), 0);

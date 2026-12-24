@@ -9,9 +9,11 @@ The Nix flake SHALL expose a transferable Linux OCI archive as
 SHALL use a Linux builder and produce an archive that native Podman can load.
 The image SHALL contain the Iroh-enabled glibc `thegn`, the static
 `thegn-musl` worker discoverable as `/bin/thegn-musl`, git, gh, an SSH client,
-CA certificates, and tini. The image tag SHALL match the workspace version for
-the admitted release tag. The server process SHALL run as uid 1000 and use
-`/data` as its XDG state home.
+CA certificates, tini, mosh-server, ncurses terminfo including `xterm-ghostty`,
+procps, and the sqlite CLI. The image environment SHALL set `LANG=C.UTF-8`
+backed by an installed UTF-8 locale archive and SHALL set `TERMINFO_DIRS`. The
+image tag SHALL match the workspace version for the admitted release tag. The
+server process SHALL run as uid 1000 and use `/data` as its XDG state home.
 
 #### Scenario: Build the server image
 
@@ -19,6 +21,12 @@ the admitted release tag. The server process SHALL run as uid 1000 and use
   `.#thegn-server-image`
 - **THEN** the result is a loadable OCI archive tagged with the workspace
   version and includes the server, discoverable bridge, and runtime tools
+
+#### Scenario: Interactive terminal tooling
+
+- **WHEN** a shell runs in the image as uid 1000
+- **THEN** `mosh-server --version`, `infocmp xterm-ghostty`, and
+  `thegn --version` succeed under `LANG=C.UTF-8`
 
 ### Requirement: Release-train image artifact
 
@@ -45,13 +53,31 @@ not match the artifact's admitted release tag.
 
 ### Requirement: Supervised server process
 
-The image entrypoint SHALL create a fresh private `XDG_RUNTIME_DIR` for each
-start with mode 0700, run the server as uid 1000 with `/data` as
+The image entrypoint SHALL use a fixed `/run/user/1000` `XDG_RUNTIME_DIR` with
+mode 0700, owned by uid 1000, and remove leftover control sockets there before
+starting the server. The image SHALL provide `/bin/thegn-admin`. The entrypoint
+SHALL run the server as uid 1000 with `/data` as
 `XDG_STATE_HOME`, and forward host-supplied serve options after
 `--no-pair-url`. Startup SHALL print its endpoint without printing a pairing
 credential. The entrypoint SHALL supervise the server, forward termination
 signals, exit successfully after graceful termination, and return a non-zero
-status when `thegn serve` exits unsuccessfully.
+status when `thegn serve` exits unsuccessfully. Before it drops privileges, the
+entrypoint SHALL give a `/data` directory whose uid is not 1000 ownership by
+`1000:1000` and mode 0700, without changing anything inside it, and SHALL exit
+non-zero with a diagnostic when it cannot.
+
+#### Scenario: Fresh root-owned volume
+
+- **WHEN** the container starts with a root-owned volume mounted at `/data`
+- **THEN** `/data` becomes owned by uid 1000 with mode 0700 and the server
+  starts and writes its state there
+
+#### Scenario: Volume already owned by the service uid
+
+- **WHEN** the container starts with `/data` owned by uid 1000 and a different
+  gid, with a mode that permits the service uid to write
+- **THEN** the entrypoint preserves `/data`'s gid and mode and the server
+  starts and writes its state there
 
 #### Scenario: Server exits
 
@@ -63,6 +89,13 @@ status when `thegn serve` exits unsuccessfully.
 - **WHEN** the container receives SIGTERM while the server is running
 - **THEN** the entrypoint forwards the signal and the container exits
   successfully after the server shuts down
+
+#### Scenario: Admin shell reaches the serve daemon
+
+- **WHEN** an operator runs `thegn-admin session list` in a root shell
+- **THEN** it reaches the running serve daemon and does not start another
+- **AND** the image smoke confirms this by checking that the command succeeds
+  and only one `thegn` serve or daemon process is running
 
 ### Requirement: Host-selected publication target
 

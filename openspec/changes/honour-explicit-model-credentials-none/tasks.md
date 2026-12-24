@@ -1,0 +1,3 @@
+- [x] Pass explicitness into the model-credential grant at every caller.
+- [x] Reword the validation message and the help pages.
+- [x] Test explicit `none` and the unchanged unset default.

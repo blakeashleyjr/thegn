@@ -56,23 +56,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::control_dto::{SessionInfo, WorktreeInfo};
 use crate::control_wire::{EventFrame, MAX_WIRE_PAYLOAD};
 
-/// `Hello.features` entry advertising the view stream.
-pub const FEATURE_VIEWS_V1: &str = "views.v1";
-/// `Hello.features` entry advertising the typed sidebar stream.
-pub const FEATURE_SIDEBAR_V1: &str = "sidebar.v1";
-/// `Hello.features` entry advertising rich pull-request review views.
-pub const FEATURE_REVIEW_V1: &str = "review.v1";
-/// `Hello.features` entry advertising the personal notification inbox view.
-pub const FEATURE_NOTIFICATIONS_V1: &str = "notifications.v1";
-/// `Hello.features` entry advertising the monthly calendar view.
-pub const FEATURE_CALENDAR_V1: &str = "calendar.v1";
-/// `Hello.features` entry advertising the pipeline board view.
-pub const FEATURE_PIPELINE_V1: &str = "pipeline.v1";
-/// `Hello.features` entry advertising the open share/forward view.
-pub const FEATURE_SHARES_V1: &str = "shares.v1";
-/// `Hello.features` entry advertising the plugin counters and status-bar
-/// segments view.
-pub const FEATURE_PLUGINS_V1: &str = "plugins.v1";
+pub use crate::features::{
+    FEATURE_CALENDAR_V1, FEATURE_CONTAINERS_V1, FEATURE_NOTIFICATIONS_V1,
+    FEATURE_PIPELINE_V1, FEATURE_PLUGINS_V1, FEATURE_REVIEW_V1, FEATURE_SHARES_V1,
+    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1,
+};
 
 /// Body schema number carried by every snapshot. Bumped only when an existing
 /// field changes meaning; additive fields never bump it.
@@ -106,7 +94,7 @@ pub const MAX_SECTION_DETAIL: usize = 2048;
 /// The name of one view topic.
 ///
 /// Wire form is a string: `sessions`, `worktrees`, `status`, `config`, `weather`,
-/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `plugins`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
+/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `lead`, `containers`, `plugins`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
 /// malformed `panel:` topic) is [`TopicId::Unknown`] and keeps its raw text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TopicId {
@@ -143,6 +131,11 @@ pub enum TopicId {
     Pipeline,
     /// Open ingress shares and port forwards (contains sensitive URLs).
     Shares,
+    /// Containers running on the service host (the System tab's Sandbox
+    /// section).
+    Containers,
+    /// The Lead's status: state, approvals, lanes, last action.
+    Lead,
     /// Plugin runtime counters and status-bar segments.
     Plugins,
     /// A topic this build does not know (forward compatibility).
@@ -187,6 +180,8 @@ impl TopicId {
             }
             "pipeline" => TopicId::Pipeline,
             "shares" => TopicId::Shares,
+            "containers" => TopicId::Containers,
+            "lead" => TopicId::Lead,
             "plugins" => TopicId::Plugins,
             "sidebar" => TopicId::Sidebar,
             _ => match raw.strip_prefix("panel:") {
@@ -235,6 +230,8 @@ impl TopicId {
             TopicId::Calendar { year, month } => format!("calendar:{year:04}-{month:02}"),
             TopicId::Pipeline => "pipeline".into(),
             TopicId::Shares => "shares".into(),
+            TopicId::Containers => "containers".into(),
+            TopicId::Lead => "lead".into(),
             TopicId::Plugins => "plugins".into(),
             TopicId::Sidebar => "sidebar".into(),
             TopicId::Panel(path) => format!("panel:{}", percent_encode(path)),
@@ -272,6 +269,8 @@ impl TopicId {
             TopicId::Calendar { .. } => "calendar",
             TopicId::Pipeline => "pipeline",
             TopicId::Shares => "shares",
+            TopicId::Containers => "containers",
+            TopicId::Lead => "lead",
             TopicId::Plugins => "plugins",
             TopicId::Sidebar => "sidebar",
             TopicId::Panel(_) => "panel",
@@ -360,7 +359,7 @@ impl JsonSchema for TopicId {
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+            "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `containers`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
         })
     }
 }
@@ -756,6 +755,10 @@ pub struct SidebarWorktreeView {
     pub dirty: u32,
     pub ahead: u32,
     pub behind: u32,
+    /// Dirty/ahead/behind are not read yet (cold cache); the zeros above mean
+    /// "unknown", not "clean". A later frame clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_pending: bool,
     pub pr: Option<SidebarPrView>,
     pub ci: Option<String>,
     /// Activity tier, omitted until the daemon has an authoritative value.
@@ -1312,6 +1315,38 @@ pub struct PipelineView {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LeadMeterView {
+    pub used: u32,
+    pub limit: u32,
+}
+
+/// The daemon's current Lead status and bounded activity facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LeadStatusView {
+    pub configured: bool,
+    pub login: bool,
+    pub listener: bool,
+    /// LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.
+    pub state: String,
+    pub paused: Option<bool>,
+    pub tab_sessions: u32,
+    pub headless_running: bool,
+    pub in_flight_until: Option<i64>,
+    pub approvals: Option<u32>,
+    pub first_request: Option<String>,
+    pub lanes: Option<LeadMeterView>,
+    pub automation_lanes: Option<u32>,
+    pub spawns: Option<LeadMeterView>,
+    pub last: Option<String>,
+    pub last_at: Option<i64>,
+    pub error: Option<String>,
+    pub token_ttl_secs: u64,
+    pub truncated: bool,
+}
+
 /// One live share or port forward visible in the TUI's open-shares overlay.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1343,6 +1378,31 @@ pub struct ShareViewItem {
 #[serde(default)]
 pub struct SharesView {
     pub items: Vec<ShareViewItem>,
+    pub truncated: bool,
+}
+
+/// One container on the service host, as the Sandbox section lists it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ContainerViewItem {
+    pub name: String,
+    pub image: String,
+    /// The engine's status text (`Up 3 minutes`, `Exited (0) …`).
+    pub status: String,
+    /// Whether thegn owns the container (its name carries thegn's prefix).
+    /// Foreign containers are listed read-only.
+    pub ours: bool,
+    /// The container engine that reported it (`docker`, `podman`, …).
+    pub backend: String,
+}
+
+/// `containers`: the containers running on the service host, thegn-owned
+/// first. Workspace data: it describes the machine the service runs on, so a
+/// remote client sees the service host's estate, never its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ContainersView {
+    pub items: Vec<ContainerViewItem>,
     pub truncated: bool,
 }
 
@@ -1408,7 +1468,22 @@ pub struct StatusView {
     pub proto: u32,
     /// `Hello.features` this daemon advertises.
     pub features: Vec<String>,
+    /// Last and next run of each self-throttled maintenance pass the daemon has
+    /// started since it booted. A pass that has not run yet is absent.
+    pub maintenance: Vec<MaintenancePassView>,
     pub truncated: bool,
+}
+
+/// One self-throttled maintenance pass (provider reaper, DB maintenance) in the daemon process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct MaintenancePassView {
+    pub name: String,
+    /// Unix ms the last pass started.
+    pub last_run_ms: i64,
+    /// Earliest unix ms the next pass may start.
+    pub next_run_ms: i64,
+    pub in_flight: bool,
 }
 
 /// Full normal action-to-chord projection from the daemon's effective
@@ -1580,7 +1655,23 @@ impl ViewBody for PipelineView {
     }
 }
 
+impl ViewBody for LeadStatusView {
+    fn shrink(&mut self) -> bool {
+        self.first_request.take().is_some() || self.last.take().is_some()
+    }
+    fn mark_truncated(&mut self) { self.truncated = true; }
+}
+
 impl ViewBody for SharesView {
+    fn shrink(&mut self) -> bool {
+        halve(&mut self.items)
+    }
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+}
+
+impl ViewBody for ContainersView {
     fn shrink(&mut self) -> bool {
         halve(&mut self.items)
     }
@@ -1655,7 +1746,7 @@ impl ViewBody for CalendarView {
 
 impl ViewBody for StatusView {
     fn shrink(&mut self) -> bool {
-        halve(&mut self.features)
+        halve(&mut self.features) || halve(&mut self.maintenance)
     }
     fn mark_truncated(&mut self) {
         self.truncated = true;
@@ -1707,6 +1798,8 @@ pub enum ViewData {
     Calendar(CalendarView),
     Pipeline(PipelineView),
     Shares(SharesView),
+    Containers(ContainersView),
+    Lead(LeadStatusView),
     Plugins(PluginsView),
     /// The service could not fit the body into one frame even after cutting
     /// rows ([`TRUNCATED_BODY`]). Distinct from an empty body: draw "too large",
@@ -1760,6 +1853,8 @@ impl ViewData {
             TopicId::Calendar { .. } => ViewData::Calendar(typed(body)?),
             TopicId::Pipeline => ViewData::Pipeline(typed(body)?),
             TopicId::Shares => ViewData::Shares(typed(body)?),
+            TopicId::Containers => ViewData::Containers(typed(body)?),
+            TopicId::Lead => ViewData::Lead(typed(body)?),
             TopicId::Plugins => ViewData::Plugins(typed(body)?),
             TopicId::Unknown(_) => ViewData::Unknown(typed(body)?),
         })
@@ -1917,9 +2012,23 @@ impl ViewCache {
         }
     }
 
+    pub fn lead(&self) -> Option<&LeadStatusView> {
+        match self.get(&TopicId::Lead)? {
+            ViewData::Lead(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub fn weather(&self) -> Option<&WeatherView> {
         match self.get(&TopicId::Weather)? {
             ViewData::Weather(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn containers(&self) -> Option<&ContainersView> {
+        match self.get(&TopicId::Containers)? {
+            ViewData::Containers(v) => Some(v),
             _ => None,
         }
     }
@@ -2127,11 +2236,13 @@ mod tests {
             TopicId::Metrics,
             TopicId::Usage,
             TopicId::Notifications,
+            TopicId::Lead,
             TopicId::Calendar {
                 year: 2026,
                 month: 3,
             },
             TopicId::Sidebar,
+            TopicId::Containers,
             TopicId::PanelSection {
                 worktree: "wt_0123456789abcdef".into(),
                 section: PanelSection::Ci,
@@ -2258,6 +2369,10 @@ mod tests {
                 r#"{"items":[{"kind":"share","target":"3000","url":"https://share.invalid/x","expires_at_ms":null,"worktree":"/tmp/wt"}],"truncated":false}"#,
             ),
             (
+                "lead",
+                r#"{"configured":true,"state":"working","paused":false,"tab_sessions":1,"headless_running":false,"in_flight_until":null,"approvals":0,"first_request":null,"lanes":{"used":1,"limit":2},"automation_lanes":0,"spawns":{"used":1,"limit":24},"last":null,"last_at":null,"error":null,"token_ttl_secs":0,"truncated":false}"#,
+            ),
+            (
                 "plugins",
                 r#"{"published":true,"live":true,"rows":[{"plugin":"clock","in_flight":1}],"segments":[{"plugin":"clock","label":"Clock","text":"12:00"}],"truncated":false}"#,
             ),
@@ -2266,6 +2381,23 @@ mod tests {
             assert_eq!(topic_id.wire(), topic);
             assert!(ViewData::parse(&topic_id, body.as_bytes()).is_some());
         }
+    }
+
+    #[test]
+    fn containers_topic_round_trips_and_parses_a_typed_body() {
+        let topic = TopicId::parse("containers");
+        assert_eq!(topic, TopicId::Containers);
+        assert_eq!(topic.wire(), "containers");
+        assert_eq!(topic.kind(), "containers");
+        let body = br#"{"items":[{"name":"thegn-wt-1","image":"img:1","status":"Up 3 minutes","ours":true,"backend":"podman"}],"truncated":false}"#;
+        let Some(ViewData::Containers(view)) = ViewData::parse(&topic, body) else {
+            panic!("containers topic was not typed")
+        };
+        assert_eq!(view.items.len(), 1);
+        assert!(view.items[0].ours);
+        assert_eq!(view.items[0].backend, "podman");
+        // A malformed parameter is not the containers topic.
+        assert!(!TopicId::parse("containers:x").is_known());
     }
 
     #[test]
@@ -2360,6 +2492,7 @@ mod tests {
         assert_eq!(p.pr, Section::NotConfigured);
         let st: StatusView = serde_json::from_str(r#"{"session_count":3}"#).unwrap();
         assert_eq!(st.session_count, 3);
+        assert!(st.maintenance.is_empty());
         let w: WorktreesView = serde_json::from_str(r#"{"worktrees":[]}"#).unwrap();
         assert!(w.worktrees.is_empty());
     }
@@ -2412,6 +2545,7 @@ mod tests {
             "accepting":true,
             "proto":7,
             "features":["views.v1","sidebar.v1"],
+            "maintenance":[{"name":"vps_reaper","last_run_ms":1000,"next_run_ms":301000,"in_flight":true}],
             "truncated":true
         }"#;
 
@@ -2439,6 +2573,7 @@ mod tests {
                     dirty: 2,
                     ahead: 3,
                     behind: 4,
+                    git_pending: false,
                     pr: Some(SidebarPrView {
                         number: 42,
                         state: "open".into(),
@@ -2472,6 +2607,12 @@ mod tests {
                 accepting: true,
                 proto: 7,
                 features: vec!["views.v1".into(), "sidebar.v1".into()],
+                maintenance: vec![MaintenancePassView {
+                    name: "vps_reaper".into(),
+                    last_run_ms: 1000,
+                    next_run_ms: 301_000,
+                    in_flight: true,
+                }],
                 truncated: true,
             }
         );
@@ -2730,6 +2871,102 @@ mod tests {
                 .unwrap()
                 .truncated
         );
+    }
+
+    /// The owner-scale fleet: 2500 worktrees spread over 10 repos.
+    const FLEET_ROWS: usize = 2500;
+
+    fn fleet_repo_root(i: usize) -> String {
+        format!("/home/user/code/organisation/repo-{:02}", i % 10)
+    }
+
+    fn fleet_branch(i: usize) -> String {
+        format!("tg/feature-name-{i}")
+    }
+
+    /// About 80 characters, like a managed worktree path.
+    fn fleet_path(i: usize) -> String {
+        format!(
+            "/home/user/code/.thegn/worktrees/repo-{:02}/tg-feature-name-{i}--{i:016x}",
+            i % 10
+        )
+    }
+
+    fn fleet_sidebar_row(i: usize) -> SidebarWorktreeView {
+        SidebarWorktreeView {
+            id: format!("wt_{i:016x}"),
+            path: fleet_path(i),
+            workspace_slug: format!("repo-{:02}", i % 10),
+            workspace_name: format!("Repo {:02}", i % 10),
+            workspace_kind: "repo".into(),
+            tab_name: format!("repo-{:02}/{}", i % 10, fleet_branch(i)),
+            repo_root: fleet_repo_root(i),
+            branch: fleet_branch(i),
+            position: i as i64,
+            created_at: 1_766_000_000 + i as i64,
+            dirty: 3,
+            ahead: 2,
+            behind: 1,
+            pr: Some(SidebarPrView {
+                number: 4000 + i as u64,
+                state: "open".into(),
+            }),
+            ci: Some("pass".into()),
+            ..SidebarWorktreeView::default()
+        }
+    }
+
+    /// Prints the cost of a body before fitting, so the number is the real
+    /// bytes per row even when [`encode_fitting`] goes on to cut rows.
+    #[allow(clippy::disallowed_macros, reason = "test measurement output")]
+    fn print_fleet_cost<T: Serialize>(name: &str, view: &T) {
+        let full = serde_json::to_vec(view).unwrap().len();
+        eprintln!(
+            "{name} view: {full} bytes unfitted, {} bytes/row at N={FLEET_ROWS}, limit {MAX_VIEW_BODY}",
+            full / FLEET_ROWS
+        );
+    }
+
+    #[test]
+    fn worktrees_view_fits_an_owner_scale_fleet() {
+        let view = WorktreesView {
+            worktrees: (0..FLEET_ROWS)
+                .map(|i| WorktreeInfo {
+                    id: format!("wt_{i:016x}"),
+                    path: fleet_path(i),
+                    branch: fleet_branch(i),
+                    repo_root: fleet_repo_root(i),
+                    location: String::new(),
+                    created_at: 1_766_000_000 + i as i64,
+                })
+                .collect(),
+            truncated: false,
+        };
+        print_fleet_cost("worktrees", &view);
+        let back: WorktreesView = serde_json::from_slice(&encode_fitting(view)).unwrap();
+        assert!(
+            !back.truncated,
+            "worktrees body truncated at N={FLEET_ROWS}: kept {} rows",
+            back.worktrees.len()
+        );
+        assert_eq!(back.worktrees.len(), FLEET_ROWS);
+    }
+
+    #[test]
+    #[ignore = "fails until PERF-05: a 2500-row sidebar body exceeds MAX_VIEW_BODY and is halved (THE-4533)"]
+    fn sidebar_view_fits_an_owner_scale_fleet() {
+        let view = SidebarView {
+            worktrees: (0..FLEET_ROWS).map(fleet_sidebar_row).collect(),
+            ..SidebarView::default()
+        };
+        print_fleet_cost("sidebar", &view);
+        let back: SidebarView = serde_json::from_slice(&encode_fitting(view)).unwrap();
+        assert!(
+            !back.truncated,
+            "sidebar body truncated at N={FLEET_ROWS}: kept {} rows",
+            back.worktrees.len()
+        );
+        assert_eq!(back.worktrees.len(), FLEET_ROWS);
     }
 
     /// A body whose size no row-dropping can fix still yields a frame-sized,

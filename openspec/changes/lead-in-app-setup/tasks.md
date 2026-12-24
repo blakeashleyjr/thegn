@@ -10,3 +10,7 @@
 - [x] 8. "Lead — set up" sidebar row (both channels) and welcome-tour key open the flow
 - [x] 9. Lead checks run in a background job and print in the flow's last step
 - [x] 10. Restart confirm counts live daemon sessions
+- [x] 11. Login tab exit resumes setup by itself (THE-4071)
+- [x] 12. Readiness facts probed on workers and cached for the jump; listener and keychain aware
+- [x] 13. Read-only or linked config shows the TOML; `written` uses the effective config
+- [ ] 14. Live check of the keychain login on macOS

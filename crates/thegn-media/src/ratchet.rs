@@ -78,12 +78,19 @@ fn read_allowlist<R: RatchetIo>(
     let contents = reader
         .read_to_string(&path)
         .map_err(|error| io_failure("read allowlist", &path, error))?;
-    let entries: BTreeSet<String> = contents
+    let mut entries = BTreeSet::new();
+    for line in contents
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect();
+    {
+        if !entries.insert(line.to_string()) {
+            return Err(format!(
+                "allowlist {}: duplicate entry {line:?}",
+                path.display()
+            ));
+        }
+    }
     let explicitly_empty = contents
         .lines()
         .map(str::trim)
@@ -1239,6 +1246,21 @@ let newline = '\n'; let unicode = '\u{1f600}'; let byte_quote = b'"';
         let error =
             file_ratchet_with(&RealIo, &manifest, "t.txt", &[], hit, "why", false).unwrap_err();
         assert!(error.contains("stale entries"));
+    }
+
+    #[test]
+    fn duplicate_allowlist_entry_is_an_error() {
+        let (tmp, manifest) = temp_crate();
+        let path = tmp.path().join("test/t.txt");
+        std::fs::write(&path, "a.rs\nc.rs\na.rs\n").unwrap();
+        let hit = |key: &str, _: &str| key == "a.rs" || key == "c.rs";
+        let error = file_ratchet_with(&RealIo, &manifest, "t.txt", &[], hit, "why", false)
+            .unwrap_err();
+        assert!(error.contains("duplicate entry"), "{error}");
+
+        file_ratchet_with(&RealIo, &manifest, "t.txt", &[], hit, "why", true).unwrap();
+        let written = std::fs::read_to_string(path).unwrap();
+        assert_eq!(written.lines().filter(|line| *line == "a.rs").count(), 1);
     }
 
     #[test]

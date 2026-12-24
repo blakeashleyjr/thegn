@@ -40,6 +40,7 @@ pub(crate) fn admit_with_pending(
 fn with_pending(usage: BudgetUsage, pending: &BudgetUsage) -> BudgetUsage {
     BudgetUsage {
         active_lanes: usage.active_lanes.saturating_add(pending.active_lanes),
+        all_lanes: usage.all_lanes,
         spawns_24h: usage.spawns_24h.saturating_add(pending.spawns_24h),
     }
 }
@@ -150,12 +151,14 @@ mod tests {
     fn discount_own_row_removes_one_spawn_and_one_lane_for_a_new_lane() {
         let u = BudgetUsage {
             active_lanes: 2,
+            all_lanes: 0,
             spawns_24h: 12,
         };
         assert_eq!(
             discount_own_row(u, SpawnKind::NewLane),
             BudgetUsage {
                 active_lanes: 1,
+                all_lanes: 0,
                 spawns_24h: 11
             }
         );
@@ -163,6 +166,7 @@ mod tests {
             discount_own_row(u, SpawnKind::Session),
             BudgetUsage {
                 active_lanes: 2,
+                all_lanes: 0,
                 spawns_24h: 11
             }
         );
@@ -176,16 +180,19 @@ mod tests {
     fn with_pending_adds_saturating() {
         let u = BudgetUsage {
             active_lanes: 1,
+            all_lanes: 0,
             spawns_24h: u32::MAX,
         };
         let p = BudgetUsage {
             active_lanes: 1,
+            all_lanes: 0,
             spawns_24h: 1,
         };
         assert_eq!(
             with_pending(u, &p),
             BudgetUsage {
                 active_lanes: 2,
+                all_lanes: 0,
                 spawns_24h: u32::MAX
             }
         );
@@ -255,6 +262,7 @@ mod tests {
     fn decide_applies_the_core_policy_to_a_good_read() {
         let full = BudgetUsage {
             active_lanes: 2,
+            all_lanes: 0,
             spawns_24h: 0,
         };
         assert_eq!(
