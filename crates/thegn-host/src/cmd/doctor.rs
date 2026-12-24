@@ -4948,16 +4948,9 @@ fn model_proxy_report(cfg: &Config) {
         "  tgproxy       {}",
         crate::model_proxy_daemon::tgproxy_report()
     );
-    let loopback = mp.listen_is_loopback();
-    outln!(
-        "  listen        {}{}",
-        mp.listen,
-        if loopback {
-            ""
-        } else {
-            "  WARNING: non-loopback exposes metered spend"
-        }
-    );
+    for line in model_proxy_listen_lines(mp) {
+        outln!("{line}");
+    }
     match crate::model_proxy_daemon::probe_up(mp) {
         Ok(reachable) => outln!("  reachable     {}", yn(reachable)),
         Err(error) => outln!("  reachability error: {error:#}"),
@@ -5003,6 +4996,23 @@ fn model_proxy_report(cfg: &Config) {
     for w in mp.warnings() {
         outln!("  ! {w}");
     }
+}
+
+/// The `listen` line, plus either the validation error that keeps the proxy from
+/// starting or the advisory for a deliberately exposed listener.
+fn model_proxy_listen_lines(mp: &thegn_core::config_model_proxy::ModelProxyConfig) -> Vec<String> {
+    if let Some(error) = mp.listen_error() {
+        return vec![
+            format!("  listen        {}", mp.listen),
+            format!("  ERROR: {error}"),
+        ];
+    }
+    let warning = if mp.listen_is_loopback() {
+        ""
+    } else {
+        "  WARNING: non-loopback exposes metered spend"
+    };
+    vec![format!("  listen        {}{warning}", mp.listen)]
 }
 
 /// Describes a provider `api_key` SecretRef's resolvability without ever
@@ -5059,6 +5069,7 @@ fn model_proxy_json(cfg: &Config) -> serde_json::Value {
         "tgproxy_skipped": tgproxy_skipped,
         "listen": mp.listen,
         "loopback": mp.listen_is_loopback(),
+        "listen_error": mp.listen_error(),
         "reachable": probe.as_ref().ok().copied(),
         "reachability_error": probe.err().map(|error| format!("{error:#}")),
         "routing": mp.routing.as_str(),
@@ -11644,6 +11655,37 @@ mod tests {
                 .as_str()
                 .is_some_and(|error| error.contains("invalid [model_proxy] listen address"))
         );
+    }
+
+    #[test]
+    fn model_proxy_doctor_separates_a_refused_listen_from_an_opted_in_one() {
+        let mut cfg = Config {
+            model_proxy: thegn_core::config_model_proxy::ModelProxyConfig {
+                enabled: true,
+                listen: "0.0.0.0:47997".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let value = model_proxy_json(&cfg);
+        assert!(
+            value["listen_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("allow_non_loopback"))
+        );
+        assert_eq!(value["warnings"], serde_json::json!([]));
+        let text = model_proxy_listen_lines(&cfg.model_proxy).join("\n");
+        assert!(text.contains("ERROR:"), "{text}");
+        assert!(!text.contains("WARNING"), "{text}");
+
+        cfg.model_proxy.allow_non_loopback = true;
+        let value = model_proxy_json(&cfg);
+        assert!(value["listen_error"].is_null());
+        assert_eq!(value["warnings"].as_array().map(Vec::len), Some(1));
+        let text = model_proxy_listen_lines(&cfg.model_proxy).join("\n");
+        assert!(text.contains("WARNING"), "{text}");
+        assert!(!text.contains("ERROR:"), "{text}");
     }
 
     #[test]

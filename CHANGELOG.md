@@ -7,12 +7,13 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The model proxy refuses a non-loopback `listen` unless `[model_proxy] allow_non_loopback = true`. Its `/metrics`, `/resolved` and `/stats` endpoints now require the host usage-push token, so an external Prometheus scrape of `/metrics` must send it as a bearer token. `thegn` no longer reuses an older `tgproxy`: upgrade both together, then run `thegn proxy stop` so the old daemon is replaced.
+
 ### Changed
 
 - GUI: control requests are built from typed `thegn-client` routes.
-
-
-### Changed
 
 - `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
 
