@@ -16,7 +16,8 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::control::Scope;
 
@@ -53,7 +54,7 @@ const T_VIEW_DELTA: u8 = 14;
 const T_VIEW_GONE: u8 = 15;
 /// Acknowledges the highest attach input sequence applied by the daemon.
 const T_INPUT_ACK: u8 = 16;
-pub const FEATURE_INPUT_ACK_V1: &str = "input-ack.v1";
+pub use crate::features::FEATURE_INPUT_ACK_V1;
 
 /// The maximum number of bytes accepted for a session filter, and for a session
 /// id at creation: bounding ids keeps every pane frame header representable in
@@ -117,6 +118,170 @@ pub const FEED_KINDS: &[&str] = &[
     "hello", "snapshot", "delta", "activity", "lease", "pairing", "sessions", "exit", "lagged",
 ];
 
+/// A limit whose value this build cannot read counts as not advertised: a
+/// greeting is never refused over a limit.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+fn lenient_limits<'de, D>(deserializer: D) -> Result<Box<HelloLimits>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Box::new(serde_json::from_value(value).unwrap_or_default()))
+}
+
+/// The caps a daemon enforces, advertised in [`Hello::limits`] so a client can
+/// respect them instead of learning them by being refused.
+///
+/// An absent field means not advertised (an older daemon), never unlimited.
+/// Unknown fields are ignored and a mistyped value reads as absent. The stream
+/// and connection caps bind remote pairings; a same-user local client is
+/// exempt from them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloLimits {
+    /// Live attach streams one pairing may hold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub attach_streams_per_pairing: Option<u32>,
+    /// Live attach streams all remote pairings together may hold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub attach_streams_total: Option<u32>,
+    /// Event, view and SSE streams one pairing may hold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub feed_streams_per_pairing: Option<u32>,
+    /// Event, view and SSE streams all remote pairings together may hold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub feed_streams_total: Option<u32>,
+    /// Concurrent event stream connections one listener accepts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub event_stream_connections: Option<u32>,
+    /// Largest HTTP request body.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub request_body_bytes: Option<u64>,
+    /// Largest single input message on an attach.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub attach_input_bytes: Option<u64>,
+    /// Largest `paste` message on an attach; a larger one is refused whole.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub paste_bytes: Option<u64>,
+    /// Live WebSocket tickets one pairing may hold.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub ws_tickets_per_pairing: Option<u32>,
+    /// Live WebSocket tickets retained by the daemon.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub ws_tickets_total: Option<u32>,
+    /// Lifetime of a WebSocket ticket, in seconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub ws_ticket_ttl_secs: Option<u64>,
+    /// How long a completed `Idempotency-Key` stays replayable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_ttl_secs: Option<u64>,
+    /// Keys retained per principal; the oldest completed ones go first.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_keys: Option<u32>,
+    /// Shortest accepted HTTP `Idempotency-Key`, in bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_key_min_bytes: Option<u32>,
+    /// Longest accepted HTTP `Idempotency-Key`, in bytes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_key_max_bytes: Option<u32>,
+    /// Largest response body retained for idempotent replay.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub idempotency_replay_body_bytes: Option<u64>,
+    /// As `idempotency_ttl_secs`, for session input, which has its own
+    /// in-memory key store.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub input_idempotency_ttl_secs: Option<u64>,
+    /// Session input keys retained by the whole daemon.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub input_idempotency_keys: Option<u32>,
+}
+
+impl HelloLimits {
+    /// Whether nothing is advertised.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Server greeting on a fresh event stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -147,6 +312,15 @@ pub struct Hello {
     /// keeps the v1 byte layout exactly and stays decodable by older clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
+    /// The caps this daemon enforces, boxed to keep every other frame small.
+    /// Additive like `features`: omitted when
+    /// empty, and an older daemon advertises none.
+    #[serde(
+        default,
+        skip_serializing_if = "HelloLimits::is_empty",
+        deserialize_with = "lenient_limits"
+    )]
+    pub limits: Box<HelloLimits>,
 }
 
 impl Hello {
@@ -1247,7 +1421,7 @@ impl EventDecoder {
 
 /// `mcp_proxy.profile_env` (Read; HTTP + CLI; b155 THE-2222): which
 /// `[mcp_proxy.profiles]` entry's resolved server env to return.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileEnvRequest {
     pub profile: String,
@@ -1329,6 +1503,7 @@ mod tests {
             server: "testhost thegn 0.1".into(),
             scopes: vec![Scope::Read, Scope::Git],
             features: Vec::new(),
+            limits: Box::default(),
         }));
         roundtrip(EventFrame::SessionModel(SessionModel {
             session_id: "sess-1".into(),
@@ -1477,6 +1652,7 @@ mod tests {
             server: "test".into(),
             scopes: vec![Scope::Read],
             features: Vec::new(),
+            limits: Box::default(),
         });
         let encoded = hello.encode();
         assert_eq!(EventDecoder::decode_message(&encoded), Ok(hello.clone()));
@@ -1895,6 +2071,7 @@ mod tests {
             server: "s".into(),
             scopes: vec![],
             features: Vec::new(),
+            limits: Box::default(),
         })));
         assert!(!filter.matches(&EventFrame::Lagged { missed: 1 }));
         assert!(!filter.matches(&EventFrame::PaneDelta {
@@ -1942,6 +2119,7 @@ mod tests {
             server: "s".into(),
             scopes: vec![],
             features: Vec::new(),
+            limits: Box::default(),
         })));
     }
 
@@ -2069,6 +2247,7 @@ mod tests {
                     server: "host".into(),
                     scopes: vec![],
                     features: Vec::new(),
+                    limits: Box::default(),
                 }),
                 "hello",
                 None,
@@ -2160,6 +2339,7 @@ mod tests {
                 server: "build-host-1".into(),
                 scopes: vec![Scope::Read, Scope::Git],
                 features: vec![],
+                limits: Box::default(),
             }))
         );
         // A non-list scopes field is still malformed.
@@ -2217,6 +2397,7 @@ mod tests {
         .unwrap();
         let hello: Hello = serde_json::from_slice(&old).unwrap();
         assert!(hello.features.is_empty());
+        assert!(hello.limits.is_empty());
         assert!(!hello.supports("anything"));
         // Through the frame codec too: an old daemon's Hello frame.
         let mut frame = vec![T_HELLO];
@@ -2276,6 +2457,10 @@ mod tests {
             server: "new daemon".into(),
             scopes: vec![Scope::Read, Scope::Write],
             features: vec!["observer-readonly".into(), "view-stream".into()],
+            limits: Box::new(HelloLimits {
+                paste_bytes: Some(1),
+                ..HelloLimits::default()
+            }),
         };
         assert!(hello.supports("view-stream"));
         assert!(!hello.supports("tickets"));
@@ -2287,6 +2472,64 @@ mod tests {
         roundtrip(EventFrame::Hello(hello));
     }
 
+    fn hello_with(limits: HelloLimits) -> Hello {
+        Hello {
+            proto: PROTO_VERSION,
+            proto_min: PROTO_VERSION,
+            proto_max: PROTO_VERSION,
+            server: "s".into(),
+            scopes: vec![Scope::Read],
+            features: Vec::new(),
+            limits: Box::new(limits),
+        }
+    }
+
+    #[test]
+    fn hello_limits_roundtrip() {
+        roundtrip(EventFrame::Hello(hello_with(HelloLimits {
+            paste_bytes: Some(1 << 20),
+            attach_streams_per_pairing: Some(16),
+            ws_tickets_total: Some(1024),
+            ws_ticket_ttl_secs: Some(30),
+            idempotency_key_min_bytes: Some(22),
+            idempotency_key_max_bytes: Some(32),
+            idempotency_replay_body_bytes: Some(64 * 1024),
+            ..HelloLimits::default()
+        })));
+    }
+
+    #[test]
+    fn empty_limits_keep_v1_layout() {
+        let json = serde_json::to_string(&hello_with(HelloLimits::default())).unwrap();
+        assert!(!json.contains("limits"), "{json}");
+    }
+
+    #[test]
+    fn limits_tolerate_wrong_types_and_unknown_fields() {
+        let hello: Hello = serde_json::from_str(
+            r#"{"proto":1,"server":"x","scopes":[],"limits":{"paste_bytes":"big","future_cap":3,"attach_streams_total":9,"idempotency_keys":-1,"request_body_bytes":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            *hello.limits,
+            HelloLimits {
+                attach_streams_total: Some(9),
+                ..HelloLimits::default()
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_outer_limits_default_to_empty() {
+        for value in ["null", "\"broken\"", "7", "false", "[]"] {
+            let json = format!(
+                r#"{{"proto":1,"server":"x","scopes":[],"limits":{value}}}"#
+            );
+            let hello: Hello = serde_json::from_str(&json).unwrap();
+            assert!(hello.limits.is_empty(), "{value}");
+        }
+    }
+
     #[test]
     fn a_featureless_hello_emits_its_version_range_additively() {
         let hello = Hello {
@@ -2296,6 +2539,7 @@ mod tests {
             server: "s".into(),
             scopes: vec![Scope::Read],
             features: Vec::new(),
+            limits: Box::default(),
         };
         let legacy = serde_json::to_vec(&LegacyHello {
             proto: PROTO_VERSION,

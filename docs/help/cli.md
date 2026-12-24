@@ -397,6 +397,15 @@ the message says whether the item is missing or the Keychain is locked or
 refused access. `thegn secret seal` encrypts existing managed file entries. Keep
 the key source available to resolve sealed entries after restart.
 
+Three more sources suit servers. `systemd-creds:NAME` reads the service
+credential `NAME` that systemd decrypts into `$CREDENTIALS_DIRECTORY`
+(`LoadCredentialEncrypted=`). `aws-secretsmanager:SECRET_ID` reads a Secrets
+Manager secret by name or ARN. `aws-kms:PATH` decrypts the KMS ciphertext in
+`PATH` (raw, or the base64 text `aws kms encrypt --output text` prints). The
+AWS sources use the standard credentials (environment, ECS or EKS task role,
+or the EC2 instance role over IMDSv2) and `AWS_REGION`, falling back to the
+instance's region. They are read once at startup.
+
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
 to a 0600 file reference and rewrites only that account's token; an account
@@ -592,7 +601,9 @@ registration survives, `--missing` leaves it and its branch in place. Branches
 are kept unless `--delete-branch` is passed. `--wip --stale-days N` commits old dirty
 worktrees to their own branch as `wip: preserved before prune` before removal;
 that WIP branch is kept even with `--delete-branch` so the commit stays reachable.
-See [[workspaces-and-worktrees]].
+`--json` writes NDJSON: one line per worktree as it is decided, then a summary
+line. SIGINT or SIGTERM stops the run between lines (exit status 130): every
+line written is whole and no summary follows. See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the
@@ -774,7 +785,8 @@ worktree/branch, PR, timestamps, and reason fields. It never starts, stops,
 retries, or exposes issue bodies, commands, secrets, or CI logs. With autopilot
 disabled it reports the disabled state and an empty/bounded journal view.
 (`notify list --json`
-is NDJSON and `doctor --json` is a single object — both historical.)
+is NDJSON and `doctor --json` is a single object — both historical.
+`wt prune --json` is NDJSON so that an interrupted run keeps its results.)
 
 `thegn ci logs <run-id> <job-id> --worktree <path>` prints a redacted,
 bounded window of the cached job log (newest lines, or a window around the
@@ -1245,7 +1257,10 @@ thegn worker approve <id> --request <request-id> [--deny]
 `--model`, `--effort`, `--budget-usd` and `--issue`. Metered billing needs
 `[workers] allow_metered = true`. `--wait` polls until the worker finishes
 (default limit 3600 seconds, changed with `--timeout`). Every verb takes
-`--json`.
+`--json`. Just after the daemon starts, verbs that act on a worker can answer
+that the env is still recovering its cloud workers; retry shortly. `list`,
+`status` and `transcript` keep working, and their JSON names the env in a
+`recovering` field while its state may still be stale.
 
 Text a worker produces — its transcript, status note and artifact labels — is
 untrusted data. JSON output wraps it as `{"untrusted": true, "text": ...}`;

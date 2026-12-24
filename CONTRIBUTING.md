@@ -408,7 +408,7 @@ don't apply:
   kill-on-close Job Objects), the SIGUSR2 flamegraph profiler, and the
   merge-queue headless agent (POSIX quoting).
 - **CI:** `just check-cross` includes the Linux-side
-  `x86_64-pc-windows-gnu` workspace check. Pull requests run the lean CI set
+  `x86_64-pc-windows-gnu` workspace check. Pull requests and pushes to `main` run the lean CI set
   (fmt, clippy, nextest and smoke); heavy jobs run nightly or on dispatch. The
   full `windows-latest` MSVC job (check + IPC/Job-Object kernel tests, release
   build, and downloaded-artifact smoke) runs only when `ci.yml` is dispatched

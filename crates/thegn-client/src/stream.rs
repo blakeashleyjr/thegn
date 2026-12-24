@@ -19,7 +19,7 @@ use futures::channel::mpsc;
 use futures::future::{Either, select};
 use thegn_proto::attach_stream::{Admitted, StreamPhase, StreamState};
 use thegn_proto::caps;
-use thegn_proto::control_wire::{EventFrame, FeedFilter, Hello};
+use thegn_proto::control_wire::{EventFrame, FeedFilter, Hello, HelloLimits};
 use thegn_proto::view::{TopicId, ViewCommand};
 
 use crate::backoff::{AttemptCounter, ReconnectPolicy};
@@ -160,6 +160,8 @@ pub struct StreamSender {
     latest_resize: Arc<Mutex<Option<(u16, u16)>>>,
     input_ttl_ms: Arc<AtomicU64>,
     next_input_seq: Arc<AtomicU64>,
+    /// The connected daemon's `limits.paste_bytes`; `u64::MAX` when absent.
+    paste_limit: Arc<AtomicU64>,
     attach: bool,
     views: bool,
     /// An observer attach: nothing it sends may reach the PTY.
@@ -284,8 +286,17 @@ impl StreamSender {
     }
 
     /// Queue one paste frame. Paste is transient and is never replayed after a reconnect.
+    /// A paste over the daemon's advertised limit is refused here, unsent.
     pub fn send_paste(&self, text: impl Into<String>) -> Result<(), ClientError> {
-        self.push(Outgoing::Paste(text.into()))
+        let text = text.into();
+        let limit = self.paste_limit.load(Ordering::Relaxed);
+        if self.attach && !self.read_only && limit != u64::MAX && text.len() as u64 > limit {
+            return Err(ClientError::Oversized(format!(
+                "paste of {} bytes exceeds the daemon's {limit} byte limit",
+                text.len()
+            )));
+        }
+        self.push(Outgoing::Paste(text))
     }
 
     /// Queue a resize. It also becomes the geometry used on reconnect.
@@ -383,6 +394,7 @@ impl LiveStream {
                 latest_resize: latest_resize.clone(),
                 input_ttl_ms: input_ttl_ms.clone(),
                 next_input_seq,
+                paste_limit: Arc::new(AtomicU64::new(0)),
                 attach: matches!(target, StreamTarget::Attach { .. }),
                 views: matches!(target, StreamTarget::Views { .. }),
                 read_only: matches!(
@@ -412,7 +424,7 @@ impl LiveStream {
             discarded: 0,
         };
         let hello = stream.connect(true).await?;
-        stream.input_ack_enabled = hello.supports(thegn_proto::control_wire::FEATURE_INPUT_ACK_V1);
+        stream.apply_hello(&hello);
         stream.counter.greeted(monotonic_ms());
         stream.resubscribe().await?;
         stream
@@ -429,6 +441,20 @@ impl LiveStream {
     /// The current connection's greeting.
     pub fn hello(&self) -> Option<&Hello> {
         self.state.hello()
+    }
+
+    /// The caps the current connection's daemon advertised. An absent field was
+    /// not advertised; it does not mean unlimited.
+    pub fn limits(&self) -> Option<&HelloLimits> {
+        self.hello().map(|hello| &*hello.limits)
+    }
+
+    /// Adopt what a new connection's daemon supports and allows.
+    fn apply_hello(&mut self, hello: &Hello) {
+        self.input_ack_enabled = hello.supports(thegn_proto::features::FEATURE_INPUT_ACK_V1);
+        self.sender
+            .paste_limit
+            .store(hello.limits.paste_bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     /// Whether the current connection's daemon advertised `feature`. Check
@@ -552,8 +578,7 @@ impl LiveStream {
                 match self.connect(false).await {
                     Ok(hello) => {
                         self.counter.greeted(monotonic_ms());
-                        self.input_ack_enabled =
-                            hello.supports(thegn_proto::control_wire::FEATURE_INPUT_ACK_V1);
+                        self.apply_hello(&hello);
                         self.drop_transient_outgoing();
                         let dropped = self.drop_stale_input();
                         let unacked_dropped = self.restore_unacked_input();

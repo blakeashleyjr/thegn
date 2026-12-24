@@ -12,15 +12,44 @@
 //! THE-103 is that decision for the former browser-driving stub.
 
 use thegn_core::control_wire::{
-    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, SessionModel,
+    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, ProfileEnvRequest,
+    SessionModel,
 };
-use thegn_core::approval_request::{ApprovalAnswer, Decision};
+use thegn_core::approval_request::{
+    ApprovalAnswer, ApprovalAnswerReply, ApprovalRedeem, ApprovalRequest, ApprovalResolve,
+    ApprovalResolvedReply, ApprovalView, ApprovalsListReply, ApprovalsListRequest,
+    ApprovalsRequestReply, Decision, PendingApproval,
+};
+use thegn_core::automation_authoring::{
+    AutomationRunsQuery, AutomationRunsReply, LeadRuleEnable, LeadRuleEnableReply, LeadRulePut,
+    LeadRulePutReply, LeadRuleRm, LeadRuleRmReply,
+};
+use thegn_core::automation_control::{
+    AutomationsPauseReply, AutomationsPauseRequest, HaltReply, HaltRequest, MergeDrainReply,
+    MergeDrainRequest,
+};
+use thegn_core::notification::{Notification, NotificationKind};
+use thegn_core::notification_query::{
+    NotificationsAckReply, NotificationsAckRequest, NotificationsListReply,
+    NotificationsListRequest,
+};
+use thegn_core::overview::{
+    CalendarView, CiView, NotificationCounts, OverviewReply, OverviewRequest, QueueView,
+    RosterView, WorktreeView,
+};
+use thegn_core::producer_status::{
+    InboxAccountStatus, ProducerKindStatus, ProducersStatusReply,
+};
+use thegn_core::store::AutomationRunRow;
 use thegn_core::worker_api::{
-    WorkerApproveRequest, WorkerIdRequest, WorkerListRequest, WorkerSendRequest,
-    WorkerSpawnRequest, WorkerTranscriptRequest,
+    WorkerApproveReply, WorkerApproveRequest, WorkerApprovalView, WorkerCancelReply,
+    WorkerCollectReply, WorkerEventView, WorkerIdRequest, WorkerInterruptReply, WorkerListReply,
+    WorkerListRequest, WorkerSendReply, WorkerSendRequest, WorkerSpawnReply, WorkerSpawnRequest,
+    WorkerStatusReply, WorkerTranscriptReply, WorkerTranscriptRequest, WorkerView, WorkerArtifactView,
 };
 use thegn_core::view::{
-    PanelView, PipelineRowView, PipelineView, SessionsView, ShareViewItem, SharesView, StatusView,
+    LeadMeterView, LeadStatusView, PanelView, PipelineRowView, PipelineView, SessionsView,
+    ShareViewItem, SharesView, StatusView,
     ViewCommand, ViewReply, WorktreesView,
 };
 use thegn_svc::control::*;
@@ -92,6 +121,7 @@ fn wire_schema() -> serde_json::Value {
         LaunchOpenReq,
         LaunchOpenReply,
         CiRunsReply,
+        EmptyRequest,
         CiLogsReply,
         CiControlCaps,
         CiRerunReq,
@@ -191,6 +221,8 @@ fn wire_schema() -> serde_json::Value {
         PluginCountersView,
         PluginSegmentView,
         PluginsView,
+        LeadMeterView,
+        LeadStatusView,
         ShareStartReq,
         ShareStartReply,
         ShareStopReq,
@@ -242,6 +274,71 @@ fn wire_schema() -> serde_json::Value {
         WorkerTranscriptRequest,
         WorkerSendRequest,
         WorkerApproveRequest,
+    );
+    // Lead / automation / approval / worker DTOs (THE-3976).
+    add!(
+        OverviewRequest,
+        OverviewReply,
+        WorktreeView,
+        RosterView,
+        QueueView,
+        CiView,
+        NotificationCounts,
+        CalendarView,
+        Notification,
+        NotificationKind,
+        NotificationsListRequest,
+        NotificationsAckRequest,
+        NotificationsListReply,
+        NotificationsAckReply,
+        ApprovalView,
+        PendingApproval,
+        ApprovalRequest,
+        ApprovalResolve,
+        ApprovalRedeem,
+        ApprovalsListRequest,
+        ApprovalsListReply,
+        ApprovalsRequestReply,
+        ApprovalResolvedReply,
+        ApprovalAnswerReply,
+        LeadRulePut,
+        LeadRulePutReply,
+        LeadRuleRm,
+        LeadRuleRmReply,
+        LeadRuleEnable,
+        LeadRuleEnableReply,
+        AutomationRunsQuery,
+        AutomationRunsReply,
+        AutomationRunRow,
+        HaltRequest,
+        HaltReply,
+        MergeDrainRequest,
+        MergeDrainReply,
+        AutomationsPauseRequest,
+        AutomationsPauseReply,
+        ProducersStatusReply,
+        ProducerKindStatus,
+        InboxAccountStatus,
+        WorkerApprovalView,
+        WorkerView,
+        WorkerListReply,
+        WorkerEventView,
+        WorkerTranscriptReply,
+        WorkerCollectReply,
+        WorkerArtifactView,
+        WorkerSpawnReply,
+        WorkerStatusReply,
+        WorkerSendReply,
+        WorkerInterruptReply,
+        WorkerCancelReply,
+        WorkerApproveReply,
+        GitStatusReply,
+        PrStatusReply,
+        CiRunsReply,
+        CiRunsQuery,
+        ProfileEnvRequest,
+        ProfileEnvReply,
+        ProfileServerEnv,
     );
     // Apply the draft-07 transforms (e.g. tuple `prefixItems` -> `items: [...]`) so the
     // published document is valid draft-07, as its meta-schema claims.
@@ -354,7 +451,11 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
     // cause. Empty on purpose; the list should stay empty.
     const UNREPRESENTABLE: &[&str] = &[];
 
-    let source = include_str!("../src/control/http.rs");
+    let sources = [
+        include_str!("../src/control/http.rs"),
+        include_str!("../src/control/http_lead.rs"),
+        include_str!("../src/control/http_workers.rs"),
+    ];
     let schema = wire_schema();
     let registered = schema
         .get("types")
@@ -363,24 +464,28 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
 
     let mut missing: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    for open in ["Json<", "Query<"] {
-        let mut rest = source;
-        while let Some(at) = rest.find(open) {
-            rest = &rest[at + open.len()..];
-            let Some(end) = rest.find('>') else { break };
-            let name = rest[..end].trim().to_string();
-            // Simple identifiers only: a generic or qualified extractor payload
-            // (`Json<serde_json::Value>`) is not a DTO type of ours.
-            if name.is_empty()
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                || !name.starts_with(|c: char| c.is_ascii_uppercase())
-            {
-                continue;
-            }
-            if !seen.contains(&name) {
-                seen.push(name.clone());
-                if !registered.contains_key(&name) && !UNREPRESENTABLE.contains(&name.as_str()) {
-                    missing.push(name);
+    for source in sources {
+        for open in ["Json<", "Query<"] {
+            let mut rest = source;
+            while let Some(at) = rest.find(open) {
+                rest = &rest[at + open.len()..];
+                let Some(end) = rest.find('>') else { break };
+                let name = rest[..end].trim().to_string();
+                // Simple identifiers only: a generic or qualified extractor payload
+                // (`Json<serde_json::Value>`) is not a DTO type of ours.
+                if name.len() < 2
+                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || !name.starts_with(|c: char| c.is_ascii_uppercase())
+                {
+                    continue;
+                }
+                if !seen.contains(&name) {
+                    seen.push(name.clone());
+                    if !registered.contains_key(&name)
+                        && !UNREPRESENTABLE.contains(&name.as_str())
+                    {
+                        missing.push(name);
+                    }
                 }
             }
         }
@@ -399,4 +504,59 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
          schemars::JsonSchema on it), then regenerate the snapshot with \
          THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema"
     );
+}
+
+#[test]
+fn empty_request_rejects_undeclared_fields() {
+    assert!(serde_json::from_str::<EmptyRequest>("{}").is_ok());
+    assert!(serde_json::from_str::<EmptyRequest>(r#"{"unexpected":true}"#).is_err());
+}
+
+#[test]
+fn lead_skill_actions_use_registered_request_types() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../extensions/skills/lead/SKILL.md");
+    let skill = std::fs::read_to_string(path).expect("read Lead skill");
+    let schema = wire_schema();
+    let types = schema
+        .get("types")
+        .and_then(serde_json::Value::as_object)
+        .expect("schema types");
+    let definitions = schema
+        .get("definitions")
+        .and_then(serde_json::Value::as_object)
+        .expect("schema definitions");
+    let mut actions = Vec::new();
+    for (index, part) in skill.split('`').enumerate() {
+        if index % 2 == 0
+            || part.is_empty()
+            || !part
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+        {
+            continue;
+        }
+        let Some((capability, _, _)) = thegn_svc::control::routes::API_CALLS
+            .iter()
+            .find(|(route, _, _)| route.replace('.', "_") == part)
+        else {
+            continue;
+        };
+        let capability = *capability;
+        if actions.contains(&capability) {
+            continue;
+        }
+        actions.push(capability);
+        let (request, _) = route_types::route_types_for(capability)
+            .unwrap_or_else(|| panic!("missing route types for {capability}"));
+        if request == "—" {
+            continue;
+        }
+        assert!(!request.starts_with('{'), "{capability} has inline request {request}");
+        assert!(
+            types.contains_key(request) || definitions.contains_key(request),
+            "{capability} request type {request} is absent from the published schema"
+        );
+    }
+    assert!(!actions.is_empty(), "Lead skill contains no routed actions");
 }
