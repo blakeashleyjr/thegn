@@ -3108,22 +3108,24 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             "release channel neutralised configured experimental features");
     }
     let cfg = cfg;
-    // Best-effort `[[presets]]` warnings (duplicate names, unknown template
-    // refs) and `[[pipeline.stages]]` warnings (a stage no `next` reaches is
-    // usually a renamed edge) — soft, never blocking. THE-4024: they are
-    // static facts about the config, so a CLI verb does not repeat them on
-    // every invocation: `thegn config doctor` (alias of `config validate`)
-    // lists each with its file until fixed, and `THEGN_LOG=debug` logs them
-    // here. Hard errors surface in `config validate`.
-    for w in thegn_core::config_presets::preset_warnings(&cfg)
+    // Soft `[[presets]]` and `[[pipeline.stages]]` warnings never reach stderr
+    // from an ordinary verb (that corrupts `--json` consumers on every call).
+    // `config doctor` (alias of `config validate`) lists each with its file;
+    // config loading emits one summary, with individual details at debug level.
+    let soft_warnings: Vec<String> = thegn_core::config_presets::preset_warnings(&cfg)
         .into_iter()
         .chain(thegn_core::config_pipeline::pipeline_warnings(&cfg))
-    {
-        tracing::debug!(
-            target: "thegn::config",
-            warning = %w,
-            "config warning (`thegn config doctor` lists it)"
-        );
+        .collect();
+    if !soft_warnings.is_empty() {
+        tracing::warn!(count = soft_warnings.len(),
+            "config has soft warnings; run `thegn config validate` for the full list");
+        for warning in &soft_warnings {
+            tracing::debug!(
+                target: "thegn::config",
+                warning = %warning,
+                "config warning (`thegn config doctor` lists it)"
+            );
+        }
     }
     crate::forge_handle::install(&cfg);
     crate::provider_factory::install_managed_key_scope(cfg.credentials.ssh.managed_key_scope);
