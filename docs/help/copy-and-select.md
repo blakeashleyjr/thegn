@@ -25,12 +25,31 @@ Getting text out of a pane, and finding it in the first place.
 | ----------------------------- | ----------------------------------------------------------------------- |
 | `Ctrl-Alt-c` / `Ctrl-Shift-c` | the current selection, or the whole visible pane if nothing is selected |
 
-Drag with the mouse to select; the drag itself copies on release. A pane press
+Drag with the mouse to select; the drag itself copies on release. The text stays
+highlighted after you let go, and moves with its line as output scrolls it. The
+next key or click clears it, and it disappears once its text is erased, the pane
+is resized, or its first line leaves the scrollback.
+
+**Double-click** selects a word and **triple-click** the whole line, including
+the parts the terminal wrapped onto other rows. Keep the button down and drag to
+grow the selection by words or lines. `[clipboard] word_separators` lists the
+characters that end a word. A line that only wrapped because the pane is narrow
+is copied as one line, without a line break at the edge.
+
+Set `[clipboard] copy_on_select = false` to only highlight: the copy key then
+copies the selection.
+
+**Middle-click** pastes what you last selected (the PRIMARY selection) into the
+pane under the pointer, or the clipboard when there is no PRIMARY selection, as
+on macOS. Selecting text with the mouse writes PRIMARY through `wl-copy`,
+`xclip` or `xsel`.
+
+A pane press
 never moves the viewport. Once a press becomes a drag, the pane's visible cells
 freeze until release, so streaming output and full-screen redraws cannot change
 the text being selected. PTY output continues in the background, and the live
 pane appears again after release. Dragging past the top or bottom edge ends the
-freeze and resumes live autoscroll. A quick press and release within one cell
+freeze and resumes live autoscroll. A quick single click within one cell
 per direction focuses the pane without selecting or copying. Use `PageDown` or
 `Shift-PageDown` to scroll toward the live tail.
 
@@ -39,8 +58,8 @@ including what you have scrolled back to, not just the live tail.
 
 Text goes out two ways at once, so it works whether or not you are over
 ssh: an **OSC 52** sequence to the outer terminal, and the local system
-clipboard. Anything copied also lands in the default register (`"`). A copy larger than
-the 1 MiB clipboard limit is refused and reported in the status line.
+clipboard. Anything copied also lands in the default register (`"`). A copy larger than the 1 MiB local clipboard limit is refused and reported in the status line;
+text beyond the 4 MiB OSC 52 out-of-band limit is refused there as well.
 Once the system-clipboard helper has finished, one toast reports the result,
 such as `Copied 120 chars (terminal + system clipboard)`, `Copied 120 chars (terminal)` or
 `Copy failed: …`.
@@ -56,9 +75,9 @@ The panel's Logs `y` and `Y` use the same system-clipboard and OSC 52 paths, as 
 Selections are anchored to their **content**, not the screen: scroll the
 viewport and the highlight stays on the lines you picked.
 
-> A pane running a mouse-aware app (htop, lazygit) gets your drags
-> forwarded to it instead. Hold `Shift` to bypass the app and select
-> host-side.
+> A pane running a mouse-aware app (htop, lazygit) gets left-button presses and
+> drags forwarded to it instead. Hold `Shift` to bypass the app and select
+> host-side — the convention every terminal uses.
 
 Some terminals consume `Ctrl-Shift-c` for their own copy action before thegn
 can receive it. Configure the key to pass through when the terminal has no

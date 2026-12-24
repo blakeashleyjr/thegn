@@ -52,9 +52,27 @@ plugin network access; the sandbox cannot restrict it to selected hosts.
   and the configured `scopes` must satisfy its required scope. Scopes use the
   control API lattice: `read`, `write`, `git`, `merge_add`, `exec`, and
   `admin`. `write`, `git`, and `exec` each satisfy `read`; `git` also satisfies
-  `merge_add`; `admin` satisfies every scope check. Plugin `merge.add` calls
-  are always refused because the daemon cannot bind them to a canonical
-  worktree and branch at queue mutation time.
+  `merge_add`; `admin` satisfies every scope check.
+- **Which capabilities plugins reach:** Exposure follows the catalog, not a
+  per-capability opt-in. Every capability with a control API route is exposed
+  to plugins (`views.get`, `actions.list`, `actions.invoke`, `hello`,
+  `ci.runs` and `git.diff` among them), and your `scopes` decide each call.
+  Excluded, each for a stated reason: admin-scoped capabilities; streaming
+  capabilities other than the event feed (delivered as `on_event`); rows with
+  no control route; and a short list that includes `merge.add`, which is
+  refused because the daemon cannot bind it to a canonical worktree and branch,
+  `daemon.shutdown`, `pairings.*`, `auth.ws_ticket`, `info.get` and
+  `sessions.layout*` (the daemon would answer with the local owner's authority,
+  not yours). `thegn api coverage --json` lists every excluded capability and
+  its reason under `restricted`, and `x-thegn-host-call-capabilities` in
+  `docs/api/plugin-api-0.6.json` lists what plugins can call.
+- **Calls that check what they ask for:** `host.call` reaches the daemon as the
+  local owner, so the host checks your grant itself first. `actions.invoke`
+  needs `write` plus the scope of the capability the action maps to
+  (`git-fetch` needs `git`) and is refused for an action whose capability is
+  excluded above; `views.get` reads only non-user-level topics (not `shares`,
+  `config`, `usage` and the like); `hello` reports your own `scopes`. A refusal
+  is audited as a denied call.
 - **Filesystem:** The plugin's own program and directory are read-only by
   default, and `THEGN_PLUGIN_STATE_DIR` is writable. A permitted writable
   `fs:` grant can cover the program or plugin directory. `fs:/absolute/path`

@@ -7,6 +7,9 @@
 # TRANSPLANT RESEED (2026-11-26, T13): cmd/inbox.rs, cmd/pair.rs and
 # cmd/repo_forget.rs (as main has them) connect to the daemon directly and are
 # pinned at their current state; route them through open_for_cli to pay down.
+# cmd/pair.rs still bypasses ControlHandle for Iroh peer requests through
+# thegn_svc::control::direct_peer helpers; route those CLI calls through
+# open_for_cli when the handle supports this transport.
 
 crates/thegn-host/src/cmd/attach.rs
 crates/thegn-host/src/cmd/dispatch.rs
@@ -14,8 +17,8 @@ crates/thegn-host/src/cmd/doctor.rs
 crates/thegn-host/src/cmd/events.rs
 crates/thegn-host/src/cmd/inbox.rs
 crates/thegn-host/src/cmd/merge.rs
-crates/thegn-host/src/cmd/pair.rs
 crates/thegn-host/src/cmd/repo_forget.rs
+crates/thegn-host/src/cmd/pair.rs
 crates/thegn-host/src/cmd/session_fork.rs
 crates/thegn-host/src/cmd/session_move.rs
 crates/thegn-host/src/cmd/wt.rs

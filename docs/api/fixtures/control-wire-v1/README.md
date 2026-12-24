@@ -30,7 +30,7 @@ concatenated.
 
 | tag | kind       | payload                                                              |
 | --- | ---------- | -------------------------------------------------------------------- |
-| 0   | `hello`    | JSON `{"proto"[,"proto_min","proto_max"],"server","scopes"[,"features"]}` |
+| 0   | `hello`    | JSON `{"proto"[,"proto_min","proto_max"],"server","scopes"[,"features"][,"limits"]}` |
 | 1   | `snapshot` | pane payload; header `{"session","seq","cols","rows"}`               |
 | 2   | `delta`    | pane payload; header `{"session","seq"}`                             |
 | 3   | `activity` | UTF-8 JSON text, opaque to the wire                                  |
@@ -47,6 +47,11 @@ concatenated.
 | 14  | `view_delta`    | view payload; header `{"topic","epoch","incarnation","base_rev","rev"}` |
 | 15  | `view_gone`     | JSON `{"topic","epoch","incarnation"}`                          |
 | 16  | `input_ack`     | JSON `{"seq"}`; attach only for clients advertising `input-ack.v1`     |
+
+`limits` in `hello` is an optional object of the caps the daemon enforces
+(`paste_bytes`, `attach_streams_per_pairing`, ...). It is omitted when empty, a
+missing field means "not advertised" (never "unlimited"), and a reader ignores
+unknown fields and values of the wrong type.
 
 A **pane payload** is
 

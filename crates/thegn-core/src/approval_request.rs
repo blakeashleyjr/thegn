@@ -16,6 +16,7 @@
 
 use crate::pipeline_approval::{Approval, MIN_SHA_PREFIX, state_for};
 use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
 
 /// Every approval-request source ref starts with this.
 pub const SOURCE_PREFIX: &str = "approval:";
@@ -35,9 +36,18 @@ pub const MAX_APPROVER: usize = 128;
 /// Maximum number of rows an approval list may return.
 pub const MAX_LIST_LIMIT: usize = 500;
 
+/// `approvals.list` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApprovalsListRequest {
+    pub limit: Option<usize>,
+    pub issue_id: Option<String>,
+    pub worktrees: Option<Vec<String>>,
+}
+
 /// One outstanding approval request: a human has been asked to approve
 /// `stage` of `issue_id` at `commit_sha` and has not answered yet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PendingApproval {
     /// Tracker issue id (`"<provider>:<key>"`), the lane's identity.
     pub issue_id: String,
@@ -59,7 +69,7 @@ pub struct PendingApproval {
 
 /// One recorded approval as `approvals.list` reports it: the record plus its
 /// evaluated state token ([`crate::pipeline_approval::ApprovalState::token`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ApprovalView {
     /// The recorded approval.
     #[serde(flatten)]
@@ -82,7 +92,7 @@ impl ApprovalView {
 
 /// `approvals.request`: ask a human to approve `stage` of `issue_id` at
 /// `commit_sha`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRequest {
     pub issue_id: String,
@@ -103,7 +113,7 @@ pub enum Decision {
 }
 
 /// `approvals.resolve` (Admin; HTTP + CLI only): answer a request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalResolve {
     pub issue_id: String,
@@ -115,7 +125,7 @@ pub struct ApprovalResolve {
 
 /// `approvals.redeem` (Write; HTTP + CLI only; b155 6a): the phone's answer,
 /// bound to a request by the single-use push nonce it carried.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRedeem {
     pub nonce: String,
@@ -123,11 +133,39 @@ pub struct ApprovalRedeem {
 }
 
 /// `approvals.answer`: answer one pending request named by its notification id.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalAnswer {
     pub notification_id: i64,
     pub decision: Decision,
+}
+
+/// Rows returned by `approvals.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalsListReply {
+    pub approvals: Vec<ApprovalView>,
+    pub pending: Vec<PendingApproval>,
+}
+
+/// Result of recording an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalsRequestReply {
+    pub requested: bool,
+    pub notification_id: i64,
+}
+
+/// Result of resolving a stored approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalResolvedReply {
+    pub resolved: bool,
+}
+
+/// Result of answering a pending approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalAnswerReply {
+    pub resolved: bool,
+    pub issue_id: String,
+    pub stage: String,
 }
 
 /// The notification source ref for a request: `approval:{issue}:{stage}@{sha}`.

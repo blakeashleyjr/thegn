@@ -80,7 +80,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 );
                 let surfaces: Vec<_> = Surface::ALL
                     .iter()
-                    .filter(|s| cap.surfaces.contains(**s))
+                    .filter(|s| cap.surfaces().contains(**s))
                     .map(|s| s.as_str())
                     .collect();
                 assert_eq!(
@@ -146,7 +146,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                     row["declared"].as_u64().unwrap(),
                     CATALOG
                         .iter()
-                        .filter(|c| c.surfaces.contains(surface))
+                        .filter(|c| c.surfaces().contains(surface))
                         .count() as u64,
                     "API coverage declared count must match the catalog for its surface"
                 );
