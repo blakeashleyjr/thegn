@@ -2840,6 +2840,13 @@
       "changes": [
         "add-instance-config-overlay"
       ]
+    },
+    {
+      "issue": "THE-4103",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "honour-explicit-model-credentials-none"
+      ]
     }
   ]
 }

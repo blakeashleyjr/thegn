@@ -94,11 +94,13 @@ every non-UTF-8 path. A registered repository path containing the Unicode
 replacement character is also refused because it may be a lossy rendering of
 different filesystem bytes.
 
-`[env.<n>.provider] model_credentials` applies to Vercel and Sprites
-(`none` or `upload`; `proxy` and `inject` are refused). On Vercel it defaults
-to `none`. On Sprites, leaving it unset asks once per project whether to
-forward; set `none` to withhold without asking or `upload` to forward without
-asking. See [[environments]] and [[vercel-sandbox]].
+`[env.<n>.provider] model_credentials` takes `none` or `upload` on Vercel and
+Sprites; `proxy` and `inject` are refused on every provider. On Vercel it
+defaults to `none`. On Sprites, leaving it unset asks once per project whether
+to forward; set `none` to withhold without asking or `upload` to forward without
+asking. Every other provider accepts only `none`: setting it withholds host
+model API keys and agent login uploads, even when `[sandbox.home] agents` lists
+agents. Leaving it unset there still allows both. See [[environments]] and [[vercel-sandbox]].
 
 The canonical root for repositories is `projects_dir`; the former
 `workspaces_dir` spelling remains accepted for three stable releases. The
