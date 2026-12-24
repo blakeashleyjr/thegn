@@ -1,24 +1,24 @@
-# Make usage tracking opt-in by default
+# Restore local usage tracking by default
 
-Linear: THE-2988
+Linear: THE-4023
 
 ## Why
 
-The usage gauge can read local credential homes and send credentials to provider
-usage endpoints after consent. Fresh stable installs must not begin that work
-until the user enables tracking.
+The usage gauge and overlay disappeared for users without a `[usage]` table
+after the default changed to opt-in. Restore local usage visibility on fresh
+configurations while keeping credentialed live provider fetches behind separate
+consent.
 
 ## What Changes
 
-- Default usage tracking off on stable and in the shipped example configuration.
-- Skip credential reads and provider requests when tracking or live consent is
-  disabled.
-- Keep model-proxy budget notifications independent of account usage tracking.
-- Render the disabled overlay without scheduling a usage gather.
-- Keep credentials and untrusted Retry-After values out of logs and bundles.
+- Default `[usage] enabled` to true on every channel and in the shipped example.
+- Keep `[usage] allow_network` false by default and show one inline overlay hint
+  with the `n` shortcut to enable it.
+- Preserve the explicit usage opt-out and its no-gather, no-token-rollup
+  guarantees.
+- Keep model-proxy budget checks independent of account usage tracking.
 
 ## Impact
 
-The usage poll schedule, overlay open path, credential and request boundaries,
-debug logging, and opt-in performance measurement are covered by regression
-tests.
+The default local quota surfaces, live-consent hint, explicit opt-out, and
+provider credential and request boundaries are covered by regression tests.

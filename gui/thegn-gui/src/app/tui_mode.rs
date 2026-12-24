@@ -62,7 +62,7 @@ pub const TUI_PROGRAM: &str = "thegn";
 
 /// The `Hello.features` entry of a daemon that resolves
 /// [`SessionProgram::Tui`] itself.
-pub const SESSION_PROGRAM_TUI: &str = "session-program-tui";
+pub const SESSION_PROGRAM_TUI: &str = thegn_proto::features::FEATURE_SESSION_PROGRAM_TUI;
 
 /// Whether a roster row's program is the thegn TUI: the daemon reports the
 /// basename of whatever it launched, and a daemon-chosen executable may carry

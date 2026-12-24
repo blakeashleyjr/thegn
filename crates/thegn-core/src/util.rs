@@ -88,6 +88,16 @@ pub fn xdg_config_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -
     }
 }
 
+/// The platform's data directory (`XDG_DATA_HOME` or its platform fallback).
+pub fn xdg_data_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    match os {
+        HostOs::Windows => env_nonempty(env, "LOCALAPPDATA")
+            .unwrap_or_else(|| home_for(os, env).join("AppData").join("Local")),
+        _ => env_xdg_dir(env, "XDG_DATA_HOME")
+            .unwrap_or_else(|| home_for(os, env).join(".local/share")),
+    }
+}
+
 /// Whether `path` is absolute under `os`'s spelling rules, independent of the
 /// platform the code is compiled for: a drive-qualified or UNC path on Windows,
 /// a leading `/` elsewhere (the cross-platform path contract).
@@ -352,6 +362,22 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+}
+
+/// `(device, inode)` of the entry at `path` itself: unlike [`file_identity`],
+/// a symlink is not followed. `None` when nothing is there. Where std exposes no
+/// inode (non-Unix) this reports presence only.
+pub fn link_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path).ok().map(|_| (0, 0))
     }
 }
 

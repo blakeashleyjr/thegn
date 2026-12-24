@@ -36,6 +36,8 @@
   gh,
   gdu,
   coreutils,
+  # iroh host reach (`dumbpipe:<ticket>` hosts) and iroh peer share spawn it.
+  dumbpipe,
   # Sandbox helper (Linux only): `bwrap` for sandboxed panes and the Lead. Appended to PATH
   # as a FALLBACK (`--suffix`), so a system `bwrap` (which may be a setuid
   # wrapper on hosts without unprivileged user namespaces) still wins.
@@ -62,7 +64,7 @@
   # every native, dependency-only, and cross derivation.
   version ? (builtins.fromTOML (builtins.readFile ../Cargo.toml)).workspace.package.version,
 }: let
-  runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils] ++ yaziDeps;
+  runtimeDeps = [git fzf gum lazygit yazi delta gh gdu coreutils dumbpipe] ++ yaziDeps;
   sandboxDeps = lib.optionals stdenv.hostPlatform.isLinux [bubblewrap];
   sandboxArgs =
     lib.optionalString (sandboxDeps != [])
@@ -100,6 +102,7 @@ in
     inherit version;
 
     inherit src cargoArtifacts;
+    THEGN_RELEASE_BUILD = "1";
 
     # Build ONLY the user-facing binary, with the `dev` Cargo feature flipping
     # the compiled-in default channel. Without the scoping cargo builds every
@@ -130,6 +133,12 @@ in
 
       # The native host is the user-facing program, with a short alias.
       ln -s ${binName} $out/bin/${aliasName}
+
+      ${lib.optionalString (!isDev) ''
+        mv $out/bin/thegn $out/bin/thegn-real
+        substitute ${../scripts/stable-launch.sh} $out/bin/thegn --subst-var-by THEGN_REAL_BIN $out/bin/thegn-real
+        chmod 755 $out/bin/thegn
+      ''}
 
       install -Dm644 ${src}/LICENSE-MIT $out/share/licenses/${binName}/LICENSE-MIT
       install -Dm644 ${src}/LICENSE-APACHE $out/share/licenses/${binName}/LICENSE-APACHE

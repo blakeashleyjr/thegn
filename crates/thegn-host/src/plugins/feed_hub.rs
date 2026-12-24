@@ -527,6 +527,7 @@ mod tests {
                 server: "test".into(),
                 features: Vec::new(),
                 scopes: Vec::new(),
+                limits: Box::default(),
             }))
             .unwrap();
         frame_tx

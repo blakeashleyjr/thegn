@@ -107,6 +107,21 @@ pub(crate) fn parse_control_addr(bytes: &[u8]) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+/// The address the daemon published, read without creating or following
+/// anything: the Lead can write the control dir's parent, so a link, a
+/// non-regular file or an oversized one is refused, not read. A missing dir or
+/// file reads as "no listener".
+pub(crate) fn read_published_addr(state_home: &Path) -> Result<SocketAddr> {
+    let dir = thegn_core::fsperm::open_existing_dir_beneath(state_home, Path::new(CONTROL_DIR_REL))
+        .context("could not open the Lead control directory")?
+        .ok_or_else(|| anyhow::anyhow!(NO_LISTENER))?;
+    let bytes = dir
+        .read_regular(CONTROL_ADDR_FILE, MAX_ADDR_FILE_BYTES)
+        .with_context(|| format!("read {}", dir.path().join(CONTROL_ADDR_FILE).display()))?
+        .ok_or_else(|| anyhow::anyhow!(NO_LISTENER))?;
+    parse_control_addr(&bytes)
+}
+
 fn read_control_addr(dir: &PrivateDir) -> Result<SocketAddr> {
     let file = match dir.open_regular_nofollow(CONTROL_ADDR_FILE) {
         Ok(f) => f,
@@ -1069,6 +1084,9 @@ mod tests {
         }
         fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> anyhow::Result<bool> {
             self.0.bind_pairing_peer(pairing_id, peer)
+        }
+        fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> anyhow::Result<bool> {
+            self.0.has_live_bound_peer(peer, now_ms)
         }
         fn pending_pairing(
             &self,
