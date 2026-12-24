@@ -13,10 +13,29 @@
 }: let
   uid = "1000";
   gid = "1000";
+  runtimeDir = "/run/user/${uid}";
+
+  # mosh-server refuses to start without a UTF-8 native locale. Build only the
+  # locales the image needs: the full glibcLocales archive is far larger.
+  locales = pkgs.glibcLocales.override {
+    allLocales = false;
+    locales = ["C.UTF-8/UTF-8" "en_US.UTF-8/UTF-8"];
+  };
 
   bridgeAlias = pkgs.runCommand "thegn-server-bridge-alias" {} ''
     mkdir -p $out/bin
     ln -s ${thegnMusl}/bin/thegn $out/bin/thegn-musl
+  '';
+
+  adminWrapper = pkgs.writeShellScriptBin "thegn-admin" ''
+    # Run admin verbs as the server user against the serve daemon's state and socket.
+    if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
+      exec ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
+        XDG_RUNTIME_DIR=${runtimeDir} ${thegn}/bin/thegn "$@"
+    fi
+    exec ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} ${pkgs.coreutils}/bin/env \
+      HOME=/data XDG_STATE_HOME=/data XDG_RUNTIME_DIR=${runtimeDir} \
+      ${thegn}/bin/thegn "$@"
   '';
 
   runtimeEnv = pkgs.buildEnv {
@@ -24,6 +43,7 @@
     paths = [
       thegn
       bridgeAlias
+      adminWrapper
       pkgs.git
       pkgs.gh
       pkgs.openssh
@@ -31,6 +51,10 @@
       pkgs.tini
       pkgs.su-exec
       pkgs.coreutils
+      pkgs.mosh
+      pkgs.ncurses
+      pkgs.procps
+      (pkgs.lib.getBin pkgs.sqlite)
     ];
     pathsToLink = ["/bin" "/share"];
   };
@@ -52,12 +76,27 @@
   entrypoint = pkgs.writeShellScript "thegn-server-entrypoint" ''
     set -eu
     mkdir -p /data
-    runtime_dir="$(mktemp -d /tmp/thegn-runtime.XXXXXXXX)"
+    # A volume mounted over /data hides the image layer's chown. Hand the top
+    # directory to the service user only when its uid differs. Never recurse:
+    # existing state keeps its owners and modes.
+    if [ "$(stat -c %u /data)" != "${uid}" ]; then
+      if ! chown ${uid}:${gid} /data || ! chmod 0700 /data; then
+        echo "thegn-server: cannot hand /data to ${uid}:${gid}; fix the volume's ownership" >&2
+        exit 1
+      fi
+    fi
+    runtime_dir=${runtimeDir}
+    mkdir -p "$runtime_dir"
     chown ${uid}:${gid} "$runtime_dir"
     chmod 0700 "$runtime_dir"
+    for sock in "$runtime_dir"/thegn/*/daemon.sock; do
+      [ -S "$sock" ] || continue
+      rm -f -- "$sock"
+    done
     export HOME=/data
     export XDG_STATE_HOME=/data
     export XDG_RUNTIME_DIR="$runtime_dir"
+    export THEGN_ADMIN_WRAPPER=/bin/thegn-admin
     export THEGN_BRIDGE_BINARY=/bin/thegn-musl
     # The bundle in this image is only a fallback: `thegn serve` uses it when
     # `serve.browser_bundle_dir` (config or THEGN_SERVE_BROWSER_BUNDLE_DIR) is
@@ -78,6 +117,7 @@ in
     ];
     fakeRootCommands = ''
       mkdir -p ./data ./tmp
+      mkdir -p ./run/user
       chmod 1777 ./tmp
       chown ${uid}:${gid} ./data
     '';
@@ -87,8 +127,13 @@ in
       Env = [
         "HOME=/data"
         "USER=thegn"
+        "THEGN_ADMIN_WRAPPER=/bin/thegn-admin"
         "PATH=/bin:/usr/bin"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        "LANG=C.UTF-8"
+        "LOCALE_ARCHIVE=${locales}/lib/locale/locale-archive"
+        # ncurses has no `xterm-ghostty` entry, so Ghostty's own comes first.
+        "TERMINFO_DIRS=${pkgs.ghostty.terminfo}/share/terminfo:/share/terminfo"
       ];
       Labels = {
         "thegn.managed" = "true";

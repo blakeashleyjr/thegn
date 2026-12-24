@@ -28,7 +28,7 @@ use super::{ControlErrorCode, http, http::ControlState};
 
 /// Largest keyed request body. Matches axum's own default extractor limit, so
 /// a keyed call is never refused where the same call without a key would run.
-const REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
+pub(super) const REQUEST_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const REPLY_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const REPLAY_HEADER: HeaderName = HeaderName::from_static("idempotent-replay");
 const KEY_HEADER: &str = "idempotency-key";

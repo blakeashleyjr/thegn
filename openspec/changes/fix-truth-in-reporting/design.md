@@ -101,6 +101,11 @@ exec handle is not repointed here. Stale Fly comments are corrected.
 socket path exceeds the 84-byte budget (`PathTooLong`). Off emits `ControlMaster=no` and
 `ControlPath=none`. No platform `cfg` is added; the host OS comes from `sandbox_backend::host_os()`.
 
+THE-4138 replaced the readable `%r@%h:%p` template with a literal hashed path over the full target, and
+added the jump-host and user-managed `-S` cases. Sockets left by the old template are not looked for or
+cleaned after an upgrade; their masters exit on `ControlPersist` expiry. This is separate from THE-438,
+which reserves provider identities and is unchanged.
+
 ### Stable clamp
 
 The `Remote` arm of `clamp_to_channel` also drops `PlacementMode::K8s` envs.
@@ -160,8 +165,9 @@ are reported, not pinned.
   would make the backend reachable and broken.
 - **Repoint Daytona to `daytona-v0 exec`.** The provider workstream owns the handle and the verb is
   unexecuted.
-- **Switch the Unix ControlPath to `%C` hashes.** It breaks the readable template that doctor and retry
-  hygiene mirror and orphans live sockets on upgrade.
+- **Switch the Unix ControlPath to `%C` hashes.** ssh expands `%C` itself, so doctor and retry hygiene
+  cannot name the socket. THE-4138 later hashed the target inside thegn instead, accepting the one-time
+  orphaned sockets described above.
 - **Sealed caches on the private tmpfs `$HOME` with no persistence.** Every pane would start cold, not only
   the first per worktree.
 - **Bind the agent configuration directory read-only and carve state subdirectories now.** That is the

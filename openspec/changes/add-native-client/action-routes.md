@@ -21,14 +21,14 @@ with the helper or picker commit it calls. The machine-readable twin is
 
 | Route            | Actions |
 | ---------------- | ------- |
-| `Local`          | 59      |
+| `Local`          | 60      |
 | `Session`        | 51      |
 | `Catalog`        | 31      |
 | `CatalogMissing` | 13      |
 | `HostOnly`       | 16      |
-| **Total**        | **170** |
+| **Total**        | **171** |
 
-`ACTION_SPECS` has 170 ids, not ~300 (150 at the audit base; main added
+`ACTION_SPECS` has 171 ids, not ~300 (150 at the audit base; main added
 `move-tab-left`, `move-tab-right`, `move-pane-to-prev-tab`,
 `move-pane-to-next-tab`, `break-pane-to-tab`, `jump-lead`, `open-info` and
 `retry-pullbacks` after the native branch point, and the audit now lists them):
@@ -55,26 +55,26 @@ the composed GUI view natively (its audited route stays `HostOnly`).
 
 ### Native equivalents and partial implementations of the last Local, Session and Catalog rows
 
-The GUI implements 136 of the 170 ids. The eight that closed the Local, Session
+The GUI implements 137 of the 171 ids. The eight that closed the Local, Session
 and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
 route stands as audited. The count is stated in three parts, because "implemented"
 covers three different things:
 
 | Route            | Implemented | Total   |
 | ---------------- | ----------- | ------- |
-| `Local`          | 51          | 59      |
+| `Local`          | 52          | 60      |
 | `Session`        | 49          | 51      |
 | `Catalog`        | 27          | 31      |
 | `CatalogMissing` | 1           | 13      |
 | `HostOnly`       | 8           | 16      |
-| **Total**        | **136**     | **170** |
+| **Total**        | **137**     | **171** |
 
 | Kind                       | Count | Ids                                                                                 |
 | -------------------------- | ----- | ----------------------------------------------------------------------------------- |
-| Implemented                | 136   | every id in the table above                                                         |
+| Implemented                | 137   | every id in the table above                                                         |
 | of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`                    |
 | of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
-| The TUI's own, in full     | 126   | the rest                                                                            |
+| The TUI's own, in full     | 127   | the rest                                                                            |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -237,7 +237,8 @@ The reasons:
 | `launch-menu`          | Launch menu — presets, agents, tools, shell        | -      | 25864: opens a client palette; the selected preset is a separate follow-up intent                                                     |
 | `scroll-up`            | Scroll pane up                                     | -      | 28194: `scroll_up/down` on the focused pane's emulator viewport                                                                       |
 | `scroll-down`          | Scroll pane down                                   | -      | 28194: `scroll_up/down` on the focused pane's emulator viewport                                                                       |
-| `copy-pane`            | Copy pane contents                                 | -      | 28204: extracts emulator text, OSC 52 + system clipboard, stores the default register                                                 |
+| `copy-pane`            | Copy whole pane contents                           | -      | 28204: extracts the configured screen or bounded scrollback, OSC 52 + system clipboard, stores the default register                    |
+| `copy-selection`       | Copy selected text                                 | -      | 28204: extracts the frozen or live selection; reports “nothing selected” when absent                                                    |
 | `search-pane`          | Search pane history                                | -      | 28240: `SearchOverlay` scoped to the focused pane's history                                                                           |
 | `search-global`        | Search across all panes (worktree scope)           | -      | 28250: `SearchOverlay` scoped to every pane of the active worktree (scrollback the client must hold) _(low)_                          |
 | `search-replace-open`  | Search & Replace — workspace-wide find and replace | -      | 28260: opens `SearchReplaceOverlay`; the UI owns its search state and apply confirmation                                              |
@@ -742,7 +743,7 @@ through `Action::from_key`.
 ### Rows added when the stack was rebased onto main (alpha.180)
 
 Main added 11 action specs after the audit base. Each now has a row in
-`test/action-routes.tsv` (170 rows in all); the per-route counts in the summary and in the
+`test/action-routes.tsv` (171 rows in all); the per-route counts in the summary and in the
 implemented table above include them, while the per-id tables below still describe the
 original 158. All 11 are judgement calls, not yet audited arm by arm:
 

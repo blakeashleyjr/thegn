@@ -1,10 +1,10 @@
 name: ci
-# Server-side `just ci` gate, split into lean pull-request checks and heavier
-# scheduled or manually dispatched checks.
+# Server-side `just ci` gate, split into lean pull-request and push-to-main
+# checks and heavier scheduled or manually dispatched checks.
 
 # OWNER MUST APPROVE THE CI SPEND BEFORE THIS MERGES.
 # Triggers and jobs:
-#   pull_request = fmt, lint, test, smoke.
+#   pull_request and push to main = fmt, lint, test, smoke.
 #   schedule and workflow_dispatch = all non-extras jobs; nightly also runs
 #     the x86/macOS release flood budget gate.
 #   workflow_dispatch with extras = also e2e, macos, windows,
@@ -22,15 +22,17 @@ name: ci
 # `paths-ignore` because docs and help are compiled into the binary.
 #
 # A pull request whose merge-ref cannot be computed silently stops
-# `pull_request` runs; the nightly schedule covers `main` independently.
+# `pull_request` runs; pushes to `main` and the nightly schedule cover `main`
+# independently.
 #
 # SECURITY: this is a public repo. Use `pull_request` only, never
 # `pull_request_target`; workflow permissions are contents: read; fork PRs get
 # no secrets. Self-hosted runners remain dispatch-only.
 #
 # WHAT STILL GUARDS THE CODE: the pre-push hook (`cargo test`, `clippy`,
-# `smoke`) plus the lean PR checks. Coverage, cross-compilation, docs,
-# deps-audit, nix-build, sandbox-e2e and openspec run only nightly or on dispatch.
+# `smoke`) plus the lean PR and push-to-main checks. Coverage, cross-compilation,
+# docs, deps-audit, nix-build, sandbox-e2e and openspec run only nightly or on
+# dispatch.
 #
 # Each `just ci` stage is its own job (parallel; one push surfaces every
 # failure at once). Shared setup (nix + nix-store/cargo caches) is the local
@@ -68,6 +70,8 @@ name: ci
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
@@ -78,9 +82,12 @@ on:
         default: false
 permissions:
   contents: read
+# Concurrency: PR runs cancel superseded commits; push, schedule and dispatch
+# runs never cancel each other (event_name is in the group). Back-to-back lands
+# queue, and GitHub runs only the newest pending tip.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Runner selection. This expression constrains this workflow only. GitHub
 # runner-group access must also limit who can target registered runners. The
 # setup script currently refuses registration because that server-side policy
@@ -126,9 +133,9 @@ jobs:
           flyctl="$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#flyctl^out')"
           "${flyctl}/bin/flyctl" config validate --config packaging/fly-server/fly.toml
   deps-audit:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # cargo-deny (advisories/licenses/dup majors) + cargo-machete; fetches the
     # RustSec DB over the network on a cold cache.
@@ -165,9 +172,9 @@ jobs:
           git config --global user.name "thegn CI"
       - run: nix develop --command bash -lc "just build && just test"
   doc:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
@@ -182,9 +189,9 @@ jobs:
       # still catch a runnable doctest that someone adds and breaks later.
       - run: nix develop --command just test-doc
   check-features:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Every named cargo feature compiles alone and all together (the
     # platform-portability spec's feature matrix).
@@ -196,9 +203,9 @@ jobs:
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just check-features
   check-msrv:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # The declared `rust-version` builds, on the flake's pinned MSRV toolchain.
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
@@ -209,9 +216,9 @@ jobs:
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just check-msrv
   term-check:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # The terminal-capability degradation matrix (`thegn doctor` under six
     # TERM/COLORTERM/NO_COLOR/override environments).
@@ -240,9 +247,9 @@ jobs:
       - name: run four-pane release flood budget
         run: nix develop .#ci --command just perf-flood-gate
   check-cross:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Typechecks the leaf crates' macOS/Windows code paths from Linux
     # (`cargo check --target`, no cross linker needed; targets come from the
@@ -260,9 +267,9 @@ jobs:
         run: nix develop --command bash -lc 'test -d "$(rustc --print sysroot)/lib/rustlib/aarch64-linux-android"'
       - run: nix develop --command just check-cross
   openspec:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
@@ -272,9 +279,9 @@ jobs:
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just openspec-validate
   coverage:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
@@ -322,9 +329,9 @@ jobs:
             just release-gate target/x86_64-unknown-linux-gnu/release/thegn
           '
   sandbox-e2e:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Tier-1 only (DB audit trail) — no container runtime needed.
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
@@ -335,9 +342,9 @@ jobs:
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just sandbox-e2e-db
   security-e2e:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     # Required mode makes missing bubblewrap or user-namespace support fail the job.
     # THE-558 / THE-153 require native-security tests to avoid persistent privileged runners.
@@ -358,9 +365,9 @@ jobs:
       - run: nix develop --command just security-e2e
       - run: nix develop --command env THEGN_REQUIRE_SECURITY_TESTS=1 just sandbox-userns-e2e
   nix-build:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
@@ -475,7 +482,7 @@ jobs:
   # reconnect, in Chromium. See test/web-client-smoke.sh.
   web-client-smoke:
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60

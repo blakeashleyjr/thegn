@@ -350,11 +350,9 @@ release-to-copy until the drag ends. PTY output SHALL continue into the live
 emulator while the snapshot is displayed. This SHALL work for normal-screen,
 already-scrolled, and alternate-screen panes. Dragging beyond the snapshot's
 top or bottom edge SHALL end the freeze and continue with live autoscroll.
-After release, the pane SHALL show live content again, and CopyPane SHALL
-retain the copied drag text as the last selection.
-
-On release, the pane SHALL immediately return to live rendering. The released
-selection remains available to CopyPane until the user clears or replaces it.
+After release, the pane SHALL show live content again. The released selection
+text remains available to CopySelection until the user clears or replaces it.
+CopyPane SHALL ignore that selection and copy the whole configured pane scope.
 `PageDown` and `Shift-PageDown` scroll toward the live tail.
 
 For an alternate-screen pane, a host-side drag SHALL use the same visible-grid

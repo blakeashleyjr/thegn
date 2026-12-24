@@ -1650,6 +1650,10 @@ impl PtyPane {
         self.emulator.as_ref()
     }
 
+    pub fn emulator_mut(&mut self) -> &mut dyn PaneEmulator {
+        self.emulator.as_mut()
+    }
+
     /// The last `n` lines of this pane's plain-text history, newline-joined
     /// (ANSI already stripped by the history ring). Empty when `n` is 0 or the
     /// pane has produced no output. Captured at persist time for the session
@@ -3172,7 +3176,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let state = crate::testenv::IsolatedState::new();
-        let secret_dir = state.state_home().join("thegn/sandbox-env");
+        let secret_dir = state.state_home().join("thegn/run/sandbox-env");
         std::fs::create_dir_all(&secret_dir).unwrap();
         std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let dropped_path = secret_dir.join("pane-dropped-plan.env");

@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Per-user LaunchAgent for a long-lived `thegn serve` on a Mac.
+  Rendered by packaging/macos-host/render.py; edit the template, not the rendered copy.
+  It runs in the user's gui/<uid> domain so the login Keychain is available,
+  which is where the seal key lives (`[secrets].key_source = "keychain:ACCOUNT"`).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>@LABEL@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@THEGN_BIN@</string>
+    <string>serve</string>
+    <string>--no-pair-url</string>
+    <string>--bind</string>
+    <string>@BIND@</string>@EXTRA_ARGS@
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>@HOME@</string>
+    <key>XDG_STATE_HOME</key>
+    <string>@STATE_DIR@</string>
+    <key>THEGN_CONFIG_DIR</key>
+    <string>@CONFIG_DIR@</string>
+    <key>THEGN_DIR</key>
+    <string>@APP_DIR@</string>
+    <key>XDG_RUNTIME_DIR</key>
+    <string>@RUNTIME_DIR@</string>
+    <key>PATH</key>
+    <string>@PATH@</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>@STATE_DIR@</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Restart after any exit, crash or clean, so an upgrade or a failure never leaves the host dark. -->
+  <key>KeepAlive</key>
+  <true/>
+  <!-- Back off between restarts so a crash loop cannot spin the CPU. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>@LOG_DIR@/serve.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG_DIR@/serve.err.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+  </dict>
+</dict>
+</plist>
