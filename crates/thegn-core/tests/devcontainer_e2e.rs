@@ -86,7 +86,9 @@ fn overlaid_config(worktree: &Path) -> SandboxConfig {
 
 fn spec_for(worktree: &Path, sb: &SandboxConfig, name: &str) -> sandbox::SandboxSpec {
     let loc = GitLoc::for_worktree(worktree);
-    sandbox::resolve(sb, &loc, name).expect("resolve produced no spec")
+    sandbox::resolve(sb, &loc, name)
+        .expect("resolve")
+        .expect("resolve produced no spec")
 }
 
 // ── E1: `build.dockerfile` actually builds + runs the image ──────────────────

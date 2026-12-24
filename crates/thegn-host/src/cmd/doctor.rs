@@ -654,12 +654,20 @@ fn provider_home_line(stage: &str, home: &std::path::Path) -> String {
     )
 }
 
+fn refused_line(reason: &str) -> String {
+    format!("  NOT READY     stage worker: sandbox-refused \u{2014} {reason}")
+}
+
 /// The decision behind the stage-worker readiness row, shared by the text
 /// printer and the `--json` report so both state the same thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StageWorkerStatus {
     NoStages,
     NotInWorktree,
+    /// `[sandbox] on_missing = "fail"` refuses to launch here at all.
+    Refused {
+        reason: String,
+    },
     Readiness {
         readiness: thegn_core::sandbox_worker_ready::WorkerReadiness,
         backend: Backend,
@@ -678,12 +686,20 @@ fn stage_worker_status(cfg: &Config) -> StageWorkerStatus {
     let Some(worktree) = current_worktree_root() else {
         return StageWorkerStatus::NotInWorktree;
     };
+    stage_worker_status_in(cfg, worktree)
+}
+
+fn stage_worker_status_in(cfg: &Config, worktree: std::path::PathBuf) -> StageWorkerStatus {
     let loc = thegn_core::remote::GitLoc::Local(worktree.clone());
     let name = worktree
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("stage-worker");
-    let spec = thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name);
+    // A refusal is reported as itself, not as absent containment.
+    let spec = match thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name) {
+        Ok(spec) => spec,
+        Err(error) => return StageWorkerStatus::Refused { reason: error.0 },
+    };
     let git_common_dir = thegn_core::util::git_out_path(
         &worktree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -734,6 +750,9 @@ fn stage_worker_readiness_report(cfg: &Config) {
         StageWorkerStatus::NotInWorktree => {
             outln!("  worker        (not inside a git worktree; nothing to probe)");
         }
+        StageWorkerStatus::Refused { reason } => {
+            outln!("{}", refused_line(&reason));
+        }
         StageWorkerStatus::Readiness { readiness, backend } => {
             outln!("{}", worker_readiness_line(readiness, backend));
         }
@@ -754,6 +773,7 @@ fn stage_worker_json_from(
     let (state, ready, proven, backend, provider_home) = match status {
         StageWorkerStatus::NoStages => ("no-stages", false, false, None, None),
         StageWorkerStatus::NotInWorktree => ("not-in-worktree", false, false, None, None),
+        StageWorkerStatus::Refused { .. } => ("sandbox-refused", false, true, None, None),
         StageWorkerStatus::Readiness { readiness, backend } => (
             readiness.as_str(),
             *readiness == WorkerReadiness::Ready,
@@ -776,8 +796,13 @@ fn stage_worker_json_from(
             Some(serde_json::json!({ "stage": stage, "path": home.display().to_string() })),
         ),
     };
+    let reason = match status {
+        StageWorkerStatus::Refused { reason } => Some(reason),
+        _ => None,
+    };
     serde_json::json!({
         "state": state,
+        "reason": reason,
         "ready": ready,
         "proven": proven,
         "backend": backend,
@@ -2535,6 +2560,33 @@ fn doctor_json_reports_the_instance_identity() {
         crate::channel_state::current().as_str()
     );
     instance_report(&Config::default());
+}
+
+#[cfg(test)]
+#[test]
+fn stage_worker_reports_an_on_missing_refusal() {
+    // An empty chain never probes, so this does not depend on host runtimes.
+    let cfg = Config {
+        sandbox: thegn_core::config::SandboxConfig {
+            enabled: true,
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: vec![],
+            on_missing: thegn_core::config::OnMissing::Fail,
+            ..thegn_core::config::SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let worktree = tempfile::tempdir().unwrap();
+    let status = stage_worker_status_in(&cfg, worktree.path().to_path_buf());
+    let StageWorkerStatus::Refused { reason } = &status else {
+        panic!("expected a refusal, got {status:?}");
+    };
+    assert!(reason.contains("on_missing = \"fail\""), "{reason}");
+    assert!(refused_line(reason).contains("sandbox-refused"));
+    let json = stage_worker_json_from(&status, &[]);
+    assert_eq!(json["state"], "sandbox-refused");
+    assert_eq!(json["ready"], false);
+    assert_eq!(json["reason"], reason.as_str());
 }
 
 #[cfg(test)]

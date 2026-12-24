@@ -1216,8 +1216,11 @@ fn agent_floor_gate_with_effective_check_and_db(
     };
     // `None` ⇒ the sandbox couldn't be established (disabled, or the chain
     // resolved to the host) — a broken boundary under a demanded floor.
-    let spec = thegn_core::sandbox::resolve(&effective, &loc, name)
-        .map(|spec| scope_agent_spec(spec, worktree));
+    // `Err` ⇒ `on_missing = "fail"` refused the host: hold this handoff.
+    let spec = match thegn_core::sandbox::resolve(&effective, &loc, name) {
+        Ok(spec) => spec.map(|spec| scope_agent_spec(spec, worktree)),
+        Err(error) => return AgentDispatch::InfraHold(error.to_string()),
+    };
     // THE-215: a sealed profile whose sandbox could not be established must not
     // run the agent on the host — no spec skips the home gate below, so refuse.
     if spec.is_none() && (effective.profile.hides_home() || global.profile.hides_home()) {
@@ -4572,6 +4575,32 @@ mod tests {
             .map(|(production, _)| production)
             .unwrap();
         assert!(!production.contains(concat!("sandbox::", "ensure(")));
+    }
+
+    #[test]
+    fn queue_agent_on_missing_fail_is_held_instead_of_exiting() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        // An empty chain never probes, so this does not depend on host runtimes.
+        let effective = thegn_core::config::SandboxConfig {
+            enabled: true,
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: vec![],
+            on_missing: thegn_core::config::OnMissing::Fail,
+            ..thegn_core::config::SandboxConfig::default()
+        };
+        // Before: `msg::die` exited the test process here.
+        let dispatch = agent_floor_gate_with_effective(
+            &thegn_core::config::Config::default(),
+            repo.path().to_str().unwrap(),
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+            Ok(effective),
+        );
+        assert!(matches!(
+            dispatch,
+            AgentDispatch::InfraHold(reason) if reason.contains("on_missing = \"fail\"")
+        ));
     }
 
     #[test]

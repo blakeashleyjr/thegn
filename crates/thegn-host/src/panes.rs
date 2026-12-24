@@ -1011,17 +1011,26 @@ fn sandbox_prepare_shell(
     let loc = thegn_core::remote::GitLoc::Local(std::path::PathBuf::from(&home));
     let name = thegn_core::sandbox::container_name(&home);
     let automatic = be == thegn_core::config::SandboxBackend::Auto;
+    // `on_missing = "fail"` refuses THIS tab with the resolver's message.
+    let mut missing: Option<thegn_core::sandbox_backend::SandboxMissing> = None;
     let selected = resolve_shell_with_retry(
         &mut sb,
         automatic,
         |sandbox| {
-            let mut spec = thegn_core::sandbox::resolve_placed(
+            let resolved = thegn_core::sandbox::resolve_placed(
                 sandbox,
                 &loc,
                 &name,
                 sandbox.profile,
                 thegn_core::placement::Placement::Local,
-            )?;
+            );
+            let mut spec = match resolved {
+                Ok(spec) => spec?,
+                Err(error) => {
+                    missing = Some(error);
+                    return None;
+                }
+            };
             if should_auto_enable_nix_daemon_for_local_terminal(
                 sandbox,
                 &spec,
@@ -1033,6 +1042,9 @@ fn sandbox_prepare_shell(
         },
         terminal_backend_preflight,
     )?;
+    if let Some(error) = missing {
+        return Err(error.into());
+    }
     let Some(spec) = selected else {
         return if sealed {
             refuse("no usable backend resolved")
@@ -2620,7 +2632,9 @@ mod tests {
                 }
                 _ => thegn_core::placement::RuntimeProbe::Absent,
             },
-        )?;
+        )
+        .ok()
+        .flatten()?;
         Some(sandbox_spec(backend))
     }
 
@@ -2983,6 +2997,29 @@ mod tests {
                 .find("thegn sandbox profile set standard")
                 .is_none_or(|command| global_route < command),
             "the global config route comes before any per-worktree command: {message}"
+        );
+    }
+
+    #[test]
+    fn on_missing_fail_refuses_the_terminal_tab_instead_of_exiting() {
+        // An empty chain never probes, so this does not depend on host runtimes.
+        // The wrapper reads `$HOME` before resolving, so provide one.
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = thegn_core::config::Config {
+            sandbox: thegn_core::config::SandboxConfig {
+                backend_chain: vec![],
+                on_missing: thegn_core::config::OnMissing::Fail,
+                ..thegn_core::config::SandboxConfig::default()
+            },
+            ..thegn_core::config::Config::default()
+        };
+        // Before: `msg::die` exited the test process here.
+        let Err(error) = sandbox_wrap_shell(&cfg, "auto", &["sh".into()]) else {
+            panic!("on_missing = fail must refuse the tab");
+        };
+        assert!(
+            format!("{error:#}").contains("on_missing = \"fail\""),
+            "{error:#}"
         );
     }
 

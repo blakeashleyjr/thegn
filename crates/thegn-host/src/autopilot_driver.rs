@@ -1189,6 +1189,7 @@ fn sealed_autopilot_sandbox(
         &name,
         thegn_core::config::SandboxProfile::Sealed,
     )
+    .map_err(|e| e.to_string())?
     .ok_or_else(|| "no usable sandbox backend for autopilot worker".to_string())?;
     // These backends do not provide the filesystem boundary an unattended
     // issue worker needs: systemd protects the host home read-only (which

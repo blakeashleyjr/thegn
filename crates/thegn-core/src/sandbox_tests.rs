@@ -3687,7 +3687,7 @@ fn cfg_mounts_covered_by_parent_are_skipped() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
-    if let Some(spec) = resolve(&cfg, &loc, "test") {
+    if let Some(spec) = resolve(&cfg, &loc, "test").expect("resolve") {
         // The premise is "$HOME is already bind-mounted". Assert that premise
         // rather than assuming it: bwrap is Linux-only, so on another host this
         // resolves to whatever the chain finds (an OCI backend when a runtime is
@@ -3722,7 +3722,7 @@ fn resolve_mounts_keeps_existing_and_skips_missing_sources() {
         on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
-    let Some(resolved) = resolve(&cfg, &loc, "test") else {
+    let Some(resolved) = resolve(&cfg, &loc, "test").expect("resolve") else {
         return;
     };
     assert!(
@@ -3734,7 +3734,7 @@ fn resolve_mounts_keeps_existing_and_skips_missing_sources() {
         mounts: vec![missing.clone()],
         ..cfg
     };
-    let Some(resolved_missing) = resolve(&missing_cfg, &loc, "test") else {
+    let Some(resolved_missing) = resolve(&missing_cfg, &loc, "test").expect("resolve") else {
         return;
     };
     assert!(
@@ -3765,7 +3765,7 @@ fn host_toolchain_mounts_injected_for_oci_not_bwrap() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
-    if let Some(spec) = resolve(&cfg, &loc, "test") {
+    if let Some(spec) = resolve(&cfg, &loc, "test").expect("resolve") {
         // host_toolchain_mounts() entries are ro by definition — filter to
         // ro, non-cache mounts outside the fake worktree and $HOME. The rw
         // carve-outs (language caches, ~/tmp, the agent config dir a
@@ -7042,9 +7042,86 @@ fn universal_block_lowers_to_network_none() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
-    if let Some(resolved) = resolve(&cfg, &loc, "test") {
+    if let Some(resolved) = resolve(&cfg, &loc, "test").expect("resolve") {
         assert_eq!(resolved.network, Network::None);
     }
+}
+
+/// `on_missing = "fail"` with nothing usable is an error the caller handles, not
+/// a process exit. Run in a child test process, so a regression to exiting fails
+/// this test instead of killing the runner.
+#[test]
+fn resolve_placed_fail_with_empty_chain_errs() {
+    // `module_path!` carries the crate name; libtest's filter does not.
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::resolve_placed_fail_child"),
+            "--nocapture",
+        ])
+        .env("THEGN_SANDBOX_FAIL_CHILD_TEST", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The marker proves the child ran the case: a filter that matches nothing
+    // also exits successfully.
+    assert!(
+        output.status.success() && stdout.contains("sandbox-fail-child-refused"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The child half of [`resolve_placed_fail_with_empty_chain_errs`]. An empty
+/// chain never probes, so this is host-independent.
+#[test]
+fn resolve_placed_fail_child() {
+    if std::env::var_os("THEGN_SANDBOX_FAIL_CHILD_TEST").is_none() {
+        return;
+    }
+    let cfg = crate::config::SandboxConfig {
+        enabled: true,
+        backend: crate::config::SandboxBackend::Auto,
+        backend_chain: vec![],
+        on_missing: crate::config::OnMissing::Fail,
+        ..Default::default()
+    };
+    let loc = crate::remote::GitLoc::from_db("/wt/x", None);
+    let error = resolve_placed(
+        &cfg,
+        &loc,
+        "test",
+        SandboxProfile::Hardened,
+        Placement::Local,
+    )
+    .expect_err("an exhausted chain under `fail` must be refused");
+    assert!(
+        error.to_string().contains("on_missing = \"fail\""),
+        "{error}"
+    );
+    crate::outln!("sandbox-fail-child-refused");
+}
+
+/// The exact resolver leaves the `fail` decision to its caller: "not usable".
+#[test]
+fn resolve_placed_exact_fail_with_empty_chain_is_none() {
+    let cfg = crate::config::SandboxConfig {
+        enabled: true,
+        backend: crate::config::SandboxBackend::Auto,
+        backend_chain: vec![],
+        on_missing: crate::config::OnMissing::Fail,
+        ..Default::default()
+    };
+    let loc = crate::remote::GitLoc::from_db("/wt/x", None);
+    let spec = resolve_placed_exact(
+        &cfg,
+        &loc,
+        "test",
+        SandboxProfile::Hardened,
+        Placement::Local,
+    );
+    assert!(spec.is_none());
 }
 
 #[test]
@@ -9537,7 +9614,9 @@ fn resolver_reads_non_utf8_home_from_os_environment() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/non-utf8-home", None);
-    let spec = resolve(&cfg, &loc, "non-utf8-home").expect("fake Podman resolves");
+    let spec = resolve(&cfg, &loc, "non-utf8-home")
+        .expect("resolve")
+        .expect("fake Podman resolves");
     assert!(
         spec.hidden_paths.contains(&home.join(".aws")),
         "resolver lost HOME's native bytes: {:?}",
