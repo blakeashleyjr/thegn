@@ -158,7 +158,7 @@ probe.
 unwritable mount or replaced binary. `NOT PROVEN` means the platform or
 backend is unsupported by this check; it is not a pass. `doctor --json` also
 includes the row as `stage_worker`, with `state`, `ready`, `proven`, `backend`,
-`provider_home` and `unsafe_full_access` fields. A statically classified
+`reason`, `provider_home` and `unsafe_full_access` fields. A statically classified
 `Ready` state currently reports `ready=true` and `proven=true`; dynamic
 containment evidence is not collected. The report describes the current
 worktree's sandbox composition, not a live agent run. The check supports
@@ -308,12 +308,18 @@ writable. This protects the shared `<common>/worktrees` and `<common>/modules`
 trees; the current linked worktree's own `<admin>/modules/` remains writable.
 On systemd a repository outside `$HOME` gets a read-only git directory with
 only the write policy's carve-outs writable. For profile `standard` and above, a local
-worktree's existing `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json`
-are read-only too, because the host later runs them. The `tasks.json` pin is
+worktree's `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json`
+are read-only too, because the host later runs them. A missing `.claude/` is
+created empty and pinned. The `tasks.json` pin is
 included only when `.vscode` is a real directory; it is omitted when `.vscode`
-is a symlink, even if the target contains `tasks.json`. `standard` is an accident
-guard, not a boundary against a hostile agent: files the sandbox creates fresh
-are not pinned, and Landlock-only cannot pin.
+is a symlink, even if the target contains `tasks.json`. A symlinked entry whose
+target is inside the worktree has its target pinned read-only on `standard`; a
+target outside the worktree is only warned about. On `sealed` and `sealed-tunnel`
+any symlinked entry makes the whole worktree read-only. The empty `.claude/`
+placeholder is not removed afterwards; git ignores empty directories.
+`standard` is an accident
+guard, not a boundary against a hostile agent: fresh `.mcp.json`, `.envrc` and
+`tasks.json` files the sandbox creates are not pinned, and Landlock-only cannot pin.
 
 `objects/info/alternates` and `objects/info/http-alternates` are always
 read-only inside the sandbox (created empty when missing), so a sandbox cannot

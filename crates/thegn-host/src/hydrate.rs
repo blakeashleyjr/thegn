@@ -3521,8 +3521,10 @@ pub(crate) fn build_model(
         .filter(|name| !app_cfg.zone.contains_key(name.as_str()))
         .cloned()
         .collect();
-    sidebar_status.lead =
-        crate::lead::status::gather(&app_cfg, db, session, thegn_core::util::now_ms());
+    sidebar_status.lead_local = crate::lead::status::gather_local(&app_cfg, session);
+    sidebar_status.lead = sidebar_status.lead_local.as_ref().map(|local| {
+        thegn_core::lead_bar::bar_from_view(None, local, thegn_core::util::now_ms() / 1000)
+    });
     let sidebar_us = sidebar_t0.map(|t| t.elapsed().as_micros() as u64);
     // Self-throttled housekeeping (network/DB on own threads): VPS leak reaper
     // + placement engine + hibernator (snapshot-then-destroy for idle VMs).
@@ -5443,6 +5445,9 @@ pub(crate) fn spawn_model_hydration(
                 w.wake();
             }
         }
+        // After the model landed, so it never delays the screen: the jump key
+        // reads these facts from memory instead of probing on the loop.
+        crate::lead::setup::refresh_on_hydration();
     });
 }
 
@@ -7040,6 +7045,14 @@ pub(crate) fn config_source_path() -> Option<std::path::PathBuf> {
     CONFIG_SOURCE.get().and_then(|(_, path)| path.clone())
 }
 
+/// The `--set` overrides this process started with (empty before startup).
+pub(crate) fn config_source_overrides() -> Vec<String> {
+    CONFIG_SOURCE
+        .get()
+        .map(|(overrides, _)| overrides.clone())
+        .unwrap_or_default()
+}
+
 /// The one config every off-loop hydration path uses. In a process that ran
 /// startup admission this is the latest **admitted** generation — the exact
 /// snapshot the loop published (hosts included), with no reparse and no
@@ -7056,15 +7069,17 @@ pub(crate) fn load_hydration_config() -> thegn_core::config::Config {
             crate::channel_state::current(),
         );
     }
-    let (overrides, path) = CONFIG_SOURCE.get().cloned().unwrap_or_default();
-    let mut cfg = thegn_core::config::Config::try_load_layered(
-        &thegn_core::config::ProcessEnv,
-        &overrides,
-        path,
-    )
-    .unwrap_or_default();
+    let mut cfg = load_config_source().unwrap_or_default();
     thegn_core::host_config::merge_db_hosts(&mut cfg);
     crate::channel_state::runtime_config(cfg, crate::channel_state::current())
+}
+
+/// The effective config parsed from disk now (every layer, before the channel
+/// clamp), for a worker that just changed the file and cannot wait for the
+/// reload. Blocking.
+pub(crate) fn load_config_source() -> Result<thegn_core::config::Config, String> {
+    let (overrides, path) = CONFIG_SOURCE.get().cloned().unwrap_or_default();
+    thegn_core::config::Config::try_load_layered(&thegn_core::config::ProcessEnv, &overrides, path)
 }
 
 /// The set of worktree paths belonging to a repo (`repo_root`), from the DB

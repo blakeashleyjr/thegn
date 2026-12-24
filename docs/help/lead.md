@@ -20,7 +20,7 @@ surface: it reads overviews and notifications, opens workers, writes a few
 automation rules and asks you for approvals. It never edits a repository and
 it never lands work itself.
 
-On the dev channel (`THEGN_CHANNEL=dev`) `[lead]` always applies. On stable
+On the dev channel `[lead]` always applies. On stable
 the Lead is a **preview**: `[lead]` is ignored unless `preview = true` is set
 under it, which the in-app setup writes for you. Until then the sidebar shows
 one "Lead — set up" row, on either channel.
@@ -43,7 +43,10 @@ agents chapter (`l`) open the same flow.
    Network isolation does not require a separately installed networking tool.
 4. **Config.** A preview shows the exact `[lead]` (including `preview = true`)
    and `[daemon] enabled = true` lines; confirming writes them to your config
-   file, keeping the rest of it.
+   file, keeping the rest of it. The step is skipped when your effective config
+   (every layer, not just that file) already says so. A read-only or linked
+   `config.toml`, such as one home-manager generates, is never edited: see
+   "Nix and other generated configs".
 5. **Daemon.** The daemon must restart to carry the Lead's control listener.
    The flow counts the daemon's live sessions and confirms first, saying how
    many would end (terminals, agent runs and Lead tabs it hosts). If an
@@ -52,13 +55,19 @@ agents chapter (`l`) open the same flow.
    `thegn daemon stop` off the UI loop, waits for it to finish, then reopens
    the Lead so its attach starts the daemon with the listener.
 6. **Login.** Opens a tab running `thegn lead login` (see "Log in"), so it keeps
-   every isolation guarantee of that verb. Type `/login` there, exit, then press
-   `Alt i` again.
+   every isolation guarantee of that verb. Type `/login` there, then exit. When
+   the tab closes, setup checks the login and shows the next step by itself; if
+   no login was saved it says so and offers the tab again.
 7. **Ready.** A summary of the checks, a row that runs the Lead checks in the
    background and shows the result right here, one row per MCP server in `[lead] mcp_profile` (each opens `thegn
 lead login --mcp <server>` in a tab), and **open the Lead**.
 
-Pressing `Alt i` again at any point resumes from what is on disk. The final
+Pressing `Alt i` again at any point resumes from what is true now. A ready Lead
+opens at once from facts gathered in the background; otherwise the status line
+says "checking the Lead…" while thegn probes again. The listener counts as up
+only when the running daemon itself reports that listener and it answers; a
+stale address file, or another service answering at that address, does not
+count (`thegn doctor` uses the same check). The final
 screen also has a **disable** row that removes the `[lead]` section after a
 confirm; `[daemon] enabled` and the saved login are left alone.
 
@@ -70,6 +79,24 @@ the daemon after adding it: the Lead needs the daemon and its own control
 listener. `[lead] account` is refused for now, and only claude is supported as
 the Lead's agent. Without `[lead]` there is no Lead section in the sidebar and
 `Alt i` opens the setup flow.
+
+### Nix and other generated configs
+
+When `config.toml` is a link or read-only, the config step shows the exact TOML
+to add instead of offering a write. Add it where the file is generated, apply
+it (for example `home-manager switch`), then choose **check again**. The disable
+row cannot edit such a file either: remove `[lead]` at its source.
+
+thegn never loads a `config.toml` that is itself a link, a home-manager one
+included: startup and reload refuse it, and setup shows that refusal instead of
+guessing. Install the generated file as a regular file (a copy, not a link), or
+start thegn with `--config` pointing at one. Setup reads the same admitted
+config the running thegn uses, re-reads it on **check again**, and passes your
+`--config` and `--set` values on to the login and daemon-stop it runs.
+
+thegn's own home-manager module has no `[lead]` option yet. Set
+`programs.thegn.manageConfig = false` and provide the file yourself, for example
+with `xdg.configFile."thegn/config.toml".source`.
 
 ## First run, by hand
 
@@ -89,8 +116,10 @@ verified live.
 5. Run `thegn doctor` and read its Lead checks.
 6. Press `Alt i`.
 
-For command syntax, run `THEGN_CHANNEL=dev thegn lead --help` and
-`THEGN_CHANNEL=dev thegn lead login --help`.
+For command syntax, run `thegn lead --help` and `thegn lead login --help`.
+
+`thegn lead pause`, `thegn lead resume` and `thegn lead status` work on every
+channel, even before the Lead is set up.
 
 For rules to fire with no window open, also set `[daemon] headless_producers =
 true` (see [[automations]]).
@@ -117,7 +146,8 @@ open until that evidence is recorded.
 `thegn lead login` runs the Lead agent's own login in your terminal, on the
 host network, from a fresh temporary directory. It copies the credentials
 file into the Lead's private home and seeds `.claude.json` only when that file
-is absent there. `thegn lead login --mcp
+is absent there. On macOS, where Claude Code saves its login to the keychain,
+the login is moved from there into that file. `thegn lead login --mcp
 <server>` does the same for one of the Lead's MCP servers (it must be listed in
 `[lead] mcp_profile`), using temporary package caches and copying back only
 token files. The Lead cannot influence either login. The verb is refused
@@ -181,6 +211,14 @@ it. Its height follows the panel:
  PROJ-12 review asked 4m              Alt i
 ```
 
+`lanes` is the automation lane budget. `all N` after it shows the exact count of
+occupied dispatch rows with nonempty session IDs across all launchers, such as
+`thegn agent run`. Multiple sessions on one issue each count, and rows without
+a session do not. The count can be lower than the budget meter while a lane
+reservation is in flight or an autopilot run is parked before dispatch. The
+suffix is left out where the row has no room for it. `thegn lead status` prints
+the same count as `all lanes` and lists only occupied automation dispatches.
+
 The state word is the first of these that applies:
 
 1. **error**: the last launch of the Lead was refused;
@@ -200,17 +238,45 @@ on, so `y` and `n` work at once. If that row is not an approval, the request
 is in another repo: the status line says so and names `g` to widen the scope.
 Clicking anywhere else on the footer jumps to the Lead, exactly like `Alt i`.
 
-The last-action line shows the newest Lead rule or `lead.wake` run (skipped
-and dropped runs are ignored), or the newest pending request ("asked
-<issue> <stage>") if that is newer. The right side shows `y/n` while you are
+The last-action line shows the newest of three things, in plain words: a
+control call the Lead made ("opened worker x", or "refused: opened worker x"),
+a Lead rule or `lead.wake` run (skipped and dropped runs are ignored), or a
+pending request ("asked <issue> <stage>"). It never shows refusal text or
+arguments; see "Log" for those. The right side shows `y/n` while you are
 needed, `thegn lead resume` when paused or `thegn lead pause` otherwise (wide
 footers only), and the live chord for **Jump to the Lead**.
 
-Limits: the footer sees automation rule runs and approval requests only.
-Interactive tool calls you make in a Lead tab are not recorded, so they never
-appear. The working mark is a static dot, with no spinner. The sidebar `LEAD`
-row also gains a suffix for working, needs you, paused, unknown and error
-("Lead (1 tab) · working"); it stays "Lead — Enter to start" until first use.
+Limits: calls that only read are not recorded, so they never appear, and the
+line can lag a call by up to 15 seconds. The working mark is a static dot,
+with no spinner. The sidebar `LEAD` row also gains a suffix for working, needs
+you, paused, unknown and error ("Lead (1 tab) · working"); it stays "Lead —
+Enter to start" until first use.
+
+## Log
+
+`thegn lead log` prints what the Lead asked the daemon to do, oldest first,
+with the time and the Lead tab. It reads the local database, so it also works
+while the daemon is stopped.
+
+- `--limit N` shows the newest N calls (default 50).
+- `--follow` keeps printing new calls until you press `Ctrl-C`.
+- `--json` prints one object per line, with the capability id, the resource,
+  the outcome, the refusal text and the redacted arguments.
+
+Every call that changes something is recorded once, with its final outcome,
+and so is every refused call, including refused reads. A refused or failed
+call also shows what the Lead was told, for example `lead-confined: ...`.
+Successful reads are not recorded. A retry that is answered with the reply of
+an earlier call (same `Idempotency-Key`) did nothing new, so it adds no entry.
+
+The log starts with the Lead's own listener. If the daemon could not start
+that listener, nothing is recorded.
+
+Arguments are redacted before they are stored. Prompts, messages and comment
+bodies become a length and a digest, environments become a count, and other
+free text (terminal input included) becomes its size. Calls whose redacted
+arguments are over 2 KiB are stored without them. The newest 10,000 calls are
+kept.
 
 ## What it can reach
 

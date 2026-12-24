@@ -103,7 +103,7 @@ below do not cover in detail:
 | `config schema`                                                                                                                                                                                                                                                                            | Print the JSON schema for editor autocomplete                                                            |
 | `api list [--json]` · `coverage [--json]` · `schema` · `call <cap> [--params JSON]`                                                                                                                                                                                                        | List capabilities, print coverage/schema, or call a nonstreaming HTTP capability with JSON-object params |
 | `autopilot status [--repo PATH] [--json]` · `usage [--json] [--tokens]`                                                                                                                                                                                                                    | Inspect autopilot runs and local AI usage                                                                |
-| `wt folder <worktree> (<name>\|--clear)` · `wt reopen <path>` · `wt new --program <name> [--repos <names>]` · `wt clean [--worktree <path>] [--all] [--force]`                                                                                                                             | File/reopen worktrees, create across a program, or clean build output                                    |
+| `wt folder <worktree> (<name>\|--clear)` · `wt reopen <path>` · `wt claim [<path>...]` · `wt new --program <name> [--repos <names>]` · `wt clean [--worktree <path>] [--all] [--force]`                                                                                                                             | File/reopen worktrees, create across a program, or clean build output                                    |
 
 Global flags everywhere: `--config`, `--log-level`, `--set key=value`
 (repeatable), and `--profile <name>`.
@@ -387,11 +387,24 @@ accessible to other users or with extra hard links. Its message names the file
 and tells you to run `chmod 600` on it, or remove the extra link and store the
 secret again.
 
-Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
-managed file entries with authenticated encryption. The environment variable
-is removed from the host process during startup; the key file must be
-owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
+Set `[secrets].key_source` to `env:THEGN_SEAL_KEY`, `file:PATH` or
+`keychain:ACCOUNT` to encrypt managed file entries with authenticated
+encryption. The environment variable is removed from the host process during
+startup; the key file must be owner-only. On macOS, `keychain:ACCOUNT` reads the
+`thegn-seal` item for that account from the login Keychain through
+`/usr/bin/security`. If it cannot be read, the key source is unavailable and
+the message says whether the item is missing or the Keychain is locked or
+refused access. `thegn secret seal` encrypts existing managed file entries. Keep
 the key source available to resolve sealed entries after restart.
+
+Three more sources suit servers. `systemd-creds:NAME` reads the service
+credential `NAME` that systemd decrypts into `$CREDENTIALS_DIRECTORY`
+(`LoadCredentialEncrypted=`). `aws-secretsmanager:SECRET_ID` reads a Secrets
+Manager secret by name or ARN. `aws-kms:PATH` decrypts the KMS ciphertext in
+`PATH` (raw, or the base64 text `aws kms encrypt --output text` prints). The
+AWS sources use the standard credentials (environment, ECS or EKS task role,
+or the EC2 instance role over IMDSv2) and `AWS_REGION`, falling back to the
+instance's region. They are read once at startup.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
@@ -462,7 +475,8 @@ Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address or relay URL. Transfer the file securely. Add `--qr`
+the printed direct address or relay URL. A missing `--out` parent directory is
+created with mode 0700. Transfer the file securely. Add `--qr`
 to print the invitation as a terminal QR code for a phone to scan
 (`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
 is then optional. The QR holds the one-time code: do not screenshot or share
@@ -501,8 +515,16 @@ on the dev channel only. Supply at least one `--address` or `--relay-url`.
 Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
 may use only those relays, plus any direct IP addresses supplied in the
-invitation, and saves the relay URLs in the profile. Invitations are versioned
-JSON (v2), and older files without `v` still redeem.
+invitation. In relay mode, startup prints a `pair direct new` command that
+includes each relay URL. An invitation with `--relay-url` and no `--address`
+is relay-only: redeem and `me` reach the peer through its relays alone.
+Redeem saves the relay policy in the profile, either direct-only or exactly
+the invitation's relay URLs, and reports which. `me` dials under that saved
+policy, so it never uses a relay the invitation did not list. Relay URLs must
+be HTTPS without credentials, a query or a fragment. `pair direct new`,
+redeem and `me` all refuse any other URL, and their errors name only the
+URL's position. Profiles saved by older releases still load. Invitations are
+versioned JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?
 
@@ -580,7 +602,9 @@ registration survives, `--missing` leaves it and its branch in place. Branches
 are kept unless `--delete-branch` is passed. `--wip --stale-days N` commits old dirty
 worktrees to their own branch as `wip: preserved before prune` before removal;
 that WIP branch is kept even with `--delete-branch` so the commit stays reachable.
-See [[workspaces-and-worktrees]].
+`--json` writes NDJSON: one line per worktree as it is decided, then a summary
+line. SIGINT or SIGTERM stops the run between lines (exit status 130): every
+line written is whole and no summary follows. See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the
@@ -625,6 +649,11 @@ Close keeps a worktree's files and records that you closed it, so automatic
 discovery will not bring it back. Run `thegn wt reopen <path>` to clear that
 record and register it again without starting a pane. Worktrees closed before
 this release have no close record.
+
+`thegn wt claim` records this instance as the owner of every local worktree in
+its database that has no owner yet; with paths, it takes those worktrees over
+from another instance. Prune, removal and discovery leave another instance's
+worktrees and branches alone. See [[two-instances]].
 
 If thegn cannot record a close, a notice says “Close not recorded for N
 worktree(s); they stay registered and reappear on the next refresh: …”.
@@ -762,7 +791,8 @@ worktree/branch, PR, timestamps, and reason fields. It never starts, stops,
 retries, or exposes issue bodies, commands, secrets, or CI logs. With autopilot
 disabled it reports the disabled state and an empty/bounded journal view.
 (`notify list --json`
-is NDJSON and `doctor --json` is a single object — both historical.)
+is NDJSON and `doctor --json` is a single object — both historical.
+`wt prune --json` is NDJSON so that an interrupted run keeps its results.)
 
 `thegn ci logs <run-id> <job-id> --worktree <path>` prints a redacted,
 bounded window of the cached job log (newest lines, or a window around the
@@ -1169,11 +1199,15 @@ worktree's environment pin (the same pin changed by `env set`), and
 `--track <ISSUE>` to record the
 run in the dispatch roster under an issue id. `--account <name>` qualifies the
 tracked identity with a configured tracker account and requires `--track`.
+A `waiting_human` row whose worker has exited does not block a re-run; it is
+abandoned as `superseded by dispatch N`. `--supersede` (needs `--track`) does the
+same for a live row, but does not stop the old worker session.
 
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
 and changes it. A timeout leaves
-the agent session running. `--pull` fetches the agent's commits from a provider
+the agent session running; on Fly or machine0 the machine is stopped once that
+session exits (unless `--keep-running`). `--pull` fetches the agent's commits from a provider
 sandbox after exit, and `--keep-running` leaves Fly or machine0 running after
 the agent exits; both require `--wait`. `--json` emits the run/session result
 as JSON. If `--track` is refused because the issue already has an active row,
@@ -1230,7 +1264,10 @@ thegn worker approve <id> --request <request-id> [--deny]
 `--model`, `--effort`, `--budget-usd` and `--issue`. Metered billing needs
 `[workers] allow_metered = true`. `--wait` polls until the worker finishes
 (default limit 3600 seconds, changed with `--timeout`). Every verb takes
-`--json`.
+`--json`. Just after the daemon starts, verbs that act on a worker can answer
+that the env is still recovering its cloud workers; retry shortly. `list`,
+`status` and `transcript` keep working, and their JSON names the env in a
+`recovering` field while its state may still be stale.
 
 Text a worker produces — its transcript, status note and artifact labels — is
 untrusted data. JSON output wraps it as `{"untrusted": true, "text": ...}`;

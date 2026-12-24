@@ -7,3 +7,5 @@ dev_root=.thegn-devel
 dev_config=.config/thegn-dev
 dev_state=.thegn-devel/state
 dev_home=.thegn-devel/home
+# Beside `thegn/` in a state root: marks it as an installed instance's.
+root_marker=thegn.instance
