@@ -53,4 +53,4 @@ pub struct ReviewThread {
 }
 
 /// Feature name advertised by daemons that publish `panel:<id>:review`.
-pub const FEATURE: &str = "review.v1";
+pub const FEATURE: &str = thegn_proto::features::FEATURE_REVIEW_V1;

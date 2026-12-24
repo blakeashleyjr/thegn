@@ -120,6 +120,13 @@ pub enum Action {
         /// account.
         #[arg(long, requires = "track")]
         account: Option<String>,
+        /// Abandon this issue's active dispatch row (any active status,
+        /// queued, spawning, running, waiting or PR open, not only a live
+        /// worker) and start the new run in the same transaction. The old
+        /// worker session is not stopped, and a row bound to a Lead lease is
+        /// refused. Needs `--track`.
+        #[arg(long, requires = "track")]
+        supersede: bool,
         /// Block until the agent exits, then print its output tail.
         #[arg(long)]
         wait: bool,
@@ -196,6 +203,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             var,
             track,
             account,
+            supersede,
             wait,
             pull,
             keep_running,
@@ -212,6 +220,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 keep_running,
             ) {
                 anyhow::bail!("agent run: {refusal}");
+            }
+            if supersede {
+                anyhow::bail!("agent run: --supersede does not apply to agent-only env {env}");
             }
             if pull {
                 anyhow::bail!(
@@ -250,6 +261,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             var,
             track,
             account,
+            supersede,
             wait,
             pull,
             keep_running,
@@ -266,6 +278,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 prompt,
                 vars: var,
                 track: crate::cmd::session_track::qualify_track_account(track, account),
+                supersede,
                 wait,
                 pull,
                 keep_running,

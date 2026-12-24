@@ -12,20 +12,9 @@
 use super::{JsonResult, decode, encode};
 use crate::daemon::service::DaemonService;
 
-/// The (empty) request body of both verbs.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PauseRequest {}
-
-/// The reply of both verbs: the flag as it now stands.
-#[derive(Debug, serde::Serialize)]
-struct PauseReply {
-    paused: bool,
-}
-
 /// Set the pause flag to `paused` and reply with it.
 async fn set(svc: &DaemonService, req: serde_json::Value, paused: bool) -> JsonResult {
-    let PauseRequest {} = decode(req)?;
+    let thegn_core::automation_control::AutomationsPauseRequest {} = decode(req)?;
     svc.with_db(move |db| thegn_core::automation_control::set_paused(db, paused))
         .await?;
     tracing::info!(
@@ -33,7 +22,7 @@ async fn set(svc: &DaemonService, req: serde_json::Value, paused: bool) -> JsonR
         paused,
         "automation pause flag set"
     );
-    encode(&PauseReply { paused })
+    encode(&thegn_core::automation_control::AutomationsPauseReply { paused })
 }
 
 /// Answer `automations.pause`.
