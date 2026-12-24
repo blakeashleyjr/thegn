@@ -276,6 +276,7 @@ jobs:
       - name: Build the static musl bridge
         env:
           RUSTFLAGS: -C target-feature=+crt-static
+          THEGN_RELEASE_BUILD: "1"
         run: |
           set -euo pipefail
           rustup target add x86_64-unknown-linux-musl
@@ -783,6 +784,8 @@ jobs:
           fi
           exit "$status"
       - name: Build thegn
+        env:
+          THEGN_RELEASE_BUILD: "1"
         run: cargo build --release --locked --no-default-features -p thegn-host --bin thegn
       - name: Generate completions
         env:
@@ -873,7 +876,6 @@ jobs:
             | tar -xf -
       - uses: ./.github/actions/ci-setup
         with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           cache-lane: release-package
       - name: Resolve release tag
         env:
