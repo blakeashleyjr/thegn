@@ -1875,6 +1875,319 @@ pub struct PrQueueRefreshReply {
     pub retry_after_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeQuery {
+    pub worktree: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct StageBody {
+    pub worktree: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CommitBody {
+    pub worktree: String,
+    pub message: String,
+    /// Refuse (`failed_precondition`) unless the staged index is this tree, as
+    /// `panel:<wt>:git` reported it. Absent commits whatever is staged.
+    #[serde(default)]
+    pub expected_index_tree: Option<String>,
+}
+
+/// POST body for the merge add/clear verbs — scoped to one worktree's repo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MergeBody {
+    pub worktree: String,
+}
+
+/// `?repo=/absolute/repository/root` — read the persisted PR queue for one repo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PrQueueQuery {
+    pub repo: String,
+}
+
+/// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
+/// filters a batch by, plus optional repo context. Statuses is a
+/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
+/// `open` for backlog, todo, and in-progress issues; `state` aliases `status`.
+/// Unknown query parameters and status names are rejected. `repo`, when
+/// present, applies that repository's `[issues]` overlay (a filesystem path on
+/// the daemon host).
+/// `team` selects a Linear team key or ID within the configured team pin;
+/// `label` accepts comma-separated Linear label names and matches any supplied
+/// name. Cursor continuation is currently unsupported by the daemon route.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IssuesQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub team: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Reserved continuation cursor; nonempty values are currently rejected.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally
+/// from a tracker issue — deriving the branch from the issue's provider hint and
+/// linking the issue to the new worktree — the headless twin of the `D` key's
+/// dispatch pipeline, sharing the same branch-derivation rule so the two cannot
+/// drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeCreateReq {
+    /// A path inside the repo to anchor to (any worktree of it). Empty ⇒ the
+    /// daemon resolves the repo from its own cwd.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Tracker issue id (`"<provider>:<key>"`). When given and `branch` is
+    /// empty, the branch derives from the issue's `branch_hint` (naming fallback
+    /// otherwise) and the issue is linked to the new worktree.
+    #[serde(default)]
+    pub issue: Option<String>,
+    /// Explicit branch name. Overrides issue-hint derivation when set.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Optional `[env.<name>]` selection recorded on the created worktree.
+    #[serde(default)]
+    pub env_name: Option<String>,
+    /// Ref to branch the worktree from. Omitted: the template's `base`, else
+    /// the configured or auto-resolved base. Must name an existing commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// A `[[worktree_templates]]` name. The service applies the template's
+    /// `base`; its layout, pins, preset, agent and sandbox are session-side
+    /// choices the client applies to the new worktree's tab. Unknown: refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+/// Assign or clear a worktree's repo-local sidebar folder (`folders.assign`).
+/// A name is resolved within the worktree's own repository. Clearing is always
+/// explicit (`clear: true`) and never deletes the folder; supplying neither or
+/// both of `folder` / `clear` is an invalid argument, so a malformed request can
+/// never silently unfile a worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FolderAssignReq {
+    /// Absolute path to a Git worktree.
+    pub worktree: String,
+    /// Folder name to assign. Mutually exclusive with `clear`.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// `true` to unfile the worktree (the folder itself is kept). Mutually
+    /// exclusive with `folder`.
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// Query for `worktrees.sandbox_profile`: which worktree's pin to read. The
+/// path is matched exactly as registered (no canonicalization).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxProfileQuery {
+    /// Absolute path of a registered worktree, exactly as registered.
+    pub worktree: String,
+}
+
+/// A worktree's pinned sandbox profile; `profile` is null when nothing is
+/// pinned (the configured policy applies).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SandboxProfileReply {
+    /// The worktree path the pin belongs to.
+    pub worktree: String,
+    /// The pinned profile's wire name, or null when inheriting.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiRunsQuery {
+    #[serde(default)]
+    pub worktree: String,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiLogsQuery {
+    #[serde(default)]
+    pub worktree: String,
+    pub run: String,
+    pub job: String,
+    pub tail_lines: Option<usize>,
+}
+
+/// One bounded terminal-history search hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub worktree: Option<String>,
+    /// The daemon owns a PTY per session; its stable id is the pane identifier.
+    pub pane: String,
+    pub line: String,
+    /// Unix milliseconds when the history line was captured.
+    pub captured_at_ms: Option<u64>,
+    /// Unix milliseconds when the session exited, for a tombstone hit.
+    pub closed_at_ms: Option<u64>,
+}
+
+/// Search output is capped by both hit count and serialized byte size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SessionSearchReply {
+    pub hits: Vec<SessionSearchHit>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSearchQuery {
+    pub query: String,
+    #[serde(default = "default_search_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub regex: bool,
+    pub worktree: Option<String>,
+}
+
+fn default_search_scope() -> String {
+    "workspace".to_string()
+}
+
+/// Cached CI run history projected through the control plane. `runs` is kept
+/// as JSON because the provider-neutral CI model intentionally belongs to
+/// `thegn-core` without a control-wire schema dependency; the response still
+/// carries its source (`cache`, `provider`, or `stale-cache`) and timestamp
+/// explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiRunsReply {
+    pub worktree: String,
+    pub runs: serde_json::Value,
+    /// Malformed rows discarded from provider output or cached values.
+    #[serde(default)]
+    pub discarded_rows: usize,
+    pub source: String,
+    pub fetched_at: i64,
+    /// Provider operations available for runs and jobs in this response.
+    #[serde(default)]
+    pub caps: CiControlCaps,
+    /// Why a cached list was served after a failed or incomplete provider read (`source == "stale-cache"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+}
+
+/// One cache-first CI log projection. Entries contain only the bounded,
+/// redacted cache shape; the response metadata makes a provider fill explicit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CiLogsReply {
+    pub worktree: String,
+    pub run_id: String,
+    pub job_id: String,
+    pub logs: Vec<serde_json::Value>,
+    pub source: String,
+    pub fetched_at: i64,
+    pub truncated: bool,
+    pub redacted: bool,
+    /// Whether the redactor changed the served entry text: Some(true) when redactor output is present, Some(false) when it found nothing to change, null for a row cached before schema v103. Metadata only, not proof that every secret shape was recognised.
+    #[serde(default)]
+    pub redaction_changed: Option<bool>,
+    /// Provider-fill problems with the run detail (unavailable, incomplete job list, unlisted job); empty on cache hits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// The `notify.push` verb payload — a desktop-notification-shaped note pushed
+/// into the tray over the API (the wire mirror of `thegn notify push`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PushedNote {
+    /// Short summary line (the inbox message when `body` is empty).
+    pub title: String,
+    /// Longer detail, appended to the inbox message when non-empty.
+    #[serde(default)]
+    pub body: String,
+    /// `"alert"`/`"critical"` raise the red-flag priority; anything else (or
+    /// absent) lands at the normal notice tier.
+    #[serde(default)]
+    pub urgency: Option<String>,
+    /// Opaque source reference stored on the row; defaults to `"api"`.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Explicit notification kind. When absent, the daemon keeps the legacy
+    /// urgency mapping for existing API clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Worktree authorized for this notification. The daemon derives it from
+    /// `source` for legacy agent-hook notes when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Automation ancestry for loop prevention; absent for human/API pushes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_origin: Option<AutomationOrigin>,
+}
+
+/// Pure `automations.test` input. `event` is decoded as the core normalized
+/// event by the implementation so the transport schema stays substrate-free.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AutomationTestRequest {
+    pub rule: String,
+    pub event: serde_json::Value,
+    #[serde(default)]
+    pub at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AutomationTestReply {
+    pub rule: String,
+    pub decisions: serde_json::Value,
+    pub executed: bool,
+}
+
+/// Name-only configured-tool request. The daemon resolves the command,
+/// sandbox, environment, and resource limits from its trusted config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ToolRunRequest {
+    pub name: String,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_origin: Option<AutomationOrigin>,
+}
+
+/// List configured zones, optionally including one repository's assignment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneListReq {
+    /// Absolute repository/worktree path whose membership should be returned.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// Available zone choices and the selected repository's current membership.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ZoneListReply {
+    pub zones: Vec<String>,
+    pub current: Option<String>,
+}
+
+/// The resulting zone membership after an assignment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ZoneAssignReply {
+    pub repo: String,
+    pub zone: Option<String>,
+}
+
 #[cfg(test)]
 mod program_tests {
     use super::*;

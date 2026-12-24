@@ -7247,7 +7247,7 @@ impl ControlApi for DaemonService {
             }
             // Cheap, DB-free validation first, so a bad request never pays for
             // (or is slowed by) the git resolution below.
-            let action = req.action()?;
+            let action = FolderAction::of(&req)?;
             let folder = match action {
                 FolderAction::Assign(name) => {
                     Some(wt::validate_folder_name(name).map_err(map_folder_assign_error)?)

@@ -16,15 +16,19 @@ Every external door projects `thegn_core::capability::CATALOG`
    `DaemonService` implementation (off the render loop — DB on
    `spawn_blocking`).
 4. **Surfaces**: an HTTP route in `control/routes.rs` (the router is built
-   from the table) **plus its `API_CALLS` row** (`cap`, method, path —
-   `api_calls_mirror_routes` fails without it; with it, `thegn api call`
-   and the CLI surface (`cli_control_caps()` derives from the table) work
-   with zero client code), a gRPC method + `GRPC_CAPS` entry, the MCP tool
+   from the table) **plus its row in the shared route table**
+   (`for_each_control_route!` in `crates/thegn-proto/src/control_routes.rs`:
+   builder name, path parameters, method, `cap`, path, request and reply).
+   That one row generates `API_CALLS`, the daemon's `ROUTE_TYPES` and the typed
+   `thegn_client::api` builder. `api_calls_mirror_routes` fails without it; with
+   it, `thegn api call` and the CLI surface (`cli_control_caps()` derives from
+   the table) work with zero client code. Add a gRPC method + `GRPC_CAPS` entry
+   where the capability has a gRPC surface, then add the MCP tool
    - `MCP_STATE_CAPS`. **Plugins need no per-verb code or tag** — every routed,
-     non-admin, non-streaming row is dispatched generically off the
-     `API_CALLS` spine and gated by the plugin's scopes
-     (`plugin_host_call_caps()` is derived from the catalog); keep a row off
-     plugins only by adding it to `PLUGIN_EXCLUSIONS` with a reason. Anything you
+     non-admin, non-streaming row is dispatched generically off the `API_CALLS`
+     spine and gated by the plugin's scopes (`plugin_host_call_caps()` is
+     derived from the catalog); keep a row off plugins only by adding it to
+     `PLUGIN_EXCLUSIONS` with a reason. Anything you
      do not implement yet is a `SURFACE_GAPS` entry with a reason **and a
      matching `<id>\t<surface>\t<reason>` line in
      `test/surface-gaps-ratchet.txt`** (`just ratchet-update` regenerates the
@@ -51,8 +55,13 @@ control_schema`). Changes are additive within `/v1` unless an accepted
 8. **GUI action routing**: when a GUI `UiAction` changes daemon state, map it
    through a typed `NetCmd`/`thegn-client` operation backed by a capability
    catalog route. Keep `test/action-routes.tsv` in 1:1 correspondence with the
-   action specs; the GUI source ratchet rejects `/v1/` URL literals outside
-   `gui/thegn-gui/src/net/`.
+   action specs. **Every routed row has a typed `thegn-client` entry point**,
+   whether or not the GUI calls it: the shared route table generates it, and
+   `every_routed_capability_has_exactly_one_typed_builder` compares the set with
+   the daemon's. Put the request and reply DTOs in `thegn-proto` so the builder
+   can name them. `typed_request_and_reply_types_match_route_types` pins the few
+   that are still untyped, and that list only shrinks. The GUI source ratchet
+   rejects `/v1/` URL literals outside tests.
 
 **Gates:** `every_verb_has_exactly_one_row`, `admin_caps_never_reach_mcp_or_plugin`,
 `gaps_are_real_and_unique`, the five per-surface `coverage_problems`

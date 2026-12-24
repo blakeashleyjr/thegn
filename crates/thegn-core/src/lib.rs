@@ -119,7 +119,11 @@ pub mod idempotency;
 pub use thegn_proto::client_timeouts;
 pub use thegn_proto::control_dto;
 pub use thegn_proto::control_error;
+pub use thegn_proto::control_routes;
 pub use thegn_proto::control_wire;
+pub use thegn_proto::for_each_control_route;
+pub use thegn_proto::open_fields;
+
 pub use thegn_proto::features;
 pub mod cpu_attrib;
 pub mod custom_cmd;

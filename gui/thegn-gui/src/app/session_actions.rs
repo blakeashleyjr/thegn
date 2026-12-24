@@ -4,7 +4,7 @@ use super::reqs::ReqKind;
 use super::{App, Effect, NetCmd, UiAction};
 use crate::app::dialog::{Dialog, SANDBOX_KEEP, SandboxCurrent};
 use crate::net::Affects;
-use crate::net::session_actions::Invoke;
+use crate::net::session_actions::{ActionArgs, Invoke};
 use crate::surfaces::toast::Level;
 
 /// What the TUI says when the shown worktree is not one the daemon registered.
@@ -63,21 +63,21 @@ impl App {
                     return true;
                 }
                 // `sessions.fork` takes the session; the daemon names the child.
-                (session, None, serde_json::json!({}))
+                (session, None, ActionArgs::Empty {})
             }
             // `notify.mark_all_read` with no worktree clears every row, which
             // is what the inbox badge counts. A worktree would scope it to one
             // repository and leave the badge lying.
-            UiAction::MarkAllRead => (None, None, serde_json::json!({})),
+            UiAction::MarkAllRead => (None, None, ActionArgs::Empty {}),
             _ => {
                 let Some(worktree) = worktree else {
                     self.notify(Level::Warn, "action unavailable: select a worktree first");
                     return true;
                 };
                 let args = match action {
-                    UiAction::WarmPoolIncrement => serde_json::json!({"delta": 1}),
-                    UiAction::WarmPoolDecrement => serde_json::json!({"delta": -1}),
-                    _ => serde_json::json!({}),
+                    UiAction::WarmPoolIncrement => ActionArgs::WarmPool { delta: 1 },
+                    UiAction::WarmPoolDecrement => ActionArgs::WarmPool { delta: -1 },
+                    _ => ActionArgs::Empty {},
                 };
                 (None, Some(worktree), args)
             }
@@ -157,11 +157,13 @@ impl App {
         let args = if label.starts_with(SANDBOX_KEEP) {
             return;
         } else if label == "standard" {
-            serde_json::json!({"profile": "standard"})
+            ActionArgs::PinProfile {
+                profile: "standard",
+            }
         } else if label == "sealed" {
-            serde_json::json!({"profile": "sealed"})
+            ActionArgs::PinProfile { profile: "sealed" }
         } else {
-            serde_json::json!({"clear": true})
+            ActionArgs::ClearProfile { clear: true }
         };
         if current.weakened_by(label) {
             self.open_dialog(Dialog::sandbox_confirm(
@@ -176,7 +178,7 @@ impl App {
     pub(super) fn send_sandbox_profile(
         &mut self,
         worktree: String,
-        args: serde_json::Value,
+        args: ActionArgs,
         fx: &mut Vec<Effect>,
     ) {
         if self.outcome_blocks(Affects::Sessions) {
