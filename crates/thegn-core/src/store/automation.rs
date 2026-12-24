@@ -34,7 +34,7 @@ pub struct NewAutomationRun {
     pub autonomy: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct AutomationRunRow {
     pub id: i64,
     pub rule_id: String,

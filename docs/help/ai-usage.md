@@ -12,10 +12,11 @@ actions: [open-usage]
 thegn can track how much of each AI coding account's rate limit you have spent,
 when it resets, and warn you before you run out. It reads state the harnesses
 already wrote to disk — **thegn never asks for, stores, or transmits an API
-key.** Usage tracking is off by default, including on the stable channel. Set
-`[usage] enabled = true` to opt in; while it is off, thegn does not poll, scan
-transcripts, or read credential files. You can turn it off again with
-`[usage] enabled = false`.
+key.** Usage tracking is on by default, including on the stable channel, and
+uses local-only data until you enable live fetches. Set `[usage] enabled =
+false` to stop all usage polls, transcript scans, and credential reads. With
+`[usage] allow_network = false` (the default), Claude and Antigravity live
+windows are unavailable; the Usage overlay explains how to enable them.
 
 Three surfaces show the same data, and the same `[usage] warn_percent` /
 `crit_percent` thresholds colour all three — a window that is amber on the
@@ -261,8 +262,17 @@ overlay shows cost for up to three routes, and the panel shows route costs at
 full width. The block is absent when either setting is disabled. It is hydrated
 off the event loop from the proxy's audit tables on the same refresh cadence as
 the quota gauge, so it never blocks a frame. The numbers are the same rollup
-`thegn proxy stats` prints and the daemon's `/stats` endpoint serves — one
-calculation, three surfaces.
+`thegn proxy stats` prints and the daemon's `/stats` endpoint serves (host token
+required) — one calculation, three surfaces.
+
+The proxy listens on loopback. A non-loopback `listen` is a validation error
+unless you also set `allow_non_loopback = true`. The daemon's `/metrics`,
+`/resolved` and `/stats` endpoints accept only the host token, never the keys
+routed agents hold.
+
+Upgrade `tgproxy` together with `thegn`. `thegn` refuses to reuse a daemon from
+an older release and reports an incompatible protocol; install the matching
+`tgproxy`, then run `thegn proxy stop` so the next start replaces the old one.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling
@@ -275,6 +285,13 @@ shutdown, the supervisor attempts to restore the last working configuration.
 Reload failures are logged under `thegn::proxy`; they are not shown in the UI.
 Keeping the same `listen` address does not trigger the foreign-listener
 preflight.
+
+The proxy never changes a request's `max_tokens` or `max_completion_tokens`.
+A provider can set a limit for requests that omit one with
+`defaults = { max_tokens = 32768 }`, which suits upstreams with a small default
+output limit. The default is skipped when the caller sent either field. An
+Anthropic-wire lane still sends 32768 when an OpenAI-shaped request carries no
+limit, because Anthropic requires the field.
 
 Only metadata is ever recorded: route, backend, model, token counts (including
 prompt-cache reads/writes), cost, and timings — **never any prompt or response
@@ -404,6 +421,30 @@ apply, so a caller cannot grant itself more authority by changing a tool call.
 | `merge_list`                | `read`  | List the merge queue for a worktree's repository |
 | `merge_add`                 | `git`   | Enqueue a worktree's branch                      |
 | `merge_drain`               | `git`   | Start the merge-queue drain for a repository     |
+
+### Greeting, views and native actions
+
+These tools reach the same control routes as `thegn api call` and need a
+running daemon. Plugins can call the same capabilities through `host.call`
+when their `scopes` allow it.
+
+| Tool             | Scope   | What it does                                                    |
+| ---------------- | ------- | --------------------------------------------------------------- |
+| `hello`          | `read`  | The service greeting: label, protocol version, features, scopes |
+| `views_get`      | `read`  | One view topic's current body (`topic`, e.g. `sessions`)        |
+| `actions_list`   | `read`  | Native actions with their routes, contexts and default chords   |
+| `actions_invoke` | `write` | Invoke a native action by `id`, with optional target and `args` |
+
+`hello` reports this server's own scopes, not the daemon socket's.
+`views_get` serves the `sessions` (only this worktree's rows), `worktrees` and
+`status` topics and this worktree's own panel (`panel:<path>`, plain or
+percent-encoded); it refuses user-level topics such as `shares`, other
+worktrees' panels, and anything that is not a known topic, including `..`.
+`actions_invoke` needs `write` plus the scope of the capability the action maps
+to, and refuses an action whose capability this server does not expose: the
+sandbox profile writer, and `paste-register` unless `--allow-session-input` is
+set. A `worktree` or `session` target must belong to this worktree. The audit
+log records the shape of `actions_invoke` arguments, never their content.
 
 ### The overview reply
 

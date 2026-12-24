@@ -389,169 +389,11 @@ pub static ROUTES: &[Route] = &[
 ];
 
 /// The generic client's spine (`thegn api call`): one `(capability id,
-/// HTTP method, path template)` row per capability [`ROUTES`] serves.
-/// `{placeholders}` are filled from the call's JSON params (and removed from
-/// the body). Streaming capabilities (WebSocket/SSE) carry method `"WS"` and
-/// are not callable generically. `api_calls_mirror_routes` pins this table
+/// HTTP method, path template)` row per capability [`ROUTES`] serves, and the
+/// routing rules over it. Both live in [`thegn_core::control_routes`] so
+/// `thegn-client` shares them; `api_calls_mirror_routes` pins the table
 /// against [`ROUTES`] so a new route without its row fails `just test`.
-pub static API_CALLS: &[(&str, &str, &str)] = &[
-    ("me", "GET", "/v1/me"),
-    ("fleet.list", "GET", "/v1/fleet"),
-    ("env.status", "GET", "/v1/env/status"),
-    ("hello", "GET", "/v1/hello"),
-    ("actions.list", "GET", "/v1/actions"),
-    ("actions.invoke", "POST", "/v1/actions/invoke"),
-    ("auth.ws_ticket", "POST", "/v1/auth/ws-ticket"),
-    ("sessions.list", "GET", "/v1/sessions"),
-    ("sessions.search", "GET", "/v1/sessions/search"),
-    ("sessions.open", "POST", "/v1/sessions"),
-    ("launch.catalog", "GET", "/v1/launch/catalog"),
-    ("launch.open", "POST", "/v1/launch/open"),
-    ("sessions.fork", "POST", "/v1/sessions/fork"),
-    ("sessions.snapshot", "GET", "/v1/sessions/{s}/snapshot"),
-    ("sessions.layout", "GET", "/v1/sessions/{s}/layout"),
-    ("sessions.layout_update", "POST", "/v1/sessions/{s}/layout"),
-    ("session.model", "GET", "/v1/sessions/{s}/model"),
-    (
-        "session.apply_layout",
-        "POST",
-        "/v1/sessions/{s}/layout/apply",
-    ),
-    (
-        "session.subscribe_layout",
-        "WS",
-        "/v1/sessions/{s}/layout/subscribe",
-    ),
-    ("sessions.input", "POST", "/v1/sessions/{s}/input"),
-    ("sessions.resize", "POST", "/v1/sessions/{s}/resize"),
-    ("sessions.wait", "POST", "/v1/sessions/{s}/wait"),
-    ("sessions.split", "POST", "/v1/sessions/{s}/split"),
-    ("sessions.record", "POST", "/v1/sessions/{s}/record"),
-    ("sessions.detach", "POST", "/v1/sessions/{s}/detach"),
-    ("sessions.attach", "WS", "/v1/sessions/{s}/attach"),
-    ("sessions.kill", "DELETE", "/v1/sessions/{s}"),
-    ("events.subscribe", "WS", "/v1/events"),
-    ("views.subscribe", "WS", "/v1/views"),
-    ("views.get", "GET", "/v1/views/{topic}"),
-    ("leases.list", "GET", "/v1/leases"),
-    ("worktrees.list", "GET", "/v1/worktrees"),
-    ("worktrees.create", "POST", "/v1/worktrees"),
-    ("folders.assign", "POST", "/v1/worktrees/folder"),
-    (
-        "worktrees.sandbox_profile",
-        "GET",
-        "/v1/worktrees/sandbox-profile",
-    ),
-    (
-        "worktrees.sandbox_profile_set",
-        "POST",
-        "/v1/worktrees/sandbox-profile/set",
-    ),
-    ("zones.list", "GET", "/v1/zones"),
-    ("zones.assign", "POST", "/v1/zones/assign"),
-    ("worktrees.open", "POST", "/v1/worktrees/open"),
-    ("skills.list", "GET", "/v1/skills"),
-    ("editor.open", "POST", "/v1/editor/open"),
-    ("worktrees.remove", "POST", "/v1/worktrees/remove"),
-    ("worktrees.rename", "POST", "/v1/worktrees/rename"),
-    ("sidebar.reorder", "POST", "/v1/sidebar/reorder"),
-    ("workspaces.list", "GET", "/v1/workspaces"),
-    ("workspaces.add", "POST", "/v1/workspaces"),
-    ("workspaces.remove", "POST", "/v1/workspaces/remove"),
-    ("bindings.list", "GET", "/v1/bindings"),
-    ("bindings.set", "POST", "/v1/bindings"),
-    ("connections.act", "POST", "/v1/connections/act"),
-    ("pool.target_adjust", "POST", "/v1/pool/target"),
-    ("notify.mark_read", "POST", "/v1/notify/read"),
-    ("notify.mark_all_read", "POST", "/v1/notify/read-all"),
-    ("git.sync", "POST", "/v1/git/sync"),
-    ("git.diff", "GET", "/v1/git/diff"),
-    ("git.unstage", "POST", "/v1/git/unstage"),
-    ("git.discard", "POST", "/v1/git/discard"),
-    ("git.stage_lines", "POST", "/v1/git/stage-lines"),
-    ("search.query", "POST", "/v1/search/query"),
-    ("search.replace", "POST", "/v1/search/replace"),
-    ("issues.list", "GET", "/v1/issues"),
-    ("issues.create", "POST", "/v1/issues"),
-    ("issues.get", "GET", "/v1/issues/{id}"),
-    ("issues.update", "POST", "/v1/issues/{id}"),
-    ("issues.comment", "POST", "/v1/issues/{id}/comment"),
-    ("dispatches.list", "GET", "/v1/dispatches"),
-    ("dispatches.put", "POST", "/v1/dispatches"),
-    (
-        "dispatches.set_status",
-        "POST",
-        "/v1/dispatches/{id}/status",
-    ),
-    ("dispatches.report", "POST", "/v1/dispatches/{id}/report"),
-    ("dispatches.note", "POST", "/v1/dispatches/{id}/note"),
-    ("preview.fetch", "POST", "/v1/preview/fetch"),
-    ("git.status", "GET", "/v1/git/status"),
-    ("git.stage", "POST", "/v1/git/stage"),
-    ("git.commit", "POST", "/v1/git/commit"),
-    ("merge.list", "GET", "/v1/merge/list"),
-    ("merge.add", "POST", "/v1/merge/add"),
-    ("merge.clear", "POST", "/v1/merge/clear"),
-    ("pr.status", "GET", "/v1/pr/status"),
-    ("pr_queue.list", "GET", "/v1/pr_queue"),
-    ("pr_queue.add", "POST", "/v1/pr_queue/add"),
-    ("pr_queue.refresh", "POST", "/v1/pr_queue/refresh"),
-    ("shares.start", "POST", "/v1/shares/start"),
-    ("shares.stop", "POST", "/v1/shares/stop"),
-    ("forwards.add", "POST", "/v1/forwards/add"),
-    ("forwards.remove", "POST", "/v1/forwards/remove"),
-    ("info.get", "GET", "/v1/info"),
-    ("placement.inspect", "POST", "/v1/placement/inspect"),
-    ("ci.runs", "GET", "/v1/ci/runs"),
-    ("ci.logs", "GET", "/v1/ci/logs"),
-    ("ci.rerun", "POST", "/v1/ci/rerun"),
-    ("ci.cancel", "POST", "/v1/ci/cancel"),
-    ("ci.trigger", "POST", "/v1/ci/trigger"),
-    ("agent.sessions", "GET", "/v1/agent/sessions"),
-    ("notify.push", "POST", "/v1/notify"),
-    ("automations.list", "GET", "/v1/automations"),
-    ("automations.test", "POST", "/v1/automations/test"),
-    ("tools.run", "POST", "/v1/tools/run"),
-    // Lead tool surface (THE-2172).
-    ("overview.get", "POST", "/v1/overview"),
-    ("producers.status", "POST", "/v1/producers/status"),
-    ("notifications.list", "POST", "/v1/notifications/list"),
-    ("notifications.ack", "POST", "/v1/notifications/ack"),
-    ("automations.put", "POST", "/v1/automations/put"),
-    ("automations.rm", "POST", "/v1/automations/rm"),
-    ("automations.enable", "POST", "/v1/automations/enable"),
-    ("automations.runs", "POST", "/v1/automations/runs"),
-    ("approvals.list", "POST", "/v1/approvals/list"),
-    ("approvals.request", "POST", "/v1/approvals/request"),
-    ("approvals.resolve", "POST", "/v1/approvals/resolve"),
-    ("merge.drain", "POST", "/v1/merge/drain"),
-    ("automations.pause", "POST", "/v1/automations/pause"),
-    ("automations.resume", "POST", "/v1/automations/resume"),
-    ("approvals.redeem", "POST", "/v1/approvals/redeem"),
-    ("approvals.answer", "POST", "/v1/approvals/answer"),
-    ("automations.halt", "POST", "/v1/automations/halt"),
-    // Agent-only cloud workers (THE-2878).
-    ("workers.spawn", "POST", "/v1/workers/spawn"),
-    ("workers.list", "POST", "/v1/workers/list"),
-    ("workers.status", "POST", "/v1/workers/status"),
-    ("workers.transcript", "POST", "/v1/workers/transcript"),
-    ("workers.send", "POST", "/v1/workers/send"),
-    ("workers.interrupt", "POST", "/v1/workers/interrupt"),
-    ("workers.collect", "POST", "/v1/workers/collect"),
-    ("workers.cancel", "POST", "/v1/workers/cancel"),
-    ("workers.approve", "POST", "/v1/workers/approve"),
-    ("mcp_proxy.profile_env", "POST", "/v1/mcp_proxy/profile_env"),
-    ("mcp_proxy.status", "GET", "/v1/mcp_proxy/status"),
-    ("mcp_proxy.reload", "POST", "/v1/mcp_proxy/reload"),
-    ("plugins.status", "GET", "/v1/plugins/status"),
-    ("calendar.events", "GET", "/v1/calendar/events"),
-    ("calendar.clocks", "GET", "/v1/calendar/clocks"),
-    ("pairings.list", "GET", "/v1/pairings"),
-    ("pairings.issue", "POST", "/v1/pairings"),
-    ("pairings.revoke", "DELETE", "/v1/pairings/{id}"),
-    ("pairings.approve", "POST", "/v1/pairings/{id}/approve"),
-    ("daemon.shutdown", "POST", "/v1/daemon/shutdown"),
-];
+pub use thegn_core::control_routes::{API_CALLS, api_call_for, build_call, fill_path};
 
 /// Published per-capability route metadata used by the idempotency adapter.
 /// The flags are read from the reviewed TSV so route classification cannot
@@ -684,218 +526,6 @@ pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
     by_key.contains(&verb)
 }
 
-/// The `(method, path)` for a capability, if it is generically callable.
-pub fn api_call_for(cap: &str) -> Option<(&'static str, &'static str)> {
-    API_CALLS
-        .iter()
-        .find(|(c, _, _)| *c == cap)
-        .map(|(_, m, p)| (*m, *p))
-}
-
-fn api_query_fields(cap: &str) -> &'static [&'static str] {
-    match cap {
-        "issues.create" | "issues.update" | "issues.comment" => &["account", "repo"],
-        _ => &[],
-    }
-}
-
-fn api_strict_query_fields(cap: &str) -> &'static [&'static str] {
-    match cap {
-        "sessions.search" => &["query", "scope", "regex", "worktree"],
-        "worktrees.sandbox_profile" => &["worktree"],
-        "zones.list" => &["repo"],
-        "issues.list" => &["status", "limit", "project", "query", "repo"],
-        "issues.get" => &["account", "repo"],
-        _ => &[],
-    }
-}
-
-/// Resolve a `(method, path, body)` HTTP call for a capability from JSON params
-/// — the shared spine of `thegn api call` (the generic CLI client) and the push
-/// command inbox (the daemon's in-process dispatch). `{placeholders}` in the
-/// path template are filled from `params` (and removed); remaining params ride
-/// the percent-encoded query string on `GET`/`DELETE`; declared query values
-/// do so on every method. Other values ride in the JSON body on `POST`.
-/// Non-string query values, including arrays, retain their existing
-/// JSON text representation as one value; an empty query value remains
-/// `name=`. Recognized optional query fields with JSON `null` are omitted;
-/// unknown fields on strict query routes retain their value for handler
-/// validation (`issues.list` rejects unknown filters here, before routing). Path placeholders accept strings, numbers and booleans, but
-/// reject `null`, arrays and objects. `Err` names the problem
-/// (unknown/unrouted cap, streaming cap, missing, null, structured or unsafe
-/// placeholder).
-///
-/// This is the ONE place the catalog id → HTTP call mapping lives, so a new door
-/// (the inbox) reuses it rather than growing a second dispatch table.
-pub fn build_call(
-    cap: &str,
-    mut params: serde_json::Map<String, serde_json::Value>,
-) -> Result<(&'static str, String, Option<serde_json::Value>), String> {
-    if cap == "issues.list" {
-        if let Some(state) = params.remove("state") {
-            if params.contains_key("status") {
-                return Err("issues.list accepts either `status` or `state`, not both".into());
-            }
-            params.insert("status".into(), state);
-        }
-        const FIELDS: &[&str] = &[
-            "status", "limit", "project", "query", "cursor", "repo", "team", "label",
-        ];
-        for key in params.keys() {
-            if !FIELDS.contains(&key.as_str()) {
-                return Err(format!("unknown issues.list filter `{key}`"));
-            }
-        }
-        for key in [
-            "status", "project", "query", "cursor", "repo", "team", "label",
-        ] {
-            if params.get(key).is_some_and(|value| !value.is_string()) {
-                return Err(format!("issues.list filter `{key}` must be a string"));
-            }
-        }
-        if params
-            .get("limit")
-            .is_some_and(|value| value.as_u64().is_none())
-        {
-            return Err("issues.list filter `limit` must be a non-negative integer".into());
-        }
-        if params.get("cursor").and_then(serde_json::Value::as_str) == Some("") {
-            return Err("issues.list filter `cursor` must not be empty".into());
-        }
-    }
-    if thegn_core::capability::lookup(cap).is_none() {
-        return Err(format!("unknown capability {cap} — see `thegn api list`"));
-    }
-    let Some((method, template)) = api_call_for(cap) else {
-        return Err(format!("{cap} has no HTTP route yet"));
-    };
-    if method == "WS" {
-        return Err(format!(
-            "{cap} is a streaming capability — not callable generically"
-        ));
-    }
-    let mut path = fill_path(template, &mut params)?;
-    let mut query = serde_json::Map::new();
-    for key in api_query_fields(cap) {
-        if let Some(value) = params.remove(*key)
-            && !value.is_null()
-        {
-            query.insert((*key).to_string(), value);
-        }
-    }
-    let body = if method == "GET" || method == "DELETE" {
-        let strict_query_fields = api_strict_query_fields(cap);
-        for (key, value) in params {
-            if !value.is_null()
-                || (!strict_query_fields.is_empty() && !strict_query_fields.contains(&key.as_str()))
-            {
-                query.insert(key, value);
-            }
-        }
-        if !query.is_empty() {
-            path = format!("{path}?{}", encode_query(&query));
-        }
-        None
-    } else {
-        if !query.is_empty() {
-            path = format!("{path}?{}", encode_query(&query));
-        }
-        Some(serde_json::Value::Object(params))
-    };
-    Ok((method, path, body))
-}
-
-fn encode_query(query: &serde_json::Map<String, serde_json::Value>) -> String {
-    let mut entries: Vec<_> = query.iter().collect();
-    entries.sort_unstable_by_key(|(left, _)| *left);
-    entries
-        .into_iter()
-        .map(|(k, v)| {
-            let v = match v {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            format!(
-                "{}={}",
-                encode_query_component(k),
-                encode_query_component(&v)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// Fill `{placeholders}` in a path template from `params`, removing the used
-/// keys. Errors on a placeholder with no matching param, a `null` one, or an
-/// array/object one (only strings, numbers and booleans name a resource).
-pub fn fill_path(
-    template: &str,
-    params: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<String, String> {
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        let close = rest[open..]
-            .find('}')
-            .map(|i| open + i)
-            .ok_or_else(|| "unbalanced path template".to_string())?;
-        out.push_str(&rest[..open]);
-        let key = &rest[open + 1..close];
-        let val = params
-            .remove(key)
-            .ok_or_else(|| format!("missing path parameter {key:?}"))?;
-        let raw = match val {
-            serde_json::Value::String(s) => s,
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Bool(b) => b.to_string(),
-            serde_json::Value::Null => {
-                return Err(format!("missing path parameter {key:?} (null)"));
-            }
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                return Err(format!(
-                    "path parameter {key:?} must be a string, number or boolean"
-                ));
-            }
-        };
-        if raw.is_empty() {
-            return Err(format!("path parameter {key:?} must not be empty"));
-        }
-        if raw == "." || raw == ".." {
-            return Err(format!("path parameter {key:?} must not be a dot segment"));
-        }
-        out.push_str(&encode_path_component(&raw));
-        rest = &rest[close + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-/// Encode one raw path component. Exact `.` and `..` are rejected by
-/// [`fill_path`] because URL implementations normalize even percent-encoded
-/// dot segments; all other reserved bytes remain data in this segment.
-fn encode_path_component(value: &str) -> String {
-    percent_encode(value)
-}
-
-/// Encode one query name/value. Spaces use `%20` rather than `+` so the
-/// generated call round-trips through query decoders without form semantics.
-fn encode_query_component(value: &str) -> String {
-    percent_encode(value)
-}
-
-fn percent_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(*byte as char);
-        } else {
-            use std::fmt::Write as _;
-            write!(out, "%{byte:02X}").expect("writing percent encoding to String cannot fail");
-        }
-    }
-    out
-}
-
 /// Every capability id the HTTP surface implements (duplicates collapsed).
 pub fn implemented_caps() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = ROUTES.iter().flat_map(|r| r.caps.iter().copied()).collect();
@@ -1004,7 +634,7 @@ mod tests {
                     );
                 }
                 let surfaces = capability
-                    .surfaces
+                    .surfaces()
                     .names()
                     .into_iter()
                     .filter(|surface| {
@@ -1492,6 +1122,21 @@ mod tests {
             .unwrap();
         let (_, path, _) = build_call("git.status", params).unwrap();
         assert_eq!(path, "/v1/git/status?optional=");
+    }
+
+    #[test]
+    fn build_call_sends_a_panel_view_topic_as_one_path_segment() {
+        for (topic, segment) in [
+            ("panel:/repo/wt", "panel%3A%2Frepo%2Fwt"),
+            ("panel:%2Frepo%2Fwt", "panel%3A%252Frepo%252Fwt"),
+        ] {
+            let params = serde_json::json!({ "topic": topic })
+                .as_object()
+                .cloned()
+                .unwrap();
+            let (_, path, _) = build_call("views.get", params).unwrap();
+            assert_eq!(path, format!("/v1/views/{segment}"));
+        }
     }
 
     #[test]

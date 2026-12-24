@@ -43,8 +43,13 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
 - **Windows hosts: Win32-OpenSSH has no connection sharing (ControlMaster).**
   thegn opens one ssh connection per control call there. This is not verified
   on hardware yet. On any OS, a control socket path longer than 84 bytes (a
-  long `THEGN_DIR` or `user@host`) also turns connection sharing off, with one
-  warning; `thegn doctor` shows `multiplexing off` for such a host. So does a
+  long `THEGN_DIR`) also turns connection sharing off, with one warning;
+  `thegn doctor` shows `multiplexing off` for such a host. A host reached
+  through a jump host (`-J`) never shares a connection. A host whose extra ssh
+  args set `-S` uses your control socket, which thegn never checks or removes.
+  The shared connection is chosen by the config and key *paths*, not their
+  contents, so after you edit one of those files the running connection is
+  reused until it closes. Sharing is also off under a
   `THEGN_DIR` that holds whitespace, a quote, a backslash, `%`, `~`, `$`, or a
   repeated slash, which ssh may split or expand in a `ControlPath`.
 - **AUR, `.deb`, `.rpm`, crates.io, and `cargo binstall` are not install
