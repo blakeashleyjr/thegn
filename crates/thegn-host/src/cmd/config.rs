@@ -210,9 +210,7 @@ pub(crate) fn print_path(path: &Path) {
 
 /// Generate the schema from the type, without constructing effective configuration.
 pub(crate) fn print_schema() {
-    let schema = schemars::generate::SchemaSettings::draft07()
-        .into_generator()
-        .into_root_schema_for::<Config>();
+    let schema = thegn_core::config_schema::published();
     outln!("{}", serde_json::to_string_pretty(&schema).unwrap());
 }
 

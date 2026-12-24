@@ -23,11 +23,14 @@
 //!   topics (`sessions`, `worktrees`, `panel:<worktree>`, `status`) folded into a
 //!   [`ViewCache`], with automatic resubscribe on reconnect and on a missed
 //!   delta. [`Client::view`] reads one topic once.
+//! - [`api`] builds typed requests for the other routes; [`Client::send`]
+//!   sends one, and [`Client::call_cap`] calls any routed capability untyped.
 //!
 //! No threads and no background tasks: everything runs inside the caller's
 //! `next()` future, so the native transport only needs a tokio runtime to be
 //! current when it is polled.
 
+pub mod api;
 mod backoff;
 mod client;
 mod dto;

@@ -48,7 +48,8 @@ use thegn_core::worker_api::{
     WorkerStatusReply, WorkerTranscriptReply, WorkerTranscriptRequest, WorkerView, WorkerArtifactView,
 };
 use thegn_core::view::{
-    PanelView, PipelineRowView, PipelineView, SessionsView, ShareViewItem, SharesView, StatusView,
+    LeadMeterView, LeadStatusView, PanelView, PipelineRowView, PipelineView, SessionsView,
+    ShareViewItem, SharesView, StatusView,
     ViewCommand, ViewReply, WorktreesView,
 };
 use thegn_svc::control::*;
@@ -220,6 +221,8 @@ fn wire_schema() -> serde_json::Value {
         PluginCountersView,
         PluginSegmentView,
         PluginsView,
+        LeadMeterView,
+        LeadStatusView,
         ShareStartReq,
         ShareStartReply,
         ShareStopReq,

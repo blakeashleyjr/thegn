@@ -10,6 +10,10 @@
       `InaccessiblePaths=` on systemd.
 - [x] 1.4 Fingerprint the list in the OCI policy fingerprint.
 - [x] 1.5 Stop binding `~/.ssh` identity-key targets for `standard`.
+- [x] 1.6 Hide thegn state and data roots while preserving explicitly mounted
+      account homes and masking their sibling entries.
+- [x] 1.7 Store sandbox secret env-files under the protected `thegn/run` dir
+      and sweep the legacy env-file directory.
 
 ## 2. Agent settings read-only
 

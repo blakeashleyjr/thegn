@@ -319,9 +319,10 @@ for every knob.
 `thegn wt prune --merged` inventories lane worktrees against the target and
 classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
 `unknown`. It removes ancestor worktrees by default and leaves their branches.
-Prune reads the selected repository's worktree and merged-branch inventories
-once, reports progress while it inspects and applies a large plan, and keeps
-per-worktree safety checks immediately before removal.
+Prune reads the selected repository's worktrees, merged branches and target
+history once, inspects worktrees in parallel, reports progress while it inspects
+and applies a large plan, and keeps per-worktree safety checks immediately
+before removal.
 Add `--cherry` to also allow
 patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
@@ -335,8 +336,10 @@ files beneath its root `.thegn/` directory. Tracked changes remain dirty. Prune 
 checkout identity, dirt, holds, locks and base tips under teardown admission,
 then asks Git to remove the worktree without force. `--apply` performs removals; without it
 the command is a dry run. `--target <branch>` overrides the target (default:
-the repo's merge target). `--json` emits one JSON object with each worktree's
-class. A bare `wt prune` is refused.
+the repo's merge target). `--json` writes one JSON line per worktree, with its
+class, as soon as that worktree is decided, in no particular order. A summary
+line comes last. If the run is interrupted, the lines already written are still
+usable and the summary is missing. A bare `wt prune` is refused.
 
 A worktree owned by another thegn instance is skipped and reported as
 `owned by <instance>`, and its branch is kept (see [[two-instances]]).

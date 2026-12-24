@@ -3,7 +3,7 @@
 //! The GUI reuses the TUI's `ACTION_SPECS` ids wherever the action is the same
 //! (see `UiAction::id`), so a `[keybinds]` line means one thing in both
 //! frontends. [`implemented`] lists the ones the GUI runs today; the test
-//! below prints, from `test/action-routes.tsv` (the audit of all 170 ids), the
+//! below prints, from `test/action-routes.tsv` (the audit of all 171 ids), the
 //! ones it does not, grouped by route.
 
 use super::id_table;
@@ -136,7 +136,7 @@ mod tests {
             "the GUI has a native monospace font picker"
         );
         let rows = rows();
-        assert_eq!(rows.len(), 170, "the audit lists every ACTION_SPECS id");
+        assert_eq!(rows.len(), 171, "the audit lists every ACTION_SPECS id");
         for id in implemented() {
             let route = rows
                 .iter()
@@ -165,7 +165,7 @@ mod tests {
         assert!(implemented().contains(&"toggle-recorder"));
     }
 
-    /// The audited count: 136 of the 170 ids (the three of the first daemon
+    /// The audited count: 137 of the 171 ids (the three of the first daemon
     /// verbs lane: `open-info`, `pr-queue-add`, `pr-queue-refresh`), i.e. the
     /// 133 below, which are the 69-action baseline plus
     /// the following 21 actions verified end to end, fourteen seat-local media
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn the_implemented_count_never_shrinks() {
         assert!(
-            implemented().len() >= 136,
+            implemented().len() >= 137,
             "{} implemented",
             implemented().len()
         );
@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn implemented_native_equivalent_and_partial_are_counted_apart() {
         let all = implemented();
-        assert_eq!(all.len(), 136);
+        assert_eq!(all.len(), 137);
         assert_eq!(native_equivalent().len(), NATIVE_EQUIVALENTS.len());
         assert_eq!(partial().len(), PARTIAL.len());
         for id in NATIVE_EQUIVALENTS {
@@ -218,8 +218,8 @@ mod tests {
             assert!(all.contains(id), "{id}");
             assert!(!limit.is_empty(), "{id} names its limit");
         }
-        // 136 implemented: 4 native equivalents, 6 partial, 126 the TUI's own.
-        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 126);
+        // 137 implemented: 4 native equivalents, 6 partial, 127 the TUI's own.
+        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 127);
     }
 
     /// Prints the coverage table (`cargo test -p thegn-gui tui_coverage -- --nocapture`).

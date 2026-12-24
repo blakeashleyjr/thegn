@@ -6,6 +6,8 @@ use crate::seam::Kind;
 fn config_enum_defaults_and_displays() {
     // Default variant matches the macro `default =` clause for every enum.
     assert_eq!(Picker::default(), Picker::Auto);
+    assert_eq!(CopyPaneMode::default(), CopyPaneMode::Screen);
+    assert_eq!(CopyPaneMode::Scrollback.to_string(), "scrollback");
     assert_eq!(UndercurlMode::default(), UndercurlMode::Auto);
     assert_eq!(WorktreeMode::default(), WorktreeMode::Global);
     assert_eq!(NameScheme::default(), NameScheme::Words);

@@ -645,11 +645,28 @@ fn remove(cfg: &Config, name: &str) -> Result<()> {
     if let Some(refusal) = rm_refusal(name, &using) {
         anyhow::bail!(refusal);
     }
-    let path = Config::path();
-    thegn_core::config_write::remove_env(&path, name)?;
-    crate::secret::forget(name);
-    outln!("removed env '{name}'");
+    let status = remove_env_at(
+        &Config::path(),
+        name,
+        || Config::try_load_reference_views(&thegn_core::config::ProcessEnv, None),
+        crate::secret::forget_with_report,
+    )?;
+    outln!("{status}");
     Ok(())
+}
+
+/// Remove the global `[env.<name>]` table at `path`, then forget only the token
+/// thegn stored for that env. Errors when the table is missing, or when a
+/// stored token may remain after the table is gone.
+fn remove_env_at(
+    path: &Path,
+    name: &str,
+    surviving_config: impl FnOnce() -> Result<Vec<Config>, String>,
+    forget_secret: impl FnOnce(&str) -> crate::secret::ForgetReport,
+) -> Result<String> {
+    let token_ref = thegn_core::config_write::remove_env_with_token_ref(path, name)?;
+    crate::env_ui::forget_removed_env_token(name, token_ref, surviving_config, forget_secret)
+        .map_err(|status| anyhow::anyhow!("removed env '{name}', but {status}"))
 }
 
 fn rm_refusal(name: &str, using: &[String]) -> Option<String> {
@@ -5742,6 +5759,226 @@ mod hunt_host_26_preflight_tests {
         assert_eq!(
             error.to_string(),
             "API provisioning supports 'daytona', 'sprites', 'fly', 'machine0', 'vercel', and VPS kinds (hetzner, digitalocean); env vultr-test uses \"vultr\""
+        );
+    }
+}
+
+#[cfg(test)]
+mod env_rm_token_tests {
+    use super::*;
+    use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome, ForgetReport};
+    use std::cell::RefCell;
+
+    fn provider_table(name: &str, token_ref: &str) -> String {
+        format!(
+            "[env.{name}]\nplacement = \"provider\"\n[env.{name}.provider]\n\
+             provider = \"fly\"\napi_key_env = \"{token_ref}\"\n"
+        )
+    }
+
+    fn write_config(text: &str) -> PathBuf {
+        let path = Config::path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn read_config(path: &Path) -> Result<Config, String> {
+        toml::from_str(&std::fs::read_to_string(path).unwrap()).map_err(|error| error.to_string())
+    }
+
+    fn forgotten_report() -> ForgetReport {
+        ForgetReport {
+            keyring: ForgetKeyringOutcome::Removed,
+            file: ForgetFileOutcome::Absent,
+        }
+    }
+
+    fn env_create_account() -> String {
+        format!("{}1-2-3", crate::secret::ENV_CREATE_ACCOUNT_PREFIX)
+    }
+
+    #[test]
+    fn env_rm_keeps_a_keyring_account_a_surviving_env_references() {
+        // Regression: `env rm fly` forgot the account literally named `fly`,
+        // even while another env still authenticated with it.
+        let _state = crate::testenv::IsolatedState::new();
+        let path = write_config(&format!(
+            "{}{}",
+            provider_table("fly", "keyring:fly"),
+            provider_table("fly2", "keyring:fly")
+        ));
+        let status = remove_env_at(
+            &path,
+            "fly",
+            || read_config(&path).map(|config| vec![config]),
+            |account| panic!("forgot shared account {account}"),
+        )
+        .unwrap();
+        assert_eq!(status, "removed env 'fly'");
+        let config = read_config(&path).unwrap();
+        assert!(!config.env.contains_key("fly"));
+        assert_eq!(config.env["fly2"].provider.api_key_env, "keyring:fly");
+    }
+
+    #[test]
+    fn env_rm_forgets_the_env_create_token_account() {
+        // Regression: the per-attempt account `env create --token` stores was
+        // never forgotten, because `env rm` looked for one named after the env.
+        let _state = crate::testenv::IsolatedState::new();
+        let forgotten = RefCell::new(Vec::new());
+        let stored = RefCell::new(String::new());
+        create_env_with(
+            CreateArgs {
+                name: "fly".into(),
+                provider: "fly".into(),
+                token: Some("test-token".into()),
+                ..Default::default()
+            },
+            |account, _| {
+                *stored.borrow_mut() = account.to_string();
+                Ok(format!("keyring:{account}"))
+            },
+            |account| panic!("create forgot {account}"),
+        )
+        .unwrap();
+        let path = Config::path();
+        let status = remove_env_at(
+            &path,
+            "fly",
+            || read_config(&path).map(|config| vec![config]),
+            |account| {
+                forgotten.borrow_mut().push(account.to_string());
+                forgotten_report()
+            },
+        )
+        .unwrap();
+        assert_eq!(status, "removed env 'fly' (token forgotten)");
+        let stored = stored.into_inner();
+        assert!(
+            stored.starts_with(crate::secret::ENV_CREATE_ACCOUNT_PREFIX),
+            "{stored}"
+        );
+        assert_eq!(forgotten.into_inner(), [stored]);
+        assert!(!read_config(&path).unwrap().env.contains_key("fly"));
+    }
+
+    #[test]
+    fn env_rm_never_forgets_the_env_name_account_for_a_variable_token() {
+        // Regression: `keyring:x` may belong to something else entirely when
+        // env `x` reads its token from a variable.
+        let _state = crate::testenv::IsolatedState::new();
+        let path = write_config(&provider_table("x", "FLY_API_TOKEN"));
+        let status = remove_env_at(
+            &path,
+            "x",
+            || read_config(&path).map(|config| vec![config]),
+            |account| panic!("forgot unrelated account {account}"),
+        )
+        .unwrap();
+        assert_eq!(status, "removed env 'x'");
+        assert!(!read_config(&path).unwrap().env.contains_key("x"));
+    }
+
+    #[test]
+    fn env_rm_errors_when_the_stored_token_may_remain() {
+        let _state = crate::testenv::IsolatedState::new();
+        let account = env_create_account();
+        let path = write_config(&provider_table("fly", &format!("keyring:{account}")));
+        let error = remove_env_at(
+            &path,
+            "fly",
+            || read_config(&path).map(|config| vec![config]),
+            |_| ForgetReport {
+                keyring: ForgetKeyringOutcome::Failed("locked".into()),
+                file: ForgetFileOutcome::Absent,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "removed env 'fly', but secret may remain; retry: thegn secret rm -- '{account}'"
+            )
+        );
+        // The failed forget does not roll the config back.
+        assert!(!read_config(&path).unwrap().env.contains_key("fly"));
+    }
+
+    struct ProfileEnv(&'static str);
+    impl thegn_core::config::EnvSource for ProfileEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            (key == "THEGN_PROFILE").then(|| self.0.to_string())
+        }
+    }
+
+    fn write_profile(name: &str, text: &str) {
+        let dir = Config::path()
+            .parent()
+            .unwrap()
+            .join("profiles")
+            .join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn env_rm_keeps_a_reference_a_profile_override_hides_in_the_global_file() {
+        // Regression: the profile overrides the surviving env's token ref, so
+        // the merged view no longer references `keyring:fly`, yet the global
+        // file (the default profile's view) still does.
+        let _state = crate::testenv::IsolatedState::new();
+        let path = write_config(&format!(
+            "{}{}",
+            provider_table("fly", "keyring:fly"),
+            provider_table("fly2", "keyring:fly")
+        ));
+        write_profile("work", &provider_table("fly2", "FLY_TOKEN"));
+        let status = remove_env_at(
+            &path,
+            "fly",
+            || Config::try_load_reference_views(&ProfileEnv("work"), None),
+            |account| panic!("forgot account {account} still referenced globally"),
+        )
+        .unwrap();
+        assert_eq!(status, "removed env 'fly'");
+    }
+
+    #[test]
+    fn env_rm_reports_unverified_cleanup_when_surviving_config_is_unreadable() {
+        let _state = crate::testenv::IsolatedState::new();
+        let account = env_create_account();
+        let path = write_config(&provider_table("fly", &format!("keyring:{account}")));
+        let error = remove_env_at(
+            &path,
+            "fly",
+            || Err("profile config unreadable".to_string()),
+            |account| panic!("forgot {account} with unverified references"),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.starts_with("removed env 'fly', but "), "{message}");
+        assert!(message.contains("profile config unreadable"), "{message}");
+        assert!(!message.contains("secret rm"), "{message}");
+        assert!(!read_config(&path).unwrap().env.contains_key("fly"));
+    }
+
+    #[test]
+    fn env_rm_errors_for_a_missing_global_table() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = write_config("");
+        let error = remove_env_at(
+            &path,
+            "ghost",
+            || read_config(&path).map(|config| vec![config]),
+            |account| panic!("forgot {account} for a missing env"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no [env.ghost] table in the global config"),
+            "{error}"
         );
     }
 }
