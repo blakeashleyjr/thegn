@@ -2169,6 +2169,15 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         ],
     },
     ActionSpec {
+        id: "copy-selection",
+        label: "Copy selection",
+        message_key: "action-copy-selection",
+        hint: "copy selection",
+        default_chords: &["Ctrl Shift c", "Ctrl Alt Shift c"],
+        palette: true,
+        keywords: &["copy selection", "selection", "yank"],
+    },
+    ActionSpec {
         id: "search-pane",
         label: "Search pane history",
         message_key: "action-search-pane",

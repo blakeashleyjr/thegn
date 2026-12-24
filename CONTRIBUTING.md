@@ -126,6 +126,11 @@ The heavy gates are full-workspace compiles — don't run them per-edit:
 - **While iterating:** `just quick [crate]` — clippy on lib/bin code only,
   seconds not minutes; run a touched test with
   `cargo nextest run -p <crate> <filter>`.
+- **After a merge or autofix round:** `just gate-0` (no compile: ratchets,
+  OpenSpec, treefmt, lockfile), then `just gate-fast [base]` (one
+  `--all-targets` clippy plus the tests of crates changed since `base`, default
+  `origin/main`, and of their dependents; any change outside `crates/` runs
+  every test).
 - **Before pushing:** `just test` and `just smoke` (pre-push hooks run these).
 - **Once, before opening a PR:** `just ci` — fmt-check + lint + build + test +
   coverage + smoke + nix-build. This is the merge gate; save it for the end.

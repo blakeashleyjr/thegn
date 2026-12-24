@@ -52,7 +52,6 @@ mod keymodes;
 pub mod launch;
 mod pending;
 pub mod review;
-pub mod routes;
 pub mod session_actions;
 mod sidebar;
 mod view;

@@ -775,6 +775,9 @@ impl UiAction {
         if matches!(id, "setup-wizard" | "gui-setup-wizard") {
             return Some(Self::SetupWizard);
         }
+        if id == "gui-copy-selection" {
+            return Some(Self::CopySelection);
+        }
         if let Some(n) = id
             .strip_prefix("gui-switch-tab-")
             .and_then(|n| n.parse::<usize>().ok())
@@ -865,7 +868,7 @@ pub fn id_table() -> Vec<(&'static str, UiAction)> {
         ("scroll-down", A::ScrollDown),
         ("gui-scroll-top", A::ScrollTop),
         ("gui-scroll-bottom", A::ScrollBottom),
-        ("gui-copy-selection", A::CopySelection),
+        ("copy-selection", A::CopySelection),
         ("copy-pane", A::CopyPane),
         ("search-pane", A::SearchPane),
         ("search-global", A::SearchGlobal),
@@ -1168,6 +1171,16 @@ mod tests {
             Some(UiAction::SetupWizard),
             "the legacy GUI id remains a read alias"
         );
+    }
+
+    #[test]
+    fn copy_selection_keeps_its_legacy_gui_id_as_a_read_alias() {
+        assert_eq!(UiAction::from_id("copy-selection"), Some(UiAction::CopySelection));
+        assert_eq!(
+            UiAction::from_id("gui-copy-selection"),
+            Some(UiAction::CopySelection)
+        );
+        assert_eq!(UiAction::CopySelection.id().as_deref(), Some("copy-selection"));
     }
 
     /// The TUI's `search-global` is cross-pane SCROLLBACK search; the GUI's

@@ -257,10 +257,11 @@ mod tests {
         // Local and Session actions are what the GUI can do client-side; the
         // rest are waiting on daemon verbs or are host-only. A ratchet: the
         // number only goes down as local/session actions land. Every Local and
-        // Session id of the route table is implemented now (the last seven,
-        // `enter-replay`, `export-cast`, `search-global` and the four drawer
-        // actions, landed with the second parity lane): the gap is closed and
-        // may not reopen.
+        // Session id of the route table is implemented now except for the
+        // explicitly listed main additions in [`MAIN_PENDING`] (including
+        // `lead-approvals`). The final seven actions in the second parity lane
+        // (`enter-replay`, `export-cast`, `search-global` and the four drawer
+        // actions) landed there; the gap may not reopen.
         // Main's later actions in [`MAIN_PENDING`] are the stated exception.
         let local_session_left: Vec<&str> = ["Local", "Session"]
             .iter()
