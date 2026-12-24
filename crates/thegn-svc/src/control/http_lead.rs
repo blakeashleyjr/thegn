@@ -36,7 +36,7 @@ use thegn_core::overview::OverviewRequest;
 use super::http::{
     ControlState, RequestAuth, authed_shaped, authed_target, bad_request, forbidden_topic_response,
 };
-use super::{ControlApi, ControlError, ControlResult, ProfileEnvCaller};
+use super::{ControlApi, ControlError, ControlResult, LeadCaller, ProfileEnvCaller};
 
 /// One Lead verb's trait method, as a plain function pointer (non-capturing
 /// closures coerce to it), so one helper serves every Lead route.
@@ -379,6 +379,52 @@ pub(super) async fn mcp_proxy_profile_env(
         Err(error) => return ControlError::Internal(error.into()).into_response(),
     };
     match state.api.mcp_proxy_profile_env(body, caller).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// `agents.run` (THE-4051): the Lead's lane start. The body stays raw JSON so
+/// that an unknown field reaches the daemon's own check and is refused as
+/// `lead-confined:` rather than as a decode error. The [`LeadCaller`] is built
+/// here from the verified token only.
+pub(super) async fn agents_run(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    body: Result<axum::Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let target = body
+        .as_ref()
+        .ok()
+        .and_then(|axum::Json(body)| body.get("issue_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let ctx = match authed_shaped(
+        &state,
+        &headers,
+        Verb::AgentRun,
+        &target,
+        &thegn_core::lead_confine::RequestShape::DaemonGated,
+    )
+    .await
+    {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
+    if RouteToHostTokenBinding::parse_label(&ctx.label).is_some() {
+        return ControlError::FailedPrecondition("confined token".into()).into_response();
+    }
+    let body = match body {
+        Ok(axum::Json(body)) if body.is_object() => body,
+        Ok(_) => return bad_request("agents.run takes a JSON object"),
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
+    let caller = ctx.lead_confined.then(|| LeadCaller {
+        pairing_id: ctx.pairing_id.clone(),
+        label: ctx.label.clone(),
+    });
+    match state.api.agents_run(body, caller).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(error) => error.into_response(),
     }

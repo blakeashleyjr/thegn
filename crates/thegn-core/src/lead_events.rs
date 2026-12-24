@@ -104,6 +104,7 @@ pub fn describe(cap: &str, resource: &str, outcome: &str) -> String {
         "workers.interrupt" => Some(("interrupted worker", " ")),
         "workers.cancel" => Some(("cancelled worker", " ")),
         "workers.collect" => Some(("collected worker", " ")),
+        "agents.run" => Some(("started a lane", " for ")),
         "sessions.open" => Some(("opened agent", " in ")),
         "sessions.input" => Some(("answered session", " ")),
         "sessions.kill" => Some(("stopped session", " ")),

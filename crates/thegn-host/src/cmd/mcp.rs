@@ -695,17 +695,25 @@ fn with_terminal_search_opt_in(
     caps
 }
 
-/// `agent.dispatch` and `agents.run` write their roster row from this MCP
-/// process, so they are neither listed nor runnable when the server reaches the
-/// daemon through a scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path).
+/// `agent.dispatch` writes its roster row from this MCP process, so it is
+/// neither listed nor runnable when the server reaches the daemon through a
+/// scoped control token (`THEGN_CONTROL_ADDR`, the Lead's path). `agents.run`
+/// stays listed there: see `forwards_to_daemon`.
 fn without_local_orchestration(
     mut caps: Vec<&'static str>,
     token_addressed: bool,
 ) -> Vec<&'static str> {
     if token_addressed {
-        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
+        caps.retain(|id| *id != "agent.dispatch");
     }
     caps
+}
+
+/// Whether a call is the daemon's to run rather than this process's: over a
+/// scoped control token, `agents.run` is the Lead's lane start (THE-4051) and
+/// the daemon checks its fields, creates the worktree and records the row.
+fn forwards_to_daemon(cap: &str, token_addressed: bool) -> bool {
+    token_addressed && cap == "agents.run"
 }
 
 fn state_router<'a>(
@@ -730,8 +738,8 @@ type AgentDispatchAdmit<'a> = (
 );
 
 /// Admission for the local agent launch MCP tools, before any daemon contact:
-/// refuses a token-addressed caller, a non-absolute worktree, a bad identity,
-/// an unknown stage or a blank task. Returns
+/// refuses a token-addressed caller, the Lead-only `agents.run` fields, a
+/// non-absolute worktree, a bad identity, an unknown stage or a blank task. Returns
 /// `(agent, worktree, issue_id, prompt, stage, exec_env, canonical identity)`.
 /// Pure over `cfg` and `args`.
 fn agent_dispatch_admit<'a>(
@@ -741,10 +749,18 @@ fn agent_dispatch_admit<'a>(
 ) -> Result<AgentDispatchAdmit<'a>, String> {
     if token_addressed {
         return Err(
-            "agent launch is not available over a scoped control token; \
-             the Lead opens a configured agent with sessions.open"
+            "agent.dispatch is not available over a scoped control token; \
+             the Lead starts a lane with agents.run"
                 .to_string(),
         );
+    }
+    for lead_only in ["repo", "new_worktree"] {
+        if args.get(lead_only).is_some_and(|value| !value.is_null()) {
+            return Err(format!(
+                "`{lead_only}` applies only to the Lead's lane start over a scoped control \
+                 token; name an existing `worktree` instead"
+            ));
+        }
     }
     let worktree = str_arg(args, "worktree").ok_or("missing `worktree`")?;
     if !std::path::Path::new(worktree).is_absolute() {
@@ -1072,6 +1088,17 @@ async fn fetch_state(
         "semantic.blast_radius" => return semantic_blast_radius(args),
         _ => {}
     }
+    let token_addressed = super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
+    if forwards_to_daemon(cap, token_addressed) {
+        let client = super::session::connect_read_only(cfg).await;
+        let c = client.map_err(|_| NO_DAEMON.to_string())?;
+        let params = args.as_object().cloned().unwrap_or_default();
+        let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+        return c
+            .call_raw(method, &path, body)
+            .await
+            .map_err(state_control_error_message);
+    }
     // THE-2878: `agents.run` with an agent-only `exec_env` is a thin alias
     // for `workers.spawn`; `workers.spawn` itself names its env, which must be
     // on the owner's `[mcp.serve] allowed_envs` list like any MCP env choice.
@@ -1093,8 +1120,6 @@ async fn fetch_state(
     // Admit a dispatch (token path, worktree, identity, stage, task) before
     // connecting: nothing here touches the daemon or the roster.
     let dispatch = if matches!(cap, "agent.dispatch" | "agents.run") {
-        let token_addressed =
-            super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
         Some(agent_dispatch_admit(cfg, args, token_addressed)?)
     } else {
         None
@@ -3859,6 +3884,28 @@ api_key = "mcp-token-sentinel-9e0"
     }
 
     #[test]
+    fn agents_run_forwards_over_a_scoped_token() {
+        assert!(super::forwards_to_daemon("agents.run", true));
+        assert!(!super::forwards_to_daemon("agents.run", false));
+        assert!(!super::forwards_to_daemon("agent.dispatch", true));
+        // What the Lead sends is what the daemon's route receives.
+        let args = serde_json::json!({
+            "issue_id": "linear:THE-1", "repo": "/r", "new_worktree": true
+        });
+        let (method, path, body) = thegn_svc::control::routes::build_call(
+            "agents.run",
+            args.as_object().cloned().unwrap(),
+        )
+        .unwrap();
+        assert_eq!((method, path.as_str()), ("POST", "/v1/agents/run"));
+        assert_eq!(body, Some(args.clone()));
+        // The local tool refuses the Lead-only fields rather than ignoring them.
+        let cfg = thegn_core::config::Config::default();
+        let err = super::agent_dispatch_admit(&cfg, &args, false).expect_err("lead-only field");
+        assert!(err.contains("`repo`"), "{err}");
+    }
+
+    #[test]
     fn agent_dispatch_is_not_listed_over_a_scoped_token() {
         let write = allowed_state_caps(ScopeSet::parse("read,write"), true);
         assert!(write.contains(&"agent.dispatch"));
@@ -3874,7 +3921,8 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(!token_names.contains(&"agent_dispatch"));
         assert!(!token_names.contains(&"sessions_split"));
         assert!(!token_names.contains(&"sessions_fork"));
-        assert!(!token_names.contains(&"agents_run"));
+        // The Lead's lane start: listed, and forwarded to the daemon.
+        assert!(token_names.contains(&"agents_run"));
         assert!(token_names.contains(&"sessions_input"));
 
         let local_router = super::state_router(write, false, |_, _| {

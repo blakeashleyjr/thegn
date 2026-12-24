@@ -341,17 +341,17 @@ impl AutomationStore for Db {
             |row| row.get(0),
         )?;
         let since_secs = (now_ms / 1000).saturating_sub(DAY_SECS);
-        // A `pipeline.start` or `autopilot.run` still in flight (`started`) is
-        // about to open a lane with no dispatch or autopilot row yet: it holds
-        // a lane slot. Like `automation_run_in_flight`, a started row older
+        // A `pipeline.start`, `autopilot.run` or Lead `agents.run` still in
+        // flight (`started`) is about to open a lane with no dispatch or
+        // autopilot row yet: it holds a lane slot. Like `automation_run_in_flight`, a started row older
         // than IN_FLIGHT_WINDOW_SECS is a crash orphan and no longer holds a
         // lane (it still counts as a spawn below for the full 24 h).
         let in_flight_since = (now_ms / 1000).saturating_sub(IN_FLIGHT_WINDOW_SECS);
         let lanes_in_flight: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM automation_runs \
-                 WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
-                   AND NOT {PROPOSE_ONLY} AND started_at > ?1"
+                 WHERE action_cap IN ('pipeline.start','autopilot.run','agents.run') \
+                   AND outcome = 'started' AND NOT {PROPOSE_ONLY} AND started_at > ?1"
             ),
             params![in_flight_since],
             |row| row.get(0),
@@ -794,12 +794,14 @@ const PROPOSE_ONLY: &str = "(action_cap = 'pipeline.start' AND COALESCE(autonomy
 
 /// The automation actions whose succeeded runs count as spawns (6e). A Lead
 /// manual open is recorded as `sessions.open` (`rule_id = "lead:manual"`);
-/// an autopilot pickup as `autopilot.run` (THE-2196).
-const SPAWN_CAPS: [&str; 4] = [
+/// an autopilot pickup as `autopilot.run` (THE-2196); a Lead lane start as
+/// `agents.run` (THE-4051).
+const SPAWN_CAPS: [&str; 5] = [
     "pipeline.start",
     "sessions.open",
     "lead.wake",
     "autopilot.run",
+    "agents.run",
 ];
 
 /// The stored [`crate::autopilot::AutopilotState`] tokens that are terminal
@@ -1008,6 +1010,26 @@ mod tests {
         let usage = db.automation_budget_usage(now_ms).unwrap();
         assert_eq!(usage.spawns_24h, 2);
         assert_eq!(usage.active_lanes, 1);
+    }
+
+    #[test]
+    fn budget_usage_counts_an_in_flight_lead_agents_run() {
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let mut lane = run("lead:agents.run", "lead-run:linear:THE-1", now - 5);
+        lane.trigger_kind = "lead".into();
+        lane.action_cap = "agents.run".into();
+        lane.autonomy = Some("review".into());
+        let id = db.start_automation_run(&lane).unwrap();
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!((usage.active_lanes, usage.spawns_24h), (1, 1));
+        // Finished: the dispatch row holds the lane from here on, and the
+        // spawn still counts for the day.
+        db.finish_automation_run(id, "succeeded", None, None, now)
+            .unwrap();
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!((usage.active_lanes, usage.spawns_24h), (0, 1));
     }
 
     #[test]

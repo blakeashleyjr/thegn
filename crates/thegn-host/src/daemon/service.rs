@@ -6112,6 +6112,14 @@ impl ControlApi for DaemonService {
         Box::pin(super::lead_caps::automations::put(self, req))
     }
 
+    fn agents_run(
+        &self,
+        req: serde_json::Value,
+        caller: Option<LeadCaller>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_run::agents_run(self, req, caller))
+    }
+
     fn workers_call(
         &self,
         verb: thegn_core::control::Verb,

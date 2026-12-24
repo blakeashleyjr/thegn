@@ -250,6 +250,9 @@ macro_rules! for_each_control_route {
                 Value => "ApprovalAnswer", Value => "{resolved, issue_id, stage}";
             automations_halt [] POST "automations.halt" "/v1/automations/halt",
                 Value => "{keep_sessions}", Value => "{paused, killed}";
+            // The Lead's lane start (THE-4051).
+            agents_run [] POST "agents.run" "/v1/agents/run",
+                AgentRunReq => "AgentRunReq", AgentRunReply => "AgentRunReply";
             // Agent-only cloud workers (THE-2878).
             workers_spawn [] POST "workers.spawn" "/v1/workers/spawn",
                 Value => "{env, worktree, prompt, billing, model, effort, budget_usd, issue_id}", Value => "{worker: WorkerView}";

@@ -1,6 +1,7 @@
 # fail-closed: a newer client's precondition must not be silently ignored.
 # Mutating request DTOs reject unknown fields; remove a pin only with a reviewed
 # compatibility change and a feature gate before clients send that new field.
+crates/thegn-proto/src/control_dto.rs::AgentRunReq
 crates/thegn-proto/src/control_dto.rs::BindingSetReq
 crates/thegn-proto/src/control_dto.rs::BindingsQuery
 crates/thegn-proto/src/control_dto.rs::CiTriggerReq

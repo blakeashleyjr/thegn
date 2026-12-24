@@ -283,6 +283,25 @@ kept.
 The Lead only has the tools listed in [[ai-usage]] under "Lead tool
 surface", each gated by its scope. All repositories are read-only to it.
 
+## Starting a lane
+
+The Lead starts work on an issue with `agents_run`: the `issue_id`, the
+registered `repo`, and either `new_worktree: true` or the path of a registered
+`worktree`. It may also name a pipeline `stage` (default: the first configured
+stage) and an `agent` (default: the stage's agent).
+
+The daemon does the rest. It creates and registers the worktree, applies the
+sandbox, uses the stage's own prompt and records the lane on the dispatch
+roster. Worktree create hooks run as they do for `thegn wt new`. A request that
+carries a path of its own, a command, a prompt or any other field is refused
+with a `lead-confined:` message.
+
+Each start counts against the `[automations]` lane budget and is refused at the
+cap, or while automations are paused. `new_worktree` is refused when the issue
+already has a worktree; the message names it, so the Lead can pass it as
+`worktree`. The start appears in the automation run history as
+`lead:agents.run`.
+
 ## Mail and tasks
 
 The Lead reads your mail and tasks through `notifications.list kind=inbox_item`,

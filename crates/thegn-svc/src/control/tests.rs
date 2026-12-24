@@ -9219,6 +9219,45 @@ async fn refused_worker_approval_is_audited_as_no_scope_never_ok() {
     assert_eq!(seen, ["no_scope", "lead_confined", "device_policy", "ok"]);
 }
 
+/// THE-4051: `agents.run` is a Write POST the Lead may reach; its body is
+/// passed through unchecked, because the daemon owns the field check.
+#[tokio::test]
+async fn agents_run_has_a_write_route_that_the_lead_reaches() {
+    use thegn_core::control::{Scope, required_scope};
+    let path = "/v1/agents/run";
+    assert!(
+        super::routes::ROUTES
+            .iter()
+            .any(|route| route.path == path && route.caps == ["agents.run"])
+    );
+    assert!(super::routes::API_CALLS.contains(&("agents.run", "POST", path)));
+    let entry = thegn_core::capability::lookup("agents.run").unwrap();
+    assert_eq!(required_scope(entry.verb), Scope::Write);
+
+    let r = rig(false);
+    let read = token(&r, "read");
+    let write = token(&r, "write");
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let body = serde_json::json!({
+        "issue_id": "linear:THE-1", "repo": "/r", "argv": ["/bin/sh"],
+    });
+    assert_eq!(
+        post_json(&r, path, &read, body.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // The fake leaves `agents_run` at `Unimplemented`: authorized = 501.
+    for caller in [&write, &lead] {
+        assert_eq!(
+            post_json(&r, path, caller, body.clone()).await.0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+    assert_eq!(
+        post_json(&r, path, &lead, serde_json::json!([])).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 /// THE-2197: pause is Write, resume is Admin, and a Lead token is refused
 /// resume even when it somehow holds admin scope.
 #[tokio::test]

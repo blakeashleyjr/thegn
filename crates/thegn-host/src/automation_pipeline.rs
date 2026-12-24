@@ -185,9 +185,11 @@ pub(crate) async fn start(
                     issue_id,
                     stage,
                     linked,
+                    agent: None,
                 },
             )
             .await
+            .map(|_| ())
         }
     }
 }
@@ -197,7 +199,10 @@ pub(crate) struct StartTarget {
     pub(crate) repo_root: String,
     pub(crate) issue_id: String,
     pub(crate) stage: String,
+    /// The worktree to run in; `None` creates one for the issue.
     pub(crate) linked: Option<String>,
+    /// An agent named by the caller, overriding the stage's own.
+    pub(crate) agent: Option<String>,
 }
 
 /// How a start is recorded: the autonomy ceiling and rule written on the
@@ -418,8 +423,13 @@ fn is_hex_sha(s: &str) -> bool {
 
 /// `review`/`merge`: the issue's worktree, the sandbox floor, the dispatch,
 /// then the recorded autonomy ceiling and rule. The one launch site for an
-/// automation-started lane (a rule, or an approved proposal at `review`).
-pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTarget) -> Result<()> {
+/// automation-started lane (a rule, an approved proposal at `review`, or a
+/// Lead's `agents.run`, `daemon::lead_run`).
+pub(crate) async fn start_stage(
+    cfg: Arc<Config>,
+    how: StartAs,
+    target: StartTarget,
+) -> Result<crate::cmd::session::StageOpened> {
     let StartAs {
         autonomy,
         rule_id,
@@ -430,6 +440,7 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
         issue_id,
         stage,
         linked,
+        agent,
     } = target;
     let exec_env = pipeline_exec_env(&cfg, &stage)?;
     if let Some(env) = exec_env {
@@ -503,6 +514,7 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
     // it on a blocking thread so the executor future stays `Send`.
     let opened = tokio::task::spawn_blocking(move || {
         let mut request = crate::cmd::session::StageOpenRequest::fresh(&d_stage, &d_issue, &d_wt);
+        request.agent = agent.as_deref();
         request.automation_origin = Some(origin);
         handle.block_on(crate::cmd::session::open_stage_dispatch(
             &dispatch_cfg,
@@ -541,7 +553,7 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
             "pipeline.start: autonomy write task failed"
         ),
     }
-    Ok(())
+    Ok(opened)
 }
 
 /// Resolve stage placement with the same stage-over-pipeline precedence used

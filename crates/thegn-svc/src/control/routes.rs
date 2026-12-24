@@ -325,6 +325,10 @@ pub static ROUTES: &[Route] = &[
     route("/v1/automations/halt", &["automations.halt"], || {
         post(http_lead::automations_halt)
     }),
+    // The Lead's lane start (THE-4051).
+    route("/v1/agents/run", &["agents.run"], || {
+        post(http_lead::agents_run)
+    }),
     // Agent-only cloud workers (THE-2878): POST with a JSON body, like the
     // Lead surface.
     route("/v1/workers/spawn", &["workers.spawn"], || {

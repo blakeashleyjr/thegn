@@ -5072,6 +5072,18 @@
         }
       ],
       "summary": "One effective-config Lead predicate: stable with preview runs thegn lead, and the kill switch is never channel-gated."
+    },
+    {
+      "change": "lead-agents-run",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4051",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "The Lead starts a lane for an issue with agents.run: the daemon creates the worktree, applies the budget and sandbox, and refuses caller paths and argv."
     }
   ]
 }

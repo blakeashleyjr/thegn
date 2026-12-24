@@ -62,12 +62,22 @@ rules are capped at `review`, and their spawn templates cannot interpolate
 
 ## 2. Dispatch a worker
 
-Check `dispatches_put`/the overview roster first so you never double-dispatch an
-issue that is already active. Then:
+Check the overview roster (or `dispatches_list`) first so you never
+double-dispatch an issue that is already active. Then call `agents_run` with:
 
-1. `dispatches_put` records the dispatch for the issue.
-2. `sessions_open` with an `agent` and a `prompt` starts the worker in its
-   worktree. The prompt is the task description; keep it self-contained.
+- `issue_id` and `repo` (the issue's registered workspace), and
+- `new_worktree: true` for a fresh worktree, or `worktree` with the path of one
+  that is already registered. Send exactly one of the two.
+
+`stage` and `agent` are optional. The daemon creates the worktree, applies the
+sandbox, records the dispatch and starts the agent with the stage's own prompt;
+do not send a prompt, a path of your own or a command. The reply gives
+`session_id`, `dispatch_id`, `worktree`, `branch` and `stage`.
+
+A refusal that starts with `lead-confined:` means the request is not allowed:
+fix the field it names, do not work around it. If the issue already has a
+worktree, the refusal names it; pass it as `worktree`. A budget or pause refusal
+means wait, not retry.
 
 Concurrency is your judgement; start small.
 

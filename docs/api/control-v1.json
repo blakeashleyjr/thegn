@@ -573,6 +573,11 @@
       "path": "/v1/automations/halt"
     },
     {
+      "cap": "agents.run",
+      "method": "POST",
+      "path": "/v1/agents/run"
+    },
+    {
       "cap": "workers.spawn",
       "method": "POST",
       "path": "/v1/workers/spawn"
@@ -1237,6 +1242,12 @@
     },
     "WorkerApproveRequest": {
       "$ref": "#/definitions/WorkerApproveRequest"
+    },
+    "AgentRunReq": {
+      "$ref": "#/definitions/AgentRunReq"
+    },
+    "AgentRunReply": {
+      "$ref": "#/definitions/AgentRunReply"
     },
     "ApprovalAnswer": {
       "$ref": "#/definitions/ApprovalAnswer"
@@ -8187,6 +8198,89 @@
         "removed"
       ],
       "description": "Reply of `forwards.remove`."
+    },
+    "AgentRunReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "issue_id": {
+          "type": "string",
+          "description": "The tracker issue id the lane works on."
+        },
+        "repo": {
+          "type": "string",
+          "description": "The registered workspace the issue belongs to."
+        },
+        "stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A `[[pipeline.stages]]` name. Default: the first configured stage.",
+          "default": null
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A configured `[[agents]]` name. Default: the stage's agent.",
+          "default": null
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The absolute path of a registered worktree to run in.",
+          "default": null
+        },
+        "new_worktree": {
+          "type": "boolean",
+          "description": "Create a worktree for the issue and run there.",
+          "default": false
+        }
+      },
+      "required": [
+        "issue_id",
+        "repo"
+      ],
+      "description": "`agents.run`: the Lead starts one lane for an issue. The daemon chooses the\nworktree path, the command and the prompt, so no field carries one; any\nother field is refused. Exactly one of `worktree` and `new_worktree`."
+    },
+    "AgentRunReply": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Always `running`: the call does not wait for the agent to finish."
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "dispatch_id": {
+          "type": "integer",
+          "format": "int64",
+          "description": "The lane's row on the dispatch roster."
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "session_id",
+        "dispatch_id",
+        "worktree",
+        "branch",
+        "stage"
+      ],
+      "description": "Reply of `agents.run`: the lane is running."
     },
     "Decision": {
       "type": "string",

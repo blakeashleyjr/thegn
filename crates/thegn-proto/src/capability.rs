@@ -300,6 +300,10 @@ pub const PLUGIN_EXCLUSIONS: &[(&str, &str)] = &[
         "sessions.layout_update",
         "session-owner admission is bypassed by the local-admin control client; refused until the daemon can bind a plugin to its own sessions",
     ),
+    (
+        "agents.run",
+        "the route is the Lead's lane start: the daemon refuses every caller that is not Lead-confined",
+    ),
 ];
 
 /// Streaming rows plugins still receive, through the resident-plugin bridge
@@ -1499,8 +1503,8 @@ pub const CATALOG: &[HostCapability] = &[
         "Launch one headless agent in a sandboxed worktree and record its durable dispatch",
     )
     .restricted(
-        SurfaceSet::of(&[Surface::Mcp]),
-        "writes the roster row from the MCP process (local orchestration): no control route",
+        SurfaceSet::of(&[Surface::Http, Surface::Cli, Surface::Mcp]),
+        "the control route is the Lead's daemon-side lane start (THE-4051); the local MCP tool runs in its own process, and gRPC is not claimed",
     ),
     cap(
         "dispatches.set_status",
