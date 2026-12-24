@@ -42,6 +42,7 @@ fn hello() -> EventFrame {
         server: "mock".into(),
         scopes: vec![Scope::Read, Scope::Write],
         features: vec!["mock-feature".into()],
+        limits: Box::default(),
     })
 }
 
@@ -416,6 +417,7 @@ fn version_mismatch_is_distinct() {
         server: "new".into(),
         scopes: vec![],
         features: vec![],
+        limits: Box::default(),
     });
     let (t, _) = Scripted::new(vec![Ok(vec![bin(future)])]);
     let err = block_on(client(t, fast()).attach("s1", AttachKind::Interactive, 1, 1))
@@ -1593,4 +1595,194 @@ fn transport_options_are_safe_by_default_and_read_the_documented_variable() {
     assert!(TransportOptions::from_value(Some("1")).allow_plaintext_remote);
     assert!(TransportOptions::from_value(Some("true")).allow_plaintext_remote);
     assert_eq!(ALLOW_PLAINTEXT_REMOTE_ENV, "THEGN_ALLOW_PLAINTEXT_REMOTE");
+}
+
+#[test]
+fn send_decodes_the_reply_and_names_the_cap_on_failure() {
+    let ok = |body: &str| {
+        Ok(HttpResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+        })
+    };
+    let (t, log) = Scripted::http(vec![
+        ok(r#"{"worktree":"/w","profile":"sealed"}"#),
+        ok(r#"{"profile":7}"#),
+    ]);
+    let client = crate::Client::new(t);
+    let req = api::worktrees_sandbox_profile(&thegn_proto::control_dto::SandboxProfileQuery {
+        worktree: "/w".into(),
+    })
+    .unwrap();
+    let options = CallOptions {
+        timeout: Some(Duration::from_secs(3)),
+        idempotency_key: None,
+    };
+    let reply = block_on(client.send(&req, options.clone())).unwrap();
+    assert_eq!(reply.profile.as_deref(), Some("sealed"));
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(
+            (log.requests[0].method, log.requests[0].path.as_str()),
+            ("GET", "/v1/worktrees/sandbox-profile?worktree=%2Fw")
+        );
+        assert_eq!(log.requests[0].timeout, Some(Duration::from_secs(3)));
+    }
+    let Err(ClientError::InvalidResponse(why)) = block_on(client.send(&req, options)) else {
+        panic!("a reply of another shape must not decode");
+    };
+    assert!(why.starts_with("worktrees.sandbox_profile: "), "{why}");
+}
+
+#[test]
+fn call_cap_refuses_what_it_cannot_route_and_fills_path_parameters() {
+    let (t, log) = Scripted::http(vec![ok(r#"{"queued":true}"#), ok(r#"{"killed":true}"#)]);
+    let client = crate::Client::new(t);
+    for (cap, req) in [
+        ("no.such_cap", serde_json::json!({})),
+        ("views.subscribe", serde_json::json!({})),
+        ("sessions.kill", serde_json::json!({})),
+        ("sessions.kill", serde_json::json!({"s": ".."})),
+    ] {
+        assert!(
+            matches!(
+                block_on(client.call_cap(cap, &req, CallOptions::default())),
+                Err(ClientError::InvalidRequest(_))
+            ),
+            "{cap}"
+        );
+    }
+    assert!(block_on(client.kill_session("")).is_err());
+    assert!(log.lock().unwrap().requests.is_empty(), "nothing was sent");
+
+    let body = thegn_proto::control_dto::MergeBody {
+        worktree: "/w".into(),
+    };
+    let reply = block_on(client.call_cap("merge.add", &body, CallOptions::default())).unwrap();
+    assert_eq!(reply["queued"], true);
+    let killed = serde_json::json!({"s": "s1"});
+    block_on(client.call_cap("sessions.kill", &killed, CallOptions::default())).unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log.requests[0].path, "/v1/merge/add");
+    assert_eq!(
+        log.requests[0].body.as_deref(),
+        Some(&br#"{"worktree":"/w"}"#[..])
+    );
+    assert_eq!(
+        (log.requests[1].method, log.requests[1].path.as_str()),
+        ("DELETE", "/v1/sessions/s1")
+    );
+}
+
+fn guarded_spec() -> thegn_proto::control_dto::OpenSpec {
+    thegn_proto::control_dto::OpenSpec {
+        secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_acknowledged_open_is_returned() {
+    let (t, log) = Scripted::http(vec![ok(
+        r#"{"id":"s1","worktree":null,"program":"sh","cwd":null,"rows":1,"cols":1,
+            "created_at_ms":0,"attached_clients":0,"lease_expires_at":null,
+            "honoured":["secret_env_file_path"]}"#,
+    )]);
+    let client = crate::Client::new(t);
+    let req = api::sessions_open(&guarded_spec()).unwrap();
+    let info = block_on(client.send(&req, CallOptions::default())).unwrap();
+    assert_eq!(info.honoured, ["secret_env_file_path"]);
+    assert_eq!(log.lock().unwrap().requests.len(), 1);
+}
+
+#[test]
+fn an_unacknowledged_open_is_refused_and_its_session_killed() {
+    let reply = r#"{"id":"s1","program":"sh"}"#;
+    let (t, log) = Scripted::http(vec![
+        ok(reply),
+        ok(r#"{"killed":true}"#),
+        ok(reply),
+        ok(r#"{"killed":true}"#),
+    ]);
+    let client = crate::Client::new(t);
+    let refused = block_on(client.open_session(&guarded_spec())).unwrap_err();
+    assert!(matches!(refused, ClientError::DaemonSkew(_)), "{refused}");
+    let generic = block_on(client.call_cap(
+        "sessions.open",
+        &guarded_spec(),
+        CallOptions::default(),
+    ));
+    assert!(matches!(generic, Err(ClientError::DaemonSkew(_))));
+    let log = log.lock().unwrap();
+    for kill in [&log.requests[1], &log.requests[3]] {
+        assert_eq!(
+            (kill.method, kill.path.as_str()),
+            ("DELETE", "/v1/sessions/s1")
+        );
+    }
+}
+
+
+fn hello_with_paste_limit(paste_bytes: Option<u64>) -> EventFrame {
+    let EventFrame::Hello(mut greeting) = hello() else {
+        unreachable!("hello() builds a Hello");
+    };
+    greeting.limits.paste_bytes = paste_bytes;
+    EventFrame::Hello(greeting)
+}
+
+async fn attach_with_paste_limits(greetings: &[Option<u64>]) -> LiveStream {
+    let sockets = greetings
+        .iter()
+        .map(|limit| Ok(vec![bin(hello_with_paste_limit(*limit)), bin(snap(1))]))
+        .collect();
+    let (t, _) = Scripted::new(sockets);
+    client(t, ReconnectPolicy::default())
+        .attach("s1", AttachKind::Interactive, 24, 80)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn a_paste_over_the_advertised_limit_is_refused_locally() {
+    block_on(async {
+        let s = attach_with_paste_limits(&[Some(4)]).await;
+        assert_eq!(s.limits().unwrap().paste_bytes, Some(4));
+        let err = s.sender().send_paste("hello").unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Oversized(m) if m.contains("5 bytes") && m.contains("4 byte")),
+            "{err:?}"
+        );
+        assert_eq!(s.sender().send_paste("hiya"), Ok(()));
+
+        // An older daemon advertises nothing, so nothing is refused here.
+        let s = attach_with_paste_limits(&[None]).await;
+        assert_eq!(s.sender().send_paste("x".repeat(100_000)), Ok(()));
+
+        let s = attach_with_paste_limits(&[Some(0)]).await;
+        assert!(matches!(s.sender().send_paste("x"), Err(ClientError::Oversized(_))));
+    });
+}
+
+#[test]
+fn a_reconnect_adopts_the_new_daemons_paste_limit() {
+    block_on(async {
+        let mut s = attach_with_paste_limits(&[Some(4), Some(0)]).await;
+        let sender = s.sender();
+        assert!(sender.send_paste("hello").is_err());
+        let mut greetings = 0;
+        while greetings < 2 {
+            let item = s
+                .next()
+                .await
+                .unwrap_or_else(|error| panic!("stream failed: {error:?}"));
+            let Some(item) = item else {
+                panic!("stream ended after {greetings} greetings");
+            };
+            if let StreamItem::Frame(EventFrame::Hello(_)) = item {
+                greetings += 1;
+            }
+        }
+        assert!(matches!(sender.send_paste("hello"), Err(ClientError::Oversized(_))));
+    });
 }

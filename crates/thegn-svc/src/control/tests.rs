@@ -1634,6 +1634,36 @@ pub(super) fn rig(local_admin: bool) -> Rig {
     rig_with(FakeApi::default(), local_admin)
 }
 
+#[tokio::test]
+async fn malformed_body_is_rejected_after_auth() {
+    let r = rig(false);
+    let unauthenticated = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .body(Body::from("[]"))
+        .unwrap();
+    let response = router(r.state.clone())
+        .oneshot(unauthenticated)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let read = token(&r, "read");
+    let malformed = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::from(r#"{"limit":"x"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(malformed).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "bad_request");
+}
+
 fn state_with(
     api: Arc<FakeApi>,
     store: Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>,
@@ -5986,11 +6016,9 @@ async fn stream_liveness_checks_hold_legacy_devices_to_the_hard_cap() {
     let capped = mint_at(now - 90_000);
 
     assert!(super::http::pairing_is_live(&r.state, &fresh).await);
-    assert!(super::http::pairing_is_live_after_lag(&r.state, &fresh).await);
-    assert!(!super::http::pairing_is_live(&r.state, &capped).await);
     assert!(
-        !super::http::pairing_is_live_after_lag(&r.state, &capped).await,
-        "the lagged re-check must apply the hard cap too"
+        !super::http::pairing_is_live(&r.state, &capped).await,
+        "the one-shot re-check must apply the hard cap"
     );
     assert!(super::stream_guard::still_authorised(
         &r.state.store,
@@ -7348,6 +7376,74 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     assert_eq!(parked.device_policy, device_row.device_policy);
     assert!(parked.bound_peer.is_some());
     server.abort();
+}
+
+/// THE-4122: a flood of well-formed but unknown codes is refused with 429
+/// before it reaches the control store, and a valid code still redeems once
+/// the bucket has refilled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_flood_is_rate_limited_before_the_store() {
+    use thegn_core::store::ControlStore;
+
+    let (r, store) = counting_rig(false);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..50 {
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let app = router(r.state.clone());
+        set.spawn(async move {
+            let res = app.oneshot(pair_request(&code.token, "phone")).await.unwrap();
+            let retry_after = res.headers().contains_key("retry-after");
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, retry_after, body)
+        });
+    }
+    let mut limited = 0;
+    while let Some(joined) = set.join_next().await {
+        let (status, retry_after, body) = joined.unwrap();
+        match status {
+            StatusCode::UNAUTHORIZED => {}
+            StatusCode::TOO_MANY_REQUESTS => {
+                limited += 1;
+                assert!(retry_after, "a 429 carries Retry-After");
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["code"], "rate_limited");
+            }
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert!(limited >= 30, "at most the burst is admitted, got {limited} 429s");
+    assert!(
+        store.lock().unwrap().pairing_lookups() <= 20,
+        "refused attempts must not read the store"
+    );
+
+    // Real time: the limiter uses std::time::Instant.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let res = router(r.state.clone())
+        .oneshot(pair_request(&code.token, "phone"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("token").and_then(|t| t.as_str()).is_some());
 }
 
 #[tokio::test]
@@ -13259,6 +13355,35 @@ async fn revoking_a_token_closes_its_event_stream() {
     server.abort();
 }
 
+/// THE-4409: a busy control store is contention, not revocation. The store
+/// is held from about 850 ms to 1150 ms, across the old 1 s liveness tick and
+/// two periodic re-checks (`REAUTH_PERIOD` is 150 ms under test). The stream
+/// survives; revocation still closes it afterwards.
+#[tokio::test]
+async fn a_busy_store_does_not_close_a_healthy_event_stream() {
+    use futures_util::StreamExt as _;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut ws).await;
+    let db = r.db.clone();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(850));
+        let _guard = db.lock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(1300), ws.next()).await;
+    assert!(quiet.is_err(), "a busy store must not close the stream");
+    holder.join().unwrap();
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
+    server.abort();
+}
+
 /// H2: the same for the view stream.
 #[tokio::test]
 async fn revoking_a_token_closes_its_view_stream() {
@@ -13896,6 +14021,16 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
             .any(|feature| feature == "idempotency.v1")
     );
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
+    // The caps are advertised on the wire, and are the ones enforced.
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["limits"]["paste_bytes"], super::MAX_PASTE_BYTES);
+    assert_eq!(json["limits"]["feed_streams_per_pairing"], 4);
+    assert_eq!(json["limits"]["attach_streams_per_pairing"], 16);
+    assert_eq!(json["limits"]["request_body_bytes"], 2 * 1024 * 1024);
+    assert_eq!(json["limits"]["ws_tickets_per_pairing"], 16);
+    assert_eq!(json["limits"]["idempotency_ttl_secs"], 24 * 60 * 60);
+    assert_eq!(json["limits"]["input_idempotency_ttl_secs"], 600);
+    assert_eq!(*unary.limits, super::http::shipped_limits());
 
     // Identical to what the event stream greets with.
     let (base, server) = base_server(&r).await;

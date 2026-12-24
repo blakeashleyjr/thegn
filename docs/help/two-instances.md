@@ -36,11 +36,10 @@ The dev instance also sets `THEGN_CACHE_DIR` and `THEGN_DATA_DIR` under `~/.theg
 1. Run `just live`. It builds if the source changed, installs the binary to
    `~/.thegn-devel/bin/thegn`, writes the `thegn-dev` and `tg-dev` launchers to
    `~/.local/bin` (a file there that it did not write is kept) and starts the
-   dev instance. On the first launch,
-   with no `~/.config/thegn-dev`, it seeds that dir once: it copies only
-   `config.toml` from stable and shifts the serve and model-proxy ports by +1.
-   It never overwrites an existing dev config. Review the copy: it may hold
-   secrets.
+   dev instance. On the first launch, with no
+   `~/.config/thegn-dev/overlay.toml`, it writes that overlay once with the dev
+   serve and model-proxy ports only. Everything else comes from the shared
+   `~/.config/thegn/config.toml`. It never overwrites an existing overlay.
 2. `just live-plan` shows what `just live` would do without building or
    starting anything.
 3. The dev daemon is kept across `just live` by default. Pass
@@ -183,19 +182,45 @@ they follow the repo to whichever instance opens it. A `--keep` path that
 matches no registered project is refused, because it would forget everything.
 `--json` prints `{ "applied", "backup", "forgotten", "kept" }`.
 
+## Config and secrets
+
+The dev instance reads the shared `~/.config/thegn/config.toml` as its base and
+layers `~/.config/thegn-dev/overlay.toml` over it. The launcher writes the
+`[serve]` and `[model_proxy]` ports and, on migration, `worktrees_dir`. You can
+add any other key: every key in the overlay wins over the shared file. Theme
+and keybindings are workspace keys and come from the shared file.
+
+Writes made from the dev instance (`config set`, the env wizard, onboarding)
+go to the overlay, never to the shared file, so they stay dev-only.
+`thegn config explain` and the theme loader follow the same rule. Once
+`overlay.toml` exists, a `config.toml` in the dev config dir is not read.
+
+If an older dev `config.toml` exists, the first `just live` or `just devel`
+migrates it: the file is kept as `config.toml.pre-overlay`, the new overlay
+carries `[serve] bind`, `[model_proxy] listen` and any top-level
+`worktrees_dir` from it, and the launcher prints every other key it dropped,
+marking those whose value differs from the shared config.
+
+The keyring service follows the instance, not the channel: an instance whose
+`THEGN_CONFIG_DIR` is not the shared config dir (the dev instance) stores
+secrets under `thegn-dev`; the default instance uses `thegn`, even when it is
+opened with `THEGN_CHANNEL=dev`. A dev secret write never touches a stable
+entry, and secrets you want in dev must be stored again there.
+
 ## What is shared
 
 These are not separated, and you should know it:
 
 - The systemd user slice `thegn.slice` has one CPU and memory cap. The last
   instance to write it wins.
-- The keyring service `thegn` is the same for both, so both read the same
-  stored secrets.
+- The workspace config `~/.config/thegn/config.toml` is read by both instances,
+  so a key added there reaches dev without a copy. See "Config and secrets"
+  above.
 - `thegn serve` (127.0.0.1:5380) and the model proxy (127.0.0.1:8383) use fixed
-  default ports when enabled. Only one instance can bind each. Give the dev
-  instance its own in `~/.config/thegn-dev/config.toml`:
+  default ports when enabled. Only one instance can bind each. The dev
+  instance's own live in `~/.config/thegn-dev/overlay.toml`:
   `[serve] bind = "127.0.0.1:5381"` and `[model_proxy] listen = "127.0.0.1:8384"`
-  (seeding does this for you on the first launch).
+  (the first launch writes this for you).
 - A repo's `.thegn.toml` overlay is read by whichever instance opens the repo.
 
 ## Which instance is this?

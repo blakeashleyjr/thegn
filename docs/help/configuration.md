@@ -19,6 +19,20 @@ are accepted individually. If multiple candidates exist, thegn refuses to load
 any of them and names the conflicting paths. Repo overlays are limited to
 4 MiB; an oversized candidate is reported unreadable and is not loaded.
 
+For completion and validation in a TOML editor (Taplo, Even Better TOML), put
+this in the comment block at the top of your config file; the starter and
+example files already have it:
+
+```toml
+#:schema https://raw.githubusercontent.com/blakeashleyjr/thegn/main/docs/api/config-v1.json
+```
+
+It describes the current development version. For the schema of the build you
+run, save `thegn config schema` to a file and name that file's path instead.
+The editor compares choice values exactly, so write them as listed: thegn also
+accepts other letter case and surrounding spaces (`" OFF "`), which the editor
+marks as an error. `thegn config validate` has the final say.
+
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
 Kubernetes and provider environments plus the configured host pool. When Iroh
@@ -80,11 +94,13 @@ every non-UTF-8 path. A registered repository path containing the Unicode
 replacement character is also refused because it may be a lossy rendering of
 different filesystem bytes.
 
-`[env.<n>.provider] model_credentials` applies to Vercel and Sprites
-(`none` or `upload`; `proxy` and `inject` are refused). On Vercel it defaults
-to `none`. On Sprites, leaving it unset asks once per project whether to
-forward; set `none` to withhold without asking or `upload` to forward without
-asking. See [[environments]] and [[vercel-sandbox]].
+`[env.<n>.provider] model_credentials` takes `none` or `upload` on Vercel and
+Sprites; `proxy` and `inject` are refused on every provider. On Vercel it
+defaults to `none`. On Sprites, leaving it unset asks once per project whether
+to forward; set `none` to withhold without asking or `upload` to forward without
+asking. Every other provider accepts only `none`: setting it withholds host
+model API keys and agent login uploads, even when `[sandbox.home] agents` lists
+agents. Leaving it unset there still allows both. See [[environments]] and [[vercel-sandbox]].
 
 The canonical root for repositories is `projects_dir`; the former
 `workspaces_dir` spelling remains accepted for three stable releases. The
@@ -303,6 +319,17 @@ The SSH runner uses the builder's shared queue with `max_heavy = 1`.
 `[jobs] admission_timeout_secs` (default 30, `0` = no wait) bounds how long a
 routed job waits for an unavailable runner to admit it; after that it fails
 closed and names `THEGN_JOB_LOCAL=1` as the explicit local escape.
+
+`[jobs] attempt_deadline_secs` (default 1800, floor 60) is the longest one
+Sprites or Vercel job attempt may run, and `[jobs] transfer_budget_secs`
+(default 900, floor 30) is the separate time allowed to upload its snapshot.
+`job_attempt_deadline_secs` and `job_transfer_budget_secs` in
+`[env.<name>.provider]` override them for one env (`0` inherits). The deadline
+is a ceiling on `thegn job run --deadline`, whose own default stays 1800
+seconds, so a longer job needs both. On Vercel the deadline, the transfer budget
+and 300 seconds of teardown must fit the 5-hour session limit and the env's
+`max_lifetime_secs`; `thegn config validate` refuses a job runner env where they
+do not.
 
 A project can bind its own runner in your own config:
 `[project.<slug>.jobs] runner = "<env name>"` (the legacy `[workspace.<slug>.jobs]`

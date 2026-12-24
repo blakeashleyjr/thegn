@@ -23,7 +23,6 @@
 
 use super::{JsonResult, decode, encode};
 use crate::daemon::service::DaemonService;
-use serde_json::json;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -40,12 +39,6 @@ static DRAINS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::defaul
 const MAX_REPORT_BYTES: u64 = 1 << 20;
 /// The longest summary notification message (characters).
 const MAX_MESSAGE: usize = 300;
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DrainRequest {
-    worktree: String,
-}
 
 /// RAII membership in [`DRAINS`]: removed on drop, so every return path and a
 /// panicking owner thread release the repo.
@@ -132,7 +125,7 @@ where
 /// running; refusal when the worktree is unregistered or remote, or a drain is
 /// already running for its repo.
 pub(crate) async fn drain(svc: &DaemonService, req: serde_json::Value) -> JsonResult {
-    let DrainRequest { worktree } = decode(req)?;
+    let thegn_core::automation_control::MergeDrainRequest { worktree } = decode(req)?;
     if worktree.trim().is_empty() {
         return Err(ControlError::InvalidArgument("worktree is empty".into()));
     }
@@ -174,7 +167,11 @@ pub(crate) async fn drain(svc: &DaemonService, req: serde_json::Value) -> JsonRe
     })
     .await
     .map_err(|e| ControlError::Internal(anyhow::anyhow!("merge.drain task join: {e}")))??;
-    encode(&json!({ "started": true, "repo": repo.to_string_lossy(), "pid": pid }))
+    encode(&thegn_core::automation_control::MergeDrainReply {
+        started: true,
+        repo: repo.to_string_lossy().into_owned(),
+        pid,
+    })
 }
 
 /// The drain child's environment.
