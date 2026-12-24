@@ -73,6 +73,8 @@ pub(super) struct FakeApi {
     release_send_input: tokio::sync::Notify,
     reject_confined_input: std::sync::atomic::AtomicBool,
     pub(super) keep_attach_open: std::sync::atomic::AtomicBool,
+    /// Snapshot bytes an attach answers with, instead of the small default.
+    attach_snapshot: Mutex<Option<Vec<u8>>>,
     hold_attach: std::sync::atomic::AtomicBool,
     attach_started: tokio::sync::Notify,
     release_attach: tokio::sync::Notify,
@@ -202,7 +204,12 @@ impl FakeApi {
                     seq: 0,
                     cols: 80,
                     rows: 24,
-                    bytes: vec![],
+                    bytes: self
+                        .attach_snapshot
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_default(),
                 },
                 frames: rx,
                 subscription: Some(7),
@@ -5659,6 +5666,136 @@ async fn silent_events_peer_is_closed_and_releases_its_feed_slot_within_two_ping
     server.abort();
 }
 
+/// A half-open layout subscriber (the peer vanished without a FIN) must free
+/// its connection slot: the slots are shared with the event and view streams,
+/// so leaked ones would end up refusing those too.
+#[tokio::test]
+async fn silent_layout_peer_is_closed_and_releases_its_slot_within_two_pings() {
+    let r = rig(false);
+    *r.api.semantic_model.lock().unwrap() = Some(super::SessionModel {
+        session_id: "s1".into(),
+        revision: 1,
+        model: serde_json::json!({}),
+    });
+    let token = token(&r, "read");
+    let (url, server) = layout_server(&r).await;
+    let metrics = r.state.event_streams.clone();
+    // Never polled after the hello, so no ping is ever answered.
+    let mut stream = connect_event_stream(&url, &token).await;
+    receive_hello(&mut stream).await;
+    wait_for_active(&metrics, 1).await;
+
+    let released = tokio::time::timeout(
+        super::http_liveness::PING_INTERVAL * 2 + std::time::Duration::from_millis(500),
+        async {
+            while metrics.active() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    assert!(
+        released.is_ok(),
+        "silent layout peer held its slot past two pings"
+    );
+    assert_eq!(r.api.event_receivers(), 0);
+    drop(stream);
+    server.abort();
+}
+
+/// The other half of the liveness bound: a peer that answers pings keeps its
+/// layout stream for as long as it likes.
+#[tokio::test]
+async fn answering_layout_peer_outlives_the_silent_peer_bound() {
+    use futures_util::StreamExt as _;
+
+    let r = rig(false);
+    *r.api.semantic_model.lock().unwrap() = Some(super::SessionModel {
+        session_id: "s1".into(),
+        revision: 1,
+        model: serde_json::json!({}),
+    });
+    let token = token(&r, "read");
+    let (url, server) = layout_server(&r).await;
+    let mut stream = connect_event_stream(&url, &token).await;
+    receive_hello(&mut stream).await;
+    // Polling the stream is what answers the pings.
+    let ended = tokio::time::timeout(super::http_liveness::PING_INTERVAL * 3, async {
+        while let Some(Ok(message)) = stream.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_err(), "a live layout peer was disconnected");
+    assert_eq!(r.state.event_streams.active(), 1);
+    server.abort();
+}
+
+/// A first snapshot larger than the socket buffers takes as long as the link
+/// needs. A flat 250 ms budget cut such a peer off before it had anything to
+/// draw, and every reconnect then failed the same way.
+#[tokio::test]
+async fn a_slow_link_still_receives_a_large_first_snapshot() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+    let r = rig(false);
+    let large = "x".repeat(600 * 1024);
+    *r.api.attach_snapshot.lock().unwrap() = Some(large.clone().into_bytes());
+    r.api
+        .keep_attach_open
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    *r.api.semantic_model.lock().unwrap() = Some(super::SessionModel {
+        session_id: "s1".into(),
+        revision: 1,
+        model: serde_json::json!({ "large": large }),
+    });
+    let token = token(&r, "read,write");
+
+    // Small socket buffers stand in for a slow link: the write can only finish
+    // as fast as the peer reads.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(8 * 1024).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(16).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    for path in ["attach?client_id=slow", "layout/subscribe"] {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(8 * 1024).unwrap();
+        let tcp = socket.connect(addr).await.unwrap();
+        let mut request = format!("ws://{addr}/v1/sessions/s1/{path}")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut stream, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
+
+        // Stall well past the old flat budget, then read at full speed.
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let mut sizes = Vec::new();
+        while sizes.len() < 2 {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("snapshot deadline");
+            match message {
+                Some(Ok(Message::Binary(bytes))) => sizes.push(bytes.len()),
+                Some(Ok(Message::Ping(_))) => {}
+                other => panic!("{path}: the slow peer was cut off: {other:?}"),
+            }
+        }
+        assert!(sizes[1] > 600 * 1024, "{path}: {sizes:?}");
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn event_websocket_connection_cap_rejects_with_close_and_counts_rejection() {
     use futures_util::StreamExt as _;
@@ -6365,6 +6502,39 @@ async fn iroh_client_makes_one_handshake_for_a_hundred_requests() {
     );
     assert!(stats.rtt.is_some(), "an open connection reports its RTT");
     server.abort();
+}
+
+/// The daemon ends the listener by cancelling its shutdown token. Connected
+/// peers must be told at once, not left to their 30 s QUIC idle timeout.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_shutdown_closes_connections_promptly_and_ends_serve() {
+    use std::time::Duration;
+
+    let r = rig(false);
+    let endpoint = super::iroh::bind_direct([23; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let shutdown = r.state.shutdown.clone();
+    let server = tokio::spawn(super::iroh::serve(endpoint, r.state));
+    let peer = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let connection = peer
+        .connect(address, super::iroh::CONTROL_ALPN)
+        .await
+        .unwrap();
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(3), connection.closed())
+        .await
+        .expect("a connected peer must learn that the daemon stopped");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve must return after shutdown")
+        .unwrap()
+        .unwrap();
 }
 
 /// THE-3720: a client that outlives the daemon dials again on its next
@@ -8011,6 +8181,45 @@ async fn pr_status_and_notify_push_route_to_the_api() {
         r.api.calls(),
         vec!["pr_status".to_string(), "notify_push".to_string()]
     );
+}
+
+/// The push inbox runs its commands one at a time, so an admitted wait must
+/// end on its own: an unbounded one would stop every later phone command until
+/// the daemon restarts. The owner's own wait stays unbounded.
+#[tokio::test]
+async fn an_admitted_wait_is_always_bounded() {
+    const MAX: i64 = thegn_core::device_policy::DEVICE_MAX_WAIT_MS;
+    let r = rig(true);
+    for (requested, expected) in [(None, MAX), (Some(MAX * 100), MAX), (Some(5), 5)] {
+        let (status, body) = dispatch_local(
+            r.state.clone(),
+            "sessions.wait",
+            "POST",
+            "/v1/sessions/s1/wait",
+            Some(serde_json::json!({
+                "condition": super::WaitCondition::Exited,
+                "timeout_ms": requested,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            r.api.wait_timeouts.lock().unwrap().pop(),
+            Some(Some(expected)),
+            "requested {requested:?}"
+        );
+    }
+
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "sessions.wait",
+        "POST",
+        "/v1/sessions/s1/wait",
+        Some(serde_json::json!({ "condition": super::WaitCondition::Exited })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r.api.wait_timeouts.lock().unwrap().pop(), Some(None));
 }
 
 /// The push inbox admits `actions.invoke` at Write scope, but dispatches as

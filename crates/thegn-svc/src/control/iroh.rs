@@ -39,6 +39,11 @@ const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PREAUTH_CONNECTIONS: usize = 8;
 /// How long an admitted connection may stay unauthenticated before it is closed (THE-4101).
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long requests already running at shutdown may take to answer, such as the
+/// reply to the shutdown call itself. Streams still open after it are cut off.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+/// Upper bound on telling connected peers that the endpoint is closing.
+const ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Upper bound on waiting for a home relay in the relay-capable modes.
 const RELAY_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const NO_DIRECT_IP: &str =
@@ -234,39 +239,81 @@ pub(super) fn assemble_control_address(
 
 /// Start a control listener on an already-bound Iroh endpoint. State is
 /// defensively forced to token-only even if the caller passed a local state.
+///
+/// Returns once `state.shutdown` is cancelled and connected peers have been told.
+/// Cancel the token rather than dropping this future: a dropped endpoint sends
+/// no close, so each peer keeps using the dead connection until its own idle
+/// timeout (30 s) instead of dialing the restarted daemon.
 pub async fn serve(endpoint: iroh::Endpoint, state: ControlState) -> Result<()> {
-    serve_with_header_timeout(endpoint, state, HEADER_READ_TIMEOUT, PREAUTH_TIMEOUT).await
+    serve_with_timeouts(endpoint, state, ServeTimeouts::PRODUCTION).await
 }
 
-async fn serve_with_header_timeout(
+/// The per-connection deadlines of one listener, named so that two durations
+/// cannot be passed in each other's place.
+#[derive(Clone, Copy)]
+struct ServeTimeouts {
+    /// Reading one request head, and an HTTP keep-alive stream between requests.
+    header_read: Duration,
+    /// A connection with no open bidi stream.
+    idle: Duration,
+    /// A connection on which no request has passed credential auth.
+    preauth: Duration,
+}
+
+impl ServeTimeouts {
+    const PRODUCTION: Self = Self {
+        header_read: HEADER_READ_TIMEOUT,
+        idle: CONNECTION_IDLE_TIMEOUT,
+        preauth: PREAUTH_TIMEOUT,
+    };
+}
+
+async fn serve_with_timeouts(
     endpoint: iroh::Endpoint,
     mut state: ControlState,
-    header_read_timeout: Duration,
-    preauth_timeout: Duration,
+    timeouts: ServeTimeouts,
 ) -> Result<()> {
     use axum::serve::Listener as _;
 
     state.local_admin = false;
     state.daemon_euid = None;
     let store = Arc::clone(&state.store);
+    let shutdown = state.shutdown.clone();
     let app = router(state);
     let mut listener = IrohControlListener::with_limits(
-        endpoint,
+        endpoint.clone(),
         MAX_DIRECT_CONNECTIONS,
         HANDSHAKE_TIMEOUT,
-        header_read_timeout,
-        preauth_timeout,
+        timeouts.idle,
+        timeouts.preauth,
         Some(store),
     );
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            () = shutdown.cancelled() => break,
             (io, info) = listener.accept() => {
-                connections.spawn(serve_connection(io, info, app.clone(), header_read_timeout));
+                connections.spawn(serve_connection(io, info, app.clone(), timeouts.header_read));
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+    // Refuse new streams, then let the requests already running answer.
+    drop(listener);
+    let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::debug!(target: "thegn::control", "Iroh control streams still open at shutdown");
+    }
+    if tokio::time::timeout(ENDPOINT_CLOSE_TIMEOUT, endpoint.close())
+        .await
+        .is_err()
+    {
+        tracing::debug!(target: "thegn::control", "Iroh control endpoint close timed out");
+    }
+    Ok(())
 }
 
 async fn serve_connection(
@@ -367,6 +414,7 @@ struct IrohControlListener {
 }
 
 impl IrohControlListener {
+    #[cfg(test)]
     fn new(endpoint: iroh::Endpoint) -> Self {
         Self::with_limits(
             endpoint,
@@ -1084,13 +1132,45 @@ mod tests {
         let rig = super::super::tests::rig(false);
         let endpoint = bind_direct([9; 32]).await.unwrap();
         let address = direct_address(&endpoint).unwrap();
-        let server = tokio::spawn(serve_with_header_timeout(
-            endpoint,
-            rig.state.clone(),
-            header_read_timeout,
-            preauth_timeout,
-        ));
+        let timeouts = ServeTimeouts {
+            header_read: header_read_timeout,
+            idle: header_read_timeout,
+            preauth: preauth_timeout,
+        };
+        let server = tokio::spawn(serve_with_timeouts(endpoint, rig.state.clone(), timeouts));
         (address, server, rig)
+    }
+
+    /// The idle deadline of a connection is its own 30 s, not the (shorter)
+    /// header-read timeout: a client between requests keeps its connection.
+    #[tokio::test]
+    async fn an_idle_connection_outlives_the_header_timeout() {
+        assert_eq!(ServeTimeouts::PRODUCTION.idle, Duration::from_secs(30));
+        let rig = super::super::tests::rig(false);
+        let endpoint = bind_direct([12; 32]).await.unwrap();
+        let address = direct_address(&endpoint).unwrap();
+        let timeouts = ServeTimeouts {
+            header_read: Duration::from_millis(100),
+            idle: Duration::from_millis(2_500),
+            preauth: Duration::from_secs(60),
+        };
+        let server = tokio::spawn(serve_with_timeouts(endpoint, rig.state.clone(), timeouts));
+        let peer = raw_peer(13).await;
+        let (connection, _send, mut recv) = open_with(&peer, &address, FULL_REQUEST).await;
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "health reply: {reply}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_000), connection.closed())
+                .await
+                .is_err(),
+            "an idle connection was closed at the header-read timeout"
+        );
+        let closed = tokio::time::timeout(WAIT, connection.closed())
+            .await
+            .expect("the idle deadline still closes the connection");
+        assert_eq!(close_reason(closed), b"idle control connection");
+        server.abort();
+        peer.close().await;
     }
 
     /// A control token whose `bound_peer` is `peer`.

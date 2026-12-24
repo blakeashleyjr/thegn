@@ -2407,15 +2407,14 @@ async fn run(
                         )
                     );
                 }
-                let shutdown_direct = shutdown.clone();
+                // `serve` watches `direct_state.shutdown` itself. Do not race it
+                // against the token here: dropping it would leave connected peers
+                // waiting out their idle timeout on a dead connection.
                 tokio::spawn(async move {
-                    tokio::select! {
-                        _ = shutdown_direct.cancelled_owned() => {}
-                        result = thegn_svc::control::iroh::serve(endpoint, direct_state) => {
-                            if let Err(error) = result {
-                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
-                            }
-                        }
+                    if let Err(error) =
+                        thegn_svc::control::iroh::serve(endpoint, direct_state).await
+                    {
+                        tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
                     }
                 });
             }

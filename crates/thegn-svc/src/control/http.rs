@@ -2796,12 +2796,7 @@ async fn pump_layout(
     mut rx: tokio::sync::broadcast::Receiver<Arc<EventFrame>>,
 ) {
     let Some(_connection) = state.event_streams.try_admit(&ctx) else {
-        let _ = socket
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: axum::extract::ws::close_code::POLICY,
-                reason: "event stream connection limit reached".into(),
-            })))
-            .await;
+        close_layout_stream(&mut socket, "event stream connection limit reached").await;
         return;
     };
     let greeting = hello_frame(&state, &ctx);
@@ -2820,13 +2815,16 @@ async fn pump_layout(
             return;
         }
     };
-    if !send_stream_frame(&mut socket, snapshot).await {
+    if !super::http_liveness::send(&mut socket, snapshot).await {
         return;
     }
     let mut current_revision = model.revision;
     let mut watch = PairingWatch::new(&*state.api, &ctx);
     let mut reauth = ReauthCache::default();
     reauth.record_success();
+    // The ping clock exists only while this stream is open.
+    let mut liveness = super::http_liveness::LivenessClock::new();
+    let heard = liveness.heard_flag();
     loop {
         tokio::select! {
             () = watch.changed() => {
@@ -2835,13 +2833,32 @@ async fn pump_layout(
                     return;
                 }
             }
-            incoming = socket.next() => match incoming {
-                Some(Ok(Message::Close(_))) => { let _ = socket.close().await; return; }
-                None | Some(Err(_)) => return,
-                Some(Ok(Message::Ping(payload))) => {
-                    if !send_stream_frame(&mut socket, Message::Pong(payload)).await { return; }
+            alive = super::http_liveness::liveness_tick(&mut liveness) => {
+                if !alive {
+                    // Drop the half-open socket now; a close-frame write could itself block.
+                    return;
                 }
-                Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Pong(_))) => {}
+                if !send_stream_frame(&mut socket, Message::Ping(Default::default())).await {
+                    return;
+                }
+            }
+            incoming = socket.next() => {
+                if incoming.is_some() {
+                    heard.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                match incoming {
+                    Some(Ok(Message::Close(_))) => {
+                        super::http_liveness::close(&mut socket).await;
+                        return;
+                    }
+                    None | Some(Err(_)) => return,
+                    Some(Ok(Message::Ping(payload))) => {
+                        if !send_stream_frame(&mut socket, Message::Pong(payload)).await {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Pong(_))) => {}
+                }
             },
             received = rx.recv() => match received {
                 Ok(frame) => {
@@ -2904,12 +2921,15 @@ pub(super) fn matching_layout_delta<'a>(
 }
 
 async fn close_layout_stream(socket: &mut WebSocket, reason: &'static str) {
-    let _ = socket
-        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+    // best-effort: the peer may already be gone, and every caller returns next
+    super::http_liveness::send(
+        socket,
+        Message::Close(Some(axum::extract::ws::CloseFrame {
             code: axum::extract::ws::close_code::POLICY,
             reason: reason.into(),
-        })))
-        .await;
+        })),
+    )
+    .await;
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -3225,6 +3245,11 @@ pub(super) async fn wait(
                 );
             }
         }
+    } else if ctx.admitted.is_some() {
+        // The push inbox runs its commands one at a time, so a wait that never
+        // ends would stop every later command until the daemon restarts.
+        let max = thegn_core::device_policy::DEVICE_MAX_WAIT_MS;
+        Some(timeout_ms.unwrap_or(max).clamp(0, max))
     } else {
         timeout_ms
     };
@@ -6128,7 +6153,9 @@ async fn pump_attach(
     };
     let snapshot_sent = send_stream_frame(&mut socket, hello).await
         && match wire_message(&reply.snapshot) {
-            Some(snapshot) => send_stream_frame(&mut socket, snapshot).await,
+            // Budgeted by size: a flat deadline would refuse a slow link the
+            // same snapshot on every reconnect.
+            Some(snapshot) => super::http_liveness::send(&mut socket, snapshot).await,
             None => false,
         };
     if !snapshot_sent {

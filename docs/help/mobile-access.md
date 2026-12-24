@@ -65,7 +65,8 @@ It is deliberately narrow and defense-in-depth:
   API uses (`thegn api list` shows the catalog).
 - **Bounded blast radius.** A per-minute execution cap throttles a stolen
   topic+secret; replies (to an optional `reply_topic`) are truncated so a
-  listing can't exfiltrate unbounded state.
+  listing can't exfiltrate unbounded state. Commands run one at a time, so a
+  `sessions.wait` ends after at most 30 seconds, even with no `timeout_ms`.
 
 The inbox lives in the pane daemon (so a phone command does not need an
 attached UI); it is unavailable when `[daemon] enabled = false`. See

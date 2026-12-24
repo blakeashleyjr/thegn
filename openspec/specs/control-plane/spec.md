@@ -1640,6 +1640,8 @@ be dropped with counters visible to doctor/logs; replies to an optional reply
 topic MUST be truncated to a fixed size cap and SHALL publish to the configured
 outbound ntfy server and token on `reply_topic` explicitly, independently of
 any named outbound sinks.
+Commands run one at a time, so an admitted `sessions.wait` SHALL be limited to
+30 seconds, also when it names no timeout.
 
 #### Scenario: Replies ignore named outbound sinks
 
@@ -1663,6 +1665,12 @@ any named outbound sinks.
   capability
 - **THEN** nothing executes; the message is dropped and the corresponding
   refusal counter increments
+
+#### Scenario: A wait without a timeout does not block later commands
+
+- **WHEN** an admitted `sessions.wait` names no `timeout_ms` and its condition
+  never holds
+- **THEN** it ends unmatched after 30 seconds and the next command runs
 
 #### Scenario: Off by default means no subscription exists
 
@@ -2288,6 +2296,9 @@ The listener SHALL close a connection after 30 seconds with no active bidi
 streams, measuring the idle interval from the transition to zero active
 streams without extending it for refused streams, while retaining the existing
 five-second deadline for its first stream.
+When the daemon shuts down, the listener SHALL give running requests a short,
+bounded time to answer and then close every connection explicitly, so that
+connected peers do not wait for their own idle timeout.
 
 #### Scenario: Concurrent requests share one connection
 
@@ -2307,6 +2318,12 @@ five-second deadline for its first stream.
 - **WHEN** an authenticated connection has no active bidi streams for 30
   seconds, or opens no first stream within five seconds
 - **THEN** the listener closes the connection and releases its connection slot
+
+#### Scenario: The daemon stops while a peer is connected
+
+- **WHEN** the daemon shuts down with a direct Iroh connection open
+- **THEN** the peer sees the connection close at once and can dial the
+  restarted daemon on its next request
 
 ### Requirement: The Iroh control client keeps one persistent session
 
@@ -2434,6 +2451,12 @@ Daemon-created session ids SHALL be limited to 256 bytes so pane headers fit the
 binary wire protocol. An attach stream SHALL send a successfully encoded and
 sent `Hello` before its initial snapshot; if the greeting cannot be sent, the
 daemon SHALL close the stream and release its attachment and layout admission.
+The time allowed to send the first snapshot of an attach or layout stream SHALL
+grow with its size, so a slow link is not refused it on every reconnect.
+
+The daemon SHALL ping a layout subscriber and SHALL close the stream and
+release its connection slot when the subscriber sends nothing for a whole ping
+interval after a ping.
 
 When a subscriber's bounded frame queue fills and later drains below the
 recovery threshold, the daemon SHALL send it a fresh screen snapshot without
@@ -2450,6 +2473,17 @@ waiting for another output chunk.
 - **WHEN** a client attaches to a live session
 - **THEN** the API admits its layout before attaching and releases the admission
   after the attachment is detached
+
+#### Scenario: A slow link receives its first snapshot
+
+- **WHEN** a client's link needs longer than a moment to accept a large first
+  snapshot, and the client keeps reading
+- **THEN** the daemon finishes sending the snapshot and keeps the stream open
+
+#### Scenario: A layout subscriber vanishes without closing
+
+- **WHEN** a layout subscriber stops answering pings
+- **THEN** the daemon closes the stream and releases its connection slot
 
 #### Scenario: A lagged subscriber recovers after output stops
 
