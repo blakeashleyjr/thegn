@@ -741,6 +741,13 @@ thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
 
+`--out` creates a missing parent directory owner-only (0700) and never
+overwrites an existing file. When `THEGN_ADMIN_WRAPPER` is set, as in the server
+image, the startup banner prints the command through that wrapper with
+`read,write,git,exec` scopes, a 10-minute code and
+`--out /data/tmp/desktop.invite`. Remove a used or expired invitation file
+before running it again.
+
 To pair a phone by scanning, add `--qr`. The command prints a one-line
 warning and then the invitation as a terminal QR code; `--out` becomes
 optional. The QR holds the one-time code, so do not screenshot or share it. If
