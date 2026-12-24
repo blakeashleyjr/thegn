@@ -176,7 +176,10 @@ pub enum Action {
         /// Allow destroying a provider sandbox when its pull fails or it has uncommitted changes.
         #[arg(long)]
         discard_sandbox: bool,
-        /// Deprecated: same as --yes --discard-sandbox.
+        /// Allow discarding uncommitted and untracked files in the local checkout.
+        #[arg(long)]
+        discard_changes: bool,
+        /// Deprecated: same as --yes --discard-sandbox --discard-changes.
         #[arg(long)]
         force: bool,
     },
@@ -194,6 +197,13 @@ pub enum Action {
     Reopen {
         /// Worktree path (a linked worktree of a registered repo).
         path: String,
+    },
+    /// Record this thegn instance as the owner of its worktrees, so another
+    /// instance on the same repo never prunes or adopts them. Without a path:
+    /// every local worktree in this instance's database that has no owner yet.
+    Claim {
+        /// Worktree paths to take over, even from another instance.
+        paths: Vec<String>,
     },
 }
 
@@ -270,19 +280,21 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
             delete_branch,
             yes,
             discard_sandbox,
+            discard_changes,
             force,
         } => {
             if force {
                 tracing::warn!(message = %rm_force_warning());
             }
-            let (yes, discard_sandbox, legacy_force) =
-                rm_action_policy(yes, discard_sandbox, force);
+            let (yes, discard_sandbox, legacy_force, discard_changes) =
+                rm_action_policy(yes, discard_sandbox, discard_changes, force);
             rm(
                 cfg,
                 &target,
                 delete_branch,
                 yes,
                 discard_sandbox,
+                discard_changes,
                 legacy_force,
             )
         }
@@ -299,19 +311,26 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Clean(a) => super::disk::clean(cfg, a.worktree, a.all, a.force),
         Action::Prune(a) => super::wt_prune::run(cfg, a),
         Action::Reopen { path } => reopen(&path),
+        Action::Claim { paths } => claim(cfg, &paths),
     }
 }
 
-fn rm_action_policy(yes: bool, discard_sandbox: bool, force: bool) -> (bool, bool, bool) {
+fn rm_action_policy(
+    yes: bool,
+    discard_sandbox: bool,
+    discard_changes: bool,
+    force: bool,
+) -> (bool, bool, bool, bool) {
     (
         yes || force,
         discard_sandbox || force,
         force || (yes && discard_sandbox),
+        discard_changes || force,
     )
 }
 
 fn rm_force_warning() -> &'static str {
-    "warning: wt rm --force is deprecated; use --yes --discard-sandbox"
+    "warning: wt rm --force is deprecated; use --yes --discard-sandbox --discard-changes"
 }
 
 /// `wt new` — the TUI wizard's creation pipeline (wizard.rs `run_worker`)
@@ -444,7 +463,9 @@ pub(crate) fn new_core(
         None => worktree::resolve_base_checked(&root, cfg).map_err(anyhow::Error::msg)?,
     };
     if !base_has_commits(&root, &base)? {
-        anyhow::bail!("'{base}' has no commits yet — make an initial commit first");
+        return Err(crate::public_refusal(format!(
+            "'{base}' has no commits yet — make an initial commit first"
+        )));
     }
 
     let db = Db::open()?;
@@ -958,11 +979,95 @@ pub(crate) fn clear_folder_if_registered(db: &Db, worktree_path: &str) -> Result
     Ok(true)
 }
 
+fn claim(cfg: &thegn_core::config::Config, paths: &[String]) -> Result<()> {
+    let owner = thegn_core::worktree_owner::InstanceOwner::current();
+    if !paths.is_empty() {
+        for path in paths {
+            let path = std::fs::canonicalize(path).with_context(|| format!("worktree {path}"))?;
+            let root = thegn_core::repo::main_worktree(&path)
+                .ok_or_else(|| anyhow::anyhow!("not a git worktree: {}", path.display()))?;
+            thegn_core::worktree_owner::claim(&root, &path, &owner, true)
+                .map_err(|reason| crate::public_refusal(msg::terminal_safe(&reason)))?;
+            outln!("claimed {}", path.display());
+        }
+        return Ok(());
+    }
+    let report = claim_registered(cfg, &Db::open()?, &owner)?;
+    for (path, reason) in &report.kept {
+        msg::warn(&format!("kept {path}: {reason}"));
+    }
+    outln!(
+        "Claimed {} worktrees for {owner}; {} already owned, {} kept",
+        report.stamped,
+        report.already_ours,
+        report.kept.len()
+    );
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct ClaimReport {
+    stamped: usize,
+    already_ours: usize,
+    /// Path and reason of each row left alone.
+    kept: Vec<(String, String)>,
+}
+
+/// Stamp every local worktree row of `db` that has no owner yet. One row that
+/// cannot be stamped never stops the rest.
+fn claim_registered(
+    cfg: &thegn_core::config::Config,
+    db: &Db,
+    owner: &thegn_core::worktree_owner::InstanceOwner,
+) -> Result<ClaimReport> {
+    use thegn_core::worktree_owner::Claim;
+    let mut report = ClaimReport::default();
+    let mut ambient_cache = std::collections::HashMap::new();
+    for row in db.worktrees()? {
+        let remote = crate::hydrate::row_is_remote_effective(
+            db,
+            cfg,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        );
+        if remote || row.repo_root.is_empty() || row.worktree == row.repo_root {
+            continue;
+        }
+        match thegn_core::worktree_owner::claim(
+            std::path::Path::new(&row.repo_root),
+            std::path::Path::new(&row.worktree),
+            owner,
+            false,
+        ) {
+            Ok(Claim::Stamped) => report.stamped += 1,
+            Ok(Claim::AlreadyOurs) => report.already_ours += 1,
+            Ok(Claim::Refused(reason)) | Err(reason) => report.kept.push((row.worktree, reason)),
+        }
+    }
+    Ok(report)
+}
+
+/// Say who owns a worktree of another thegn instance, before anything else
+/// about it is reported or asked.
+fn refuse_foreign(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    let Some(reason) = thegn_core::worktree_owner::refusal(root, path) else {
+        return Ok(());
+    };
+    let path = path.display().to_string();
+    let path = msg::terminal_safe(&path);
+    Err(crate::public_refusal(format!(
+        "{path} is {reason}. Use that instance, or run `thegn wt claim {path}` to take it over."
+    )))
+}
+
 fn reopen(path: &str) -> Result<()> {
     let path = std::fs::canonicalize(path)?;
     let root = thegn_core::repo::main_worktree(&path)
         .ok_or_else(|| anyhow::anyhow!("not a git worktree: {}", path.display()))?;
     anyhow::ensure!(root != path, "the main checkout is never closed");
+    refuse_foreign(&root, &path)?;
     let db = Db::open()?;
     anyhow::ensure!(
         db.is_known_repo(&root.to_string_lossy())?,
@@ -1703,6 +1808,7 @@ pub(super) fn rm(
     delete_branch: bool,
     yes: bool,
     discard_sandbox: bool,
+    discard_changes: bool,
     legacy_force: bool,
 ) -> Result<()> {
     rm_with(
@@ -1711,6 +1817,7 @@ pub(super) fn rm(
         delete_branch,
         yes,
         discard_sandbox,
+        discard_changes,
         legacy_force,
         true,
     )
@@ -1818,11 +1925,12 @@ fn resolve_rm_matches<'a, 'b>(
 
 /// The control API's `worktrees.remove` (delete leg): the same transaction as
 /// `wt rm --yes`, never prompting and never printing. The caller has already
-/// confirmed; `force` keeps its `wt rm --force` meaning (through
-/// [`rm_action_policy`]: hooks may not block and a bound sandbox is discarded).
+/// confirmed; `force` keeps its `wt rm --force` meaning: hooks may not block,
+/// a bound sandbox is discarded, and local changes are discarded.
 pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
-    let (yes, discard_sandbox, legacy_force) = rm_action_policy(true, false, force);
-    rm_with(cfg, target, false, yes, discard_sandbox, legacy_force, false)
+    let (yes, discard_sandbox, legacy_force, discard_changes) =
+        rm_action_policy(true, false, false, force);
+    rm_with(cfg, target, false, yes, discard_sandbox, discard_changes, legacy_force, false)
 }
 
 /// Resolve `wt rm <target>` to a registered row by path. Rows are checked in
@@ -1860,12 +1968,14 @@ fn find_registered_path_match_with<'a>(
 
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
 /// keeps stdout to a single JSON object).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rm_with(
     cfg: &Config,
     target: &str,
     mut delete_branch: bool,
     yes: bool,
     discard_sandbox: bool,
+    discard_changes: bool,
     legacy_force: bool,
     announce: bool,
 ) -> Result<()> {
@@ -1878,6 +1988,11 @@ pub(super) fn rm_with(
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
+    // This instance's database need not list another instance's worktree.
+    let named = std::path::Path::new(&target_path);
+    if named.is_absolute() {
+        refuse_foreign(named, named)?;
+    }
     let path_match = find_registered_path_match(&rows, target, &target_path);
     // Observe live branches. A repo root git cannot read (stale rows whose repo
     // is gone) must not sink the whole command: its rows become `Unavailable`
@@ -2073,16 +2188,21 @@ pub(super) fn rm_with(
         .unwrap_or_else(|| path.clone());
     let root = std::path::PathBuf::from(&root_s);
     if root_s == path {
-        anyhow::bail!("refusing to remove the main worktree: {path}");
+        return Err(crate::public_refusal(format!(
+            "refusing to remove the main worktree: {path}"
+        )));
     }
+    refuse_foreign(&root, std::path::Path::new(&path))?;
     if !yes {
         let prompted_binding = if discard_sandbox {
             let binding = match crate::provider_git::bound_offline(cfg, &path) {
                 Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
                 Ok(crate::provider_git::OfflineBinding::Unbound) => None,
-                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
-                    "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
-                ),
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
+                    return Err(crate::public_refusal(format!(
+                        "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
+                    )));
+                }
                 Err(error) => anyhow::bail!(
                     "cannot resolve the provider sandbox for {path} ({error:#}); pass --yes to confirm its discard"
                 ),
@@ -2100,14 +2220,20 @@ pub(super) fn rm_with(
                 )
             })
             .unwrap_or_default();
+        let local_loss = if discard_changes {
+            "; discard uncommitted and untracked files in the checkout"
+        } else {
+            ""
+        };
         let prompt = format!(
-            "remove worktree {path} (branch {branch}{}){}?",
+            "remove worktree {path} (branch {branch}{}){}{}?",
             if delete_branch {
                 ", branch deleted"
             } else {
                 ""
             },
-            sandbox_loss
+            sandbox_loss,
+            local_loss
         );
         // Without a TTY there's no way to answer the prompt — refuse (non-zero)
         // rather than silently no-op on a piped/scripted invocation that forgot
@@ -2121,17 +2247,19 @@ pub(super) fn rm_with(
             let current = match crate::provider_git::bound_offline(cfg, &path) {
                 Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
                 Ok(crate::provider_git::OfflineBinding::Unbound) => None,
-                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
-                    "provider sandbox binding changed after confirmation; refusing removal"
-                ),
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
+                    return Err(crate::public_refusal(
+                        "provider sandbox binding changed after confirmation; refusing removal",
+                    ));
+                }
                 Err(error) => anyhow::bail!(
                     "cannot verify the provider sandbox binding after confirmation ({error:#}); refusing removal"
                 ),
             };
             if current != expected {
-                anyhow::bail!(
+                return Err(crate::public_refusal(
                     "provider sandbox binding changed after confirmation; refusing removal"
-                );
+                ));
             }
         }
     }
@@ -2141,7 +2269,7 @@ pub(super) fn rm_with(
     // not stand in for the DB-assigned identity when the slug store is broken.
     let workspace = removal_workspace_slug(&db, &root)?;
     // `--yes` controls only confirmation. Legacy `--force` retains its former
-    // hook policy while sandbox loss requires the explicit discard choice.
+    // hook policy, while sandbox loss and local changes have separate choices.
     let mode = crate::worktree_lifecycle::mode_for_user(legacy_force, false);
     let (removed, message) = crate::worktree_lifecycle::destroy_one_with_file_sync_discard(
         cfg,
@@ -2153,10 +2281,11 @@ pub(super) fn rm_with(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_changes,
         Some(&db),
     );
     if !removed {
-        let recovery = rm_recovery_suffix(&message, yes, discard_sandbox);
+        let recovery = rm_recovery_suffix(&message, yes, discard_sandbox, discard_changes);
         anyhow::bail!("{message}{recovery}");
     }
 
@@ -2183,14 +2312,24 @@ fn rm_unknown_branch_warning(path: &str) -> String {
     format!("branch unknown for {path}; the branch will be kept")
 }
 
-fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
+pub(crate) fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
     if !has_tty {
-        anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
+        return Err(crate::public_refusal(format!(
+            "{prompt} refusing without a TTY — pass --yes to confirm"
+        )));
     }
     Ok(())
 }
 
-fn rm_recovery_suffix(message: &str, yes: bool, discard_sandbox: bool) -> String {
+fn rm_recovery_suffix(
+    message: &str,
+    yes: bool,
+    discard_sandbox: bool,
+    discard_changes: bool,
+) -> String {
+    if !discard_changes && message.contains("modified or untracked files") {
+        return "; to discard local changes, retry with --discard-changes".to_string();
+    }
     if discard_sandbox || !rm_refusal_needs_discard(message) {
         return String::new();
     }
@@ -2341,34 +2480,163 @@ mod rm_tests {
         (state, base, db, cfg, worktree, worktree_s)
     }
 
+    fn rm_local_fixture() -> (
+        crate::testenv::IsolatedState,
+        tempfile::TempDir,
+        Db,
+        Config,
+        std::path::PathBuf,
+        String,
+    ) {
+        let state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo");
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "base"],
+        ] {
+            assert!(thegn_core::util::git_ok(&root, args));
+        }
+        let worktree_s = worktree.to_string_lossy().into_owned();
+        assert!(thegn_core::util::git_ok(
+            &root,
+            &["worktree", "add", "-q", "-b", "feature", &worktree_s]
+        ));
+        std::fs::write(worktree.join("notes.txt"), "keep me").unwrap();
+        let db = Db::open().unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        db.slug_for_repo(&root_s, "repo").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &root_s,
+            &worktree_s,
+            "feature",
+            Some("local"),
+            None,
+        )
+        .unwrap();
+        (
+            state, base, db, Config::default(), worktree, worktree_s
+        )
+    }
+
+    #[test]
+    fn rm_yes_discard_sandbox_keeps_local_untracked_files() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_local_fixture();
+        let error = run_with_config(
+            &cfg,
+            Action::Rm {
+                target: worktree_s.clone(),
+                delete_branch: false,
+                yes: true,
+                discard_sandbox: true,
+                discard_changes: false,
+                force: false,
+            },
+            std::path::Path::new("/tmp/thegn.toml"),
+        )
+        .expect_err("sandbox discard must not remove local untracked files")
+        .to_string();
+
+        assert!(error.contains("--discard-changes"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(db
+            .worktrees()
+            .unwrap()
+            .iter()
+            .any(|row| row.worktree == worktree_s));
+    }
+
+    #[test]
+    fn rm_discard_changes_removes_local_untracked_files() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_local_fixture();
+        run_with_config(
+            &cfg,
+            Action::Rm {
+                target: worktree_s.clone(),
+                delete_branch: false,
+                yes: true,
+                discard_sandbox: false,
+                discard_changes: true,
+                force: false,
+            },
+            std::path::Path::new("/tmp/thegn.toml"),
+        )
+        .expect("explicit local discard removes the dirty worktree");
+
+        assert!(!worktree.exists());
+        assert!(db
+            .worktrees()
+            .unwrap()
+            .iter()
+            .all(|row| row.worktree != worktree_s));
+    }
+
     #[test]
     fn rm_recovery_advice_preserves_the_refusal_and_matches_the_flags() {
         let refusal = "could not pull sandbox sandbox-a; nothing was destroyed";
         assert_eq!(
-            rm_recovery_suffix(refusal, true, false),
+            rm_recovery_suffix(refusal, true, false, false),
             "; to accept sandbox loss, retry with --discard-sandbox"
         );
         assert_eq!(
-            rm_recovery_suffix(refusal, false, false),
+            rm_recovery_suffix(refusal, false, false, false),
             "; to accept sandbox loss, retry with --discard-sandbox and confirm, or pass --yes --discard-sandbox"
         );
-        assert!(rm_recovery_suffix("pre-destroy hook failed", true, false).is_empty());
-        assert!(rm_recovery_suffix(refusal, true, true).is_empty());
+        assert!(rm_recovery_suffix("pre-destroy hook failed", true, false, false).is_empty());
+        assert!(rm_recovery_suffix(refusal, true, true, false).is_empty());
         let file_sync = "provider sync box: provider sync journal baseline is unreadable";
         assert_eq!(
-            rm_recovery_suffix(file_sync, true, false),
+            rm_recovery_suffix(file_sync, true, false, false),
             "; to accept sandbox loss, retry with --discard-sandbox"
         );
         let uncertain = "could not prove whether worktree's sandbox is present after the pull failed; nothing was destroyed because sandbox identity or presence is uncertain";
-        assert!(rm_recovery_suffix(uncertain, true, false).is_empty());
+        assert!(rm_recovery_suffix(uncertain, true, false, false).is_empty());
+        assert_eq!(
+            rm_recovery_suffix(
+                "contains modified or untracked files, use --force to delete it",
+                true,
+                false,
+                false,
+            ),
+            "; to discard local changes, retry with --discard-changes"
+        );
+        assert!(rm_recovery_suffix(
+            "contains modified or untracked files, use --force to delete it",
+            true,
+            false,
+            true,
+        )
+        .is_empty());
     }
 
     #[test]
     fn rm_force_alias_preserves_legacy_forced_removal_behavior() {
-        assert_eq!(rm_action_policy(true, false, false), (true, false, false));
-        assert_eq!(rm_action_policy(true, true, false), (true, true, true));
-        assert_eq!(rm_action_policy(false, false, true), (true, true, true));
-        assert!(rm_force_warning().contains("--yes --discard-sandbox"));
+        assert_eq!(
+            rm_action_policy(true, false, false, false),
+            (true, false, false, false)
+        );
+        assert_eq!(
+            rm_action_policy(true, true, false, false),
+            (true, true, true, false)
+        );
+        assert_eq!(
+            rm_action_policy(true, false, true, false),
+            (true, false, false, true)
+        );
+        assert_eq!(
+            rm_action_policy(false, false, false, true),
+            (true, true, true, true)
+        );
+        assert!(rm_force_warning().contains("--yes --discard-sandbox --discard-changes"));
     }
 
     #[test]
@@ -2408,6 +2676,7 @@ mod rm_tests {
             .expect_err("wt rm without --force must refuse without a TTY");
         assert!(error.to_string().contains("refusing without a TTY"));
         assert!(error.to_string().contains("pass --yes to confirm"));
+        assert!(error.downcast_ref::<crate::PublicRefusal>().is_some());
     }
 
     #[test]
@@ -2435,7 +2704,7 @@ mod rm_tests {
                 }),
             );
 
-        let error = rm_with(&cfg, &worktree_s, false, true, false, false, false)
+        let error = rm_with(&cfg, &worktree_s, false, true, false, false, false, false)
             .expect_err("--yes alone must refuse the failed provider file pull")
             .to_string();
 
@@ -2464,7 +2733,7 @@ mod rm_tests {
                 }),
             );
 
-        rm_with(&cfg, &worktree_s, false, true, true, false, false)
+        rm_with(&cfg, &worktree_s, false, true, true, false, false, false)
             .expect("explicit discard authorizes the completed file pull failure");
 
         assert_eq!(teardown.destroy_calls(), 1);
@@ -2490,7 +2759,7 @@ mod rm_tests {
                 }),
             );
 
-        rm_with(&cfg, &worktree_s, false, true, false, false, false)
+        rm_with(&cfg, &worktree_s, false, true, false, false, false, false)
             .expect("confirmed provider absence permits cleanup under --yes");
 
         assert_eq!(teardown.destroy_calls(), 0);
@@ -4188,6 +4457,72 @@ mod folder_tests {
             db.worktree_record("/repo/wt").unwrap().unwrap().folder_id,
             None
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test drives Git synchronously; no event loop runs here"
+    )]
+    fn claim_stamps_legacy_rows_and_leaves_other_instances_alone() {
+        use super::claim_registered;
+        use thegn_core::worktree_owner::{self as owner, InstanceOwner, Ownership};
+        let state = crate::testenv::IsolatedState::new();
+        let base = state.root().canonicalize().unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = thegn_core::util::git_cmd(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+        // Plain Git worktrees: what a thegn without owner markers left behind.
+        let db = Db::open_memory().unwrap();
+        let mut paths = Vec::new();
+        for name in ["legacy", "foreign", "gone"] {
+            let path = base.join(name);
+            let text = path.to_str().unwrap().to_owned();
+            if name != "gone" {
+                git(&["worktree", "add", "-q", "-b", name, &text]);
+            }
+            db.put_worktree(name, repo.to_str().unwrap(), &text, name, None, None)
+                .unwrap();
+            paths.push(path);
+        }
+        let ours = InstanceOwner::current();
+        let other = InstanceOwner {
+            label: "dev".into(),
+            state_dir: "/elsewhere".into(),
+        };
+        owner::claim(&repo, &paths[1], &other, false).unwrap();
+
+        let cfg = thegn_core::config::Config::default();
+        let report = claim_registered(&cfg, &db, &ours).unwrap();
+        assert_eq!((report.stamped, report.already_ours), (1, 0));
+        assert_eq!(report.kept.len(), 2, "{report:?}");
+        assert!(
+            report
+                .kept
+                .iter()
+                .any(|(_, why)| why.contains("owned by dev"))
+        );
+        assert_eq!(owner::ownership(&repo, &paths[0]), Ownership::Ours);
+        assert_eq!(owner::ownership(&repo, &paths[1]), Ownership::Other(other));
+
+        let again = claim_registered(&cfg, &db, &ours).unwrap();
+        assert_eq!((again.stamped, again.already_ours), (0, 1));
+    }
+
+    #[test]
+    fn claim_parses_with_and_without_paths() {
+        assert!(parse(&["thegn", "wt", "claim"]).is_ok());
+        assert!(parse(&["thegn", "wt", "claim", "/x", "/y"]).is_ok());
     }
 
     #[test]

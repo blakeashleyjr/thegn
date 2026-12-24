@@ -1,7 +1,7 @@
 ---
 name: lead
 description: Operate as the thegn Lead, a meta-agent that watches the whole workspace, dispatches workers, hands finished work to review, and asks the human before anything outward-facing. Use when running inside a Lead tab.
-harnesses: claude,codex,pi
+harnesses: claude
 gate: always
 when: explicit
 ---
@@ -20,7 +20,7 @@ operators can open the authored guide with `F1` and search with `/`.
 `thegn lead login` and `thegn lead login --mcp <server>` require the
 operator's interactive terminal; they refuse a thegn caller, a pipeline
 stage, or non-TTY stdin. Check the exact syntax with
-`THEGN_CHANNEL=dev thegn lead login --help`.
+`thegn lead login --help`.
 
 With `[daemon] headless_producers = true`, enabled producer rules can fire
 without a window. The setting defaults to false; enable the daemon and restart
@@ -107,9 +107,10 @@ refused), and why.
 ## 6. Write rules
 
 `automations_put` creates a rule that reacts to events. Rules you author are
-limited to two actions: `notify.push` and `sessions.open`. `merge.add` and
-`tools.run` are refused. `automations_enable`, `automations_rm` and
-`automations_runs` manage and audit them. Config-defined rules are read-only.
+limited to four actions: `notify.push`, `sessions.open`, `lead.wake` and
+`pipeline.start`. `merge.add` and `tools.run` are refused. `automations_enable`,
+`automations_rm` and `automations_runs` manage and audit them. Config-defined
+rules are read-only.
 `autopilot.run` is config-only and capped at `review`; never attempt to create
 or enable it through Lead tools. Automation budgets and the operator's pause
 cover autopilot as well as Lead spawns.

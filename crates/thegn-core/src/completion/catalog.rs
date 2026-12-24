@@ -674,6 +674,7 @@ pub const CATALOG: &[Slot] = &[
         "expected_provider",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot("wt claim", "paths", SourceKind::Structural),
     slot("wt clean", "worktree", SourceKind::Worktree),
     slot("wt diff", "worktree", SourceKind::Worktree),
     slot("wt disk", "worktree", SourceKind::Worktree),
@@ -1044,6 +1045,7 @@ pub const CATALOG: &[Slot] = &[
     slot("mcp install", "name", SourceKind::McpServer),
     // `thegn lead login --mcp <server>`: a `[mcp_servers.<name>]` entry.
     slot("lead login", "mcp", SourceKind::McpServer),
+    slot("lead log", "limit", SourceKind::Structural),
     // --- inbox (`[[inbox.accounts]] name`, b163) ----------------------------
     slot("inbox list", "account", SourceKind::InboxAccount),
     slot("inbox test", "account", SourceKind::InboxAccount),

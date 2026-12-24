@@ -183,6 +183,25 @@ NOT authorize host execution. Every fallback MUST be reported truthfully: the
 containment reported for a launch MUST describe what that launch actually
 entered, never what was requested.
 
+`on_missing = "fail"` SHALL apply only after the explicit backend and every
+chain candidate have been tried. When only the host remains, including through a
+`host`/`none` chain entry, the affected launch or command MUST be refused with a
+message naming the policy. The process MUST NOT exit because of the refusal.
+
+#### Scenario: Missing policy refuses the launch, not the process
+
+- **WHEN** no runtime is available and `on_missing = "fail"`
+- **THEN** that launch or command is refused, even if `backend_chain` names
+  `host` and `isolation_floor = "off"`
+- **AND** thegn keeps running, and `doctor` completes and reports the
+  stage-worker row as `sandbox-refused` with the reason
+
+#### Scenario: Later candidate satisfies the missing policy
+
+- **WHEN** the explicit backend is unavailable, a later `backend_chain` entry is
+  available, and `on_missing = "fail"`
+- **THEN** the miss is warned and the launch uses the later backend
+
 #### Scenario: Preferred runtime missing
 
 - **WHEN** podman is not installed but docker is
@@ -204,8 +223,8 @@ entered, never what was requested.
 
 #### Scenario: No runtime available
 
-- **WHEN** no runtime is available, `backend_chain` names `host`, and
-  `isolation_floor = "off"`
+- **WHEN** no runtime is available, `backend_chain` names `host`,
+  `isolation_floor = "off"`, and `on_missing` is not `fail`
 - **THEN** the process runs with backend `none` on the host and the worktree is
   still usable
 
@@ -1115,6 +1134,12 @@ OCI preflight and Compose startup refusals SHALL retain distinct timeout,
 output-limit, spawn, supervision, wait, and read failure classes; captured output
 exceeding its bound SHALL be reported as an output-limit refusal. A nonzero
 Compose exit SHALL retain its exit status alongside any stderr capture failure.
+Shared subprocess results SHALL distinguish actual stdout/stderr read errors
+from captures that ended without EOF because reader grace elapsed or a helper
+was deliberately detached. Cancellation SHALL remain a distinct process failure
+class through sandbox adapters. User-facing refusal diagnostics SHALL preserve
+the process failure class while redacting supported secret shapes and remaining
+within a bounded rendered length.
 Compose config inspection diagnostics SHALL retain the process failure cause; an
 inspection that cannot verify configured blocked environment keys SHALL refuse
 before `up`, while an availability failure without blocked keys MAY launch with
@@ -1611,11 +1636,42 @@ empty).
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
 
+#### Scenario: A Sprites 409 after an ambiguous attempt
+
+- **WHEN** a Sprites create gets a 5xx or transport error and a later POST in
+  the same create answers 409
+- **THEN** the sprite is inspected, and the intent is committed `ready` only if
+  its `created_at` is at or after this create's first POST (minus a small skew)
+- **AND** otherwise the intent is kept as a non-proving `ambiguous` record that
+  `env reap` lists and `env adopt` upgrades
+- **AND** a 409 with no earlier ambiguity still forgets the intent and refuses
+
 #### Scenario: A VPS create timeout or rate limit retains its intent
 
 - **WHEN** a VPS create POST answers HTTP 408 or 429
 - **THEN** the reserved `creating` ledger record is retained for reconciliation
   rather than removed as a definite rejection
+
+#### Scenario: An ambiguous Vercel create keeps its intent until absence is confirmed
+
+- **WHEN** a Vercel create POST fails ambiguously and the cleanup GET answers 404
+- **THEN** no DELETE is issued and the `creating` intent is kept
+- **AND** the reaper deletes the sandbox if it later appears, or drops the
+  record once a stale-intent pass confirms absence
+
+#### Scenario: A Vercel create conflict on our own sandbox adopts it
+
+- **WHEN** a Vercel create answers HTTP 409
+- **AND** the sandbox carries this controller's tag
+- **AND** the ledger still holds this call's `creating` intent
+- **THEN** the egress policy is applied, the record becomes `ready` and the
+  handle is returned
+
+#### Scenario: An untagged or foreign Vercel create conflict is refused
+
+- **WHEN** a Vercel create answers HTTP 409 for a sandbox without this
+  controller's tag
+- **THEN** the create is refused with the intent kept and nothing is deleted
 
 #### Scenario: A transient DELETE transport failure is retried before retirement
 
@@ -1836,6 +1892,19 @@ endpoint selects the provider default and SHALL be accepted.
 - **THEN** provisioning stops before IPv4 allocation and keeps the intent and
   managed SSH custody records for reconciliation
 
+#### Scenario: A failed create deletes an app that never gained a Machine
+
+- **WHEN** IPv4 allocation or Machine creation fails after the Fly app exists
+  and a successful Machine inventory lookup returns an empty list
+- **THEN** rollback, or a later destroy of the still-pending row, may delete
+  the app only when its scoped reservation records that this create successfully
+  created the app, and then retires the intent and custody records
+- **AND** any Machine entry, including one in a deletion transition, requires
+  the controller and account metadata proof before the app is deleted
+- **AND** an existing empty app that failed the initial ownership check is
+  preserved
+- **AND** a failed Machine inventory lookup does not authorize app deletion
+
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 
 thegn SHALL treat Fly as scale-to-zero because a stopped Fly Machine is
@@ -2043,6 +2112,21 @@ values entered under another kind.
 - **AND** if secret removal fails or times out, a toast says the secret may
   remain and shows a retry command; backend details are available in System ▸
   Logs.
+- **AND** a reference counts as surviving when the global config file alone or
+  the global file merged with the active profile still names it, and when the
+  surviving config (including the profile overlay) cannot be read or parsed
+  the stored token is kept and reported as unverified without a deletion
+  command
+
+#### Scenario: `thegn env rm` applies the same credential-preservation rules
+
+- **WHEN** `thegn env rm <name>` removes the global `[env.<name>]` table
+- **THEN** it forgets only the token the removed table's reference names under
+  the same ownership and surviving-reference rules as the TUI, never the
+  account named after the env by default
+- **AND** it fails when no global table exists, and fails with the retry
+  command when the stored token may remain, or with an unverified-cleanup
+  message when surviving config could not be read
 
 #### Scenario: Panel token status reflects the secret store
 
@@ -2447,6 +2531,12 @@ of the same name.
   local listener
 - **THEN** the reported error preserves dumbpipe's stderr explanation, omits
   the resolved ticket, and contains no terminal control characters
+
+#### Scenario: Missing dumbpipe explains how to install it
+
+- **WHEN** the `dumbpipe` binary is not on PATH
+- **THEN** the provisioning error and `thegn doctor` row name `dumbpipe` and
+  include an install hint
 
 ### Requirement: Repo toolchains materialize automatically on hosts
 
@@ -3298,6 +3388,13 @@ api key rides the `x-api-key` header; the ssh private key stays host-side).
 - **THEN** restore fails with the pending reservation retained, and a later
   open adopts the live VM and repairs custody without issuing another
   `vm_create`
+
+#### Scenario: A same-named VM thegn did not create is never adopted or destroyed
+
+- **WHEN** a machine0 VM with the sandbox name is listed but this host has
+  neither a pending create record nor managed SSH custody for it
+- **THEN** ensure-exists, resume and destroy fail without provisioning it and
+  without a `vm_destroy` call
 
 #### Scenario: Machine0 create admission survives an ambiguous reply
 

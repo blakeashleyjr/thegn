@@ -417,8 +417,11 @@ pub fn admit_vps(input: VpsInput<'_>) -> Result<VpsStaticSpec, ProviderAdmission
     })
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors validate_vps_config's scalar admission inputs
 pub fn validate_fly_config(
     api_base: &str,
+    graphql_url: &str,
+    org_slug: &str,
     region: &str,
     size: &str,
     image: &str,
@@ -427,8 +430,8 @@ pub fn validate_fly_config(
 ) -> Result<(), ProviderAdmissionError> {
     admit_fly(FlyInput {
         api_base,
-        graphql_url: "",
-        org_slug: "",
+        graphql_url,
+        org_slug,
         name: None,
         region,
         size,
@@ -645,6 +648,8 @@ pub fn validate_config(cfg: &crate::config::Config) -> Vec<String> {
         let result = match provider.as_str() {
             "fly" => validate_fly_config(
                 &env.provider.api_base,
+                &env.provider.graphql_url,
+                &env.provider.org,
                 &env.provider.region,
                 &env.provider.size,
                 &env.provider.template,
@@ -730,8 +735,28 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
                 ));
             }
         }
+        if !matches!(
+            crate::config::EnvProviderKind::of(&provider),
+            crate::config::EnvProviderKind::Sprites | crate::config::EnvProviderKind::Vercel
+        ) {
+            for (key, value) in [
+                ("job_attempt_deadline_secs", p.job_attempt_deadline_secs),
+                ("job_transfer_budget_secs", p.job_transfer_budget_secs),
+            ] {
+                if value != 0 {
+                    warnings.push(format!(
+                        "env.{env_name}.provider.{key}: {key} applies only to provider = \"sprites\" or \"vercel\"; it is ignored here"
+                    ));
+                }
+            }
+        }
         if provider.is_empty() {
             continue;
+        }
+        if provider == "fly" && !p.api_base.trim().is_empty() && p.graphql_url.trim().is_empty() {
+            warnings.push(format!(
+                "env.{env_name}.provider.graphql_url: api_base is custom but graphql_url is unset, so IP allocation still sends the Fly token to https://api.fly.io/graphql; set graphql_url to the matching endpoint"
+            ));
         }
         if provider == "sprites" {
             if p.model_credentials == crate::config::ModelCredentials::None
@@ -771,8 +796,9 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
 }
 
 /// The refusal for `model_credentials` set on any provider but Vercel/Sprites.
-pub const NON_VERCEL_MODEL_CREDENTIALS: &str = "model_credentials applies only to provider = \"vercel\" or \"sprites\"; \
-     other providers upload agent logins through [sandbox.home] agents";
+pub const NON_VERCEL_MODEL_CREDENTIALS: &str = "model_credentials accepts only \"none\" on providers other than \"vercel\" and \"sprites\"; \
+     \"none\" withholds host model API keys and agent logins, and leaving it unset keeps uploading agent \
+     logins through [sandbox.home] agents";
 
 /// Warn when a configured lifetime ceiling has no scheduled destroy reaper.
 pub fn unenforced_lifetime_warnings(cfg: &crate::config::Config) -> Vec<String> {

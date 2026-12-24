@@ -38,6 +38,7 @@ fn fast() -> DriverConfig {
         poll: Duration::from_millis(1),
         backoff_base: Duration::from_millis(1),
         backoff_max: Duration::from_millis(4),
+        reconcile_timeout: Duration::from_secs(5),
     }
 }
 
@@ -299,6 +300,97 @@ async fn crash_window_is_resolved_by_inventory_after_restart() {
         1,
         "no second remote worker was created"
     );
+}
+
+/// THE-4112: a provider whose inventory hangs neither stalls the recovery pass
+/// nor costs the recorded workers their drivers.
+#[tokio::test]
+async fn reattach_all_bounds_a_slow_inventory_and_still_drives_workers() {
+    let fake = FakeWorkerProvider::new();
+    let first = runtime(&fake);
+    let id = first
+        .spawn("build-host-1", spec(), "wt/slow", "abc", "worker:slow")
+        .await
+        .unwrap();
+    fake.set_inventory_delay(Duration::from_secs(10));
+    let restarted = WorkerRuntime::new(first.ledger().clone(), Arc::new(fake.clone()));
+    let config = DriverConfig {
+        reconcile_timeout: Duration::from_millis(200),
+        ..fast()
+    };
+    let handles = tokio::time::timeout(Duration::from_secs(2), reattach_all(&restarted, config))
+        .await
+        .expect("recovery does not wait for the slow inventory")
+        .unwrap();
+    assert_eq!(
+        handles.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        [&id],
+        "the recorded worker is still driven"
+    );
+    for (_, handle) in handles {
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("driver finishes")
+            .unwrap();
+    }
+    let row = restarted.ledger().get(&id).await.unwrap().unwrap();
+    assert_eq!(row.state, WorkerState::Completed);
+}
+
+/// THE-4112: a recovery deadline that drops reconcile while it acknowledges a
+/// pending cancel never leaves a live row without its cancel intent, and a
+/// reconcile that finishes leaves the row cancelled and its slot released.
+#[tokio::test]
+async fn reconcile_deadline_never_drops_a_pending_cancel_intent() {
+    for micros in (0..4000).step_by(100) {
+        let fake = FakeWorkerProvider::new();
+        let first = runtime(&fake);
+        let id = first
+            .spawn("build-host-1", spec(), "wt/deadline", "abc", "worker:deadline")
+            .await
+            .unwrap();
+        fake.fail_next("cancel", ProviderError::Transient("down".into()));
+        assert!(first.cancel(&id).await.is_err());
+        let restarted = WorkerRuntime::new(first.ledger().clone(), Arc::new(fake.clone()));
+        let finished = tokio::time::timeout(Duration::from_micros(micros), restarted.reconcile())
+            .await
+            .is_ok();
+        let row = restarted.ledger().get(&id).await.unwrap().unwrap();
+        assert!(
+            row.state.is_terminal() || row.cancel_pending,
+            "a live row kept no cancel intent after a {micros}us deadline"
+        );
+        if finished {
+            assert_eq!(row.state, WorkerState::Cancelled);
+            assert!(!row.cancel_pending);
+            assert!(
+                restarted
+                    .ledger()
+                    .slot_holders(None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Whatever the deadline dropped, the recovery drivers finish it.
+        for (_, handle) in reattach_all(&restarted, fast()).await.unwrap() {
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("driver finishes")
+                .unwrap();
+        }
+        let row = restarted.ledger().get(&id).await.unwrap().unwrap();
+        assert_eq!(row.state, WorkerState::Cancelled);
+        assert!(!row.cancel_pending);
+        assert!(
+            restarted
+                .ledger()
+                .slot_holders(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 /// A restart reattaches every non-terminal worker and leaves terminal ones alone.

@@ -6,11 +6,14 @@
 //! confirm what a given terminal gets without launching the compositor.
 
 use anyhow::Result;
+use clap::Subcommand;
+use std::path::PathBuf;
 use thegn_core::capabilities::{Capabilities, IsolationClass};
 use thegn_core::config::{
     Config, EnvProviderKind, FileAccess, IsolationFloor, SandboxBackend, SandboxGitMode,
     SandboxProfile,
 };
+
 use thegn_core::db::Db;
 use thegn_core::hooks::HookEvent;
 use thegn_core::managed_tool::{ManagedTool, Resolution};
@@ -24,6 +27,17 @@ use thegn_core::termcaps::{ColorDepth, TermCaps, TermEnv, UnicodeLevel};
 use thegn_svc::worker::doctor::DoctorRow;
 
 use super::config_health::ConfigHealth;
+
+/// Sub-verbs of `thegn doctor`. `bundle` lives here (not under `thegn debug`).
+#[derive(Subcommand, Clone)]
+pub enum Action {
+    /// Write a redacted debug support bundle (doctor JSON, redacted config,
+    /// bounded log tails, crash reports) as one tar.gz, printing a manifest.
+    Bundle {
+        #[command(flatten)]
+        args: crate::cmd::bundle::BundleArgs,
+    },
+}
 
 fn color_str(d: ColorDepth) -> &'static str {
     match d {
@@ -654,12 +668,20 @@ fn provider_home_line(stage: &str, home: &std::path::Path) -> String {
     )
 }
 
+fn refused_line(reason: &str) -> String {
+    format!("  NOT READY     stage worker: sandbox-refused \u{2014} {reason}")
+}
+
 /// The decision behind the stage-worker readiness row, shared by the text
 /// printer and the `--json` report so both state the same thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StageWorkerStatus {
     NoStages,
     NotInWorktree,
+    /// `[sandbox] on_missing = "fail"` refuses to launch here at all.
+    Refused {
+        reason: String,
+    },
     Readiness {
         readiness: thegn_core::sandbox_worker_ready::WorkerReadiness,
         backend: Backend,
@@ -678,12 +700,20 @@ fn stage_worker_status(cfg: &Config) -> StageWorkerStatus {
     let Some(worktree) = current_worktree_root() else {
         return StageWorkerStatus::NotInWorktree;
     };
+    stage_worker_status_in(cfg, worktree)
+}
+
+fn stage_worker_status_in(cfg: &Config, worktree: std::path::PathBuf) -> StageWorkerStatus {
     let loc = thegn_core::remote::GitLoc::Local(worktree.clone());
     let name = worktree
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("stage-worker");
-    let spec = thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name);
+    // A refusal is reported as itself, not as absent containment.
+    let spec = match thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name) {
+        Ok(spec) => spec,
+        Err(error) => return StageWorkerStatus::Refused { reason: error.0 },
+    };
     let git_common_dir = thegn_core::util::git_out_path(
         &worktree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -734,6 +764,9 @@ fn stage_worker_readiness_report(cfg: &Config) {
         StageWorkerStatus::NotInWorktree => {
             outln!("  worker        (not inside a git worktree; nothing to probe)");
         }
+        StageWorkerStatus::Refused { reason } => {
+            outln!("{}", refused_line(&reason));
+        }
         StageWorkerStatus::Readiness { readiness, backend } => {
             outln!("{}", worker_readiness_line(readiness, backend));
         }
@@ -754,6 +787,7 @@ fn stage_worker_json_from(
     let (state, ready, proven, backend, provider_home) = match status {
         StageWorkerStatus::NoStages => ("no-stages", false, false, None, None),
         StageWorkerStatus::NotInWorktree => ("not-in-worktree", false, false, None, None),
+        StageWorkerStatus::Refused { .. } => ("sandbox-refused", false, true, None, None),
         StageWorkerStatus::Readiness { readiness, backend } => (
             readiness.as_str(),
             *readiness == WorkerReadiness::Ready,
@@ -776,8 +810,13 @@ fn stage_worker_json_from(
             Some(serde_json::json!({ "stage": stage, "path": home.display().to_string() })),
         ),
     };
+    let reason = match status {
+        StageWorkerStatus::Refused { reason } => Some(reason),
+        _ => None,
+    };
     serde_json::json!({
         "state": state,
+        "reason": reason,
         "ready": ready,
         "proven": proven,
         "backend": backend,
@@ -1633,6 +1672,26 @@ fn hostkey_report() {
     }
 }
 
+/// The iroh host-reach dependency row: `dumbpipe` backs `dumbpipe:<ticket>`
+/// hosts and iroh peer share.
+fn dumbpipe_line(path: Option<&str>) -> String {
+    match path {
+        Some(p) => format!("  dumbpipe       {p} (iroh host reach + peer share)"),
+        None => format!(
+            "  NOT READY     dumbpipe not on PATH — `dumbpipe:<ticket>` hosts and iroh peer share will fail; {}",
+            thegn_svc::host::DUMBPIPE_INSTALL_HINT
+        ),
+    }
+}
+
+fn iroh_reach_report() {
+    outln!("Iroh host reach");
+    outln!(
+        "{}",
+        dumbpipe_line(thegn_core::util::which_path("dumbpipe").as_deref())
+    );
+}
+
 /// The `agent sock` wording for one sandbox tier. The socket is reachable only
 /// when BOTH the variable is passed through and its directory (`/run/user`) is
 /// mounted; either half alone is reported as such.
@@ -1799,7 +1858,6 @@ fn remote_control_transport_json(cfg: &Config) -> serde_json::Value {
             "advertised_origin": policy.advertised_origin(policy.bind.port()),
             "http": policy.http_scheme(),
             "websocket": policy.websocket_scheme(),
-            "grpc": policy.grpc_scheme(),
             "scoped_tokens_required": true,
             "unsafe_opt_in": cfg.serve.unsafe_allow_plaintext_non_loopback,
         }),
@@ -1857,10 +1915,9 @@ fn control_surface_report(cfg: &Config) {
         );
     } else {
         outln!(
-            "  advertised    {} · WebSocket {} · gRPC {}",
+            "  advertised    {} · WebSocket {}",
             remote["advertised_origin"].as_str().unwrap_or("unknown"),
             remote["websocket"].as_str().unwrap_or("unknown"),
-            remote["grpc"].as_str().unwrap_or("unknown"),
         );
     }
 }
@@ -2484,6 +2541,7 @@ fn doctor_json_reports_the_instance_identity() {
     )]);
     let report = doctor_json(&Config::default());
     let instance = report["instance"].as_object().expect("instance object");
+    assert!(instance["coherence"].is_string());
     for key in [
         "binary",
         "build",
@@ -2540,6 +2598,33 @@ fn doctor_json_reports_the_instance_identity() {
 
 #[cfg(test)]
 #[test]
+fn stage_worker_reports_an_on_missing_refusal() {
+    // An empty chain never probes, so this does not depend on host runtimes.
+    let cfg = Config {
+        sandbox: thegn_core::config::SandboxConfig {
+            enabled: true,
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: vec![],
+            on_missing: thegn_core::config::OnMissing::Fail,
+            ..thegn_core::config::SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let worktree = tempfile::tempdir().unwrap();
+    let status = stage_worker_status_in(&cfg, worktree.path().to_path_buf());
+    let StageWorkerStatus::Refused { reason } = &status else {
+        panic!("expected a refusal, got {status:?}");
+    };
+    assert!(reason.contains("on_missing = \"fail\""), "{reason}");
+    assert!(refused_line(reason).contains("sandbox-refused"));
+    let json = stage_worker_json_from(&status, &[]);
+    assert_eq!(json["state"], "sandbox-refused");
+    assert_eq!(json["ready"], false);
+    assert_eq!(json["reason"], reason.as_str());
+}
+
+#[cfg(test)]
+#[test]
 fn wayland_note_table() {
     let missing = wayland_note(Some("wayland-0"), Some("/run/user/1000"), &|_| false);
     assert!(missing.is_some());
@@ -2567,7 +2652,7 @@ fn pane_instance_note_table() {
     assert_eq!(
         pane_instance_note(Some("/run/other-thegn.sock"), "/run/thegn.sock").as_deref(),
         Some(
-            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH"
+            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run thegn-dev"
         )
     );
 }
@@ -3352,7 +3437,7 @@ impl WorktreeCleanupReport {
     }
 }
 
-fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
+fn worktree_cleanup_report(cfg: &Config, apply: bool) -> Result<WorktreeCleanupReport> {
     use thegn_core::store::WorkspaceStore as _;
 
     if apply {
@@ -3382,7 +3467,7 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
                 dropped: Vec::new(),
             });
         };
-        let candidates = stale_worktree_rows(&db)?;
+        let candidates = stale_worktree_rows(&db, cfg)?;
         let candidate_names: Vec<String> =
             candidates.iter().map(|row| row.worktree.clone()).collect();
         let mut dropped = Vec::new();
@@ -3400,7 +3485,7 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     }
 
     match doctor_db() {
-        DoctorDb::Ready(db) => match stale_worktree_rows(&db) {
+        DoctorDb::Ready(db) => match stale_worktree_rows(&db, cfg) {
             Ok(rows) => Ok(WorktreeCleanupReport {
                 mode: "dry-run",
                 state_db: "ok".into(),
@@ -3423,19 +3508,23 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     }
 }
 
-fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> {
-    stale_worktree_rows_with(db, &mut |path| cleanup_path_identity(path))
+fn stale_worktree_rows(db: &Db, cfg: &Config) -> Result<Vec<thegn_core::models::WorktreeRow>> {
+    stale_worktree_rows_with(db, cfg, &mut |path| cleanup_path_identity(path))
 }
 
-/// `stale_worktree_rows` with the path-identity resolver injected. Every
-/// identity is a `canonicalize` walk (several syscalls), so positive identity
-/// results are cached across rows. Negative ownership or Git-listing evidence
-/// is revalidated against current identities before a row is classified stale,
+/// `stale_worktree_rows` with the path-identity resolver injected. A row is
+/// never stale while its checkout directory exists: Git membership, not path
+/// prefix, is the evidence. Remote classification uses the caller's effective
+/// config, including each repo's ambient env. Every identity is a
+/// `canonicalize` walk (several syscalls), so identities are resolved only
+/// when needed, and negative registration or Git-listing evidence is
+/// revalidated against current identities before a row is classified stale,
 /// because a symlink retargeted mid-scan can change a path's identity between
 /// rows. Git-listed paths themselves are kept verbatim, so an exact listing
 /// match never depends on a cached identity.
 fn stale_worktree_rows_with(
     db: &Db,
+    cfg: &Config,
     identity: &mut dyn FnMut(&str) -> std::path::PathBuf,
 ) -> Result<Vec<thegn_core::models::WorktreeRow>> {
     use thegn_core::store::WorkspaceStore as _;
@@ -3445,22 +3534,18 @@ fn stale_worktree_rows_with(
         .into_iter()
         .map(|workspace| workspace.repo_path)
         .collect();
-    let workspaces: std::collections::HashSet<std::path::PathBuf> =
-        workspace_paths.iter().map(|path| identity(path)).collect();
+    let mut workspaces: Option<std::collections::HashSet<std::path::PathBuf>> = None;
     let rows = db.worktrees()?;
     let mut git_lists: std::collections::HashMap<String, Option<Vec<String>>> =
         std::collections::HashMap::new();
-    let mut registered_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stale = Vec::new();
 
     let mut ambient_cache = std::collections::HashMap::new();
-    let config = thegn_core::config::Config::default();
-    let owned_root = identity(&config.worktrees_dir);
     for row in rows {
         // Remote worktree paths are meaningful only on their remote host.
         if crate::hydrate::row_is_remote_effective(
             db,
-            &config,
+            cfg,
             &row.location,
             row.env_name.as_deref(),
             &row.repo_root,
@@ -3469,38 +3554,6 @@ fn stale_worktree_rows_with(
             continue;
         }
         let legacy_local = row.location == "local";
-        let repo_registered = if row.repo_root.is_empty() {
-            false
-        } else if registered_roots.contains(&row.repo_root) {
-            true
-        } else {
-            let repo_identity = identity(&row.repo_root);
-            let mut registered = workspaces.contains(&repo_identity);
-            if !registered {
-                // Cached workspace identities may predate a symlink change:
-                // revalidate negative membership before trusting it.
-                for workspace in &workspace_paths {
-                    if identity(workspace) == repo_identity {
-                        registered = true;
-                        break;
-                    }
-                }
-            }
-            if registered {
-                registered_roots.insert(row.repo_root.clone());
-            }
-            registered
-        };
-        let path = identity(&row.worktree);
-        let mut owned = path.starts_with(&owned_root);
-        if !repo_registered && !owned {
-            // Revalidate negative ownership against the current worktrees dir.
-            owned = path.starts_with(identity(&config.worktrees_dir));
-        }
-        if !repo_registered && !owned {
-            stale.push(row);
-            continue;
-        }
         let checkout_missing = match std::fs::metadata(&row.worktree) {
             Ok(metadata) => !metadata.is_dir(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -3511,26 +3564,46 @@ fn stale_worktree_rows_with(
         }
         if row.repo_root.is_empty() || legacy_local {
             stale.push(row);
-        } else {
-            if !git_lists.contains_key(&row.repo_root) {
-                let listed = local_git_worktrees(std::path::Path::new(&row.repo_root)).ok();
-                git_lists.insert(row.repo_root.clone(), listed);
-            }
-            if let Some(Some(listed)) = git_lists.get(&row.repo_root) {
+            continue;
+        }
+        if !git_lists.contains_key(&row.repo_root) {
+            let listed = local_git_worktrees(std::path::Path::new(&row.repo_root)).ok();
+            git_lists.insert(row.repo_root.clone(), listed);
+        }
+        match git_lists.get(&row.repo_root) {
+            Some(Some(listed)) => {
                 // An exact Git-listed path is positive evidence even if the
                 // path's identity changed since the listing was captured.
                 let mut present = listed.iter().any(|worktree| worktree == &row.worktree);
                 if !present {
                     // Revalidate negative membership against current identities
                     // before classifying the checkout as omitted by Git.
-                    for worktree in listed {
-                        if identity(worktree) == path {
-                            present = true;
-                            break;
-                        }
-                    }
+                    let path = identity(&row.worktree);
+                    present = listed.iter().any(|worktree| identity(worktree) == path);
                 }
                 if !present {
+                    stale.push(row);
+                }
+            }
+            _ => {
+                // Listing failed. Only an unregistered repo that is confirmed
+                // gone is stale; a registered repo may sit on an unmounted disk.
+                let gone = matches!(
+                    std::fs::metadata(&row.repo_root),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                if !gone {
+                    continue;
+                }
+                let known = workspaces.get_or_insert_with(|| {
+                    workspace_paths.iter().map(|path| identity(path)).collect()
+                });
+                let repo_identity = identity(&row.repo_root);
+                let registered = known.contains(&repo_identity)
+                    || workspace_paths
+                        .iter()
+                        .any(|workspace| identity(workspace) == repo_identity);
+                if !registered {
                     stale.push(row);
                 }
             }
@@ -3583,6 +3656,7 @@ fn cleanup_path_identity(path: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod worktree_cleanup_tests {
     use super::stale_worktree_rows;
+    use thegn_core::config::{Config, EnvConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore as _;
 
     #[test]
@@ -3593,7 +3667,7 @@ mod worktree_cleanup_tests {
         db.put_worktree("legacy/tab", "", missing.to_str().unwrap(), "", None, None)
             .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(
             stale
@@ -3605,7 +3679,7 @@ mod worktree_cleanup_tests {
     }
 
     #[test]
-    fn cleanup_drops_rows_owned_by_a_repo_outside_this_instance() {
+    fn cleanup_keeps_an_existing_checkout_of_a_foreign_repo() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
@@ -3620,10 +3694,127 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
+
+        assert!(stale.is_empty(), "a live checkout is never stale");
+    }
+
+    #[test]
+    fn cleanup_keeps_an_existing_checkout_under_a_custom_worktrees_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("custom-wt");
+        let checkout = custom.join("tab");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let cfg = Config {
+            worktrees_dir: custom.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree(
+            "other/tab",
+            "/other/instance/repo",
+            checkout.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &cfg).unwrap();
+
+        assert!(stale.is_empty());
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs a bounded git init outside the event loop"
+    )]
+    #[test]
+    fn cleanup_skips_a_row_whose_repo_ambient_env_is_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = thegn_core::util::git_cmd(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "initialize repository fixture");
+        let repo_path = repo.to_string_lossy().into_owned();
+        let missing = dir.path().join("remote-only");
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.set_workspace_env(&repo_path, "ageless").unwrap();
+        db.put_worktree(
+            "repo/remote",
+            &repo_path,
+            missing.to_str().unwrap(),
+            "remote",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "ageless".into(),
+            EnvConfig {
+                placement: PlacementMode::Ssh,
+                ..Default::default()
+            },
+        );
+
+        assert!(stale_worktree_rows(&db, &cfg).unwrap().is_empty());
+        // Control: the default config sees the row as local and missing.
+        assert_eq!(
+            stale_worktree_rows(&db, &Config::default()).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn cleanup_drops_a_missing_checkout_of_an_unregistered_missing_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone_repo = dir.path().join("gone-repo");
+        let missing = dir.path().join("gone-checkout");
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree(
+            "gone/tab",
+            gone_repo.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].worktree, checkout.to_string_lossy().into_owned());
+        assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
+    }
+
+    #[test]
+    fn cleanup_keeps_a_missing_checkout_of_a_registered_missing_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone_repo = dir.path().join("gone-repo");
+        let gone_repo_path = gone_repo.to_string_lossy().into_owned();
+        let missing = dir.path().join("gone-checkout");
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&gone_repo_path, "gone", "gone").unwrap();
+        db.put_worktree(
+            "gone/tab",
+            &gone_repo_path,
+            missing.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
+
+        assert!(stale.is_empty(), "unmounted-disk fail-safe");
     }
 
     #[expect(
@@ -3655,7 +3846,7 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
@@ -3699,64 +3890,18 @@ mod worktree_cleanup_tests {
         }
 
         let mut calls = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
+        let stale = super::stale_worktree_rows_with(&db, &Config::default(), &mut |path| {
             calls += 1;
             super::cleanup_path_identity(path)
         })
         .unwrap();
 
         assert_eq!(stale.len(), ROWS, "every missing unlisted row is stale");
-        // Scan-wide: workspace, worktrees dir and shared repo root. Per row:
-        // its own path, plus the single listed worktree revalidated because
-        // the row is a stale candidate. The old scan made 5 per row.
+        // Per row: its own path, plus the single listed worktree revalidated
+        // because the row is a stale candidate. The old scan made 5 per row.
         assert!(
             calls <= ROWS * 2 + 3,
             "path identity resolved {calls} times for {ROWS} rows"
-        );
-    }
-
-    /// A symlink retargeted between rows must not make a live managed
-    /// checkout look unowned and stale.
-    #[test]
-    fn cleanup_revalidates_owned_root_identity_between_rows() {
-        let config = thegn_core::config::Config::default();
-        let worktrees_dir = config.worktrees_dir.clone();
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout");
-        std::fs::create_dir_all(&checkout).unwrap();
-        let checkout_arg = checkout.to_string_lossy().into_owned();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        db.put_worktree(
-            "foreign/tab",
-            "/other/instance/repo",
-            &checkout_arg,
-            "branch",
-            None,
-            None,
-        )
-        .unwrap();
-
-        let mut root_lookups = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
-            if path == worktrees_dir.as_str() {
-                root_lookups += 1;
-                std::path::PathBuf::from(if root_lookups == 1 {
-                    "/disk-a/worktrees"
-                } else {
-                    "/disk-b/worktrees"
-                })
-            } else if path == checkout_arg.as_str() {
-                std::path::PathBuf::from("/disk-b/worktrees/checkout")
-            } else {
-                super::cleanup_path_identity(path)
-            }
-        })
-        .unwrap();
-
-        assert!(stale.is_empty(), "live checkout under new root is owned");
-        assert!(
-            root_lookups >= 2,
-            "negative ownership must be revalidated against the current root"
         );
     }
 
@@ -3816,7 +3961,7 @@ mod worktree_cleanup_tests {
             .into_owned();
 
         let mut listed_lookups = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
+        let stale = super::stale_worktree_rows_with(&db, &Config::default(), &mut |path| {
             if path == linked_arg.as_str() {
                 listed_lookups += 1;
                 std::path::PathBuf::from(if listed_lookups == 1 {
@@ -3881,7 +4026,7 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert!(
             stale.is_empty(),
@@ -4104,7 +4249,7 @@ fn pane_instance_note(pane_socket: Option<&str>, own_socket: &str) -> Option<Str
         return None;
     }
     Some(format!(
-        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH",
+        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run thegn-dev",
         clean_instance_value(pane_socket),
         clean_instance_value(own_socket),
     ))
@@ -4242,6 +4387,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
 /// Human `doctor` block for `instance_info`.
 fn instance_report(cfg: &Config) {
     let info = instance_info(cfg);
+    let coherence = instance_coherence_status();
     outln!("Instance");
     outln!("  binary        {}", info.binary);
     outln!("  build         {}", info.build);
@@ -4251,6 +4397,8 @@ fn instance_report(cfg: &Config) {
     outln!("  channel       {}", info.channel);
     outln!("  daemon socket {}", info.daemon_socket);
     outln!("  runtime dir   {}", info.runtime_dir);
+    outln!("Instance coherence");
+    outln!("  {}", coherence);
     match info.controller_id {
         Some(id) => outln!("  controller id  {id}… (sandboxes this instance created carry it)"),
         None => outln!("  controller id  (none yet)"),
@@ -4289,7 +4437,12 @@ fn instance_json(cfg: &Config) -> serde_json::Value {
             .collect::<Vec<_>>(),
         "shared": INSTANCE_SHARED,
         "notes": info.notes,
+        "coherence": instance_coherence_status(),
     })
+}
+
+fn instance_coherence_status() -> String {
+    crate::instance_coherence_status()
 }
 
 /// Report thegn's own identity: version, channel, build, OS, the daemon's
@@ -4578,6 +4731,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
         "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
+        "dumbpipe": thegn_core::util::which_path("dumbpipe"),
         "builders": builder_status_json(cfg, &ssh_persistence),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
@@ -4887,16 +5041,9 @@ fn model_proxy_report(cfg: &Config) {
         "  tgproxy       {}",
         crate::model_proxy_daemon::tgproxy_report()
     );
-    let loopback = mp.listen_is_loopback();
-    outln!(
-        "  listen        {}{}",
-        mp.listen,
-        if loopback {
-            ""
-        } else {
-            "  WARNING: non-loopback exposes metered spend"
-        }
-    );
+    for line in model_proxy_listen_lines(mp) {
+        outln!("{line}");
+    }
     match crate::model_proxy_daemon::probe_up(mp) {
         Ok(reachable) => outln!("  reachable     {}", yn(reachable)),
         Err(error) => outln!("  reachability error: {error:#}"),
@@ -4942,6 +5089,23 @@ fn model_proxy_report(cfg: &Config) {
     for w in mp.warnings() {
         outln!("  ! {w}");
     }
+}
+
+/// The `listen` line, plus either the validation error that keeps the proxy from
+/// starting or the advisory for a deliberately exposed listener.
+fn model_proxy_listen_lines(mp: &thegn_core::config_model_proxy::ModelProxyConfig) -> Vec<String> {
+    if let Some(error) = mp.listen_error() {
+        return vec![
+            format!("  listen        {}", mp.listen),
+            format!("  ERROR: {error}"),
+        ];
+    }
+    let warning = if mp.listen_is_loopback() {
+        ""
+    } else {
+        "  WARNING: non-loopback exposes metered spend"
+    };
+    vec![format!("  listen        {}{warning}", mp.listen)]
 }
 
 /// Describes a provider `api_key` SecretRef's resolvability without ever
@@ -4998,6 +5162,7 @@ fn model_proxy_json(cfg: &Config) -> serde_json::Value {
         "tgproxy_skipped": tgproxy_skipped,
         "listen": mp.listen,
         "loopback": mp.listen_is_loopback(),
+        "listen_error": mp.listen_error(),
         "reachable": probe.as_ref().ok().copied(),
         "reachability_error": probe.err().map(|error| format!("{error:#}")),
         "routing": mp.routing.as_str(),
@@ -5082,6 +5247,91 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
     clippy::too_many_arguments,
     reason = "the doctor CLI entry mirrors its flags; one caller"
 )]
+pub fn run_cli(
+    cfg: &Config,
+    json: bool,
+    strict: bool,
+    fix: bool,
+    fix_terminal: bool,
+    full: bool,
+    action: Option<Action>,
+    config_path: PathBuf,
+    repo_context: Option<PathBuf>,
+    cli_overrides: &[String],
+) -> Result<()> {
+    validate_cli_options(fix, fix_terminal, json, action.is_some())?;
+    match action {
+        Some(Action::Bundle { args }) => {
+            crate::cmd::bundle::run(cfg, args, config_path, repo_context)
+        }
+        None => run(
+            cfg,
+            json,
+            strict,
+            fix,
+            fix_terminal,
+            full,
+            config_path,
+            repo_context,
+            cli_overrides,
+        ),
+    }
+}
+
+fn validate_cli_options(
+    fix: bool,
+    fix_terminal: bool,
+    json: bool,
+    has_action: bool,
+) -> Result<()> {
+    if (fix || fix_terminal) && has_action {
+        anyhow::bail!("doctor fix options cannot be combined with a subcommand");
+    }
+    if fix && fix_terminal {
+        anyhow::bail!("--fix and --fix-terminal cannot be combined");
+    }
+    if fix_terminal && json {
+        anyhow::bail!("--fix-terminal cannot be combined with --json");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod run_cli_tests {
+    use super::validate_cli_options;
+
+    #[test]
+    fn fix_options_with_a_subcommand_are_refused() {
+        let error = validate_cli_options(true, false, false, true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "doctor fix options cannot be combined with a subcommand"
+        );
+    }
+
+    #[test]
+    fn fix_and_fix_terminal_are_refused_together() {
+        let error = validate_cli_options(true, true, false, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--fix and --fix-terminal cannot be combined"
+        );
+    }
+
+    #[test]
+    fn fix_terminal_with_json_is_refused() {
+        let error = validate_cli_options(false, true, true, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--fix-terminal cannot be combined with --json"
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the doctor report entry mirrors its flags; one caller"
+)]
 pub fn run(
     cfg: &Config,
     json: bool,
@@ -5093,7 +5343,7 @@ pub fn run(
     repo_context: Option<std::path::PathBuf>,
     cli_overrides: &[String],
 ) -> Result<()> {
-    let worktree_cleanup = worktree_cleanup_report(fix)?;
+    let worktree_cleanup = worktree_cleanup_report(cfg, fix)?;
     // `thegn doctor` may refresh the same daily cache; the request is bounded
     // and failures are intentionally silent. Pass the resolved switch into the
     // request function too, so no caller can accidentally bypass the opt-out.
@@ -5337,6 +5587,9 @@ pub fn run(
 
     outln!("");
     hostkey_report();
+
+    outln!("");
+    iroh_reach_report();
 
     outln!("");
     exposure_report(cfg);
@@ -6419,8 +6672,8 @@ fn master_status(placement: &thegn_core::placement::Placement) -> String {
     let thegn_core::placement::Placement::Ssh(p) = placement else {
         return String::new();
     };
-    let sock = match thegn_core::remote::control_mux(&p.host, p.port) {
-        thegn_core::remote::ControlMux::Auto { concrete, .. } => concrete,
+    let sock = match thegn_core::remote::control_mux(&p.mux_key()) {
+        thegn_core::remote::ControlMux::Auto { path } => path,
         thegn_core::remote::ControlMux::Off(reason) => {
             return format!("  (multiplexing off: {})", reason.as_str());
         }
@@ -10303,6 +10556,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dumbpipe_line_reports_path_or_install_hint() {
+        let found = dumbpipe_line(Some("/x/dumbpipe"));
+        assert!(found.contains("/x/dumbpipe"), "{found}");
+        assert!(!found.contains("NOT READY"), "{found}");
+
+        let missing = dumbpipe_line(None);
+        assert!(missing.contains("NOT READY"), "{missing}");
+        assert!(missing.contains("dumbpipe:<ticket>"), "{missing}");
+        assert!(missing.contains("cargo install dumbpipe"), "{missing}");
+    }
+
+    #[test]
     fn log_stale_compares_log_mtime_with_live_writer_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thegn.log");
@@ -11628,6 +11893,37 @@ mod tests {
     }
 
     #[test]
+    fn model_proxy_doctor_separates_a_refused_listen_from_an_opted_in_one() {
+        let mut cfg = Config {
+            model_proxy: thegn_core::config_model_proxy::ModelProxyConfig {
+                enabled: true,
+                listen: "0.0.0.0:47997".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let value = model_proxy_json(&cfg);
+        assert!(
+            value["listen_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("allow_non_loopback"))
+        );
+        assert_eq!(value["warnings"], serde_json::json!([]));
+        let text = model_proxy_listen_lines(&cfg.model_proxy).join("\n");
+        assert!(text.contains("ERROR:"), "{text}");
+        assert!(!text.contains("WARNING"), "{text}");
+
+        cfg.model_proxy.allow_non_loopback = true;
+        let value = model_proxy_json(&cfg);
+        assert!(value["listen_error"].is_null());
+        assert_eq!(value["warnings"].as_array().map(Vec::len), Some(1));
+        let text = model_proxy_listen_lines(&cfg.model_proxy).join("\n");
+        assert!(text.contains("WARNING"), "{text}");
+        assert!(!text.contains("ERROR:"), "{text}");
+    }
+
+    #[test]
     fn medium_word_maps_each_network_medium() {
         assert_eq!(medium_word(thegn_metrics::NetMedium::Ethernet), "ethernet");
         assert_eq!(medium_word(thegn_metrics::NetMedium::Wifi), "wifi");
@@ -11917,7 +12213,6 @@ mod tests {
         assert_eq!(safe["status"], "safe-loopback");
         assert_eq!(safe["http"], "http");
         assert_eq!(safe["websocket"], "ws");
-        assert_eq!(safe["grpc"], "grpc");
 
         let mut secure_cfg = Config::default();
         secure_cfg.serve.topology = thegn_core::config::ServeTopology::TlsTerminated;
@@ -11926,7 +12221,6 @@ mod tests {
         assert_eq!(secure["status"], "tls-terminated");
         assert_eq!(secure["http"], "https");
         assert_eq!(secure["websocket"], "wss");
-        assert_eq!(secure["grpc"], "grpcs");
 
         secure_cfg.serve.advertise_host.clear();
         let incomplete = remote_control_transport_json(&secure_cfg);
@@ -14554,10 +14848,21 @@ args = ["--verbose"]
     }
 
     #[test]
-    fn default_usage_gauge_is_disabled_without_network_consent() {
+    fn default_usage_gauge_is_local_only_without_network_consent() {
         let cfg = Config::default();
         assert_eq!(
             usage_gauge_json(&cfg),
+            serde_json::json!({
+                "enabled": true,
+                "opted_in": false,
+                "allow_network": false,
+                "readiness": "local_only",
+            })
+        );
+        let mut disabled = Config::default();
+        disabled.usage.enabled = false;
+        assert_eq!(
+            usage_gauge_json(&disabled),
             serde_json::json!({
                 "enabled": false,
                 "opted_in": false,

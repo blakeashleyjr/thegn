@@ -1264,12 +1264,14 @@ pub(crate) fn destroy_one_with_loss(
         delete_branch,
         mode,
         discard_sandbox,
+        mode == HookExecutionMode::Force,
         false,
         db,
     )
 }
 
-/// `wt rm` alone opts into discarding a failed provider file-sync pull.
+/// `wt rm` opts into discarding a failed provider file-sync pull and, separately,
+/// local checkout changes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn destroy_one_with_file_sync_discard(
     cfg: &Config,
@@ -1281,6 +1283,7 @@ pub(crate) fn destroy_one_with_file_sync_discard(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_local_changes: bool,
     db: Option<&Db>,
 ) -> (bool, String) {
     destroy_one_with_loss_policy(
@@ -1293,6 +1296,7 @@ pub(crate) fn destroy_one_with_file_sync_discard(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_local_changes,
         discard_sandbox,
         db,
     )
@@ -1309,6 +1313,7 @@ fn destroy_one_with_loss_policy(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_local_changes: bool,
     discard_file_sync: bool,
     db: Option<&Db>,
 ) -> (bool, String) {
@@ -1322,6 +1327,7 @@ fn destroy_one_with_loss_policy(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_local_changes,
         discard_file_sync,
         db,
         &|| Ok(()),
@@ -1357,6 +1363,7 @@ pub(crate) fn destroy_one_checked(
         delete_branch,
         mode,
         accept_loss(mode),
+        mode == HookExecutionMode::Force,
         false,
         db,
         guard,
@@ -1376,6 +1383,7 @@ fn destroy_one_checked_with_loss(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_local_changes: bool,
     discard_file_sync: bool,
     db: Option<&Db>,
     guard: &dyn Fn() -> Result<(), String>,
@@ -1414,6 +1422,16 @@ fn destroy_one_checked_with_loss(
         Err(error) => return (false, error),
     };
     let is_remote = location.is_remote();
+    if let Err(error) = local_changes_refusal(
+        worktree,
+        &location,
+        mode,
+        keep_files,
+        discard_local_changes,
+        remove.is_some(),
+    ) {
+        return (false, error);
+    }
     if let Err(error) = guard() {
         return (false, error);
     }
@@ -1523,7 +1541,7 @@ fn destroy_one_checked_with_loss(
             worktree,
             if delete_branch { branch } else { "" },
             delete_branch,
-            mode == HookExecutionMode::Force,
+            discard_local_changes,
         ) {
             Ok(()) => {
                 if let Err(error) = thegn_core::worktree::purge_worktree_files(&location) {
@@ -1624,6 +1642,40 @@ impl ProviderSyncResult {
 
 fn accept_loss(mode: HookExecutionMode) -> bool {
     mode == HookExecutionMode::Force
+}
+
+/// Refuse local edits before ending the session or tearing down runtime state.
+fn local_changes_refusal(
+    worktree: &Path,
+    location: &thegn_core::remote::GitLoc,
+    mode: HookExecutionMode,
+    keep_files: bool,
+    discard_local_changes: bool,
+    custom_remove: bool,
+) -> Result<(), String> {
+    if accept_loss(mode) || keep_files || discard_local_changes || custom_remove {
+        return Ok(());
+    }
+    let thegn_core::remote::GitLoc::Local(_) = location else {
+        return Ok(());
+    };
+    // Without a checkout marker, git status could discover an enclosing repo.
+    if !worktree.join(".git").is_file() {
+        return Ok(());
+    }
+    let status = crate::cmd::wt_prune::read_status(location).map_err(|error| {
+        format!(
+            "could not read the status of {} ({error:#}); nothing was closed",
+            worktree.display()
+        )
+    })?;
+    match thegn_core::wt_prune::status_dirty_path(&status, false) {
+        None => Ok(()),
+        Some(path) => Err(format!(
+            "{} has uncommitted changes ({path}); commit or stash first. Nothing was closed",
+            worktree.display()
+        )),
+    }
 }
 
 /// THE-2477: bring a bound sandbox's commits home before it is destroyed
@@ -3457,6 +3509,7 @@ mod tests {
             HookExecutionMode::User,
             false,
             false,
+            false,
             Some(&db),
             &|| Ok(()),
             None,
@@ -4450,6 +4503,120 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         false
+    }
+
+    #[test]
+    fn explicit_rm_refuses_a_dirty_local_worktree_before_ending_its_session() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        let dirty = worktree.join("notes.txt");
+        std::fs::write(&dirty, "keep this file\n").unwrap();
+        let session_marker = base.path().join("session-end-ran");
+        let pre_destroy_marker = base.path().join("pre-destroy-ran");
+        let hook = |marker: &Path| {
+            thegn_core::hooks::HookEntry::Spec(thegn_core::hooks::HookEntrySpec {
+                command: format!("printf x > {}", marker.display()),
+                wait: Some(true),
+                timeout_secs: Some(10),
+                on_failure: Some(thegn_core::hooks::HookFailure::Warn),
+            })
+        };
+        let mut cfg = Config::default();
+        cfg.hooks.session_end = vec![hook(&session_marker)];
+        cfg.hooks.pre_destroy = vec![hook(&pre_destroy_marker)];
+        session_runtime()
+            .lock()
+            .expect("session runtime mutex poisoned")
+            .latches
+            .insert(session_key(&worktree));
+        register_pane_stops(&worktree, vec![PaneStop::Group(sleep.id())]);
+
+        let (success, message) = destroy_one_with_file_sync_discard(
+            &cfg,
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            false,
+            false,
+            HookExecutionMode::User,
+            false,
+            false,
+            None,
+        );
+
+        assert!(!success, "dirty removal must be refused");
+        assert!(message.contains("uncommitted changes"), "{message}");
+        assert!(message.contains("notes.txt"), "{message}");
+        assert!(!session_marker.exists() && !pre_destroy_marker.exists());
+        assert!(worktree.exists() && dirty.exists());
+        assert!(sleep.try_wait().unwrap().is_none());
+        assert!(thegn_core::worktree::branch_exists(&root, "feature"));
+        let _ = sleep.kill(); // best-effort: test cleanup
+        #[expect(clippy::disallowed_methods)]
+        let _ = sleep.wait(); // best-effort: reap the killed sleep
+    }
+
+    #[test]
+    fn forced_rm_still_discards_a_dirty_local_worktree() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        std::fs::write(worktree.join("notes.txt"), "discard this file\n").unwrap();
+        register_pane_stops(&worktree, vec![PaneStop::Group(sleep.id())]);
+
+        let (success, message) = destroy_one(
+            &Config::default(),
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            false,
+            false,
+            HookExecutionMode::Force,
+            None,
+        );
+
+        assert!(success, "forced destroy failed: {message}");
+        assert!(!worktree.exists());
+        assert!(thegn_core::worktree::branch_exists(&root, "feature"));
+        #[expect(clippy::disallowed_methods)]
+        let _ = sleep.wait(); // reap the process stopped during forced removal
+    }
+
+    #[test]
+    fn explicit_rm_of_a_clean_worktree_is_unchanged() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        register_pane_stops(&worktree, vec![PaneStop::Group(sleep.id())]);
+
+        let (success, message) = destroy_one(
+            &Config::default(),
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            false,
+            false,
+            HookExecutionMode::User,
+            None,
+        );
+
+        assert!(success, "clean destroy failed: {message}");
+        assert!(!worktree.exists());
+        assert!(thegn_core::worktree::branch_exists(&root, "feature"));
+        assert!(exited_within(&mut sleep, std::time::Duration::from_secs(5)));
     }
 
     #[test]
