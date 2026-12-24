@@ -13896,6 +13896,16 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
             .any(|feature| feature == "idempotency.v1")
     );
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
+    // The caps are advertised on the wire, and are the ones enforced.
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["limits"]["paste_bytes"], super::MAX_PASTE_BYTES);
+    assert_eq!(json["limits"]["feed_streams_per_pairing"], 4);
+    assert_eq!(json["limits"]["attach_streams_per_pairing"], 16);
+    assert_eq!(json["limits"]["request_body_bytes"], 2 * 1024 * 1024);
+    assert_eq!(json["limits"]["ws_tickets_per_pairing"], 16);
+    assert_eq!(json["limits"]["idempotency_ttl_secs"], 24 * 60 * 60);
+    assert_eq!(json["limits"]["input_idempotency_ttl_secs"], 600);
+    assert_eq!(*unary.limits, super::http::shipped_limits());
 
     // Identical to what the event stream greets with.
     let (base, server) = base_server(&r).await;
