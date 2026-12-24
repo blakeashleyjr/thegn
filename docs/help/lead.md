@@ -43,7 +43,10 @@ agents chapter (`l`) open the same flow.
    Network isolation does not require a separately installed networking tool.
 4. **Config.** A preview shows the exact `[lead]` (including `preview = true`)
    and `[daemon] enabled = true` lines; confirming writes them to your config
-   file, keeping the rest of it.
+   file, keeping the rest of it. The step is skipped when your effective config
+   (every layer, not just that file) already says so. A read-only or linked
+   `config.toml`, such as one home-manager generates, is never edited: see
+   "Nix and other generated configs".
 5. **Daemon.** The daemon must restart to carry the Lead's control listener.
    The flow counts the daemon's live sessions and confirms first, saying how
    many would end (terminals, agent runs and Lead tabs it hosts). If an
@@ -52,13 +55,19 @@ agents chapter (`l`) open the same flow.
    `thegn daemon stop` off the UI loop, waits for it to finish, then reopens
    the Lead so its attach starts the daemon with the listener.
 6. **Login.** Opens a tab running `thegn lead login` (see "Log in"), so it keeps
-   every isolation guarantee of that verb. Type `/login` there, exit, then press
-   `Alt i` again.
+   every isolation guarantee of that verb. Type `/login` there, then exit. When
+   the tab closes, setup checks the login and shows the next step by itself; if
+   no login was saved it says so and offers the tab again.
 7. **Ready.** A summary of the checks, a row that runs the Lead checks in the
    background and shows the result right here, one row per MCP server in `[lead] mcp_profile` (each opens `thegn
 lead login --mcp <server>` in a tab), and **open the Lead**.
 
-Pressing `Alt i` again at any point resumes from what is on disk. The final
+Pressing `Alt i` again at any point resumes from what is true now. A ready Lead
+opens at once from facts gathered in the background; otherwise the status line
+says "checking the Lead…" while thegn probes again. The listener counts as up
+only when the running daemon itself reports that listener and it answers; a
+stale address file, or another service answering at that address, does not
+count (`thegn doctor` uses the same check). The final
 screen also has a **disable** row that removes the `[lead]` section after a
 confirm; `[daemon] enabled` and the saved login are left alone.
 
@@ -70,6 +79,24 @@ the daemon after adding it: the Lead needs the daemon and its own control
 listener. `[lead] account` is refused for now, and only claude is supported as
 the Lead's agent. Without `[lead]` there is no Lead section in the sidebar and
 `Alt i` opens the setup flow.
+
+### Nix and other generated configs
+
+When `config.toml` is a link or read-only, the config step shows the exact TOML
+to add instead of offering a write. Add it where the file is generated, apply
+it (for example `home-manager switch`), then choose **check again**. The disable
+row cannot edit such a file either: remove `[lead]` at its source.
+
+thegn never loads a `config.toml` that is itself a link, a home-manager one
+included: startup and reload refuse it, and setup shows that refusal instead of
+guessing. Install the generated file as a regular file (a copy, not a link), or
+start thegn with `--config` pointing at one. Setup reads the same admitted
+config the running thegn uses, re-reads it on **check again**, and passes your
+`--config` and `--set` values on to the login and daemon-stop it runs.
+
+thegn's own home-manager module has no `[lead]` option yet. Set
+`programs.thegn.manageConfig = false` and provide the file yourself, for example
+with `xdg.configFile."thegn/config.toml".source`.
 
 ## First run, by hand
 
@@ -117,7 +144,8 @@ open until that evidence is recorded.
 `thegn lead login` runs the Lead agent's own login in your terminal, on the
 host network, from a fresh temporary directory. It copies the credentials
 file into the Lead's private home and seeds `.claude.json` only when that file
-is absent there. `thegn lead login --mcp
+is absent there. On macOS, where Claude Code saves its login to the keychain,
+the login is moved from there into that file. `thegn lead login --mcp
 <server>` does the same for one of the Lead's MCP servers (it must be listed in
 `[lead] mcp_profile`), using temporary package caches and copying back only
 token files. The Lead cannot influence either login. The verb is refused

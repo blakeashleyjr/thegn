@@ -9,6 +9,16 @@
 //! control-addr.json` (owner-only), where `lead::mcp::prepare` reads it when it
 //! mints the Lead's scoped token.
 
+/// The address this daemon's Lead listener is bound to and published. The
+/// daemon reports it on its scope route, so a client asks the verified daemon
+/// which endpoint is its Lead listener instead of trusting the address file.
+static BOUND: std::sync::Mutex<Option<std::net::SocketAddr>> = std::sync::Mutex::new(None);
+
+/// The bound Lead listener address, once [`spawn`] published it.
+pub(crate) fn bound_addr() -> Option<std::net::SocketAddr> {
+    *BOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The idle-invariant guard: the listener exists only with `[lead]` configured.
 fn should_spawn(cfg: &thegn_core::config::Config) -> bool {
     cfg.lead.is_some()
@@ -73,6 +83,7 @@ pub(crate) fn spawn(
         tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Lead listener: publish address failed");
         return;
     }
+    *BOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
     let app = thegn_svc::control::http::router(state);
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
