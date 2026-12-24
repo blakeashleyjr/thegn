@@ -581,6 +581,38 @@ pub fn monotonic_ms() -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+/// Milliseconds on a clock that keeps counting while the machine is suspended,
+/// for input freshness. Never compare it with [`monotonic_ms`].
+pub fn input_clock_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(frozen) = super::test_clock::now() {
+        return frozen.saturating_add(super::test_clock::suspended());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: `clock_gettime` only writes the timespec we own; a bad clock id
+        // returns -1, which we handle.
+        let result = unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let clock = libc::CLOCK_BOOTTIME;
+            #[cfg(target_vendor = "apple")]
+            // Darwin CLOCK_MONOTONIC counts suspend time; CLOCK_UPTIME_RAW (used by Instant) does not.
+            let clock = libc::CLOCK_MONOTONIC;
+            libc::clock_gettime(clock, ts.as_mut_ptr())
+        };
+        if result == 0 {
+            // SAFETY: successful `clock_gettime` initialized `ts`.
+            let ts = unsafe { ts.assume_init() };
+            let seconds = u64::try_from(ts.tv_sec).unwrap_or(0);
+            let millis = u64::try_from(ts.tv_nsec / 1_000_000).unwrap_or(0);
+            return seconds.saturating_mul(1_000).saturating_add(millis);
+        }
+    }
+    monotonic_ms()
+}
+
 /// Attach client ids are `thegn-gui-<pid>-<nanos>-<n>`: unique per process
 /// and distinct across restarts, so a reattach after a crash never collides
 /// with a stale subscription.
@@ -753,6 +785,15 @@ mod tests {
         let a = monotonic_ms();
         let b = monotonic_ms();
         assert!(b >= a);
+    }
+
+    #[test]
+    fn input_clock_never_runs_backwards_and_is_at_least_monotonic() {
+        let m = monotonic_ms();
+        let a = input_clock_ms();
+        let b = input_clock_ms();
+        assert!(b >= a);
+        assert!(a >= m);
     }
 
     #[cfg(unix)]

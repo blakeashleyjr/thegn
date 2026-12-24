@@ -46,6 +46,16 @@ fn hello() -> EventFrame {
     })
 }
 
+fn hello_with_ack() -> EventFrame {
+    let EventFrame::Hello(mut hello) = hello() else {
+        unreachable!();
+    };
+    hello
+        .features
+        .push(thegn_proto::control_wire::FEATURE_INPUT_ACK_V1.into());
+    EventFrame::Hello(hello)
+}
+
 fn snap(seq: u64) -> EventFrame {
     EventFrame::PaneSnapshot {
         session: "s1".into(),
@@ -172,9 +182,9 @@ impl Transport for Scripted {
 
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()> {
         self.log.lock().unwrap().sleeps.push(delay);
-        // A frozen test clock moves only here: the sleep "takes" its time.
-        crate::platform::test_clock::advance(delay);
-        Box::pin(async {})
+        // A frozen test clock moves only if the sleep future is polled: a timer
+        // that loses a select must not age input.
+        Box::pin(async move { crate::platform::test_clock::advance(delay) })
     }
 }
 
@@ -566,6 +576,87 @@ fn reconnect_resnapshots_without_history_and_discards_stale_deltas() {
             "{slept:?} vs {full:?}"
         );
     }
+}
+
+#[test]
+fn queued_and_unacked_input_is_dropped_after_a_suspend() {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(vec![bin(hello_with_ack()), bin(snap(1))]),
+        Ok(vec![bin(hello_with_ack()), bin(snap(2))]),
+    ]);
+    block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        assert!(matches!(frame(s.next().await.unwrap()), EventFrame::Hello(_)));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::PaneSnapshot { seq: 1, .. }
+        ));
+        s.sender().send_input(b"make deploy\r".to_vec()).unwrap();
+        assert!(matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ));
+        s.sender().send_input(b"y".to_vec()).unwrap();
+        crate::platform::test_clock::suspend(Duration::from_secs(3_600));
+
+        assert!(matches!(frame(s.next().await.unwrap()), EventFrame::Hello(_)));
+        assert_eq!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Notice {
+                code: Some("input_dropped".into()),
+                message: "dropped 2 stale queued input message(s)".into(),
+            })
+        );
+    });
+    assert_eq!(
+        log.lock().unwrap().sent,
+        vec![WsOutgoing::Binary(b"make deploy\r".to_vec())]
+    );
+}
+
+#[test]
+fn queued_input_without_a_suspend_is_replayed_after_reconnect() {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(vec![bin(hello_with_ack()), bin(snap(1))]),
+        Ok(vec![bin(hello_with_ack()), bin(snap(2))]),
+    ]);
+    block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        s.next().await.unwrap();
+        s.next().await.unwrap();
+        s.sender().send_input(b"make deploy\r".to_vec()).unwrap();
+        assert!(matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ));
+        s.sender().send_input(b"y".to_vec()).unwrap();
+
+        assert!(matches!(frame(s.next().await.unwrap()), EventFrame::Hello(_)));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::PaneSnapshot { seq: 2, .. }
+        ));
+        assert!(matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ));
+    });
+    assert_eq!(
+        log.lock().unwrap().sent,
+        vec![
+            WsOutgoing::Binary(b"make deploy\r".to_vec()),
+            WsOutgoing::Binary(b"make deploy\r".to_vec()),
+            WsOutgoing::Binary(b"y".to_vec()),
+        ]
+    );
 }
 
 #[test]

@@ -329,8 +329,9 @@ scope and a daemon of a different version as ordinary states. On reconnect it
 MUST resynchronize panes from a fresh snapshot and views from fresh topic
 snapshots. It MUST refuse a non-loopback plaintext origin and say why.
 The shared client MUST replay only sequenced typed input whose original age is
-within the input TTL, using the same sequence so the daemon applies it at most
-once. Paste and resize messages MUST remain transient across reconnects.
+within the input TTL measured by a clock that advances while the machine is
+suspended, using the same sequence so the daemon applies it at most once. Paste
+and resize messages MUST remain transient across reconnects.
 Expired typed input MUST be reported as discarded, and input whose application
 cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
 may be retried only when the daemon advertises `idempotency.v1`, using one key
@@ -358,6 +359,13 @@ for that logical operation; unkeyed mutations MUST NOT be retried.
 
 - **WHEN** typed input is older than the TTL before the connection returns
 - **THEN** the client discards it and tells the user that typed input was lost
+
+#### Scenario: Input expires while the client is suspended
+
+- **WHEN** the client resumes after typed input has been queued or sent without
+  acknowledgement for longer than the input TTL
+- **THEN** the client discards that input instead of replaying it and reports
+  that typed input was lost
 
 #### Scenario: Paste and resize cross a reconnect
 

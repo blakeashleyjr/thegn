@@ -15,7 +15,7 @@
 //!   It keeps its place relative to the input typed after it.
 
 use std::collections::VecDeque;
-use thegn_client::platform::monotonic_ms;
+use thegn_client::platform::input_clock_ms;
 
 /// Typed input kept per pane while attaching (64 KiB).
 pub const MAX_PENDING_INPUT: usize = 64 * 1024;
@@ -47,10 +47,10 @@ pub struct PendingQueue {
 impl PendingQueue {
     /// Park input. Bytes beyond the bound are dropped (and counted).
     pub fn input(&mut self, bytes: Vec<u8>) {
-        self.input_at(bytes, monotonic_ms());
+        self.input_at(bytes, input_clock_ms());
     }
 
-    /// Park typed input while preserving the original monotonic timestamp.
+    /// Park typed input while preserving the original input-clock timestamp.
     pub fn input_at(&mut self, mut bytes: Vec<u8>, typed_at_ms: u64) {
         let room = MAX_PENDING_INPUT - self.input_bytes;
         if bytes.len() > room {
