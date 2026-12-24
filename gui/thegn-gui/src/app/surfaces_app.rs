@@ -445,7 +445,9 @@ impl App {
                 return;
             }
             Some(Overlay::Settings(settings)) => {
-                let previewing = self.theme.name != settings.committed;
+                // Previewing the new theme's own name is no reason to wait:
+                // closing would see nothing to restore and lose its overrides.
+                let previewing = self.theme.name != settings.committed && self.theme.name != name;
                 settings.committed.clone_from(&name);
                 if previewing {
                     return;

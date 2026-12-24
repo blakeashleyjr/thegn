@@ -470,6 +470,7 @@ impl Palette {
 
     /// This palette with the colors `tokens` names. Unknown names and values
     /// that are not `R;G;B` are ignored.
+    #[must_use]
     pub fn with_tokens(mut self, tokens: &std::collections::BTreeMap<String, String>) -> Palette {
         for (name, slot) in self.slots_mut() {
             if let Some(value) = tokens.get(name)

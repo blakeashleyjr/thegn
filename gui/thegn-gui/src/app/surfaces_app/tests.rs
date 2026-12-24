@@ -341,7 +341,7 @@ fn daemon_theme(rev: u64, theme: Option<(&str, &str)>) -> UiEvent {
                 palette.accent = accent.into();
                 crate::net::DaemonTheme {
                     name: name.into(),
-                    palette,
+                    palette: Box::new(palette),
                 }
             }),
             ..Default::default()
@@ -410,6 +410,19 @@ fn a_daemon_theme_arriving_under_a_preview_shows_when_the_preview_ends() {
     assert_eq!(
         (a.theme.name.as_str(), a.theme.accent),
         ("dracula", thegn_gfx::Rgba::rgb8(4, 5, 6))
+    );
+
+    // The daemon switches to the very theme being previewed: its overrides
+    // show at once and stay when the settings close.
+    act(&mut a, UiAction::OpenSettings);
+    key(&mut a, Key::Up, Mods::NONE);
+    assert_eq!(a.theme, Theme::preset("nord").unwrap());
+    a.update(daemon_theme(3, Some(("nord", "7;8;9"))));
+    assert_eq!(a.theme.accent, thegn_gfx::Rgba::rgb8(7, 8, 9));
+    a.close_overlay();
+    assert_eq!(
+        (a.theme.name.as_str(), a.theme.accent),
+        ("nord", thegn_gfx::Rgba::rgb8(7, 8, 9))
     );
 }
 

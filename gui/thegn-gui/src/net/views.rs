@@ -205,8 +205,8 @@ pub enum ViewBody {
 pub struct DaemonTheme {
     /// The preset or user theme it selected.
     pub name: String,
-    /// Its colours, overrides applied.
-    pub palette: thegn_proto::theme::Palette,
+    /// Its colours, overrides applied. Boxed to keep [`ViewBody`] small.
+    pub palette: Box<thegn_proto::theme::Palette>,
 }
 
 /// Normal daemon keybinds, retaining precedence layers when sent by a current

@@ -391,9 +391,13 @@ async fn a_selected_user_theme_is_resolved_from_its_file() {
     };
     let user = UserTheme::from_palette("paperback", &palette);
     let dir = thegn_core::util::thegn_config_dir().join("themes");
+    let mut config = Config::default();
+    config.theme.preset = "paperback".into();
+    assert!(user_themes(&config).await.is_empty());
+    assert!(!dir.exists(), "building a view creates no directory");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("paperback.toml"), user.to_toml().unwrap()).unwrap();
-    let mut config = Config::default();
+    config.theme.preset = Config::default().theme.preset;
     assert!(
         user_themes(&config).await.is_empty(),
         "a built-in preset reads no file"

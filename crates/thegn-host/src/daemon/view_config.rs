@@ -272,6 +272,10 @@ pub(crate) async fn user_themes(config: &Config) -> Vec<UserTheme> {
     }
     let scan = tokio::task::spawn_blocking(move || {
         let dir = thegn_core::util::thegn_config_dir().join("themes");
+        // The scan creates a missing directory; building a view must not.
+        if !dir.is_dir() {
+            return (Vec::new(), Vec::new());
+        }
         crate::theme_store::scan_dir(&dir, Some(&preset))
     })
     .await;
