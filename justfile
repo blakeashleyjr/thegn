@@ -974,7 +974,7 @@ gui_direct_io_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/shell' ':!gui/the
 gui_purity_pat := 'Instant::now|SystemTime::now|std::env|rand::|thread_rng|random\('
 gui_purity_paths := "gui/thegn-gui/src/app.rs gui/thegn-gui/src/app gui/thegn-gui/src/view gui/thegn-gui/src/surfaces gui/thegn-gui/src/ui ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
 gui_route_literal_pat := '"/v1/'
-gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
+gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net' ':!gui/thegn-gui/src/live/conformance.rs' ':!gui/thegn-gui/src/live/conformance' ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
 cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\(|direct_peer::(redeem|me)\('
 cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
@@ -1148,7 +1148,28 @@ ratchets-all: ratchets
     cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
     cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
 
-lint: ratchets perf-selftest check-wasm-test check-android-test
+# No-compile tier (THE-4257): source ratchets, OpenSpec, formatting, lockfile
+# freshness. `delivery-check` is deliberately absent (calendar-dependent, see the
+# note on `ratchets`). `treefmt --ci` formats in place before failing, untracked
+# files included.
+gate-0: ratchets openspec-validate
+    treefmt --ci
+    cargo metadata --locked --format-version 1 >/dev/null
+
+# Fast tier (THE-4257): gate-0, ONE --all-targets clippy, ONE workspace nextest
+# narrowed to the crates changed since `base` and their reverse dependencies
+# (plus ratchet and contract tests). Any change outside crates/<member>/ runs all
+# tests. Keeps --workspace so feature resolution matches `just test`.
+gate-fast base="origin/main": gate-0
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Assigned first: a failure inside `-E "$(...)"` would not abort.
+    filter="$(python3 -B scripts/gate_changed_crates.py "{{base}}")"
+    echo "gate-fast: test filter: $filter" >&2
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo nextest run --workspace --locked -E "$filter"
+
+lint:ratchets perf-selftest check-wasm-test check-android-test
     @for t in treefmt shellcheck yamllint taplo; do command -v "$t" >/dev/null 2>&1 || { echo "lint: '$t' not found — run inside 'nix develop' (or 'direnv allow'); 'just doctor' for details"; exit 1; }; done
     # Formatting gate (treefmt, fail-on-change) — FIRST so drift fails fast before
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue
@@ -1167,13 +1188,34 @@ lint: ratchets perf-selftest check-wasm-test check-android-test
     # Tracked TOML only. Bare `taplo lint` walks the whole cwd and was linting
     # .direnv/flake-inputs (i.e. nixpkgs) and target/ — 122 files, almost none
     # of them ours.
-    git ls-files -z '*.toml' | xargs -0 taplo lint
+    # starter.toml names its schema by URL, which this pass would fetch; it is
+    # linted against the committed schema instead.
+    git ls-files -z '*.toml' ':!config/starter.toml' | xargs -0 taplo lint
+    just config-schema-lint
     # LAST, not first. Bookkeeping, not code: it fails on the OpenSpec archive
     # backlog and on the calendar, so putting it ahead of clippy meant a stale
     # archive row masked every real lint finding. Still a gate — just no longer
     # one that can hide the others. See the note on `ratchets`.
     just delivery-check
     @if [ "{{gate_timings}}" = 1 ]; then echo "gate timings: clippy build report {{_gate_target}}/cargo-timings/cargo-timing.html"; fi
+
+# Validate the shipped configs against the committed schema, offline. Files go
+# through stdin: given a path, taplo skips `config.toml.example` (not `*.toml`)
+# and still exits 0. The probe proves the schema is really being applied.
+config-schema-lint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    schema="file://$PWD/docs/api/config-v1.json"
+    if printf 'window_margin = "wide"\n' | taplo lint --schema "$schema" - 2>/dev/null; then
+      echo "ERROR: taplo accepted an invalid config; $schema is not being applied" >&2
+      exit 1
+    fi
+    for file in config/config.toml.example config/starter.toml; do
+      taplo lint --schema "$schema" - <"$file" || {
+        echo "ERROR: $file does not match docs/api/config-v1.json" >&2
+        exit 1
+      }
+    done
 
 # Explicit developer repair only (never a checkout hook): strip a stray
 # `core.worktree` that an external
@@ -1230,6 +1272,10 @@ changelog-lint:
 test-changelog-lint:
     python3 -B test/changelog_lint.py --selftest
 
+# THE-4257: hermetic fixtures for the gate-fast changed-crate filter.
+test-gate-changed-crates:
+    python3 -B scripts/gate_changed_crates.py --self-test
+
 # THE-3233: keep the GUI aggregate gate's recipe coverage hermetic.
 test-gui-gates:
     python3 -B -m unittest discover -s test/gui -p 'test_gui_gates.py'
@@ -1246,7 +1292,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell
