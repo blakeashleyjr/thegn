@@ -2471,16 +2471,18 @@ fn exited_session_observation(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
+        CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY,
+        STOP_AFTER_EXIT_SCOPE, TAIL_BYTES,
         TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_program,
-        cli_check_argv, cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
+        claim_stop_after_exit, cli_check_argv, cli_check_outcome, cli_missing_warning,
+        close_result, close_tracked_row,
         credential_refusal, credential_refusal_blocking, effective_agent_program,
         emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
         local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
         pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
         project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop, pull_result,
         quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
-        sandbox_launch_warning,
+        sandbox_launch_warning, should_record_stop_after_exit,
         should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
         tracked_exit_status, wait_deadline, wait_failure_json,
     };
