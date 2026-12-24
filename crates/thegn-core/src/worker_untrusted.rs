@@ -28,7 +28,7 @@ pub const MAX_UNTRUSTED_TEXT_BYTES: usize = 32 * 1024;
 
 /// Serialized provider text with a machine-readable untrusted marker and a
 /// human-visible delimiter. Secret-shaped values are redacted before wrapping.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct UntrustedEnvelope {
     untrusted: bool,
     text: String,

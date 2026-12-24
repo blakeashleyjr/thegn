@@ -198,13 +198,14 @@ printf '%s\n' '[serve]' 'bind = "127.0.0.1:5380"' '[ui]' 'x = 1' >"$tmp/h2/.conf
 cp "$tmp/h2/.config/thegn/config.toml" "$tmp/h2-stable.copy"
 STUB_OUT="$tmp/h2.stub.env" HOME="$tmp/h2" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h2-run" "$launcher"
-h2_cfg="$tmp/h2/.config/thegn-dev/config.toml"
-[[ -f $h2_cfg ]] || fail 'stable config was not seeded'
-[[ $(stat -c %a "$h2_cfg") == 600 ]] || fail 'seeded config is not mode 600'
+h2_cfg="$tmp/h2/.config/thegn-dev/overlay.toml"
+[[ -f $h2_cfg ]] || fail 'overlay was not written'
+[[ ! -e $tmp/h2/.config/thegn-dev/config.toml ]] || fail 'a full dev config.toml was seeded'
+[[ $(stat -c %a "$h2_cfg") == 600 ]] || fail 'overlay is not mode 600'
 contains "$(<"$h2_cfg")" 'bind = "127.0.0.1:5381"'
 contains "$(<"$h2_cfg")" '[model_proxy]'
 contains "$(<"$h2_cfg")" 'listen = "127.0.0.1:8384"'
-contains "$(<"$h2_cfg")" 'x = 1'
+[[ $(<"$h2_cfg") != *'x = 1'* ]] || fail 'overlay copied a workspace key from the shared config'
 cmp "$tmp/h2/.config/thegn/config.toml" "$tmp/h2-stable.copy"
 
 printf '%s\n' '# mine' >>"$h2_cfg"
@@ -218,26 +219,40 @@ chmod 0444 "$tmp/h3/stable.toml"
 ln -s "$tmp/h3/stable.toml" "$tmp/h3/.config/thegn/config.toml"
 STUB_OUT="$tmp/h3.stub.env" HOME="$tmp/h3" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h3-run" "$launcher"
-h3_cfg="$tmp/h3/.config/thegn-dev/config.toml"
-[[ -f $h3_cfg && ! -L $h3_cfg ]] || fail 'symlink source did not produce a regular seed'
-[[ $(stat -c %a "$h3_cfg") == 600 ]] || fail 'symlink seed is not mode 600'
+h3_cfg="$tmp/h3/.config/thegn-dev/overlay.toml"
+[[ -f $h3_cfg && ! -L $h3_cfg ]] || fail 'symlinked shared config did not produce a regular overlay'
+[[ $(stat -c %a "$h3_cfg") == 600 ]] || fail 'overlay beside a symlinked shared config is not mode 600'
 
 mkdir -p "$tmp/h4/.config"
 STUB_OUT="$tmp/h4.stub.env" HOME="$tmp/h4" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h4-run" "$launcher"
-h4_cfg="$tmp/h4/.config/thegn-dev/config.toml"
+h4_cfg="$tmp/h4/.config/thegn-dev/overlay.toml"
 contains "$(<"$h4_cfg")" '[serve]'
 contains "$(<"$h4_cfg")" 'bind = "127.0.0.1:5381"'
 contains "$(<"$h4_cfg")" '[model_proxy]'
 contains "$(<"$h4_cfg")" 'listen = "127.0.0.1:8384"'
 
-mkdir -p "$tmp/h5/.config/thegn"
-printf '%s\n' '[serve]' 'topology = "direct"' >"$tmp/h5/.config/thegn/config.toml"
+# migration: an old full dev config becomes an overlay of its instance keys
+mkdir -p "$tmp/h5/.config/thegn" "$tmp/h5/.config/thegn-dev"
+printf '%s\n' '[ui]' 'x = 2' 'same = 1' >"$tmp/h5/.config/thegn/config.toml"
+printf '%s\n' 'worktrees_dir = "/w/dev"' '[serve]' 'bind = "127.0.0.1:5399"' \
+  '[ui]' 'x = 1' 'same = 1' '[other]' 'worktrees_dir = "/nested"' 'only = true' \
+  >"$tmp/h5/.config/thegn-dev/config.toml"
 STUB_OUT="$tmp/h5.stub.env" HOME="$tmp/h5" PATH="$tmp/bin:$PATH" \
-  THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h5-run" "$launcher"
-h5_cfg="$tmp/h5/.config/thegn-dev/config.toml"
-[[ $(grep -c '^\[serve\]$' "$h5_cfg") -eq 1 ]] || fail 'seed duplicated the serve table'
-[[ $(grep -c '^bind = "127.0.0.1:5381"$' "$h5_cfg") -eq 1 ]] || fail 'seed did not add one serve bind'
+  THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h5-run" "$launcher" 2>"$tmp/h5.err"
+h5_dir="$tmp/h5/.config/thegn-dev"
+[[ ! -e $h5_dir/config.toml && -f $h5_dir/config.toml.pre-overlay ]] || fail 'old dev config was not set aside'
+h5_cfg="$(<"$h5_dir/overlay.toml")"
+contains "$h5_cfg" 'worktrees_dir = "/w/dev"'
+contains "$h5_cfg" 'bind = "127.0.0.1:5399"'
+contains "$h5_cfg" 'listen = "127.0.0.1:8384"'
+[[ $h5_cfg != *'/nested'* ]] || fail 'a worktrees_dir inside a table was carried'
+[[ $h5_cfg == *'worktrees_dir'*'[serve]'* ]] || fail 'worktrees_dir was not written before the first table'
+h5_err="$(<"$tmp/h5.err")"
+contains "$h5_err" 'dropped (only in the old dev config): other.worktrees_dir'
+contains "$h5_err" 'dropped (only in the old dev config): other.only'
+contains "$h5_err" 'dropped (shared value now applies): ui.x was 1, shared has 2'
+contains "$h5_err" '1 other key(s) were identical to the shared config'
 
 readonly_home="$tmp/readonly-home"
 mkdir -p "$readonly_home"

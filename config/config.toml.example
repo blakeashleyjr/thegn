@@ -1754,6 +1754,9 @@ command = "git diff"
 # resolver scheme and thegn runs the command at launch (off-loop, never
 # persisted; a failure degrades to skipping the key):
 # [secrets]
+# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
+#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
+# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
 # key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key, or keychain:ACCOUNT (macOS login Keychain); seals the managed file store
 # [secrets.resolvers]
 # pass = "pass show {ref}"        # value "pass:work/anthropic" → runs `pass show work/anthropic`

@@ -31,6 +31,10 @@ identity from the artifact manifest before it tags the image. On macOS, the
 configured Linux builder produces the same transferable archive, which native
 Podman can load.
 
+To run the published image on AWS (EC2, an EBS volume at `/data`, no public
+ingress, the seal key from KMS or Secrets Manager), follow
+[packaging/aws-host/README.md](../packaging/aws-host/README.md).
+
 ## Server operating contract
 
 The server image and its per-host recipes share one contract:

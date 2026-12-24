@@ -123,98 +123,92 @@ check_launch() {
   seed_config
 }
 
-dev_ports() {
-  awk '
-  function close_table() {
-    if (table == "serve" && !table_done) print "bind = \"127.0.0.1:5381\""
-    if (table == "model_proxy" && !table_done) print "listen = \"127.0.0.1:8384\""
-  }
-  function shifted_port(line,    port) {
-    if (match(line, /:[0-9]+"/)) {
-      port = substr(line, RSTART + 1, RLENGTH - 2)
-      return substr(line, 1, RSTART) (port + 1) "\"" substr(line, RSTART + RLENGTH)
-    }
-    return line
-  }
-  function warn(message) {
-    print message | "cat >&2"
-    close("cat >&2")
-  }
-  {
-    if ($0 ~ /^[ \t]*model_proxy[ \t]*[.=]/) model_proxy_key = 1
-    if ($0 ~ /^[ \t]*serve[ \t]*[.=]/) serve_key = 1
+# The dev instance reads the shared ~/.config/thegn/config.toml and layers
+# $cfg/overlay.toml (instance keys only) over it. An old full dev config.toml is
+# migrated once: it is kept as config.toml.pre-overlay and only the instance keys
+# (top-level worktrees_dir, [serve] bind, [model_proxy] listen) are carried into
+# the overlay; every other key is listed as dropped.
+shared_cfg="$home/.config/thegn/config.toml"
 
-    if ($0 ~ /^[ \t]*\[\[/) {
-      close_table()
-      table = ""
-      table_done = 0
-      print
-      next
-    }
-    if ($0 ~ /^[ \t]*\[[^]]*\][ \t]*(#.*)?$/) {
-      close_table()
-      table = $0
-      sub(/^[ \t]*\[/, "", table)
-      sub(/\][ \t]*(#.*)?$/, "", table)
-      gsub(/[ \t]/, "", table)
-      table_done = 0
-      if (table == "serve") serve_seen = 1
-      if (table == "model_proxy") model_proxy_seen = 1
-      print
-      next
-    }
-    if (table == "serve" && !table_done && $0 ~ /^[ \t]*bind[ \t]*=/) {
-      table_done = 1
-      print shifted_port($0)
-      next
-    }
-    if (table == "model_proxy" && !table_done && $0 ~ /^[ \t]*listen[ \t]*=/) {
-      table_done = 1
-      print shifted_port($0)
-      next
-    }
-    print
+# "table.key<TAB>value" for every single-line assignment (best effort: a
+# multi-line value contributes its first line, repeated [[tables]] collide).
+flatten_toml() {
+  awk '
+  /^[ \t]*#/ || /^[ \t]*$/ { next }
+  /^[ \t]*\[/ {
+    t = $0
+    sub(/^[ \t]*\[+/, "", t)
+    sub(/\]+[ \t]*(#.*)?$/, "", t)
+    gsub(/[ \t]/, "", t)
+    next
   }
-  END {
-    close_table()
-    if (!serve_seen) {
-      if (serve_key) warn("devel-launch: set the dev [serve] bind port by hand")
-      else {
-        print ""
-        print "[serve]"
-        print "bind = \"127.0.0.1:5381\""
-      }
-    }
-    if (!model_proxy_seen) {
-      if (model_proxy_key) warn("devel-launch: set the dev [model_proxy] listen port by hand")
-      else {
-        print ""
-        print "[model_proxy]"
-        print "listen = \"127.0.0.1:8384\""
-      }
-    }
-  }'
+  /^[ \t]*[A-Za-z0-9_."-]+[ \t]*=/ {
+    k = $0
+    sub(/[ \t]*=.*/, "", k)
+    gsub(/^[ \t]+/, "", k)
+    v = $0
+    sub(/^[^=]*=[ \t]*/, "", v)
+    sub(/[ \t]+$/, "", v)
+    print (t == "" ? k : t "." k) "\t" v
+  }' "$1"
 }
 
-seed_config() {
-  [ -d "$cfg" ] && return 0
-  src="$home/.config/thegn/config.toml"
-  if ! mkdir -m 700 "$cfg" 2>/dev/null; then
-    [ -d "$cfg" ] && return 0
-    echo "devel-launch: cannot create $cfg" >&2
-    exit 1
-  fi
-  tmp="$cfg/.config.toml.seed"
+# value of one flattened key from a flat listing on stdin
+flat_value() { awk -F'\t' -v key="$1" '$1 == key { print $2; exit }'; }
+
+write_overlay() {
+  tmp="$cfg/.overlay.toml.seed"
   {
-    printf '# DEV instance config, seeded %s by scripts/devel-launch.sh from %s.\n' "$(date -u +%Y-%m-%d)" "$src"
-    printf '# Only the dev instance reads it (THEGN_CONFIG_DIR). Ports are shifted by one; secrets/ and nix-signing/ were not copied.\n'
-    if [ -r "$src" ]; then dev_ports <"$src"; else dev_ports </dev/null; fi
+    printf '# DEV instance overlay, written %s by scripts/devel-launch.sh.\n' "$(date -u +%Y-%m-%d)"
+    printf '# Instance keys only; everything else comes from the shared %s.\n' "$shared_cfg"
+    # top-level keys must precede the first table header
+    if [ -n "$carried_worktrees" ]; then printf 'worktrees_dir = %s\n' "$carried_worktrees"; fi
+    printf '\n[serve]\nbind = %s\n\n[model_proxy]\nlisten = %s\n' "$carried_bind" "$carried_listen"
   } >"$tmp" || {
     rm -f "$tmp"
     exit 1
   }
-  chmod 600 "$tmp" && mv -f "$tmp" "$cfg/config.toml"
-  echo "devel-launch: seeded $cfg/config.toml from $src (review it; the keyring service is shared)" >&2
+  chmod 600 "$tmp" && mv -f "$tmp" "$cfg/overlay.toml"
+}
+
+seed_config() {
+  [ -f "$cfg/overlay.toml" ] && return 0
+  if ! mkdir -p -m 700 "$cfg" 2>/dev/null; then
+    echo "devel-launch: cannot create $cfg" >&2
+    exit 1
+  fi
+  carried_worktrees=
+  carried_bind='"127.0.0.1:5381"'
+  carried_listen='"127.0.0.1:8384"'
+  old="$cfg/config.toml"
+  if [ -f "$old" ]; then
+    oflat=$(flatten_toml "$old")
+    # a top-level worktrees_dir is an instance key; one inside a table is not
+    carried_worktrees=$(printf '%s\n' "$oflat" | flat_value worktrees_dir)
+    v=$(printf '%s\n' "$oflat" | flat_value serve.bind)
+    [ -z "$v" ] || carried_bind=$v
+    v=$(printf '%s\n' "$oflat" | flat_value model_proxy.listen)
+    [ -z "$v" ] || carried_listen=$v
+    sflat=
+    [ -r "$shared_cfg" ] && sflat=$(flatten_toml "$shared_cfg")
+    mv -f "$old" "$cfg/config.toml.pre-overlay"
+    echo "devel-launch: migrated $old to an overlay; the old file is kept as $cfg/config.toml.pre-overlay" >&2
+    echo "devel-launch: carried into the overlay: serve.bind, model_proxy.listen${carried_worktrees:+, worktrees_dir}" >&2
+    # every other key is dropped; name the ones the shared config does not
+    # match, which is the drift this layering removes
+    printf '%s\n' "$sflat" >"$cfg/.shared.flat"
+    printf '%s\n' "$oflat" | awk -F'\t' '
+      NR == FNR { shared[$1] = $2; next }
+      $1 == "worktrees_dir" || $1 == "serve.bind" || $1 == "model_proxy.listen" { next }
+      !($1 in shared) { print "devel-launch: dropped (only in the old dev config): " $1; next }
+      shared[$1] != $2 { print "devel-launch: dropped (shared value now applies): " $1 " was " $2 ", shared has " shared[$1]; next }
+      { same++ }
+      END { if (same) print "devel-launch: " same " other key(s) were identical to the shared config" }
+    ' "$cfg/.shared.flat" - >&2
+    rm -f "$cfg/.shared.flat"
+  fi
+  write_overlay
+  echo "devel-launch: wrote $cfg/overlay.toml (instance keys only); shared config is $home/.config/thegn/config.toml" >&2
 }
 
 launch() {
