@@ -346,48 +346,44 @@
       # PATH wrapping — the bridge only speaks the stdio protocol on stdin/stdout).
       muslTarget = "x86_64-unknown-linux-musl";
       muslCross = pkgs.pkgsCross.musl64;
-      rustMusl = rustStable.default.override {
+      # Keep the bridge toolchain minimal while matching the pinned Rust
+      # channel used by the rest of this flake.
+      rustMusl = rustStable.minimal.override {
         targets = [muslTarget];
       };
-      muslRustPlatform = pkgs.makeRustPlatform {
-        cargo = rustMusl;
-        rustc = rustMusl;
-      };
+      # Crane keeps musl dependencies in their own derivation, so crate edits
+      # reuse them instead of recompiling the full dependency tree.
+      muslCraneLib = (crane.mkLib pkgs).overrideToolchain rustMusl;
       muslCc = "${muslCross.stdenv.cc}/bin/${muslCross.stdenv.cc.targetPrefix}cc";
-      thegnMusl = muslRustPlatform.buildRustPackage {
+      # Keep compilation inputs identical for deps and package so Cargo can
+      # reuse the dependency artifacts.
+      muslCommonArgs = {
+        src = thegnSrc;
         pname = "thegn-musl";
         version = cargoVersion;
-        src = thegnSrc;
-        cargoLock.lockFile = ./Cargo.lock;
-        # Force the musl target explicitly (env-only CARGO_BUILD_TARGET was being
-        # overridden by buildRustPackage → a glibc host binary that can't run in a
-        # bare microVM). `+crt-static` makes it fully static (no ld-musl loader
-        # needed in the sandbox). Install from the cross target dir, not target/release.
-        # musl cannot link ALSA/whisper.cpp: build without the default voice feature.
-        cargoBuildFlags = ["-p" "thegn-host" "--bin" "thegn" "--no-default-features" "--target" muslTarget];
+        CARGO_BUILD_TARGET = muslTarget;
+        cargoExtraArgs = "-p thegn-host --bin thegn --no-default-features --target ${muslTarget}";
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
-        # Nix's pkg-config setup can request system SQLite even though the
-        # workspace enables rusqlite's bundled feature. Force libsqlite3-sys
-        # to compile its bundled copy for both host and musl build scripts.
-        # cargoUseSystemLibs resets this in preConfigureHooks, so set it again
-        # in preBuild, which the Cargo hook runs immediately before Cargo.
-        preBuild = ''
-          export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
-        '';
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCc;
         CC_x86_64_unknown_linux_musl = muslCc;
+        LIBSQLITE3_SYS_USE_PKG_CONFIG = "0";
         nativeBuildInputs = [muslCross.stdenv.cc];
         doCheck = false;
-        installPhase = ''
-          runHook preInstall
-          mkdir -p $out/bin
-          cp target/${muslTarget}/release/thegn $out/bin/thegn
-          install -Dm644 ${thegnSrc}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
-          install -Dm644 ${thegnSrc}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
-          runHook postInstall
-        '';
-        meta.license = with pkgs.lib.licenses; [mit asl20];
       };
+      muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;
+      thegnMusl = muslCraneLib.buildPackage (muslCommonArgs
+        // {
+          version = cargoVersion;
+          cargoArtifacts = muslCargoArtifacts;
+          # Install from the cross target dir, not target/release.
+          installPhaseCommand = ''
+            mkdir -p $out/bin
+            cp target/${muslTarget}/release/thegn $out/bin/thegn
+            install -Dm644 ${thegnSrc}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
+            install -Dm644 ${thegnSrc}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
+          '';
+          meta.license = with pkgs.lib.licenses; [mit asl20];
+        });
 
       # Host-neutral Linux server image. The server image is x86_64 because its
       # bundled static worker (`thegn-musl`) targets x86_64 Linux.
@@ -975,6 +971,7 @@
               test "$(${thegnMusl}/bin/thegn --version)" = "thegn ${cargoVersion}"
               test -f ${thegnMusl}/share/licenses/thegn-musl/LICENSE-MIT
               test -f ${thegnMusl}/share/licenses/thegn-musl/LICENSE-APACHE
+              ${pkgs.file}/bin/file -b ${thegnMusl}/bin/thegn | grep -q 'static'
               grep -q 'THEGN_BRIDGE_BINARY' ${thegnDev}/bin/thegn-dev
               grep -q '${thegnMusl}/bin/thegn' ${thegnDev}/bin/thegn-dev
             ''}
