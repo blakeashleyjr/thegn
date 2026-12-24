@@ -4376,7 +4376,9 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # auto_provision = false
 # # max_instances = 5
 # # max_lifetime_secs = 0
-# # Org defaults to "personal"; non-personal orgs are a follow-up config addition.
+# # org = ""                       # Fly org slug; "" ⇒ "personal"
+# # graphql_url = ""               # "" ⇒ https://api.fly.io/graphql (IP allocation);
+# #                                #   set it with a custom api_base, https only
 #
 # ── machine0 VMs (MCP-native — NO `machine0` CLI binary) + NixOS ────────────
 # machine0 (https://machine0.io) is a cloud-VM platform driven entirely through

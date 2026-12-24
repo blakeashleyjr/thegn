@@ -791,6 +791,79 @@ fn config_validation_uses_the_same_grammar() {
 }
 
 #[test]
+fn fly_config_validate_checks_graphql_url_and_org() {
+    let config_for = |graphql_url: &str, org: &str| {
+        let mut cfg = crate::config::Config::default();
+        let mut env = crate::config::EnvConfig::default();
+        env.provider.provider = "fly".into();
+        env.provider.graphql_url = graphql_url.into();
+        env.provider.org = org.into();
+        cfg.env.insert("f".into(), env);
+        validate_config(&cfg)
+    };
+
+    let errors = config_for("http://example.com", "acme");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.starts_with("env.f.provider.graphql_url:")),
+        "{errors:?}"
+    );
+
+    for graphql_url in ["", "http://127.0.0.1:8080/graphql"] {
+        let errors = config_for(graphql_url, "acme");
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.starts_with("env.f.provider.graphql_url:")),
+            "{graphql_url:?}: {errors:?}"
+        );
+    }
+
+    let errors = config_for("", "Acme?");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.starts_with("env.f.provider.org:")),
+        "{errors:?}"
+    );
+    let errors = config_for("", "acme");
+    assert!(
+        !errors
+            .iter()
+            .any(|error| error.starts_with("env.f.provider.org:")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn fly_custom_api_base_without_graphql_url_warns() {
+    let mut cfg = crate::config::Config::default();
+    let mut env = crate::config::EnvConfig::default();
+    env.provider.provider = "fly".into();
+    env.provider.api_base = "https://api.example.test".into();
+    cfg.env.insert("f".into(), env);
+
+    let warnings = provider_table_warnings(&cfg);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("env.f.provider.graphql_url:")),
+        "{warnings:?}"
+    );
+
+    cfg.env.get_mut("f").unwrap().provider.graphql_url =
+        "https://gql.example.test/graphql".into();
+    let warnings = provider_table_warnings(&cfg);
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("env.f.provider.graphql_url:")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn configured_provider_ids_must_be_lowercase_for_managed_kinds() {
     for provider in [
         "sprites",

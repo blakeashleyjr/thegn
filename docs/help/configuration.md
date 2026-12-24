@@ -1188,6 +1188,9 @@ refused except for a loopback host (`localhost`, `127.0.0.0/8`, or `[::1]`),
 since the endpoint receives the provider API token. An empty endpoint selects
 the provider default and is accepted. Only those four providers run this
 check.
+Fly also accepts `org` (organization slug, default `personal`) and
+`graphql_url` (the GraphQL endpoint for IP allocation, default
+`https://api.fly.io/graphql`).
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep
