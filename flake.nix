@@ -706,14 +706,18 @@
         # cheaper. Scoped to this triple so `check-cross` (macOS/Windows/wasm)
         # is unaffected; the packaged `nix build` never enters this shell.
         export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
-        # Compilation cache. sccache reuses per-crate rustc output across cold
-        # worktrees / branch switches; it and Cargo incremental are mutually
-        # exclusive, so CARGO_INCREMENTAL=0 lets it work (the fast single-crate
-        # iterative path is `just quick <crate>`).
+        # Compilation cache, split by crate kind. sccache (RUSTC_WRAPPER) caches
+        # registry/git dependencies, which Cargo never builds incrementally, so
+        # cold worktrees and branch switches reuse them. Workspace crates build
+        # with Cargo's dev-profile incremental (the default; do NOT export
+        # CARGO_INCREMENTAL=0). sccache declines to cache incremental units, and
+        # a crate a lane edits would miss the cache anyway, so this costs nothing
+        # and makes the second clippy/check after an edit fast. Cost: extra
+        # target/debug/incremental disk per worktree; throwaway gate targets
+        # lose nothing.
         # Host/dev-shell input only. `[sandbox].compiler_cache` is the sole
         # authority at the containment boundary and strips this by default.
         export RUSTC_WRAPPER=sccache
-        export CARGO_INCREMENTAL=0
         # Bound the sccache cache so it can't creep unbounded on the dev box
         # (the compile cache is disk; a full fs makes target/ writes fail with
         # ENOSPC/EROFS mid-build). Honor an already-set value.
