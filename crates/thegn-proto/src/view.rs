@@ -2859,6 +2859,102 @@ mod tests {
         );
     }
 
+    /// The owner-scale fleet: 2500 worktrees spread over 10 repos.
+    const FLEET_ROWS: usize = 2500;
+
+    fn fleet_repo_root(i: usize) -> String {
+        format!("/home/user/code/organisation/repo-{:02}", i % 10)
+    }
+
+    fn fleet_branch(i: usize) -> String {
+        format!("tg/feature-name-{i}")
+    }
+
+    /// About 80 characters, like a managed worktree path.
+    fn fleet_path(i: usize) -> String {
+        format!(
+            "/home/user/code/.thegn/worktrees/repo-{:02}/tg-feature-name-{i}--{i:016x}",
+            i % 10
+        )
+    }
+
+    fn fleet_sidebar_row(i: usize) -> SidebarWorktreeView {
+        SidebarWorktreeView {
+            id: format!("wt_{i:016x}"),
+            path: fleet_path(i),
+            workspace_slug: format!("repo-{:02}", i % 10),
+            workspace_name: format!("Repo {:02}", i % 10),
+            workspace_kind: "repo".into(),
+            tab_name: format!("repo-{:02}/{}", i % 10, fleet_branch(i)),
+            repo_root: fleet_repo_root(i),
+            branch: fleet_branch(i),
+            position: i as i64,
+            created_at: 1_766_000_000 + i as i64,
+            dirty: 3,
+            ahead: 2,
+            behind: 1,
+            pr: Some(SidebarPrView {
+                number: 4000 + i as u64,
+                state: "open".into(),
+            }),
+            ci: Some("pass".into()),
+            ..SidebarWorktreeView::default()
+        }
+    }
+
+    /// Prints the cost of a body before fitting, so the number is the real
+    /// bytes per row even when [`encode_fitting`] goes on to cut rows.
+    #[allow(clippy::disallowed_macros, reason = "test measurement output")]
+    fn print_fleet_cost<T: Serialize>(name: &str, view: &T) {
+        let full = serde_json::to_vec(view).unwrap().len();
+        eprintln!(
+            "{name} view: {full} bytes unfitted, {} bytes/row at N={FLEET_ROWS}, limit {MAX_VIEW_BODY}",
+            full / FLEET_ROWS
+        );
+    }
+
+    #[test]
+    fn worktrees_view_fits_an_owner_scale_fleet() {
+        let view = WorktreesView {
+            worktrees: (0..FLEET_ROWS)
+                .map(|i| WorktreeInfo {
+                    id: format!("wt_{i:016x}"),
+                    path: fleet_path(i),
+                    branch: fleet_branch(i),
+                    repo_root: fleet_repo_root(i),
+                    location: String::new(),
+                    created_at: 1_766_000_000 + i as i64,
+                })
+                .collect(),
+            truncated: false,
+        };
+        print_fleet_cost("worktrees", &view);
+        let back: WorktreesView = serde_json::from_slice(&encode_fitting(view)).unwrap();
+        assert!(
+            !back.truncated,
+            "worktrees body truncated at N={FLEET_ROWS}: kept {} rows",
+            back.worktrees.len()
+        );
+        assert_eq!(back.worktrees.len(), FLEET_ROWS);
+    }
+
+    #[test]
+    #[ignore = "fails until PERF-05: a 2500-row sidebar body exceeds MAX_VIEW_BODY and is halved (THE-4533)"]
+    fn sidebar_view_fits_an_owner_scale_fleet() {
+        let view = SidebarView {
+            worktrees: (0..FLEET_ROWS).map(fleet_sidebar_row).collect(),
+            ..SidebarView::default()
+        };
+        print_fleet_cost("sidebar", &view);
+        let back: SidebarView = serde_json::from_slice(&encode_fitting(view)).unwrap();
+        assert!(
+            !back.truncated,
+            "sidebar body truncated at N={FLEET_ROWS}: kept {} rows",
+            back.worktrees.len()
+        );
+        assert_eq!(back.worktrees.len(), FLEET_ROWS);
+    }
+
     /// A body whose size no row-dropping can fix still yields a frame-sized,
     /// valid body.
     #[test]
