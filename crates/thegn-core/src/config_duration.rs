@@ -8,19 +8,17 @@
 
 use crate::schema_compat::{RootSchema, Schema, SchemaObject, SingleOrVec};
 
+/// The config schema, generated once: it costs megabytes to build.
+fn config_schema() -> &'static RootSchema {
+    static SCHEMA: std::sync::OnceLock<RootSchema> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(RootSchema::for_type::<crate::config::Config>)
+}
+
 /// Validate only supported numeric duration ranges, ignoring unrelated legacy
 /// enum/type diagnostics. Explicit overlays reject newly introduced errors.
 pub fn errors_for_config(cfg: &crate::config::Config) -> Vec<String> {
     match serde_json::to_value(cfg) {
-        Ok(value) => {
-            static SCHEMA: std::sync::OnceLock<RootSchema> = std::sync::OnceLock::new();
-            let root = SCHEMA.get_or_init(RootSchema::for_type::<crate::config::Config>);
-            let mut errors = Vec::new();
-            walk(&root.schema, root, &value, "", &mut errors);
-            errors.sort();
-            errors.dedup();
-            errors
-        }
+        Ok(value) => errors_against(config_schema(), &value),
         Err(error) => vec![format!(
             "duration validation: cannot inspect config: {error}"
         )],
@@ -62,7 +60,7 @@ pub(crate) fn validate_override(key: &str, value: &serde_json::Value) -> Result<
     for part in key.split('.').rev() {
         patch = serde_json::Value::Object(serde_json::Map::from_iter([(part.to_string(), patch)]));
     }
-    introduced(&[], errors_for_value::<crate::config::Config>(&patch))
+    introduced(&[], errors_against(config_schema(), &patch))
 }
 
 /// Environment DTO duration checks are direct arithmetic. The usual hydration
@@ -182,9 +180,12 @@ pub fn errors_for_str(body: &str) -> Vec<String> {
 }
 
 pub(crate) fn errors_for_value<T: schemars::JsonSchema>(value: &serde_json::Value) -> Vec<String> {
-    let root = RootSchema::for_type::<T>();
+    errors_against(&RootSchema::for_type::<T>(), value)
+}
+
+fn errors_against(root: &RootSchema, value: &serde_json::Value) -> Vec<String> {
     let mut errors = Vec::new();
-    walk(&root.schema, &root, value, "", &mut errors);
+    walk(&root.schema, root, value, "", &mut errors);
     errors.sort();
     errors.dedup();
     errors

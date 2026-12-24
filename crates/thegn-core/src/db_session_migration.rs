@@ -518,9 +518,11 @@ fn insert_worktree(db: &Db, worktree: &MigrationWorktree) -> Result<usize> {
 
 fn notes_for_dispatches(db: &Db, dispatch_ids: &[i64]) -> Result<Vec<MigrationNote>> {
     let mut out = Vec::new();
+    // `+?1`: a bare parameter makes SQLite recompile the statement when a later
+    // bind changes the value its planner peeked at.
     let mut stmt = db.conn().prepare(
         "SELECT id,dispatch_id,created_at_ms,text FROM agent_dispatch_notes
-           WHERE dispatch_id=?1 ORDER BY created_at_ms,id",
+           WHERE dispatch_id=+?1 ORDER BY created_at_ms,id",
     )?;
     for dispatch_id in dispatch_ids {
         let rows = stmt.query_map(params![dispatch_id], |row| {

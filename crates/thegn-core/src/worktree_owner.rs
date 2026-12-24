@@ -127,18 +127,32 @@ pub fn ownership(root: &Path, path: &Path) -> Ownership {
 pub fn ownership_for(root: &Path, path: &Path, viewer: &InstanceOwner) -> Ownership {
     match crate::worktree::inspect_registered(root, path) {
         Ok(identity) => read_marker(identity.admin_dir().as_path(), viewer),
-        Err(error) if path.exists() => Ownership::Unreadable(format!(
-            "could not verify the worktree registration against {}: {error}",
-            root.display()
-        )),
-        Err(error) => match admin_dir(root, path) {
-            Some(admin) => read_marker(&admin, viewer),
-            None => Ownership::Unreadable(format!(
-                "could not verify the missing worktree registration against {}: {error}",
+        // Something here claims to be a checkout, or the repository lists it,
+        // yet the two do not verify: fail closed.
+        Err(error) if path.exists() => match registered_admin(root, path) {
+            Ok(None) if !has_git_entry(path) => Ownership::Unowned,
+            Ok(_) => Ownership::Unreadable(format!(
+                "could not verify the worktree registration against {}: {error}",
                 root.display()
             )),
+            Err(why) => Ownership::Unreadable(why),
+        },
+        Err(_) => match registered_admin(root, path) {
+            Ok(Some(admin)) => read_marker(&admin, viewer),
+            // Neither a folder nor a registration: nothing to own.
+            Ok(None) => Ownership::Unowned,
+            Err(why) => Ownership::Unreadable(why),
         },
     }
+}
+
+/// Whether `path` holds a `.git` entry of any kind. One that cannot be
+/// checked counts as present.
+fn has_git_entry(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path.join(".git")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Why this instance must not remove or adopt the worktree at `path`.
@@ -162,12 +176,19 @@ pub fn claim(
 ) -> Result<Claim, String> {
     let _lock = crate::worktree::acquire_mutation_lock(root)
         .map_err(|error| format!("could not take the repository mutation lock: {error}"))?;
-    let identity = crate::worktree::inspect_registered(root, path)
-        .map_err(|error| format!("could not verify worktree registration: {error}"))?;
-    let admin = identity.admin_dir().as_path().to_path_buf();
-    if identity.common_dir().as_path() == admin.as_path() {
-        return Err(format!("{} is not a linked worktree", path.display()));
-    }
+    let admin = match crate::worktree::inspect_registered(root, path) {
+        Ok(identity) if identity.common_dir() == identity.admin_dir() => {
+            return Err(format!("{} is not a linked worktree", path.display()));
+        }
+        Ok(identity) => identity.admin_dir().as_path().to_path_buf(),
+        Err(error) if path.exists() => {
+            return Err(format!("could not verify worktree registration: {error}"));
+        }
+        // The folder is gone (deleted, or its disk is not mounted) but Git
+        // still lists it: the registration can change hands.
+        Err(error) => registered_admin(root, path)?
+            .ok_or_else(|| format!("could not verify worktree registration: {error}"))?,
+    };
     let current = read_marker(&admin, owner);
     if current == Ownership::Ours {
         return Ok(Claim::AlreadyOurs);
@@ -208,19 +229,38 @@ fn read_marker(admin: &Path, viewer: &InstanceOwner) -> Ownership {
     }
 }
 
-/// The Git admin directory of the linked worktree at `path`: through its
-/// `.git` file, or, when the folder is gone, through the repository's own list.
-fn admin_dir(root: &Path, path: &Path) -> Option<PathBuf> {
-    if path.exists() {
-        let identity = crate::worktree::inspect_registered(root, path).ok()?;
-        if identity.common_dir().as_path() == identity.admin_dir().as_path() {
-            return None;
-        }
-        return Some(identity.admin_dir().as_path().to_path_buf());
+/// The admin directory that the repository's own list gives for `path`,
+/// whether or not the folder is still there. `Err` when the list cannot be
+/// read, which must never pass for "not registered".
+fn registered_admin(root: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
+    let list = util::git_common_dir(root).join("worktrees");
+    let unreadable = |error: std::io::Error| {
+        format!(
+            "could not read the worktree list {}: {error}",
+            list.display()
+        )
+    };
+    let admins = match std::fs::read_dir(&list) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        entries => entries
+            .and_then(|entries| {
+                entries
+                    .map(|entry| Ok(entry?.path()))
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .map_err(unreadable)?,
+    };
+    if admins.is_empty() {
+        return Ok(None);
     }
     let resolved = crate::sandbox_runtime_escape::canonical_or_normalized(path);
-    let expected_common = crate::repo::canonical_common_dir(root).ok()?;
-    admin_entries(root).find(|admin| {
+    let expected_common = crate::repo::canonical_common_dir(root).map_err(|error| {
+        format!(
+            "could not verify the repository {}: {error}",
+            root.display()
+        )
+    })?;
+    Ok(admins.into_iter().find(|admin| {
         admin_common_dir(admin).as_deref() == Some(expected_common.as_path())
             && checkout_pointer(admin)
                 .as_deref()
@@ -230,7 +270,7 @@ fn admin_dir(root: &Path, path: &Path) -> Option<PathBuf> {
                         || crate::sandbox_runtime_escape::canonical_or_normalized(checkout)
                             == resolved
                 })
-    })
+    }))
 }
 
 fn admin_entries(root: &Path) -> impl Iterator<Item = PathBuf> {
@@ -251,7 +291,11 @@ fn checkout_pointer(admin: &Path) -> Option<PathBuf> {
         return None;
     }
     let target = util::path_from_git_bytes(target)?;
-    Some(if target.is_absolute() { target } else { admin.join(target) })
+    Some(if target.is_absolute() {
+        target
+    } else {
+        admin.join(target)
+    })
 }
 
 fn admin_common_dir(admin: &Path) -> Option<PathBuf> {
@@ -262,7 +306,11 @@ fn admin_common_dir(admin: &Path) -> Option<PathBuf> {
         return None;
     }
     let target = util::path_from_git_bytes(target)?;
-    let common = if target.is_absolute() { target } else { admin.join(target) };
+    let common = if target.is_absolute() {
+        target
+    } else {
+        admin.join(target)
+    };
     std::fs::canonicalize(common).ok()
 }
 
@@ -290,8 +338,9 @@ impl ForeignRegistrations {
         let mut held = Self {
             locks: Vec::new(),
             _mutation: Some(
-                crate::worktree::acquire_mutation_lock(root)
-                    .map_err(|error| format!("could not take the repository mutation lock: {error}"))?,
+                crate::worktree::acquire_mutation_lock(root).map_err(|error| {
+                    format!("could not take the repository mutation lock: {error}")
+                })?,
             ),
         };
         for admin in admin_entries(root) {
@@ -330,13 +379,21 @@ impl ForeignRegistrations {
                     let existing = std::fs::read_to_string(&lock).unwrap_or_default();
                     if existing.starts_with("thegn prune protection: ") {
                         std::fs::remove_file(&lock).map_err(|error| {
-                            format!("could not recover stale prune protection at {}: {error}", lock.display())
+                            format!(
+                                "could not recover stale prune protection at {}: {error}",
+                                lock.display()
+                            )
                         })?;
                         let mut file = std::fs::OpenOptions::new()
                             .write(true)
                             .create_new(true)
                             .open(&lock)
-                            .map_err(|error| format!("could not recover prune protection at {}: {error}", lock.display()))?;
+                            .map_err(|error| {
+                                format!(
+                                    "could not recover prune protection at {}: {error}",
+                                    lock.display()
+                                )
+                            })?;
                         writeln!(file, "thegn prune protection: {owner}").map_err(|error| {
                             if let Err(cleanup) = std::fs::remove_file(&lock) {
                                 tracing::debug!(%cleanup, lock = %lock.display(), "failed to clean incomplete prune protection lock");

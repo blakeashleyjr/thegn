@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{config_enum, config_warn};
-use crate::secretref::{BareAs, SecretRef};
 use crate::seam::Kind;
+use crate::secretref::{BareAs, SecretRef};
 
 config_enum! {
     /// Which wire protocol a `[[model_proxy.providers]]` entry speaks. `anthropic`
@@ -324,13 +324,13 @@ fn base_url_is_loopback_http(base_url: &str) -> bool {
     if url.scheme() != "http" {
         return false;
     }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+    // The typed host, not `host_str`: that keeps an IPv6 literal's brackets.
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 /// Whether the proxy daemon can resolve this ref: it reads only `env:` and
@@ -415,8 +415,10 @@ impl ModelProxyConfig {
             let has_key_reference = std::iter::once(&p.api_key)
                 .chain(p.api_keys.iter())
                 .any(|key| SecretRef::parse(key.trim(), BareAs::Literal).is_configured());
-            if matches!(p.kind, ModelProviderKind::Openai | ModelProviderKind::Anthropic)
-                && has_key_reference
+            if matches!(
+                p.kind,
+                ModelProviderKind::Openai | ModelProviderKind::Anthropic
+            ) && has_key_reference
                 && !base_url_is_https(&p.base_url)
                 && !base_url_is_loopback_http(&p.base_url)
             {
@@ -595,7 +597,11 @@ impl ModelProxyConfig {
                 self.budget.on_breach,
                 BudgetBreach::Refuse | BudgetBreach::Downgrade
             )
-            && self.budget.scopes.values().any(|limit| limit.cost_usd.is_some());
+            && self
+                .budget
+                .scopes
+                .values()
+                .any(|limit| limit.cost_usd.is_some());
         if hard_cost_cap {
             let mut reported = std::collections::HashSet::new();
             for route in &self.routes {
@@ -971,7 +977,10 @@ mod tests {
                 ..Default::default()
             });
             let errors = c.validate().join(" ");
-            assert!(errors.contains("keyed") && errors.contains("must use https"), "{errors}");
+            assert!(
+                errors.contains("keyed") && errors.contains("must use https"),
+                "{errors}"
+            );
 
             let mut c = ModelProxyConfig {
                 enabled: true,
@@ -1351,7 +1360,10 @@ mod tests {
 
             let errors = config.validate();
             assert_eq!(
-                errors.iter().filter(|error| error.contains("has no input_usd_per_mtok")).count(),
+                errors
+                    .iter()
+                    .filter(|error| error.contains("has no input_usd_per_mtok"))
+                    .count(),
                 1,
                 "{on_breach:?}: {errors:?}"
             );
@@ -1389,15 +1401,28 @@ mod tests {
 
         let mut subscription = config.clone();
         subscription.providers[0].subscription = true;
-        assert!(subscription.validate().is_empty(), "{:?}", subscription.validate());
+        assert!(
+            subscription.validate().is_empty(),
+            "{:?}",
+            subscription.validate()
+        );
 
         let mut warn = config.clone();
         warn.budget.on_breach = BudgetBreach::Warn;
         assert!(warn.validate().is_empty(), "{:?}", warn.validate());
 
         let mut tokens_only = config.clone();
-        tokens_only.budget.scopes.get_mut("global").unwrap().cost_usd = None;
-        assert!(tokens_only.validate().is_empty(), "{:?}", tokens_only.validate());
+        tokens_only
+            .budget
+            .scopes
+            .get_mut("global")
+            .unwrap()
+            .cost_usd = None;
+        assert!(
+            tokens_only.validate().is_empty(),
+            "{:?}",
+            tokens_only.validate()
+        );
 
         let mut disabled = config;
         disabled.budget.enabled = false;

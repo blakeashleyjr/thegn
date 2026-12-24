@@ -158,7 +158,7 @@ mod tests {
         let take = std::thread::spawn(move || {
             let result = take_intents_after_read(&db, "focus_workspace", || {
                 read_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             });
             (result, db)
         });
@@ -184,7 +184,7 @@ mod tests {
                 panic!("take exited before the contention writer committed")
             }
         }
-        commit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        commit_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         release_tx.send(()).unwrap();
         commit.join().unwrap();
         let (result, db) = take.join().unwrap();

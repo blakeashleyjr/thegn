@@ -59,6 +59,7 @@ fn every_config_key_has_a_reload_class() {
         .keys
         .iter()
         .map(|(section, key)| dotted(section, key))
+        .chain(req.scalar_maps.iter().cloned())
         .chain(roots.iter().cloned())
         .filter(|path| class_for(path).is_none())
         .collect();
@@ -82,6 +83,7 @@ fn no_reload_class_row_is_dead() {
         .iter()
         .map(|(section, key)| dotted(section, key))
         .chain(req.sections.iter().cloned())
+        .chain(req.scalar_maps.iter().cloned())
         .chain(roots)
         .collect();
     let dead: Vec<&str> = RELOAD_CLASSES

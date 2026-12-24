@@ -1040,10 +1040,8 @@ impl ModelProxyStore for Db {
                 (u128, u128, i64, i64, f64),
             >::new();
             for (tenant, kind, key, receipt_id, local, actual, legacy) in rows {
-                let (actual_adj, local_adj) = adjustments
-                    .get(&receipt_id)
-                    .copied()
-                    .unwrap_or((0, 0));
+                let (actual_adj, local_adj) =
+                    adjustments.get(&receipt_id).copied().unwrap_or((0, 0));
                 let total = totals.entry((tenant, kind, key)).or_default();
                 if let Some(value) = local {
                     let base = value.parse::<u128>().with_context(|| {
@@ -1054,8 +1052,8 @@ impl ModelProxyStore for Db {
                         .checked_add(base)
                         .context("scope local billing overflow")?;
                     if local_adj >= 0 {
-                        let delta = u128::try_from(local_adj)
-                            .context("scope local adjustment overflow")?;
+                        let delta =
+                            u128::try_from(local_adj).context("scope local adjustment overflow")?;
                         total.0 = total
                             .0
                             .checked_add(delta)
@@ -1689,7 +1687,10 @@ mod tests {
             Ok(submission) => panic!("cross-tenant replay must conflict, got {submission:?}"),
             Err(error) => format!("{error:#}"),
         };
-        assert!(error.contains("across tenants"), "unexpected error: {error}");
+        assert!(
+            error.contains("across tenants"),
+            "unexpected error: {error}"
+        );
         assert_eq!(
             db.submit_model_proxy_request(&ledger_request("shared", "sha256:a"))
                 .unwrap(),
@@ -2094,12 +2095,11 @@ mod tests {
     #[test]
     fn for_each_request_visits_the_whole_window_uncapped() {
         let db = Db::open_memory().unwrap();
-        db.conn().execute_batch("BEGIN").unwrap();
         for ts in 0..10_050 {
+            // Each put opens its own transaction.
             db.put_model_proxy_request(&req(ts, "openrouter", "ok"))
                 .unwrap();
         }
-        db.conn().execute_batch("COMMIT").unwrap();
         let mut seen = Vec::new();
         db.for_each_model_proxy_request_since(50, &mut |r| seen.push(r.ts_ms))
             .unwrap();
@@ -2214,8 +2214,14 @@ mod tests {
             .execute_batch("DROP TRIGGER temp.concurrent_writer")
             .unwrap();
         let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
-        assert!(stored.killed, "a concurrent kill-switch must not be cleared");
-        assert_eq!(stored.spent_tokens, 1150, "concurrent spend must not be lost");
+        assert!(
+            stored.killed,
+            "a concurrent kill-switch must not be cleared"
+        );
+        assert_eq!(
+            stored.spent_tokens, 1150,
+            "concurrent spend must not be lost"
+        );
         assert_eq!(stored.window_start_ms, 1000);
         assert_eq!(returned, stored, "the returned row is the stored row");
     }
@@ -2238,7 +2244,10 @@ mod tests {
         assert_eq!(r.spent_tokens, i64::MAX);
         let stored = db.model_proxy_budget_state("agent:big").unwrap().unwrap();
         assert_eq!(stored.spent_tokens, i64::MAX, "row stays readable as i64");
-        assert!(stored.killed, "overflow saturation must preserve kill switch");
+        assert!(
+            stored.killed,
+            "overflow saturation must preserve kill switch"
+        );
     }
 
     #[test]

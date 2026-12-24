@@ -397,7 +397,8 @@ pub fn read_regular_text_bounded(path: &Path, max_bytes: u64) -> std::io::Result
         ));
     }
     let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -880,9 +881,7 @@ pub fn open_or_create_owner_only_lock(path: &Path) -> std::io::Result<std::fs::F
         )
         .map_err(nix_io_error)?;
         let stat = fstat(&fd).map_err(nix_io_error)?;
-        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG)
-            || stat.st_uid != geteuid().as_raw()
-        {
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG) || stat.st_uid != geteuid().as_raw() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "lock path is not an owned regular file",
@@ -2451,8 +2450,8 @@ impl PrivateDir {
                 unlink_if_same(&self.fd, temporary.as_str(), expected);
                 return Err(nix_io_error(error));
             }
-            let sync = inject_dir_sync()
-                .and_then(|()| nix::unistd::fsync(&self.fd).map_err(nix_io_error));
+            let sync =
+                inject_dir_sync().and_then(|()| nix::unistd::fsync(&self.fd).map_err(nix_io_error));
             if strict_directory_sync {
                 finish_strict_directory_sync(sync)?;
             } else {
@@ -3241,6 +3240,7 @@ impl RootedDir {
                 let staged = fchmod(&file, Mode::from_bits_truncate(0o600))
                     .map_err(nix_io_error)
                     .and_then(|()| file.write_all(bytes))
+                    .and_then(|()| inject_write())
                     .and_then(|()| file.sync_all());
                 let result = match staged {
                     Ok(()) => renameat(&self.fd, temporary.as_str(), &self.fd, name_path)
@@ -3989,8 +3989,8 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(&probe)?;
     // Keep setuid/setgid/sticky too (`mode & 0o7777`): under a setgid parent a
     // normal mkdir inherits S_ISGID, and later files need the shared group.
-    let mode_result = std::fs::metadata(&probe)
-        .map(|metadata| full_mode_bits_from_metadata(&metadata));
+    let mode_result =
+        std::fs::metadata(&probe).map(|metadata| full_mode_bits_from_metadata(&metadata));
     let remove_result = std::fs::remove_dir(&probe);
     remove_result?;
     let mode = mode_result?;
@@ -6058,13 +6058,8 @@ mod tests {
 
     #[test]
     fn bounded_read_reports_capacity_overflow_without_panicking() {
-        let error = read_bounded(
-            &b""[..],
-            usize::MAX as u64,
-            usize::MAX as u64,
-            "big",
-        )
-        .unwrap_err();
+        let error =
+            read_bounded(&b""[..], usize::MAX as u64, usize::MAX as u64, "big").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
     }
 

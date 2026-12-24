@@ -15,7 +15,7 @@
 //! option ordering and sends remote scripts through the shared safe wrapper.
 
 use crate::remote::{
-    control_mux, ssh_base_with, ssh_remote_command, ssh_remote_command_body, REMOTE_PATH_PRELUDE,
+    REMOTE_PATH_PRELUDE, control_mux, ssh_base_with, ssh_remote_command, ssh_remote_command_body,
 };
 use crate::util;
 use sha2::{Digest, Sha256};
@@ -1145,9 +1145,10 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
             let success = other.exit_success();
             match other.into_stderr() {
                 Ok((true, _)) => Ok(()),
-                Ok((false, stderr)) => {
-                    Err(format!("`{shown}` failed: {}", lifecycle_stderr_display(&stderr)))
-                }
+                Ok((false, stderr)) => Err(format!(
+                    "`{shown}` failed: {}",
+                    lifecycle_stderr_display(&stderr)
+                )),
                 Err(error)
                     if success == Some(true)
                         && matches!(
@@ -1295,7 +1296,7 @@ mod tests {
         let token = format!("ghp_{}", "a".repeat(36));
         let script = format!(
             "printf '%s\\033]52;c;cHduZWQ=\\007\\n' 'bad credential {token}' >&2; \
-             printf '%s %s\\n' \"$1\" \"$2\" >&2; exit 1"
+             printf '%s %s\\n' \"$0\" \"$1\" >&2; exit 1"
         );
         let err = run_argv_bounded(
             &argv(&["sh", "-c", &script, "--api-token", "flag-secret-value"]),
@@ -1618,7 +1619,10 @@ mod tests {
         let decoded = decode_ssh_wrapper(argv.last().unwrap());
         let prelude = decoded.find(REMOTE_PATH_PRELUDE).unwrap();
         let lookup = decoded.find("command -v podman").unwrap();
-        assert!(prelude < lookup, "PATH prelude follows probe lookup: {decoded}");
+        assert!(
+            prelude < lookup,
+            "PATH prelude follows probe lookup: {decoded}"
+        );
     }
 
     #[test]
@@ -1794,7 +1798,7 @@ mod tests {
             .arg("-c")
             .arg(script)
             .env("PATH", "")
-            .env("HOME", home.path())
+            .envs(crate::testenv::state_env_all(home.path()))
             .current_dir(home.path())
             .output()
             .expect("run fake remote launch script");

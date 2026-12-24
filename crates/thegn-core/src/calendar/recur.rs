@@ -712,8 +712,10 @@ pub fn parse_ics_datetime(s: &str) -> Option<NaiveDateTime> {
 
 /// Local cap on one sub-daily walk, independent of the shared budget: a
 /// SECONDLY rule over a month is millions of instants and no UI wants them.
-/// Reaching it is a refusal ([`ExpansionError::Budget`]), never a silently
-/// truncated list.
+/// Reaching it is a refusal ([`ExpansionError::UnsupportedRecurrence`]), never
+/// a silently truncated list. It is a ceiling only this one rule exceeds, so
+/// the refusal is row-local: one hostile feed row must not blank every
+/// account's month and silence every reminder.
 const MAX_SUBDAILY_STEPS: usize = 200_000;
 
 fn work_exhausted() -> ExpansionError {
@@ -865,9 +867,7 @@ fn local_in_zone(at: DateTime<Utc>, zone: chrono_tz::Tz) -> Option<NaiveDateTime
 /// range is a row-local [`ExpansionError::InvalidSpan`], never a panic.
 fn local_of(t: &EventTime, zone: Option<chrono_tz::Tz>) -> Result<NaiveDateTime, ExpansionError> {
     match t {
-        EventTime::Date { date } => date
-            .and_hms_opt(0, 0, 0)
-            .ok_or(ExpansionError::InvalidSpan),
+        EventTime::Date { date } => date.and_hms_opt(0, 0, 0).ok_or(ExpansionError::InvalidSpan),
         EventTime::Zoned { local, zone: z } => match (z.resolve(), zone) {
             (Some(from), Some(to)) if from != to => {
                 let at = super::tz::resolve_local(*local, from, super::GapPolicy::ShiftForward)
@@ -1210,7 +1210,7 @@ fn expand_subdaily(
     let mut set: Vec<NaiveDateTime> = Vec::new();
     loop {
         if steps >= MAX_SUBDAILY_STEPS {
-            return Err(work_exhausted());
+            return Err(ExpansionError::UnsupportedRecurrence);
         }
         steps += 1;
         budget.recurrence_work(cost.subdaily_filter)?;
@@ -1229,19 +1229,20 @@ fn expand_subdaily(
                 .as_deref()
                 .and_then(|values| values.iter().copied().min())
                 .unwrap_or_else(|| cur.second());
-            cur.date()
-                .and_hms_opt(cur.hour(), minute, second)
-                .map(|t| {
-                    if minute == cur.minute() && second == cur.second() {
-                        cur
-                    } else {
-                        t
-                    }
-                })
+            cur.date().and_hms_opt(cur.hour(), minute, second).map(|t| {
+                if minute == cur.minute() && second == cur.second() {
+                    cur
+                } else {
+                    t
+                }
+            })
         } else {
             Some(cur)
         };
-        if exact_end.zip(earliest).is_some_and(|(end, first)| first > end) {
+        if exact_end
+            .zip(earliest)
+            .is_some_and(|(end, first)| first > end)
+        {
             break;
         }
         set.clear();
@@ -1287,9 +1288,10 @@ fn expand_subdaily(
                 out.push(t);
             }
             if r.count.is_some_and(|c| emitted >= c) {
-                // Stop once the final counted occurrence has been processed,
-                // even when it lies before the window.
-                break;
+                // Stop the whole walk (not just this interval's set) once the
+                // final counted occurrence has been processed, even when it
+                // lies before the window.
+                return Ok(out);
             }
         }
         // The end of the representable calendar: nothing later exists.

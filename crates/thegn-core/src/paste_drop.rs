@@ -143,7 +143,11 @@ mod tests {
     fn unframe(output: &[u8]) -> &[u8] {
         assert!(output.len() >= 2, "missing NUL frame: {output:?}");
         assert_eq!(output[0], 0, "missing opening NUL: {output:?}");
-        assert_eq!(output[output.len() - 1], 0, "missing closing NUL: {output:?}");
+        assert_eq!(
+            output[output.len() - 1],
+            0,
+            "missing closing NUL: {output:?}"
+        );
         &output[1..output.len() - 1]
     }
 
@@ -284,7 +288,10 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
         let printed = unframe(&out.stdout);
         let expected = worktree.canonicalize().unwrap().join("paste/img-1-ab.png");
-        assert_eq!(std::path::Path::new(std::str::from_utf8(printed).unwrap()), expected);
+        assert_eq!(
+            std::path::Path::new(std::str::from_utf8(printed).unwrap()),
+            expected
+        );
     }
 
     /// A legal directory name with an embedded newline is printed as one
@@ -338,7 +345,12 @@ mod tests {
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
         let printed = String::from_utf8(out.stdout).unwrap();
-        let printed = std::path::Path::new(printed.trim_end());
+        // The path is a NUL-framed record.
+        let printed = printed
+            .strip_prefix('\0')
+            .and_then(|rest| rest.strip_suffix('\0'))
+            .unwrap();
+        let printed = std::path::Path::new(printed);
         let expected = worktree
             .path()
             .canonicalize()

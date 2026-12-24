@@ -46,7 +46,9 @@ fn allocated_while<T>(f: impl FnOnce() -> T) -> (T, usize) {
 fn a_scalar_override_does_not_clone_the_whole_config_tree() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    const ENTRIES: usize = 800;
+    // As large as the config scanner's work limit admits, so the identity
+    // table dominates the serialized tree.
+    const ENTRIES: usize = 60;
     const VALUE_BYTES: usize = 4096;
     let value = "x".repeat(VALUE_BYTES);
     let mut body = String::from("base_branch = \"trunk\"\n[identities.big.accounts]\n");
@@ -60,10 +62,12 @@ fn a_scalar_override_does_not_clone_the_whole_config_tree() {
         Config::try_load_layered(&env, overrides, Some(path.clone())).unwrap()
     };
 
-    // Warm the process-wide loader caches (legacy-key scan, duration cache)
-    // so both measured calls execute the same code path.
-    {
-        let warm = load(&[]);
+    let overrides = vec!["repo_scan_depth=deep".to_string()];
+
+    // Warm the process-wide loader caches (legacy-key scan, duration cache,
+    // the config schema an override is checked against) so the measured calls
+    // differ only in per-call work.
+    for warm in [load(&[]), load(&overrides)] {
         assert_eq!(warm.base_branch, "trunk");
     }
 
@@ -71,7 +75,6 @@ fn a_scalar_override_does_not_clone_the_whole_config_tree() {
     let tree_bytes = serde_json::to_vec(&base_cfg).unwrap().len();
     let base_depth = base_cfg.repo_scan_depth;
 
-    let overrides = vec!["repo_scan_depth=deep".to_string()];
     let (override_cfg, override_bytes) = allocated_while(|| load(&overrides));
     // The rejected override leaves the config untouched.
     assert_eq!(override_cfg.repo_scan_depth, base_depth);

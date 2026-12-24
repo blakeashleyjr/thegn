@@ -295,7 +295,7 @@ impl SemanticStore for Db {
     fn callers_of(&self, dst_id: &str) -> Result<Vec<SemEntityRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            r#"SELECT e.id, e.file, e.name, e.kind, e.span, e.source_hash
+            r#"SELECT DISTINCT e.id, e.file, e.name, e.kind, e.span, e.source_hash
                FROM sem_edge g
                JOIN sem_entity e ON e.id = g.src_id
                WHERE g.dst_id = ?1"#,
@@ -445,13 +445,7 @@ impl Db {
                         })
                         .collect()
                 });
-                if owners
-                    .iter()
-                    .filter(|(registered, canonical)| {
-                        identity.starts_with(canonical)
-                            || Path::new(&file).starts_with(trim_root(registered))
-                    })
-                    .max_by_key(|(_, canonical)| canonical.as_os_str().len())
+                if owning_root(owners, Path::new(&file), &identity)
                     .is_none_or(|(_, owner)| owner == &root_identity)
                 {
                     stale.push(file);
@@ -491,12 +485,18 @@ impl Db {
     ) -> Result<(usize, i64)> {
         self.transaction_immediate(|db| {
             let tx = db.conn();
-            let roots = {
+            let roots: Vec<(String, std::path::PathBuf)> = {
                 let mut stmt = self
                     .conn()
                     .prepare("SELECT worktree FROM worktrees WHERE worktree != ''")?;
                 let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|root| {
+                        let identity = path_identity(Path::new(trim_root(&root)));
+                        (root, identity)
+                    })
+                    .collect()
             };
             let candidates = {
                 let mut stmt = tx.prepare(
@@ -527,11 +527,8 @@ impl Db {
                     if !file_is_gone(path) {
                         return false;
                     }
-                    let matching_root = roots
-                        .iter()
-                        .filter(|root| path.starts_with(Path::new(root.as_str())))
-                        .max_by_key(|root| root.len());
-                    matching_root.is_none_or(|root| {
+                    let matching_root = owning_root(&roots, path, &path_identity(path));
+                    matching_root.is_none_or(|(root, _)| {
                         *root_liveness.entry(root.as_str()).or_insert_with(|| {
                             let root_path = Path::new(root);
                             root_path.is_dir() && root_path.join(".git").exists()
@@ -563,6 +560,22 @@ impl Db {
             Ok((scanned, next_rowid))
         })
     }
+}
+
+/// Most-specific registered worktree owning `file`: a root matches either the
+/// canonical identity or the stored lexical spelling, so a symlink alias does
+/// not let a live outer root claim a nested worktree's file.
+fn owning_root<'a>(
+    roots: &'a [(String, std::path::PathBuf)],
+    file: &Path,
+    identity: &Path,
+) -> Option<&'a (String, std::path::PathBuf)> {
+    roots
+        .iter()
+        .filter(|(root, canonical)| {
+            identity.starts_with(canonical) || file.starts_with(trim_root(root))
+        })
+        .max_by_key(|(_, canonical)| canonical.as_os_str().len())
 }
 
 /// `true` only when the file is positively absent. `Path::exists()` folds

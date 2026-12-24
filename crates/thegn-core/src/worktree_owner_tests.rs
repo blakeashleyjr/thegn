@@ -78,15 +78,34 @@ fn failed_owner_marker_publication_fails_and_rolls_back_creation() {
         return;
     }
     let fixture = Fixture::new();
-    let path = fixture.lane.parent().unwrap().join("unowned-if-marker-fails");
-    let error = crate::fsperm::with_private_write_fault(
-        crate::fsperm::PrivateWriteFault::Write,
-        || crate::worktree::add_checked(&fixture.root, "tg/marker-fails", "main", &path, &Config::default()),
-    )
-    .unwrap_err();
-    assert!(error.contains("could not record this instance as the owner"), "{error}");
-    assert!(!path.exists(), "failed owner publication removes the checkout");
-    assert!(!crate::worktree::branch_exists(&fixture.root, "tg/marker-fails"));
+    let path = fixture
+        .lane
+        .parent()
+        .unwrap()
+        .join("unowned-if-marker-fails");
+    let error =
+        crate::fsperm::with_private_write_fault(crate::fsperm::PrivateWriteFault::Write, || {
+            crate::worktree::add_checked(
+                &fixture.root,
+                "tg/marker-fails",
+                "main",
+                &path,
+                &Config::default(),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        error.contains("could not record this instance as the owner"),
+        "{error}"
+    );
+    assert!(
+        !path.exists(),
+        "failed owner publication removes the checkout"
+    );
+    assert!(!crate::worktree::branch_exists(
+        &fixture.root,
+        "tg/marker-fails"
+    ));
 }
 
 #[test]
@@ -127,7 +146,9 @@ fn pruning_registrations_keeps_another_instances_missing_worktree() {
     assert!(refusal(&fixture.root, &fixture.lane).is_some());
     crate::worktree::prune_registrations(&fixture.root).unwrap();
     assert!(fixture.registered());
-    let admin = admin_dir(&fixture.root, &fixture.lane).unwrap();
+    let admin = registered_admin(&fixture.root, &fixture.lane)
+        .unwrap()
+        .unwrap();
     assert!(!admin.join("locked").exists(), "temporary lock was left");
 
     claim(
@@ -144,7 +165,8 @@ fn pruning_registrations_keeps_another_instances_missing_worktree() {
 #[test]
 fn claim_stamps_unowned_and_never_steals_without_take_over() {
     let fixture = Fixture::new();
-    let marker = admin_dir(&fixture.root, &fixture.lane)
+    let marker = registered_admin(&fixture.root, &fixture.lane)
+        .unwrap()
         .unwrap()
         .join(MARKER);
     std::fs::remove_file(&marker).unwrap();
@@ -161,7 +183,8 @@ fn claim_stamps_unowned_and_never_steals_without_take_over() {
 #[test]
 fn unreadable_marker_fails_closed_and_output_has_no_control_characters() {
     let fixture = Fixture::new();
-    let marker = admin_dir(&fixture.root, &fixture.lane)
+    let marker = registered_admin(&fixture.root, &fixture.lane)
+        .unwrap()
         .unwrap()
         .join(MARKER);
     for contents in [b"not json".to_vec(), vec![b' '; 20 * 1024]] {
@@ -192,9 +215,25 @@ fn main_checkout_and_non_repositories_are_unowned() {
 }
 
 #[test]
+fn a_registered_checkout_that_lost_its_git_file_is_never_unowned() {
+    let fixture = Fixture::new();
+    std::fs::remove_file(fixture.lane.join(".git")).unwrap();
+    assert!(matches!(
+        ownership(&fixture.root, &fixture.lane),
+        Ownership::Unreadable(_)
+    ));
+}
+
+#[test]
 fn ownership_refuses_a_checkout_registered_to_another_repository() {
     let fixture = Fixture::new();
-    let other = fixture.lane.parent().unwrap().parent().unwrap().join("other-repo");
+    let other = fixture
+        .lane
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("other-repo");
     std::fs::create_dir(&other).unwrap();
     for args in [
         &(["init", "-q", "-b", "main"][..]),

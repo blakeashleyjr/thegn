@@ -2357,9 +2357,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[cfg(unix)]
     #[test]
     fn detect_does_not_read_non_regular_flake_or_envrc() {
+        if !cfg!(unix) {
+            return;
+        }
         // The probe guards reads with `[ -f ... ]`; a FIFO would otherwise block
         // `detect` forever on open (and a /dev/zero symlink would read forever).
         let d = tmp("non_regular");
@@ -2405,17 +2407,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[cfg(unix)]
     #[test]
     fn detect_unreadable_envrc_keeps_direnv_presence() {
+        if !cfg!(unix) {
+            return;
+        }
         // `.envrc` presence is the probe's `[ -f .envrc ]`, independent of
         // whether the file can be read for `use flake`.
-        use std::os::unix::fs::PermissionsExt;
         let d = tmp("envrc_unreadable");
         write(&d, "flake.nix", "{ outputs = { devShells.default = 1; }; }");
         write(&d, ".envrc", "use flake\n");
         let envrc = d.join(".envrc");
-        std::fs::set_permissions(&envrc, std::fs::Permissions::from_mode(0o000)).unwrap();
+        crate::fsperm::set_mode_for_test(&envrc, 0o000).unwrap();
         // Privileged users who can bypass file permissions cannot exercise the
         // genuine read error this regression depends on.
         if std::fs::read(&envrc).is_ok() {
@@ -2429,11 +2432,7 @@ mod tests {
         assert!(!r.direnv_uses_flake, "{r:?}");
         let probe = detect_from_probe("FLAKE_DEVSHELL=1\nDIRENV=1\n");
         assert_eq!(
-            (
-                r.nix_flake_devshell,
-                r.direnv,
-                r.direnv_uses_flake
-            ),
+            (r.nix_flake_devshell, r.direnv, r.direnv_uses_flake),
             (
                 probe.nix_flake_devshell,
                 probe.direnv,
@@ -2445,7 +2444,7 @@ mod tests {
             p.steps.iter().any(|s| s.id == "direnv"),
             "direnv install step must stay in the Nix plan"
         );
-        std::fs::set_permissions(&envrc, std::fs::Permissions::from_mode(0o644)).unwrap();
+        crate::fsperm::set_mode_for_test(&envrc, 0o644).unwrap();
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);
     }

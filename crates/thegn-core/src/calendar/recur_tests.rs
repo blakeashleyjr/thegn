@@ -1230,9 +1230,7 @@ fn an_exhausted_subdaily_count_stops_before_scanning_rejected_candidates() {
     // DTSTART consumes the sole COUNT occurrence before the February window;
     // the rejected seconds after it must not exhaust the recurrence budget.
     let rec = Recurrence {
-        rules: vec![
-            RRule::parse("FREQ=SECONDLY;COUNT=1;BYMONTH=1;BYSECOND=0").unwrap(),
-        ],
+        rules: vec![RRule::parse("FREQ=SECONDLY;COUNT=1;BYMONTH=1;BYSECOND=0").unwrap()],
         rdates: vec![
             EventTime::Zoned {
                 local: dt(2026, 2, 2, 9, 0),
@@ -1449,8 +1447,8 @@ fn a_monotonic_subdaily_until_stops_without_a_dst_margin_scan() {
             ..Default::default()
         };
         let mut budget = ExpansionBudget::limited(1, 10, 10, 1, 10, 10_000);
-        let got = expand_local_bounded(&rec, start, d(2026, 1, 1), d(2026, 1, 1), &mut budget)
-            .unwrap();
+        let got =
+            expand_local_bounded(&rec, start, d(2026, 1, 1), d(2026, 1, 1), &mut budget).unwrap();
         assert_eq!(got, vec![start], "{rule}");
     }
 }
@@ -2226,9 +2224,10 @@ fn subdaily_bysetpos_scans_are_charged_to_recurrence_work() {
 fn subdaily_time_filter_scans_are_charged_to_recurrence_work() {
     let mut rule = RRule::parse("FREQ=SECONDLY").unwrap();
     // BYSECOND retains duplicates and is scanned linearly at every stepped
-    // second. 60 never matches an ordinary second, so nothing materializes and
-    // only the shared work budget can stop the walk.
-    rule.by_second = vec![60; 400];
+    // second. 61 never matches a real second (60 is refused outright as a leap
+    // second), so nothing materializes and only the shared work budget can stop
+    // the walk.
+    rule.by_second = vec![61; 400];
     let rec = Recurrence {
         rules: vec![rule],
         ..Default::default()

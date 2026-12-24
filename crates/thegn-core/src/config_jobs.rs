@@ -576,8 +576,12 @@ mod tests {
         assert!(ceiling_errs(&cfg).is_empty());
         provider(&mut cfg, 16_801, 86_400);
         assert_eq!(ceiling_errs(&cfg).len(), 1);
-        // A shorter lifetime lowers it, even for the default budgets.
+        // A shorter lifetime lowers it. An inherited deadline is clamped to fit
+        // (see `inherited_deadline_is_clamped_to_a_shorter_vercel_lifetime`); an
+        // explicit one is refused.
         provider(&mut cfg, 0, 1800);
+        assert!(ceiling_errs(&cfg).is_empty());
+        provider(&mut cfg, 601, 1800);
         let errs = ceiling_errs(&cfg);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].ends_with("session ceiling of 1800s"), "{errs:?}");
@@ -590,10 +594,12 @@ mod tests {
     fn the_vercel_ceiling_binds_only_envs_that_run_jobs() {
         let mut cfg = Config::default();
         let mut hobby = env("vercel");
-        hobby.provider.max_lifetime_secs = 2700;
+        // Too short for the transfer budget and teardown alone, so not even a
+        // clamped deadline makes a job fit.
+        hobby.provider.max_lifetime_secs = 1100;
         cfg.env.insert("vx".into(), hobby);
-        // An interactive-only env capped at 45 minutes was valid before the
-        // budgets existed and stays valid.
+        // An interactive-only env with that cap was valid before the budgets
+        // existed and stays valid.
         assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
         // A project binding makes it a job env, reported once.
         let mut ws = crate::config::WorkspaceConfig::default();
@@ -620,8 +626,15 @@ mod tests {
         assert_eq!(cfg.jobs.attempt_budgets_secs(pc), (1500, 900));
         assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
 
-        cfg.env.get_mut("vx").unwrap().provider.job_attempt_deadline_secs = 1200;
-        assert_eq!(cfg.jobs.attempt_budgets_secs(&cfg.env["vx"].provider), (1200, 900));
+        cfg.env
+            .get_mut("vx")
+            .unwrap()
+            .provider
+            .job_attempt_deadline_secs = 1200;
+        assert_eq!(
+            cfg.jobs.attempt_budgets_secs(&cfg.env["vx"].provider),
+            (1200, 900)
+        );
         assert!(cfg.jobs.validate("jobs", &cfg).is_empty());
     }
 
