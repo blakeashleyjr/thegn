@@ -4217,6 +4217,29 @@ impl Default for LogConfig {
 }
 
 impl LogConfig {
+    /// Whether `[log] level` is set by a source other than the built-in default:
+    /// the config file (`path`, else the default location), the active profile
+    /// overlay, or a `--set` override. The loaded `level` alone cannot say,
+    /// because an explicit `info` equals the default. Environment variables are
+    /// not consulted here. A source that cannot be read counts as not set.
+    pub fn level_configured(path: Option<PathBuf>, overrides: &[String]) -> bool {
+        if overrides.iter().any(|ov| {
+            ov.split_once('=')
+                .is_some_and(|(key, _)| crate::config_compat::canonical_key(key) == "log.level")
+        }) {
+            return true;
+        }
+        let sets_level = |file: &Path| {
+            matches!(read_tolerant_config_source(file), Ok(Some(body))
+                if toml::from_str::<toml::Value>(&body)
+                    .ok()
+                    .and_then(|raw| raw.get("log")?.get("level").cloned())
+                    .is_some())
+        };
+        sets_level(&path.unwrap_or_else(Config::path))
+            || Config::profile_overlay_path(&ProcessEnv).is_some_and(|file| sets_level(&file))
+    }
+
     /// The resolved log directory (default under `$XDG_STATE_HOME/thegn`).
     /// A nonblank `dir` is used literally, trailing whitespace included, so an
     /// existing destination keeps naming the same directory.

@@ -1760,6 +1760,8 @@ async fn run(
     // fixing the old pinned-5MB×5 default. The WARN+ in-memory ring is always on
     // (zero I/O until a crash) so a headless daemon panic (`proc=daemon`) leaves
     // a crash report even though its stdio is nulled and `THEGN_LOG` is unset.
+    // `thegn serve` additionally mirrors to stderr when stderr is not a TTY
+    // (container logs).
     thegn_core::diagnostics::set_ring_capacity(cfg.diagnostics.ring_size);
     thegn_core::diagnostics::configure_crash(
         cfg.diagnostics.crash_reports,
@@ -1769,7 +1771,21 @@ async fn run(
     {
         let mut log = cfg.log.clone();
         log.file = cfg.log.file || std::env::var_os("THEGN_LOG").is_some();
-        thegn_core::log_trace::install(thegn_core::log_trace::Role::Daemon, &log);
+        let role = if serve.is_some() {
+            // Serve logs WARN+ unless `[log] level`, `THEGN_LOG_LEVEL` or
+            // `THEGN_LOG` says otherwise; plain daemon keeps `cfg.log` as is.
+            log = thegn_core::log_trace::serve_log_config(
+                &log,
+                thegn_core::config::LogConfig::level_configured(
+                    crate::config_source::path(),
+                    &crate::config_source::overrides(),
+                ),
+            );
+            thegn_core::log_trace::Role::Serve
+        } else {
+            thegn_core::log_trace::Role::Daemon
+        };
+        thegn_core::log_trace::install(role, &log);
     }
     let serve_transport = serve
         .as_ref()

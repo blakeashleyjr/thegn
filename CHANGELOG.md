@@ -7,6 +7,10 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
+
 ### Fixed
 
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
