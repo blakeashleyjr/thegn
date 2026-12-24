@@ -3,13 +3,41 @@ use super::*;
 const TUI: &str = include_str!("../../../../../test/tui-default-chords.tsv");
 
 const ALLOW: &[(&str, &str, &str)] = &[
-    ("Alt b", "open-pipeline-board", "Alt+B remains the browser-safe sidebar toggle; owner follow-up is needed to move one of these actions."),
-    ("Alt g", "lazygit", "Alt+G remains the browser-safe right-panel toggle; owner follow-up is needed to move one of these actions."),
-    ("Alt p", "new-pane", "Alt+P remains the browser-safe palette chord; owner follow-up is needed to move one of these actions."),
-    ("Ctrl Alt f", "files-drawer", "Ctrl+Alt+F is the GUI file search chord; the drawer is available from the leader."),
-    ("Ctrl g", "toggle-key-lock", "Ctrl+G belongs to terminal programs; the GUI lock uses Ctrl+Shift+K and leader Z."),
-    ("PageUp", "scroll-up", "Bare PageUp is the panel section key; Shift+PageUp scrolls the pane."),
-    ("PageDown", "scroll-down", "Bare PageDown is the panel section key; Shift+PageDown scrolls the pane."),
+    (
+        "Alt b",
+        "open-pipeline-board",
+        "Alt+B remains the browser-safe sidebar toggle; the board is available with leader B.",
+    ),
+    (
+        "Alt g",
+        "lazygit",
+        "Alt+G remains the browser-safe right-panel toggle; owner follow-up is needed to move one of these actions.",
+    ),
+    (
+        "Alt p",
+        "new-pane",
+        "Alt+P remains the browser-safe palette chord; owner follow-up is needed to move one of these actions.",
+    ),
+    (
+        "Ctrl Alt f",
+        "files-drawer",
+        "Ctrl+Alt+F is the GUI file search chord; the drawer is available from the leader.",
+    ),
+    (
+        "Ctrl g",
+        "toggle-key-lock",
+        "Ctrl+G belongs to terminal programs; the GUI lock uses Ctrl+Shift+K and leader Z.",
+    ),
+    (
+        "PageUp",
+        "scroll-up",
+        "Bare PageUp is the panel section key; Shift+PageUp scrolls the pane.",
+    ),
+    (
+        "PageDown",
+        "scroll-down",
+        "Bare PageDown is the panel section key; Shift+PageDown scrolls the pane.",
+    ),
     ("Alt i", "jump-lead", "There is no GUI action for this id yet."),
     ("Alt [", "rotate-split-ccw", "There is no GUI action for this id yet."),
     ("Alt ]", "rotate-split-cw", "There is no GUI action for this id yet."),
@@ -77,17 +105,21 @@ fn the_gui_defaults_match_the_tui_defaults_or_are_allow_listed() {
         let seq = parse(chord).unwrap_or_else(|error| panic!("{chord}: {error}"));
         let want = UiAction::from_id(id);
         let got = fire(&km, &seq);
-        if want.is_none() || got != want {
-            if !ALLOW.iter().any(|(allowed_chord, allowed_id, _)| {
+        if (want.is_none() || got != want)
+            && !ALLOW.iter().any(|(allowed_chord, allowed_id, _)| {
                 *allowed_chord == chord && *allowed_id == id
-            }) {
-                unexpected.push(format!(
-                    "{chord} → {id}: GUI fires {got:?}; bind it or add an ALLOW entry with a reason"
-                ));
-            }
+            })
+        {
+            unexpected.push(format!(
+                "{chord} → {id}: GUI fires {got:?}; bind it or add an ALLOW entry with a reason"
+            ));
         }
     }
-    assert!(unexpected.is_empty(), "GUI/TUI default chord divergences:\n  {}", unexpected.join("\n  "));
+    assert!(
+        unexpected.is_empty(),
+        "GUI/TUI default chord divergences:\n  {}",
+        unexpected.join("\n  ")
+    );
 }
 
 #[test]

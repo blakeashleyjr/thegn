@@ -172,7 +172,7 @@ fn the_same_keys_are_app_chords_wherever_no_program_is_typing() {
             (
                 Key::Char('b'),
                 Mods::CTRL | Mods::ALT,
-                UiAction::OpenPipelineBoard,
+                UiAction::ToggleStrip,
             ),
             (Key::Char('w'), Mods::ALT, UiAction::NewWorktree),
             (Key::Char('1'), Mods::ALT, UiAction::SummonWorktree(1)),
@@ -546,14 +546,14 @@ fn shared_decoder_routes_reserved_chords_and_replaced_defaults() {
     let mut km = Keymap::new();
     let mut st = SeqState::default();
     assert_eq!(
-        press(&km, &mut st, Ctx::PaneObserver, Key::Char('k'), Mods::CTRL),
+        press(&km, &mut st, Ctx::PaneObserver, Key::Char(' '), Mods::CTRL),
         act(UiAction::OpenPalette)
     );
 
     let report = km.apply_overrides(&[("palette", "Ctrl Alt x")]);
     assert!(report.errors.is_empty());
     assert_eq!(
-        press(&km, &mut st, Ctx::PaneObserver, Key::Char('k'), Mods::CTRL),
+        press(&km, &mut st, Ctx::PaneObserver, Key::Char(' '), Mods::CTRL),
         Feed::Pass,
         "the replaced default chord no longer resolves"
     );

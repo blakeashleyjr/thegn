@@ -2736,12 +2736,18 @@ mod tests {
             })
             .collect();
         for n in 1..=9 {
-            rows.push((format!("{} {n}", crate::keymap::SUMMON_WORKTREE_MOD),
-                format!("summon-worktree-{n}")));
-            rows.push((format!("{} {n}", crate::keymap::SUMMON_WORKSPACE_MOD),
-                format!("summon-project-{n}")));
-            rows.push((format!("{} {n}", crate::keymap::SUMMON_PIN_MOD),
-                format!("summon-pin-{n}")));
+            rows.push((
+                format!("{} {n}", crate::keymap::SUMMON_WORKTREE_MOD),
+                format!("summon-worktree-{n}"),
+            ));
+            rows.push((
+                format!("{} {n}", crate::keymap::SUMMON_WORKSPACE_MOD),
+                format!("summon-project-{n}"),
+            ));
+            rows.push((
+                format!("{} {n}", crate::keymap::SUMMON_PIN_MOD),
+                format!("summon-pin-{n}"),
+            ));
         }
         rows.sort_unstable_by(|(a_chord, a_id), (b_chord, b_id)| {
             a_id.cmp(b_id).then_with(|| a_chord.cmp(b_chord))

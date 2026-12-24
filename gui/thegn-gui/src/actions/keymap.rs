@@ -564,7 +564,7 @@ pub fn defaults() -> Vec<Binding> {
         ('w', UiAction::NewWorktree),
         ('b', UiAction::ToggleSidebar),
         ('g', UiAction::TogglePanel),
-        ('x', UiAction::ClosePane),
+        ('x', UiAction::Close),
         ('n', UiAction::SplitDown),
         ('t', UiAction::NewSession),
         ('o', UiAction::SwitchProject),
@@ -579,6 +579,7 @@ pub fn defaults() -> Vec<Binding> {
     }
     for (key, action) in [
         ('w', UiAction::NewProject),
+        ('x', UiAction::CloseWorktree),
         ('t', UiAction::NewTerminal),
         ('n', UiAction::SplitRight),
         ('h', UiAction::SwapPane(Move::Left)),
@@ -624,7 +625,7 @@ pub fn defaults() -> Vec<Binding> {
         ('.', UiAction::SidebarWider),
         ('o', UiAction::ToggleCorner),
         ('i', UiAction::OpenInbox),
-        ('m', UiAction::OpenMonitor),
+        ('M', UiAction::OpenMonitor),
         (']', UiAction::GrowStrip),
         ('[', UiAction::ShrinkStrip),
         ('P', UiAction::PinFocused),
@@ -639,6 +640,13 @@ pub fn defaults() -> Vec<Binding> {
         add(one(ch(mods, key)), g, false, action);
     }
     add(one(ch(ctrl | shift, 'h')), g, false, UiAction::SearchReplaceOpen);
+    add(one(ch(ctrl | alt | shift, 'c')), g, false, UiAction::CopySelection);
+    for (key, action) in [
+        (Key::Down, UiAction::NextProject),
+        (Key::Up, UiAction::PrevProject),
+    ] {
+        add(one(named(alt | shift, key)), g, true, action);
+    }
     for (seq, action) in [
         (vec![ch(alt, 'm'), ch(none, 'n')], UiAction::MediaNext),
         (vec![ch(alt, 'm'), ch(none, 'p')], UiAction::MediaPrevious),
@@ -814,6 +822,7 @@ pub fn defaults() -> Vec<Binding> {
     add(lead(ch(shift, 'q')), g, false, UiAction::OpenMergeQueue);
     add(lead(ch(shift, 'm')), g, false, UiAction::OpenPrQueue);
     add(lead(ch(shift, 'u')), g, false, UiAction::OpenUsage);
+    add(lead(ch(shift, 'b')), g, false, UiAction::OpenPipelineBoard);
     add(lead(ch(shift, 't')), g, false, UiAction::OpenMonitor);
     add(lead(ch(shift, 'g')), g, false, UiAction::SearchGlobal);
     add(lead(ch(shift, 'e')), g, false, UiAction::EnterReplay);

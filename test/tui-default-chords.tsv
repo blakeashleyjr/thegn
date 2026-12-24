@@ -22,11 +22,13 @@ Ctrl l	focus-right
 Alt s	focus-sidebar
 Ctrl Up	focus-up
 Ctrl k	focus-up
+Ctrl Alt ]	grow-strip
 F1	help
 Alt i	jump-lead
 Ctrl Alt l	launch-menu
 Alt g	lazygit
 Alt Shift R	mark-all-read
+Alt m ]	media-chapter-next
 Alt m [	media-chapter-prev
 Alt m v	media-fullscreen
 Alt m r	media-loop-cycle
@@ -78,6 +80,7 @@ Ctrl Shift Left	resize-left
 Ctrl Shift Right	resize-right
 Ctrl Shift Up	resize-up
 Alt [	rotate-split-ccw
+Alt ]	rotate-split-cw
 PageDown	scroll-down
 Shift PageDown	scroll-down
 PageUp	scroll-up
