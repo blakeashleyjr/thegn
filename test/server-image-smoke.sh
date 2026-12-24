@@ -35,6 +35,25 @@ cd "$root"
 nix build .#thegn-server-image
 podman load --input ./result
 image_loaded=true
+
+# A TTY in the VM must be able to run the TUI and mosh. The locale and terminfo
+# paths come from the image environment, so nothing is set here.
+podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
+  --entrypoint /bin/sh "$image" -c '
+  set -eu
+  [ "$LANG" = C.UTF-8 ]
+  [ -f "$LOCALE_ARCHIVE" ]
+  mosh-server --version >/dev/null
+  infocmp xterm-ghostty >/dev/null
+  infocmp xterm-256color >/dev/null
+  thegn --version >/dev/null
+  sqlite3 --version >/dev/null
+  ps -o pid= -p 1 >/dev/null
+' || {
+    echo "server image is missing interactive tooling (mosh, terminfo, locale, procps, sqlite)" >&2
+    exit 1
+  }
+
 podman run --detach --name "$container" \
   --userns=keep-id:uid=1000,gid=1000 \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
