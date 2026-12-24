@@ -1,7 +1,8 @@
 //! Suite D — Container lifecycle (Tier 2, podman required).
 //!
-//! Tests the full ensure → health_check → teardown cycle. All tests skip when
-//! podman is unavailable or PODMAN_E2E_FORCE is not set.
+//! Tests the full ensure → health_check → teardown cycle. Tests skip (printing
+//! UNSUPPORTED) unless `PODMAN_E2E_FORCE` is set; when it is set, a missing podman or a
+//! forced-off backend fails the test.
 
 use std::path::PathBuf;
 
@@ -26,11 +27,7 @@ fn container_running(name: &str) -> bool {
 }
 
 fn skip() -> bool {
-    bounded_run::sandbox_backend_forced_none()
-        || !thegn_core::util::have("podman")
-        || std::env::var("CI").is_ok()
-        || std::env::var("SKIP_PODMAN_E2E").is_ok()
-        || std::env::var("PODMAN_E2E_FORCE").is_err()
+    !thegn_core::testenv::podman_e2e_enabled(module_path!())
 }
 
 fn force_rm(name: &str) {

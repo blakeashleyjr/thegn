@@ -63,7 +63,7 @@ fn cas_gc_keeps_referenced() {
 
     assert_eq!(
         store
-            .collect_garbage(std::slice::from_ref(&referenced))
+            .collect_garbage(&[], std::slice::from_ref(&referenced))
             .unwrap(),
         1
     );
@@ -117,7 +117,7 @@ fn gc_removes_staging_files_with_valid_names() {
     fs::write(&live, b"in flight").unwrap();
     fs::write(&unrelated, b"keep").unwrap();
 
-    let removed = store.collect_garbage(&[]);
+    let removed = store.collect_garbage(&[], &[]);
     running.kill().unwrap();
     running.wait().unwrap();
 

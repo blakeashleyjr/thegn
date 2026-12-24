@@ -1,8 +1,8 @@
 # Android packaging
 
 The Android application embeds the Rust `thegn-gui` library with the NDK
-activity glue provided by winit. Install the Android SDK/NDK, Rust target
-`aarch64-linux-android`, `cargo-ndk`, and Gradle, then build from this folder:
+activity glue provided by winit. Use `nix develop .#mobile`, which provides the
+pinned SDK 36, NDK r28, cargo-ndk, JDK 21 and Gradle, then build from this folder:
 
 ```sh
 ./build.sh

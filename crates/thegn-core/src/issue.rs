@@ -456,6 +456,17 @@ pub struct AgentDispatch {
     pub exited_at_ms: Option<i64>,
 }
 
+impl AgentDispatch {
+    /// The one lane-occupancy rule (THE-4047): the status holds a slot and the
+    /// worker is not positively exited. A row without an exit stamp is
+    /// unknown, not exited; a run orphaned by a dead daemon gets its stamp
+    /// from `Db::reconcile_dispatch_epochs`. The budget count applies the same
+    /// rule in SQL (`db_automation`), pinned against this by a test.
+    pub fn occupies_lane(&self) -> bool {
+        self.status.holds_slot() && self.exit_code.is_none() && self.exited_at_ms.is_none()
+    }
+}
+
 /// The review-task projection of an `agent_dispatches` row.
 ///
 /// Kept separate from [`AgentDispatch`] so the nullable review metadata does

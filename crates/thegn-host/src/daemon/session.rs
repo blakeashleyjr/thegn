@@ -665,7 +665,11 @@ impl SessionActor {
                     Some(PaneEvent::Output(_, bytes)) => self.on_output(&bytes),
                     Some(PaneEvent::Exit(_, code)) => break (code, true),
                     // Compositor-relay-only events; a PTY reader never emits them.
-                    Some(PaneEvent::SessionFallback(_) | PaneEvent::Reattached(_)) => {}
+                    Some(
+                        PaneEvent::SessionFallback(_)
+                        | PaneEvent::Reattached(_)
+                        | PaneEvent::DaemonOpenFailed(..),
+                    ) => {}
                     None => break (None, true), // reader gone ⇒ child already EOF'd
                 },
                 () = sleep_until_opt(next_tick) => {

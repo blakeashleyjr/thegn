@@ -293,6 +293,7 @@ async fn with_no_subscriber_nothing_runs_at_all() {
         "no receiver"
     );
     hub.poke(&TopicId::Sessions);
+    hub.poke(&TopicId::Containers);
     hub.poke(&TopicId::Panel("/w".into()));
     hub.poke(&TopicId::Config);
     hub.poke(&TopicId::Shares);
@@ -1032,6 +1033,19 @@ async fn an_unregistered_worktree_id_is_refused_after_one_roster_refresh() {
     assert_eq!(hub.active_topics(), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn containers_build_task_exists_only_while_a_subscriber_holds_it() {
+    let builder = Counting::new(r#"{"items":[],"truncated":false}"#);
+    let (hub, _events) = hub_with(&builder);
+    let mut conn = hub.connect();
+    conn.control.subscribe(&[TopicId::Containers]);
+    let _first = recv(&mut conn).await;
+    assert_eq!(hub.active_topics(), 1);
+    conn.control.unsubscribe(&[TopicId::Containers]);
+    settle().await;
+    assert_eq!(hub.active_topics(), 0);
+}
+
 #[tokio::test]
 async fn a_roster_rebuild_ends_panel_topics_for_removed_ids() {
     let builder = Counting::new("{}");
@@ -1683,6 +1697,7 @@ fn the_registry_serves_every_known_topic_kind_once() {
         },
         TopicId::Pipeline,
         TopicId::Shares,
+        TopicId::Containers,
         TopicId::Lead,
         panel_section("/w", PanelSection::Review),
     ] {
@@ -1719,6 +1734,9 @@ fn the_registry_serves_every_known_topic_kind_once() {
     assert!(!pipeline.user_level && !pipeline.time_driven);
     let shares = spec_for(&TopicId::Shares).unwrap();
     assert!(shares.user_level && !shares.time_driven);
+    // The service host's container estate is workspace data on a timer.
+    let containers = spec_for(&TopicId::Containers).unwrap();
+    assert!(!containers.user_level && containers.time_driven);
     let plugins = spec_for(&TopicId::Plugins).unwrap();
     assert!(
         plugins.user_level && plugins.time_driven,
@@ -1740,6 +1758,7 @@ fn the_registry_serves_every_known_topic_kind_once() {
             "calendar.v1".to_owned(),
             "pipeline.v1".to_owned(),
             "shares.v1".to_owned(),
+            "containers.v1".to_owned(),
             "plugins.v1".to_owned(),
             "observer-readonly".to_owned(),
             // Added by the native-client work: attach input acknowledgements

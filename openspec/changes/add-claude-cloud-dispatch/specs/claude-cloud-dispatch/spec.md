@@ -11,6 +11,9 @@ blocking worker. Task brief text SHALL be fenced as untrusted data. Dispatch
 results SHALL preserve the returned session id and URL, including when the CLI
 also reports a non-fatal branch or bundle notice. Routine credentials SHALL be
 typed `SecretRef` values resolved at call time and SHALL NOT be logged.
+Routine fire requests SHALL use a 10-second connection timeout and a 60-second
+total request timeout. Routine response bodies, including error envelopes,
+SHALL be limited to 1 MiB.
 
 #### Scenario: Dispatch a Claude Cloud task
 
@@ -41,3 +44,9 @@ typed `SecretRef` values resolved at call time and SHALL NOT be logged.
 - **WHEN** the routine provider returns 401 or 429
 - **THEN** the adapter returns a stable safe error and includes the provider's
   retry delay when supplied
+
+#### Scenario: Bound routine fire network and response handling
+
+- **WHEN** a routine fire endpoint does not respond before the request timeout
+  or returns a response body larger than 1 MiB
+- **THEN** the adapter returns a stable unavailable or invalid-response error

@@ -382,6 +382,103 @@ mod terminal_teardown_tests {
         );
     }
 
+    #[test]
+    fn contained_ui_panic_child_case() {
+        if std::env::var_os("THEGN_CONTAINED_UI_CHILD").is_none() {
+            return;
+        }
+        let restore = super::capture_terminal_restore().expect("controlling tty restore");
+        let mut tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .expect("open controlling tty");
+        let mut raw = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut raw) }, 0);
+        unsafe { libc::cfmakeraw(&mut raw) };
+        assert_eq!(
+            unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &raw) },
+            0
+        );
+        tty.write_all(b"\x1b[?1049h")
+            .expect("enter alternate screen");
+        thegn_core::log_trace::register_panic_restore(move || {
+            let _ = restore.restore();
+        });
+        thegn_core::log_trace::install_panic_hook();
+        let result: std::thread::Result<()> = thegn_core::log_trace::contain_panic(|| {
+            panic!("contained");
+        });
+        assert!(result.is_err());
+        tty.write_all(b"CHILD-STILL-RAW\n").expect("write marker");
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "contained UI behavior is exercised in an isolated child"
+    )]
+    fn contained_ui_panic_subprocess_leaves_pty_raw_and_silent() {
+        use std::os::unix::process::CommandExt as _;
+
+        let (mut master, slave) = pty();
+        let child_tty = slave.as_raw_fd();
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "platform::unix::terminal_teardown_tests::contained_ui_panic_child_case",
+                "--nocapture",
+            ])
+            .env("THEGN_CONTAINED_UI_CHILD", "1")
+            .stdin(slave.try_clone().expect("clone pty slave"))
+            .stdout(slave.try_clone().expect("clone pty slave"))
+            .stderr(slave.try_clone().expect("clone pty slave"));
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(child_tty, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = command.status().expect("run contained UI child");
+        assert_eq!(status.code(), Some(0), "contained UI panic exit code");
+        let mut after = unsafe { std::mem::zeroed::<libc::termios>() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) },
+            0
+        );
+        assert_eq!(
+            after.c_lflag & libc::ICANON,
+            0,
+            "terminal must stay raw after a contained panic"
+        );
+
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let mut output = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => output.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("read pty output: {error}"),
+            }
+        }
+        let has = |needle: &[u8]| output.windows(needle.len()).any(|bytes| bytes == needle);
+        assert!(!has(b"\x1b[?1049l"), "alt screen must not be left");
+        assert!(!has(b"thegn crashed"), "no crash notice");
+        assert!(has(b"CHILD-STILL-RAW"));
+    }
+
     fn slave_path(slave: &std::fs::File) -> std::path::PathBuf {
         std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd())).unwrap()
     }

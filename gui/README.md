@@ -79,7 +79,9 @@ forward) and prefers `$THEGN_GUI`, then `thegn-gui` on `PATH`, then `nix run`.
 Window and GPU problems: `RUST_LOG=info thegn-gui --demo` logs the adapter and
 backend it picked; `WGPU_BACKEND=vulkan|gl` forces one;
 `THEGN_GUI_ALLOW_SOFTWARE=1` permits a software rasteriser (lavapipe) when there
-is no GPU.
+is no GPU. Device loss recreates the renderer on the same window; logs include
+`GPU device lost`, `GPU recovery failed`, `GPU out of memory`, and sampled
+`wgpu error #n` lines, while a stalled present shows a retry notice.
 
 ## Run
 
@@ -594,11 +596,14 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   (`SidebarDetail`: per-worktree dirty / ahead / behind, PR, CI, tier, pin,
   folder in manual order, plus folders and template names), a `base` and
   `template` on `worktrees.create`, and `POST /v1/sidebar/ops` carrying
-  `remove_worktree`, `rename`, `pin`, `move`, `add_project` and `remove_project`
+  `remove_worktree`, `rename`, `move`, `add_project` and `remove_project`
   (`net/sidebar.rs` has the exact bodies). Without the feature an action says
   which verb it needs and sends nothing, the row menu shows the entry disabled
   with its reason, and the sidebar notes that badges are not available.
   `--demo` plays a daemon that has all of it.
+- **Pins** are this seat's own: `pinned_worktrees` in `gui.toml` (or
+  `localStorage`), never sent to the daemon.
+  They work on any daemon.
 
 ## TUI mode
 

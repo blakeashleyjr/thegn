@@ -291,12 +291,15 @@ lifecycle.cost_per_warm_hour
 lifecycle.eager
 lifecycle.enabled
 lifecycle.hibernate_after_secs
+lifecycle.hibernate_retry_secs
 lifecycle.idle_ttl_secs
 lifecycle.keep_active_warm
 lifecycle.keep_busy_warm
 lifecycle.max_warm
+lifecycle.reaper_interval_secs
 lifecycle.serve_cached_glyphs
 lifecycle.snapshot.conditional_create
+lifecycle.stale_create_secs
 limits.discover_timeout_secs
 limits.isolated_target_dir
 limits.test_cpu_quota
@@ -312,7 +315,6 @@ mcp.terminal_search
 mcp_proxy.cooldown_secs
 mcp_proxy.enabled
 mcp_proxy.failure_threshold
-mcp_proxy.health_interval_secs
 mcp_proxy.request_timeout_secs
 media.backend
 media.default_action
@@ -360,6 +362,7 @@ merge_queue.sign_commits
 merge_queue.snapshot_dirty
 merge_queue.strip_paths
 merge_queue.target_branch
+model_proxy.allow_non_loopback
 model_proxy.enabled
 model_proxy.first_byte_timeout_secs
 model_proxy.heartbeat_secs
