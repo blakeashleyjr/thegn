@@ -6182,7 +6182,7 @@ mod hunt2_host_36_tests {
         stream.write_all(response.as_bytes()).await.unwrap();
     }
 
-    fn git_worktree() -> (tempfile::TempDir, String) {
+    pub(super) fn git_worktree() -> (tempfile::TempDir, String) {
         let t = tempfile::tempdir().unwrap();
         let repo = t.path().join("wt");
         std::fs::create_dir_all(&repo).unwrap();
@@ -6693,6 +6693,7 @@ mod hunt2_host_36_tests {
 
 #[cfg(test)]
 mod hunt3_host_36_tests {
+    use super::hunt2_host_36_tests::git_worktree;
     use super::{PlainOpen, confirm_opened, open_plain};
     use thegn_core::config::Config;
     use thegn_core::db::Db;
@@ -6780,12 +6781,12 @@ mod hunt3_host_36_tests {
         lines
     }
 
-    fn plain(worktree: &std::path::Path, track: Option<&'static str>) -> PlainOpen<'static> {
+    fn plain(worktree: String, track: Option<&'static str>) -> PlainOpen<'static> {
         PlainOpen {
             agent: Some("claude".into()),
             backend: None,
             stage: None,
-            worktree: Some(worktree.to_string_lossy().into_owned()),
+            worktree: Some(worktree),
             prompt: "do the work".into(),
             headless: true,
             bind: false,
@@ -6807,7 +6808,7 @@ mod hunt3_host_36_tests {
 
     async fn lost_open_reply(kill_status: &'static str) -> (String, Vec<String>) {
         let _state = crate::testenv::IsolatedState::new();
-        let temp = tempfile::tempdir().unwrap();
+        let (_temp, wt) = git_worktree();
         let (listener, client) = listener_client().await;
         let server = tokio::spawn(serve(
             listener,
@@ -6817,7 +6818,7 @@ mod hunt3_host_36_tests {
         let error = open_plain(
             &Config::default(),
             &client,
-            plain(temp.path(), Some("linear:THE-91")),
+            plain(wt, Some("linear:THE-91")),
         )
         .await
         .expect_err("the open reply was lost");
@@ -6853,7 +6854,8 @@ mod hunt3_host_36_tests {
     #[tokio::test]
     async fn confirming_an_open_survives_one_dropped_roster_read() {
         let (listener, client) = listener_client().await;
-        let roster: &'static str = Box::leak(format!("[{}]", session_json("s-1")).into_boxed_str());
+        let roster: &'static str =
+            Box::leak(format!(r#"{{"sessions":[{}]}}"#, session_json("s-1")).into_boxed_str());
         let server = tokio::spawn(serve(
             listener,
             vec![Reply::Drop, Reply::Answer("200 OK", roster)],
@@ -6867,13 +6869,13 @@ mod hunt3_host_36_tests {
 
     #[tokio::test]
     async fn an_unconfirmed_plain_open_names_its_running_session() {
-        let temp = tempfile::tempdir().unwrap();
+        let (_temp, wt) = git_worktree();
         let (listener, client) = listener_client().await;
         let mut replies = vec![Reply::Answer("200 OK", session_json("s-plain"))];
         replies.extend([Reply::Drop; super::CONFIRM_ATTEMPTS as usize]);
         let server = tokio::spawn(serve(listener, replies));
 
-        let error = open_plain(&Config::default(), &client, plain(temp.path(), None))
+        let error = open_plain(&Config::default(), &client, plain(wt, None))
             .await
             .expect_err("the session list never answers");
 
