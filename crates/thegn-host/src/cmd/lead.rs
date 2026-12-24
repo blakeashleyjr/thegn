@@ -1,4 +1,4 @@
-//! `thegn lead pause|resume|status|login` (b155 6f): the Lead kill switch.
+//! `thegn lead pause|resume|status|log|login` (b155 6f): the Lead kill switch.
 //!
 //! `pause` posts `automations.halt` (Admin), which sets the pause flag and,
 //! unless `--keep-sessions`, kills every automation-started and Lead-opened
@@ -11,12 +11,13 @@
 //! (`automation_executor::client`, the CLI's implicit-admin connection).
 //! `status` reads the flag, budgets and lanes from the local DB and asks the
 //! daemon only for pending approvals, so it still answers with the daemon
-//! down.
+//! down. `log` prints the Lead's recorded control calls, also from the DB.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use thegn_core::automation_budget::{BudgetUsage, Budgets};
 use thegn_core::config::Config;
+use thegn_core::store::{LeadEventRow, LeadEventStore};
 
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum Action {
@@ -34,6 +35,18 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Show what the Lead asked the daemon to do, refusals included.
+    Log {
+        /// Print one JSON object per line.
+        #[arg(long)]
+        json: bool,
+        /// Keep printing new calls until interrupted.
+        #[arg(long)]
+        follow: bool,
+        /// How many past calls to show.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Log the Lead's agent (or one of its MCP servers) in once, on the host.
     Login {
         /// Log in this `[mcp_servers.<server>]` (a member of the Lead's
@@ -48,6 +61,11 @@ pub fn run(cfg: &Config, a: Action) -> Result<()> {
         Action::Pause { keep_sessions } => pause(keep_sessions),
         Action::Resume => resume(),
         Action::Status { json } => status(cfg, json),
+        Action::Log {
+            json,
+            follow,
+            limit,
+        } => log(json, follow, limit),
         Action::Login { mcp } => crate::lead::login::run(cfg, mcp.as_deref()),
     }
 }
@@ -272,6 +290,7 @@ struct PendingView {
 /// error instead of a value, so a partial answer never looks like "none".
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusView {
+    lead: Result<thegn_core::view::LeadStatusView, String>,
     paused: Result<bool, String>,
     limits: Budgets,
     usage: Result<BudgetUsage, String>,
@@ -289,6 +308,10 @@ fn status_json(v: &StatusView) -> serde_json::Value {
         }
     }
     serde_json::json!({
+        "lead": match &v.lead {
+            Ok(value) => serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
+            Err(error) => serde_json::json!({ "error": error }),
+        },
         "paused": part(&v.paused),
         "budget": {
             "max_concurrent_lanes": v.limits.max_concurrent_lanes,
@@ -296,6 +319,7 @@ fn status_json(v: &StatusView) -> serde_json::Value {
             "usage": match &v.usage {
                 Ok(u) => serde_json::json!({
                     "active_lanes": u.active_lanes,
+                    "all_lanes": u.all_lanes,
                     "spawns_24h": u.spawns_24h,
                 }),
                 Err(e) => serde_json::json!({ "error": e }),
@@ -309,6 +333,16 @@ fn status_json(v: &StatusView) -> serde_json::Value {
 /// The human `status` text.
 fn format_status(v: &StatusView) -> Vec<String> {
     let mut out = Vec::new();
+    out.push(match &v.lead {
+        Ok(lead) => {
+            let mut line = format!("lead: {}", thegn_core::lead_bar::LeadState::from_token(&lead.state).word());
+            if lead.tab_sessions > 0 { line.push_str(&format!(" ({} tabs)", lead.tab_sessions)); }
+            if lead.headless_running { line.push_str(" headless turn running"); }
+            if let Some(last) = &lead.last { line.push_str(&format!(", last: {}", plain_field(last))); }
+            line
+        }
+        Err(error) => format!("lead: unavailable ({})", single_line_field(error)),
+    });
     out.push(match &v.paused {
         Ok(true) => "automations: PAUSED (resume with `thegn lead resume`)".into(),
         Ok(false) => "automations: running".into(),
@@ -319,6 +353,10 @@ fn format_status(v: &StatusView) -> Vec<String> {
             out.push(format!(
                 "lanes:  {} of {} active ([automations] max_concurrent_lanes)",
                 u.active_lanes, v.limits.max_concurrent_lanes
+            ));
+            out.push(format!(
+                "all lanes: {} occupied (every launcher; not budgeted)",
+                u.all_lanes
             ));
             out.push(format!(
                 "spawns: {} of {} in the last 24 h ([automations] max_spawns_per_day)",
@@ -411,6 +449,9 @@ fn live_lanes(db: &thegn_core::db::Db) -> Result<Vec<LaneView>> {
     }
     let mut out = Vec::new();
     for row in rows {
+        if !row.occupies_lane() {
+            continue;
+        }
         let (autonomy, rule) = db.dispatch_automation(row.id)?;
         if let Some(rule) = rule {
             out.push(LaneView {
@@ -467,6 +508,7 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
         }
     }
     let view = StatusView {
+        lead: daemon_lead_view(cfg),
         paused,
         limits,
         usage,
@@ -480,6 +522,68 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
         thegn_core::outln!("{line}");
     }
     Ok(())
+}
+
+/// How often `log --follow` looks for new calls, and how many it reads at once.
+// mechanism: one small local read per tick; a second is live enough to watch
+const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+const FOLLOW_BATCH: usize = 500;
+
+fn log(json: bool, follow: bool, limit: usize) -> Result<()> {
+    let db = thegn_core::db::Db::open()?;
+    // With `--limit 0` a follow still starts after the newest recorded call.
+    let mut seen = db.lead_events(0, 1)?.first().map_or(0, |row| row.id);
+    let mut rows = db.lead_events(0, limit)?;
+    loop {
+        for row in rows.iter().rev() {
+            seen = seen.max(row.id);
+            if json {
+                super::emit_json_record(row)?;
+            } else {
+                thegn_core::outln!("{}", format_log_line(row));
+            }
+        }
+        if !follow {
+            return Ok(());
+        }
+        std::thread::sleep(FOLLOW_POLL);
+        rows = db.lead_events(seen, FOLLOW_BATCH)?;
+    }
+}
+
+/// One `lead log` text line: local time, Lead tab, what it did, and what it was
+/// told when the call was refused or failed.
+fn format_log_line(row: &LeadEventRow) -> String {
+    use chrono::TimeZone as _;
+    let at = chrono::Local
+        .timestamp_millis_opt(row.at_ms)
+        .single()
+        .map_or_else(
+            || "-".to_string(),
+            |at| at.format("%Y-%m-%d %H:%M:%S").to_string(),
+        );
+    let mut line = format!(
+        "{at}  {}  {}",
+        single_line_field(&row.label),
+        thegn_core::lead_events::describe(&row.capability, &row.resource, &row.outcome)
+    );
+    if let Some(refusal) = &row.refusal {
+        line.push_str(&format!("  ({})", single_line_field(refusal)));
+    }
+    line
+}
+
+fn daemon_lead_view(cfg: &Config) -> Result<thegn_core::view::LeadStatusView, String> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+        .map_err(|error| error.to_string())?;
+    rt.block_on(async {
+        let handle = crate::control_handle::open_for_cli(cfg).await
+            .map_err(|_| "daemon not running".to_string())?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), handle.view_get(&thegn_core::view::TopicId::Lead))
+            .await.map_err(|_| "lead view timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(reply.body).map_err(|error| format!("invalid lead view: {error}"))
+    })
 }
 
 #[cfg(test)]
@@ -521,6 +625,22 @@ mod tests {
             Action::Status { json: true }
         ));
         assert!(matches!(
+            parse(&["log"]).unwrap(),
+            Action::Log {
+                json: false,
+                follow: false,
+                limit: 50
+            }
+        ));
+        assert!(matches!(
+            parse(&["log", "--follow", "--json", "--limit", "5"]).unwrap(),
+            Action::Log {
+                json: true,
+                follow: true,
+                limit: 5
+            }
+        ));
+        assert!(matches!(
             parse(&["login"]).unwrap(),
             Action::Login { mcp: None }
         ));
@@ -533,6 +653,32 @@ mod tests {
         assert!(parse(&["resume", "--keep-sessions"]).is_err());
         assert!(parse(&["pause", "--json"]).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn log_line_reads_in_words_and_cannot_forge_a_row() {
+        let mut row = LeadEventRow {
+            id: 1,
+            at_ms: 1_000,
+            pairing_id: "p1".into(),
+            label: "lead:g/0".into(),
+            capability: "workers.spawn".into(),
+            resource: "/w/repo/x".into(),
+            outcome: "ok".into(),
+            refusal: None,
+            args: None,
+        };
+        let line = format_log_line(&row);
+        assert!(line.ends_with("  lead:g/0  opened worker x"), "{line}");
+
+        row.outcome = "lead_confined".into();
+        row.refusal = Some("lead-confined: no\nforged row".into());
+        let line = format_log_line(&row);
+        assert!(
+            line.contains("refused: opened worker x  (lead-confined: no"),
+            "{line}"
+        );
+        assert!(!line.contains('\n'), "{line}");
     }
 
     #[test]
@@ -632,6 +778,7 @@ mod tests {
 
     fn view() -> StatusView {
         StatusView {
+            lead: Err("daemon not running".into()),
             paused: Ok(true),
             limits: Budgets {
                 max_concurrent_lanes: 2,
@@ -639,6 +786,7 @@ mod tests {
             },
             usage: Ok(BudgetUsage {
                 active_lanes: 1,
+                all_lanes: 10,
                 spawns_24h: 5,
             }),
             pending_approvals: Ok(vec![PendingView {
@@ -734,8 +882,10 @@ mod tests {
     #[test]
     fn status_formatting_shows_flag_budgets_approvals_and_lanes() {
         let lines = format_status(&view());
-        assert!(lines[0].contains("PAUSED"), "{lines:?}");
+        assert_eq!(lines[0], "lead: unavailable (daemon not running)");
+        assert!(lines[1].contains("PAUSED"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("1 of 2 active")));
+        assert!(lines.iter().any(|l| l.contains("all lanes: 10 occupied")));
         assert!(lines.iter().any(|l| l.contains("5 of 12 in the last 24 h")));
         assert!(lines.iter().any(|l| l == "pending approvals: 1"));
         assert!(
@@ -758,7 +908,8 @@ mod tests {
         v.pending_approvals = Err("daemon not running".into());
         v.lanes = Ok(vec![]);
         let lines = format_status(&v);
-        assert_eq!(lines[0], "automations: running");
+        assert_eq!(lines[0], "lead: unavailable (daemon not running)");
+        assert_eq!(lines[1], "automations: running");
         assert!(
             lines
                 .iter()
@@ -778,10 +929,39 @@ mod tests {
         v.pending_approvals = Err("down".into());
         let j = status_json(&v);
         assert_eq!(j["paused"], true);
+        assert_eq!(j["lead"]["error"], "daemon not running");
         assert_eq!(j["budget"]["max_concurrent_lanes"], 2);
+        assert_eq!(j["budget"]["usage"]["active_lanes"], 1);
+        assert_eq!(j["budget"]["usage"]["all_lanes"], 10);
         assert_eq!(j["budget"]["usage"]["spawns_24h"], 5);
         assert_eq!(j["pending_approvals"]["error"], "down");
         assert_eq!(j["lanes"][0]["rule"], "nightly");
+    }
+
+    #[test]
+    fn status_json_success_lead_has_the_dto_keys() {
+        let mut v = view();
+        v.lead = Ok(thegn_core::view::LeadStatusView::default());
+        let lead = status_json(&v)["lead"].as_object().unwrap().clone();
+        let dto = serde_json::to_value(thegn_core::view::LeadStatusView::default()).unwrap();
+        let dto_keys: std::collections::BTreeSet<_> = dto.as_object().unwrap().keys().collect();
+        let json_keys: std::collections::BTreeSet<_> = lead.keys().collect();
+        assert_eq!(json_keys, dto_keys);
+    }
+
+    #[test]
+    fn status_formatting_shows_the_lead_line() {
+        let mut v = view();
+        v.lead = Ok(thegn_core::view::LeadStatusView {
+            state: "working".into(),
+            tab_sessions: 2,
+            headless_running: true,
+            last: Some("nightly: woke the Lead (running)".into()),
+            ..Default::default()
+        });
+        assert_eq!(format_status(&v)[0], "lead: working (2 tabs) headless turn running, last: nightly: woke the Lead (running)");
+        v.lead = Err("daemon not running".into());
+        assert_eq!(format_status(&v)[0], "lead: unavailable (daemon not running)");
     }
 
     #[test]
@@ -804,32 +984,51 @@ mod tests {
     }
 
     #[test]
-    fn lanes_list_only_active_rows_with_a_rule() {
+    fn lanes_list_only_occupied_rows_with_a_rule() {
         use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
         use thegn_core::store::NotificationStore;
         let db = thegn_core::db::Db::open_memory().unwrap();
         assert!(live_lanes(&db).unwrap().is_empty());
-        let put = |issue: &str| {
+        let put = |issue: &str, session: Option<&str>| {
             db.put_agent_dispatch(NewDispatch {
                 issue_id: issue,
                 worktree_path: "/wt",
                 agent_name: "codex",
                 stage: None,
                 parent_id: None,
-                session_id: None,
+                session_id: session,
                 artifact_path: None,
                 chunk_path: None,
             })
             .unwrap()
         };
-        let auto = put("linear:THE-1");
+        let auto = put("linear:THE-1", Some("session-auto"));
         db.set_dispatch_automation(auto, "review", "nightly")
             .unwrap();
-        let _manual = put("linear:THE-2");
-        let finished = put("linear:THE-3");
+        let _manual = put("linear:THE-2", Some("session-manual"));
+        let finished = put("linear:THE-3", None);
         db.set_dispatch_automation(finished, "merge", "nightly")
             .unwrap();
         db.update_dispatch_status(finished, AgentDispatchStatus::Done)
+            .unwrap();
+        let parked = put("linear:THE-4", Some("session-parked"));
+        db.set_dispatch_automation(parked, "review", "nightly")
+            .unwrap();
+        db.update_dispatch_status(parked, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        let pr_open = put("linear:THE-6", Some("session-pr-open"));
+        db.set_dispatch_automation(pr_open, "review", "nightly")
+            .unwrap();
+        db.update_dispatch_status(pr_open, AgentDispatchStatus::PrOpen)
+            .unwrap();
+        let exited = put("linear:THE-5", Some("session-exited"));
+        db.set_dispatch_automation(exited, "review", "nightly")
+            .unwrap();
+        db.conn_for_test()
+            .execute(
+                "UPDATE agent_dispatches SET exit_code=0 WHERE id=?1",
+                rusqlite::params![exited],
+            )
             .unwrap();
         let lanes = live_lanes(&db).unwrap();
         assert_eq!(lanes.len(), 1, "{lanes:?}");

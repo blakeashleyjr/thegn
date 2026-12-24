@@ -311,7 +311,8 @@ pub struct VpsRecord {
     /// Provider kind, e.g. `"hetzner"`.
     pub provider: String,
     /// `"creating"` (intent written) | `"ready"` | `"disowned"` (non-owning
-    /// handover marker).
+    /// handover marker) | `"ambiguous"` (unresolved, non-proving Sprites
+    /// create).
     pub state: String,
     /// The provider's instance id (empty while `creating` or `disowned`).
     pub instance_id: String,

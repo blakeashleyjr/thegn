@@ -329,7 +329,8 @@ mod doc_drift {
             (
                 "wt",
                 &[
-                    "clean", "diff", "disk", "folder", "list", "new", "prune", "reopen", "rm",
+                    "claim", "clean", "diff", "disk", "folder", "list", "new", "prune", "reopen",
+                    "rm",
                 ],
             ),
             (

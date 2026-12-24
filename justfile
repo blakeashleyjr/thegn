@@ -9,6 +9,16 @@
 target_dir := env("CARGO_TARGET_DIR", "")
 bin := join(justfile_directory(), if target_dir == "" { "target" } else { target_dir }, "debug", "thegn")
 
+# THE-4212: opt-in gate cost measurement. THEGN_GATE_TIMINGS=1 makes `lint`
+# pass cargo's timings flag to clippy and makes `test` run nextest under the
+# `gate` profile (JUnit at <target>/nextest/gate/junit.xml) with cargo timings
+# (<target>/cargo-timings/cargo-timing.html, plus a timestamped copy per run).
+# Unset or any other value: the gate is exactly what it was before.
+gate_timings := env("THEGN_GATE_TIMINGS", "")
+_gate_cargo_timings := if gate_timings == "1" { "--timings" } else { "" }
+_gate_nextest_args := if gate_timings == "1" { "--profile gate --timings" } else { "" }
+_gate_target := if target_dir == "" { "target" } else { target_dir }
+
 # Detach a long-running GUI process from this shell, portably. `setsid` is
 # util-linux and absent on macOS; `nohup … &` is the POSIX equivalent that
 # survives the shell exiting. Kept to ONE line: recipes splice it into a
@@ -73,6 +83,19 @@ export E2E_RESULTS="$(pwd)/e2e-results"
 rm -rf "$E2E_RESULTS"
 '''
 
+# Snapshot-diff arguments for the e2e recipes (interpolate after `_e2e_env`: it
+# needs `$_tmp`). Baselines are committed for Linux only. On darwin, record
+# throwaway baselines into the temp dir so nothing is ever diffed (semantic
+# asserts and the log guard still run); elsewhere a missing baseline is a failure.
+_e2e_snap := '''
+if [ "$(uname -s)" = Darwin ]; then
+    echo "e2e: no darwin baselines yet — snapshot diffs skipped; semantic asserts and the log guard still run" >&2
+    E2E_SNAP_ARGS=(--update-snapshots --snapshots-dir "$_tmp/snapshots")
+else
+    E2E_SNAP_ARGS=(--ci --snapshots-dir test/muse/snapshots)
+fi
+'''
+
 # Resolve the binary once for every Muse recipe. By default, build and use the
 # active Cargo target directory; a native gate can pass an existing binary with
 # THEGN_E2E_BINARY and avoid a second build.
@@ -109,9 +132,6 @@ default:
 # Debug build (the whole cargo workspace: core, svc, host).
 build:
     cargo build --workspace
-    # Keep the dev release channel compiling (the host `dev` feature flips the
-    # default channel; empty feature, so this is a cheap incremental check).
-    cargo check -p thegn-host --features dev
 
 # Fast inner-loop check: typecheck + clippy on lib/bin code only (no test/bench
 # targets, no tests, no coverage). Pass a crate to scope it further, e.g.
@@ -388,9 +408,9 @@ bridge:
     @echo "bridge: installed → target/{debug,release}/thegn-musl ($(du -h target/release/thegn-musl | cut -f1), stripped)"
 
 # Run the native host compositor. Builds it first. Run from a real terminal —
-# it acquires raw mode and owns the screen.
+# it acquires raw mode and owns the screen. Throwaway state (scripts/thegn-debug.sh).
 host *args: build
-    "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Regenerate the help allowlists from the current state: test/help-ratchet.txt
 # (actions no page claims), test/help-prose-ratchet.txt (actions a page claims
@@ -746,9 +766,8 @@ contract-ratchets:
 ci: lint deps-audit build check-cross check-features check-msrv test test-doc doc-check openspec-validate coverage smoke term-check nix-build
     @echo "ci: all green"
 
-# The local superset: everything `ci` gates plus the muse e2e suite, which is
-# opt-in in CI (`[ci-e2e]`) until its timeout is fixed and baselines are
-# re-recorded — so `ci` itself stays green-able on a clean checkout.
+# The local superset: everything `ci` gates plus the full muse e2e suite (which
+# CI also runs, sharded). On darwin the e2e leg skips snapshot diffs.
 ci-local: ci e2e
     @echo "ci-local: all green"
 
@@ -786,6 +805,7 @@ check-features:
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
     cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
     cargo check -p tg-kit --features standalone
@@ -862,17 +882,28 @@ deps-audit:
 # HOME, the XDG dirs, and git config into a throwaway temp dir (cleaned on exit),
 # so warm/shared envs can neither change behavior nor leak test state. Each spec
 # additionally isolates XDG_STATE_HOME per case via `case_tmp_env`.
-e2e:
+e2e *specs:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
+    # Optional spec files (CI shards the suite); default is every spec.
+    set -- {{specs}}
+    [ $# -gt 0 ] || set -- test/muse/specs/*.yaml
+    for spec in "$@"; do
+        case "$spec" in
+            test/muse/specs/*.yaml) ;;
+            *) echo "expected a spec under test/muse/specs/: $spec" >&2; exit 2 ;;
+        esac
+        [ -f "$spec" ] || { echo "Muse spec not found: $spec" >&2; exit 2; }
+    done
     # muse takes spec FILES (a bare directory is "Is a directory" — os error 21).
     # One worker: the stress specs fire resize/chord storms whose timing is
     # the point; a second compositor competing for the CPU turned those into
     # load-dependent flakes (and masked a real race, tasks.md 748). ~8 min.
-    PATH="$E2E_BIN_DIR:$PATH" muse run test/muse/specs/*.yaml \
+    PATH="$E2E_BIN_DIR:$PATH" muse run "$@" \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # Run one assertion-only Muse spec with the same isolated environment. This is
 # useful for platform checks whose new spec intentionally has no snapshots.
@@ -880,6 +911,7 @@ e2e-spec spec:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
     spec="{{spec}}"
     case "$spec" in
         test/muse/specs/*.yaml) ;;
@@ -888,14 +920,18 @@ e2e-spec spec:
     [ -f "$spec" ] || { echo "Muse spec not found: $spec" >&2; exit 2; }
     PATH="$E2E_BIN_DIR:$PATH" muse run "$spec" \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # Re-record the snapshot baselines (after an intentional UI change). Review the
-# diff under test/muse/snapshots/ before committing it.
+# diff under test/muse/snapshots/ before committing it. Records `__<os>` baselines
+# for the host OS only: run on Linux for the committed set.
 e2e-update:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    if [ "$(uname -s)" = Darwin ]; then
+        echo "e2e-update: WARNING — recording __macos baselines into the repo; the committed set is Linux-only, do not commit them" >&2
+    fi
     PATH="$E2E_BIN_DIR:$PATH" muse run test/muse/specs/*.yaml \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
         --update-snapshots --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
@@ -905,10 +941,11 @@ e2e-glitch:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
     PATH="$E2E_BIN_DIR:$PATH" muse run \
         test/muse/specs/1[89]-*.yaml test/muse/specs/2[0-8]-*.yaml \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # (e2e/stress/perf harnesses drove the old zellij CLI's worktree-creation
 # commands headlessly; worktree/workspace/pin creation is now an interactive
@@ -968,8 +1005,8 @@ gui_direct_io_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/shell' ':!gui/the
 gui_purity_pat := 'Instant::now|SystemTime::now|std::env|rand::|thread_rng|random\('
 gui_purity_paths := "gui/thegn-gui/src/app.rs gui/thegn-gui/src/app gui/thegn-gui/src/view gui/thegn-gui/src/surfaces gui/thegn-gui/src/ui ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
 gui_route_literal_pat := '"/v1/'
-gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
-cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\('
+gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net' ':!gui/thegn-gui/src/live/conformance.rs' ':!gui/thegn-gui/src/live/conformance' ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
+cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\(|direct_peer::(redeem|me)\('
 cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
 shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
 shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/platform/iroh_transport.rs' ':!crates/thegn-client/src/tests.rs'"
@@ -1043,6 +1080,9 @@ ratchets:
     # Guardrail: pre-rename brand tokens must not come back — this is thegn.
     # Token list + allowlist live in the script. See test/brand-guard.sh.
     bash test/brand-guard.sh
+    # Lane scratch (.lane/) must never be tracked; see scripts/check-no-lane-scratch.sh (THE-4278).
+    bash scripts/check-no-lane-scratch.sh
+    bash test/check-no-lane-scratch-test.sh
     python3 -B test/privacy_guard.py
     # Guardrail: stale architecture claims (old emulator name, never-landed ssh crate,
     # removed per-file size limit, "e2e runs every push") must not come back.
@@ -1135,7 +1175,28 @@ ratchets:
 ratchets-all: ratchets
     cargo nextest run --workspace --no-tests=fail -E 'test(/ratchet/)'
 
-lint: ratchets perf-selftest check-wasm-test check-android-test
+# No-compile tier (THE-4257): source ratchets, OpenSpec, formatting, lockfile
+# freshness. `delivery-check` is deliberately absent (calendar-dependent, see the
+# note on `ratchets`). `treefmt --ci` formats in place before failing, untracked
+# files included.
+gate-0: ratchets openspec-validate
+    treefmt --ci
+    cargo metadata --locked --format-version 1 >/dev/null
+
+# Fast tier (THE-4257): gate-0, ONE --all-targets clippy, ONE workspace nextest
+# narrowed to the crates changed since `base` and their reverse dependencies
+# (plus ratchet and contract tests). Any change outside crates/<member>/ runs all
+# tests. Keeps --workspace so feature resolution matches `just test`.
+gate-fast base="origin/main": gate-0
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Assigned first: a failure inside `-E "$(...)"` would not abort.
+    filter="$(python3 -B scripts/gate_changed_crates.py "{{base}}")"
+    echo "gate-fast: test filter: $filter" >&2
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo nextest run --workspace --locked -E "$filter"
+
+lint:ratchets perf-selftest check-wasm-test check-android-test
     @for t in treefmt shellcheck yamllint taplo; do command -v "$t" >/dev/null 2>&1 || { echo "lint: '$t' not found — run inside 'nix develop' (or 'direnv allow'); 'just doctor' for details"; exit 1; }; done
     # Formatting gate (treefmt, fail-on-change) — FIRST so drift fails fast before
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue
@@ -1143,7 +1204,7 @@ lint: ratchets perf-selftest check-wasm-test check-android-test
     # commits, so git's pre-commit/treefmt hook never fires on that path. `--ci`
     # disables treefmt's cache, formats in place, then exits nonzero on any change.
     treefmt --ci
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets {{_gate_cargo_timings}} -- -D warnings
     # GUI lockfile freshness (its own workspace; never compiled here).
     just gui-lock-check
     # Every tracked shell script, not a hand-kept list — the list had drifted to
@@ -1154,12 +1215,34 @@ lint: ratchets perf-selftest check-wasm-test check-android-test
     # Tracked TOML only. Bare `taplo lint` walks the whole cwd and was linting
     # .direnv/flake-inputs (i.e. nixpkgs) and target/ — 122 files, almost none
     # of them ours.
-    git ls-files -z '*.toml' | xargs -0 taplo lint
+    # starter.toml names its schema by URL, which this pass would fetch; it is
+    # linted against the committed schema instead.
+    git ls-files -z '*.toml' ':!config/starter.toml' | xargs -0 taplo lint
+    just config-schema-lint
     # LAST, not first. Bookkeeping, not code: it fails on the OpenSpec archive
     # backlog and on the calendar, so putting it ahead of clippy meant a stale
     # archive row masked every real lint finding. Still a gate — just no longer
     # one that can hide the others. See the note on `ratchets`.
     just delivery-check
+    @if [ "{{gate_timings}}" = 1 ]; then echo "gate timings: clippy build report {{_gate_target}}/cargo-timings/cargo-timing.html"; fi
+
+# Validate the shipped configs against the committed schema, offline. Files go
+# through stdin: given a path, taplo skips `config.toml.example` (not `*.toml`)
+# and still exits 0. The probe proves the schema is really being applied.
+config-schema-lint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    schema="file://$PWD/docs/api/config-v1.json"
+    if printf 'window_margin = "wide"\n' | taplo lint --schema "$schema" - 2>/dev/null; then
+      echo "ERROR: taplo accepted an invalid config; $schema is not being applied" >&2
+      exit 1
+    fi
+    for file in config/config.toml.example config/starter.toml; do
+      taplo lint --schema "$schema" - <"$file" || {
+        echo "ERROR: $file does not match docs/api/config-v1.json" >&2
+        exit 1
+      }
+    done
 
 # Explicit developer repair only (never a checkout hook): strip a stray
 # `core.worktree` that an external
@@ -1216,6 +1299,10 @@ changelog-lint:
 test-changelog-lint:
     python3 -B test/changelog_lint.py --selftest
 
+# THE-4257: hermetic fixtures for the gate-fast changed-crate filter.
+test-gate-changed-crates:
+    python3 -B scripts/gate_changed_crates.py --self-test
+
 # THE-3233: keep the GUI aggregate gate's recipe coverage hermetic.
 test-gui-gates:
     python3 -B -m unittest discover -s test/gui -p 'test_gui_gates.py'
@@ -1232,13 +1319,16 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell
     #!/usr/bin/env bash
     set -euo pipefail
-    if ! cargo nextest run --workspace; then
+    if [ "{{gate_timings}}" = 1 ]; then
+      trap 'echo "gate timings: nextest JUnit {{_gate_target}}/nextest/gate/junit.xml; cargo build report {{_gate_target}}/cargo-timings/cargo-timing.html"' EXIT
+    fi
+    if ! cargo nextest run --workspace {{_gate_nextest_args}}; then
       just contract-ratchets
       exit 1
     fi
@@ -1315,10 +1405,13 @@ mobile-remote host="" step="" *args:
     scripts/mobile-remote.sh "$@"
 
 # Static guard for the androidenv mobile shell (THE-3128): NDK r28+, scoped
-# licence/unfree, README versions match flake.nix. No nix, no network.
+# licence/unfree, README versions match flake.nix. Also checks that the mobile
+# spike lockfile matches the root Cargo.lock (THE-4399). No nix, no network.
 test-mobile-tools:
     python3 -B test/mobile/androidenv_shell_test.py
     python3 -B test/mobile/androidenv_shell_test.py --selftest
+    python3 -B test/mobile/spike_lock_parity_test.py
+    python3 -B test/mobile/spike_lock_parity_test.py --selftest
     bash test/mobile/step-selftest.sh
 
 # Hermetic evidence-runner checks and the opt-in macOS OCI runtime capture.
@@ -1460,8 +1553,9 @@ release-smoke binary:
     esac
 
 # Sandbox integration tests: require podman (or docker) to be available.
-# Set PODMAN_E2E_FORCE=1 to assert it must pass (CI with podman).
-# Without the env var the recipe just reports "podman not found, skipping."
+# They run under `cargo test`, not nextest: nextest forces THEGN_SANDBOX_BACKEND=none
+# (.config/nextest.toml). Without PODMAN_E2E_FORCE=1 every podman test skips (UNSUPPORTED).
+# The recipes set it when podman is found; set it yourself to make them fail when podman is missing.
 sandbox-e2e: build
     @if command -v podman >/dev/null 2>&1; then \
       echo "sandbox-e2e: podman found, running integration tests"; \
@@ -1489,7 +1583,8 @@ sandbox-e2e-full: build
         --test sandbox_health \
         --test sandbox_network_policy \
         --test sandbox_audit \
-        --test sandbox_profile; \
+        --test sandbox_profile \
+        --test devcontainer_e2e; \
     elif [ "${PODMAN_E2E_FORCE:-}" = "1" ]; then \
       echo "sandbox-e2e-full: PODMAN_E2E_FORCE=1 but podman not found"; exit 1; \
     else \
@@ -1546,9 +1641,9 @@ smoke-pkg:
 
 # --- run / install --------------------------------------------------------
 
-# Run a subcommand against the debug build, e.g. `just run list`.
+# Run a subcommand against the debug build, e.g. `just run list`. Throwaway state (scripts/thegn-debug.sh).
 run *args: build
-    env THEGN_NO_MIGRATE=1 "{{bin}}" {{args}}
+    THEGN_DEBUG_BIN="{{bin}}" "$PWD/scripts/thegn-debug.sh" {{args}}
 
 # Build and run the native host locally in an isolated state root.
 # Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
@@ -1607,12 +1702,12 @@ start-dev name="dev": build
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
-# Start the DEV instance with the DEBUG build (`just live` uses a release build). The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
+# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch writes ~/.config/thegn-dev/overlay.toml with instance keys (dev ports shifted, secrets not copied) over the shared stable config. See `thegn help two-instances`.
 devel: build
-    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh"
+    exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh" --debug
 
-# Print the dev instance's environment as `export` lines (no side effects):
-# `eval "$(just devel-env)"` targets the dev instance with CLI calls.
+# Print the dev instance's environment as `export` lines (no side effects), for
+# scripts. For CLI calls use `thegn-dev`; `thegn` on PATH stays stable.
 devel-env:
     @"$PWD/scripts/devel-launch.sh" --print-env
 
@@ -1899,6 +1994,11 @@ test-env-scrub:
 test-nix-metadata:
     python3 -B test/nix_metadata_test.py
 
+# Dev-shell compile-cache env: sccache stays wired, CARGO_INCREMENTAL is not
+# forced off (THE-4233). Static read of flake.nix; pure Python.
+test-devshell-env:
+    python3 -B test/devshell_env_test.py
+
 # The remote-parity TUI probe drives a real pty; every child gets a throwaway
 # HOME, config and state so the owner's thegn is never written. Pure Python.
 # The self-test drives a real daemon, so it builds first and names the fresh
@@ -1929,6 +2029,11 @@ test-action-pins:
 # Pure; no Cargo.
 test-nextest-setup:
     python3 -B test/nextest_setup_test.py
+
+# THE-4212: THEGN_GATE_TIMINGS=1 adds clippy/nextest timing flags and the
+# nextest `gate` profile only when set. `just --dry-run`; no Cargo.
+test-gate-timings:
+    python3 -B test/gate_timings_test.py
 
 # THE-421/THE-424: release admission policy (.github/workflows) and
 # packaging/release.py archive-limit regressions. Pure Python; no Cargo/network.

@@ -183,14 +183,14 @@ pub fn validate_id(id: &str) -> Result<(), String> {
 }
 
 /// One open approval request on a worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct WorkerApprovalView {
     pub request_id: String,
     pub summary: UntrustedEnvelope,
 }
 
 /// One worker as every door reports it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct WorkerView {
     pub id: String,
     pub env: String,
@@ -243,9 +243,46 @@ impl WorkerView {
 }
 
 /// `workers.list` reply.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct WorkerListReply {
     pub workers: Vec<WorkerView>,
+}
+
+/// Result of spawning a worker.
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+pub struct WorkerSpawnReply {
+    pub worker: WorkerView,
+}
+
+/// Result of reading one worker's status.
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+pub struct WorkerStatusReply {
+    pub worker: WorkerView,
+}
+
+/// Result of sending a message to a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkerSendReply {
+    pub sent: bool,
+}
+
+/// Result of interrupting a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkerInterruptReply {
+    pub interrupted: bool,
+}
+
+/// Result of cancelling a worker.
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
+pub struct WorkerCancelReply {
+    pub cancelled: bool,
+    pub worker: WorkerView,
+}
+
+/// Result of approving or denying a worker request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkerApproveReply {
+    pub approved: bool,
 }
 
 /// Filter rows for `workers.list`, newest first.
@@ -259,7 +296,7 @@ pub fn list_rows(mut rows: Vec<CloudWorkerRow>, req: &WorkerListRequest) -> Vec<
 }
 
 /// One transcript event. Text a provider wrote is enveloped.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct WorkerEventView {
     pub seq: i64,
     pub at_ms: i64,
@@ -304,7 +341,7 @@ impl WorkerEventView {
 
 /// `workers.transcript` reply. `next_after_seq` is the cursor for the next
 /// page; it equals the request's `after_seq` when nothing new was logged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct WorkerTranscriptReply {
     pub id: String,
     pub events: Vec<WorkerEventView>,
@@ -312,7 +349,7 @@ pub struct WorkerTranscriptReply {
 }
 
 /// `workers.collect` reply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct WorkerCollectReply {
     pub id: String,
     pub artifacts: Vec<WorkerArtifactView>,
@@ -326,7 +363,7 @@ pub struct WorkerCollectReply {
     pub landed_note: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct WorkerArtifactView {
     pub name: UntrustedEnvelope,
     pub media_type: String,

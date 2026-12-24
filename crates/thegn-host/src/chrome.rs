@@ -821,6 +821,10 @@ pub struct FrameModel {
     /// The ssh transport of the active worktree's placement, when it has one:
     /// the input a private browser-preview forward is built from.
     pub active_preview_ssh: Option<thegn_core::placement::SshPlacement>,
+    /// The TUI talks to a remote service (`--connect` / `THEGN_CONNECT`). The
+    /// System tab then labels the sections that still show this seat's own
+    /// data (`Section::system_locality`); set by the view feed.
+    pub view_remote: bool,
     /// Running containers (thegn-owned first) for the SANDBOXES section.
     pub containers: Vec<thegn_core::sandbox::ContainerInfo>,
     /// False until the container worker has delivered a first listing. The
