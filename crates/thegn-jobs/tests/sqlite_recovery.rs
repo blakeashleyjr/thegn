@@ -721,3 +721,135 @@ fn publish_replay_requires_identical_artifacts() {
     ));
     assert_eq!(queue.artifacts("run").unwrap(), original);
 }
+
+fn clocked_queue(path: &std::path::Path, start: u64) -> (Queue, Arc<AtomicU64>) {
+    let now = Arc::new(AtomicU64::new(start));
+    let queue = Queue::open_with_clock(path, {
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    })
+    .unwrap();
+    (queue, now)
+}
+
+#[test]
+fn renewed_lease_survives_past_its_original_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut queue, now) = clocked_queue(&dir.path().join("queue.db"), 0);
+    queue.admit("run", "submit", "input-root", 1_000).unwrap();
+    let a = queue.claim("run", "pool-a", "worker-a", 10).unwrap();
+
+    now.store(8, Ordering::SeqCst);
+    assert!(matches!(queue.renew(&a, 10), Ok(18)));
+    now.store(16, Ordering::SeqCst);
+    assert!(matches!(queue.renew(&a, 10), Ok(26)));
+
+    now.store(20, Ordering::SeqCst);
+    assert!(matches!(
+        queue.claim("run", "pool-b", "worker-b", 10),
+        Err(QueueError::Conflict)
+    ));
+    assert!(matches!(
+        queue.publish(&a, "fp", "receipt", &[]),
+        Ok(CommitOutcome::Published(receipt)) if receipt == "receipt"
+    ));
+}
+
+#[test]
+fn renew_is_fenced_and_clamped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut queue, now) = clocked_queue(&dir.path().join("queue.db"), 0);
+    queue.admit("run", "submit", "input-root", 1_000).unwrap();
+    let a = queue.claim("run", "pool-a", "worker-a", 10).unwrap();
+    assert!(matches!(queue.renew(&a, 0), Err(QueueError::Invalid)));
+
+    now.store(8, Ordering::SeqCst);
+    assert!(matches!(queue.renew(&a, 10), Ok(18)));
+    // A shorter ttl never shrinks the lease.
+    assert!(matches!(queue.renew(&a, 1), Ok(18)));
+
+    let mut other_pool = a.clone();
+    other_pool.pool_id = "pool-b".into();
+    assert!(matches!(
+        queue.renew(&other_pool, 10),
+        Err(QueueError::Fenced)
+    ));
+    let mut other_worker = a.clone();
+    other_worker.worker_id = "worker-b".into();
+    assert!(matches!(
+        queue.renew(&other_worker, 10),
+        Err(QueueError::Fenced)
+    ));
+
+    // Extend to just before the deadline, then clamp to the deadline.
+    now.store(17, Ordering::SeqCst);
+    assert!(matches!(queue.renew(&a, 978), Ok(995)));
+    now.store(994, Ordering::SeqCst);
+    assert!(matches!(queue.renew(&a, 100), Ok(1_000)));
+
+    // The bound is strict: at the deadline the lease is gone.
+    now.store(1_000, Ordering::SeqCst);
+    assert!(matches!(queue.renew(&a, 10), Err(QueueError::Fenced)));
+}
+
+#[test]
+fn replays_shared_reassignment_vector_through_queue() {
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../../thegn-lease/tests/fixtures/reassignment.json"
+    ))
+    .unwrap();
+    let deadline = vector["deadlineMs"].as_u64().unwrap();
+    let ttl = vector["ttlMs"].as_u64().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut queue, now) = clocked_queue(&dir.path().join("queue.db"), 0);
+    queue.admit("run", "submit", "digest", deadline).unwrap();
+    let mut attempts = std::collections::BTreeMap::new();
+
+    for operation in vector["operations"].as_array().unwrap() {
+        let op = operation[0].as_str().unwrap();
+        let worker = operation[1].as_str().unwrap().to_owned();
+        let at = operation[2].as_u64().unwrap();
+        let expected = operation[3].as_str().unwrap();
+        now.store(at, Ordering::SeqCst);
+        match op {
+            "claim" => {
+                let attempt = queue.claim("run", "pool", &worker, ttl).unwrap();
+                assert_eq!(attempt.epoch, attempts.len() as u64 + 1);
+                attempts.insert(worker, attempt);
+                assert_eq!(expected, "leased");
+            }
+            "expire" => {
+                // Queue expires lazily on the next claim; the row stays leased.
+                let history = queue.history("run").unwrap();
+                assert_eq!(history.last().unwrap().state, "leased");
+                assert_eq!(expected, "ok");
+            }
+            "renew" => {
+                let actual = match queue.renew(&attempts[&worker], ttl) {
+                    Ok(_) => "ok",
+                    Err(QueueError::Fenced) if expected == "expired" => "expired",
+                    Err(QueueError::Fenced) => "fenced",
+                    other => panic!("unexpected renew result: {other:?}"),
+                };
+                assert_eq!(actual, expected, "{op} from {worker} at {at}");
+            }
+            "commit" | "conflictingCommit" => {
+                let fingerprint = if op == "conflictingCommit" {
+                    "other"
+                } else {
+                    "report"
+                };
+                let actual = match queue.publish(&attempts[&worker], fingerprint, "receipt", &[]) {
+                    Ok(CommitOutcome::Published(_)) => "publish",
+                    Ok(CommitOutcome::Replay(_)) => "replay",
+                    Err(QueueError::Fenced) if expected == "expired" => "expired",
+                    Err(QueueError::Fenced) => "fenced",
+                    Err(QueueError::Conflict) => "conflict",
+                    other => panic!("unexpected commit result: {other:?}"),
+                };
+                assert_eq!(actual, expected, "{op} from {worker} at {at}");
+            }
+            _ => {}
+        }
+    }
+}
