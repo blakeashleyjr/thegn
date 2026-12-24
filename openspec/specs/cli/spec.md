@@ -583,11 +583,24 @@ include raw provider text in the diagnostic.
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
 <issue>` names an issue that already has an active dispatch row
 - **THEN** the command refuses before the session is opened, names the active
-  dispatch row id, names `thegn dispatch reap --apply` for a vanished worker,
-  and launches no worker
-- **AND** when reap cannot safely close that row, it names the row-specific
-  `thegn dispatch set-status <id> abandoned --why 'worker session is gone'`
-  recovery command for an operator who has confirmed the session is gone
+  dispatch row id, names `--supersede`, and launches no worker
+- **AND** it also names the row-specific
+  `thegn dispatch set-status <id> abandoned --why '<reason>'` recovery command
+
+#### Scenario: An exited parked row does not block a re-run
+
+- **WHEN** the issue's only active row is `waiting_human` and its worker has an
+  exit stamp
+- **THEN** the new tracked run is admitted
+- **AND** the old row is abandoned in the same transaction with the note
+  `superseded by dispatch <new id>`
+
+#### Scenario: Supersede replaces a live row
+
+- **WHEN** `thegn agent run --track <issue> --supersede` names an issue whose
+  active row is live and not bound to a Lead lease
+- **THEN** the old row is abandoned with the same note and the new run starts
+- **AND** the old worker session is not stopped
 
 #### Scenario: A tracked publication refusal reports cleanup outcome
 
@@ -1211,7 +1224,17 @@ command arguments without shell parsing.
 `thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
 environment and redact credential-like values. `thegn instance exec
 stable|dev -- <command...>` SHALL run the command with that clean environment
-and preserve its exit status.
+and preserve its exit status. The selected `PATH` SHALL lead with the stable
+binary's directory for stable and SHALL omit the dev binary's directory for dev,
+so `thegn` on `PATH` never names the dev binary.
+
+#### Scenario: One name per instance
+
+- **WHEN** the dev binary is installed by `just live` or `just update dev`
+- **THEN** `~/.local/bin/thegn-dev` and `tg-dev` run it with `--instance dev`,
+  and an existing file of either name that the installer did not write is kept
+- **AND** neither the dev launcher nor the repository's dev shells put a
+  directory holding a dev or debug `thegn` on `PATH`
 
 #### Scenario: Stable command from a dev shell
 
@@ -1258,6 +1281,46 @@ and preserve its exit status.
 - **THEN** discovery ignores that entry, falling back to the managed stable
   binary when no absolute PATH installation exists, and selects an absolute
   PATH installation when one is present
+
+### Requirement: Debug builds refuse installed state roots
+
+The instance installers SHALL mark an instance's state root with a
+`thegn.instance` entry beside its `thegn` directory. A build without the
+approved release stamp, or with test helpers enabled, MUST refuse a marked
+root: it SHALL exit non-zero
+naming the root and the marker, before any migration, database open or crash
+report, and MUST write nothing there. Writable database opens at any explicit
+path under a marked root, including filesystem aliases and compatibility lease
+creation, SHALL be refused the same way. Help, version and
+embedded-output commands open no state and SHALL still run.
+
+#### Scenario: Debug build in a stable shell
+
+- **WHEN** a debug build runs a state-opening command, or no command, and the
+  state root is marked
+- **THEN** it exits non-zero with a message naming `thegn`, `thegn-dev` and
+  `thegn-debug`, and the root is unchanged
+
+#### Scenario: Unmarked root
+
+- **WHEN** a debug build runs with a state root that has no marker
+- **THEN** it starts as before
+
+#### Scenario: Unstamped optimized build
+
+- **WHEN** an optimized build without the approved release stamp opens a
+  marked root
+- **THEN** it refuses before writing there
+
+#### Scenario: Test helpers veto the release stamp
+
+- **WHEN** a build has the approved release stamp and `test-utils` is enabled
+- **THEN** it still refuses a marked root
+
+#### Scenario: Authorized release build
+
+- **WHEN** an approved release build opens its marked instance root
+- **THEN** it may open that root
 
 ### Requirement: Worktree listing uses the configured Git read backend
 

@@ -890,6 +890,13 @@ ready. Coding-agent install, agent logins, shell history and the snapshot finish
 in the background, with progress on the status line (`background setup: <step>…`).
 On Vercel the agent install and snapshot also run after the prompt now.
 
+- The snapshot is taken after the agent install and user-listed
+  `[sandbox.home] dotfiles`, and before agent logins, integrations and
+  shell-history sync. A base checkpoint, machine0 image or warm-pool spare
+  therefore excludes agent login files and atuin credentials, but includes
+  configured dotfiles. A fresh create copies logins after the snapshot. After
+  `thegn env restore` or warm-spare recycling, bring-up only re-syncs
+  auth-critical files; agent settings, integrations and atuin are not re-applied.
 - An agent launched meanwhile waits for its CLI and login before it starts.
 - `thegn env up` in a terminal returns as soon as a shell can open and finishes
   the background steps in a detached `thegn env up --wait` (log:

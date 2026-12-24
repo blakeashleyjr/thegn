@@ -144,7 +144,7 @@ fn scope_key_for(state_dir: &std::path::Path) -> String {
 
 /// The unix-only `GET /daemon/scope` route: the daemon's state scope plus the
 /// release channel it runs on (so a dev CLI can spot a stable daemon that
-/// strips dev-only config at load).
+/// strips dev-only config at load) and the address of its Lead listener.
 fn scope_router(scope: String, channel: &str) -> axum::Router {
     let channel = channel.to_owned();
     axum::Router::new().route(
@@ -152,7 +152,16 @@ fn scope_router(scope: String, channel: &str) -> axum::Router {
         axum::routing::get(move || {
             let scope = scope.clone();
             let channel = channel.clone();
-            async move { axum::Json(serde_json::json!({ "scope": scope, "channel": channel })) }
+            async move {
+                // `lead_listener`: where THIS daemon's Lead listener is bound
+                // (null when it serves none), so a client can tell it from a
+                // stale published address that another service now answers.
+                axum::Json(serde_json::json!({
+                    "scope": scope,
+                    "channel": channel,
+                    "lead_listener": lead_caps::listener::bound_addr().map(|a| a.to_string()),
+                }))
+            }
         }),
     )
 }
@@ -1513,6 +1522,17 @@ impl IrohListen {
 }
 
 #[cfg(feature = "iroh")]
+impl From<thegn_core::config_daemon::ServeIrohListen> for IrohListen {
+    fn from(listen: thegn_core::config_daemon::ServeIrohListen) -> Self {
+        match listen {
+            thegn_core::config_daemon::ServeIrohListen::Off => Self::Off,
+            thegn_core::config_daemon::ServeIrohListen::Direct => Self::Direct,
+            thegn_core::config_daemon::ServeIrohListen::Relay => Self::Relay,
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
 fn relay_policy_from_config(
     config: &thegn_core::config_daemon::ServeIrohConfig,
 ) -> Result<thegn_svc::control::iroh::RelayPolicy> {
@@ -1749,6 +1769,8 @@ async fn run(
     // fixing the old pinned-5MB×5 default. The WARN+ in-memory ring is always on
     // (zero I/O until a crash) so a headless daemon panic (`proc=daemon`) leaves
     // a crash report even though its stdio is nulled and `THEGN_LOG` is unset.
+    // `thegn serve` additionally mirrors to stderr when stderr is not a TTY
+    // (container logs).
     thegn_core::diagnostics::set_ring_capacity(cfg.diagnostics.ring_size);
     thegn_core::diagnostics::configure_crash(
         cfg.diagnostics.crash_reports,
@@ -1758,7 +1780,21 @@ async fn run(
     {
         let mut log = cfg.log.clone();
         log.file = cfg.log.file || std::env::var_os("THEGN_LOG").is_some();
-        thegn_core::log_trace::install(thegn_core::log_trace::Role::Daemon, &log);
+        let role = if serve.is_some() {
+            // Serve logs WARN+ unless `[log] level`, `THEGN_LOG_LEVEL` or
+            // `THEGN_LOG` says otherwise; plain daemon keeps `cfg.log` as is.
+            log = thegn_core::log_trace::serve_log_config(
+                &log,
+                thegn_core::config::LogConfig::level_configured(
+                    crate::config_source::path(),
+                    &crate::config_source::overrides(),
+                ),
+            );
+            thegn_core::log_trace::Role::Serve
+        } else {
+            thegn_core::log_trace::Role::Daemon
+        };
+        thegn_core::log_trace::install(role, &log);
     }
     let serve_transport = serve
         .as_ref()
@@ -2043,9 +2079,11 @@ async fn run(
     svc.views
         .bind(Arc::new(views::ServiceBuilder(Arc::downgrade(&svc))));
 
-    // Restore cloud worker drivers from the durable ledger before the daemon
-    // begins accepting normal control traffic. Provider construction is gated
-    // by the resolved channel in provider_factory.
+    // Register cloud worker runtimes; only local work happens here. `body` runs
+    // each recovery pass in the background, since it waits on the provider's
+    // network API. Provider construction is gated by the resolved channel in
+    // provider_factory.
+    let mut pending_recovery = Vec::new();
     for (environment, env_config) in &cfg.env {
         if env_config.placement != thegn_core::config::PlacementMode::AgentOnly {
             continue;
@@ -2082,16 +2120,10 @@ async fn run(
             &cfg.workers,
             env_config.provider.max_active,
         ));
-        if let Err(error) = thegn_svc::worker::driver::reattach_all(
-            &runtime,
-            thegn_svc::worker::driver::DriverConfig::default(),
-        )
-        .await
-        {
-            tracing::warn!(target: "thegn::worker", environment, %error, "worker recovery pass failed");
-        }
         // THE-2878: the `workers.*` verbs act through this runtime.
-        svc.workers.insert(environment.clone(), runtime);
+        svc.workers.begin_recovery(environment);
+        svc.workers.insert(environment.clone(), runtime.clone());
+        pending_recovery.push((environment.clone(), runtime));
     }
 
     // The socket is bound: from here on every exit, including a startup error
@@ -2104,6 +2136,14 @@ async fn run(
         {
             let db = db.lock().expect("daemon db lock");
             db.put_daemon(&daemon_row)?;
+        }
+        for (env, runtime) in pending_recovery {
+            tokio::spawn(workers::recover_env(
+                svc.clone(),
+                env,
+                runtime,
+                Default::default(),
+            ));
         }
         // The resource ceiling has to be published *in this process*: the daemon is
         // spawned detached from `current_exe`, so `main.rs`/`run.rs` publishing it
@@ -3085,7 +3125,10 @@ async fn idle_exit_loop(
         let busy = opened_since_sample
             || daemon_busy(
                 svc.sessions.lock().await.len(),
-                schedule_or_producer_armed() || svc.shares.holds_daemon(),
+                schedule_or_producer_armed()
+                    || svc.shares.holds_daemon()
+                    // Startup worker recovery is work: exiting would abandon it.
+                    || svc.workers.any_recovering(),
             );
         if busy {
             idle_since = None;
@@ -3116,7 +3159,8 @@ async fn close_admission_if_idle(svc: &DaemonService, seen_opens: u64) -> bool {
     let still_idle = sessions.is_empty()
         && svc.session_opens.load(std::sync::atomic::Ordering::Acquire) == seen_opens
         && !schedule_or_producer_armed()
-        && !svc.shares.holds_daemon();
+        && !svc.shares.holds_daemon()
+        && !svc.workers.any_recovering();
     if still_idle {
         svc.accepting
             .store(false, std::sync::atomic::Ordering::Release);
@@ -3239,6 +3283,132 @@ mod tests {
         let db = Db::open().expect("isolated database");
         assert!(db.daemons().expect("daemon rows").is_empty());
         assert!(db.producer_leases().expect("producer leases").is_empty());
+    }
+
+    /// THE-4112, through the production entry point: a provider whose
+    /// inventory takes 10 s must not delay the daemon's first answer, must not
+    /// let a 1 s idle-exit window abandon the recovery, and the recorded
+    /// worker is still reattached once the inventory answers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_worker_inventory_does_not_block_startup_or_idle_exit_and_still_reattaches() {
+        use std::time::Duration;
+        use thegn_core::config::{DaemonConfig, EnvConfig, EnvProviderConfig, PlacementMode};
+        use thegn_core::worker::{BillingClass, WorkerSpec};
+        use thegn_svc::control::client::{ControlAddr, ControlClient};
+        use thegn_svc::worker::fake::FakeWorkerProvider;
+        use thegn_svc::worker::{WorkerLedger, WorkerProvider, WorkerRuntime};
+
+        const PROVIDER: &str = "fake-worker-slow-inventory";
+        let _state = crate::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let fake = FakeWorkerProvider::new();
+        let provider: std::sync::Arc<dyn WorkerProvider> = std::sync::Arc::new(fake.clone());
+        let _injected = crate::provider_factory::inject_worker_provider(PROVIDER, provider.clone());
+
+        // The previous daemon recorded a worker; its runtime (and drivers) die
+        // with this thread's runtime, as they would with the process.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("seed runtime");
+            runtime.block_on(async {
+                let ledger = WorkerLedger::new(Db::open().expect("worker ledger"));
+                let worker = WorkerRuntime::new_scoped(ledger, provider, "cloud", "default");
+                let spec = WorkerSpec {
+                    env: "cloud".into(),
+                    prompt: "go".into(),
+                    model: None,
+                    effort: None,
+                    budget_usd: None,
+                    max_turns: None,
+                    timeout_secs: None,
+                    bundle_ref: None,
+                    output_branch: None,
+                    billing: BillingClass::Included,
+                };
+                worker
+                    .spawn("cloud", spec, "wt/slow", "abc", "worker:slow")
+                    .await
+                    .expect("record a worker");
+            });
+        })
+        .join()
+        .expect("seed thread");
+        let polls_before = fake.status_calls();
+        fake.set_inventory_delay(Duration::from_secs(10));
+
+        let config = thegn_core::config::Config {
+            env: std::collections::BTreeMap::from([(
+                "cloud".to_string(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: PROVIDER.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )]),
+            daemon: DaemonConfig {
+                idle_exit_secs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let daemon = std::thread::spawn({
+            let socket = socket.clone();
+            move || super::run_blocking(&config, Some(socket))
+        });
+
+        // A real control probe answers well inside the 3 s a spawning client
+        // waits, long before the 10 s inventory returns.
+        let client = ControlClient::new(ControlAddr::Unix(socket));
+        while client.health().await.is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the daemon must answer a probe while the provider inventory is slow"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            fake.status_calls(),
+            polls_before,
+            "no worker is driven before the inventory answers"
+        );
+
+        // Recovery outlasts the 1 s idle window (the idle loop would have
+        // exited by now): the daemon must stay up for it.
+        tokio::time::sleep(Duration::from_secs(5).saturating_sub(started.elapsed())).await;
+        assert!(!daemon.is_finished(), "idle exit abandoned the recovery");
+        assert!(client.health().await.is_ok());
+
+        // The recorded worker is reattached once the inventory answers.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while fake.status_calls() == polls_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the recorded worker was never reattached"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Normal idle exit resumes once the recovery pass is over.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !daemon.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the idle daemon never exited after recovery"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        daemon
+            .join()
+            .expect("daemon thread")
+            .expect("the daemon exits cleanly");
     }
 
     #[test]
@@ -3526,6 +3696,7 @@ mod tests {
         let off = ServeIrohConfig {
             relay: ServeRelayMode::Off,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         let error = super::relay_policy_from_config(&off).expect_err("off relay is refused");
         assert!(error.to_string().contains("serve.iroh.relay"), "{error}");
@@ -3534,6 +3705,7 @@ mod tests {
         let custom = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: vec!["https://relay.example.test:3340".into()],
+            ..ServeIrohConfig::default()
         };
         let RelayPolicy::Custom(urls) =
             super::relay_policy_from_config(&custom).expect("custom relay maps")
@@ -3546,6 +3718,7 @@ mod tests {
         let credentialed = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: vec!["https://user:secret@relay.example.test".into()],
+            ..ServeIrohConfig::default()
         };
         let error = super::relay_policy_from_config(&credentialed)
             .expect_err("credentials in relay URLs are refused");
@@ -3555,6 +3728,7 @@ mod tests {
         let empty_custom = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         let error =
             super::relay_policy_from_config(&empty_custom).expect_err("custom relay requires URLs");
@@ -3563,6 +3737,7 @@ mod tests {
         let n0 = ServeIrohConfig {
             relay: ServeRelayMode::N0,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         assert_eq!(
             super::relay_policy_from_config(&n0).expect("n0 maps"),
@@ -3572,6 +3747,7 @@ mod tests {
         let n0_with_url = ServeIrohConfig {
             relay: ServeRelayMode::N0,
             relay_urls: vec!["https://relay.example.test".into()],
+            ..ServeIrohConfig::default()
         };
         let error =
             super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");

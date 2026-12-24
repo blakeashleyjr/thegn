@@ -602,3 +602,83 @@ fn cli_serve_refuses_an_invalid_configured_browser_bundle_before_listening() {
         );
     }
 }
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs the real binary and reaps its owned child"
+)]
+#[test]
+fn cli_serve_mirrors_warnings_to_non_tty_stderr() {
+    const WARNING: &str = "legacy runtime daemon endpoint is not a socket";
+    let fixture = Fixture::new();
+    fixture.configure_bundle(&fixture.assets);
+    // Initialize the private state DB before serve starts: its startup opens the
+    // DB from several places at once, and a competing opener can see the empty
+    // file mid-migration and refuse, which would keep the forced WARN from firing.
+    drop(
+        thegn_core::db::Db::open_at(&fixture.path.join("state/thegn/thegn.db"))
+            .expect("initialize the isolated state db"),
+    );
+    // A regular file at the legacy runtime endpoint makes every daemon start
+    // log one deterministic WARN, after logging is installed.
+    let legacy_dir = fixture.runtime.path().join("thegn");
+    std::fs::create_dir(&legacy_dir).unwrap();
+    std::fs::set_permissions(
+        &legacy_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(legacy_dir.join("daemon.sock"), "not a socket").unwrap();
+
+    // `THEGN_LOG` stays unset: the default configuration must be enough.
+    let mut child = ServerChild {
+        child: fixture.command().stderr(Stdio::piped()).spawn().unwrap(),
+        finished: false,
+    };
+    let stdout = child.child.stdout.take().expect("serve stdout is piped");
+    let mut stderr = child.child.stderr.take().expect("serve stderr is piped");
+    let stderr_reader = std::thread::Builder::new()
+        .name("thegn-t-warnerr".into())
+        .spawn(move || {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+            text
+        })
+        .unwrap();
+    let (listening_tx, listening_rx) = mpsc::channel();
+    let stdout_reader = std::thread::Builder::new()
+        .name("thegn-t-warnout".into())
+        .spawn(move || {
+            let mut text = String::new();
+            for line in BufReader::new(stdout).lines() {
+                let line = line.unwrap();
+                if line.contains("listening on ") {
+                    listening_tx
+                        .send(())
+                        .expect("the test holds the receiver until this thread joins");
+                }
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        })
+        .unwrap();
+
+    let listening = listening_rx.recv_timeout(Duration::from_secs(20));
+    child.terminate();
+    let stderr = stderr_reader.join().unwrap();
+    let stdout = stdout_reader.join().unwrap();
+    assert!(
+        listening.is_ok(),
+        "serve announces its listener within 20s: stdout={stdout} stderr={stderr}"
+    );
+    let warning = stderr
+        .lines()
+        .find(|line| line.contains(WARNING))
+        .unwrap_or_else(|| panic!("startup warning reaches stderr: {stderr}"));
+    assert!(warning.contains("WARN"), "{warning}");
+    assert!(
+        !stdout.contains(WARNING),
+        "stdout stays the banner surface: {stdout}"
+    );
+}

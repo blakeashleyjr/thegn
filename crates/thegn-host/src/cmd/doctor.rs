@@ -2565,7 +2565,7 @@ fn pane_instance_note_table() {
     assert_eq!(
         pane_instance_note(Some("/run/other-thegn.sock"), "/run/thegn.sock").as_deref(),
         Some(
-            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH"
+            "this shell is a pane of another thegn instance (control socket /run/other-thegn.sock); this binary uses /run/thegn.sock: in a dev pane run thegn-dev"
         )
     );
 }
@@ -3350,7 +3350,7 @@ impl WorktreeCleanupReport {
     }
 }
 
-fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
+fn worktree_cleanup_report(cfg: &Config, apply: bool) -> Result<WorktreeCleanupReport> {
     use thegn_core::store::WorkspaceStore as _;
 
     if apply {
@@ -3380,7 +3380,7 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
                 dropped: Vec::new(),
             });
         };
-        let candidates = stale_worktree_rows(&db)?;
+        let candidates = stale_worktree_rows(&db, cfg)?;
         let candidate_names: Vec<String> =
             candidates.iter().map(|row| row.worktree.clone()).collect();
         let mut dropped = Vec::new();
@@ -3398,7 +3398,7 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     }
 
     match doctor_db() {
-        DoctorDb::Ready(db) => match stale_worktree_rows(&db) {
+        DoctorDb::Ready(db) => match stale_worktree_rows(&db, cfg) {
             Ok(rows) => Ok(WorktreeCleanupReport {
                 mode: "dry-run",
                 state_db: "ok".into(),
@@ -3421,19 +3421,23 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
     }
 }
 
-fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> {
-    stale_worktree_rows_with(db, &mut |path| cleanup_path_identity(path))
+fn stale_worktree_rows(db: &Db, cfg: &Config) -> Result<Vec<thegn_core::models::WorktreeRow>> {
+    stale_worktree_rows_with(db, cfg, &mut |path| cleanup_path_identity(path))
 }
 
-/// `stale_worktree_rows` with the path-identity resolver injected. Every
-/// identity is a `canonicalize` walk (several syscalls), so positive identity
-/// results are cached across rows. Negative ownership or Git-listing evidence
-/// is revalidated against current identities before a row is classified stale,
+/// `stale_worktree_rows` with the path-identity resolver injected. A row is
+/// never stale while its checkout directory exists: Git membership, not path
+/// prefix, is the evidence. Remote classification uses the caller's effective
+/// config, including each repo's ambient env. Every identity is a
+/// `canonicalize` walk (several syscalls), so identities are resolved only
+/// when needed, and negative registration or Git-listing evidence is
+/// revalidated against current identities before a row is classified stale,
 /// because a symlink retargeted mid-scan can change a path's identity between
 /// rows. Git-listed paths themselves are kept verbatim, so an exact listing
 /// match never depends on a cached identity.
 fn stale_worktree_rows_with(
     db: &Db,
+    cfg: &Config,
     identity: &mut dyn FnMut(&str) -> std::path::PathBuf,
 ) -> Result<Vec<thegn_core::models::WorktreeRow>> {
     use thegn_core::store::WorkspaceStore as _;
@@ -3443,22 +3447,18 @@ fn stale_worktree_rows_with(
         .into_iter()
         .map(|workspace| workspace.repo_path)
         .collect();
-    let workspaces: std::collections::HashSet<std::path::PathBuf> =
-        workspace_paths.iter().map(|path| identity(path)).collect();
+    let mut workspaces: Option<std::collections::HashSet<std::path::PathBuf>> = None;
     let rows = db.worktrees()?;
     let mut git_lists: std::collections::HashMap<String, Option<Vec<String>>> =
         std::collections::HashMap::new();
-    let mut registered_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut stale = Vec::new();
 
     let mut ambient_cache = std::collections::HashMap::new();
-    let config = thegn_core::config::Config::default();
-    let owned_root = identity(&config.worktrees_dir);
     for row in rows {
         // Remote worktree paths are meaningful only on their remote host.
         if crate::hydrate::row_is_remote_effective(
             db,
-            &config,
+            cfg,
             &row.location,
             row.env_name.as_deref(),
             &row.repo_root,
@@ -3467,38 +3467,6 @@ fn stale_worktree_rows_with(
             continue;
         }
         let legacy_local = row.location == "local";
-        let repo_registered = if row.repo_root.is_empty() {
-            false
-        } else if registered_roots.contains(&row.repo_root) {
-            true
-        } else {
-            let repo_identity = identity(&row.repo_root);
-            let mut registered = workspaces.contains(&repo_identity);
-            if !registered {
-                // Cached workspace identities may predate a symlink change:
-                // revalidate negative membership before trusting it.
-                for workspace in &workspace_paths {
-                    if identity(workspace) == repo_identity {
-                        registered = true;
-                        break;
-                    }
-                }
-            }
-            if registered {
-                registered_roots.insert(row.repo_root.clone());
-            }
-            registered
-        };
-        let path = identity(&row.worktree);
-        let mut owned = path.starts_with(&owned_root);
-        if !repo_registered && !owned {
-            // Revalidate negative ownership against the current worktrees dir.
-            owned = path.starts_with(identity(&config.worktrees_dir));
-        }
-        if !repo_registered && !owned {
-            stale.push(row);
-            continue;
-        }
         let checkout_missing = match std::fs::metadata(&row.worktree) {
             Ok(metadata) => !metadata.is_dir(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -3509,26 +3477,46 @@ fn stale_worktree_rows_with(
         }
         if row.repo_root.is_empty() || legacy_local {
             stale.push(row);
-        } else {
-            if !git_lists.contains_key(&row.repo_root) {
-                let listed = local_git_worktrees(std::path::Path::new(&row.repo_root)).ok();
-                git_lists.insert(row.repo_root.clone(), listed);
-            }
-            if let Some(Some(listed)) = git_lists.get(&row.repo_root) {
+            continue;
+        }
+        if !git_lists.contains_key(&row.repo_root) {
+            let listed = local_git_worktrees(std::path::Path::new(&row.repo_root)).ok();
+            git_lists.insert(row.repo_root.clone(), listed);
+        }
+        match git_lists.get(&row.repo_root) {
+            Some(Some(listed)) => {
                 // An exact Git-listed path is positive evidence even if the
                 // path's identity changed since the listing was captured.
                 let mut present = listed.iter().any(|worktree| worktree == &row.worktree);
                 if !present {
                     // Revalidate negative membership against current identities
                     // before classifying the checkout as omitted by Git.
-                    for worktree in listed {
-                        if identity(worktree) == path {
-                            present = true;
-                            break;
-                        }
-                    }
+                    let path = identity(&row.worktree);
+                    present = listed.iter().any(|worktree| identity(worktree) == path);
                 }
                 if !present {
+                    stale.push(row);
+                }
+            }
+            _ => {
+                // Listing failed. Only an unregistered repo that is confirmed
+                // gone is stale; a registered repo may sit on an unmounted disk.
+                let gone = matches!(
+                    std::fs::metadata(&row.repo_root),
+                    Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                if !gone {
+                    continue;
+                }
+                let known = workspaces.get_or_insert_with(|| {
+                    workspace_paths.iter().map(|path| identity(path)).collect()
+                });
+                let repo_identity = identity(&row.repo_root);
+                let registered = known.contains(&repo_identity)
+                    || workspace_paths
+                        .iter()
+                        .any(|workspace| identity(workspace) == repo_identity);
+                if !registered {
                     stale.push(row);
                 }
             }
@@ -3581,6 +3569,7 @@ fn cleanup_path_identity(path: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod worktree_cleanup_tests {
     use super::stale_worktree_rows;
+    use thegn_core::config::{Config, EnvConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore as _;
 
     #[test]
@@ -3591,7 +3580,7 @@ mod worktree_cleanup_tests {
         db.put_worktree("legacy/tab", "", missing.to_str().unwrap(), "", None, None)
             .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(
             stale
@@ -3603,7 +3592,7 @@ mod worktree_cleanup_tests {
     }
 
     #[test]
-    fn cleanup_drops_rows_owned_by_a_repo_outside_this_instance() {
+    fn cleanup_keeps_an_existing_checkout_of_a_foreign_repo() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
@@ -3618,10 +3607,127 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
+
+        assert!(stale.is_empty(), "a live checkout is never stale");
+    }
+
+    #[test]
+    fn cleanup_keeps_an_existing_checkout_under_a_custom_worktrees_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("custom-wt");
+        let checkout = custom.join("tab");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let cfg = Config {
+            worktrees_dir: custom.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree(
+            "other/tab",
+            "/other/instance/repo",
+            checkout.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &cfg).unwrap();
+
+        assert!(stale.is_empty());
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs a bounded git init outside the event loop"
+    )]
+    #[test]
+    fn cleanup_skips_a_row_whose_repo_ambient_env_is_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = thegn_core::util::git_cmd(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "initialize repository fixture");
+        let repo_path = repo.to_string_lossy().into_owned();
+        let missing = dir.path().join("remote-only");
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.set_workspace_env(&repo_path, "ageless").unwrap();
+        db.put_worktree(
+            "repo/remote",
+            &repo_path,
+            missing.to_str().unwrap(),
+            "remote",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "ageless".into(),
+            EnvConfig {
+                placement: PlacementMode::Ssh,
+                ..Default::default()
+            },
+        );
+
+        assert!(stale_worktree_rows(&db, &cfg).unwrap().is_empty());
+        // Control: the default config sees the row as local and missing.
+        assert_eq!(
+            stale_worktree_rows(&db, &Config::default()).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn cleanup_drops_a_missing_checkout_of_an_unregistered_missing_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone_repo = dir.path().join("gone-repo");
+        let missing = dir.path().join("gone-checkout");
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree(
+            "gone/tab",
+            gone_repo.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].worktree, checkout.to_string_lossy().into_owned());
+        assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
+    }
+
+    #[test]
+    fn cleanup_keeps_a_missing_checkout_of_a_registered_missing_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone_repo = dir.path().join("gone-repo");
+        let gone_repo_path = gone_repo.to_string_lossy().into_owned();
+        let missing = dir.path().join("gone-checkout");
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&gone_repo_path, "gone", "gone").unwrap();
+        db.put_worktree(
+            "gone/tab",
+            &gone_repo_path,
+            missing.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
+
+        assert!(stale.is_empty(), "unmounted-disk fail-safe");
     }
 
     #[expect(
@@ -3653,7 +3759,7 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
@@ -3697,64 +3803,18 @@ mod worktree_cleanup_tests {
         }
 
         let mut calls = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
+        let stale = super::stale_worktree_rows_with(&db, &Config::default(), &mut |path| {
             calls += 1;
             super::cleanup_path_identity(path)
         })
         .unwrap();
 
         assert_eq!(stale.len(), ROWS, "every missing unlisted row is stale");
-        // Scan-wide: workspace, worktrees dir and shared repo root. Per row:
-        // its own path, plus the single listed worktree revalidated because
-        // the row is a stale candidate. The old scan made 5 per row.
+        // Per row: its own path, plus the single listed worktree revalidated
+        // because the row is a stale candidate. The old scan made 5 per row.
         assert!(
             calls <= ROWS * 2 + 3,
             "path identity resolved {calls} times for {ROWS} rows"
-        );
-    }
-
-    /// A symlink retargeted between rows must not make a live managed
-    /// checkout look unowned and stale.
-    #[test]
-    fn cleanup_revalidates_owned_root_identity_between_rows() {
-        let config = thegn_core::config::Config::default();
-        let worktrees_dir = config.worktrees_dir.clone();
-        let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("checkout");
-        std::fs::create_dir_all(&checkout).unwrap();
-        let checkout_arg = checkout.to_string_lossy().into_owned();
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        db.put_worktree(
-            "foreign/tab",
-            "/other/instance/repo",
-            &checkout_arg,
-            "branch",
-            None,
-            None,
-        )
-        .unwrap();
-
-        let mut root_lookups = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
-            if path == worktrees_dir.as_str() {
-                root_lookups += 1;
-                std::path::PathBuf::from(if root_lookups == 1 {
-                    "/disk-a/worktrees"
-                } else {
-                    "/disk-b/worktrees"
-                })
-            } else if path == checkout_arg.as_str() {
-                std::path::PathBuf::from("/disk-b/worktrees/checkout")
-            } else {
-                super::cleanup_path_identity(path)
-            }
-        })
-        .unwrap();
-
-        assert!(stale.is_empty(), "live checkout under new root is owned");
-        assert!(
-            root_lookups >= 2,
-            "negative ownership must be revalidated against the current root"
         );
     }
 
@@ -3814,7 +3874,7 @@ mod worktree_cleanup_tests {
             .into_owned();
 
         let mut listed_lookups = 0usize;
-        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
+        let stale = super::stale_worktree_rows_with(&db, &Config::default(), &mut |path| {
             if path == linked_arg.as_str() {
                 listed_lookups += 1;
                 std::path::PathBuf::from(if listed_lookups == 1 {
@@ -3879,7 +3939,7 @@ mod worktree_cleanup_tests {
         )
         .unwrap();
 
-        let stale = stale_worktree_rows(&db).unwrap();
+        let stale = stale_worktree_rows(&db, &Config::default()).unwrap();
 
         assert!(
             stale.is_empty(),
@@ -4096,7 +4156,7 @@ fn pane_instance_note(pane_socket: Option<&str>, own_socket: &str) -> Option<Str
         return None;
     }
     Some(format!(
-        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run $THEGN_BIN or put ~/.thegn-devel/bin first on PATH",
+        "this shell is a pane of another thegn instance (control socket {}); this binary uses {}: in a dev pane run thegn-dev",
         clean_instance_value(pane_socket),
         clean_instance_value(own_socket),
     ))
@@ -5085,7 +5145,7 @@ pub fn run(
     repo_context: Option<std::path::PathBuf>,
     cli_overrides: &[String],
 ) -> Result<()> {
-    let worktree_cleanup = worktree_cleanup_report(fix)?;
+    let worktree_cleanup = worktree_cleanup_report(cfg, fix)?;
     // `thegn doctor` may refresh the same daily cache; the request is bounded
     // and failures are intentionally silent. Pass the resolved switch into the
     // request function too, so no caller can accidentally bypass the opt-out.
@@ -14502,10 +14562,21 @@ args = ["--verbose"]
     }
 
     #[test]
-    fn default_usage_gauge_is_disabled_without_network_consent() {
+    fn default_usage_gauge_is_local_only_without_network_consent() {
         let cfg = Config::default();
         assert_eq!(
             usage_gauge_json(&cfg),
+            serde_json::json!({
+                "enabled": true,
+                "opted_in": false,
+                "allow_network": false,
+                "readiness": "local_only",
+            })
+        );
+        let mut disabled = Config::default();
+        disabled.usage.enabled = false;
+        assert_eq!(
+            usage_gauge_json(&disabled),
             serde_json::json!({
                 "enabled": false,
                 "opted_in": false,
