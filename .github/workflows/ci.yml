@@ -57,7 +57,8 @@ name: ci
 #  - windows: the msvc truth gate for the native Windows port (workspace check +
 #    real-pipe/Job-Object kernel tests + release thegn.exe artifact; bare rustup,
 #    no nix). Now opt-in per run: dispatch with `extras: true`.
-#  - e2e: opt-in the same way (`extras: true`), and still red — stale baselines.
+#  - e2e: opt-in (`extras: true`) until the Linux baselines are re-recorded and a
+#    shard time is measured (THE-4158); sharded in two, Linux baselines only.
 #
 # Every flake input is public, so CI does not need NIX_GITHUB_TOKEN. Do not
 # expose that optional repository secret to workflow code; anonymous fetches
@@ -433,29 +434,18 @@ jobs:
             .#devShells.x86_64-linux.sandbox.inputDerivation \
             .#devShells.x86_64-linux.default.inputDerivation
   e2e:
-    # TEMPORARILY OPT-IN — restore by deleting the `if:` below.
-    #
-    # The job was hitting its 30-minute timeout and being cancelled on most
-    # runs (2 of the 3 before this change, on `main` itself), so it gated
-    # nothing while costing half an hour of runner time per push. Two separate
-    # problems are tangled up in that and both want fixing before it goes back
-    # to blocking:
-    #   1. the run does not finish inside 30 minutes;
-    #   2. the committed baselines are stale — they were last recorded in
-    #      0f9c5a9a, and 1726a8e1 changed the UI (a `help` chip, `delete` ->
-    #      `close/delete`, `0 loc` -> `0 changed`) without re-recording. There
-    #      are also no darwin baselines at all, so the suite cannot pass on a
-    #      Mac even locally.
-    # Re-record deliberately with `just e2e-update` and review that diff like
-    # code; do not simply raise the timeout.
-    #
-    # Still runs on demand: dispatch the workflow, or put `[ci-e2e]` in a
-    # commit message. `just e2e` locally is unchanged and remains the gate for
-    # anything that alters a frame.
-    # Opt-in even on a manual run: dispatch with `extras: true`. e2e is also
-    # still red for the reasons above, so a bare dispatch must not spend 30
-    # minutes rediscovering that.
+    # OPT-IN until two things are done (THE-4158), then delete the `if:` below:
+    #   1. re-record the baselines on Linux (`just e2e-update`, review the diff
+    #      like code); the committed ones predate 1726a8e1 (`0 loc` -> `0 changed`);
+    #   2. dispatch with `extras: true` and record each shard's measured time
+    #      here (well under the 30-minute limit; rebalance the matrix if one
+    #      shard runs long).
+    # Two shards (spec lists in the matrix); do not raise the timeout. The debug
+    # build is its own step so build time shows apart from suite time. Baselines
+    # are Linux-only (test/muse/snapshots/*/*__linux.txt).
     if: ${{ inputs.extras }}
+    # Do not shard a single spec file across jobs, and fix a flaky spec's sync
+    # or settle rather than adding retries (the stress specs are load-sensitive).
     # Routine gate: the muse suite asserts on semantic `expect_*` checks, diffs
     # text/styled snapshots against committed baselines (byte-stable under the
     # THEGN_E2E determinism freeze), and ends with a `check_file` guard for
@@ -466,15 +456,26 @@ jobs:
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: a
+            specs: "test/muse/specs/0*.yaml test/muse/specs/1[0-7]-*.yaml"
+          - shard: b
+            specs: "test/muse/specs/1[89]-*.yaml test/muse/specs/[23]*.yaml"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
-      - run: nix develop --command just e2e
+      - run: nix develop --command just build
+      - run: >-
+          nix develop --command bash -c
+          'THEGN_E2E_BINARY="$PWD/${CARGO_TARGET_DIR:-target}/debug/thegn" just e2e ${{ matrix.specs }}'
       - name: Upload e2e failure artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-results
+          name: e2e-results-${{ matrix.shard }}
           path: e2e-results/
           if-no-files-found: ignore
           retention-days: 14

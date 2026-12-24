@@ -150,7 +150,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `term-check`               |                   | Terminal-capability matrix under degraded `TERM`/`LANG`.                                                                    | Mac          | OK      |
 | `coverage`                 |                   | Core line coverage gate at 95%, lcov to target/coverage.                                                                    | Mac          | OK      |
 | `coverage-html`            |                   | Coverage as an HTML report.                                                                                                 | Mac          | OK      |
-| `e2e`                      |                   | Every muse spec against a live binary in a PTY, hermetic env, ~8 min. Opt-in in CI.                                         | Mac          | OK      |
+| `e2e`                      |                   | Every muse spec against a live binary in a PTY, hermetic env, ~8 min. Sharded in CI; skips snapshot diffs on darwin.        | Mac          | OK      |
 | `e2e-spec`                 | `spec`            | One muse spec under test/muse/specs/.                                                                                       | Mac          | OK      |
 | `e2e-update`               |                   | Re-record muse snapshot baselines.                                                                                          | Mac          | OK      |
 | `e2e-glitch`               |                   | Specs 18 to 28 (glitch-hunt subset).                                                                                        | Mac          | OK      |

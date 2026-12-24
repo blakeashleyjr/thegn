@@ -83,6 +83,19 @@ export E2E_RESULTS="$(pwd)/e2e-results"
 rm -rf "$E2E_RESULTS"
 '''
 
+# Snapshot-diff arguments for the e2e recipes (interpolate after `_e2e_env`: it
+# needs `$_tmp`). Baselines are committed for Linux only. On darwin, record
+# throwaway baselines into the temp dir so nothing is ever diffed (semantic
+# asserts and the log guard still run); elsewhere a missing baseline is a failure.
+_e2e_snap := '''
+if [ "$(uname -s)" = Darwin ]; then
+    echo "e2e: no darwin baselines yet — snapshot diffs skipped; semantic asserts and the log guard still run" >&2
+    E2E_SNAP_ARGS=(--update-snapshots --snapshots-dir "$_tmp/snapshots")
+else
+    E2E_SNAP_ARGS=(--ci --snapshots-dir test/muse/snapshots)
+fi
+'''
+
 # Resolve the binary once for every Muse recipe. By default, build and use the
 # active Cargo target directory; a native gate can pass an existing binary with
 # THEGN_E2E_BINARY and avoid a second build.
@@ -751,9 +764,8 @@ contract-ratchets:
 ci: lint deps-audit build check-cross check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
     @echo "ci: all green"
 
-# The local superset: everything `ci` gates plus the muse e2e suite, which is
-# opt-in in CI (`[ci-e2e]`) until its timeout is fixed and baselines are
-# re-recorded — so `ci` itself stays green-able on a clean checkout.
+# The local superset: everything `ci` gates plus the full muse e2e suite (which
+# CI also runs, sharded). On darwin the e2e leg skips snapshot diffs.
 ci-local: ci e2e
     @echo "ci-local: all green"
 
@@ -868,17 +880,28 @@ deps-audit:
 # HOME, the XDG dirs, and git config into a throwaway temp dir (cleaned on exit),
 # so warm/shared envs can neither change behavior nor leak test state. Each spec
 # additionally isolates XDG_STATE_HOME per case via `case_tmp_env`.
-e2e:
+e2e *specs:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
+    # Optional spec files (CI shards the suite); default is every spec.
+    set -- {{specs}}
+    [ $# -gt 0 ] || set -- test/muse/specs/*.yaml
+    for spec in "$@"; do
+        case "$spec" in
+            test/muse/specs/*.yaml) ;;
+            *) echo "expected a spec under test/muse/specs/: $spec" >&2; exit 2 ;;
+        esac
+        [ -f "$spec" ] || { echo "Muse spec not found: $spec" >&2; exit 2; }
+    done
     # muse takes spec FILES (a bare directory is "Is a directory" — os error 21).
     # One worker: the stress specs fire resize/chord storms whose timing is
     # the point; a second compositor competing for the CPU turned those into
     # load-dependent flakes (and masked a real race, tasks.md 748). ~8 min.
-    PATH="$E2E_BIN_DIR:$PATH" muse run test/muse/specs/*.yaml \
+    PATH="$E2E_BIN_DIR:$PATH" muse run "$@" \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # Run one assertion-only Muse spec with the same isolated environment. This is
 # useful for platform checks whose new spec intentionally has no snapshots.
@@ -886,6 +909,7 @@ e2e-spec spec:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
     spec="{{spec}}"
     case "$spec" in
         test/muse/specs/*.yaml) ;;
@@ -894,14 +918,18 @@ e2e-spec spec:
     [ -f "$spec" ] || { echo "Muse spec not found: $spec" >&2; exit 2; }
     PATH="$E2E_BIN_DIR:$PATH" muse run "$spec" \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # Re-record the snapshot baselines (after an intentional UI change). Review the
-# diff under test/muse/snapshots/ before committing it.
+# diff under test/muse/snapshots/ before committing it. Records `__<os>` baselines
+# for the host OS only: run on Linux for the committed set.
 e2e-update:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    if [ "$(uname -s)" = Darwin ]; then
+        echo "e2e-update: WARNING — recording __macos baselines into the repo; the committed set is Linux-only, do not commit them" >&2
+    fi
     PATH="$E2E_BIN_DIR:$PATH" muse run test/muse/specs/*.yaml \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
         --update-snapshots --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
@@ -911,10 +939,11 @@ e2e-glitch:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
     PATH="$E2E_BIN_DIR:$PATH" muse run \
         test/muse/specs/1[89]-*.yaml test/muse/specs/2[0-8]-*.yaml \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # (e2e/stress/perf harnesses drove the old zellij CLI's worktree-creation
 # commands headlessly; worktree/workspace/pin creation is now an interactive
