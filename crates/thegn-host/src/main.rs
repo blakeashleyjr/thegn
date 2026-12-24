@@ -2521,7 +2521,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         cmd::instance::refuse_schema_mismatch(observed, thegn_core::db::SCHEMA_VERSION)?;
     }
 
-    // The credential-audit writer is the first thread the host starts. It opens the DB, so it
+    // The credential-audit writer is the first thread the host starts. Its first row opens the DB, so it
     // must follow every single-threaded env mutation (git scrub, completion reroot, seal-key
     // scrub, profile reroot), the brand migration and the instance checks above, and a
     // read-only command must not start it. Moving it earlier reintroduces getenv/setenv UB

@@ -5,6 +5,10 @@ use serde::Serialize;
 use thegn_core::{config::Config, db::Db, secret_scan, util};
 
 /// Start the best-effort writer for value-free credential audit rows.
+///
+/// The writer opens the database for its first row, not at startup: opening
+/// creates and prunes it, which a preview, a dry run or a command refused by
+/// its configuration must not do.
 pub(crate) fn install_credential_audit_sink() {
     debug_assert!(
         crate::secret_seal::installed(),
@@ -16,6 +20,9 @@ pub(crate) fn install_credential_audit_sink() {
     }
     let result = thegn_core::thread_name::try_spawn_named("thegn-cred-aud", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let Ok(first) = receiver.recv() else {
+            return;
+        };
         let db = match Db::open() {
             Ok(db) => db,
             Err(error) => {
@@ -23,7 +30,7 @@ pub(crate) fn install_credential_audit_sink() {
                 return;
             }
         };
-        while let Ok(row) = receiver.recv() {
+        for row in std::iter::once(first).chain(receiver) {
             if let Err(error) = db.record_credential_audit(&row) {
                 tracing::warn!(%error, "could not persist credential audit row");
             }

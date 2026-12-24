@@ -1291,7 +1291,9 @@ mod tests {
         assert_eq!(kind("a"), io::ErrorKind::InvalidInput);
         assert_eq!(kind("nope"), io::ErrorKind::NotFound);
         std::os::unix::fs::symlink("/dev/null", root.path().join("device-link")).unwrap();
-        assert_eq!(kind("device-link"), io::ErrorKind::InvalidInput);
+        // Any final symlink is the same refusal; its target is never opened.
+        let error = open_regular_beneath(root.path(), Path::new("device-link")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
     }
 
     #[cfg(target_os = "linux")]

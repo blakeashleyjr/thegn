@@ -131,12 +131,10 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 4,
                 "API coverage JSON must report all four surfaces"
             );
-            for (row, surface) in rows.iter().zip([
-                Surface::Http,
-                Surface::Cli,
-                Surface::Mcp,
-                Surface::Plugin,
-            ]) {
+            for (row, surface) in
+                rows.iter()
+                    .zip([Surface::Http, Surface::Cli, Surface::Mcp, Surface::Plugin])
+            {
                 assert_eq!(
                     row["surface"],
                     surface.as_str(),
@@ -1012,6 +1010,7 @@ fn doctor_json_schema() {
             "execution_placement",
             "harnesses",
             "headless_agent_handoff",
+            "headless_posture",
             "host_execution",
             "identification",
             "instance",

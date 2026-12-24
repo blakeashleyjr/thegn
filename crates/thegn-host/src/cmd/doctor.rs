@@ -3938,9 +3938,9 @@ mod worktree_cleanup_tests {
         let repo_path = repo.to_string_lossy().into_owned();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_workspace(&repo_path, "repo", "repo").unwrap();
-        // Rows with equal positions and creation times are read by path, so the
-        // names fix the scan order: unlisted, listed, alias.
-        for index in 0..3 {
+        // The newest row is read first, so the scan order is unlisted, listed,
+        // alias.
+        for index in (0..3).rev() {
             let path = match index {
                 0 => dir.path().join("1-removed-first"),
                 1 => linked.clone(),

@@ -817,10 +817,11 @@ mod tests {
     fn answer_reject_revokes_and_voids_nonces() {
         let db = Db::open_memory().unwrap();
         vouch(&db);
+        // An earlier commit was approved; the phone rejects the one that followed.
         db.grant_approval(&Approval {
             issue_id: "linear:THE-1".into(),
             stage: "code".into(),
-            commit_sha: SHA.into(),
+            commit_sha: "0".repeat(40),
             approver: "previous-device".into(),
             note: None,
             granted_at_ms: 1_000,
@@ -828,7 +829,6 @@ mod tests {
             revoked_at_ms: None,
         })
         .unwrap();
-        // Asked again after the grant: granting retires the request it answers.
         let (_, id) = ask(&db, SHA);
         db.put_push_nonce("nonce-hash", "linear:THE-1", "code", SHA, 1_000, 10_000)
             .unwrap();
