@@ -287,6 +287,32 @@ fn get_issue_comments_selection_matches_recorded_schema() {
 }
 
 #[test]
+fn comment_create_mutation_matches_recorded_schema() {
+    let selection = selection_after(COMMENT_CREATE_MUTATION, "mutation");
+    let mut errors = Vec::new();
+    check_selection(&selection, "Mutation", "Mutation", &mut errors);
+    assert!(
+        errors.is_empty(),
+        "comment mutation drifted:\n{}",
+        errors.join("\n")
+    );
+    assert!(braces_balanced(COMMENT_CREATE_MUTATION));
+
+    // Arguments are not selections, so the input object is checked by hand:
+    // each `field: $variable` pair must name a recorded input field.
+    let input = selection_after(COMMENT_CREATE_MUTATION, "input:");
+    let recorded = &schema()["types"]["CommentCreateInput"];
+    let fields: Vec<&str> = input
+        .split(',')
+        .map(|pair| pair.split(':').next().unwrap().trim())
+        .collect();
+    assert_eq!(fields, ["issueId", "body"]);
+    for field in fields {
+        assert!(recorded.get(field).is_some(), "unknown input `{field}`");
+    }
+}
+
+#[test]
 fn list_pagination_selection_matches_recorded_schema() {
     let query = build_list_query(&IssueFilter::default(), None);
     let mut errors = Vec::new();

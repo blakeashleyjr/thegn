@@ -353,6 +353,24 @@ struct IssueUpdatePayload {
     issue: Option<LinearIssue>,
 }
 
+#[derive(Deserialize)]
+struct CommentCreateData {
+    #[serde(rename = "commentCreate")]
+    comment_create: CommentCreatePayload,
+}
+
+#[derive(Deserialize)]
+struct CommentCreatePayload {
+    success: bool,
+}
+
+#[derive(Serialize)]
+struct CommentCreateVars<'a> {
+    #[serde(rename = "issueId")]
+    issue_id: &'a str,
+    body: &'a str,
+}
+
 #[derive(Serialize)]
 struct IssueCreateVars<'a> {
     title: &'a str,
@@ -438,6 +456,14 @@ fn priority_to_int(p: IssuePriority) -> i64 {
 const TEAM_KEY_QUERY: &str = concat!(
     "query($key: String!) { teams(filter: { key: { eqIgnoreCase: $key } }) ",
     "{ nodes { id key } } }"
+);
+
+/// `issueId` takes an issue identifier (`ABC-123`) as well as a UUID, so a
+/// comment needs no lookup before the write. Both values are user-controlled
+/// and travel as variables, never inside the document.
+const COMMENT_CREATE_MUTATION: &str = concat!(
+    "mutation($issueId: String!, $body: String!) ",
+    "{ commentCreate(input: { issueId: $issueId, body: $body }) { success } }"
 );
 
 // ---- team workflow-state resolution ----------------------------------------
@@ -1392,6 +1418,7 @@ impl IssueBackend for LinearBackend {
             patch_status: true,
             patch_title: true,
             patch_priority: true,
+            comments: true,
             ..Default::default()
         }
     }
@@ -2034,6 +2061,33 @@ impl IssueBackend for LinearBackend {
                 });
             }
             linear_issue_to_domain(updated)
+        })
+    }
+
+    fn add_comment<'a>(
+        &'a self,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), IssueError>> {
+        Box::pin(async move {
+            let issue_id = id.strip_prefix("linear:").unwrap_or(id);
+            ensure_dynamic_input(issue_id)?;
+            ensure_dynamic_input(body)?;
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            let data: CommentCreateData = Self::gql_for_update(
+                &mut op,
+                COMMENT_CREATE_MUTATION,
+                CommentCreateVars { issue_id, body },
+            )
+            .await?;
+            if !data.comment_create.success {
+                return Err(IssueError::Api(
+                    "Linear update failed: comment was not created".into(),
+                ));
+            }
+            Ok(())
         })
     }
 
@@ -4733,6 +4787,101 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("missing pagination metadata"), "{err}");
+    }
+
+    /// Posts `body` on `linear:ABC-1` against a server that always answers
+    /// `response`, and returns the result with every request payload sent.
+    async fn comment_with_response(
+        body: &str,
+        response: serde_json::Value,
+    ) -> (Result<(), IssueError>, Vec<serde_json::Value>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_requests = Arc::clone(&route_requests);
+                let response = response.to_string();
+                async move {
+                    let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    route_requests.lock().unwrap().push(payload);
+                    let mut result = (StatusCode::OK, Body::from(response)).into_response();
+                    result.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    result
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("team-1".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let result = backend.add_comment("linear:ABC-1", body).await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let requests = requests.lock().unwrap().clone();
+        (result, requests)
+    }
+
+    #[tokio::test]
+    async fn add_comment_sends_the_bare_identifier_and_body_as_variables() {
+        // THE-4597: Linear inherited the unsupported default.
+        let body = "merged \"x\" \\ y\n\n- done }) { id }";
+        let (result, requests) =
+            comment_with_response(body, json!({"data": {"commentCreate": {"success": true}}}))
+                .await;
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["query"], COMMENT_CREATE_MUTATION);
+        assert_eq!(
+            requests[0]["variables"],
+            json!({"issueId": "ABC-1", "body": body})
+        );
+    }
+
+    #[tokio::test]
+    async fn add_comment_reports_a_write_linear_did_not_accept() {
+        let (result, _) = comment_with_response(
+            "note",
+            json!({"data": {"commentCreate": {"success": false}}}),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::Api(ref message))
+                if message == "Linear update failed: comment was not created"
+        ));
+
+        let (result, _) = comment_with_response(
+            "note",
+            json!({"data": null, "errors": [{"message": "Entity not found: Issue secret-text"}]}),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::Api(ref message))
+                if message == "Linear update failed: issue not found"
+        ));
+    }
+
+    #[tokio::test]
+    async fn add_comment_refuses_an_oversized_body_before_any_request() {
+        let (result, requests) = comment_with_response(
+            &"x".repeat(MAX_DYNAMIC_INPUT_BYTES + 1),
+            json!({"data": {"commentCreate": {"success": true}}}),
+        )
+        .await;
+        assert!(matches!(result, Err(IssueError::BodyLimit(_))));
+        assert!(requests.is_empty());
     }
 
     #[tokio::test]

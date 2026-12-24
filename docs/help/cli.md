@@ -293,7 +293,8 @@ The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the
 `<provider>:<key>` that `issue list --status --json` prints; `--account` is
 required). `update` takes `--status`, `--title`, `--priority` and
-`--assign-me`/`--unassign-me`; `comment` takes the body. Plugin issue providers
+`--assign-me`/`--unassign-me`; `comment` takes the body and works for Linear and
+Kaneo issues. Plugin issue providers
 are served only by the running UI. The forge verbs `issue view` and
 `issue comment <number>` are unchanged.
 
