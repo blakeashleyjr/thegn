@@ -331,6 +331,9 @@ impl Default for WorldClock {
 /// an internally-tagged enum: it matches `[[issue_accounts]]`, keeps the TOML
 /// flat, and means only the fields relevant to `provider` are read (the rest
 /// stay at their empty default).
+///
+/// Sources are read-only. The former `read_only` key is deprecated: an older
+/// config still loads, with a warning, and the value is ignored.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct CalendarAccount {
@@ -344,13 +347,6 @@ pub struct CalendarAccount {
     /// Semantic hue for this source's events (`"teal"`, `"amber"`, …). Empty
     /// picks one by position. Never an RGB value — the theme resolves it.
     pub color: String,
-    /// Refuse upstream writes to this source. True by default, and **enforced**:
-    /// the account-policy boundary clears every write capability and turns any
-    /// create/update/delete into a typed `ReadOnly` denial before the provider
-    /// or plugin adapter is reached. This is independent of whether a backend
-    /// can write at all — a provider advertising write support does not
-    /// out-vote it. Reads and cache refresh are unaffected.
-    pub read_only: bool,
     /// Seconds between syncs; `0` inherits `[calendar] refresh_interval_secs`.
     /// Always floored at [`MIN_REFRESH_SECS`].
     #[schemars(range(max = "crate::time_policy::MAX_CADENCE_SECS"))]
@@ -407,7 +403,6 @@ impl std::fmt::Debug for CalendarAccount {
             .field("provider", &self.provider)
             .field("enabled", &self.enabled)
             .field("color", &self.color)
-            .field("read_only", &self.read_only)
             .field("refresh_interval_secs", &self.refresh_interval_secs)
             .field("path", &self.path)
             .field(
@@ -472,7 +467,6 @@ impl Default for CalendarAccount {
             provider: CalendarProviderKind::None,
             enabled: true,
             color: String::new(),
-            read_only: true,
             refresh_interval_secs: 0,
             path: String::new(),
             url: String::new(),

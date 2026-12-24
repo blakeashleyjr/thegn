@@ -540,6 +540,8 @@ pub(crate) struct DaemonService {
     /// Shares and forwards the service supervises, so they outlive every
     /// client (THE-3715).
     pub shares: super::share_service::ShareService,
+    /// The serve daemon's reminder check; idle unless reminders are on.
+    pub calendar_reminders: super::calendar_reminders::ReminderSchedule,
 }
 
 impl DaemonService {
@@ -12266,6 +12268,7 @@ esac
             endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
             shares: Default::default(),
+            calendar_reminders: Default::default(),
         };
         (svc, rx)
     }

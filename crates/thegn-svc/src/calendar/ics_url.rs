@@ -15,9 +15,7 @@ use futures_util::future::BoxFuture;
 use thegn_core::config_calendar::CalendarAccount;
 use thegn_core::secretref::BareAs;
 
-use super::{
-    AccountAdmission, CalendarBackend, CalendarCaps, CalendarError, EventPage, PageDiagnostics,
-};
+use super::{AccountAdmission, CalendarBackend, CalendarError, EventPage, PageDiagnostics};
 use crate::http::{
     CalendarHttpClient, CalendarHttpError, ExpectedMedia, MAX_BODY_BYTES, MAX_REQUEST_BYTES,
     bounded_header_value, discard_body, map_error, read_body, validate_encoding, validate_media,
@@ -115,12 +113,6 @@ impl IcsUrlBackend {
 impl CalendarBackend for IcsUrlBackend {
     fn provider_id(&self) -> &'static str {
         "ics_url"
-    }
-
-    fn caps(&self) -> CalendarCaps {
-        // No write support. The ETag round trip is the delta protocol and is
-        // carried by the returned page, not by a capability bit.
-        CalendarCaps::default()
     }
 
     fn list_events<'a>(

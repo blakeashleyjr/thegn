@@ -706,7 +706,6 @@ fn account_identity_and_color_resolution() {
     let a = account("work", CalendarProviderKind::Ics);
     assert_eq!(a.source_id().as_str(), "ics:work");
     assert!(a.hue().is_none(), "no color configured");
-    assert!(a.read_only, "sources are read-only unless opted out");
 
     let colored = CalendarAccount {
         color: "Amber".into(),
@@ -880,4 +879,32 @@ fn a_default_reminder_lead_beyond_the_horizon_is_a_validation_error() {
     let errors = validate_calendar(&bad);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("reminder_default_mins[1]"), "{errors:?}");
+}
+
+#[test]
+fn a_deprecated_read_only_key_is_accepted_warned_and_ignored() {
+    let toml = |line: &str| {
+        format!(
+            "[[calendar.accounts]]\nname = \"work\"\nprovider = \"ics\"\npath = \"/tmp/work.ics\"\n{line}"
+        )
+    };
+    let plain = crate::config_compat::normalize(&toml("")).unwrap();
+    assert!(plain.diagnostics.is_empty(), "{:?}", plain.diagnostics);
+    for value in ["true", "false"] {
+        let source = toml(&format!("read_only = {value}\n"));
+        let normalized = crate::config_compat::normalize(&source).unwrap();
+        assert_eq!(normalized.body, plain.body, "the value has no effect");
+
+        let diagnostics = crate::config_validate::validate_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].severity,
+            crate::config_validate::ValidationSeverity::Warning
+        );
+        let message = &diagnostics[0].message;
+        assert!(
+            message.contains("`calendar.accounts[0].read_only`") && message.contains("(line 5"),
+            "{message}"
+        );
+    }
 }

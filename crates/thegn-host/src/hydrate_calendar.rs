@@ -1428,7 +1428,7 @@ impl Drop for ReminderAck {
     }
 }
 
-fn reminders_configured(cfg: &CalendarConfig) -> bool {
+pub(crate) fn reminders_configured(cfg: &CalendarConfig) -> bool {
     cfg.reminders_enabled && cfg.has_active_accounts()
 }
 

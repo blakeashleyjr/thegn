@@ -95,6 +95,7 @@ fn rig_with_config(provider: FakeWorkerProvider, config: thegn_core::config::Con
         endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
         workers: Default::default(),
         shares: Default::default(),
+        calendar_reminders: Default::default(),
     };
     let provider: Arc<dyn WorkerProvider> = Arc::new(provider);
     let runtime =

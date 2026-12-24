@@ -35,7 +35,8 @@
 //! and no file read. The daemon body is the exception: it starts the watcher at
 //! boot through [`follow_schedulers`] (THE-4109), so the maintenance sweep, the
 //! `schedule_due` producer, the headless producers and the automation runtime
-//! follow a reload; a reload also re-arms them. Once started the
+//! follow a reload; a reload also re-arms them, and starts or stops a serve
+//! daemon's calendar reminder check. Once started the
 //! thread blocks on its channel: no timer and no polling, so it costs nothing
 //! while the file is quiet. It ends when the service is dropped (checked on the
 //! next event). Limits: it reloads what the *service's process* captured at
@@ -270,6 +271,7 @@ pub(crate) fn apply(svc: &DaemonService, next: Arc<Config>) -> Vec<TopicId> {
     svc.views.poke(&TopicId::Config);
     if calendar_changed {
         svc.views.poke_calendar_months();
+        super::calendar_reminders::rearm(svc);
     }
     changed
 }

@@ -494,7 +494,9 @@ reminder_default_mins = [10]
 #   provider = "command"  — a trusted program (runs as you) printing
 #                           newline-delimited JSON; see docs/help/calendar.md.
 #
-# Sources are read-only: thegn never writes back to a provider.
+# Sources are read-only: thegn never writes back to a provider. The old
+# per-account `read_only` key is deprecated: it is accepted with a warning and
+# ignored.
 # [[calendar.accounts]]
 # name = "work"
 # provider = "ics_url"
@@ -505,7 +507,6 @@ reminder_default_mins = [10]
 # token = ""                # "keyring:NAME" / "env:VAR" / "file:PATH" — note the URL is a secret too
 # username = ""             # caldav: Basic-auth user
 # allow_private_network = false # trusted LAN opt-in; ambient proxies are never used
-# read_only = true
 # calendar_ids = []         # caldav: only events in these collections (name or path tail, e.g. "work"); [] = all
 #
 # A local file, or a DIRECTORY of .ics files — the vdir layout vdirsyncer and

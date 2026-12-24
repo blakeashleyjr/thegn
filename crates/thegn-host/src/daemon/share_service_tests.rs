@@ -60,6 +60,7 @@ fn service() -> (Arc<DaemonService>, TempDir) {
         endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
         workers: Default::default(),
         shares: Default::default(),
+        calendar_reminders: Default::default(),
     });
     svc.views
         .bind(Arc::new(ServiceBuilder(Arc::downgrade(&svc))));

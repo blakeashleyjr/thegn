@@ -66,8 +66,7 @@ use thegn_core::config_calendar::CalendarAccount;
 use thegn_core::plugin_api::{Capability, ExtensionPoint, HostContract, PluginManifest};
 
 use super::{
-    AccountAdmission, CalendarBackend, CalendarCaps, CalendarError, EventPage, PageDiagnostics,
-    PageMode,
+    AccountAdmission, CalendarBackend, CalendarError, EventPage, PageDiagnostics, PageMode,
 };
 use crate::plugin::proc::{self, NdjsonSink, PluginError};
 
@@ -594,13 +593,6 @@ fn check_manifest(granted: &[Capability], m: &PluginManifest) -> Result<(), Cale
 impl CalendarBackend for CommandBackend {
     fn provider_id(&self) -> &'static str {
         "command"
-    }
-
-    fn caps(&self) -> CalendarCaps {
-        // No write support yet. Sync-token handling is not a capability: a
-        // plugin decides for itself whether to honour the token, and the host
-        // interprets the page it gets back.
-        CalendarCaps::default()
     }
 
     fn list_events<'a>(

@@ -83,6 +83,7 @@ pub fn normalize_admission(body: &str) -> Result<NormalizedToml, NormalizeError>
 
     normalize_project_tables(root, &mut diagnostics);
     strip_removed_workflow_tables(root, &mut diagnostics);
+    strip_calendar_read_only(root, &mut diagnostics);
 
     // Preflight the encoded size arithmetic before TOML's serializer allocates.
     // Header paths repeat for every descendant table, so account for the full
@@ -229,6 +230,33 @@ fn strip_removed_workflow_tables(
                 "deprecated config key `{key}`; `[workflow]` and `[workflows.*]` were removed and are ignored, so delete them (configure `[[pipeline.stages]]` for the Lead's chart)"
             ),
         );
+    }
+}
+
+/// Drop `read_only` from `[[calendar.accounts]]`: every source is read-only, so
+/// the key has nothing to control. One warning per account that still sets it.
+fn strip_calendar_read_only(
+    root: &mut toml::map::Map<String, toml::Value>,
+    diagnostics: &mut Vec<String>,
+) {
+    let Some(accounts) = root
+        .get_mut("calendar")
+        .and_then(|calendar| calendar.get_mut("accounts"))
+        .and_then(toml::Value::as_array_mut)
+    else {
+        return;
+    };
+    for (index, account) in accounts.iter_mut().enumerate() {
+        if let Some(table) = account.as_table_mut()
+            && table.remove("read_only").is_some()
+        {
+            push_diagnostic(
+                diagnostics,
+                format_args!(
+                    "deprecated config key `calendar.accounts[{index}].read_only`; it is ignored because calendar sources are always read-only, so delete it"
+                ),
+            );
+        }
     }
 }
 

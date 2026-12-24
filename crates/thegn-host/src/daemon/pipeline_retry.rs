@@ -1019,6 +1019,7 @@ mod tests {
             endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
             workers: Default::default(),
             shares: Default::default(),
+            calendar_reminders: Default::default(),
         });
         (svc, profile)
     }

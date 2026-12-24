@@ -16,8 +16,7 @@ use thegn_core::calendar::{AdmissionError, AdmissionMeter, CalEvent};
 use thegn_core::config_calendar::CalendarAccount;
 
 use super::{
-    AccountAdmission, CalendarBackend, CalendarCaps, CalendarError, EventPage, PageDiagnostics,
-    PageMode,
+    AccountAdmission, CalendarBackend, CalendarError, EventPage, PageDiagnostics, PageMode,
 };
 
 /// Maximum eligible `.ics` files in one vdir.
@@ -332,9 +331,6 @@ fn read_capped(
 impl CalendarBackend for IcsBackend {
     fn provider_id(&self) -> &'static str {
         "ics"
-    }
-    fn caps(&self) -> CalendarCaps {
-        CalendarCaps::default()
     }
 
     fn list_events<'a>(

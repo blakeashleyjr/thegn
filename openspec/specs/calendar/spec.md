@@ -207,7 +207,9 @@ thegn SHALL read calendar events from any number of configured accounts, each
 naming a provider. It MUST support a local iCalendar file, a directory of them,
 a subscribed iCalendar URL, a CalDAV collection, and an external program.
 
-Sources are read-only: thegn MUST NOT modify a provider's data.
+Sources are read-only: thegn MUST NOT modify a provider's data. The former
+per-account `read_only` key is deprecated: a config that sets it MUST still
+load, with a warning, and its value MUST be ignored.
 
 For iCalendar events, `updated_at_ms` MUST use a successfully parsed
 `LAST-MODIFIED` value, including the Unix epoch value of zero, and MUST fall
@@ -222,6 +224,12 @@ Each account MUST be independent — one account failing MUST NOT discard,
 overwrite, or delay another account's events — and every event MUST carry the
 identity of the account it came from, so events with the same provider-side
 identifier from different accounts do not collide.
+
+#### Scenario: An older config sets read_only
+
+- **WHEN** a calendar account sets `read_only` to any value
+- **THEN** the config loads with one deprecation warning for that account, and
+  the account behaves exactly as if the key were absent
 
 Automatic polling intervals MUST be floored at a minimum regardless of
 configuration, so a misconfigured value cannot poll a provider in a tight loop.
@@ -605,8 +613,11 @@ The displayed whole-minute distance to an occurrence SHALL round up while the
 occurrence is pending and round down once it has started. This keeps a reminder
 whose trigger was reached between clock ticks from appearing one minute late.
 
-The due check MUST NOT require its own timer and MUST NOT run at all when no
-account is configured or reminders are disabled.
+The due check MUST NOT run at all when no account is configured or reminders are
+disabled. In a UI it MUST NOT require its own timer. A serve daemon has no UI
+ticker, so it MAY own one task for the check, but that task and its timer MUST
+exist only while reminders are enabled and an account is active, MUST follow a
+config reload without a restart, and MUST read the live configuration.
 
 #### Scenario: A reminder fires once
 
@@ -631,6 +642,12 @@ account is configured or reminders are disabled.
 
 - **WHEN** reminders are turned off, or no account is configured
 - **THEN** no due check is scheduled and no idle wake is incurred for it
+
+#### Scenario: A reload turns reminders on or off in a serve daemon
+
+- **WHEN** a config reload enables reminders with an active account, or disables
+  them
+- **THEN** the serve daemon starts or stops its reminder task without a restart
 
 ### Requirement: The clock is accurate to its displayed resolution
 

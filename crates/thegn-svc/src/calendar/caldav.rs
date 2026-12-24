@@ -23,8 +23,7 @@ use tokio::time::Instant;
 
 use super::ics_url::{Credential, resolve_credential};
 use super::{
-    AccountAdmission, CalendarBackend, CalendarCaps, CalendarError, EventPage, PageDiagnostics,
-    PageMode,
+    AccountAdmission, CalendarBackend, CalendarError, EventPage, PageDiagnostics, PageMode,
 };
 use crate::http::{
     CalendarHttpClient, CalendarHttpError, ExpectedMedia, MAX_BODY_BYTES, MAX_REQUEST_BYTES,
@@ -419,12 +418,6 @@ fn percent_decode(s: &str) -> Cow<'_, str> {
 impl CalendarBackend for CalDavBackend {
     fn provider_id(&self) -> &'static str {
         "caldav"
-    }
-
-    fn caps(&self) -> CalendarCaps {
-        // No write support yet. Incremental sync is not a capability: the page
-        // itself carries the token and tombstones (`EventPage::deleted`).
-        CalendarCaps::default()
     }
 
     fn list_events<'a>(

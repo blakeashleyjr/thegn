@@ -17,6 +17,7 @@ pub(crate) mod agent_error_cache;
 pub(crate) mod agent_open;
 pub(crate) mod approval_effects;
 pub(crate) mod calendar_api;
+pub(crate) mod calendar_reminders;
 pub(crate) mod ci_control_rows;
 pub(crate) mod client;
 pub(crate) mod control_publish;
@@ -2049,6 +2050,7 @@ async fn run(
         endpoint: std::sync::RwLock::new(ep.display()),
         workers: Default::default(),
         shares: Default::default(),
+        calendar_reminders: Default::default(),
     });
     // The view publisher builds topics through the service it lives in.
     svc.views
@@ -2155,7 +2157,7 @@ async fn run(
         }
         tokio::spawn(server_maintenance(svc.clone(), shutdown.clone()));
         if serve.is_some() {
-            tokio::spawn(server_calendar_reminders(cfg.clone(), shutdown.clone()));
+            calendar_reminders::install(&svc);
         }
 
         // The push command inbox (off by default): a phone-initiated command
@@ -2861,70 +2863,6 @@ async fn server_maintenance(
                     false,
                     None,
                 );
-            }
-        }
-    }
-}
-
-async fn server_calendar_reminders(
-    cfg: Config,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_checked_ms = chrono::Utc::now().timestamp_millis();
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tick.tick() => {
-                if !cfg.calendar.reminders_enabled || !cfg.calendar.has_active_accounts() {
-                    last_checked_ms = chrono::Utc::now().timestamp_millis();
-                    continue;
-                }
-                let to_ms = chrono::Utc::now().timestamp_millis();
-                let window = crate::hydrate_calendar::ReminderWindow {
-                    generation: 0,
-                    from_ms: last_checked_ms,
-                    to_ms,
-                };
-                let calendar = cfg.calendar.clone();
-                let pass_shutdown = shutdown.clone();
-                let passed = tokio::task::spawn_blocking(move || {
-                    if pass_shutdown.is_cancelled() {
-                        return false;
-                    }
-                    let db = match thegn_core::db::Db::open() {
-                        Ok(db) => db,
-                        Err(error) => {
-                            tracing::warn!(target: "thegn::calendar", %error, "headless reminder database open failed");
-                            return false;
-                        }
-                    };
-                    let due = match crate::hydrate_calendar::due_reminders(&db, &calendar, window) {
-                        Ok(due) => due,
-                        Err(error) => {
-                            tracing::warn!(target: "thegn::calendar", %error, "headless reminder evaluation failed");
-                            return false;
-                        }
-                    };
-                    for reminder in &due.reminders {
-                        if pass_shutdown.is_cancelled() {
-                            return false;
-                        }
-                        crate::handlers::calendar::raise_reminder_headless_on(
-                            &db,
-                            reminder,
-                            to_ms,
-                        );
-                    }
-                    true
-                }).await.unwrap_or_else(|error| {
-                    tracing::warn!(target: "thegn::calendar", %error, "headless reminder worker failed");
-                    false
-                });
-                if passed {
-                    last_checked_ms = to_ms;
-                }
             }
         }
     }
