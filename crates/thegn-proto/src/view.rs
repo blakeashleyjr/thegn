@@ -94,7 +94,7 @@ pub const MAX_SECTION_DETAIL: usize = 2048;
 /// The name of one view topic.
 ///
 /// Wire form is a string: `sessions`, `worktrees`, `status`, `config`, `weather`,
-/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `containers`, `plugins`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
+/// `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `lead`, `containers`, `plugins`, `calendar:<yyyy-mm>`, `sidebar`, or `panel:<worktree id>:<section>`. Anything else (including a
 /// malformed `panel:` topic) is [`TopicId::Unknown`] and keeps its raw text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TopicId {
@@ -134,6 +134,8 @@ pub enum TopicId {
     /// Containers running on the service host (the System tab's Sandbox
     /// section).
     Containers,
+    /// The Lead's status: state, approvals, lanes, last action.
+    Lead,
     /// Plugin runtime counters and status-bar segments.
     Plugins,
     /// A topic this build does not know (forward compatibility).
@@ -179,6 +181,7 @@ impl TopicId {
             "pipeline" => TopicId::Pipeline,
             "shares" => TopicId::Shares,
             "containers" => TopicId::Containers,
+            "lead" => TopicId::Lead,
             "plugins" => TopicId::Plugins,
             "sidebar" => TopicId::Sidebar,
             _ => match raw.strip_prefix("panel:") {
@@ -228,6 +231,7 @@ impl TopicId {
             TopicId::Pipeline => "pipeline".into(),
             TopicId::Shares => "shares".into(),
             TopicId::Containers => "containers".into(),
+            TopicId::Lead => "lead".into(),
             TopicId::Plugins => "plugins".into(),
             TopicId::Sidebar => "sidebar".into(),
             TopicId::Panel(path) => format!("panel:{}", percent_encode(path)),
@@ -266,6 +270,7 @@ impl TopicId {
             TopicId::Pipeline => "pipeline",
             TopicId::Shares => "shares",
             TopicId::Containers => "containers",
+            TopicId::Lead => "lead",
             TopicId::Plugins => "plugins",
             TopicId::Sidebar => "sidebar",
             TopicId::Panel(_) => "panel",
@@ -1306,6 +1311,38 @@ pub struct PipelineView {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LeadMeterView {
+    pub used: u32,
+    pub limit: u32,
+}
+
+/// The daemon's current Lead status and bounded activity facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LeadStatusView {
+    pub configured: bool,
+    pub login: bool,
+    pub listener: bool,
+    /// LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.
+    pub state: String,
+    pub paused: Option<bool>,
+    pub tab_sessions: u32,
+    pub headless_running: bool,
+    pub in_flight_until: Option<i64>,
+    pub approvals: Option<u32>,
+    pub first_request: Option<String>,
+    pub lanes: Option<LeadMeterView>,
+    pub automation_lanes: Option<u32>,
+    pub spawns: Option<LeadMeterView>,
+    pub last: Option<String>,
+    pub last_at: Option<i64>,
+    pub error: Option<String>,
+    pub token_ttl_secs: u64,
+    pub truncated: bool,
+}
+
 /// One live share or port forward visible in the TUI's open-shares overlay.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1596,6 +1633,13 @@ impl ViewBody for PipelineView {
     }
 }
 
+impl ViewBody for LeadStatusView {
+    fn shrink(&mut self) -> bool {
+        self.first_request.take().is_some() || self.last.take().is_some()
+    }
+    fn mark_truncated(&mut self) { self.truncated = true; }
+}
+
 impl ViewBody for SharesView {
     fn shrink(&mut self) -> bool {
         halve(&mut self.items)
@@ -1727,6 +1771,7 @@ pub enum ViewData {
     Pipeline(PipelineView),
     Shares(SharesView),
     Containers(ContainersView),
+    Lead(LeadStatusView),
     Plugins(PluginsView),
     /// The service could not fit the body into one frame even after cutting
     /// rows ([`TRUNCATED_BODY`]). Distinct from an empty body: draw "too large",
@@ -1781,6 +1826,7 @@ impl ViewData {
             TopicId::Pipeline => ViewData::Pipeline(typed(body)?),
             TopicId::Shares => ViewData::Shares(typed(body)?),
             TopicId::Containers => ViewData::Containers(typed(body)?),
+            TopicId::Lead => ViewData::Lead(typed(body)?),
             TopicId::Plugins => ViewData::Plugins(typed(body)?),
             TopicId::Unknown(_) => ViewData::Unknown(typed(body)?),
         })
@@ -1934,6 +1980,13 @@ impl ViewCache {
     pub fn usage(&self) -> Option<&UsageView> {
         match self.get(&TopicId::Usage)? {
             ViewData::Usage(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn lead(&self) -> Option<&LeadStatusView> {
+        match self.get(&TopicId::Lead)? {
+            ViewData::Lead(view) => Some(view),
             _ => None,
         }
     }
@@ -2155,6 +2208,7 @@ mod tests {
             TopicId::Metrics,
             TopicId::Usage,
             TopicId::Notifications,
+            TopicId::Lead,
             TopicId::Calendar {
                 year: 2026,
                 month: 3,
@@ -2285,6 +2339,10 @@ mod tests {
             (
                 "shares",
                 r#"{"items":[{"kind":"share","target":"3000","url":"https://share.invalid/x","expires_at_ms":null,"worktree":"/tmp/wt"}],"truncated":false}"#,
+            ),
+            (
+                "lead",
+                r#"{"configured":true,"state":"working","paused":false,"tab_sessions":1,"headless_running":false,"in_flight_until":null,"approvals":0,"first_request":null,"lanes":{"used":1,"limit":2},"automation_lanes":0,"spawns":{"used":1,"limit":24},"last":null,"last_at":null,"error":null,"token_ttl_secs":0,"truncated":false}"#,
             ),
             (
                 "plugins",

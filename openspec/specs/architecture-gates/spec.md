@@ -94,9 +94,14 @@ re-asked.
 ### Requirement: Nix source roots cover external Rust includes
 
 Every `include_str!` and `include_bytes!` path in Rust sources under `crates/`
-or `vendor/` that resolves outside `crates/` SHALL be covered by a root in
-`nix/source.nix`. The Nix metadata preflight SHALL enforce this before the
-Cargo release checks run.
+or `vendor/` that resolves outside `crates/` SHALL be covered by `nix/source.nix`:
+by `roots` when shipped code includes it, or by `testRoots` when only test code
+does. `testRoots` SHALL stay out of the package source, and every entry in
+`roots` SHALL be included by shipped code or be a known cargo or nix input. The
+Nix metadata preflight SHALL enforce this before the Cargo release checks run.
+Test code is any item that only `cfg(test)` compiles, and any file that only
+test-gated module references reach.
+An include whose reachability is shared or uncertain SHALL count as shipped.
 
 #### Scenario: A compile-time include is omitted from the Nix source
 
@@ -104,6 +109,11 @@ Cargo release checks run.
   `nix/source.nix`
 - **THEN** `just test-nix-metadata` fails and names the Rust source and missing
   path
+
+#### Scenario: A test-only file is listed as a package root
+
+- **WHEN** only `#[cfg(test)]` code includes a path listed in `roots`
+- **THEN** `just test-nix-metadata` fails and says to move it to `testRoots`
 
 ### Requirement: Render chokepoints are enforced
 

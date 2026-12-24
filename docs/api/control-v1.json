@@ -1100,6 +1100,12 @@
     "ContainersView": {
       "$ref": "#/definitions/ContainersView"
     },
+    "LeadMeterView": {
+      "$ref": "#/definitions/LeadMeterView"
+    },
+    "LeadStatusView": {
+      "$ref": "#/definitions/LeadStatusView"
+    },
     "PluginCountersView": {
       "$ref": "#/definitions/PluginCountersView"
     },
@@ -5616,11 +5622,7 @@
     },
     "TopicId": {
       "type": "string",
-      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `containers`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
-    },
-    "TopicId": {
-      "type": "string",
-      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `lead`, `containers`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
     },
     "ViewReply": {
     "type": "object",
@@ -6657,6 +6659,35 @@
         }
       },
       "description": "Open ingress shares and port forwards. This is user-level because URLs may\ncontain credentials or private access tokens."
+    },
+    "LeadMeterView": {
+      "type": "object",
+      "properties": {
+        "used": { "type": "integer", "format": "uint32", "minimum": 0, "default": 0 },
+        "limit": { "type": "integer", "format": "uint32", "minimum": 0, "default": 0 }
+      }
+    },
+    "LeadStatusView": {
+      "type": "object",
+      "properties": {
+        "configured": { "type": "boolean", "default": false },
+        "state": { "type": "string", "description": "LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.", "default": "" },
+        "paused": { "type": ["boolean", "null"], "default": null },
+        "tab_sessions": { "type": "integer", "format": "uint32", "minimum": 0, "default": 0 },
+        "headless_running": { "type": "boolean", "default": false },
+        "in_flight_until": { "type": ["integer", "null"], "format": "int64", "default": null },
+        "approvals": { "type": ["integer", "null"], "format": "uint32", "minimum": 0, "default": null },
+        "first_request": { "type": ["string", "null"], "default": null },
+        "lanes": { "anyOf": [{ "$ref": "#/definitions/LeadMeterView" }, { "type": "null" }], "default": null },
+        "automation_lanes": { "type": ["integer", "null"], "format": "uint32", "minimum": 0, "default": null },
+        "spawns": { "anyOf": [{ "$ref": "#/definitions/LeadMeterView" }, { "type": "null" }], "default": null },
+        "last": { "type": ["string", "null"], "default": null },
+        "last_at": { "type": ["integer", "null"], "format": "int64", "default": null },
+        "error": { "type": ["string", "null"], "description": "Daemon-side read failures, cleaned to ERROR_MAX_CHARS.", "default": null },
+        "token_ttl_secs": { "type": "integer", "format": "uint64", "minimum": 0, "default": 0 },
+        "truncated": { "type": "boolean", "default": false }
+      },
+      "description": "The daemon's current Lead status and bounded activity facts."
     },
     "ContainerViewItem": {
       "type": "object",

@@ -145,7 +145,7 @@ fn scope_key_for(state_dir: &std::path::Path) -> String {
 
 /// The unix-only `GET /daemon/scope` route: the daemon's state scope plus the
 /// release channel it runs on (so a dev CLI can spot a stable daemon that
-/// strips dev-only config at load).
+/// strips dev-only config at load) and the address of its Lead listener.
 fn scope_router(scope: String, channel: &str) -> axum::Router {
     let channel = channel.to_owned();
     axum::Router::new().route(
@@ -153,7 +153,16 @@ fn scope_router(scope: String, channel: &str) -> axum::Router {
         axum::routing::get(move || {
             let scope = scope.clone();
             let channel = channel.clone();
-            async move { axum::Json(serde_json::json!({ "scope": scope, "channel": channel })) }
+            async move {
+                // `lead_listener`: where THIS daemon's Lead listener is bound
+                // (null when it serves none), so a client can tell it from a
+                // stale published address that another service now answers.
+                axum::Json(serde_json::json!({
+                    "scope": scope,
+                    "channel": channel,
+                    "lead_listener": lead_caps::listener::bound_addr().map(|a| a.to_string()),
+                }))
+            }
         }),
     )
 }

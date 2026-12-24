@@ -49,6 +49,11 @@ use thegn_core::worker_api::{
     WorkerListRequest, WorkerSendReply, WorkerSendRequest, WorkerSpawnReply, WorkerSpawnRequest,
     WorkerStatusReply, WorkerTranscriptReply, WorkerTranscriptRequest, WorkerView, WorkerArtifactView,
 };
+use thegn_core::view::{
+    ContainerViewItem, ContainersView, LeadMeterView, LeadStatusView, PanelView, PipelineRowView,
+    PipelineView, SessionsView, ShareViewItem, SharesView, StatusView, ViewCommand, ViewReply,
+    WorktreesView,
+};
 use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
 // wire type is a compile error here instead of silently shadowing one.
@@ -220,6 +225,8 @@ fn wire_schema() -> serde_json::Value {
         PluginCountersView,
         PluginSegmentView,
         PluginsView,
+        LeadMeterView,
+        LeadStatusView,
         ShareStartReq,
         ShareStartReply,
         ShareStopReq,

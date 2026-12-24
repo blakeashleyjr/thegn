@@ -429,6 +429,13 @@ and unavailable pairing data SHALL remain unknown and make the overall posture
 incomplete unless a known finding already determines the result. An absent
 state database SHALL report an empty pairing set.
 
+#### Scenario: Pairing redeem flood is admission-limited
+
+- **WHEN** unauthenticated `POST /v1/pair` requests exceed 10 per second
+  (burst 20) or 2 concurrent redeems on one listener state
+- **THEN** the excess requests get `429 rate_limited` with `Retry-After` and
+  do not read the control store
+
 #### Scenario: Headless Sprites credentials are implicit
 
 - **WHEN** doctor inspects a Sprites provider env whose `model_credentials` was
@@ -812,6 +819,33 @@ query fields with JSON `null` SHALL be omitted where the route treats them as
 absent; unsupported fields on strict query routes SHALL be retained for handler
 validation, including when their value is null. Other `POST` parameters SHALL
 remain in the JSON body.
+Query parameter names SHALL be percent-encoded as values are.
+An empty, `.` or `..` path value SHALL be rejected.
+The daemon's clients SHALL share one implementation of these rules.
+
+### Requirement: The client library covers every routed capability
+
+One route table SHALL list each routed capability with its method, path, path
+parameters, request type and reply type.
+`API_CALLS`, `ROUTE_TYPES` and the typed `thegn-client` builders SHALL be
+generated from that table.
+The client library SHALL offer a typed builder for every routed row, including a
+typed stream entry point for each streaming route, and a generic call by
+capability id that follows the routing rules above.
+A generic call to a streaming route SHALL be refused.
+A builder whose request and reply DTOs are in the shared wire-type crate SHALL
+name them in its signature.
+The rows that are still untyped SHALL be pinned and may only shrink.
+
+#### Scenario: A routed row without a typed builder fails
+
+- **WHEN** the set of typed builders differs from the set of routed capabilities
+- **THEN** a test fails naming the difference
+
+#### Scenario: A builder's types differ from the route table
+
+- **WHEN** a row names a wire type and its builder does not use it
+- **THEN** a test fails unless the row is in the pinned untyped list
 
 ### Requirement: Security-relevant OpenSpec fields need a daemon honoured echo
 
@@ -829,6 +863,12 @@ established.
   daemon whose open reply has no matching `honoured` entry
 - **THEN** the client kills the new session and returns `daemon-skew` naming
   `secret_env_file_path`
+
+#### Scenario: A client library open against an older daemon
+
+- **WHEN** a typed or generic `thegn-client` `sessions.open` sends a
+  security-relevant field and the reply does not list it in `honoured`
+- **THEN** the client kills the new session and returns its daemon-skew error
 
 ### Requirement: The control wire schema is pinned
 

@@ -56,9 +56,77 @@ where
         .collect()
 }
 
+/// Host-executed entries beneath `worktree` that are symlinks, or sit below a
+/// symlinked parent, and so cannot be pinned: a bind would pin the target while
+/// the link itself stays replaceable from the writable worktree.
+///
+/// A missing component stops the walk for that entry and reports nothing.
+pub fn symlinked_host_exec_entries<F>(worktree: &Path, mut facts: F) -> Vec<PathBuf>
+where
+    F: FnMut(&Path) -> HostExecPathFacts,
+{
+    HOST_EXECUTED_WORKTREE_PATHS
+        .iter()
+        .filter_map(|relative| {
+            let trimmed = relative.trim_end_matches('/');
+            let mut current = worktree.to_path_buf();
+            for component in trimmed.split('/') {
+                current.push(component);
+                let entry = facts(&current);
+                if !entry.exists {
+                    return None;
+                }
+                if entry.symlink {
+                    return Some(worktree.join(trimmed));
+                }
+            }
+            None
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlinked_entry_and_symlinked_parent_are_reported() {
+        let worktree = Path::new("/repo/wt");
+        let found = symlinked_host_exec_entries(worktree, |path| {
+            if path == worktree.join(".envrc") || path == worktree.join(".vscode") {
+                HostExecPathFacts {
+                    exists: true,
+                    symlink: true,
+                    ..HostExecPathFacts::default()
+                }
+            } else if path == worktree.join(".vscode/tasks.json") {
+                HostExecPathFacts {
+                    exists: true,
+                    regular_file: true,
+                    ..HostExecPathFacts::default()
+                }
+            } else {
+                HostExecPathFacts::default()
+            }
+        });
+        assert_eq!(
+            found,
+            [worktree.join(".envrc"), worktree.join(".vscode/tasks.json")]
+        );
+    }
+
+    #[test]
+    fn missing_and_real_entries_are_not_reported() {
+        let worktree = Path::new("/repo/wt");
+        let none = symlinked_host_exec_entries(worktree, |_| HostExecPathFacts::default());
+        assert!(none.is_empty(), "{none:?}");
+        let real = symlinked_host_exec_entries(worktree, |_| HostExecPathFacts {
+            exists: true,
+            directory: true,
+            ..HostExecPathFacts::default()
+        });
+        assert!(real.is_empty(), "{real:?}");
+    }
 
     #[test]
     fn only_existing_real_host_exec_entries_are_pinned() {

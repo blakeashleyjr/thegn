@@ -1698,6 +1698,7 @@ fn the_registry_serves_every_known_topic_kind_once() {
         TopicId::Pipeline,
         TopicId::Shares,
         TopicId::Containers,
+        TopicId::Lead,
         panel_section("/w", PanelSection::Review),
     ] {
         assert!(spec_for(&topic).is_some(), "{topic}");
@@ -1710,6 +1711,8 @@ fn the_registry_serves_every_known_topic_kind_once() {
     let notifications = spec_for(&TopicId::Notifications).unwrap();
     assert!(notifications.user_level);
     assert!(!notifications.time_driven);
+    let lead = spec_for(&TopicId::Lead).unwrap();
+    assert!(lead.user_level && lead.time_driven);
     for topic in [
         TopicId::Sidebar,
         TopicId::Worktrees,

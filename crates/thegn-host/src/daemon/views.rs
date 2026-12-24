@@ -58,6 +58,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use thegn_core::control_wire::EventFrame;
+use thegn_core::store::AutomationStore;
 use thegn_core::view::{
     CiRunView, CiView, FEATURE_CALENDAR_V1, FEATURE_VIEWS_V1, GitFileView, GitStatusView,
     MAX_TOPICS_PER_CONNECTION, PanelSection, PrView, Section, SessionsView, SidebarFolderView,
@@ -359,6 +360,23 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         pacing: Pacing {
             debounce: Duration::from_millis(100),
             min_interval: Duration::from_secs(2),
+            max_wait: Duration::from_secs(5),
+        },
+        feed: None,
+        time_driven: true,
+        user_level: false,
+    },
+    TopicSpec {
+        kind: "lead",
+        pacing: Pacing {
+            debounce: Duration::from_millis(100),
+            min_interval: Duration::from_secs(1),
+            max_wait: Duration::from_secs(5),
+        },
+        feed: None,
+        time_driven: true,
+        user_level: true,
+    },
     // Plugin counters and status-bar segments, read from the runtime's
     // published snapshot. Poked by `view_plugins`' watch of the run directory,
     // and rebuilt on a slow timer while subscribed so a runtime that died is
@@ -373,7 +391,6 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         },
         feed: None,
         time_driven: true,
-        user_level: false,
         user_level: true,
     },
 ];
@@ -2130,6 +2147,85 @@ impl TopicBuilder for ServiceBuilder {
                     super::view_shares::build(&svc).await
                 }
                 TopicId::Containers => super::view_containers::build(&svc).await,
+                TopicId::Lead => {
+                    let cfg = super::view_config::current(&svc);
+                    let now_ms = thegn_core::util::now_ms();
+                    let now_secs = now_ms / 1000;
+                    let ttl_secs = cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs);
+                    let limits = thegn_core::automation_budget::Budgets::from_config(
+                        &cfg.effective_automations(),
+                    );
+                    let approval_ttl_secs = cfg.pipeline.supervisor.approval_ttl_secs;
+                    let fetched = svc
+                        .with_db(move |db| {
+                            let paused = thegn_core::automation_control::paused_strict(db)
+                                .map_err(|error| format!("{error:#}"));
+                            let usage = db
+                                .automation_budget_usage(now_ms)
+                                .map_err(|error| format!("{error:#}"));
+                            let pending = super::lead_caps::approvals::pending_with_ttl(
+                                db,
+                                now_ms,
+                                approval_ttl_secs,
+                                99,
+                                None,
+                            )
+                            .map_err(|error| format!("{error:#}"));
+                            let runs = db
+                                .lead_automation_runs(20, now_secs)
+                                .map_err(|error| format!("{error:#}"));
+                            Ok((paused, usage, pending, runs))
+                        })
+                        .await;
+                    let (paused, usage, pending, runs) = match fetched {
+                        Ok(facts) => facts,
+                        Err(error) => {
+                            let error = format!("{error}");
+                            (
+                                Err(error.clone()),
+                                Err(error.clone()),
+                                Err(error.clone()),
+                                Err(error),
+                            )
+                        }
+                    };
+                    let tab_sessions = svc
+                        .sessions
+                        .lock()
+                        .await
+                        .values()
+                        .filter(|entry| entry.lead_opener.is_some())
+                        .count()
+                        .min(u32::MAX as usize) as u32;
+                    let run_bound_secs = (cfg
+                        .effective_automations()
+                        .action_timeout_secs
+                        .min(i64::MAX as u64) as i64)
+                        .saturating_add(thegn_core::lead_bar::HEADLESS_GRACE_SECS);
+                    let headless_running = runs.as_ref().is_ok_and(|rows| {
+                        thegn_core::lead_bar::in_flight_until(rows, run_bound_secs, now_secs)
+                            .is_some_and(|until| until > now_secs)
+                    });
+                    fitted(thegn_core::lead_bar::status_view(thegn_core::lead_bar::LeadFacts {
+                        configured: crate::lead::enabled(&cfg),
+                        login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
+                        listener: crate::lead::enabled(&cfg),
+                        paused,
+                        limits,
+                        automation_lanes: usage
+                            .as_ref()
+                            .map(|usage| usage.active_lanes)
+                            .map_err(|error| error.clone()),
+                        usage,
+                        pending,
+                        runs,
+                        tab_sessions,
+                        headless_running,
+                        run_bound_secs,
+                        token_ttl_secs: ttl_secs,
+                        now_secs,
+                    }))
+                }
                 TopicId::Plugins => super::view_plugins::build(&svc).await,
                 TopicId::Panel(path) => build_panel(&svc, path, PanelSection::Git).await,
                 TopicId::PanelSection { section, .. } => {
@@ -2158,6 +2254,7 @@ impl TopicBuilder for ServiceBuilder {
             }
             TopicId::Notifications | TopicId::Config => None,
             TopicId::Calendar { .. } => Some(Duration::from_secs(60)),
+            TopicId::Lead => Some(Duration::from_secs(15)),
             // Pipeline and shares have no clock: they are poked by writes
             // (`view_db_watch`), never by a timer.
             TopicId::Pipeline | TopicId::Shares => None,

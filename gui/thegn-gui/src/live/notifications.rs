@@ -2,12 +2,12 @@
 
 use std::rc::Rc;
 
+use thegn_client::api;
 use thegn_proto::control_dto::{NotifyMarkAllReadReq, NotifyMarkReadReq};
 
 use super::Ctx;
-use super::calls::{Budget, announce_unknown, once};
+use super::calls::{Budget, announce_unknown, once_typed};
 use crate::net::fault::describe;
-use crate::net::routes;
 use crate::net::{Affects, Fault, NetEvent};
 
 /// A notification that no longer exists is read, as far as the user cares: the
@@ -21,17 +21,10 @@ fn settle(result: Result<serde_json::Value, thegn_client::ClientError>) -> Resul
 }
 
 pub(super) async fn mark_read(ctx: Rc<Ctx>, id: i64, req: u64) {
-    let body =
-        serde_json::to_value(NotifyMarkReadReq { id }).expect("notification read DTO serializes");
-    let result = once(
-        &ctx,
-        "POST",
-        routes::NOTIFY_READ.into(),
-        Some(&body),
-        Budget::Quick,
-    )
-    .await
-    .inspect_err(|e| announce_unknown(&ctx, e, Affects::Notifications, "mark read"));
+    let request = api::notify_mark_read(&NotifyMarkReadReq { id });
+    let result = once_typed(&ctx, request, Budget::Quick)
+        .await
+        .inspect_err(|e| announce_unknown(&ctx, e, Affects::Notifications, "mark read"));
     let result = settle(result);
     if result.is_ok() {
         ctx.chrome.refresh(&ctx);
@@ -45,17 +38,10 @@ pub(super) async fn mark_read(ctx: Rc<Ctx>, id: i64, req: u64) {
 }
 
 pub(super) async fn mark_all_read(ctx: Rc<Ctx>, req: u64) {
-    let body = serde_json::to_value(NotifyMarkAllReadReq { worktree: None })
-        .expect("notification mark-all DTO serializes");
-    let result = once(
-        &ctx,
-        "POST",
-        routes::NOTIFY_READ_ALL.into(),
-        Some(&body),
-        Budget::Quick,
-    )
-    .await
-    .inspect_err(|e| announce_unknown(&ctx, e, Affects::Notifications, "mark all read"));
+    let request = api::notify_mark_all_read(&NotifyMarkAllReadReq { worktree: None });
+    let result = once_typed(&ctx, request, Budget::Quick)
+        .await
+        .inspect_err(|e| announce_unknown(&ctx, e, Affects::Notifications, "mark all read"));
     let result = settle(result);
     if result.is_ok() {
         ctx.chrome.refresh(&ctx);

@@ -24,6 +24,7 @@ use thegn_term::input::{Key, Mods};
 use super::KeyInput;
 use super::search::{KeyEdit, edit_for_key};
 use crate::net::RenameTarget;
+use crate::net::session_actions::ActionArgs;
 use crate::sidebar_state::matches_filter;
 use crate::ui::text_input::{Edit, TextInput};
 
@@ -357,7 +358,7 @@ pub enum Purpose {
         /// The worktree's path.
         worktree: String,
         /// The catalog action's arguments.
-        args: serde_json::Value,
+        args: ActionArgs,
     },
 }
 
@@ -911,7 +912,7 @@ impl Dialog {
     pub fn sandbox_confirm(
         worktree: &str,
         branch: &str,
-        args: serde_json::Value,
+        args: ActionArgs,
         current: &SandboxCurrent,
         to: &str,
     ) -> Self {

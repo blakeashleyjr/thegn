@@ -2825,6 +2825,19 @@
       "summary": "Daemon holds injected pane input during an unfinished attached-session draft; configured quiet release, bounded wait, and keystroke simulation are implemented, with Escape/Ctrl-C clearing deferred."
     },
     {
+      "change": "honour-explicit-model-credentials-none",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4103",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "An explicit model_credentials = \"none\" withholds host model keys and agent logins on every provider kind; an unset key keeps its existing grant.",
+      "delivered_at": "2026-12-23"
+    },
+    {
       "change": "ignore-thegn-metadata-when-pruning",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
@@ -3393,6 +3406,18 @@
       "summary": "Provider provisioning runs the repository seed and the Nix and direnv installs at the same time."
     },
     {
+      "change": "publish-config-schema",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3989",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Commit the config schema for editors, with a snapshot test and an offline taplo check of the shipped configs, and serve it over MCP. The config, theme and keymap capabilities remain open: their ids need an owner decision."
+    },
+    {
       "change": "qualify-analytics-jsonl",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3944,9 +3969,13 @@
         {
           "issue": "THE-4033",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-4032",
+          "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
+      "summary": "Select stable or dev installations before startup and enforce instance root, profile, and control-socket coherence."
     },
     {
       "change": "select-sprites-api-generation",

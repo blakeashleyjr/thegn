@@ -127,6 +127,8 @@ fn is_repository(dir: &Path) -> bool {
 /// - each [`STANDARD_CREDENTIAL_PATHS`] entry that exists under `home`, and
 ///   the registry login named by `REGISTRY_AUTH_FILE` or `DOCKER_CONFIG`;
 /// - sibling Thegn and Claude profiles, leaving the active profiles visible;
+/// - `$XDG_STATE_HOME/thegn` and `$XDG_DATA_HOME/thegn`, including their
+///   top-level entries so explicit mounts inside them do not expose siblings;
 /// - on macOS, each `MACOS_CREDENTIAL_PATHS` entry and matching 1Password
 ///   group containers;
 /// - each non-public entry of `~/.ssh` ([`ssh_entry_is_public`]);
@@ -203,6 +205,32 @@ pub fn standard_hidden_paths_with_env(
     let managed_secrets = crate::util::thegn_config_dir_for(os, env).join("secrets");
     if let Some(target) = hide_target(&managed_secrets, &home_canon) {
         push(target);
+    }
+
+    let env_home = |key: &str| {
+        env(key).or_else(|| (key == "HOME").then(|| home.as_os_str().to_owned()))
+    };
+    let xdg_env = |key: &str| {
+        if key == crate::util::THEGN_STATE_DIR_ENV {
+            None
+        } else {
+            env_home(key)
+        }
+    };
+    let mut thegn_roots = vec![
+        crate::util::xdg_state_home_for(os, &env_home).join("thegn"),
+        crate::util::xdg_state_home_for(os, &xdg_env).join("thegn"),
+        crate::util::xdg_data_home_for(os, &env_home).join("thegn"),
+    ];
+    if let Some(data_home) = crate::util::instance_root_for(
+        os,
+        &env_home,
+        crate::util::THEGN_DATA_DIR_ENV,
+    ) {
+        thegn_roots.push(data_home.join("thegn"));
+    }
+    for root in thegn_roots {
+        hide_thegn_tree(&root, &home_canon, &mut push);
     }
 
     let mut atuin_roots = vec![home.join(".atuin"), home.join(".atuin/data")];
@@ -459,6 +487,54 @@ fn hide_profile_siblings(
     }
 }
 
+/// Entries below a thegn root hidden one level deeper, because a pane's
+/// explicit mount can live inside them: `accounts/<provider>/<account>` and
+/// `lead-harness/<id>`.
+const THEGN_NESTED_MOUNT_ROOTS: &[(&str, usize)] = &[("accounts", 2), ("lead-harness", 1)];
+
+fn hide_thegn_tree(root: &Path, home_canon: &Path, push: &mut impl FnMut(PathBuf)) {
+    if let Some(target) = hide_target(root, home_canon) {
+        push(target);
+    }
+    if !std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten().take(MAX_SCAN) {
+        if let Some(target) = hide_target(&entry.path(), home_canon) {
+            push(target);
+        }
+    }
+    for (name, depth) in THEGN_NESTED_MOUNT_ROOTS {
+        let mut level = vec![root.join(*name)];
+        for _ in 1..=*depth {
+            let mut next = Vec::new();
+            for dir in level {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten().take(MAX_SCAN) {
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    if kind.is_symlink() {
+                        continue;
+                    }
+                    if let Some(target) = hide_target(&entry.path(), home_canon) {
+                        push(target);
+                    }
+                    if kind.is_dir() {
+                        next.push(entry.path());
+                    }
+                }
+            }
+            level = next;
+        }
+    }
+}
+
 /// The masks for `hidden` (canonical host paths) as seen through `mounts`
 /// (`(host, dest)` pairs), reading each path's kind from the host and
 /// canonicalizing each mount host, so a `$HOME` reached through a system link
@@ -642,6 +718,104 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn thegn_state_and_data_roots_are_hidden() {
+        let f = fixture();
+        let state = f.home.join(".local/state/thegn");
+        let data = f.home.join(".local/share/thegn");
+        std::fs::create_dir_all(state.join("run")).unwrap();
+        std::fs::create_dir_all(data.join("voice")).unwrap();
+        std::fs::write(state.join("thegn.db"), b"credential").unwrap();
+        let hidden = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &|_: &str| None,
+        );
+        for path in [&state, &state.join("thegn.db"), &data] {
+            assert!(hidden.contains(path), "{path:?} not hidden: {hidden:?}");
+        }
+    }
+
+    #[test]
+    fn relocated_xdg_state_home_thegn_is_hidden() {
+        let f = fixture();
+        let state = f.home.join("st/thegn");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("x"), b"credential").unwrap();
+        let env = |key: &str| -> Option<std::ffi::OsString> {
+            (key == "XDG_STATE_HOME").then(|| f.home.join("st").into_os_string())
+        };
+        let hidden = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &env,
+        );
+        assert!(hidden.contains(&state), "{hidden:?}");
+    }
+
+    #[test]
+    fn instance_and_shell_state_thegn_roots_are_hidden() {
+        let f = fixture();
+        let instance_state = f.home.join("instances/dev/state");
+        let shell_state = f.home.join(".local/state/thegn");
+        std::fs::create_dir_all(instance_state.join("thegn")).unwrap();
+        std::fs::create_dir_all(&shell_state).unwrap();
+        let env = |key: &str| -> Option<std::ffi::OsString> {
+            (key == "THEGN_STATE_DIR").then(|| instance_state.clone().into_os_string())
+        };
+        let hidden = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &env,
+        );
+        for path in [instance_state.join("thegn"), shell_state] {
+            assert!(hidden.contains(&path), "{path:?} not hidden: {hidden:?}");
+        }
+    }
+
+    #[test]
+    fn managed_account_siblings_hidden_one_level_down() {
+        let f = fixture();
+        let state = f.home.join(".local/state/thegn");
+        for path in [
+            "accounts/claude/work",
+            "accounts/claude/personal",
+            "accounts/codex/work",
+        ] {
+            std::fs::create_dir_all(state.join(path)).unwrap();
+        }
+        let hidden = standard_hidden_paths_with_env(
+            &f.home,
+            HostOs::Linux,
+            &f.worktree,
+            Some(&f.common),
+            None,
+            None,
+            &|_: &str| None,
+        );
+        for path in [
+            "accounts/claude",
+            "accounts/codex",
+            "accounts/claude/work",
+            "accounts/claude/personal",
+            "accounts/codex/work",
+        ] {
+            assert!(hidden.contains(&state.join(path)), "{path}: {hidden:?}");
+        }
     }
 
     /// An environment lookup with only a fixture-local `THEGN_CONFIG_DIR`, so
