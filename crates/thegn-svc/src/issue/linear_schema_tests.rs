@@ -302,12 +302,15 @@ fn comment_create_mutation_matches_recorded_schema() {
     // each `field: $variable` pair must name a recorded input field.
     let input = selection_after(COMMENT_CREATE_MUTATION, "input:");
     let recorded = &schema()["types"]["CommentCreateInput"];
-    let fields: Vec<&str> = input
+    let pairs: Vec<(&str, &str)> = input
         .split(',')
-        .map(|pair| pair.split(':').next().unwrap().trim())
+        .map(|pair| {
+            let (field, variable) = pair.split_once(':').unwrap();
+            (field.trim(), variable.trim())
+        })
         .collect();
-    assert_eq!(fields, ["issueId", "body"]);
-    for field in fields {
+    assert_eq!(pairs, [("issueId", "$issueId"), ("body", "$body")]);
+    for (field, _) in pairs {
         assert!(recorded.get(field).is_some(), "unknown input `{field}`");
     }
 }
