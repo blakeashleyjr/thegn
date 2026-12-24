@@ -106,24 +106,34 @@ fn operation(
     let open = cap.is_empty();
     let ws = method == "WS";
     let mut parameters = path_parameters(path);
-    if !open && matches!(method, "GET" | "DELETE" | "WS" | "SSE") && request != "—" {
-        if let Some(schema) = schemas.get(request).or_else(|| {
+    let mut client_message = None;
+    if !open
+        && matches!(method, "GET" | "DELETE" | "WS" | "SSE")
+        && request != "—"
+        && let Some(schema) = schemas.get(request).or_else(|| {
             inputs.types.get(request).and_then(|ty| {
                 ty.get("$ref")
                     .and_then(Value::as_str)
                     .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
                     .and_then(|name| schemas.get(name))
             })
-        }) {
-            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
-                let required = schema.get("required").and_then(Value::as_array);
-                for (name, prop) in properties {
-                    parameters.push(json!({"name": name, "in": "query", "required": required.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(name.as_str()))), "schema": prop}));
-                }
-            } else {
-                parameters.push(json!({"name": request, "in": "query", "style": "form", "explode": true, "schema": {"$ref": format!("#/components/schemas/{request}")}}));
+        })
+    {
+        if ws {
+            client_message = Some(json!({"$ref": format!("#/components/schemas/{request}")}));
+        } else if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            let required = schema.get("required").and_then(Value::as_array);
+            for (name, prop) in properties {
+                parameters.push(json!({"name": name, "in": "query", "required": required.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(name.as_str()))), "schema": prop}));
             }
+        } else {
+            panic!("query-string route {method} {path} request schema {request} has no properties");
         }
+    } else if !open
+        && matches!(method, "GET" | "DELETE" | "WS" | "SSE")
+        && request != "—"
+    {
+        panic!("query-string route {method} {path} has unresolved request schema {request}");
     }
     let responses = if ws {
         json!({"101": {"description": "Switching Protocols (WebSocket stream)"}})
@@ -137,6 +147,9 @@ fn operation(
         json!({"200": {"description": "OK", "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{response}")}}}}})
     };
     let mut out = json!({"operationId": if open { path.trim_start_matches('/').replace('/', "_") } else { operation_id(cap) }, "parameters": parameters, "responses": responses});
+    if let Some(message) = client_message {
+        out["x-thegn-client-message"] = message;
+    }
     if open {
         let summary = OPEN_NOTES
             .iter()
@@ -145,6 +158,9 @@ fn operation(
             .unwrap_or("");
         out["summary"] = json!(summary);
         out["security"] = json!([]);
+        if path == "/v1/pair" {
+            out["responses"]["default"] = json!({"$ref": "#/components/responses/Error"});
+        }
     } else if let Some(capability) = lookup(cap) {
         out["summary"] = json!(capability.summary);
         out["tags"] = json!([cap.split('.').next().unwrap_or(cap)]);
@@ -225,5 +241,23 @@ mod tests {
             json!([{"bearerAuth": []}, {"wsTicket": []}])
         );
         assert!(op["responses"].get("101").is_some());
+    }
+
+    #[test]
+    #[should_panic(expected = "has unresolved request schema MissingQuery")]
+    fn unresolved_query_schema_panics() {
+        let inputs = OpenApiInputs {
+            types: Map::new(),
+            definitions: Map::new(),
+        };
+        operation(
+            "example.query",
+            "GET",
+            "/v1/example",
+            "MissingQuery",
+            "ExampleReply",
+            &Map::new(),
+            &inputs,
+        );
     }
 }

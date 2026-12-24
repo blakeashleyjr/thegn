@@ -60,6 +60,7 @@ use thegn_svc::control::http::{
     IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, PairReply, PrQueueQuery,
     ResizeBody, SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
 };
+use thegn_svc::control::http_ci::CiLogsQuery;
 
 fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
     // One root object whose properties are the wire types, so a single file
@@ -127,6 +128,7 @@ fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
         LaunchOpenReq,
         LaunchOpenReply,
         CiRunsReply,
+        CiLogsQuery,
         EmptyRequest,
         CiLogsReply,
         CiControlCaps,
@@ -449,7 +451,8 @@ fn openapi_matches_the_committed_snapshot() {
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&committed).unwrap(),
-        document
+        document,
+        "OpenAPI snapshot drifted from the generated projection. Regenerate with THEGN_UPDATE_SNAPSHOTS=1."
     );
 }
 
@@ -525,7 +528,7 @@ fn error_envelope_is_a_shared_component() {
     assert!(!required.iter().any(|value| value == "retry_after_ms"));
     for (path, item) in document["paths"].as_object().unwrap() {
         for operation in item.as_object().unwrap().values() {
-            if !["health", "pair_page", "pair"]
+            if !["health", "pair"]
                 .contains(&operation["operationId"].as_str().unwrap())
             {
                 assert_eq!(
@@ -535,6 +538,27 @@ fn error_envelope_is_a_shared_component() {
             }
         }
     }
+}
+
+#[test]
+fn openapi_projects_ci_logs_query_and_websocket_message() {
+    let (_, inputs) = wire_schemas();
+    let document = render_openapi(&inputs);
+    let views = &document["paths"]["/v1/views"]["get"];
+    assert_eq!(
+        views["x-thegn-client-message"],
+        serde_json::json!({"$ref": "#/components/schemas/ViewCommand"})
+    );
+    assert!(!views["parameters"].to_string().contains("ViewCommand"));
+
+    let ci_logs = &document["paths"]["/v1/ci/logs"]["get"]["parameters"];
+    let names = ci_logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|parameter| parameter["name"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["job", "run", "tail_lines", "worktree"]);
 }
 
 #[test]

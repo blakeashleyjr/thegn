@@ -15,8 +15,8 @@ use super::http::{ControlState, RequestAuth, authed_target};
 
 pub(super) use thegn_core::control_dto::CiRunsQuery;
 
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct CiLogsQuery {
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct CiLogsQuery {
     #[serde(default)]
     pub worktree: String,
     pub run: String,
