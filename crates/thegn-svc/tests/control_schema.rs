@@ -543,7 +543,7 @@ fn lead_skill_actions_use_registered_request_types() {
         if actions.contains(&capability) {
             continue;
         }
-        actions.push(capability.clone());
+        actions.push(capability);
         let (request, _) = route_types::route_types_for(capability)
             .unwrap_or_else(|| panic!("missing route types for {capability}"));
         if request == "—" {
