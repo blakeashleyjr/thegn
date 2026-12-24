@@ -412,10 +412,7 @@ fn usage_sections_width(
             if !cfg.allow_network {
                 sections.push(live_consent_hint());
             }
-            return (
-                sections,
-                Vec::new(),
-            );
+            return (sections, Vec::new());
         }
         let mut sections = vec![Section::Heading {
             label: if cfg.enabled {
@@ -840,7 +837,10 @@ mod tests {
             providers: vec!["claude".into(), "codex".into()],
             ..UsageConfig::default()
         };
-        assert!(cfg.enabled, "local quota gathering uses the default-enabled tracker");
+        assert!(
+            cfg.enabled,
+            "local quota gathering uses the default-enabled tracker"
+        );
         assert!(cfg.statusbar, "the default usage gauge is enabled");
         let accounts = thegn_svc::usage::gather(&cfg);
         assert!(accounts.iter().any(|account| {
@@ -1126,7 +1126,11 @@ mod tests {
         hidden.hidden = vec!["personal".into()];
         let (hidden_only, _) = usage_sections(
             &UsagePayload {
-                accounts: vec![AccountUsage::unavailable("antigravity", "personal", "hidden")],
+                accounts: vec![AccountUsage::unavailable(
+                    "antigravity",
+                    "personal",
+                    "hidden",
+                )],
                 ..Default::default()
             },
             None,
@@ -1475,8 +1479,16 @@ mod usage_actions_regressions {
     #[test]
     fn empty_accounts_shows_a_note() {
         let secs = sections(&UsagePayload::default(), None, &cfg());
-        assert_eq!(secs.len(), 1);
-        assert!(matches!(secs[0], Section::Heading { .. }));
+        assert!(matches!(
+            &secs[0],
+            Section::Heading { label, .. } if label.starts_with("No AI accounts found.")
+        ));
+        // Live fetch is off by default, which the consent hint says once.
+        assert_eq!(secs.len(), 2);
+        assert!(matches!(
+            &secs[1],
+            Section::Heading { label, .. } if label.starts_with("Live fetch is off.")
+        ));
     }
 
     #[test]
@@ -1492,9 +1504,13 @@ mod usage_actions_regressions {
             None,
             &cfg(),
         );
-        assert!(sections.iter().any(|section| matches!(section, Section::Table(table)
+        assert!(
+            sections
+                .iter()
+                .any(|section| matches!(section, Section::Table(table)
             if matches!(&table.rows[0][2], Cell::Text(note, _)
-                if note == "signed out — run `codex login` (CODEX_HOME=/homes/pipeline)"))));
+                if note == "signed out — run `codex login` (CODEX_HOME=/homes/pipeline)")))
+        );
     }
 
     #[test]
@@ -1944,6 +1960,8 @@ mod usage_actions_regressions {
         let cfg = UsageConfig {
             enabled: true,
             hidden: vec!["Hidden".into()],
+            // The banner follows this switch, never an account's own state.
+            allow_network: true,
             ..UsageConfig::default()
         };
         let secs = sections(

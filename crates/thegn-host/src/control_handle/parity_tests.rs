@@ -21,11 +21,11 @@ use thegn_core::control_wire::{EventFrame, FeedFilter};
 use thegn_core::view::TopicId;
 use thegn_svc::control::{
     ActionInvokeReq, AttachKind, BindingsQuery, CiCancelReq, CiRerunReq, CiRerunScope,
-    CiTriggerReq, ControlErrorCode, GitDiffQuery, GitDiscardFile, GitDiscardReq, GitStageHunk,
-    GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReq, GitUnstageReq, InfoQuery,
-    LaunchOpenReq, OpenSpec, PlacementInspectQuery, PoolTargetReq, PrQueueAddReq,
-    PrQueueRefreshReq, SidebarReorderReq, WaitCondition, WorkspaceAddReq, WorkspaceRemoveReq,
-    WorktreeRemoveReq, WorktreeRenameReq,
+    CiTriggerReq, ControlErrorCode, ForwardAddReq, ForwardRemoveReq, GitDiffQuery, GitDiscardFile,
+    GitDiscardReq, GitStageHunk, GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReq,
+    GitUnstageReq, InfoQuery, LaunchOpenReq, OpenSpec, PlacementInspectQuery, PoolTargetReq,
+    PrQueueAddReq, PrQueueRefreshReq, ShareStartReq, ShareStopReq, SidebarReorderReq,
+    WaitCondition, WorkspaceAddReq, WorkspaceRemoveReq, WorktreeRemoveReq, WorktreeRenameReq,
 };
 
 use super::fixture::{CountingWaker, hosted, hosted_with_scopes};
@@ -392,6 +392,51 @@ async fn script(h: &ControlHandle) -> Vec<String> {
                 worktree: "/not/registered".into(),
                 workflow: "--bad".into(),
                 inputs: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "share start for an unregistered worktree: {}",
+        refusal(
+            &h.shares_start(ShareStartReq {
+                worktree: "/not/registered".into(),
+                port: 3000,
+                reach: None,
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "share stop for an unregistered worktree: {}",
+        refusal(
+            &h.shares_stop(ShareStopReq {
+                worktree: "/not/registered".into(),
+                port: None,
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "forward add for an unregistered worktree: {}",
+        refusal(
+            &h.forwards_add(ForwardAddReq {
+                worktree: "/not/registered".into(),
+                container_port: 3000,
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
+        "forward remove for an unregistered worktree: {}",
+        refusal(
+            &h.forwards_remove(ForwardRemoveReq {
+                worktree: "/not/registered".into(),
+                container_port: 3000,
             })
             .await
             .unwrap_err()

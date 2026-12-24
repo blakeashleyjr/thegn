@@ -83,6 +83,11 @@ pub(crate) enum Channel {
     Chrome,
 }
 
+/// Whether `[model_proxy.budget]` alerts are on: they travel on the usage topic.
+pub(crate) fn budget_alerts_on(cfg: &Config) -> bool {
+    cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled
+}
+
 /// The narrowest channel that repaints what `topic` draws. A topic with no
 /// entry is `Chrome`: correct, if not cheap, until its slice says otherwise.
 pub(crate) fn channel(topic: &TopicId) -> Channel {
@@ -119,7 +124,7 @@ pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
     // The usage topic also carries the model-proxy budget alerts, which
     // the daemon builds only while the topic has a subscriber: keep it wanted
     // with usage tracking off when `[model_proxy.budget]` is on.
-    if cfg.usage.enabled || crate::daemon::view_usage::budget_alerts_on(cfg) {
+    if cfg.usage.enabled || budget_alerts_on(cfg) {
         wanted.push(TopicId::Usage);
     }
     if crate::lead::enabled(cfg) {
@@ -595,7 +600,9 @@ impl ViewFeed {
         }
         let lead = model.sidebar_status.lead_local.as_ref().map(|local| {
             thegn_core::lead_bar::bar_from_view(
-                self.cache.lead(), local, thegn_core::util::now_ms() / 1000,
+                self.cache.lead(),
+                local,
+                thegn_core::util::now_ms() / 1000,
             )
         });
         if model.sidebar_status.lead != lead {

@@ -547,20 +547,38 @@ mod tests {
     use super::*;
     use thegn_core::store::WorkspaceStore;
 
+    /// A repository with one linked worktree. It is a real one: discovery
+    /// adopts only a checkout whose registration Git itself confirms.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("repo");
-        let worktree = temp.path().join("feature");
-        let admin = root.join(".git/worktrees/feature");
-        std::fs::create_dir_all(&admin).unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(
-            admin.join("gitdir"),
-            format!("{}\n", worktree.join(".git").display()),
-        )
-        .unwrap();
-        std::fs::write(admin.join("HEAD"), "abc\n").unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let worktree = add_worktree(&root, "feature");
         (temp, root, worktree)
+    }
+
+    /// Link `name`, on a branch of the same name, beside `root`.
+    fn add_worktree(root: &Path, name: &str) -> PathBuf {
+        let worktree = root.with_file_name(name);
+        let path = worktree.to_str().unwrap();
+        git(root, &["worktree", "add", "-q", "-b", name, path]);
+        worktree
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "fixture repository setup")]
+    fn git(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
     }
 
     fn db_for(state: &thegn_core::testenv::IsolatedState, root: &Path) -> thegn_core::db::Db {
@@ -688,10 +706,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            discover(),
-            0
-        );
+        assert_eq!(discover(), 0);
         thegn_core::worktree_owner::stamp_admin_dir(
             &admin,
             &thegn_core::worktree_owner::InstanceOwner::current(),
@@ -762,6 +777,7 @@ mod tests {
     fn unusable_admin_gitdir_metadata_still_lists_other_worktrees() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let (_temp, root, worktree) = fixture();
+        let healthy = add_worktree(&root, "healthy");
         let admin_gitdir = root.join(".git/worktrees/feature/gitdir");
         std::fs::remove_file(&admin_gitdir).unwrap();
         std::fs::create_dir(&admin_gitdir).unwrap();
@@ -772,12 +788,23 @@ mod tests {
 
         discover_with(&db, &mut cache, &mut failures, |_| {
             calls.set(calls.get() + 1);
-            Some(vec![entry(&worktree, Some("feature"))])
+            Some(vec![
+                entry(&worktree, Some("feature")),
+                entry(&healthy, Some("healthy")),
+            ])
         })
         .unwrap();
 
         assert_eq!(calls.get(), 1);
-        assert_eq!(db.worktrees().unwrap().len(), 1);
+        // The broken registration cannot prove whose checkout it is, so only
+        // the healthy one is adopted.
+        let adopted: Vec<_> = db
+            .worktrees()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.worktree)
+            .collect();
+        assert_eq!(adopted, [healthy.to_string_lossy().into_owned()]);
     }
 
     #[test]
@@ -877,7 +904,7 @@ mod tests {
         let mut cache = HashMap::new();
         let mut failures = HashMap::new();
         let calls = std::cell::Cell::new(0);
-        std::fs::remove_dir(&worktree).unwrap();
+        std::fs::remove_dir_all(&worktree).unwrap();
 
         discover_with(&db, &mut cache, &mut failures, |_| {
             calls.set(calls.get() + 1);
@@ -890,7 +917,12 @@ mod tests {
         assert!(db.worktrees().unwrap().is_empty());
 
         std::fs::create_dir(&worktree).unwrap();
-        std::fs::write(worktree.join(".git"), "restored\n").unwrap();
+        let admin = root.join(".git/worktrees/feature");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
         discover_with(&db, &mut cache, &mut failures, |_| {
             calls.set(calls.get() + 1);
             Some(vec![entry(&worktree, Some("feature"))])
@@ -907,7 +939,7 @@ mod tests {
         let (_temp, root, worktree) = fixture();
         let admin_gitdir = root.join(".git/worktrees/feature/gitdir");
         std::fs::write(&admin_gitdir, "../../../../feature/.git\n").unwrap();
-        std::fs::remove_dir(&worktree).unwrap();
+        std::fs::remove_dir_all(&worktree).unwrap();
         let db = db_for(&_state, &root);
         let mut cache = HashMap::new();
         let mut failures = HashMap::new();
@@ -925,7 +957,12 @@ mod tests {
         assert!(target.is_absolute());
 
         std::fs::create_dir(&worktree).unwrap();
-        std::fs::write(worktree.join(".git"), "restored\n").unwrap();
+        let admin = root.join(".git/worktrees/feature");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
         discover_with(&db, &mut cache, &mut failures, |_| {
             calls.set(calls.get() + 1);
             Some(vec![entry(&worktree, Some("feature"))])

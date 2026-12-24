@@ -49,6 +49,7 @@ pub const DEFAULT_TTL: Duration = Duration::from_millis(2500);
 const MAX_TOASTS: usize = 3;
 
 /// How many distinct once-per-config notices are remembered.
+// mechanism: memory bound of the dedup set
 const MAX_NOTICES: usize = 64;
 
 /// A bounded, self-expiring stack of toasts.

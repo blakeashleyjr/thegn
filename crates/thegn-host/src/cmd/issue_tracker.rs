@@ -265,6 +265,21 @@ fn render_created(issue: &Issue) -> Vec<String> {
     )]
 }
 
+/// Parse a `--children-file`. A child that names no priority reads as `none`,
+/// so it takes `--priority`; [`IssueDraft`]'s own default is `low`, which would
+/// read as an explicit choice.
+fn parse_children(raw: &str) -> serde_json::Result<Vec<IssueDraft>> {
+    let mut children: Vec<serde_json::Value> = serde_json::from_str(raw)?;
+    for child in &mut children {
+        if let Some(fields) = child.as_object_mut() {
+            fields
+                .entry("priority")
+                .or_insert_with(|| IssuePriority::None.as_str().into());
+        }
+    }
+    children.into_iter().map(serde_json::from_value).collect()
+}
+
 fn prepare_create_drafts(
     parent_draft: Option<&IssueDraft>,
     children: Vec<IssueDraft>,
@@ -336,7 +351,7 @@ pub fn run(
                 let raw = read_bounded_body(path, 1024 * 1024).unwrap_or_else(|error| {
                     msg::die(&format!("issue tracker children file: {error}"))
                 });
-                serde_json::from_str(&raw).unwrap_or_else(|error| {
+                parse_children(&raw).unwrap_or_else(|error| {
                     msg::die(&format!("issue tracker children file: {error}"))
                 })
             })
@@ -453,16 +468,17 @@ pub fn run(
                 Err(error) => msg::die(&format!("issue tracker close failed: {error}")),
             };
             if let Some(comment) = comment.filter(|body| !body.trim().is_empty())
-                && let Err(error) = runtime.block_on(router.add_comment_ref(&issue_ref, &comment)) {
-                    outln!(
-                        "Closed {} ({})",
-                        msg::terminal_safe(&issue.number),
-                        msg::terminal_safe(&issue.url)
-                    );
-                    msg::die(&format!(
-                        "issue tracker close comment failed after closing: {error}"
-                    ));
-                }
+                && let Err(error) = runtime.block_on(router.add_comment_ref(&issue_ref, &comment))
+            {
+                outln!(
+                    "Closed {} ({})",
+                    msg::terminal_safe(&issue.number),
+                    msg::terminal_safe(&issue.url)
+                );
+                msg::die(&format!(
+                    "issue tracker close comment failed after closing: {error}"
+                ));
+            }
             outln!(
                 "Closed {} ({})",
                 msg::terminal_safe(&issue.number),
@@ -716,19 +732,14 @@ mod tests {
             labels: vec!["bug".into()],
             ..Default::default()
         };
-        let child_a = IssueDraft {
-            title: "Child A".into(),
-            ..Default::default()
-        };
-        let child_b = IssueDraft {
-            title: "Child B".into(),
-            priority: IssuePriority::Low,
-            ..Default::default()
-        };
+        // The children file: A names no priority and inherits, B keeps its own.
+        let children =
+            parse_children(r#"[{"title":"Child A"},{"title":"Child B","priority":"low"}]"#)
+                .unwrap();
         let calls = std::cell::RefCell::new(Vec::new());
         let (has_parent, drafts) = prepare_create_drafts(
             Some(&parent),
-            vec![child_a, child_b],
+            children,
             Some("linear:THE-1"),
             IssuePriority::Urgent,
             |draft| {
@@ -740,7 +751,11 @@ mod tests {
         assert!(has_parent);
         assert_eq!(
             calls.into_inner(),
-            vec!["Parent".to_owned(), "Child A".to_owned(), "Child B".to_owned()]
+            vec![
+                "Parent".to_owned(),
+                "Child A".to_owned(),
+                "Child B".to_owned()
+            ]
         );
         assert_eq!(drafts.len(), 3);
         assert_eq!(drafts[0].title, "Parent");

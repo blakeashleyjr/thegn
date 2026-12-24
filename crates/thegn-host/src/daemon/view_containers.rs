@@ -24,10 +24,12 @@ use super::service::DaemonService;
 use super::views::Built;
 
 /// How often a held topic re-lists. Matches the UI ticker's detail cadence.
+// mechanism: kept equal to the UI ticker's detail cadence
 pub(crate) const REFRESH: Duration = Duration::from_secs(5);
 
 /// Most rows one body carries. A host with more containers is cut, flagged
 /// `truncated`, owned rows first.
+// mechanism: bounds one wire body; the cut is reported as `truncated`
 pub(crate) const LIMIT: usize = 500;
 
 /// The topic body for one listing. Pure: owned containers first (stable within

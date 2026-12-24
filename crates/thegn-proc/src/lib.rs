@@ -477,7 +477,8 @@ mod join_reader_tests {
             if self.entered.send(()).is_err() {
                 return;
             }
-            let _ = self.release.recv();
+            // Returns on a message or once the sender is dropped.
+            self.release.iter().next();
         }
     }
 
@@ -488,7 +489,7 @@ mod join_reader_tests {
     #[test]
     fn cleanup_reports_unjoined_reader_when_a_tls_destructor_blocks() {
         let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let reader = thread::spawn(move || {
             BLOCKING_DROP.with(|slot| {
                 *slot.borrow_mut() = Some(BlockingDrop {
@@ -513,7 +514,7 @@ mod join_reader_tests {
         let result = done_rx.recv_timeout(Duration::from_secs(2));
         let elapsed = started.elapsed();
         // Always release the TLS destructor before asserting so a blocking join cannot hang the suite.
-        let _ = release_tx.send(());
+        drop(release_tx);
         assert!(
             cleanup.join().is_ok(),
             "cleanup thread should return after the destructor is released"
@@ -530,12 +531,12 @@ mod join_reader_tests {
     #[test]
     fn cleanup_starts_the_reaper_while_the_reader_is_still_running() {
         let (reader_started_tx, reader_started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let reader = thread::spawn(move || {
             if reader_started_tx.send(()).is_err() {
                 return;
             }
-            let _ = release_rx.recv();
+            release_rx.iter().next();
         });
         reader_started_rx
             .recv_timeout(Duration::from_secs(2))
@@ -546,13 +547,13 @@ mod join_reader_tests {
                 Some(reader),
                 Instant::now() + Duration::from_secs(5),
                 move || {
-                    let _ = wait_tx.send(());
+                    wait_tx.send(()).expect("the test outlives the wait hook");
                 },
             )
         });
         let wait_started = wait_rx.recv_timeout(Duration::from_secs(1));
         // Always release the reader even if the wait did not start while it was blocked.
-        let _ = release_tx.send(());
+        drop(release_tx);
         let joined = cleanup.join().expect("cleanup thread should not panic");
         assert!(
             wait_started.is_ok(),
@@ -564,18 +565,18 @@ mod join_reader_tests {
     #[test]
     fn cleanup_recomputes_the_deadline_before_waiting_for_the_reaper() {
         let (reader_started_tx, reader_started_rx) = mpsc::channel();
-        let (reader_release_tx, reader_release_rx) = mpsc::channel();
+        let (reader_release_tx, reader_release_rx) = mpsc::channel::<()>();
         let reader = thread::spawn(move || {
             if reader_started_tx.send(()).is_err() {
                 return;
             }
-            let _ = reader_release_rx.recv();
+            reader_release_rx.iter().next();
         });
         reader_started_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("reader thread started");
         let (wait_tx, wait_rx) = mpsc::channel();
-        let (wait_release_tx, wait_release_rx) = mpsc::channel();
+        let (wait_release_tx, wait_release_rx) = mpsc::channel::<()>();
         let (cleanup_tx, cleanup_rx) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_millis(200);
         let cleanup = thread::spawn(move || {
@@ -583,9 +584,9 @@ mod join_reader_tests {
                 if wait_tx.send(()).is_err() {
                     return;
                 }
-                let _ = wait_release_rx.recv();
+                wait_release_rx.iter().next();
             });
-            let _ = cleanup_tx.send(joined);
+            cleanup_tx.send(joined).expect("the test outlives cleanup");
         });
         wait_rx
             .recv_timeout(Duration::from_secs(2))
@@ -595,11 +596,11 @@ mod join_reader_tests {
             thread::sleep(deadline - now + Duration::from_millis(20));
         }
         let released = Instant::now();
-        let _ = wait_release_tx.send(());
+        drop(wait_release_tx);
         let result = cleanup_rx.recv_timeout(Duration::from_millis(100));
         let waited = released.elapsed();
         // Always release the reader so a regression waiting on it cannot hang the suite.
-        let _ = reader_release_tx.send(());
+        drop(reader_release_tx);
         assert!(
             cleanup.join().is_ok(),
             "cleanup thread should return after the reader is released"
@@ -1138,10 +1139,14 @@ impl Run {
                 Some(ProcError::NonZero(*status))
             }
             (End::LeaderExited, Leader::Reaped(_)) if self.stdout.read_error => {
-                Some(ProcError::Read { which: Which::Stdout })
+                Some(ProcError::Read {
+                    which: Which::Stdout,
+                })
             }
             (End::LeaderExited, Leader::Reaped(_)) if self.stderr.read_error => {
-                Some(ProcError::Read { which: Which::Stderr })
+                Some(ProcError::Read {
+                    which: Which::Stderr,
+                })
             }
             (End::LeaderExited, Leader::Reaped(_)) => None,
             (End::LeaderExited, Leader::ReapFailed(error)) => Some(ProcError::Reap {

@@ -1398,7 +1398,9 @@ mod sprites {
                     e.age.clone(),
                     e.proof.into(),
                     e.class.action().unwrap_or("never deleted").into(),
-                    e.note.as_deref().map(cell).unwrap_or_default(),
+                    // The last column holds thegn's own guidance, including
+                    // the command to run: never cut it at a cell's width.
+                    e.note.as_deref().map(safe_text).unwrap_or_default(),
                 ]);
             }
             for line in crate::cmd::fleet::table(&rows).lines() {
@@ -1479,9 +1481,9 @@ mod sprites {
         let bytes = name.as_bytes();
         !bytes.is_empty()
             && bytes[0].is_ascii_alphanumeric()
-            && bytes.iter().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-')
-            })
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-'))
     }
 
     fn render_unrecorded(report: &SpritesReport) -> String {
@@ -2382,8 +2384,7 @@ mod sprites {
         #[test]
         fn unrecorded_render_never_suggests_an_unsafe_env_argument() {
             let _state = crate::testenv::IsolatedState::new();
-            let long = "a".repeat(70);
-            for env_name in ["prod east", "prod;rm", "prod$()", long.as_str()] {
+            for env_name in ["prod east", "prod;rm", "prod$()"] {
                 let api_fake = fake(Listing::Complete(vec![row(
                     "safe-name-1",
                     Some(NOW_MS - HOUR_MS),
@@ -2413,6 +2414,34 @@ mod sprites {
                     "{env_name}: {text}"
                 );
             }
+        }
+
+        #[test]
+        fn unrecorded_render_never_cuts_a_long_env_name_in_the_adopt_command() {
+            let _state = crate::testenv::IsolatedState::new();
+            let long = "a".repeat(70);
+            let api_fake = fake(Listing::Complete(vec![row(
+                "safe-name-1",
+                Some(NOW_MS - HOUR_MS),
+            )]));
+            let sprites_envs = vec![SpritesEnv {
+                name: long.clone(),
+                api: Some(Box::new(api_fake) as Box<dyn SpritesReapApi>),
+                max_lifetime_secs: 3600,
+                stale_create_secs: 3600,
+            }];
+            let mut report = reap(
+                &sprites_envs,
+                DRY,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+            prepare_unrecorded(&mut report, &sprites_envs);
+            let text = render(&report);
+            let command = format!("  thegn env adopt safe-name-1 --env {long}");
+            assert!(text.lines().any(|line| line == command), "{text}");
         }
 
         #[test]

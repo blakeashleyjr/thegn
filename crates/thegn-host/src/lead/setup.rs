@@ -389,8 +389,10 @@ pub(crate) struct Jump {
 pub(crate) const CHECKING: &str = "checking the Lead…";
 
 /// How often routine hydration re-probes the facts of a configured Lead.
+// mechanism: probe pacing of cached facts
 const ROUTINE_PROBE_EVERY: Duration = Duration::from_secs(30);
 /// How old cached facts may be and still open the Lead without a new probe.
+// mechanism: staleness bound of cached facts
 const JUMP_MAX_AGE: Duration = Duration::from_secs(60);
 
 /// The facts workers probed last, read by the event loop without any I/O.
@@ -521,6 +523,7 @@ pub(crate) fn refresh_on_hydration() {
 
 /// How long a jump's probe may be pending before another key press starts a
 /// new one (a worker that died never answers).
+// mechanism: recovers from a probe worker that died
 const JUMP_PROBE_WAIT: Duration = Duration::from_secs(10);
 
 /// Whether a jump probe started at `since` is still expected to answer. A key
@@ -535,9 +538,7 @@ pub(crate) fn jump_probe_pending(since: Option<Instant>, now: Instant) -> bool {
 /// reopen a menu that a newer result already replaced.
 pub(crate) fn superseded(done: &Async, cache: &FactsCache) -> Option<Job> {
     match done {
-        Async::Probed { then, facts } if !cache.is_current(facts) => {
-            Some(Job::Probe(then.clone()))
-        }
+        Async::Probed { then, facts } if !cache.is_current(facts) => Some(Job::Probe(then.clone())),
         Async::Written {
             plan,
             result: Ok(()),
@@ -1281,6 +1282,7 @@ fn states_keychain_choice(text: &str) -> bool {
 }
 
 /// The most config text setup reads from one layer file.
+// mechanism: read bound on one config layer
 const MAX_CONFIG_TEXT_BYTES: u64 = 1024 * 1024;
 
 /// Whether any layer states `[lead] macos_keychain`: the user file, the active
@@ -1319,7 +1321,9 @@ fn keychain_choice_stated() -> bool {
     };
     any_layer_states_keychain_choice(
         &read(&config_file()).unwrap_or_default(),
-        profile_overlay_file().and_then(|path| read(&path)).as_deref(),
+        profile_overlay_file()
+            .and_then(|path| read(&path))
+            .as_deref(),
         &crate::hydrate::config_source_overrides(),
     )
 }
@@ -1464,7 +1468,9 @@ fn effective_config(reload: bool) -> Result<thegn_core::config::Config, String> 
                         .to_string()
                 }));
             }
-            ReloadOutcome::Published(_) | ReloadOutcome::Superseded | ReloadOutcome::Unavailable => {}
+            ReloadOutcome::Published(_)
+            | ReloadOutcome::Superseded
+            | ReloadOutcome::Unavailable => {}
         }
     }
     config_startup::display()
@@ -1801,8 +1807,10 @@ mod tests {
         };
         let menu = begin(&host.facts);
         assert_eq!(menu.title, "Restart the daemon?");
+        // `ready()` has a recorded keychain answer, so the plan carries it.
         let plan = Plan {
             agent: name.into(),
+            macos_keychain_chosen: true,
             restarted: false,
             ..Plan::default()
         };
@@ -1973,7 +1981,12 @@ mod tests {
         want.extend(flags);
         want.extend(["lead", "login"]);
         assert_eq!(login, want);
-        let mcp = pane_argv_for("/bin/thegn", true, &source, &["lead", "login", "--mcp", "x"]);
+        let mcp = pane_argv_for(
+            "/bin/thegn",
+            true,
+            &source,
+            &["lead", "login", "--mcp", "x"],
+        );
         assert_eq!(mcp[..3], ["env", "THEGN_CHANNEL=dev", "/bin/thegn"]);
         assert_eq!(mcp[3..9], flags);
         let mut want = flags.to_vec();
@@ -2801,8 +2814,12 @@ mod tests {
         assert!(verdict.is_err_and(|e| e.contains("serves no Lead listener")));
         // A live daemon whose listener is elsewhere.
         let elsewhere: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
-        let verdict =
-            lead_listener(published(state.path()), Some(Some(elsewhere)), health_answers).await;
+        let verdict = lead_listener(
+            published(state.path()),
+            Some(Some(elsewhere)),
+            health_answers,
+        )
+        .await;
         assert!(verdict.is_err_and(|e| e.contains("not the published")));
         server.abort();
     }
@@ -3028,7 +3045,10 @@ mod tests {
     fn a_second_jump_press_joins_the_pending_probe() {
         let now = Instant::now();
         assert!(!jump_probe_pending(None, now));
-        assert!(jump_probe_pending(Some(now), now), "joins the pending probe");
+        assert!(
+            jump_probe_pending(Some(now), now),
+            "joins the pending probe"
+        );
         let later = now + JUMP_PROBE_WAIT;
         assert!(
             !jump_probe_pending(Some(now), later),
@@ -3066,7 +3086,10 @@ mod tests {
                 assert_eq!(menu.title, "Your config cannot be loaded");
                 assert!(text(&menu).contains("final symlink"));
                 assert!(
-                    args(&menu).iter().flatten().all(|a| !a.starts_with("write;")),
+                    args(&menu)
+                        .iter()
+                        .flatten()
+                        .all(|a| !a.starts_with("write;")),
                     "no write row"
                 );
             }

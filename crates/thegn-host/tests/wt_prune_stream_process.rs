@@ -276,8 +276,13 @@ struct Reaper(std::process::Child);
 
 impl Drop for Reaper {
     fn drop(&mut self) {
-        let _ = self.0.kill(); // best-effort: test cleanup of a child that may already be gone
-        let _ = self.0.wait(); // best-effort: test cleanup of a child that may already be gone
+        // The child may already be gone; neither failure decides the test.
+        for error in [self.0.kill().err(), self.0.wait().err()]
+            .into_iter()
+            .flatten()
+        {
+            eprintln!("child cleanup: {error}");
+        }
     }
 }
 
@@ -393,7 +398,9 @@ fn termination_while_stdout_is_full_leaves_only_whole_lines() {
     // The smallest pipe, so about twenty rows fill it and the child blocks in a
     // write. A pipe that already holds data cannot shrink; the test then only
     // checks that the lines are whole.
-    let _ = nix::fcntl::fcntl(&stdout, nix::fcntl::FcntlArg::F_SETPIPE_SZ(4096)); // best-effort: see above
+    if let Err(error) = nix::fcntl::fcntl(&stdout, nix::fcntl::FcntlArg::F_SETPIPE_SZ(4096)) {
+        eprintln!("the pipe keeps its size: {error}");
+    }
     let mut child = Reaper(child);
     std::thread::sleep(std::time::Duration::from_secs(3));
     terminate(&child.0);
@@ -406,7 +413,11 @@ fn termination_while_stdout_is_full_leaves_only_whole_lines() {
     let status = exit_status(&mut child.0);
 
     assert!(!status.success(), "{lines:?}");
-    assert!(lines.len() < 60, "stopped before the summary: {}", lines.len());
+    assert!(
+        lines.len() < 60,
+        "stopped before the summary: {}",
+        lines.len()
+    );
     for line in &lines {
         let row: Value = serde_json::from_str(line).expect("a whole JSON line");
         assert_eq!(row["type"], "worktree", "no summary: {row}");

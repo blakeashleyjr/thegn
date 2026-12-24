@@ -358,6 +358,10 @@ pub(crate) fn record_overlay_refusal(root: &Path, refusal: &impl std::fmt::Displ
 /// reintroduction files a fresh unread row. **Blocking**; best-effort.
 pub(crate) fn clear_overlay_refusal(root: &Path) {
     use thegn_core::store::NotificationStore as _;
+    // No database yet means no row to resolve: do not create one for that.
+    if !thegn_core::db::state_db_path().exists() {
+        return;
+    }
     let Ok(db) = Db::open() else {
         return;
     };
@@ -2057,8 +2061,8 @@ fn clear_landed_by_repo_policy(
     selected: &[MergeQueueRow],
 ) -> (anyhow::Result<usize>, crate::merge_sweep::SweepReport) {
     let repo_mq = cfg.repo_merge_queue(repo_root);
-    let expire = repo_mq.on_landed == thegn_core::config::OnLanded::Expire
-        && repo_mq.merged_ttl_secs != 0;
+    let expire =
+        repo_mq.on_landed == thegn_core::config::OnLanded::Expire && repo_mq.merged_ttl_secs != 0;
     if expire {
         let swept = crate::merge_sweep::sweep(cfg, repo_root, true);
         // Only successful collector writes are ours to report; a concurrently
@@ -2765,8 +2769,16 @@ mod tests {
             exited_at_ms: None,
         }];
         model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
-        let keys: Vec<String> = model.dispatches.lanes.iter().map(|l| l.key.clone()).collect();
-        assert!(crate::panel::scope::set_pipeline_lane(Some("THE-ISO-1"), &keys));
+        let keys: Vec<String> = model
+            .dispatches
+            .lanes
+            .iter()
+            .map(|l| l.key.clone())
+            .collect();
+        assert!(crate::panel::scope::set_pipeline_lane(
+            Some("THE-ISO-1"),
+            &keys
+        ));
 
         let mut cfg = Config::default();
         cfg.merge_queue.enabled = true;

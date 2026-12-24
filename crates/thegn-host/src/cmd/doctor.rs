@@ -3930,7 +3930,7 @@ mod worktree_cleanup_tests {
         assert!(run(&["config", "user.email", "semantic@example.invalid"]).success());
         assert!(run(&["commit", "-q", "--allow-empty", "-m", "seed"]).success());
 
-        let linked = dir.path().join("linked-worktree");
+        let linked = dir.path().join("2-linked-worktree");
         let linked_arg = linked.to_string_lossy().into_owned();
         assert!(run(&["worktree", "add", "-q", "-b", "feature", &linked_arg]).success());
         std::fs::remove_dir_all(&linked).unwrap();
@@ -3938,11 +3938,13 @@ mod worktree_cleanup_tests {
         let repo_path = repo.to_string_lossy().into_owned();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        // Rows with equal positions and creation times are read by path, so the
+        // names fix the scan order: unlisted, listed, alias.
         for index in 0..3 {
             let path = match index {
-                0 => dir.path().join("removed-first"),
+                0 => dir.path().join("1-removed-first"),
                 1 => linked.clone(),
-                _ => dir.path().join("alias-feature"),
+                _ => dir.path().join("3-alias-feature"),
             };
             db.put_worktree(
                 &format!("repo/row-{index}"),
@@ -3956,7 +3958,7 @@ mod worktree_cleanup_tests {
         }
         let alias_arg = dir
             .path()
-            .join("alias-feature")
+            .join("3-alias-feature")
             .to_string_lossy()
             .into_owned();
 
@@ -3980,7 +3982,7 @@ mod worktree_cleanup_tests {
         let stale_paths: Vec<&str> = stale.iter().map(|row| row.worktree.as_str()).collect();
         let removed_first = dir
             .path()
-            .join("removed-first")
+            .join("1-removed-first")
             .to_string_lossy()
             .into_owned();
         assert_eq!(stale_paths.len(), 1, "only the unlisted row is stale");
@@ -5272,12 +5274,7 @@ pub fn run_cli(
     }
 }
 
-fn validate_cli_options(
-    fix: bool,
-    fix_terminal: bool,
-    json: bool,
-    has_action: bool,
-) -> Result<()> {
+fn validate_cli_options(fix: bool, fix_terminal: bool, json: bool, has_action: bool) -> Result<()> {
     if (fix || fix_terminal) && has_action {
         anyhow::bail!("doctor fix options cannot be combined with a subcommand");
     }
@@ -13100,6 +13097,7 @@ args = ["--verbose"]
                 "proven",
                 "provider_home",
                 "ready",
+                "reason",
                 "state",
                 "unsafe_full_access"
             ]

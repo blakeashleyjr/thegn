@@ -297,6 +297,7 @@ async fn with_no_subscriber_nothing_runs_at_all() {
     hub.poke(&TopicId::Panel("/w".into()));
     hub.poke(&TopicId::Config);
     hub.poke(&TopicId::Shares);
+    hub.poke(&TopicId::Lead);
     hub.poke(&TopicId::Plugins);
     note_output(Some("/w"), None);
     advance_by(Duration::from_secs(60)).await;
@@ -1832,7 +1833,16 @@ fn ui_topic_input_writers_are_pinned_by_the_shrink_only_ratchet() {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).unwrap();
-                if WRITERS.iter().any(|needle| source.contains(needle)) {
+                // Inline test modules write fixtures, not production rows.
+                // Whatever follows each module is still scanned.
+                let mut production = String::new();
+                let mut rest = source.as_str();
+                while let Some((before, module)) = rest.split_once("\n#[cfg(test)]\nmod ") {
+                    production.push_str(before);
+                    rest = module.split_once("\n}\n").map_or("", |(_, after)| after);
+                }
+                production.push_str(rest);
+                if WRITERS.iter().any(|needle| production.contains(needle)) {
                     hits.insert(
                         path.strip_prefix(root)
                             .unwrap()

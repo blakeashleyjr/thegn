@@ -312,7 +312,11 @@ fn explain_text(
     output.push_str(&format!("{} = {}\n", origin.key, safe_value));
     output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
     for (layer, val) in &origin.trace {
-        output.push_str(&format!("    {}: {}\n", layer.as_str(), json_terminal_safe(&val.to_string())));
+        output.push_str(&format!(
+            "    {}: {}\n",
+            layer.as_str(),
+            json_terminal_safe(&val.to_string())
+        ));
     }
     if let Some(refusal) = &refused {
         output.push_str(&format!("  REFUSED {refusal}\n"));
@@ -1195,10 +1199,7 @@ mod tests {
             shown.contains("merge_queue.gate_command = \"pnpm test\""),
             "{shown}"
         );
-        assert!(
-            shown.contains("workspace:"),
-            "{shown}"
-        );
+        assert!(shown.contains("workspace:"), "{shown}");
     }
 
     // ---- secret-leak regression tests (synthetic canaries only) -----------
@@ -1394,15 +1395,14 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
             "issues",
             "model_proxy.providers.0.api_keys.0",
         ] {
-            let mut origin =
-                thegn_core::config_resolve::explain(
-                    &ProcessEnv,
-                    &[],
-                    Some(path.clone()),
-                    key,
-                    None,
-                )
-                .expect("explain");
+            let mut origin = thegn_core::config_resolve::explain(
+                &ProcessEnv,
+                &[],
+                Some(path.clone()),
+                key,
+                None,
+            )
+            .expect("explain");
             // Precondition: the raw origin does carry the canary (so the test
             // would fail if redaction were removed).
             let raw = format!("{} {:?}", origin.value, origin.trace);
@@ -1580,15 +1580,14 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
             "calendar.accounts",
             "calendar",
         ] {
-            let mut origin =
-                thegn_core::config_resolve::explain(
-                    &ProcessEnv,
-                    &[],
-                    Some(path.clone()),
-                    key,
-                    None,
-                )
-                .expect("explain");
+            let mut origin = thegn_core::config_resolve::explain(
+                &ProcessEnv,
+                &[],
+                Some(path.clone()),
+                key,
+                None,
+            )
+            .expect("explain");
             let raw = format!("{} {:?}", origin.value, origin.trace);
             assert!(
                 raw.contains(CALENDAR_SENTINELS[0]) || raw.contains(CALENDAR_SENTINELS[2]),
@@ -1622,9 +1621,11 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
         )
         .expect("explain");
         assert!(shown.contains("/srv/data:/data"), "{shown}");
+        // The report itself is multi-line; no line may carry a control.
         assert!(
             !shown
-                .chars()
+                .lines()
+                .flat_map(str::chars)
                 .any(thegn_core::terminal_text::is_terminal_sensitive),
             "{shown:?}"
         );
@@ -1639,7 +1640,8 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
             .expect("json explain");
         assert!(
             !json
-                .chars()
+                .lines()
+                .flat_map(str::chars)
                 .any(thegn_core::terminal_text::is_terminal_sensitive),
             "raw terminal-sensitive scalar in JSON: {json:?}"
         );

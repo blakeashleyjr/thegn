@@ -55,7 +55,11 @@ pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonRes
     let (approvals, pending) = svc
         .with_db(move |db| {
             let now = thegn_core::util::now_ms();
-            let fetch = if issue.is_some() || worktrees.is_some() { MAX_LIMIT } else { limit };
+            let fetch = if issue.is_some() || worktrees.is_some() {
+                MAX_LIMIT
+            } else {
+                limit
+            };
             let approvals: Vec<ApprovalView> = db
                 .list_approvals(fetch)?
                 .into_iter()
@@ -146,12 +150,20 @@ async fn require_current_lane_head(
     })
     .await
     .map_err(|_| refuse())?;
-    let mut matched: Vec<String> = heads.into_iter().filter_map(|(path, head)|
-        head.ok().filter(|head| head.eq_ignore_ascii_case(request.commit_sha.trim())).map(|_| path)
-    ).collect();
+    let mut matched: Vec<String> = heads
+        .into_iter()
+        .filter_map(|(path, head)| {
+            head.ok()
+                .filter(|head| head.eq_ignore_ascii_case(request.commit_sha.trim()))
+                .map(|_| path)
+        })
+        .collect();
     matched.sort();
     matched.dedup();
-    match matched.as_slice() { [path] => Ok(path.clone()), _ => Err(refuse()) }
+    match matched.as_slice() {
+        [path] => Ok(path.clone()),
+        _ => Err(refuse()),
+    }
 }
 
 /// Does any readable lane head equal `want` exactly (case-insensitive hex)?
@@ -322,7 +334,16 @@ pub(crate) async fn answer(
     let stored = answer.clone();
     let ttl = ttl_secs(svc);
     let resolved = svc
-        .with_db(move |db| answer_in(db, &stored, &approver, &allowed_worktrees, thegn_core::util::now_ms(), ttl))
+        .with_db(move |db| {
+            answer_in(
+                db,
+                &stored,
+                &approver,
+                &allowed_worktrees,
+                thegn_core::util::now_ms(),
+                ttl,
+            )
+        })
         .await?;
     let Some(request) = resolved else {
         return Err(ControlError::NotFound(
@@ -359,8 +380,11 @@ fn answer_in(
     if row.worktree.is_empty() || !allowed_worktrees.iter().any(|p| p == &row.worktree) {
         return Ok(None);
     }
-    let description = crate::daemon::approval_effects::describe(db, &row.issue_id, &row.stage, &row.commit_sha);
-    if description.starts_with("unverified request") { return Ok(None); }
+    let description =
+        crate::daemon::approval_effects::describe(db, &row.issue_id, &row.stage, &row.commit_sha);
+    if description.starts_with("unverified request") {
+        return Ok(None);
+    }
     let request = ApprovalResolve {
         issue_id: row.issue_id,
         stage: row.stage,
@@ -484,8 +508,11 @@ pub(crate) fn pending_with_ttl(
         if state_for(latest.as_ref(), &commit_sha, now_ms, ttl_secs).is_live() {
             continue;
         }
-        if worktrees.is_some_and(|paths| !paths.iter().any(|path| path == &row.worktree_path)) { continue; }
-        let description = crate::daemon::approval_effects::describe(db, &issue_id, &stage, &commit_sha);
+        if worktrees.is_some_and(|paths| !paths.iter().any(|path| path == &row.worktree_path)) {
+            continue;
+        }
+        let description =
+            crate::daemon::approval_effects::describe(db, &issue_id, &stage, &commit_sha);
         out.push(PendingApproval {
             issue_id,
             stage,
@@ -495,9 +522,15 @@ pub(crate) fn pending_with_ttl(
             requested_at: row.created_at_ms.saturating_mul(1_000),
             notification_id: row.id,
             message: row.message,
-            description: if description.starts_with("unverified request") { String::new() } else { description },
+            description: if description.starts_with("unverified request") {
+                String::new()
+            } else {
+                description
+            },
         });
-        if out.len() >= limit { break; }
+        if out.len() >= limit {
+            break;
+        }
     }
     Ok(out)
 }
@@ -575,6 +608,43 @@ mod tests {
         assert!(!any_head_matches(&heads, OTHER));
         assert!(!any_head_matches(&[Err(())], SHA));
         assert!(!any_head_matches(&[], SHA));
+    }
+
+    /// A roster row for the asked lane: only a request the roster vouches for
+    /// can be answered from a device.
+    fn vouch(db: &Db) {
+        db.put_agent_dispatch(thegn_core::issue::NewDispatch {
+            issue_id: "linear:THE-1",
+            worktree_path: "/wt",
+            agent_name: "codex",
+            stage: Some("code"),
+            parent_id: None,
+            session_id: None,
+            artifact_path: None,
+            chunk_path: None,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn answer_refuses_a_request_the_roster_does_not_vouch_for() {
+        let db = Db::open_memory().unwrap();
+        let (_, id) = ask(&db, SHA);
+        let answer = approval_request::ApprovalAnswer {
+            notification_id: id,
+            decision: Decision::Approve,
+        };
+        assert!(
+            answer_in(&db, &answer, "device:p1", &["/wt".into()], 2_000, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pending_now(&db).len(), 1, "the request stays open");
+        assert!(
+            db.latest_approval("linear:THE-1", "code")
+                .unwrap()
+                .is_none()
+        );
     }
 
     fn ask(db: &Db, sha: &str) -> (bool, i64) {
@@ -679,6 +749,7 @@ mod tests {
     #[test]
     fn answer_resolves_the_named_row_with_device_approver() {
         let db = Db::open_memory().unwrap();
+        vouch(&db);
         let (_, id) = ask(&db, SHA);
         let request = answer_in(
             &db,
@@ -709,32 +780,43 @@ mod tests {
     #[test]
     fn answer_unknown_or_answered_id_is_none() {
         let db = Db::open_memory().unwrap();
-        assert!(answer_in(
-            &db,
-            &approval_request::ApprovalAnswer {
-                notification_id: 1000,
-                decision: Decision::Approve,
-            },
-            "device:p1",
-            &["/wt".into()],
-            2_000,
-            0,
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            answer_in(
+                &db,
+                &approval_request::ApprovalAnswer {
+                    notification_id: 1000,
+                    decision: Decision::Approve,
+                },
+                "device:p1",
+                &["/wt".into()],
+                2_000,
+                0,
+            )
+            .unwrap()
+            .is_none()
+        );
+        vouch(&db);
         let (_, id) = ask(&db, SHA);
         let answer = approval_request::ApprovalAnswer {
             notification_id: id,
             decision: Decision::Reject,
         };
-        assert!(answer_in(&db, &answer, "device:p1", &["/wt".into()], 2_000, 0).unwrap().is_some());
-        assert!(answer_in(&db, &answer, "device:p1", &["/wt".into()], 2_001, 0).unwrap().is_none());
+        assert!(
+            answer_in(&db, &answer, "device:p1", &["/wt".into()], 2_000, 0)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            answer_in(&db, &answer, "device:p1", &["/wt".into()], 2_001, 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn answer_reject_revokes_and_voids_nonces() {
         let db = Db::open_memory().unwrap();
-        let (_, id) = ask(&db, SHA);
+        vouch(&db);
         db.grant_approval(&Approval {
             issue_id: "linear:THE-1".into(),
             stage: "code".into(),
@@ -746,6 +828,8 @@ mod tests {
             revoked_at_ms: None,
         })
         .unwrap();
+        // Asked again after the grant: granting retires the request it answers.
+        let (_, id) = ask(&db, SHA);
         db.put_push_nonce("nonce-hash", "linear:THE-1", "code", SHA, 1_000, 10_000)
             .unwrap();
         let result = answer_in(

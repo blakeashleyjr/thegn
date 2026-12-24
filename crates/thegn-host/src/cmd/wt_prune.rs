@@ -465,12 +465,14 @@ struct TargetPaths {
 }
 
 /// Most `u64` words the per-commit path sets may use together (128 MiB).
+// mechanism: memory bound of one in-process computation
 const MAX_REACH_WORDS: usize = 16 * 1024 * 1024;
 
 /// How many commits one patch-id read covers, bounding the diff text in memory.
 const PATCH_ID_BATCH: usize = 200;
 
 /// Most target commits whose patches are read for the shared comparison.
+// mechanism: work bound; past it a row falls back to its own comparison
 const MAX_PATCH_WALK: usize = 20_000;
 
 struct WalkedCommit {
@@ -502,8 +504,7 @@ impl TargetWalk {
         let target_paths = if directory_renames_move_paths(dir) {
             None
         } else {
-            changed_paths(dir, &walked_target)
-                .map(|paths| TargetPaths::new(&walked_target, &paths))
+            changed_paths(dir, &walked_target).map(|paths| TargetPaths::new(&walked_target, &paths))
         };
         // Patch ids and changed paths of every candidate commit, read once.
         let mut unique_paths = changed_paths(dir, &unique).unwrap_or_default();
@@ -902,7 +903,9 @@ fn patch_ids(
         for id in chunk {
             patches.insert(
                 (*id).to_owned(),
-                found.get(id).map_or_else(String::new, |patch| (*patch).to_owned()),
+                found
+                    .get(id)
+                    .map_or_else(String::new, |patch| (*patch).to_owned()),
             );
         }
     }
@@ -1538,6 +1541,7 @@ fn merged_branch_names(root: &Path, target: &str) -> Result<HashMap<String, Stri
 
 /// Most worktrees inspected at once. Each inspection is mostly Git processes,
 /// so more workers than this contend for disk rather than finish sooner.
+// mechanism: disk contention bound of a one-shot scan
 const MAX_INSPECT_WORKERS: usize = 16;
 
 fn inspect_workers(worktrees: usize) -> usize {
@@ -1569,6 +1573,7 @@ fn workers_for(cpus: usize, worktrees: usize) -> usize {
 }
 
 /// How often the calling thread looks up from waiting for a result.
+// mechanism: how promptly the caller notices a cancel
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Run `inspect` over `items` on one thread per element of `states`, handing
@@ -2001,7 +2006,8 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
     let mut present = Vec::new();
     let mut inspected = 0;
     for worktree in worktrees {
-        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, Path::new(&worktree.path)) {
+        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, Path::new(&worktree.path))
+        {
             inspected += 1;
             report_inspect_progress(inspected, candidate_count);
             stream.kept(&worktree.path, &reason)?;
@@ -3628,11 +3634,7 @@ mod tests {
 
         let target = resolve_commit(dir, "main").unwrap();
         let tips: Vec<String> = (0..30)
-            .map(|index| {
-                branch_tip(dir, &format!("lane{index}"))
-                    .unwrap()
-                    .unwrap()
-            })
+            .map(|index| branch_tip(dir, &format!("lane{index}")).unwrap().unwrap())
             .collect();
         let tips: Vec<&str> = tips.iter().map(String::as_str).collect();
         let walk = TargetWalk::read(dir, &target, &tips).unwrap();
@@ -3676,7 +3678,15 @@ mod tests {
         git(dir, &["mv", "old", "renamed"]);
         std::fs::write(dir.join("renamed/new"), "same\n").unwrap();
         git(dir, &["add", "renamed/new"]);
-        git(dir, &["commit", "-q", "-m", "rename the directory and add the file"]);
+        git(
+            dir,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "rename the directory and add the file",
+            ],
+        );
         git(dir, &["config", "merge.directoryRenames", "true"]);
         assert!(directory_renames_move_paths(dir));
 

@@ -19,13 +19,12 @@ struct PromotionInner {
 
 impl IrohPromotion {
     pub(super) fn promote(&self) {
-        let was_promoted = self.0.promoted.swap(true, Ordering::AcqRel);
         #[cfg(feature = "iroh")]
-        if !was_promoted {
+        if !self.0.promoted.swap(true, Ordering::AcqRel) {
             self.0.notify.notify_one();
         }
         #[cfg(not(feature = "iroh"))]
-        let _ = was_promoted;
+        self.0.promoted.store(true, Ordering::Release);
     }
 
     #[cfg(feature = "iroh")]

@@ -61,7 +61,13 @@ fn a_remote_peer_without_the_view_features_is_refused_with_the_server_version() 
     assert!(local.contains("restart the daemon"), "{local}");
     let remote = feature_refusal(&views_missing, TransportKind::Remote).unwrap();
     assert!(!remote.contains("restart the daemon"), "{remote}");
-    assert!(remote.contains("upgrade thegn on the server"), "{remote}");
+    assert!(
+        remote.contains(&format!(
+            "needs thegn >= {}",
+            crate::control_handle::VIEW_FEATURE_SERVER_VERSION
+        )),
+        "{remote}"
+    );
 
     assert_eq!(feature_refusal(&Skew::Ok, TransportKind::Remote), None);
 }

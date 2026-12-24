@@ -1169,8 +1169,10 @@ mod tests {
             serde_json::to_string(&baseline_cache).expect("baseline cache serializes")
         });
         drop(baseline_cache);
+        // Build the input outside the measured scope, as for the baseline.
+        let runs = large_runs();
         let ((json, returned), actual) =
-            crate::proc_workload_alloc::measure(|| run_cache_json(large_runs(), 0, Some(context)));
+            crate::proc_workload_alloc::measure(|| run_cache_json(runs, 0, Some(context)));
         assert_eq!(returned, large_runs());
         assert_eq!(json, baseline_json);
         assert!(
@@ -1315,6 +1317,20 @@ mod tests {
         for args in [
             &["init", "-q", "-b", "feature"][..],
             &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+            // An unborn HEAD has no current branch, so the cache needs a commit.
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ][..],
         ] {
             let status = thegn_core::util::git_cmd(worktree.path())
                 .args(args)

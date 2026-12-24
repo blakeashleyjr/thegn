@@ -114,10 +114,16 @@ fn the_merge_queue_driver_progresses_with_zero_subscribers() {
 
     // Enter through the production blocking-pool service entry, detach the
     // requester immediately, and wait only by observing durable queue state.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let in_runtime = runtime.enter();
     drop(start(ctx.clone(), Job::Drive, feature.clone()));
+    drop(in_runtime);
     let deadline = Instant::now() + Duration::from_secs(60);
     while queue_row(&feature).status != "landed" {
-        assert!(Instant::now() < deadline, "the detached service job stalled");
+        assert!(
+            Instant::now() < deadline,
+            "the detached service job stalled"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(queue_row(&feature).status, "landed");
@@ -200,14 +206,21 @@ fn the_sweep_runs_with_zero_subscribers_and_the_cadence_waits_for_the_grace_peri
         .unwrap();
     assert_eq!(sweep_due(&ctx), 1);
     assert!(!feature.exists(), "the merged worktree was collected");
-    assert!(!Db::open()
-        .unwrap()
-        .list_merge_queue()
-        .unwrap()
-        .iter()
-        .any(|row| row.worktree == feature.to_str().unwrap()));
+    // The sweep keeps the branch, so the row stays as a branch-retained hold
+    // and the next pass has nothing left to collect.
+    let held = queue_row(&feature);
+    assert_eq!(held.status, "landed");
+    assert_eq!(
+        thegn_core::merge_sweep::CleanupHold::from_detail(held.error_detail.as_deref()),
+        Some(thegn_core::merge_sweep::CleanupHold::BranchRetained)
+    );
+    assert_eq!(sweep_due(&ctx), 0);
     assert!(wait_idle(Duration::from_secs(5)));
-    assert!(notifications().iter().any(|n| n.kind == NotificationKind::QueueLanded));
+    assert!(
+        notifications()
+            .iter()
+            .any(|n| n.kind == NotificationKind::QueueLanded)
+    );
 }
 
 #[test]

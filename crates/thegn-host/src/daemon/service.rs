@@ -2007,10 +2007,7 @@ impl DaemonService {
                 // an evicted tombstone does not lose the code, then
                 // level-check (THE-3646).
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(out) = exit_result
-                        .as_deref()
-                        .and_then(Self::retained_exit)
-                    {
+                    if let Some(out) = exit_result.as_deref().and_then(Self::retained_exit) {
                         return out;
                     }
                     if let Some(out) = self.exit_level_check(session).await {
@@ -6169,7 +6166,12 @@ impl ControlApi for DaemonService {
         approver: String,
         allowed_worktrees: Vec<String>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::approvals::answer(self, req, approver, allowed_worktrees))
+        Box::pin(super::lead_caps::approvals::answer(
+            self,
+            req,
+            approver,
+            allowed_worktrees,
+        ))
     }
 
     fn merge_drain(
@@ -7979,21 +7981,24 @@ pub(crate) mod tests {
                     "-c".into(),
                     format!("printf '{FORK_WRITER_MARKER}\\n'; while :; do sleep 1; done"),
                 ],
+                // Without a size the pane is one column and wraps the marker.
+                rows: 24,
+                cols: 80,
                 ..Default::default()
             })
             .await
             .expect("open fork history source");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if let EventFrame::PaneSnapshot { bytes, .. } =
-                service.snapshot(&source.id).await.expect("source snapshot")
-                && String::from_utf8_lossy(&bytes).contains(FORK_WRITER_MARKER)
+            let frame = service.snapshot(&source.id).await.expect("source snapshot");
+            if let EventFrame::PaneSnapshot { bytes, .. } = &frame
+                && String::from_utf8_lossy(bytes).contains(FORK_WRITER_MARKER)
             {
                 return source;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "source history arrived"
+                "source history arrived; last frame: {frame:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -9104,11 +9109,7 @@ pub(crate) mod tests {
             .expect("runtime");
         let worker_stayed_free = runtime.block_on(async {
             let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
-            let lease = tokio::spawn(super::super::lease_loop(
-                Arc::clone(&svc),
-                idle_rx,
-                true,
-            ));
+            let lease = tokio::spawn(super::super::lease_loop(Arc::clone(&svc), idle_rx, true));
             let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
             let progress = tokio::spawn(async move {
                 tokio::task::yield_now().await;
@@ -12573,7 +12574,9 @@ esac
             .expect("read the epoch before the periodic reaper");
         assert_eq!(epoch.as_deref(), Some(svc.daemon_id.as_str()));
 
-        svc.kill(&opened.id).await.expect("stop worker before restart");
+        svc.kill(&opened.id)
+            .await
+            .expect("stop worker before restart");
         let old_epoch = svc.daemon_id.clone();
         let result = svc
             .with_db(move |db| {
@@ -13255,6 +13258,7 @@ esac
                 "feat/transport"
             );
             let expected_query = thegn_core::util::sh_join(&[
+                "env".into(),
                 "git".into(),
                 "-C".into(),
                 remote_repo.to_str().unwrap().into(),
@@ -14141,10 +14145,14 @@ esac
             .await
             .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
         let actor_svc = Arc::clone(&svc);
+        // Stay alive until the wait is parked: dying on receipt can resolve it
+        // before `park_wait` ever observes its subscription.
+        let (die_tx, die_rx) = oneshot::channel::<()>();
         let actor = tokio::spawn(async move {
             let Some(SessionMsg::WatchOutput { reply, .. }) = msg_rx.recv().await else {
                 panic!("the wait must register a matcher");
             };
+            die_rx.await.expect("the test releases the actor");
             die_under_a_flood(&actor_svc, &mut msg_rx, "s1", Some(9), capacity * 4).await;
             drop(reply);
         });
@@ -14158,6 +14166,7 @@ esac
         )
         .await;
         assert!(!waiter.is_finished(), "the session is still live");
+        die_tx.send(()).expect("the actor waits for its release");
         actor.await.expect("actor drains the matcher");
 
         let out = waiter.await.expect("join").expect("wait resolves");

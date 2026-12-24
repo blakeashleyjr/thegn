@@ -989,6 +989,13 @@ impl DetailOverlay {
                             DetailOutcome::Act(DetailAction::DrillCiRun { run })
                         }
                         Some(a) => DetailOutcome::Act(a),
+                        // The cursor row is scrolled out of view: Enter acts
+                        // on nothing rather than closing the popup.
+                        None if self.sections_cursor().is_some()
+                            && !self.sections_sel_visible() =>
+                        {
+                            DetailOutcome::Pending
+                        }
                         // A Sections cursor row with no Enter action falls
                         // through to the popup's plain Enter (expand into the
                         // monitor, or close).

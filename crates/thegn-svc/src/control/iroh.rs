@@ -36,8 +36,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections that have not yet passed credential auth (THE-4101). Endpoint ids
 /// are free to mint, so these cannot share the pool with authenticated peers.
+// mechanism: abuse bound on connections nobody has authenticated
 const MAX_PREAUTH_CONNECTIONS: usize = 8;
 /// How long an admitted connection may stay unauthenticated before it is closed (THE-4101).
+// mechanism: abuse bound on connections nobody has authenticated
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on waiting for a home relay in the relay-capable modes.
 const RELAY_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -276,11 +278,14 @@ async fn serve_connection(
     use tower::ServiceExt;
 
     let promotion = io.promotion.clone();
-    let service = hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
-        request.extensions_mut().insert(axum::extract::ConnectInfo(info.clone()));
-        request.extensions_mut().insert(promotion.clone());
-        app.clone().oneshot(request)
-    });
+    let service =
+        hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(info.clone()));
+            request.extensions_mut().insert(promotion.clone());
+            app.clone().oneshot(request)
+        });
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(hyper_util::rt::TokioTimer::new())
@@ -303,24 +308,43 @@ struct PeerSlots {
 
 impl PeerSlots {
     fn new(limit: usize) -> Self {
-        Self { counts: Arc::default(), limit }
+        Self {
+            counts: Arc::default(),
+            limit,
+        }
     }
 
     fn try_acquire(&self, peer: iroh::EndpointId) -> Option<PeerSlot> {
-        let mut counts = self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = counts.entry(peer).or_default();
-        if *count >= self.limit { return None; }
+        if *count >= self.limit {
+            return None;
+        }
         *count += 1;
-        Some(PeerSlot { slots: self.clone(), peer })
+        Some(PeerSlot {
+            slots: self.clone(),
+            peer,
+        })
     }
 
     #[cfg(test)]
     fn held(&self, peer: &iroh::EndpointId) -> usize {
-        self.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(peer).copied().unwrap_or(0)
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
-struct PeerSlot { slots: PeerSlots, peer: iroh::EndpointId }
+struct PeerSlot {
+    slots: PeerSlots,
+    peer: iroh::EndpointId,
+}
 
 /// Whether `peer` is the bound peer of a live token row. Fails closed: any
 /// store or join error counts as "not bound".
@@ -332,7 +356,9 @@ async fn is_bound_peer(
     let store = Arc::clone(store);
     let peer = peer.to_string();
     let lookup = tokio::task::spawn_blocking(move || {
-        let store = store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.has_live_bound_peer(&peer, super::http::now_ms())
     })
     .await;
@@ -351,10 +377,16 @@ async fn is_bound_peer(
 
 impl Drop for PeerSlot {
     fn drop(&mut self) {
-        let mut counts = self.slots.counts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counts = self
+            .slots
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(count) = counts.get_mut(&self.peer) {
             *count = count.saturating_sub(1);
-            if *count == 0 { counts.remove(&self.peer); }
+            if *count == 0 {
+                counts.remove(&self.peer);
+            }
         }
     }
 }
@@ -628,7 +660,8 @@ impl Drop for QuicControlIo {
             *self
                 .idle_since
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tokio::time::Instant::now());
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(tokio::time::Instant::now());
         }
         self.stream_closed.notify_one();
     }
@@ -903,17 +936,17 @@ mod tests {
 
         let (send, recv) = connection.open_bi().await.unwrap();
         let mut request = format!("ws://thegn{path}").into_client_request().unwrap();
-        request.headers_mut().insert(
-            "authorization",
-            format!("Bearer {token}").parse().unwrap(),
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (websocket, response) =
+            tokio_tungstenite::client_async(request, tokio::io::join(recv, send))
+                .await
+                .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SWITCHING_PROTOCOLS
         );
-        let (websocket, response) = tokio_tungstenite::client_async(
-            request,
-            tokio::io::join(recv, send),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
         websocket
     }
 
@@ -924,16 +957,12 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message;
 
         let rig = super::super::tests::rig(false);
-        rig.api
-            .keep_attach_open
-            .store(true, Ordering::Relaxed);
+        rig.api.keep_attach_open.store(true, Ordering::Relaxed);
         let token = super::super::tests::token(&rig, "admin");
         let server = bind_direct([32; 32]).await.unwrap();
         let address = direct_address(&server).unwrap();
-        let app = super::super::http::router(rig.state.clone()).route(
-            "/_lane/peer",
-            axum::routing::get(test_peer),
-        );
+        let app = super::super::http::router(rig.state.clone())
+            .route("/_lane/peer", axum::routing::get(test_peer));
         let listener = IrohControlListener::new(server.clone());
         let serve_task = tokio::spawn(async move {
             axum::serve(
@@ -973,19 +1002,14 @@ mod tests {
         for request_number in 0..50 {
             let started = tokio::time::Instant::now();
             let (mut send, mut recv) = connection.open_bi().await.unwrap();
-            send.write_all(
-                b"GET /_lane/peer HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
-            )
-            .await
-            .unwrap();
+            send.write_all(b"GET /_lane/peer HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
             send.shutdown().await.unwrap();
-            let response = tokio::time::timeout(
-                Duration::from_millis(50),
-                recv.read_to_end(4096),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("HTTP sibling request {request_number} exceeded 50 ms"))
-            .unwrap();
+            let response = tokio::time::timeout(Duration::from_millis(50), recv.read_to_end(4096))
+                .await
+                .unwrap_or_else(|_| panic!("HTTP sibling request {request_number} exceeded 50 ms"))
+                .unwrap();
             assert!(response.starts_with(b"HTTP/1.1 200 OK"), "{response:?}");
             assert!(
                 std::str::from_utf8(&response)
@@ -998,10 +1022,12 @@ mod tests {
 
         // A completed HTTP stream closing must leave both WebSocket siblings
         // and their shared QUIC connection usable.
-        attach.send(Message::Ping(b"attach-sibling".to_vec().into()))
+        attach
+            .send(Message::Ping(b"attach-sibling".to_vec().into()))
             .await
             .unwrap();
-        events.send(Message::Ping(b"events-sibling".to_vec().into()))
+        events
+            .send(Message::Ping(b"events-sibling".to_vec().into()))
             .await
             .unwrap();
         assert!(matches!(
@@ -1186,7 +1212,10 @@ mod tests {
         for _ in 0..MAX_CONNECTIONS_PER_PEER {
             let (connection, send, mut recv) = open_with(&hog, &address, FULL_REQUEST).await;
             let reply = read_response_head(&mut recv).await;
-            assert!(reply.starts_with("HTTP/1.1 200"), "held peer reply: {reply}");
+            assert!(
+                reply.starts_with("HTTP/1.1 200"),
+                "held peer reply: {reply}"
+            );
             held.push((connection, send, recv));
         }
 
@@ -1266,7 +1295,10 @@ mod tests {
         let peer = raw_peer(6).await;
         let (connection, _send, _recv) = open_with(&peer, &address, PARTIAL_HEAD).await;
         let second = tokio::time::timeout(Duration::from_millis(500), connection.open_bi()).await;
-        assert!(second.is_ok(), "a bounded sibling bidi stream must have credit");
+        assert!(
+            second.is_ok(),
+            "a bounded sibling bidi stream must have credit"
+        );
         let unidirectional =
             tokio::time::timeout(Duration::from_millis(500), connection.open_uni()).await;
         assert!(
@@ -1306,10 +1338,12 @@ mod tests {
 
         let bound = raw_peer(200).await;
         let token = bound_token(&rig, &bound.id());
-        let (connection, _send, mut recv) =
-            open_with(&bound, &address, &me_request(&token)).await;
+        let (connection, _send, mut recv) = open_with(&bound, &address, &me_request(&token)).await;
         let reply = read_response_head(&mut recv).await;
-        assert!(reply.starts_with("HTTP/1.1 200"), "bound client reply: {reply}");
+        assert!(
+            reply.starts_with("HTTP/1.1 200"),
+            "bound client reply: {reply}"
+        );
 
         drop(connection);
         drop(held);

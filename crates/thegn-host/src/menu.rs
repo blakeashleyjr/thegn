@@ -395,12 +395,25 @@ impl MenuOverlay {
             .max(24)
     }
 
+    /// The body and its detail lines on one row, for a layer too short to give
+    /// each its own.
+    fn joined_body(&self) -> String {
+        let mut joined = self.body.clone().unwrap_or_default();
+        for line in &self.body_lines {
+            if !joined.is_empty() {
+                joined.push_str(" · ");
+            }
+            joined.push_str(line);
+        }
+        joined
+    }
+
     /// Paint as a centered layer: one row per item — `[key] label … note` —
     /// the selected row accent-tinted behind a `❯` marker, danger labels red.
     /// Sized to content (open_layer clamps to the screen) like the palette.
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
         let body_rows = usize::from(self.body.is_some()) + self.body_lines.len();
-        let spec = LayerSpec {
+        let mut spec = LayerSpec {
             title: crate::chrome_text::chrome_safe_text(&self.title).into_owned(),
             badge: Some(" menu ".into()),
             cols: self.content_cols_for(screen.cols),
@@ -408,6 +421,14 @@ impl MenuOverlay {
             anchor: Anchor::Center,
             ..LayerSpec::default()
         };
+        // On a short screen the actions leave a single body row; size the layer
+        // for the joined text so the target details stay next to the warning.
+        let layer_rows = crate::layer::box_dims(&spec, screen).1.saturating_sub(2);
+        if body_rows > 1 && layer_rows.saturating_sub(self.items.len()) == 1 {
+            spec.cols = spec.cols.max(thegn_core::ui_text::text_cells(
+                &crate::chrome_text::chrome_safe_text(&self.joined_body()),
+            ));
+        }
         let Some(inner) = open_layer(surface, screen, &spec) else {
             return;
         };
@@ -421,13 +442,7 @@ impl MenuOverlay {
         let combined_body = if body_capacity == 1
             && (usize::from(self.body.is_some()) + self.body_lines.len()) > 1
         {
-            let mut combined = self.body.clone().unwrap_or_default();
-            for line in &self.body_lines {
-                if !combined.is_empty() {
-                    combined.push_str(" · ");
-                }
-                combined.push_str(line);
-            }
+            let combined = self.joined_body();
             (thegn_core::ui_text::text_cells(&crate::chrome_text::chrome_safe_text(&combined))
                 <= inner.cols)
                 .then_some(combined)
@@ -449,13 +464,11 @@ impl MenuOverlay {
             rendered_body_rows += 1;
         }
 
-        for body in self.body_lines.iter().take(
-            if combined_body.is_some() {
-                0
-            } else {
-                body_capacity.saturating_sub(rendered_body_rows)
-            },
-        ) {
+        for body in self.body_lines.iter().take(if combined_body.is_some() {
+            0
+        } else {
+            body_capacity.saturating_sub(rendered_body_rows)
+        }) {
             seg::draw_line(
                 surface,
                 inner.x,
@@ -2734,7 +2747,10 @@ mod tests {
             assert!(rendered.contains("app/x"), "{rendered:?}");
             assert!(rendered.contains("Vercel sandbox sb-1"), "{rendered:?}");
             if menu.title.contains("UNCOMMITTED") {
-                assert!(rendered.contains("uncommitted work will be LOST"), "{rendered:?}");
+                assert!(
+                    rendered.contains("uncommitted work will be LOST"),
+                    "{rendered:?}"
+                );
             }
         }
     }

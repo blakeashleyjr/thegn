@@ -251,7 +251,7 @@ pub(crate) const LAUNCH_ROUTES: &[LaunchRoute] = &[
         path: "user-configured host extensions (mcp_proxy upstream, plugins, editors)",
         anchor: Some((
             "mcp_proxy/upstream.rs",
-            "let wrapped = thegn_core::sandbox_cpucap::wrap_background_argv(argv.to_vec());",
+            "let wrapped = thegn_core::sandbox_cpucap::wrap_background_argv(spec.argv.clone());",
         )),
     },
     LaunchRoute {

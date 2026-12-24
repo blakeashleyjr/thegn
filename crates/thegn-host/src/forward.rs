@@ -1284,11 +1284,11 @@ mod tests {
             assert!(supervisor.has_generation("/wt/app", 8, 3000));
             assert!(supervisor.view_generation("/wt/app", 7, 3000).is_some());
             assert!(!supervisor.has_generation("/other", 7, 3000));
-            assert!(!supervisor.has_generation("/wt/app", 8, 3000));
+            assert!(!supervisor.has_generation("/wt/app", 9, 3000));
             assert!(supervisor.view_generation("/other", 7, 3000).is_none());
-            assert!(supervisor.view_generation("/wt/app", 8, 3000).is_none());
+            assert!(supervisor.view_generation("/wt/app", 9, 3000).is_none());
             assert!(!supervisor.stop_generation("/other", 7, 3000));
-            assert!(!supervisor.stop_generation("/wt/app", 8, 3000));
+            assert!(!supervisor.stop_generation("/wt/app", 9, 3000));
             assert!(!supervisor.stop_generation("/wt/app", 7, 3001));
             assert!(supervisor.stop_generation("/wt/app", 7, 3000));
             assert!(!supervisor.stop_generation("/wt/app", 7, 3000));

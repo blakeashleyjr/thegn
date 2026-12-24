@@ -372,6 +372,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("active.log");
         let raw_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `raw_path` is a NUL-terminated string that outlives the call.
         let created = unsafe { libc::mkfifo(raw_path.as_ptr(), 0o600) };
         assert_eq!(
             created,

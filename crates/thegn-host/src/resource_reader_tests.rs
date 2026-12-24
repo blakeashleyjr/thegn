@@ -363,6 +363,7 @@ fn directories_and_special_files_are_refused() {
     {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         assert!(matches!(
             reader.open("pipe.png"),
@@ -952,14 +953,31 @@ fn expired_handles_stop_reading() {
     require_beneath!();
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.png", PNG);
-    let reader = reader_with(
+    // Opening reads the whole snapshot, so a lifetime that is already over
+    // fails there.
+    let expired = reader_with(
         dir.path(),
         ResourceLimits {
             handle_lifetime: Duration::ZERO,
             ..ResourceLimits::DEFAULT
         },
     );
+    assert!(matches!(
+        expired.open("a.png"),
+        Err(ResourceError::TimedOut)
+    ));
+    assert_eq!(expired.open_handles(), 0);
+
+    let lifetime = Duration::from_secs(1);
+    let reader = reader_with(
+        dir.path(),
+        ResourceLimits {
+            handle_lifetime: lifetime,
+            ..ResourceLimits::DEFAULT
+        },
+    );
     let mut body = reader.open("a.png").unwrap().body(None);
+    std::thread::sleep(lifetime);
     let mut buf = [0u8; 16];
     assert!(matches!(
         body.read_chunk(&mut buf),

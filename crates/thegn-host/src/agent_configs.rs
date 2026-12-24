@@ -35,11 +35,8 @@ use thegn_core::seam::BoxFuture;
 trait UploadTransport: Send + Sync {
     fn run_exec<'a>(&'a self, argv: &'a [String]) -> BoxFuture<'a, anyhow::Result<(i32, String)>>;
     fn write<'a>(&'a self, path: &'a str, data: &'a [u8]) -> BoxFuture<'a, anyhow::Result<()>>;
-    fn write_exec<'a>(
-        &'a self,
-        path: &'a str,
-        data: &'a [u8],
-    ) -> BoxFuture<'a, anyhow::Result<()>>;
+    fn write_exec<'a>(&'a self, path: &'a str, data: &'a [u8])
+    -> BoxFuture<'a, anyhow::Result<()>>;
     fn write_private<'a>(
         &'a self,
         path: &'a str,
@@ -904,10 +901,7 @@ fn agent_config_roots(dir: &Path, extra_roots: &[&Path]) -> Vec<std::path::PathB
     roots
 }
 
-fn resolved_within_roots(
-    path: &Path,
-    roots: &[std::path::PathBuf],
-) -> Option<std::path::PathBuf> {
+fn resolved_within_roots(path: &Path, roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
     let resolved = std::fs::canonicalize(path).ok()?;
     roots
         .iter()
@@ -1041,7 +1035,10 @@ fn walk_agent_config_files_with_roots(
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     while let Some(cur) = stack.pop() {
         if deadline.is_some_and(|d| remaining(d).is_none()) {
-            return (out, Some("account upload step budget exhausted".to_string()));
+            return (
+                out,
+                Some("account upload step budget exhausted".to_string()),
+            );
         }
         // Cycle guard for followed symlinked dirs: skip a dir we've already walked
         // (by resolved identity), and never walk a directory outside the roots.
@@ -1056,9 +1053,16 @@ fn walk_agent_config_files_with_roots(
         };
         for entry in entries.flatten() {
             if deadline.is_some_and(|d| remaining(d).is_none()) {
-                return (out, Some("account upload step budget exhausted".to_string()));
+                return (
+                    out,
+                    Some("account upload step budget exhausted".to_string()),
+                );
             }
             let path = entry.path();
+            // Only a symlink can lead out of a directory that already resolved
+            // inside the roots, so an ordinary entry needs no second resolve.
+            // The upload read confines each file again (`read_confined_regular`).
+            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
             // Resolve THROUGH symlinks (unlike `entry.file_type()`), so a config
             // file/dir symlinked into the nix store is classified by its target.
             let Ok(md) = std::fs::metadata(&path) else {
@@ -1072,14 +1076,14 @@ fn walk_agent_config_files_with_roots(
                 {
                     continue;
                 }
-                if resolved_within_roots(&path, roots).is_some() {
+                if !is_link || resolved_within_roots(&path, roots).is_some() {
                     stack.push(path);
                 }
             } else if md.is_file() {
                 if md.len() > AGENT_CONFIG_MAX_BYTES {
                     continue;
                 }
-                if resolved_within_roots(&path, roots).is_none() {
+                if is_link && resolved_within_roots(&path, roots).is_none() {
                     continue;
                 }
                 if out.len() >= max_files {
@@ -1109,13 +1113,8 @@ fn collect_agent_config_files_until(
     extra_roots: &[&Path],
 ) -> (Vec<(std::path::PathBuf, String, bool)>, bool) {
     let roots = agent_config_roots(dir, extra_roots);
-    let (out, failure) = walk_agent_config_files_with_roots(
-        dir,
-        allow_plugins,
-        deadline,
-        usize::MAX,
-        &roots,
-    );
+    let (out, failure) =
+        walk_agent_config_files_with_roots(dir, allow_plugins, deadline, usize::MAX, &roots);
     let incomplete = failure.is_some();
     (out, incomplete)
 }
@@ -1165,12 +1164,8 @@ fn collect_allowed_agent_files_until_with_roots(
     deadline: Option<std::time::Instant>,
     extra_roots: &[&Path],
 ) -> (Vec<(std::path::PathBuf, String, bool)>, usize, bool) {
-    let (all, incomplete) = collect_agent_config_files_until(
-        dir,
-        agent.trim() == "hermes",
-        deadline,
-        extra_roots,
-    );
+    let (all, incomplete) =
+        collect_agent_config_files_until(dir, agent.trim() == "hermes", deadline, extra_roots);
     let total = all.len();
     let kept = all
         .into_iter()
@@ -2032,21 +2027,20 @@ fn prepare_phase2_bounded(
     let sources = sources.to_vec();
     let host_home = host_home.to_owned();
     let already_uploaded = already_uploaded.clone();
-    let spawned = std::thread::Builder::new()
-        .name("agent-config-prep".into())
-        .spawn(move || {
-            let out = prepare_phase2(
-                &sources,
-                &host_home,
-                &already_uploaded,
-                deadline,
-                &mut |message| thegn_core::msg::warn(message),
-            );
-            // The receiver is gone only after the budget expired.
-            if tx.send(out).is_err() {
-                tracing::debug!(target: "thegn::startup", "agent-config prep result dropped");
-            }
-        });
+    let spawned = thegn_core::thread_name::try_spawn_named("thegn-agentcfg", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        let out = prepare_phase2(
+            &sources,
+            &host_home,
+            &already_uploaded,
+            deadline,
+            &mut |message| thegn_core::msg::warn(message),
+        );
+        // The receiver is gone only after the budget expired.
+        if tx.send(out).is_err() {
+            tracing::debug!(target: "thegn::startup", "agent-config prep result dropped");
+        }
+    });
     if spawned.is_err() {
         return (Vec::new(), String::new(), true);
     }
@@ -2718,16 +2712,15 @@ async fn upload_account_homes(
             "-c".to_string(),
             account_discard_script(&upload.stage_root),
         ];
-        let reason = match tokio::time::timeout(cleanup_timeout, transport.run_exec(&discard_argv))
-            .await
-        {
-            Ok(Ok((0, _))) => reason,
-            Ok(Ok((code, output))) => {
-                format!("{reason}; stage cleanup exited {code}: {output}")
-            }
-            Ok(Err(error)) => format!("{reason}; stage cleanup failed: {error}"),
-            Err(_) => format!("{reason}; stage cleanup timed out"),
-        };
+        let reason =
+            match tokio::time::timeout(cleanup_timeout, transport.run_exec(&discard_argv)).await {
+                Ok(Ok((0, _))) => reason,
+                Ok(Ok((code, output))) => {
+                    format!("{reason}; stage cleanup exited {code}: {output}")
+                }
+                Ok(Err(error)) => format!("{reason}; stage cleanup failed: {error}"),
+                Err(_) => format!("{reason}; stage cleanup timed out"),
+            };
         tracing::warn!(target: "thegn::startup", provider = %upload.provider_id, account = %identity, reason = %reason, "account home publish failed or outcome unknown");
         publish_failures.push(account_failure_line(&upload.provider_id, identity, &reason));
     }
@@ -2884,13 +2877,8 @@ pub(crate) fn upload_agent_accounts(
     let mut written_by_upload = vec![0; uploads.len()];
     let transport = ProviderTransport { provider, id };
     let result = block_on_provider(|| async {
-        let publish_failures = upload_account_homes(
-            &transport,
-            &uploads,
-            &mut written_by_upload,
-            deadline,
-        )
-        .await;
+        let publish_failures =
+            upload_account_homes(&transport, &uploads, &mut written_by_upload, deadline).await;
         Ok::<Vec<String>, anyhow::Error>(publish_failures)
     });
     match result {
@@ -3967,7 +3955,12 @@ mod tests {
         // A dangling link must be tolerated (skipped, not a panic).
         std::os::unix::fs::symlink(store.join("gone"), root.join("dead.json")).unwrap();
 
-        let collected = collect_agent_config_files(&root);
+        // A target outside the allowed roots is never collected; the real
+        // store is `/nix/store`, so the fixture store is named as a root.
+        assert!(collect_agent_config_files(&root).is_empty());
+        let (collected, incomplete) =
+            collect_agent_config_files_until(&root, false, None, &[store.as_path()]);
+        assert!(!incomplete);
         let got: Vec<String> = collected.iter().map(|(_, rel, _)| rel.clone()).collect();
         assert!(
             got.contains(&"hooks/agentmemory-session-start.sh".to_string()),
@@ -4390,23 +4383,10 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
             std::fs::write(&path, vec![b'x'; 1000]).unwrap();
             walked.push((path, format!("f{i}"), false));
         }
-        let error = read_account_files(
-            walked.clone(),
-            false,
-            2500,
-            ACCOUNT_HOME_MAX_FILES,
-            None,
-        )
-        .unwrap_err();
+        let error = read_account_files(walked.clone(), false, 2500, ACCOUNT_HOME_MAX_FILES, None)
+            .unwrap_err();
         assert!(error.contains("upload cap"), "{error}");
-        let files = read_account_files(
-            walked,
-            false,
-            4000,
-            ACCOUNT_HOME_MAX_FILES,
-            None,
-        )
-        .unwrap();
+        let files = read_account_files(walked, false, 4000, ACCOUNT_HOME_MAX_FILES, None).unwrap();
         assert_eq!(files.len(), 4);
         assert_eq!(files.iter().map(|f| f.1.len()).sum::<usize>(), 4000);
     }
@@ -4467,8 +4447,8 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
             (big, "big".to_string(), false),
             (after, "after".to_string(), false),
         ];
-        let error = read_account_files(walked, false, 100, ACCOUNT_HOME_MAX_FILES, None)
-            .unwrap_err();
+        let error =
+            read_account_files(walked, false, 100, ACCOUNT_HOME_MAX_FILES, None).unwrap_err();
         assert!(error.contains("upload cap"), "{error}");
     }
 
@@ -4490,8 +4470,8 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
         let cap = compact.len() as u64 + (stripped.len() - compact.len()) as u64 / 2;
         assert!(cap >= compact.len() as u64 && cap < stripped.len() as u64);
         let walked = vec![(settings, "settings.json".to_string(), false)];
-        let error = read_account_files(walked, true, cap, ACCOUNT_HOME_MAX_FILES, None)
-            .unwrap_err();
+        let error =
+            read_account_files(walked, true, cap, ACCOUNT_HOME_MAX_FILES, None).unwrap_err();
         assert!(error.contains("upload cap"), "{error}");
     }
 
@@ -4514,14 +4494,8 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
                 )
             })
             .collect();
-        let error = read_account_files(
-            walked,
-            false,
-            ACCOUNT_HOME_MAX_BYTES,
-            limit,
-            None,
-        )
-        .unwrap_err();
+        let error =
+            read_account_files(walked, false, ACCOUNT_HOME_MAX_BYTES, limit, None).unwrap_err();
         assert!(error.contains("file upload cap"), "{error}");
     }
 
@@ -4655,11 +4629,7 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
             })
         }
 
-        fn write<'a>(
-            &'a self,
-            path: &'a str,
-            data: &'a [u8],
-        ) -> BoxFuture<'a, anyhow::Result<()>> {
+        fn write<'a>(&'a self, path: &'a str, data: &'a [u8]) -> BoxFuture<'a, anyhow::Result<()>> {
             Box::pin(async move {
                 let mut st = self.state.lock().unwrap();
                 st.archive_writes += 1;
@@ -4740,7 +4710,10 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
         assert_eq!(publishes.len(), 2);
         assert!(archives[0] < publishes[0], "prepare before publish (first)");
         assert!(publishes[0] < archives[1], "one account at a time");
-        assert!(archives[1] < publishes[1], "prepare before publish (second)");
+        assert!(
+            archives[1] < publishes[1],
+            "prepare before publish (second)"
+        );
     }
 
     #[test]
@@ -4780,7 +4753,10 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
             .iter()
             .position(|event| event.as_str() == "publish")
             .unwrap();
-        assert!(last_file < publish, "publish only after every member succeeds");
+        assert!(
+            last_file < publish,
+            "publish only after every member succeeds"
+        );
     }
 
     #[test]
@@ -4871,7 +4847,6 @@ env = {{ CLAUDE_CONFIG_DIR = "{personal}" }}
             st.cleanup_scripts
         );
     }
-
 
     #[test]
     fn account_file_vanished_only_ignores_not_found() {

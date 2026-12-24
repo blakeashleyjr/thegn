@@ -106,6 +106,15 @@ impl Drop for LayoutAdmissionGuard {
     }
 }
 
+/// Tell a stream's client its pairing is gone. A client that already hung up
+/// needs no answer.
+async fn refuse_revoked(tx: &tokio::sync::mpsc::Sender<Result<proto::Event, Status>>) {
+    let refusal = Status::permission_denied("pairing revoked or expired");
+    if tx.send(Err(refusal)).await.is_err() {
+        tracing::debug!("gRPC stream closed before its pairing refusal was sent");
+    }
+}
+
 async fn pairing_is_live(store: Arc<Mutex<dyn ControlStore + Send>>, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
@@ -717,11 +726,7 @@ impl Control for GrpcControl {
                         () = tx.closed() => break,
                         _ = expiry_check.tick() => {
                             if !pairing_is_live(store.clone(), &ctx).await {
-                                let _ = tx
-                                    .send(Err(Status::permission_denied(
-                                        "pairing revoked or expired",
-                                    )))
-                                    .await;
+                                refuse_revoked(&tx).await;
                                 break;
                             }
                         }
@@ -740,9 +745,13 @@ impl Control for GrpcControl {
             // out, or it keeps counting as attached (holding off the relay
             // lease) until the session next prints. An observer unregisters
             // its private subscription id (THE-3213).
-            let _ = api
+            if let Err(error) = api
                 .detach_attachment_as(&principal, &client_id, &r.session, attachment_id)
-                .await; // best-effort: nothing to report to a closed stream
+                .await
+            {
+                // Nothing to report to a closed stream.
+                tracing::debug!(%error, "gRPC attach detach failed");
+            }
             if let Some(admission) = admission.as_mut() {
                 admission.release().await;
             }
@@ -1215,22 +1224,14 @@ impl Control for GrpcControl {
                     _ = shutdown.cancelled() => return,
                     _ = expiry_check.tick() => {
                         if !pairing_is_live(store.clone(), &ctx).await {
-                            let _ = tx
-                                .send(Err(Status::permission_denied(
-                                    "pairing revoked or expired",
-                                )))
-                                .await;
+                            refuse_revoked(&tx).await;
                             return;
                         }
                     }
                     received = rx.recv() => match received {
                         Ok(frame) => {
                             if is_pairing_revocation(&frame, &ctx) {
-                                let _ = tx
-                                    .send(Err(Status::permission_denied(
-                                        "pairing revoked or expired",
-                                    )))
-                                    .await;
+                                refuse_revoked(&tx).await;
                                 return;
                             }
                             if filter.matches(&frame)

@@ -236,6 +236,7 @@ fn harness_home_rel(harness: &str) -> PathBuf {
 
 /// The most a credentials file may hold when it is read. The Lead can write
 /// its own home, so a probe never trusts the size of what it finds there.
+// mechanism: read bound on a file the Lead can write
 const MAX_CREDENTIALS_BYTES: u64 = 256 * 1024;
 
 /// Whether the Lead's agent has a login the sandboxed Lead can use. Blocking.
@@ -609,7 +610,10 @@ mod tests {
 
         let error = agent_login(&cfg).err().expect("assignment is refused");
 
-        assert!(error.to_string().contains("environment assignment"), "{error}");
+        assert!(
+            error.to_string().contains("environment assignment"),
+            "{error}"
+        );
     }
 
     fn tty() -> LoginEnv {
@@ -817,6 +821,9 @@ mod tests {
     const MCP_ONLY: &str = r#"{"mcpOAuth":{"x":{"accessToken":"t"}}}"#;
 
     fn open(path: &Path) -> thegn_core::fsperm::PrivateDir {
+        // The temporary directory's mode follows the caller's umask; the
+        // Lead's private home is owner-only.
+        thegn_core::fsperm::restrict_dir_to_owner(path).unwrap();
         thegn_core::fsperm::open_private_dir(path).unwrap()
     }
 

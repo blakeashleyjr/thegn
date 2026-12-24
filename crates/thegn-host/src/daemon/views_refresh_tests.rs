@@ -231,6 +231,7 @@ fn the_registry_marks_time_driven_and_user_level_topics() {
             "usage",
             "calendar",
             "containers",
+            "lead",
             "plugins"
         ]
     );
@@ -243,6 +244,7 @@ fn the_registry_marks_time_driven_and_user_level_topics() {
             "notifications",
             "calendar",
             "shares",
+            "lead",
             "plugins"
         ]
     );
@@ -673,7 +675,10 @@ async fn cold_glyph_reads_run_bounded_parallel() {
     let sleepy = Arc::new(SleepyGit::new());
     let queue = (0..200)
         .map(|n| {
-            (glyph_row(format!("/example/worktree-{n}"), "/example/repo".into(), n), 0)
+            (
+                glyph_row(format!("/example/worktree-{n}"), "/example/repo".into(), n),
+                0,
+            )
         })
         .collect();
     let started = std::time::Instant::now();
@@ -690,14 +695,21 @@ async fn cold_glyph_reads_run_bounded_parallel() {
 fn glyph_read_order_prioritizes_focused_workspace_then_sessions() {
     let rows = (0..12)
         .map(|n| {
-            let root = if n < 4 { "/example/focused" } else { "/example/repo" };
+            let root = if n < 4 {
+                "/example/focused"
+            } else {
+                "/example/repo"
+            };
             glyph_row(format!("/example/worktree-{n}"), root.into(), n)
         })
         .collect();
     let focused = ["/example/focused".to_string()].into_iter().collect();
     let sessions = (4..8).map(|n| format!("/example/worktree-{n}")).collect();
     let ordered = super::glyph_read_order(rows, &focused, &sessions);
-    let paths = ordered.iter().map(|row| row.worktree.as_str()).collect::<Vec<_>>();
+    let paths = ordered
+        .iter()
+        .map(|row| row.worktree.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(
         &paths[..4],
         [
@@ -731,7 +743,13 @@ async fn invalidated_claim_reads_with_the_current_generation_when_dequeued() {
     hub.poke(&TopicId::Panel(row.worktree.clone()));
     let sleepy = Arc::new(SleepyGit::new());
 
-    super::read_glyphs_in_background(hub.clone(), sleepy, vec![(row.clone(), hub.glyph_generation(&row.worktree))], 1).await;
+    super::read_glyphs_in_background(
+        hub.clone(),
+        sleepy,
+        vec![(row.clone(), hub.glyph_generation(&row.worktree))],
+        1,
+    )
+    .await;
 
     assert!(hub.glyph_facts(&row.worktree).is_some());
 }
@@ -766,7 +784,10 @@ async fn next_sidebar(
         let body = match frame {
             EventFrame::ViewSnapshot { topic, body, .. }
             | EventFrame::ViewDelta { topic, body, .. }
-                if TopicId::parse(&topic) == TopicId::Sidebar => body,
+                if TopicId::parse(&topic) == TopicId::Sidebar =>
+            {
+                body
+            }
             _ => continue,
         };
         return serde_json::from_str(&body).expect("a sidebar body");
@@ -795,7 +816,8 @@ async fn a_cold_sidebar_publishes_before_its_git_reads_finish() {
         })
         .collect::<Vec<_>>();
     for path in &paths {
-        db.put_worktree("tab", &repo, path, "main", None, None).unwrap();
+        db.put_worktree("tab", &repo, path, "main", None, None)
+            .unwrap();
     }
     let svc = super::DaemonService::new_in_process(InProcessSeed {
         config: Arc::new(Config::default()),
@@ -811,12 +833,18 @@ async fn a_cold_sidebar_publishes_before_its_git_reads_finish() {
     assert!(first.worktrees.iter().filter(|row| row.git_pending).count() > 100);
 
     let deadline = std::time::Instant::now() + Duration::from_millis(5500);
-    while paths.iter().any(|path| svc.views.glyph_facts(path).is_none())
+    while paths
+        .iter()
+        .any(|path| svc.views.glyph_facts(path).is_none())
         && std::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(paths.iter().all(|path| svc.views.glyph_facts(path).is_some()));
+    assert!(
+        paths
+            .iter()
+            .all(|path| svc.views.glyph_facts(path).is_some())
+    );
     loop {
         let later = next_sidebar(&mut sub).await;
         if later.worktrees.iter().all(|row| !row.git_pending) {

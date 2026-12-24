@@ -6,6 +6,10 @@ use thegn_core::{config::Config, db::Db, secret_scan, util};
 
 /// Start the best-effort writer for value-free credential audit rows.
 pub(crate) fn install_credential_audit_sink() {
+    debug_assert!(
+        crate::secret_seal::installed(),
+        "credential audit writer must start after the seal key source is installed"
+    );
     let (sender, receiver) = std::sync::mpsc::sync_channel(512);
     if !thegn_core::secret_audit::install_persistence_sink(sender) {
         return;
@@ -83,7 +87,11 @@ fn rows(cfg: &Config) -> Vec<CredentialRow> {
         rows.push(CredentialRow {
             name: format!("accounts[{}]", account.name),
             kind: format!("{} login", account.provider),
-            where_: account.dir.as_deref().unwrap_or("managed account home").to_string(),
+            where_: account
+                .dir
+                .as_deref()
+                .unwrap_or("managed account home")
+                .to_string(),
             used_by: format!("coding agent account {}", account.name),
             health: "unknown",
         });
@@ -186,9 +194,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 }
 
 fn terminal_safe(text: &str) -> String {
-    text.chars()
-        .flat_map(char::escape_debug)
-        .collect()
+    text.chars().flat_map(char::escape_debug).collect()
 }
 
 fn parse_since(value: Option<&str>) -> Result<i64> {
@@ -240,8 +246,7 @@ mod tests {
             row.name == "env.remote.provider.api_key_env" && row.health == "unknown"
         }));
         assert!(rows.iter().any(|row| {
-            row.name == "env.remote.provider.login_homes.claude"
-                && row.where_ == "/accounts/claude"
+            row.name == "env.remote.provider.login_homes.claude" && row.where_ == "/accounts/claude"
         }));
     }
 

@@ -321,11 +321,8 @@ fn open_unix_walk(root: &File, rel: &Path, same_mount: bool) -> io::Result<File>
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let flags = libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_NOCTTY
-            | libc::O_CLOEXEC;
+        let flags =
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
         let file = openat_unix(&dir, name, flags, 0)?;
         check_mount(&file)?;
         if !file.metadata()?.is_file() {
@@ -336,6 +333,16 @@ fn open_unix_walk(root: &File, rel: &Path, same_mount: bool) -> io::Result<File>
         }
         Ok(file)
     }
+}
+
+/// `O_PATH | O_NOFOLLOW` opens a final symlink itself instead of failing with
+/// `ELOOP`. Report the refusal every other link gets.
+#[cfg(target_os = "linux")]
+fn refuse_link_handle(handle: &File) -> io::Result<()> {
+    if handle.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    Ok(())
 }
 
 /// Open a Linux walk's final component through a verified `O_PATH` handle.
@@ -357,6 +364,7 @@ fn open_unix_walk_final_linux(
     {
         return Err(io::Error::from_raw_os_error(libc::EXDEV));
     }
+    refuse_link_handle(&path_handle)?;
     if !path_handle.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -578,15 +586,14 @@ fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<Fi
     let file = match openat2_path(root, rel, extra_resolve) {
         Ok(file) => file,
         Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => return walk(),
-        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
-            match probe_openat2() {
-                ProbeResult::Available => return Err(error),
-                ProbeResult::Unavailable => return walk(),
-                ProbeResult::Error(probe_error) => return Err(probe_error),
-            }
-        }
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => match probe_openat2() {
+            ProbeResult::Available => return Err(error),
+            ProbeResult::Unavailable => return walk(),
+            ProbeResult::Error(probe_error) => return Err(probe_error),
+        },
         Err(error) => return Err(error),
     };
+    refuse_link_handle(&file)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -869,9 +876,7 @@ impl DirBeneath {
             if let Err(error) = published {
                 let still_ours = self.stage_is_same_file(stage_name, &file).unwrap_or(false);
                 drop(file);
-                if still_ours
-                    && let Err(cleanup) = self.remove(stage_name)
-                {
+                if still_ours && let Err(cleanup) = self.remove(stage_name) {
                     tracing::debug!(
                         %cleanup,
                         "job shim staging file left behind after a failed install"
