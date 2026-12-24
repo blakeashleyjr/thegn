@@ -302,12 +302,13 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
   run may still have started something; a `pipeline.start` at `propose` is
   not a spawn: it starts nothing, but approving the proposal records its start
   as a `pipeline.start` spawn of the proposal's rule. The other actions open a
-  session at any autonomy, so they count at `propose` too), plus each stage the executor advances an automation lane
-  to. Several rules firing on one event share the budget: each takes a slot
-  in turn, and the ones past the limit are skipped. Audit pruning never drops
-  a spawn inside the 24 h window.
-- A new lane needs both a free lane slot and a spawn; the next stage of an
-  existing lane, a session and a Lead wake need only a spawn.
+  session at any autonomy, so they count at `propose` too). Several
+  rules firing on one event share the budget: each takes a slot in turn, and
+  the ones past the limit are skipped. Audit pruning never drops a spawn inside
+  the 24 h window.
+- A new lane needs both a free lane slot and a spawn; a session and a Lead wake
+  need only a spawn. The next stage the executor opens for an existing lane
+  needs neither, so a lane is one spawn however many stages it runs.
 - `0` in either key means automation may spawn nothing.
 - Budgets are checked when a rule fires, again just before the action runs,
   and before every executor advance or land. A refused run is audited as skipped (`budget`) and the first refusal

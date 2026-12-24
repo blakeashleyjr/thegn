@@ -357,12 +357,14 @@ impl AutomationStore for Db {
             |row| row.get(0),
         )?;
         // automation_runs.started_at is unix seconds (see `now()` callers and
-        // the six-hour IN_FLIGHT_WINDOW_SECS); agent_dispatches is ms. Runs
+        // the six-hour IN_FLIGHT_WINDOW_SECS). Runs
         // still in flight (`started`) count as well as succeeded ones, so
         // several rules on one event (or concurrent events) cannot each see
         // the same free slot and together spawn past the limit. `failed` and
         // `timed_out` runs count too: a spawning action that timed out (or
-        // failed after its side effect) may still have started a session.
+        // failed after its side effect) may still have started a session. A
+        // stage the executor advanced a lane to (a parented dispatch row) is
+        // not a spawn: the lane's own start already is one (THE-4063).
         let runs: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM automation_runs \
@@ -374,13 +376,6 @@ impl AutomationStore for Db {
             params![since_secs],
             |row| row.get(0),
         )?;
-        let advanced: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_dispatches \
-             WHERE automation_rule IS NOT NULL AND parent_id IS NOT NULL \
-               AND dispatched_at_ms >= ?1",
-            params![now_ms.saturating_sub(DAY_MS)],
-            |row| row.get(0),
-        )?;
         let clamp = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
         Ok(crate::automation_budget::BudgetUsage {
             active_lanes: clamp(
@@ -389,7 +384,7 @@ impl AutomationStore for Db {
                     .saturating_add(autopilot),
             ),
             all_lanes: clamp(all),
-            spawns_24h: clamp(runs.saturating_add(advanced)),
+            spawns_24h: clamp(runs),
         })
     }
 
@@ -806,7 +801,6 @@ const SPAWN_CAPS: [&str; 4] = [
 /// (`is_terminal`). Pinned against `is_terminal` by a test.
 pub(crate) const AUTOPILOT_TERMINAL_STATES: [&str; 3] = ["needs_human", "done", "stopped"];
 
-const DAY_MS: i64 = 86_400_000;
 const DAY_SECS: i64 = 86_400;
 
 fn sql_list(items: &[&str]) -> String {
@@ -1124,15 +1118,6 @@ mod tests {
             )
             .unwrap();
         budget_dispatch(&db, "THE-4", "done", Some("r"), Some(root), now_ms - 2_000);
-        // An advance older than 24 h is out of the window.
-        budget_dispatch(
-            &db,
-            "THE-5",
-            "failed",
-            Some("r"),
-            Some(root),
-            now_ms - 86_400_001,
-        );
         // Runs: succeeded, failed and timed-out spawns in the window count
         // (a failed or timed-out spawn may still have started a session);
         // propose, other caps and old runs do not.
@@ -1178,9 +1163,45 @@ mod tests {
         let usage = db.automation_budget_usage(now_ms).unwrap();
         assert_eq!(usage.active_lanes, 2, "THE-1 and THE-2");
         assert_eq!(usage.all_lanes, 3, "THE-1, THE-2 and the manual THE-3");
-        // 6 counted runs + 2 parent-linked advances inside 24 h.
+        // The two parent-linked advances inside 24 h are not spawns.
         assert_eq!(counted, 6);
-        assert_eq!(usage.spawns_24h, 8);
+        assert_eq!(usage.spawns_24h, 6);
+    }
+
+    /// One lane draws one spawn, however many later stages it runs.
+    #[test]
+    fn budget_usage_does_not_count_stage_advances_as_spawns() {
+        use crate::automation_budget::{Budgets, SpawnKind, check};
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let mut start = run("r", "lane-start", now - 120);
+        start.action_cap = "pipeline.start".into();
+        start.autonomy = Some("review".into());
+        let id = db.start_automation_run(&start).unwrap();
+        db.finish_automation_run(id, "succeeded", None, None, now - 110)
+            .unwrap();
+        let at = now_ms - 1_000;
+        let coder = budget_dispatch(&db, "THE-1", "done", Some("r"), None, at);
+        let review = budget_dispatch(&db, "THE-1", "done", Some("r"), Some(coder), at);
+        budget_dispatch(&db, "THE-1", "running", Some("r"), Some(review), at);
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 1);
+        assert_eq!(usage.spawns_24h, 1, "only the lane's start");
+        // With the day's spawns used up the lane still advances, while a new
+        // lane is refused naming the key.
+        let one_a_day = Budgets {
+            max_concurrent_lanes: 2,
+            max_spawns_per_day: 1,
+        };
+        assert_eq!(check(&one_a_day, &usage, SpawnKind::NextStage), Ok(()));
+        let refusal = check(&one_a_day, &usage, SpawnKind::NewLane)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("[automations] max_spawns_per_day"),
+            "{refusal}"
+        );
     }
 
     #[test]

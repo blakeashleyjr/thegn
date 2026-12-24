@@ -186,11 +186,23 @@ SHALL serialize the budget check and consumption so at most one distinct
 approval can consume that slot. The owning proposal/approval contract remains
 the authority for approval identity and policy.
 
+An executor advance of an existing lane to its next stage MUST NOT consume a
+daily spawn and MUST NOT be refused because the daily spawns are used up. A
+limit of `0` SHALL refuse every spawn, including an advance. A limit refusal
+SHALL name the configuration key that caused it.
+
 #### Scenario: Distinct approvals compete for one spawn slot
 
 - **WHEN** distinct valid approvals are processed with one spawn slot
   remaining
 - **THEN** at most one approval consumes the slot
+
+#### Scenario: Later stages draw no spawn
+
+- **WHEN** a lane started by automation advances to its next stages after the
+  daily spawns are used up
+- **THEN** each advance is admitted, the lane counts as one spawn, and a new
+  lane is refused naming `[automations] max_spawns_per_day`
 
 ### Requirement: Session and scheduled facts use the ordinary event path
 

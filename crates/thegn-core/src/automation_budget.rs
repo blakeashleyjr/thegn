@@ -26,7 +26,8 @@ pub struct BudgetUsage {
     /// sessions for one issue count separately; rows without a session are not
     /// part of the live roster. Display only: admission budgets `active_lanes`.
     pub all_lanes: u32,
-    /// Automation spawns in the last 24 h.
+    /// Automation spawns in the last 24 h. A stage advance of an existing lane
+    /// is not one: its lane already drew a spawn when it started (THE-4063).
     pub spawns_24h: u32,
 }
 
@@ -36,7 +37,8 @@ pub enum SpawnKind {
     /// A new lane (`pipeline.start` at review or merge, an autopilot pickup
     /// or `autopilot.run`).
     NewLane,
-    /// The executor advancing an existing lane to its next stage.
+    /// The executor advancing an existing lane to its next stage. Draws no
+    /// daily spawn.
     NextStage,
     /// A session (`sessions.open`, `lead.wake`, a Lead's manual open).
     Session,
@@ -89,10 +91,11 @@ impl Budgets {
 
 /// Whether one more spawn of `kind` fits the budgets.
 ///
-/// Every kind draws on the rolling 24 h spawn budget; only a `NewLane` also
-/// needs a free concurrent-lane slot (an advancing lane already holds its
-/// slot). A `0` in either limit means automation may spawn nothing, so it
-/// refuses every kind.
+/// A `NewLane` needs a free concurrent-lane slot and a daily spawn; a
+/// `Session` needs only a daily spawn. A `NextStage` needs neither: its lane
+/// was admitted when it started, so later stages never exhaust the day's
+/// spawns (THE-4063). A `0` in either limit means automation may spawn
+/// nothing, so it refuses every kind.
 pub fn check(b: &Budgets, u: &BudgetUsage, kind: SpawnKind) -> Result<(), BudgetRefusal> {
     let lane_slot_needed = kind == SpawnKind::NewLane || b.max_concurrent_lanes == 0;
     if lane_slot_needed && u.active_lanes >= b.max_concurrent_lanes {
@@ -101,7 +104,8 @@ pub fn check(b: &Budgets, u: &BudgetUsage, kind: SpawnKind) -> Result<(), Budget
             active: u.active_lanes,
         });
     }
-    if u.spawns_24h >= b.max_spawns_per_day {
+    let spawn_needed = kind != SpawnKind::NextStage || b.max_spawns_per_day == 0;
+    if spawn_needed && u.spawns_24h >= b.max_spawns_per_day {
         return Err(BudgetRefusal::SpawnsPerDay {
             limit: b.max_spawns_per_day,
             used: u.spawns_24h,
@@ -175,13 +179,13 @@ mod tests {
             (budgets(2, 12), usage(3, 3), NewLane, lanes(2, 3)),
             (budgets(2, 12), usage(2, 3), NextStage, Ok(())),
             (budgets(2, 12), usage(2, 3), Session, Ok(())),
-            // Spawn limit reached: every kind is refused.
+            // Spawn limit reached: only an existing lane's next stage fits.
             (budgets(2, 12), usage(0, 12), NewLane, spawns(12, 12)),
-            (budgets(2, 12), usage(0, 12), NextStage, spawns(12, 12)),
+            (budgets(2, 12), usage(1, 13), NextStage, Ok(())),
             (budgets(2, 12), usage(0, 13), Session, spawns(12, 13)),
             // Both reached: the lane limit is reported first for a new lane.
             (budgets(2, 12), usage(2, 12), NewLane, lanes(2, 2)),
-            (budgets(2, 12), usage(2, 12), NextStage, spawns(12, 12)),
+            (budgets(2, 12), usage(2, 12), NextStage, Ok(())),
             // A zero in either limit refuses every kind.
             (budgets(0, 12), usage(0, 0), NewLane, lanes(0, 0)),
             (budgets(0, 12), usage(0, 0), NextStage, lanes(0, 0)),
