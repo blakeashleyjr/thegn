@@ -1148,7 +1148,28 @@ ratchets-all: ratchets
     cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
     cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
 
-lint: ratchets perf-selftest check-wasm-test check-android-test
+# No-compile tier (THE-4257): source ratchets, OpenSpec, formatting, lockfile
+# freshness. `delivery-check` is deliberately absent (calendar-dependent, see the
+# note on `ratchets`). `treefmt --ci` formats in place before failing, untracked
+# files included.
+gate-0: ratchets openspec-validate
+    treefmt --ci
+    cargo metadata --locked --format-version 1 >/dev/null
+
+# Fast tier (THE-4257): gate-0, ONE --all-targets clippy, ONE workspace nextest
+# narrowed to the crates changed since `base` and their reverse dependencies
+# (plus ratchet and contract tests). Any change outside crates/<member>/ runs all
+# tests. Keeps --workspace so feature resolution matches `just test`.
+gate-fast base="origin/main": gate-0
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Assigned first: a failure inside `-E "$(...)"` would not abort.
+    filter="$(python3 -B scripts/gate_changed_crates.py "{{base}}")"
+    echo "gate-fast: test filter: $filter" >&2
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo nextest run --workspace --locked -E "$filter"
+
+lint:ratchets perf-selftest check-wasm-test check-android-test
     @for t in treefmt shellcheck yamllint taplo; do command -v "$t" >/dev/null 2>&1 || { echo "lint: '$t' not found — run inside 'nix develop' (or 'direnv allow'); 'just doctor' for details"; exit 1; }; done
     # Formatting gate (treefmt, fail-on-change) — FIRST so drift fails fast before
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue
@@ -1230,6 +1251,10 @@ changelog-lint:
 test-changelog-lint:
     python3 -B test/changelog_lint.py --selftest
 
+# THE-4257: hermetic fixtures for the gate-fast changed-crate filter.
+test-gate-changed-crates:
+    python3 -B scripts/gate_changed_crates.py --self-test
+
 # THE-3233: keep the GUI aggregate gate's recipe coverage hermetic.
 test-gui-gates:
     python3 -B -m unittest discover -s test/gui -p 'test_gui_gates.py'
@@ -1246,7 +1271,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell
