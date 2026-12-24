@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "lib": ["es2022", "dom"],
+    "skipLibCheck": false
+  },
+  "include": ["../../target/api-client-ts/**/*.ts"]
+}

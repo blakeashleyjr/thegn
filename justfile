@@ -672,6 +672,19 @@ openspec-setup:
 openspec-validate:
     OPENSPEC_TELEMETRY=0 DO_NOT_TRACK=1 openspec validate --all --strict
 
+# Network-backed nightly/dispatch validation of the published control API client.
+api-client-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=target/api-client-ts
+    rm -rf "$out"
+    mkdir -p "$out"
+    nix shell --inputs-from . nixpkgs#check-jsonschema nixpkgs#openapi-generator-cli nixpkgs#typescript -c bash -c '\
+      check-jsonschema --schemafile docs/api/control/oas-3.1.schema.json docs/api/control/openapi.json && \
+      openapi-generator-cli generate -i docs/api/control/openapi.json -g typescript-fetch -o "'"$out"'" \
+        --additional-properties=supportsES6=true,typescriptThreePlus=true && \
+      tsc -p scripts/api-client/tsconfig.json'
+
 # Offline delivery truth: schema + every active OpenSpec directory + lifecycle,
 # Linear/project ownership, stale archive links, live-count prose, and the public
 # plugin/control contract projections. The fixture pass deliberately removes
