@@ -94,6 +94,10 @@ pub struct HaltReply {
     pub paused: bool,
     /// Session ids killed, sorted.
     pub killed: Vec<String>,
+    /// Session ids that could not be killed and may still run, sorted. Omitted
+    /// when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kill_failed: Vec<String>,
     /// In-flight executor validations cancelled.
     pub validations_cancelled: usize,
     /// Sessions skipped because of `keep_sessions`.

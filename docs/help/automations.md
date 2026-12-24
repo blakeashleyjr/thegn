@@ -346,9 +346,11 @@ it ends at its own timeout, and every spawn it asks for while paused is refused.
 The exit code says what happened:
 
 - `0`: the daemon confirmed the switch, including the session kills asked for;
-- `2`: the flag is set, but the daemon was down or did not confirm, or sessions
+- `3`: the flag is set, but the daemon was down or did not confirm, or sessions
   may still be running; run it again;
-- `1`: the flag is not set.
+- `1`: the flag is not set, so automations are not paused.
+
+A usage error (a mistyped flag) exits `2` and changes nothing.
 
 `--json` prints one object:
 
@@ -358,7 +360,9 @@ The exit code says what happened:
 
 `failure` and `error` are present only when `halted` is false.
 `failure` is `connection_failed`, `daemon_response`, `outcome_unknown`,
-`roster_unreadable` or `flag_write_failed`.
+`kill_failed`, `roster_unreadable` or `flag_write_failed`.
+`kill_failed` means at least one session could not be killed; `error` names the
+sessions that may still be running.
 `killed` lists the sessions the daemon reported killed.
 
 `thegn automations resume` (or `thegn lead resume`) clears the flag.
@@ -372,8 +376,6 @@ pending approvals and live automation lanes. Lead status comes from the daemon
 view topic; unfinished headless turns are shown as working for the configured
 automation action timeout plus 60 seconds. The other automation sections
 continue to answer with the daemon down.
-The `thegn lead` operator commands are available on the dev channel; stable
-installs refuse them with guidance to use a dev build.
 
 ## `[autopilot]` rule
 

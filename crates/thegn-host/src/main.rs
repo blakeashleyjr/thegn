@@ -468,7 +468,7 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::automations::Action,
     },
-    /// The Lead kill switch: pause (and halt), resume, or show status.
+    /// The automations kill switch (pause, resume), and the Lead's status.
     Lead {
         #[command(subcommand)]
         action: cmd::lead::Action,
@@ -1661,6 +1661,8 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             let code = if error.downcast_ref::<cmd::NotFound>().is_some() {
                 cmd::EXIT_NOT_FOUND
+            } else if error.downcast_ref::<cmd::KillSwitchIncomplete>().is_some() {
+                cmd::EXIT_KILL_SWITCH_INCOMPLETE
             } else if error.downcast_ref::<cmd::Retryable>().is_some() {
                 cmd::EXIT_RETRYABLE
             } else {

@@ -701,6 +701,10 @@ not retryable. A script that retries on `2` should first confirm the command
 parsed (e.g. it is not a usage error printed to stderr) before treating the
 exit as transient.
 
+`automations pause` and `lead pause` give `3` their own meaning: the pause flag
+is set, but the halt is incomplete or unconfirmed (see the automations help
+page).
+
 ## Remote control (`open`)
 
 `thegn open <repo>` resolves its argument (a path anywhere inside the repo,

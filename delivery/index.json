@@ -4881,7 +4881,7 @@
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "One automations kill switch behind lead pause and automations pause, with exit codes 0/2/1 and --json; central verification open."
+      "summary": "One automations kill switch behind lead pause and automations pause, with exit codes 0/3/1 and --json; central verification open."
     },
     {
       "change": "update-available-notice",

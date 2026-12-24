@@ -126,25 +126,7 @@ struct RuleRow {
     recent_outcome: Option<String>,
 }
 
-/// The kill-switch request an `automations` verb stands for (`None` for other
-/// verbs).
-pub(crate) fn pause_args(action: &Action) -> Option<super::lead::PauseArgs> {
-    match *action {
-        Action::Pause {
-            kill_sessions,
-            json,
-        } => Some(super::lead::PauseArgs {
-            kill_sessions,
-            json,
-        }),
-        _ => None,
-    }
-}
-
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
-    if let Some(args) = pause_args(&action) {
-        return super::lead::pause(args);
-    }
     match action {
         Action::List { json } => list(cfg, json),
         Action::Test {
@@ -157,7 +139,13 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::Add { file, json_rule } => add(file, json_rule),
         Action::Rm { rule } => rm(&rule),
         Action::Runs { rule, limit, json } => runs(rule, limit, json),
-        Action::Pause { .. } => unreachable!("handled by pause_args"),
+        Action::Pause {
+            kill_sessions,
+            json,
+        } => super::lead::pause(super::lead::PauseArgs {
+            kill_sessions,
+            json,
+        }),
         Action::Resume => super::lead::resume(),
     }
 }
@@ -698,12 +686,23 @@ mod tests {
             #[command(subcommand)]
             action: crate::cmd::lead::Action,
         }
-        let auto = |args: &[&str]| {
-            pause_args(&Auto::try_parse_from(args).unwrap().action).expect("automations pause")
+        use crate::cmd::lead::PauseArgs;
+        let auto = |args: &[&str]| match Auto::try_parse_from(args).unwrap().action {
+            Action::Pause {
+                kill_sessions,
+                json,
+            } => PauseArgs {
+                kill_sessions,
+                json,
+            },
+            _ => panic!("expected automations pause"),
         };
-        let lead = |args: &[&str]| {
-            crate::cmd::lead::pause_args(&Lead::try_parse_from(args).unwrap().action)
-                .expect("lead pause")
+        let lead = |args: &[&str]| match Lead::try_parse_from(args).unwrap().action {
+            crate::cmd::lead::Action::Pause {
+                keep_sessions,
+                json,
+            } => PauseArgs::from_lead(keep_sessions, json),
+            _ => panic!("expected lead pause"),
         };
         assert_eq!(
             lead(&["x", "pause"]),
