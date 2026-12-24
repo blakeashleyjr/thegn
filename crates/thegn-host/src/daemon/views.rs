@@ -2544,8 +2544,6 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
                 .and_then(|observation| observation.display_branch(&row.branch))
                 .unwrap_or("")
                 .to_owned(),
-            position: row.position,
-            created_at: row.created_at,
             location: row.location.clone(),
             env_name: row.env_name.clone(),
             // The sidebar displays what the last launch actually entered,

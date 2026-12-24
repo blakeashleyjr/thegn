@@ -827,6 +827,8 @@ async fn a_cold_sidebar_publishes_before_its_git_reads_finish() {
     let first = next_sidebar(&mut sub).await;
     assert!(started.elapsed() < Duration::from_millis(1000));
     assert!(first.worktrees.iter().filter(|row| row.git_pending).count() > 100);
+    assert_eq!(first.workspaces.len(), 1, "one repo, one table entry");
+    assert!(first.worktrees.iter().all(|row| row.workspace == Some(0)));
 
     let deadline = std::time::Instant::now() + Duration::from_millis(5500);
     while paths.iter().any(|path| svc.views.glyph_facts(path).is_none())

@@ -26,15 +26,17 @@ parallel background reads and clear `git_pending` in a later frame.
 ### Requirement: The sidebar body stays compact and readable by older clients
 
 The sidebar body SHALL carry each workspace's display name and kind once, in a
-`workspaces` table that rows reference by index, and SHALL omit row fields that
-hold their default value. Every row SHALL still carry its id, path, tab name,
-repository root and workspace slug, so a client that predates the table can
-build the full tree.
+`workspaces` table that rows reference by index. Every row SHALL carry its id,
+path, tab name, repository root and workspace slug, so a client that predates
+the table can build the full tree, and SHALL omit any other field that holds its
+default value. Rows SHALL be sent in manual order within each repository, and
+SHALL NOT carry a separate position or creation time.
 
 #### Scenario: A large fleet fits one frame
 
 - **WHEN** the daemon builds the sidebar for 2500 worktrees across ten
-  workspaces with typical managed paths and Git, PR and CI facts
+  workspaces with typical managed paths, an observed sandbox backend on every
+  row, and Git, PR and CI facts
 - **THEN** the body fits one wire frame with every row and is not truncated
 
 #### Scenario: A body from an older daemon keeps its labels

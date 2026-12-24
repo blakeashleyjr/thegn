@@ -722,8 +722,9 @@ pub struct SidebarPrView {
     pub state: String,
 }
 
-/// One workspace named by at least one sidebar row, sent once instead of
-/// repeating its labels on every row.
+/// One workspace that sidebar rows index into, sent once instead of repeating
+/// its labels on every row. A truncated body can keep entries whose rows were
+/// all cut.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SidebarWorkspaceView {
@@ -767,9 +768,6 @@ pub struct SidebarWorktreeView {
     pub repo_root: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub branch: String,
-    /// Persistent sibling order from the worktree registry.
-    pub position: i64,
-    pub created_at: i64,
     /// Remote-location descriptor; empty for a local worktree.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub location: String,
@@ -2570,8 +2568,6 @@ mod tests {
                 "tab_name":"app/fix/sidebar",
                 "repo_root":"/repos/app",
                 "branch":"fix/sidebar",
-                "position":7,
-                "created_at":1700000000,
                 "location":"ssh://builder/app",
                 "env_name":"dev",
                 "sandbox_backend":"container",
@@ -2626,8 +2622,6 @@ mod tests {
                     tab_name: "app/fix/sidebar".into(),
                     repo_root: "/repos/app".into(),
                     branch: "fix/sidebar".into(),
-                    position: 7,
-                    created_at: 1700000000,
                     location: "ssh://builder/app".into(),
                     env_name: Some("dev".into()),
                     sandbox_backend: Some("container".into()),
@@ -2956,7 +2950,8 @@ mod tests {
         )
     }
 
-    /// Shaped like the daemon's rows: labels live in the workspace table.
+    /// Shaped like the daemon's rows: labels live in the workspace table, and
+    /// every launched worktree has an observed backend, plain `host` included.
     fn fleet_sidebar_row(i: usize) -> SidebarWorktreeView {
         SidebarWorktreeView {
             id: format!("wt_{i:016x}"),
@@ -2966,8 +2961,7 @@ mod tests {
             tab_name: format!("repo-{:02}/{}", i % 10, fleet_branch(i)),
             repo_root: fleet_repo_root(i),
             branch: fleet_branch(i),
-            position: i as i64,
-            created_at: 1_766_000_000 + i as i64,
+            sandbox_backend: Some("host".into()),
             dirty: 3,
             ahead: 2,
             behind: 1,
@@ -3137,8 +3131,6 @@ mod tests {
                 "workspace_slug": "r",
                 "tab_name": "r/w",
                 "repo_root": "/r",
-                "position": 0,
-                "created_at": 0,
             })
         );
         assert_eq!(
@@ -3152,6 +3144,7 @@ mod tests {
         let older: SidebarView = serde_json::from_str(
             r#"{"worktrees":[{"id":"wt_1","path":"/r/w","workspace_slug":"app",
                 "workspace_name":"Application","workspace_kind":"repo","repo_root":"/r",
+                "position":3,"created_at":1700000000,
                 "location":"","env_name":null,"env_degraded":false,"dirty":0,"pr":null}],
                 "folders":[],"templates":[],"truncated":false}"#,
         )
