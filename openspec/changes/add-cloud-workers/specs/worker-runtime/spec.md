@@ -10,7 +10,9 @@ Create intents observed while a create call is in flight SHALL remain eligible
 for later inventory reconciliation, and a complete inventory snapshot SHALL
 not fail an intent created after its snapshot began. Cancellation intent SHALL
 survive provider errors and daemon restart until cancellation succeeds or
-inventory confirms the remote is absent.
+inventory confirms the remote is absent. Startup recovery SHALL NOT delay the
+daemon from accepting control traffic, and its wait on the provider SHALL be
+bounded.
 
 #### Scenario: A create overlaps a complete inventory snapshot
 
@@ -29,6 +31,19 @@ inventory confirms the remote is absent.
 
 - **WHEN** cancellation fails transiently after the worker reference is known
 - **THEN** pending cancellation remains durable and is retried after restart
+
+#### Scenario: A provider is slow while the daemon starts
+
+- **WHEN** the provider's inventory does not answer during startup recovery
+- **THEN** the daemon accepts control traffic while recovery runs in the
+  background
+- **AND** `workers.*` verbs that act on that environment answer `unavailable`
+  until its recovery pass ends, while list, status and transcript keep
+  answering from the ledger and name the recovering envs in a `recovering`
+  field
+- **AND** the daemon's idle exit does not fire while a recovery pass runs
+- **AND** when the bound expires, recorded workers are driven without the
+  inventory and unresolved intents stay recoverable
 
 ### Requirement: Event projection and approval state survive replay and retention
 
@@ -210,10 +225,15 @@ follow-up message through stdin. It SHALL stream the JSONL bytes to a new durabl
 per-turn output file, preserving partial output when the CLI fails. Approval or
 user-input requests, interruption, malformed output, and other failed invocations SHALL be returned
 as outcomes without retrying the invocation or creating another task.
-The transport SHALL classify interruption only from an observed process SIGINT.
+The transport SHALL classify interruption only from an observed process SIGINT. Each invocation SHALL be bounded by a deadline after which its process group is terminated and a timeout outcome is returned, and stdout SHALL be drained to EOF even after the output file stops accepting writes.
 Codex 0.175 may end an interrupted Cloud turn with exit status 1 and no terminal
 JSONL event, which is indistinguishable from a generic failure with the same
 output; recognizing that Cloud-reported interruption remains blocked upstream.
+
+#### Scenario: A Codex Cloud follow-up hangs
+
+- **WHEN** the CLI runs past the deadline
+- **THEN** the transport terminates its process group, preserves streamed bytes, and reports a timeout
 
 #### Scenario: A Codex Cloud follow-up succeeds
 

@@ -40,8 +40,8 @@ pub use atlas::{
     MAX_UPLOAD_STRIPS, RowSet,
 };
 pub use gpu::{
-    AcquireFailure, GfxError, Gpu, GpuOptions, OFFSCREEN_FORMAT, OffscreenTarget, RenderTarget,
-    SoftwarePolicy, SurfaceFrame, SurfaceTarget, create_surface,
+    AcquireFailure, GfxError, Gpu, GpuHealth, GpuOptions, OFFSCREEN_FORMAT, OffscreenTarget,
+    RenderTarget, SoftwarePolicy, SurfaceFrame, SurfaceTarget, create_surface,
 };
 pub use grid::{
     Cell, CellExtra, CellRange, CellWidth, CursorShape, GridCursor, GridRenderer, GridSource,
