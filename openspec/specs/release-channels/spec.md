@@ -80,6 +80,20 @@ the `dev` channel the clamp MUST be a no-op.
   were disabled; obsolete `[llm_proxy]` and `[observe]` tables are ignored by
   the config loader
 
+#### Scenario: The Lead footer explains the stable clamp
+
+- **WHEN** the stable channel clamps a configured `[lead]` off
+- **THEN** the right panel's pinned Lead footer reads "off on stable" with the
+  chord that opens the Lead setup where it fits, and shows no lanes, spawns or
+  approvals
+
+#### Scenario: The clamp warning is logged once per config generation
+
+- **WHEN** one process reports the clamp repeatedly for the same config
+  generation
+- **THEN** the diagnostics log carries one warning naming the disabled features
+- **AND** a config that clamps nothing logs no warning
+
 #### Scenario: Explicit Lead preview remains available on stable
 
 - **WHEN** a stable binary loads `[lead] preview = true`
@@ -120,7 +134,15 @@ the `dev` channel the clamp MUST be a no-op.
 `thegn doctor` SHALL report the resolved channel and, for every gated feature,
 whether the current channel allows it — in both the human-readable output and
 the `--json` output. This is the authoritative answer to "why is this feature
-disabled?".
+disabled?". Where the channel gates a configured `[lead]`, the Lead readiness
+check SHALL also name the config layer that set `lead.preview`, or say that no
+layer set it.
+
+#### Scenario: doctor names the layer behind the Lead preview
+
+- **WHEN** the user runs `thegn doctor` on stable with `preview = true` set in
+  the selected profile
+- **THEN** the Lead channel check passes and names the profile layer
 
 #### Scenario: doctor reports channel availability
 

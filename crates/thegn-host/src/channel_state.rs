@@ -13,7 +13,7 @@
 //! 2. the compiled-in default: the `dev` Cargo feature ⇒ [`Channel::Dev`],
 //!    otherwise [`Channel::Stable`].
 
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use thegn_core::channel::{Channel, Feature};
 use thegn_core::config::EnvSource;
@@ -24,6 +24,8 @@ static CHANNEL: AtomicU8 = AtomicU8::new(0);
 // lifetime of this process because later config refreshes must not erase the
 // explanation for the config generation already in use.
 static CLAMPED: AtomicU32 = AtomicU32::new(0);
+// The config generation whose clamp was last logged; `u64::MAX` = none yet.
+static WARNED_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
 
 // `u32` since WS00-P1-01: the sixteen features no longer fit a `u8`.
 const fn feature_bit(feature: Feature) -> u32 {
@@ -79,6 +81,41 @@ pub fn clamp_and_record(cfg: &mut thegn_core::config::Config, channel: Channel) 
     let features = cfg.clamp_to_channel(channel);
     record_clamped(&features);
     features
+}
+
+/// Log the clamp WARN, at most once per admitted config generation (a process
+/// without admission counts as one generation). Returns whether it logged.
+pub fn warn_clamped_once(channel: Channel, clamped: &[Feature]) -> bool {
+    let generation =
+        crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
+    warn_clamped_into(&WARNED_GENERATION, generation, channel, clamped)
+}
+
+fn warn_clamped_into(
+    warned: &AtomicU64,
+    generation: u64,
+    channel: Channel,
+    clamped: &[Feature],
+) -> bool {
+    if clamped.is_empty() || warned.swap(generation, Ordering::Relaxed) == generation {
+        return false;
+    }
+    let feats = feature_list(clamped);
+    tracing::warn!(
+        target: "thegn::startup",
+        channel = channel.as_str(),
+        clamped = %feats,
+        "release channel disabled configured experimental features ({feats}); set THEGN_CHANNEL=dev to enable"
+    );
+    true
+}
+
+fn feature_list(features: &[Feature]) -> String {
+    features
+        .iter()
+        .map(|f| f.id())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Return a runtime copy with the release-channel restrictions applied.
@@ -153,19 +190,10 @@ pub fn apply_startup_channel(cfg: &mut thegn_core::config::Config) -> Option<Str
     if clamped.is_empty() {
         return None;
     }
-    let feats = clamped
-        .iter()
-        .map(|f| f.id())
-        .collect::<Vec<_>>()
-        .join(", ");
-    tracing::warn!(
-        target: "thegn::startup",
-        channel = channel.as_str(),
-        clamped = %feats,
-        "release channel disabled configured experimental features ({feats}); set THEGN_CHANNEL=dev to enable"
-    );
+    warn_clamped_once(channel, &clamped);
     Some(format!(
-        "stable channel: disabled {feats} (set THEGN_CHANNEL=dev to enable)"
+        "stable channel: disabled {} (set THEGN_CHANNEL=dev to enable)",
+        feature_list(&clamped)
     ))
 }
 
@@ -260,6 +288,46 @@ mod tests {
         assert!(!allows(Feature::Lead));
         for feature in [Feature::Remote, Feature::Providers, Feature::Placement] {
             assert!(allows(feature), "{feature}");
+        }
+    }
+
+    #[test]
+    fn clamp_warn_fires_once_per_generation() {
+        let warned = AtomicU64::new(u64::MAX);
+        let logged = [3, 3, 3, 4, 4].map(|generation| {
+            warn_clamped_into(&warned, generation, Channel::Stable, &[Feature::Lead])
+        });
+        assert_eq!(logged, [true, false, false, true, false]);
+    }
+
+    #[test]
+    fn preview_lead_clamps_nothing_so_no_warn() {
+        let mut cfg: thegn_core::config::Config =
+            toml::from_str("[lead]\npreview = true\n").unwrap();
+        let clamped = clamp_and_record(&mut cfg, Channel::Stable);
+        assert!(clamped.is_empty());
+        assert!(cfg.lead.is_some());
+        let warned = AtomicU64::new(u64::MAX);
+        assert!(!warn_clamped_into(&warned, 7, Channel::Stable, &clamped));
+    }
+
+    /// CLI verbs clamp with `clamp_and_record`, hydration with
+    /// `runtime_config`: the same layers must give the same config.
+    #[test]
+    fn cli_and_hydration_clamp_identically() {
+        for (preview, kept) in [("", false), ("preview = true\n", true)] {
+            let source: thegn_core::config::Config = toml::from_str(&format!(
+                "[lead]\nagent = \"claude\"\n{preview}[voice]\nenabled = true\n"
+            ))
+            .unwrap();
+            let mut cli = source.clone();
+            clamp_and_record(&mut cli, Channel::Stable);
+            let hydration = runtime_config(source, Channel::Stable);
+            assert_eq!(cli.lead.is_some(), kept);
+            assert_eq!(
+                serde_json::to_value(&cli).unwrap(),
+                serde_json::to_value(&hydration).unwrap()
+            );
         }
     }
 

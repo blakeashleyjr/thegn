@@ -22,13 +22,24 @@ pub(crate) fn launch_failure() -> Option<String> {
         .clone()
 }
 
-/// None unless `crate::lead::enabled(cfg)` and not `crate::e2e_freeze::active()`.
+/// None without `[lead]` (unless the stable clamp removed it: then `disabled`)
+/// or under the e2e freeze.
 pub(crate) fn gather_local(
     cfg: &thegn_core::config::Config,
     session: &crate::session::Session,
 ) -> Option<LeadLocal> {
-    if !crate::lead::enabled(cfg) || crate::e2e_freeze::active() {
+    if crate::e2e_freeze::active() {
         return None;
+    }
+    if !crate::lead::enabled(cfg) {
+        return crate::lead::clamped_off(cfg).then(|| LeadLocal {
+            disabled: true,
+            started: false,
+            tabs: 0,
+            launch_error: None,
+            output_age_secs: None,
+            quiet_grace_secs: cfg.activity.quiet_grace(),
+        });
     }
 
     let (started, tabs) = session
@@ -41,6 +52,7 @@ pub(crate) fn gather_local(
         .map_or((false, 0), |g| (true, g.tabs.len()));
     let now_ms = thegn_core::util::now_ms();
     Some(LeadLocal {
+        disabled: false,
         started,
         tabs,
         launch_error: launch_failure(),
