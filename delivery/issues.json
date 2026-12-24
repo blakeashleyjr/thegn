@@ -2828,14 +2828,14 @@
       ]
     },
     {
-      "issue": "THE-4033",
+      "issue": "THE-4032",
       "project": "Agent & Workflow Platform",
       "changes": [
         "select-installed-instance"
       ]
     },
     {
-      "issue": "THE-4032",
+      "issue": "THE-4033",
       "project": "Agent & Workflow Platform",
       "changes": [
         "select-installed-instance"
@@ -2846,6 +2846,13 @@
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
         "add-instance-config-overlay"
+      ]
+    },
+    {
+      "issue": "THE-4043",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "lead-stable-preview-gate"
       ]
     },
     {

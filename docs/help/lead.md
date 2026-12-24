@@ -20,7 +20,7 @@ surface: it reads overviews and notifications, opens workers, writes a few
 automation rules and asks you for approvals. It never edits a repository and
 it never lands work itself.
 
-On the dev channel (`THEGN_CHANNEL=dev`) `[lead]` always applies. On stable
+On the dev channel `[lead]` always applies. On stable
 the Lead is a **preview**: `[lead]` is ignored unless `preview = true` is set
 under it, which the in-app setup writes for you. Until then the sidebar shows
 one "Lead — set up" row, on either channel.
@@ -116,8 +116,10 @@ verified live.
 5. Run `thegn doctor` and read its Lead checks.
 6. Press `Alt i`.
 
-For command syntax, run `THEGN_CHANNEL=dev thegn lead --help` and
-`THEGN_CHANNEL=dev thegn lead login --help`.
+For command syntax, run `thegn lead --help` and `thegn lead login --help`.
+
+`thegn lead pause`, `thegn lead resume` and `thegn lead status` work on every
+channel, even before the Lead is set up.
 
 For rules to fire with no window open, also set `[daemon] headless_producers =
 true` (see [[automations]]).

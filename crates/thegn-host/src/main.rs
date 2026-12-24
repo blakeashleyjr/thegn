@@ -3070,9 +3070,12 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     use thegn_core::channel::Feature;
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
-        Command::Lead { .. } => ("lead", Feature::Lead),
         Command::Worker { .. } => ("worker", Feature::CloudWorkers),
         Command::Placement { .. } => ("placement", Feature::Placement),
+        // `thegn lead` is not channel-gated here: `login` is gated on the
+        // effective config (`thegn_core::channel::lead_enabled` via the clamp)
+        // and the kill switch (`pause`/`resume`/`status`) must work on every
+        // channel.
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
         // TCP/unix control API) are stable. Iroh commands keep their Remote
         // intent tag; relay mode has an additional dev-only channel check.
@@ -3776,9 +3779,56 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod stable_refusal_tests {
-    #[cfg(feature = "iroh")]
     use super::command_channel_refusal;
     use super::stable_refusal_message;
+
+    fn parse(argv: &[String]) -> super::Cli {
+        use clap::Parser;
+        super::Cli::try_parse_from(argv).expect("lead arguments parse")
+    }
+
+    #[test]
+    fn stable_preview_lead_login_pane_is_not_refused() {
+        use thegn_core::channel::{Channel, lead_enabled};
+
+        let argv = crate::lead::setup::pane_argv_for("/bin/thegn", false, &["lead", "login"]);
+        let cli = parse(&argv);
+        let command = cli.command.as_ref().expect("lead command");
+        assert!(command_channel_refusal(command, Channel::Stable).is_none());
+
+        let mut cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig {
+                preview: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(lead_enabled(&cfg, Channel::Stable));
+        let _dropped = cfg.clamp_to_channel(Channel::Stable);
+        assert!(cfg.lead.is_some());
+    }
+
+    #[test]
+    fn lead_kill_switch_is_never_channel_refused() {
+        use thegn_core::channel::Channel;
+
+        for verb in [
+            &["lead", "pause"][..],
+            &["lead", "pause", "--keep-sessions"],
+            &["lead", "resume"],
+            &["lead", "status"],
+            &["lead", "status", "--json"],
+        ] {
+            let mut argv = vec!["thegn".to_string()];
+            argv.extend(verb.iter().map(|s| (*s).to_string()));
+            let cli = parse(&argv);
+            let command = cli.command.as_ref().expect("lead command");
+            for channel in [Channel::Stable, Channel::Dev] {
+                assert!(command_channel_refusal(command, channel).is_none());
+            }
+            assert!(super::experimental_command(command).is_none());
+        }
+    }
 
     #[test]
     fn direct_iroh_refusal_names_the_stable_alternative() {

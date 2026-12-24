@@ -26,6 +26,9 @@ this is why:
 | ------- | ------------------------------------------------------- | -------- |
 | `lead`  | the Lead meta agent: a hosted agent CLI in a global tab | `[lead]` |
 
+On stable the Lead runs as a preview once the in-app setup (`Alt i`) writes
+`[lead] preview = true`; `thegn lead pause|resume|status` are never refused.
+
 Voice dictation (`[voice]`, [[voice]]) graduated and is **stable**: it is
 never clamped, and stays off until you set `[voice] enabled = true` (or run
 `thegn voice setup`). Whether a binary can record also depends on the build:
