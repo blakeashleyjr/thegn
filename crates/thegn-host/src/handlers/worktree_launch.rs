@@ -739,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn remembered_agent_relanches_cold_by_default() {
+    fn remembered_agent_relaunches_cold_when_resume_is_off() {
         with_state("cold-default", |state| {
             let mut cfg = cfg_with(&[("claude", false)]);
             let home = state.join("claude-home");
@@ -758,8 +758,36 @@ mod tests {
             assert!(argv.contains("claude"), "the entry's command: {argv}");
             assert!(
                 !argv.contains("--resume"),
-                "`resume = false` launches cold by default: {argv}"
+                "`resume = false` launches cold: {argv}"
             );
+        });
+    }
+
+    #[test]
+    fn default_config_resumes_a_discovered_claude_session() {
+        struct NoEnv;
+        impl thegn_core::config::EnvSource for NoEnv {
+            fn get(&self, _key: &str) -> Option<String> {
+                None
+            }
+        }
+        with_state("resume-default", |state| {
+            // The real built-in `[[agents]]` list (post_process), with the
+            // fixture's host sandbox settings around it.
+            let loaded =
+                Config::load_layered(&NoEnv, &[], Some(state.join("missing-config.toml")));
+            let mut cfg = cfg_with(&[]);
+            cfg.agents = loaded.agents;
+            let home = state.join("claude-home");
+            with_usage(&mut cfg, &home);
+            let wt = worktree_path("resume-default");
+            register(&wt, "claude");
+            seed_session(&home, &wt, "0c1f-uuid");
+
+            let db = Db::open().unwrap();
+            let cmd = resume_command_override(&cfg, "claude", &wt, &db, None)
+                .expect("the built-in claude entry resumes");
+            assert!(cmd.contains("--resume 0c1f-uuid"), "{cmd}");
         });
     }
 

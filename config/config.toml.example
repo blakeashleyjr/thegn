@@ -1383,9 +1383,10 @@ command = "claude"
 # Optional per-entry keys ([[agents]] and [[tools]] share the same shape):
 # provider = "claude"   # account-switching / provisioning kind; inferred from the
 #                       #   command's program basename when omitted
-# resume = false        # on session resurrection, resume this agent's most recent
+# resume = true         # on session resurrection, resume this agent's most recent
 #                       #   harness session instead of launching cold (when its
-#                       #   harness supports resume; falls back to cold if none found)
+#                       #   harness supports resume; falls back to cold if none found;
+#                       #   the built-in claude entry sets this, entries you add default to false)
 # hints = [{ key = "Ctrl o", label = "open" }]  # statusbar hint overrides shown
 #                                               #   while this program is focused
 # route_via_proxy = false  # send this command's model traffic through the local

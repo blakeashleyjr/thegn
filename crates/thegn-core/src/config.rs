@@ -2253,7 +2253,8 @@ pub struct NamedCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
     /// Resume this agent's most recent session on session resurrection, when its
-    /// harness supports resume, instead of launching it cold. Off by default; if
+    /// harness supports resume, instead of launching it cold. Off unless set; the
+    /// built-in `claude` entry and the agents the welcome tour writes turn it on. If
     /// no session can be discovered for the worktree, resurrection falls back to
     /// a cold launch. See [`crate::harness`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -7787,7 +7788,7 @@ impl Config {
                     hints: vec![],
                     provider: None,
                     harness: None,
-                    resume: false,
+                    resume: true,
                     route_via_proxy: false,
                     model: None,
                     env: Default::default(),
