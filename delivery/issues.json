@@ -2868,6 +2868,13 @@
       "changes": [
         "separate-worktree-ownership-per-instance"
       ]
+    },
+    {
+      "issue": "THE-4424",
+      "project": "Host Lifecycle & Reliability",
+      "changes": [
+        "gui-gpu-device-loss"
+      ]
     }
   ]
 }

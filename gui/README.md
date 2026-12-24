@@ -79,7 +79,9 @@ forward) and prefers `$THEGN_GUI`, then `thegn-gui` on `PATH`, then `nix run`.
 Window and GPU problems: `RUST_LOG=info thegn-gui --demo` logs the adapter and
 backend it picked; `WGPU_BACKEND=vulkan|gl` forces one;
 `THEGN_GUI_ALLOW_SOFTWARE=1` permits a software rasteriser (lavapipe) when there
-is no GPU.
+is no GPU. Device loss recreates the renderer on the same window; logs include
+`GPU device lost`, `GPU recovery failed`, `GPU out of memory`, and sampled
+`wgpu error #n` lines, while a stalled present shows a retry notice.
 
 ## Run
 

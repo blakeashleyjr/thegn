@@ -11,6 +11,9 @@
 //! configured non-sRGB with an sRGB *view format*, which gives the same result.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
@@ -88,6 +91,88 @@ pub struct Gpu {
     pub device: wgpu::Device,
     /// Its queue.
     pub queue: wgpu::Queue,
+    /// Errors and device-loss signals from wgpu.
+    pub health: Arc<GpuHealth>,
+}
+
+/// Thread-safe status reported by a device's wgpu callbacks.
+pub struct GpuHealth {
+    lost: AtomicBool,
+    oom: AtomicBool,
+    validation_errors: AtomicU32,
+    lost_reason: Mutex<Option<String>>,
+    waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for GpuHealth {
+    fn default() -> Self {
+        Self {
+            lost: AtomicBool::new(false),
+            oom: AtomicBool::new(false),
+            validation_errors: AtomicU32::new(0),
+            lost_reason: Mutex::new(None),
+            waker: OnceLock::new(),
+        }
+    }
+}
+
+impl fmt::Debug for GpuHealth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuHealth")
+            .field("lost", &self.is_lost())
+            .field("oom", &self.oom.load(Ordering::Relaxed))
+            .field("validation_errors", &self.validation_errors.load(Ordering::Relaxed))
+            .field("lost_reason", &self.lost_reason())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuHealth {
+    /// Whether wgpu reported that the device was lost.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Take the pending out-of-memory signal, if any.
+    pub fn take_oom(&self) -> bool {
+        self.oom.swap(false, Ordering::AcqRel)
+    }
+
+    /// The reason wgpu gave for the most recent device-loss signal.
+    pub fn lost_reason(&self) -> Option<String> {
+        self.lost_reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Install the event-loop wake callback once.
+    pub fn set_waker(&self, f: Box<dyn Fn() + Send + Sync>) {
+        self.waker.get_or_init(|| f);
+    }
+
+    /// Record device loss and wake the event loop.
+    pub fn mark_lost(&self, reason: String) {
+        *self.lost_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+        self.lost.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.get() {
+            waker();
+        }
+    }
+
+    /// Record an uncaptured wgpu error without allowing it to abort the GUI.
+    pub fn record_error(&self, error: &wgpu::Error) {
+        match error {
+            wgpu::Error::OutOfMemory { .. } => {
+                self.oom.store(true, Ordering::Release);
+                log::error!("GPU out of memory: {error}");
+            }
+            wgpu::Error::Validation { .. } | wgpu::Error::Internal { .. } => {
+                // Keep the first error and power-of-two samples visible without flooding logs.
+                let n = self.validation_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_power_of_two() {
+                    log::error!("wgpu error #{n}: {error}");
+                }
+            }
+        }
+    }
 }
 
 impl Gpu {
@@ -155,11 +240,19 @@ impl Gpu {
             })
             .await
             .map_err(|e| GfxError::Device(e.to_string()))?;
+        let health = Arc::new(GpuHealth::default());
+        let error_health = health.clone();
+        device.on_uncaptured_error(Arc::new(move |error| error_health.record_error(&error)));
+        let lost_health = health.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            lost_health.mark_lost(format!("{reason:?}: {message}"));
+        });
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
+            health,
         })
     }
 
@@ -542,8 +635,8 @@ impl<'w> SurfaceTarget<'w> {
 }
 
 /// Why [`SurfaceTarget::acquire`] returned no texture. Mirrors the failing
-/// variants of `wgpu::CurrentSurfaceTexture` (wgpu reports an out-of-memory
-/// device through its error callbacks, not through this call).
+/// variants of `wgpu::CurrentSurfaceTexture`; out-of-memory and device-loss
+/// signals are reported separately through [`Gpu::health`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcquireFailure {
     /// The compositor or GPU did not hand a frame back in time; try later.
@@ -697,5 +790,47 @@ impl OffscreenTarget {
         drop(mapped);
         buffer.unmap();
         out
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::GpuHealth;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn health_marks_lost_and_wakes_once_set() {
+        let health = GpuHealth::default();
+        let wakes = Arc::new(AtomicU32::new(0));
+        let waker_count = wakes.clone();
+        health.set_waker(Box::new(move || {
+            waker_count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let ignored_wakes = Arc::new(AtomicU32::new(0));
+        let ignored_count = ignored_wakes.clone();
+        health.set_waker(Box::new(move || {
+            ignored_count.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        health.mark_lost("Destroyed: x".into());
+
+        assert!(health.is_lost());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(ignored_wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(health.lost_reason().as_deref(), Some("Destroyed: x"));
+    }
+
+    #[test]
+    fn oom_is_taken_once() {
+        let health = GpuHealth::default();
+        let error = wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("mock out of memory")),
+        };
+
+        health.record_error(&error);
+
+        assert!(health.take_oom());
+        assert!(!health.take_oom());
     }
 }
