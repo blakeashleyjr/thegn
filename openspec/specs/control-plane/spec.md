@@ -1120,6 +1120,47 @@ be free when no tracing subscriber is installed.
   name containing `@` followed by a relative path is ambiguous and the worktree
   is taken from the first `@`
 
+### Requirement: Lead control calls are kept in a local log
+
+The daemon SHALL store one row in the local `lead_events` table for every
+audited HTTP control call a Lead-confined caller makes, and for every call it
+refuses such a caller: the time, the pairing id and label, the capability id,
+the bounded resource, the final outcome, the refusal or failure text returned
+to the caller, and redacted arguments when the call arrived on the Lead's
+listener. A call admitted by the transport and then refused or failed by the
+daemon SHALL be stored once, with the later outcome. Successful reads SHALL NOT
+be stored. Storing MUST NOT block or fail the call. The table SHALL keep the
+newest 10,000 rows.
+
+Stored arguments MUST NOT contain prompts, messages, comment bodies,
+environment values, terminal input or unrecognized strings; these become a
+digest, a count or a size. `thegn lead log` SHALL print the rows, and the Lead
+footer's last action SHALL describe the newest one in plain words without a
+capability id, refusal text or arguments.
+
+#### Scenario: A worker spawn is logged and described
+
+- **WHEN** a Lead calls `workers.spawn` for worktree `/w/repo/x` and it succeeds
+- **THEN** one row is stored with capability `workers.spawn` and outcome `ok`
+- **AND** the Lead footer's last action reads "opened worker x"
+
+#### Scenario: A refusal keeps its text
+
+- **WHEN** a Lead calls `sessions.open` with a raw `argv`
+- **THEN** one row is stored with outcome `lead_confined` and the
+  `lead-confined:` text the Lead received
+
+#### Scenario: Arguments are redacted
+
+- **WHEN** a Lead's call carries a prompt and environment variables
+- **THEN** the stored arguments hold a digest of the prompt and the number of
+  variables, and neither the prompt text nor any variable name or value
+
+#### Scenario: Other callers are not logged
+
+- **WHEN** a caller that is not Lead-confined opens a session
+- **THEN** no `lead_events` row is stored
+
 ### Requirement: Sessions record server-side as asciicast
 
 The daemon SHALL record a session's PTY output as an asciicast v2 file on

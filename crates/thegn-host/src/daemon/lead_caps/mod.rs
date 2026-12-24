@@ -13,6 +13,7 @@ pub(crate) mod automations_pause;
 pub(crate) mod feed;
 pub(crate) mod halt;
 pub(crate) mod listener;
+pub(crate) mod log;
 pub(crate) mod merge_drain;
 pub(crate) mod notifications;
 pub(crate) mod outward;

@@ -2530,7 +2530,7 @@ async fn run(
             device_token_idle_secs: device_token_secs(cfg).0,
             device_token_max_secs: device_token_secs(cfg).1,
         };
-        lead_caps::listener::spawn(cfg, lead_state);
+        lead_caps::listener::spawn(cfg, lead_state, db.clone());
 
         tracing::info!(target: "thegn::daemon", %daemon_id, "pane daemon serving on {}", ep.display());
         let serve = axum::serve(

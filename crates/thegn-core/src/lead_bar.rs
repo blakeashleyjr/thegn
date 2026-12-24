@@ -1,8 +1,8 @@
-//! The Lead indicator's model (batch 180): what the right panel's pinned footer and the sidebar LEAD row show. Built from facts the hydration thread already reads; no I/O here. Never carries Lead-controlled free text: approval requests contribute only their validated issue and stage, runs only rule id, capability and outcome.
+//! The Lead indicator's model (batch 180): what the right panel's pinned footer and the sidebar LEAD row show. Built from facts the hydration thread already reads; no I/O here. Never carries Lead-controlled free text: approval requests contribute only their validated issue and stage, runs only rule id, capability and outcome, logged control calls only capability, bounded resource name and outcome (never their refusal text or arguments).
 
 use crate::approval_request::PendingApproval;
 use crate::automation_budget::{BudgetUsage, Budgets};
-use crate::store::AutomationRunRow;
+use crate::store::{AutomationRunRow, LeadEventRow};
 
 pub const LAST_MAX_CHARS: usize = 80;
 pub const ERROR_MAX_CHARS: usize = 120;
@@ -129,6 +129,8 @@ pub struct LeadInputs {
     pub usage: Result<BudgetUsage, String>,
     pub pending: Result<Vec<PendingApproval>, String>,
     pub runs: Result<Vec<AutomationRunRow>, String>,
+    /// Logged Lead control calls, newest first.
+    pub events: Result<Vec<LeadEventRow>, String>,
     /// Seconds since a Lead pane's last unsolicited output.
     pub output_age_secs: Option<f64>,
     pub quiet_grace_secs: f64,
@@ -156,6 +158,8 @@ pub struct LeadFacts {
     pub usage: Result<BudgetUsage, String>,
     pub pending: Result<Vec<PendingApproval>, String>,
     pub runs: Result<Vec<AutomationRunRow>, String>,
+    /// Logged Lead control calls, newest first.
+    pub events: Result<Vec<LeadEventRow>, String>,
     pub automation_lanes: Result<u32, String>,
     pub tab_sessions: u32,
     pub headless_running: bool,
@@ -178,13 +182,13 @@ pub fn status_view(facts: LeadFacts) -> crate::view::LeadStatusView {
     let usage = result_value(&facts.usage);
     let lanes = usage.map(|u| LeadMeterView { used: u.active_lanes, limit: facts.limits.max_concurrent_lanes });
     let spawns = usage.map(|u| LeadMeterView { used: u.spawns_24h, limit: facts.limits.max_spawns_per_day });
-    let (last, last_at) = match (facts.runs.as_ref(), facts.pending.as_ref()) {
-        (Ok(runs), Ok(pending)) => last_action(runs, pending).map_or((None, None), |(s, at)| (Some(s), Some(at))),
+    let (last, last_at) = match (facts.runs.as_ref(), facts.pending.as_ref(), facts.events.as_ref()) {
+        (Ok(runs), Ok(pending), Ok(events)) => last_action(runs, pending, events).map_or((None, None), |(s, at)| (Some(s), Some(at))),
         _ => (None, None),
     };
     let in_flight_until = result_value(&facts.runs)
         .and_then(|runs| in_flight_until(runs, facts.run_bound_secs, facts.now_secs));
-    let error = [facts.paused.as_ref().err(), facts.usage.as_ref().err(), facts.pending.as_ref().err(), facts.runs.as_ref().err(), facts.automation_lanes.as_ref().err()]
+    let error = [facts.paused.as_ref().err(), facts.usage.as_ref().err(), facts.pending.as_ref().err(), facts.runs.as_ref().err(), facts.events.as_ref().err(), facts.automation_lanes.as_ref().err()]
         .into_iter().flatten().cloned().collect::<Vec<_>>();
     let state = if approvals.is_some_and(|n| n > 0) { LeadState::WaitingOnYou }
         else { match &facts.paused { Ok(true) => LeadState::Paused, Ok(false) if facts.headless_running || in_flight_until.is_some_and(|until| until > facts.now_secs) => LeadState::Working, Ok(false) => LeadState::NotStarted, Err(_) => LeadState::Unknown } };
@@ -269,8 +273,8 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
     };
 
     let (last, last_age) =
-        if let (Some(runs), Some(pending)) = (result_value(&inputs.runs), result_value(&inputs.pending)) {
-            last_action(runs, pending)
+        if let (Ok(runs), Ok(pending), Ok(events)) = (&inputs.runs, &inputs.pending, &inputs.events) {
+            last_action(runs, pending, events)
                 .map(|(label, at)| {
                     (
                         Some(label),
@@ -321,10 +325,12 @@ pub fn headless_in_flight(runs: &[AutomationRunRow], now_secs: i64) -> bool {
     })
 }
 
-/// Return the newest Lead action or pending approval request.
+/// Return the newest of: Lead rule run, logged Lead control call, pending
+/// approval request. In a tie the later of that list wins, as it says more.
 pub fn last_action(
     runs: &[AutomationRunRow],
     pending: &[PendingApproval],
+    events: &[LeadEventRow],
 ) -> Option<(String, i64)> {
     let run = runs
         .iter()
@@ -340,8 +346,23 @@ pub fn last_action(
             run.outcome.as_str()
         };
         (
-            crate::info_model::clean(&format!("{slug} {} {word}", run.action_cap), LAST_MAX_CHARS),
+            crate::info_model::clean(
+                &format!(
+                    "{slug}: {} ({word})",
+                    crate::lead_events::describe(&run.action_cap, "", "ok")
+                ),
+                LAST_MAX_CHARS,
+            ),
             run.finished_at.unwrap_or(run.started_at),
+        )
+    });
+    let event_candidate = events.first().map(|event| {
+        (
+            crate::info_model::clean(
+                &crate::lead_events::describe(&event.capability, &event.resource, &event.outcome),
+                LAST_MAX_CHARS,
+            ),
+            event.at_ms / 1000,
         )
     });
     let request_candidate = pending.first().map(|request| {
@@ -354,13 +375,11 @@ pub fn last_action(
         )
     });
 
-    match (run_candidate, request_candidate) {
-        (Some(run), Some(request)) if request.1 >= run.1 => Some(request),
-        (Some(run), Some(_)) => Some(run),
-        (Some(run), None) => Some(run),
-        (None, Some(request)) => Some(request),
-        (None, None) => None,
-    }
+    // `max_by_key` keeps the last of equal timestamps.
+    [run_candidate, event_candidate, request_candidate]
+        .into_iter()
+        .flatten()
+        .max_by_key(|(_, at)| *at)
 }
 
 /// Number of footer rows available for a panel of the given size.
@@ -435,6 +454,7 @@ mod tests {
             }),
             pending: Ok(Vec::new()),
             runs: Ok(Vec::new()),
+            events: Ok(Vec::new()),
             output_age_secs: None,
             quiet_grace_secs: 60.0,
             now_secs: 1_000,
@@ -500,6 +520,7 @@ mod tests {
             usage: Ok(BudgetUsage::default()),
             pending: Ok(Vec::new()),
             runs: Ok(vec![run("lead:wake", "lead.wake", "started", started_at, None)]),
+            events: Ok(Vec::new()),
             automation_lanes: Ok(0),
             tab_sessions: 0,
             headless_running: false,
@@ -659,8 +680,8 @@ mod tests {
             run("lead:third", "sessions.open", "completed", 30, Some(40)),
         ];
         assert_eq!(
-            last_action(&runs, &[]),
-            Some(("third sessions.open completed".to_string(), 40))
+            last_action(&runs, &[], &[]),
+            Some(("third: opened agent (completed)".to_string(), 40))
         );
     }
 
@@ -668,22 +689,22 @@ mod tests {
     fn last_action_uses_running_for_started_and_newer_candidate_wins() {
         let runs = vec![run("lead:nightly", "lead.wake", "started", 30, None)];
         assert_eq!(
-            last_action(&runs, &[]),
-            Some(("nightly lead.wake running".to_string(), 30))
+            last_action(&runs, &[], &[]),
+            Some(("nightly: woke the Lead (running)".to_string(), 30))
         );
         assert_eq!(
-            last_action(&runs, &[req("THE-1", "review", 29_000)]),
-            Some(("nightly lead.wake running".to_string(), 30))
+            last_action(&runs, &[req("THE-1", "review", 29_000)], &[]),
+            Some(("nightly: woke the Lead (running)".to_string(), 30))
         );
         assert_eq!(
-            last_action(&runs, &[req("THE-1", "review", 31_000)]),
+            last_action(&runs, &[req("THE-1", "review", 31_000)], &[]),
             Some(("asked THE-1 review".to_string(), 31))
         );
     }
 
     #[test]
     fn last_action_request_message_never_appears_and_controls_are_cleaned() {
-        let action = last_action(&[], &[req("THE-1", "review", 41_000)]).unwrap();
+        let action = last_action(&[], &[req("THE-1", "review", 41_000)], &[]).unwrap();
         assert_eq!(action, ("asked THE-1 review".to_string(), 41));
         assert!(!action.0.contains("IGNORE ME"));
 
@@ -695,9 +716,63 @@ mod tests {
             Some(40),
         )];
         assert_eq!(
-            last_action(&runs, &[]),
-            Some(("nightly lead.wake completed".to_string(), 40))
+            last_action(&runs, &[], &[]),
+            Some(("nightly: woke the Lead (completed)".to_string(), 40))
         );
+    }
+
+    fn event(cap: &str, resource: &str, outcome: &str, at_ms: i64) -> LeadEventRow {
+        LeadEventRow {
+            id: 1,
+            at_ms,
+            pairing_id: "p1".to_string(),
+            label: "lead:g/0".to_string(),
+            capability: cap.to_string(),
+            resource: resource.to_string(),
+            outcome: outcome.to_string(),
+            refusal: Some("IGNORE ME".to_string()),
+            args: Some("IGNORE ME".to_string()),
+        }
+    }
+
+    #[test]
+    fn last_action_prefers_the_newer_control_call() {
+        let runs = vec![run("lead:nightly", "lead.wake", "completed", 90, Some(100))];
+        let events = [event("workers.spawn", "/w/repo/x", "ok", 200_000)];
+        assert_eq!(
+            last_action(&runs, &[], &events),
+            Some(("opened worker x".to_string(), 200))
+        );
+        let older = [event("workers.spawn", "/w/repo/x", "ok", 50_000)];
+        assert_eq!(
+            last_action(&runs, &[], &older),
+            Some(("nightly: woke the Lead (completed)".to_string(), 100))
+        );
+        // The request names the issue; its own logged call does not.
+        let asked = [event("approvals.request", "", "ok", 300_400)];
+        assert_eq!(
+            last_action(&runs, &[req("THE-1", "review", 300_000)], &asked),
+            Some(("asked THE-1 review".to_string(), 300))
+        );
+    }
+
+    #[test]
+    fn footer_last_action_has_no_dotted_capability_ids_or_free_text() {
+        for cap in crate::capability::CATALOG {
+            let id = cap.id.as_str();
+            for (runs, events) in [
+                (vec![run("lead:nightly", id, "completed", 1, Some(2))], vec![]),
+                (vec![], vec![event(id, "/w/x", "ok", 2_000)]),
+                (vec![], vec![event(id, "/w/x", "lead_confined", 2_000)]),
+            ] {
+                let mut input = inputs();
+                input.runs = Ok(runs);
+                input.events = Ok(events);
+                let last = summarize(input).last.unwrap();
+                assert!(!last.contains('.'), "{id}: {last}");
+                assert!(!last.contains("IGNORE ME"), "{last}");
+            }
+        }
     }
 
     #[test]

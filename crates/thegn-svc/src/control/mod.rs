@@ -53,6 +53,7 @@ mod idempotency_http;
 pub mod iroh;
 #[cfg(feature = "iroh")]
 mod iroh_session;
+pub mod lead_audit;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;

@@ -40,6 +40,7 @@ mod hibernate;
 mod host;
 mod idempotency;
 mod intent;
+mod lead_events;
 mod model_proxy;
 mod notification;
 mod placement;
@@ -79,6 +80,7 @@ pub use hibernate::{HibernationRow, HibernationStore, PaneHibernationRow};
 pub use host::HostStore;
 pub use idempotency::IdempotencyStore;
 pub use intent::{IntentRow, IntentStore};
+pub use lead_events::{LeadEventRow, LeadEventStore, NewLeadEvent};
 pub use model_proxy::{
     ModelProxyAttemptHold, ModelProxyAttemptReceipt, ModelProxyBudgetStateRow,
     ModelProxyLedgerRequest, ModelProxyReceiptAdjustment, ModelProxyRequestRow,

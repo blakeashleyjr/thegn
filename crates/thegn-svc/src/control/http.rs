@@ -260,6 +260,10 @@ pub fn router(state: ControlState) -> Router {
         axum::routing::delete(revoke_pairing_local),
     );
     let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::lead_audit::middleware,
+    ));
     let router = match cors {
         Some(layer) => router.layer(layer),
         None => router,
@@ -1393,9 +1397,13 @@ pub(super) fn bad_request(message: &str) -> Response {
     )
 }
 
-/// Emit one audit record for an authenticated caller.
+/// Emit one audit record for an authenticated caller. A Lead-confined caller's
+/// record also feeds the Lead call log ([`super::lead_audit`]).
 pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
     emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if ctx.lead_confined {
+        super::lead_audit::note(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    }
 }
 
 /// Audit a Lead-confinement refusal decided after authentication (the
@@ -1404,6 +1412,7 @@ pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutco
 /// the transports use.
 pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
 }
 
 /// Audit a device-policy refusal decided by a handler after authentication.
@@ -1415,6 +1424,7 @@ pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &
 /// `sessions.input` into a worker the Lead opened), on the same path.
 pub fn audit_lead_allowed(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::Ok);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::Ok);
 }
 
 pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
