@@ -1,5 +1,5 @@
 //! The control API's axum HTTP + WebSocket/SSE surface — a thin adapter over
-//! [`ControlApi`] (the same seam the gRPC surface and the CLI client use).
+//! [`ControlApi`] (the same seam the CLI client uses).
 //!
 //! Auth: every handler resolves the caller's [`AuthCtx`] and checks
 //! [`required_scope`] through one helper (`authed`) *before* touching the
@@ -30,7 +30,9 @@ use thegn_core::control::{
     Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
 };
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, bounded_target, is_audited};
-use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
+use thegn_core::control_wire::{
+    EventFrame, FeedFilter, Hello, HelloLimits, PROTO_VERSION, PairingState,
+};
 use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
 
@@ -187,6 +189,8 @@ pub(super) struct RequestAuth {
     /// It is only the routed-verb cross-check: the caller stays the local
     /// owner. Never accepted from an external HTTP peer.
     pub(super) owner_capability: Option<String>,
+    /// Set by the Iroh listener; promoted once a request passes credential auth (THE-4101).
+    pub(super) iroh_promotion: Option<super::promotion::IrohPromotion>,
 }
 
 /// Capability admitted by the authenticated push-inbox envelope. It is an
@@ -221,6 +225,7 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
+            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
         })
     }
 }
@@ -294,10 +299,10 @@ pub fn router(state: ControlState) -> Router {
 
 /// Add HTTP rejection normalization around a fully assembled daemon router.
 ///
-/// The host adds Tonic routes and may add a browser bundle after `router`,
-/// which replaces the control router's fallback. Wrapping the assembled
-/// router keeps unknown HTTP paths in the control error envelope while
-/// leaving successful Tonic fallback responses and browser assets intact.
+/// The host may add a browser bundle after `router`, which replaces the
+/// control router's fallback. Wrapping the assembled router keeps unknown
+/// HTTP paths in the control error envelope while leaving browser assets
+/// intact.
 pub fn normalize_assembled_router(router: Router) -> Router {
     router.layer(axum::middleware::from_fn(normalize_http_rejection))
 }
@@ -306,24 +311,7 @@ pub fn normalize_assembled_router(router: Router) -> Router {
 /// handler errors. Axum's extractors and router fallback otherwise return
 /// plain text, which leaves HTTP clients without a machine-readable code.
 async fn normalize_http_rejection(request: Request, next: Next) -> Response {
-    let request_is_grpc = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
     let response = next.run(request).await;
-    let response_is_grpc = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
-    if response_is_grpc && !request_is_grpc {
-        return error_json(
-            StatusCode::NOT_FOUND,
-            ControlErrorCode::NotFound,
-            "unknown route",
-        );
-    }
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -356,7 +344,7 @@ async fn normalize_http_rejection(request: Request, next: Next) -> Response {
     error_json(status, code, message)
 }
 
-/// Apply the required TCP Host policy after all HTTP and gRPC routes have been
+/// Apply the required TCP Host policy after all HTTP routes have been
 /// merged. Keeping this as an explicit outer wrapper prevents newly merged
 /// services from escaping the rebinding check.
 pub fn apply_host_policy(router: Router, policy: HostPolicy) -> Router {
@@ -1187,6 +1175,9 @@ pub(super) async fn authenticate(
             "admitted capability does not match the routed method",
         ));
     }
+    if let Some(promotion) = &headers.iroh_promotion {
+        promotion.promote();
+    }
     Ok(ctx)
 }
 
@@ -1441,6 +1432,10 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
             .extensions
             .get::<OwnerCapability>()
             .map(|cap| cap.0.clone()),
+        iroh_promotion: parts
+            .extensions
+            .get::<super::promotion::IrohPromotion>()
+            .cloned(),
     }
 }
 
@@ -4737,13 +4732,48 @@ fn hello_body(state: &ControlState, ctx: &AuthCtx) -> Hello {
         server: state.server_label.clone(),
         features,
         scopes,
+        limits: Box::new(shipped_limits()),
+    }
+}
+
+/// The caps this daemon enforces, as every greeting advertises them.
+pub fn shipped_limits() -> HelloLimits {
+    use super::{idempotency, idempotency_http, stream_guard, ws_ticket};
+    use thegn_core::idempotency::{IDEMPOTENCY_ROWS_PER_PRINCIPAL, IDEMPOTENCY_TTL_MS};
+
+    let count = |n: usize| Some(u32::try_from(n).unwrap_or(u32::MAX));
+    let bytes = |n: usize| Some(n as u64);
+    HelloLimits {
+        attach_streams_per_pairing: count(stream_guard::MAX_ATTACH_STREAMS_PER_PAIRING),
+        attach_streams_total: count(stream_guard::MAX_REMOTE_ATTACH_STREAMS),
+        feed_streams_per_pairing: count(stream_guard::MAX_FEED_STREAMS_PER_PAIRING),
+        feed_streams_total: count(stream_guard::MAX_REMOTE_FEED_STREAMS),
+        event_stream_connections: count(EVENT_STREAM_CONNECTION_CAP),
+        request_body_bytes: bytes(idempotency_http::REQUEST_BODY_LIMIT),
+        attach_input_bytes: bytes(MAX_ATTACH_INPUT_BYTES),
+        paste_bytes: bytes(super::MAX_PASTE_BYTES),
+        ws_tickets_per_pairing: count(ws_ticket::MAX_TICKETS_PER_PAIRING),
+        ws_tickets_total: count(ws_ticket::MAX_LIVE_TICKETS),
+        ws_ticket_ttl_secs: Some((ws_ticket::DEFAULT_TICKET_TTL_MS as u64) / 1_000),
+        idempotency_ttl_secs: Some(IDEMPOTENCY_TTL_MS.unsigned_abs() / 1_000),
+        idempotency_keys: count(IDEMPOTENCY_ROWS_PER_PRINCIPAL),
+        idempotency_key_min_bytes: count(thegn_core::idempotency::KEY_MIN_LEN),
+        idempotency_key_max_bytes: count(thegn_core::idempotency::KEY_MAX_LEN),
+        idempotency_replay_body_bytes: bytes(thegn_core::idempotency::IDEMPOTENCY_BODY_MAX_BYTES),
+        input_idempotency_ttl_secs: Some(idempotency::INPUT_IDEMPOTENCY_TTL.as_secs()),
+        input_idempotency_keys: count(idempotency::INPUT_IDEMPOTENCY_CAP),
     }
 }
 
 pub(super) fn control_features(api: &dyn ControlApi) -> Vec<String> {
+    use thegn_core::features::FEATURE_IDEMPOTENCY_V1;
+
     let mut features = api.features();
-    if !features.iter().any(|feature| feature == "idempotency.v1") {
-        features.push("idempotency.v1".to_owned());
+    if !features
+        .iter()
+        .any(|feature| feature == FEATURE_IDEMPOTENCY_V1)
+    {
+        features.push(FEATURE_IDEMPOTENCY_V1.to_owned());
     }
     features
 }

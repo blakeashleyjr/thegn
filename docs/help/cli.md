@@ -191,7 +191,7 @@ For `issues.comment` and `issues.update`, include `account` and, when needed,
 the client sends both in the route's query string on the POST request.
 For example, `folders.assign` assigns or clears a worktree's repo-local sidebar
 folder (`folder` name, or `clear: true`) through `api call` (Git scope), HTTP,
-gRPC, MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
+MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
 `thegn mcp serve` also exposes two additive write tools: `merge_add`
 enqueues a worktree's branch on the merge queue (`worktree` optional,
 defaulting to the server's resolved worktree; needs `--scopes git`), and `notify_push` pushes a tray notification
@@ -387,11 +387,24 @@ accessible to other users or with extra hard links. Its message names the file
 and tells you to run `chmod 600` on it, or remove the extra link and store the
 secret again.
 
-Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
-managed file entries with authenticated encryption. The environment variable
-is removed from the host process during startup; the key file must be
-owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
+Set `[secrets].key_source` to `env:THEGN_SEAL_KEY`, `file:PATH` or
+`keychain:ACCOUNT` to encrypt managed file entries with authenticated
+encryption. The environment variable is removed from the host process during
+startup; the key file must be owner-only. On macOS, `keychain:ACCOUNT` reads the
+`thegn-seal` item for that account from the login Keychain through
+`/usr/bin/security`. If it cannot be read, the key source is unavailable and
+the message says whether the item is missing or the Keychain is locked or
+refused access. `thegn secret seal` encrypts existing managed file entries. Keep
 the key source available to resolve sealed entries after restart.
+
+Three more sources suit servers. `systemd-creds:NAME` reads the service
+credential `NAME` that systemd decrypts into `$CREDENTIALS_DIRECTORY`
+(`LoadCredentialEncrypted=`). `aws-secretsmanager:SECRET_ID` reads a Secrets
+Manager secret by name or ARN. `aws-kms:PATH` decrypts the KMS ciphertext in
+`PATH` (raw, or the base64 text `aws kms encrypt --output text` prints). The
+AWS sources use the standard credentials (environment, ECS or EKS task role,
+or the EC2 instance role over IMDSv2) and `AWS_REGION`, falling back to the
+instance's region. They are read once at startup.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
@@ -457,6 +470,7 @@ no-daemon error. There is no new config key.
 
 `thegn serve --iroh-direct --no-pair-url` opts into a separate Iroh control
 listener and prints only its stable peer ID and concrete direct IP addresses.
+Set `[serve.iroh] listen = "direct"` to select the same mode without the flag.
 Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
@@ -497,10 +511,19 @@ connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
 relay URL. This mode cannot be combined with `--iroh-direct` and is available
 on the dev channel only. Supply at least one `--address` or `--relay-url`.
+Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
 may use only those relays, plus any direct IP addresses supplied in the
-invitation, and saves the relay URLs in the profile. Invitations are versioned
-JSON (v2), and older files without `v` still redeem.
+invitation. In relay mode, startup prints a `pair direct new` command that
+includes each relay URL. An invitation with `--relay-url` and no `--address`
+is relay-only: redeem and `me` reach the peer through its relays alone.
+Redeem saves the relay policy in the profile, either direct-only or exactly
+the invitation's relay URLs, and reports which. `me` dials under that saved
+policy, so it never uses a relay the invitation did not list. Relay URLs must
+be HTTPS without credentials, a query or a fragment. `pair direct new`,
+redeem and `me` all refuse any other URL, and their errors name only the
+URL's position. Profiles saved by older releases still load. Invitations are
+versioned JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?
 
@@ -543,9 +566,11 @@ remove`, `post_destroy`, and DB cleanup. `--yes` skips only the confirmation
 prompt. A failed Git or provider file pull still keeps the sandbox and row; use
 `--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
 changes. Without `--yes`, that option prompts with the sandbox name and what
-will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns
-on stderr. The combined flags retain the legacy hook-veto override and offline
-remote branch resolution. Repo hooks are still warn-only.
+will be lost. Local uncommitted and untracked files are kept; Git refuses
+removal unless `--discard-changes` is passed. Deprecated `--force` aliases
+`--yes --discard-sandbox --discard-changes` and warns on stderr. The combined
+flags retain the legacy hook-veto override and offline remote branch resolution.
+Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous. In ordinary mode, a local
@@ -806,7 +831,7 @@ fetch when `[ci] log_cache_runs` is greater than zero: concurrent callers wait
 for the first request, then use its cached log instead of starting another
 provider call. With caching off, a waiting caller fetches after the first
 request finishes. A wait that reaches 120 seconds is refused as unavailable
-(HTTP 503 or gRPC `unavailable`) with a message asking you to retry shortly.
+(HTTP 503) with a message asking you to retry shortly.
 Different jobs do not wait on one another. The daemon also runs at most two
 provider log fetches at once; a cache-missing request waits up to 30 seconds
 for a slot and is then refused as busy (`unavailable`).
@@ -1170,6 +1195,9 @@ worktree's environment pin (the same pin changed by `env set`), and
 `--track <ISSUE>` to record the
 run in the dispatch roster under an issue id. `--account <name>` qualifies the
 tracked identity with a configured tracker account and requires `--track`.
+A `waiting_human` row whose worker has exited does not block a re-run; it is
+abandoned as `superseded by dispatch N`. `--supersede` (needs `--track`) does the
+same for a live row, but does not stop the old worker session.
 
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
@@ -1231,7 +1259,10 @@ thegn worker approve <id> --request <request-id> [--deny]
 `--model`, `--effort`, `--budget-usd` and `--issue`. Metered billing needs
 `[workers] allow_metered = true`. `--wait` polls until the worker finishes
 (default limit 3600 seconds, changed with `--timeout`). Every verb takes
-`--json`.
+`--json`. Just after the daemon starts, verbs that act on a worker can answer
+that the env is still recovering its cloud workers; retry shortly. `list`,
+`status` and `transcript` keep working, and their JSON names the env in a
+`recovering` field while its state may still be stale.
 
 Text a worker produces — its transcript, status note and artifact labels — is
 untrusted data. JSON output wraps it as `{"untrusted": true, "text": ...}`;
@@ -1353,17 +1384,17 @@ lease name; use it with `--lease` on Lead mutations. TTL is bounded to
 acquisition fails closed while any live legacy-key lease remains; old dispatch
 bindings stay attached to their legacy key.
 
-The `[pipeline.transport_retry]` budget is stored on each dispatch row and
-counted once per run. It survives daemon restarts without exceeding the
-configured budget; a human re-drive starts a fresh budget. If a stage launch
-cannot bind its session to its dispatch row, the worker is stopped and the
+The `[pipeline.transport_retry]` budget plumbing is stored on each dispatch
+row, but transport retry is inert and off by default until typed exit
+categories land (LD-38): every nonzero worker exit parks for a human. See
+`pipeline-board`. If a stage launch cannot bind its session to its dispatch row, the worker is stopped and the
 launch is refused.
 The daemon also trusts the dispatch row when deciding whether an unbound launch
 is a pipeline stage: it stops and refuses a stage row or a vanished row even if
 the client did not mark the launch as a stage. `dispatch set-status --force` on
 a missing row reports `missing_row`, including with `--json`.
 
-`session open --resume-work` and the daemon's transport retry carry the same
+`session open --resume-work` carries the same
 stage configuration digest as a fresh stage dispatch. If the stage or agent was
 edited after the prompt was rendered, the launch is refused as changed between
 claim and launch. A launch-id-bound pipeline stage launch without a digest is

@@ -108,21 +108,110 @@ pub fn action_requirements(id: &str) -> Result<ActionRequirements, ActionAuthzEr
     if !scopes.contains(&mapped) {
         scopes.push(mapped);
     }
+    // `POST /v1/merge/drain` also requires `may_route_merge`: for an ordinary
+    // token that is `git` (or `admin`, which `ScopeSet::allows` lets satisfy
+    // it) on top of `merge_add`. The action must not be the narrower door.
+    if cap.verb == Verb::MergeDrain && !scopes.contains(&Scope::Git) {
+        scopes.push(Scope::Git);
+    }
     Ok(ActionRequirements {
         verb: cap.verb,
         scopes,
     })
 }
 
-/// The resource an invocation acts on, for the audit record: the worktree,
-/// else the path (a repo or project root), else the session. Empty when the
+/// The resource an invocation acts on, for the audit record. It follows the
+/// field precedence the dispatcher uses: `merge-drain` prefers `args.worktree`
+/// and `zone-assign` prefers `args.repo`, then the outer path; every other
+/// action takes the worktree, else the path, else the session. Empty when the
 /// request names none.
 pub fn invoke_resource(req: &ActionInvokeReq) -> &str {
-    [&req.worktree, &req.path, &req.session]
+    let arg = |key: &str| req.args.get(key).and_then(|v| v.as_str());
+    let preferred = match req.id.as_str() {
+        "merge-drain" => arg("worktree"),
+        "zone-assign" => arg("repo"),
+        _ => None,
+    };
+    let outer = match req.id.as_str() {
+        "zone-assign" => [&req.path, &req.worktree, &req.session],
+        _ => [&req.worktree, &req.path, &req.session],
+    };
+    preferred
         .into_iter()
-        .filter_map(|field| field.as_deref())
+        .chain(outer.into_iter().filter_map(|field| field.as_deref()))
         .find(|value| !value.is_empty())
         .unwrap_or("")
+}
+
+/// Why an agent door (a plugin's `host.call` or an MCP tool) must refuse
+/// `actions.invoke` for `id`, or `None` to let it through.
+///
+/// Both doors forward to the daemon over the implicit local-admin socket, whose
+/// own `authorize_invoke` therefore sees every scope. So the door enforces, on
+/// the *actual caller's* `held` scopes, every scope [`action_requirements`]
+/// lists, and `door_admits` lets the door veto a mapped capability it does not
+/// expose at all (an exclusion list, an opt-in interlock).
+pub fn agent_invoke_refusal(
+    id: &str,
+    held: ScopeSet,
+    door_admits: impl Fn(&'static capability::HostCapability) -> Option<String>,
+) -> Option<String> {
+    let Ok(need) = action_requirements(id) else {
+        return Some(format!("action {id} maps to a capability that does not exist"));
+    };
+    if let Some(row) = route(id)
+        && row.route == "Catalog"
+        && let Some(cap) = capability::lookup(row.target)
+        && let Some(why) = door_admits(cap)
+    {
+        return Some(format!(
+            "action {id} runs {}, which this door does not expose: {why}",
+            row.target
+        ));
+    }
+    need.first_missing(held).map(|scope| {
+        format!(
+            "action {id} needs the {} scope, which the caller does not hold",
+            scope.as_str()
+        )
+    })
+}
+
+/// Why an agent door must refuse `views.get` for `topic`, or `None`.
+///
+/// The door forwards over the local-admin socket, which passes the daemon's
+/// per-topic entitlement check for user-level topics (`shares` carries
+/// sensitive URLs). Only the daemon's non-user-level topics are admitted.
+pub fn agent_topic_refusal(topic: &str) -> Option<&'static str> {
+    use crate::view::TopicId;
+    match TopicId::parse(topic) {
+        TopicId::Sessions
+        | TopicId::Worktrees
+        | TopicId::Panel(_)
+        | TopicId::PanelSection { .. }
+        | TopicId::Sidebar
+        | TopicId::Status
+        | TopicId::Metrics
+        | TopicId::Pipeline => None,
+        TopicId::Unknown(_) => Some("not a known view topic"),
+        _ => Some("a user-level view topic: only the operator's own clients may read it"),
+    }
+}
+
+/// Narrow a daemon `hello` reply to the caller's own grant. The daemon reports
+/// the scopes of the socket it was reached on (local admin for the doors
+/// above); the caller must see what it may itself do, never more than the
+/// daemon said (so a scoped upstream connection still narrows it).
+pub fn clamp_hello_scopes(mut reply: serde_json::Value, held: ScopeSet) -> serde_json::Value {
+    if let Some(scopes) = reply
+        .get_mut("scopes")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        scopes.retain(|scope| {
+            serde_json::from_value::<Scope>(scope.clone()).is_ok_and(|scope| held.allows(scope))
+        });
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -161,6 +250,29 @@ mod tests {
             need.first_missing(held(&[Scope::Write, Scope::Git])),
             Some(Scope::Admin)
         );
+    }
+
+    #[test]
+    fn merge_drain_needs_git_on_top_of_merge_add_like_the_direct_route() {
+        let need = action_requirements("merge-drain").unwrap();
+        assert_eq!(need.verb, Verb::MergeDrain);
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::MergeAdd, Scope::Git]);
+        assert_eq!(
+            need.first_missing(held(&[Scope::Write, Scope::MergeAdd])),
+            Some(Scope::Git)
+        );
+        assert_eq!(
+            need.first_missing(held(&[Scope::Write, Scope::MergeAdd, Scope::Git])),
+            None
+        );
+        assert_eq!(need.first_missing(held(&[Scope::Admin])), None);
+    }
+
+    #[test]
+    fn a_zone_assign_action_needs_write_and_git() {
+        let need = action_requirements("zone-assign").unwrap();
+        assert_eq!(need.verb, Verb::ZoneAssign);
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::Git]);
     }
 
     #[test]
@@ -207,5 +319,110 @@ mod tests {
         assert_eq!(invoke_resource(&req(None, Some("/p"), Some("s"))), "/p");
         assert_eq!(invoke_resource(&req(Some(""), None, Some("s"))), "s");
         assert_eq!(invoke_resource(&req(None, None, None)), "");
+    }
+
+    #[test]
+    fn an_agent_door_enforces_every_mapped_scope_on_the_real_caller() {
+        let open = |_: &'static capability::HostCapability| None;
+        let write = held(&[Scope::Write]);
+        // Write alone cannot reach a Git- or Admin-mapped action.
+        let git = agent_invoke_refusal("git-fetch", write, open).unwrap();
+        assert!(git.contains("git scope"), "{git}");
+        let write_git = held(&[Scope::Write, Scope::Git]);
+        let admin = agent_invoke_refusal("sandbox-profile", write_git, open).unwrap();
+        assert!(admin.contains("admin scope"), "{admin}");
+        // A write-mapped action passes, and so does a fully scoped caller.
+        assert_eq!(agent_invoke_refusal("mark-all-read", write, open), None);
+        assert_eq!(agent_invoke_refusal("git-fetch", write_git, open), None);
+        // The door's own exclusion wins even for a caller holding every scope.
+        let veto = |cap: &'static capability::HostCapability| {
+            (cap.id.as_str() == "worktrees.sandbox_profile_set").then(|| "excluded".to_owned())
+        };
+        let all = held(&[Scope::Write, Scope::Git, Scope::Admin]);
+        let why = agent_invoke_refusal("sandbox-profile", all, veto).unwrap();
+        assert!(why.contains("excluded"), "{why}");
+    }
+
+    #[test]
+    fn an_agent_door_reads_only_non_user_level_view_topics() {
+        for ok in [
+            "sessions",
+            "worktrees",
+            "status",
+            "panel:%2Frepo%2Fwt",
+            "panel:/repo/wt",
+        ] {
+            assert_eq!(agent_topic_refusal(ok), None, "{ok}");
+        }
+        for denied in [
+            "shares",
+            "config",
+            "usage",
+            "notifications",
+            "plugins",
+            "zzz",
+            "calendar:2026-12",
+        ] {
+            assert!(agent_topic_refusal(denied).is_some(), "{denied}");
+        }
+    }
+
+    #[test]
+    fn a_hello_reply_reports_the_callers_grant_not_the_sockets() {
+        let reply = serde_json::json!({
+            "proto": 1,
+            "scopes": ["read", "write", "git", "merge_add", "exec", "admin"],
+        });
+        let clamped = clamp_hello_scopes(reply.clone(), held(&[Scope::Read]));
+        assert_eq!(clamped["scopes"], serde_json::json!(["read"]));
+        let clamped = clamp_hello_scopes(reply, held(&[Scope::Write, Scope::Git]));
+        assert_eq!(
+            clamped["scopes"],
+            serde_json::json!(["read", "write", "git", "merge_add"])
+        );
+        assert_eq!(clamped["proto"], 1);
+    }
+
+    #[test]
+    fn merge_drain_and_zone_assign_audit_the_target_dispatch_acts_on() {
+        let req = |id: &str, worktree: Option<&str>, path: Option<&str>, args: serde_json::Value| {
+            ActionInvokeReq {
+                id: id.into(),
+                worktree: worktree.map(Into::into),
+                session: None,
+                path: path.map(Into::into),
+                args,
+            }
+        };
+        let drain_args = serde_json::json!({ "worktree": "/b" });
+        assert_eq!(
+            invoke_resource(&req("merge-drain", None, None, drain_args.clone())),
+            "/b"
+        );
+        assert_eq!(
+            invoke_resource(&req("merge-drain", Some("/a"), None, drain_args)),
+            "/b"
+        );
+        assert_eq!(
+            invoke_resource(&req("merge-drain", Some("/a"), None, serde_json::Value::Null)),
+            "/a"
+        );
+        let zone_args = serde_json::json!({ "repo": "/r" });
+        assert_eq!(
+            invoke_resource(&req("zone-assign", None, None, zone_args.clone())),
+            "/r"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), Some("/p"), zone_args)),
+            "/r"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), Some("/p"), serde_json::Value::Null)),
+            "/p"
+        );
+        assert_eq!(
+            invoke_resource(&req("zone-assign", Some("/w"), None, serde_json::Value::Null)),
+            "/w"
+        );
     }
 }

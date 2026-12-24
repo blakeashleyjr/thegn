@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc as tokio_mpsc;
 
+use thegn_core::client_timeouts;
 use thegn_core::control_wire::{
     ApplyLayoutRequest, EventDecoder, EventFrame, FeedFilter, Hello, LayoutApplyReply,
     MAX_WIRE_FRAME, PROTO_VERSION, SessionModel,
@@ -447,12 +448,12 @@ fn parse_response_body(status: u16, content_type: Option<&str>, bytes: &[u8]) ->
 
 /// Default time allowed to establish a control connection (socket connect,
 /// and for streams the WebSocket upgrade).
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = client_timeouts::CONNECT;
 /// Default total deadline for an ordinary finite control request.
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = client_timeouts::REQUEST;
 /// Total deadline for requests that legitimately run longer (session launch,
 /// worktree creation, tool runs, CI logs, previews).
-pub const DEFAULT_LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_LONG_REQUEST_TIMEOUT: Duration = client_timeouts::LONG_REQUEST;
 /// Extra time added to a caller-supplied `wait` timeout so the daemon's own
 /// timed-out answer arrives before the client gives up.
 pub const WAIT_GRACE: Duration = Duration::from_secs(30);
@@ -775,8 +776,8 @@ struct Liveness {
 /// Remote peers are pinged every 15 seconds and must produce inbound traffic
 /// (including Pong) within 45 seconds. Local Unix sockets use EOF instead.
 const REMOTE_LIVENESS: Liveness = Liveness {
-    ping_every: Duration::from_secs(15),
-    read_idle: Duration::from_secs(45),
+    ping_every: client_timeouts::PING_EVERY,
+    read_idle: client_timeouts::READ_IDLE,
 };
 
 /// The JSON envelope shared by SSE, plugin consumers, and CLI-facing client
@@ -784,10 +785,16 @@ const REMOTE_LIVENESS: Liveness = Liveness {
 /// drift from filter validation or SSE metadata.
 pub fn frame_json(frame: &EventFrame) -> Value {
     let mut value = match frame {
-        EventFrame::Hello(h) => json!({
-            "proto": h.proto, "proto_min": h.proto_min, "proto_max": h.proto_max,
-            "server": h.server, "scopes": h.scopes, "features": h.features,
-        }),
+        EventFrame::Hello(h) => {
+            let mut hello = json!({
+                "proto": h.proto, "proto_min": h.proto_min, "proto_max": h.proto_max,
+                "server": h.server, "scopes": h.scopes, "features": h.features,
+            });
+            if !h.limits.is_empty() {
+                hello["limits"] = json!(h.limits);
+            }
+            hello
+        }
         EventFrame::SessionModel(model) => json!({
             "session_id": model.session_id, "revision": model.revision, "model": model.model,
         }),
@@ -3503,6 +3510,16 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::store::DaemonRow;
 
+    #[test]
+    fn default_timeouts_come_from_the_shared_definition() {
+        use thegn_core::client_timeouts as shared;
+        assert_eq!(super::DEFAULT_CONNECT_TIMEOUT, shared::CONNECT);
+        assert_eq!(super::DEFAULT_REQUEST_TIMEOUT, shared::REQUEST);
+        assert_eq!(super::DEFAULT_LONG_REQUEST_TIMEOUT, shared::LONG_REQUEST);
+        assert_eq!(super::REMOTE_LIVENESS.ping_every, shared::PING_EVERY);
+        assert_eq!(super::REMOTE_LIVENESS.read_idle, shared::READ_IDLE);
+    }
+
     #[cfg(feature = "iroh")]
     #[test]
     fn selected_control_path_ignores_open_unselected_paths() {
@@ -3615,6 +3632,7 @@ mod tests {
                 server: "test daemon".into(),
                 features: Vec::new(),
                 scopes: vec![],
+                limits: Box::default(),
             });
             let snapshot = EventFrame::PaneSnapshot {
                 session: "session-1".into(),
@@ -3816,6 +3834,7 @@ mod tests {
             server: "test daemon".into(),
             features: Vec::new(),
             scopes: vec![],
+            limits: Box::default(),
         };
         let publisher_tx = frames.clone();
         let mut publisher_observed_full = false;
@@ -4054,7 +4073,8 @@ mod tests {
                 proto_max: PROTO_VERSION,
                 server: "d".into(),
                 features: Vec::new(),
-                scopes: vec![]
+                scopes: vec![],
+                limits: Box::default(),
             })),
             Err(StreamEnd::Protocol(_))
         ));
@@ -4199,6 +4219,7 @@ mod tests {
                 server: "test daemon".into(),
                 features: Vec::new(),
                 scopes: vec![],
+                limits: Box::default(),
             }))
             .unwrap_err();
         assert!(matches!(end, StreamEnd::Protocol(_)));
@@ -4267,6 +4288,7 @@ mod tests {
                     server: "daemon".into(),
                     features: Vec::new(),
                     scopes: vec![],
+                    limits: Box::default(),
                 }),
                 EventFrame::Lease {
                     session: "s2".into(),
@@ -4359,6 +4381,7 @@ mod tests {
                     server: "daemon".into(),
                     features: Vec::new(),
                     scopes: vec![],
+                    limits: Box::default(),
                 }),
                 largest,
             ] {
@@ -4418,6 +4441,7 @@ mod tests {
                     server: "daemon".into(),
                     features: Vec::new(),
                     scopes: vec![],
+                    limits: Box::default(),
                 })
                 .encode()
                 .into(),
@@ -4499,6 +4523,7 @@ mod tests {
                 server: "daemon".into(),
                 features: Vec::new(),
                 scopes: vec![],
+                limits: Box::default(),
             });
             ws.send(Message::Binary(hello.encode().into()))
                 .await
@@ -4554,6 +4579,7 @@ mod tests {
                     server: "daemon".into(),
                     features: Vec::new(),
                     scopes: vec![],
+                    limits: Box::default(),
                 }),
                 EventFrame::PaneSnapshot {
                     session: "s1".into(),
@@ -6322,6 +6348,7 @@ mod tests {
                 server: "oldhost thegn 0.0".into(),
                 features: Vec::new(),
                 scopes: vec![],
+                limits: Box::default(),
             });
             let _ = ws.send(Message::Binary(hello.encode().into())).await; // best-effort: test fixture; client may be gone
             let _ = ws.next().await; // hold the socket open until the client reacts // best-effort: hold open; client may be gone

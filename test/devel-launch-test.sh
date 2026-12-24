@@ -68,6 +68,7 @@ mkdir -p "$tmp/home/.config/thegn-dev" "$tmp/bin" "$tmp/stub"
 cat >"$tmp/stub/thegn" <<'EOF'
 #!/bin/sh
 env >"$STUB_OUT"
+if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT"; fi
 EOF
 chmod +x "$tmp/stub/thegn"
 cat >"$tmp/bin/getent" <<'EOF'
@@ -78,12 +79,12 @@ chmod +x "$tmp/bin/getent"
 
 dev_print_env="$(STUB_OUT="$tmp/print-env.stub.env" HOME="$tmp/home" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" "$launcher" --print-env)"
-contains "$dev_print_env" "export PATH='$tmp/stub:$tmp/bin:"
-
-dedup_print_env="$(STUB_OUT="$tmp/dedup.stub.env" HOME="$tmp/home" PATH="$tmp/stub:$tmp/bin:$PATH" \
-  THEGN_DEVEL_BIN="$tmp/stub/thegn" "$launcher" --print-env)"
-contains "$dedup_print_env" "export PATH='$tmp/stub:$tmp/bin:"
-[[ $dedup_print_env != *"export PATH='$tmp/stub:$tmp/stub:"* ]] || fail 'dev binary directory was duplicated on PATH'
+# `thegn` on PATH stays stable (THE-4035): managed dev/debug entries are removed.
+contains "$dev_print_env" "export PATH='$tmp/bin:$PATH'"
+contains "$dev_print_env" "export XDG_STATE_HOME='$tmp/home/.thegn-devel/state'"
+debug_print_env="$(HOME="$tmp/home" PATH="$tmp/bin:$PATH" "$launcher" --debug --print-env)"
+contains "$debug_print_env" "export XDG_STATE_HOME='$tmp/home/.thegn-devel-debug/state'"
+contains "$debug_print_env" "export THEGN_DIR='$tmp/home/.thegn-devel-debug/home'"
 
 STUB_OUT="$tmp/stub.env" HOME="$tmp/home" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" THEGN_SESSION_ID=x XDG_RUNTIME_DIR="$tmp/run0" \
@@ -94,7 +95,57 @@ fi
 stub_env="$(<"$tmp/stub.env")"
 contains "$stub_env" "XDG_RUNTIME_DIR=$tmp/run0"
 contains "$stub_env" 'THEGN_CHANNEL=dev'
-contains "$stub_env" "PATH=$tmp/stub:"
+grep -qxF "PATH=$tmp/bin:$PATH" "$tmp/stub.env" || fail 'launch changed PATH'
+
+# The stable Home Manager entry point escapes managed dev roots while the dev
+# launcher keeps them, even when both inherit the same pane environment.
+sed "s|@THEGN_REAL_BIN@|$tmp/stub/thegn|" "$repo/scripts/stable-launch.sh" >"$tmp/stable-thegn"
+chmod +x "$tmp/stable-thegn"
+COMMAND_OUT="$tmp/stable-command" STUB_OUT="$tmp/stable.env" HOME="$tmp/home" \
+  XDG_STATE_HOME="$tmp/home/.thegn-devel/state" THEGN_DIR="$tmp/home/.thegn-devel/home" \
+  THEGN_CONFIG_DIR="$tmp/home/.config/thegn-dev" THEGN_NO_MIGRATE=1 THEGN_CHANNEL=dev \
+  THEGN_CONTROL_ADDR=127.0.0.1:5 THEGN_CONTROL_TOKEN=secret THEGN_PROFILE=work \
+  THEGN_DEFAULT_STATE_HOME="$tmp/home/.local/state" "$tmp/stable-thegn"
+grep -qxF "XDG_STATE_HOME=$tmp/home/.local/state" "$tmp/stable.env" || fail 'stable launcher kept dev state'
+grep -qxF "THEGN_CONFIG_DIR=$tmp/home/.config/thegn" "$tmp/stable.env" || fail 'stable launcher kept dev config'
+for name in THEGN_CHANNEL THEGN_DIR THEGN_NO_MIGRATE THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_PROFILE THEGN_DEFAULT_STATE_HOME; do
+  if grep -q "^$name=" "$tmp/stable.env"; then fail "stable launcher leaked $name"; fi
+done
+
+# Intentional scratch roots pass through unchanged.
+COMMAND_OUT="$tmp/scratch-command" STUB_OUT="$tmp/scratch.env" HOME="$tmp/home" \
+  XDG_STATE_HOME="$tmp/scratch-state" THEGN_CHANNEL=dev "$tmp/stable-thegn"
+grep -qxF "XDG_STATE_HOME=$tmp/scratch-state" "$tmp/scratch.env" || fail 'stable launcher replaced explicit scratch state'
+COMMAND_OUT="$tmp/selected-command" STUB_OUT="$tmp/selected.env" HOME="$tmp/home" \
+  XDG_STATE_HOME="$tmp/home/.thegn-devel/state" THEGN_CHANNEL=dev \
+  THEGN_INSTANCE_SELECTED=1 "$tmp/stable-thegn" --instance dev
+grep -qxF "XDG_STATE_HOME=$tmp/home/.thegn-devel/state" "$tmp/selected.env" || fail 'stable launcher rewrote an explicitly selected instance'
+
+# thegn-debug runs the debug build with throwaway roots and no pane identity.
+mkdir -p "$tmp/checkout/target/debug"
+cp "$tmp/stub/thegn" "$tmp/checkout/target/debug/thegn"
+STUB_OUT="$tmp/debug.stub.env" THEGN_SESSION_ID=x THEGN_CONTROL_ADDR=127.0.0.1:5 \
+  THEGN_CONTROL_TOKEN=secret THEGN_PROFILE=work THEGN_DEFAULT_STATE_HOME="$tmp/home/.local/state" \
+  XDG_STATE_HOME="$tmp/home/.local/state" \
+  THEGN_DEBUG_BIN="$tmp/checkout/target/debug/thegn" "$repo/scripts/thegn-debug.sh"
+debug_root="$(cd "$tmp/checkout/target" && pwd -P)/thegn-debug"
+grep -qxF "XDG_STATE_HOME=$debug_root/state" "$tmp/debug.stub.env" || fail 'thegn-debug kept the inherited state root'
+grep -qxF "THEGN_CONFIG_DIR=$debug_root/config" "$tmp/debug.stub.env" || fail 'thegn-debug kept the inherited config dir'
+if grep -q '^THEGN_SESSION_ID=' "$tmp/debug.stub.env"; then
+  fail 'thegn-debug leaked THEGN_SESSION_ID'
+fi
+for name in THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_PROFILE THEGN_DEFAULT_STATE_HOME THEGN_CHANNEL; do
+  if grep -q "^$name=" "$tmp/debug.stub.env"; then
+    fail "thegn-debug leaked $name"
+  fi
+done
+
+# Dev shells: `thegn` must not resolve under target/, so nothing there goes on PATH.
+if grep -nE 'PATH=.*target/' "$repo/flake.nix"; then
+  fail 'flake.nix puts a target/ directory on PATH'
+fi
+contains "$(<"$repo/flake.nix")" 'command -v thegn'
+[[ $(grep -c 'thegnDebug' "$repo/flake.nix") -eq 4 ]] || fail 'a dev shell lost the thegn-debug shim'
 
 mkdir -p "$tmp/a b/scripts"
 cp "$launcher" "$tmp/a b/scripts/devel-launch.sh"
@@ -112,6 +163,17 @@ cp "$launcher" "$tmp/co/scripts/devel-launch.sh"
 # The launcher reads instance-layout.txt from its checkout root (THE-3087 class: fixtures must carry it).
 cp "$(dirname "$launcher")/../instance-layout.txt" "$tmp/co/instance-layout.txt"
 chmod +x "$tmp/co/scripts/devel-launch.sh"
+mkdir -p "$tmp/co/target/debug"
+cat >"$tmp/co/target/debug/thegn" <<'EOF'
+#!/bin/sh
+exit 99
+EOF
+chmod +x "$tmp/co/target/debug/thegn"
+COMMAND_OUT="$tmp/resolved-thegn" STUB_OUT="$tmp/co.stub.env" HOME="$tmp/home" \
+  PATH="$tmp/co/target/debug:$tmp/bin:$PATH" THEGN_DEVEL_BIN="$tmp/stub/thegn" \
+  "$tmp/co/scripts/devel-launch.sh"
+grep -qxF "$tmp/bin/thegn" "$tmp/resolved-thegn" || fail 'inherited stale target/debug thegn won command -v'
+grep -qxF "PATH=$tmp/bin:$PATH" "$tmp/co.stub.env" || fail 'launcher kept managed debug PATH entry'
 if HOME="$tmp/home" PATH="$tmp/bin:$PATH" THEGN_DEVEL_BIN="$tmp/missing" \
   "$tmp/co/scripts/devel-launch.sh" >"$tmp/missing.out" 2>"$tmp/missing.err"; then
   fail 'launch without a binary succeeded'
@@ -137,14 +199,19 @@ printf '%s\n' 'worktrees_dir = "~/.thegn/worktrees"' 'branch_prefix = "tg/"' 'pi
 cp "$tmp/h2/.config/thegn/config.toml" "$tmp/h2-stable.copy"
 STUB_OUT="$tmp/h2.stub.env" HOME="$tmp/h2" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h2-run" "$launcher"
-h2_cfg="$tmp/h2/.config/thegn-dev/config.toml"
-[[ -f $h2_cfg ]] || fail 'stable config was not seeded'
-[[ $(stat -c %a "$h2_cfg") == 600 ]] || fail 'seeded config is not mode 600'
+h2_cfg="$tmp/h2/.config/thegn-dev/overlay.toml"
+[[ -f $h2_cfg ]] || fail 'overlay was not written'
+[[ ! -e $tmp/h2/.config/thegn-dev/config.toml ]] || fail 'a full dev config.toml was seeded'
+[[ $(stat -c %a "$h2_cfg") == 600 ]] || fail 'overlay is not mode 600'
 contains "$(<"$h2_cfg")" 'bind = "127.0.0.1:5381"'
 contains "$(<"$h2_cfg")" '[model_proxy]'
 contains "$(<"$h2_cfg")" 'listen = "127.0.0.1:8384"'
-contains "$(<"$h2_cfg")" 'x = 1'
-contains "$(<"$h2_cfg")" 'picker = "auto"'
+if [[ $(<"$h2_cfg") == *'x = 1'* ]]; then
+  fail 'overlay copied a workspace key from the shared config'
+fi
+if [[ $(<"$h2_cfg") == *'picker = "auto"'* ]]; then
+  fail 'overlay copied a workspace key from the shared config'
+fi
 if grep -Eq '^(worktrees_dir|branch_prefix)' "$h2_cfg"; then
   fail "seed carried over stable's worktree store or branch prefix"
 fi
@@ -161,26 +228,40 @@ chmod 0444 "$tmp/h3/stable.toml"
 ln -s "$tmp/h3/stable.toml" "$tmp/h3/.config/thegn/config.toml"
 STUB_OUT="$tmp/h3.stub.env" HOME="$tmp/h3" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h3-run" "$launcher"
-h3_cfg="$tmp/h3/.config/thegn-dev/config.toml"
-[[ -f $h3_cfg && ! -L $h3_cfg ]] || fail 'symlink source did not produce a regular seed'
-[[ $(stat -c %a "$h3_cfg") == 600 ]] || fail 'symlink seed is not mode 600'
+h3_cfg="$tmp/h3/.config/thegn-dev/overlay.toml"
+[[ -f $h3_cfg && ! -L $h3_cfg ]] || fail 'symlinked shared config did not produce a regular overlay'
+[[ $(stat -c %a "$h3_cfg") == 600 ]] || fail 'overlay beside a symlinked shared config is not mode 600'
 
 mkdir -p "$tmp/h4/.config"
 STUB_OUT="$tmp/h4.stub.env" HOME="$tmp/h4" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h4-run" "$launcher"
-h4_cfg="$tmp/h4/.config/thegn-dev/config.toml"
+h4_cfg="$tmp/h4/.config/thegn-dev/overlay.toml"
 contains "$(<"$h4_cfg")" '[serve]'
 contains "$(<"$h4_cfg")" 'bind = "127.0.0.1:5381"'
 contains "$(<"$h4_cfg")" '[model_proxy]'
 contains "$(<"$h4_cfg")" 'listen = "127.0.0.1:8384"'
 
-mkdir -p "$tmp/h5/.config/thegn"
-printf '%s\n' '[serve]' 'topology = "direct"' >"$tmp/h5/.config/thegn/config.toml"
+# migration: an old full dev config becomes an overlay of its instance keys
+mkdir -p "$tmp/h5/.config/thegn" "$tmp/h5/.config/thegn-dev"
+printf '%s\n' '[ui]' 'x = 2' 'same = 1' >"$tmp/h5/.config/thegn/config.toml"
+printf '%s\n' 'worktrees_dir = "/w/dev"' '[serve]' 'bind = "127.0.0.1:5399"' \
+  '[ui]' 'x = 1' 'same = 1' '[other]' 'worktrees_dir = "/nested"' 'only = true' \
+  >"$tmp/h5/.config/thegn-dev/config.toml"
 STUB_OUT="$tmp/h5.stub.env" HOME="$tmp/h5" PATH="$tmp/bin:$PATH" \
-  THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h5-run" "$launcher"
-h5_cfg="$tmp/h5/.config/thegn-dev/config.toml"
-[[ $(grep -c '^\[serve\]$' "$h5_cfg") -eq 1 ]] || fail 'seed duplicated the serve table'
-[[ $(grep -c '^bind = "127.0.0.1:5381"$' "$h5_cfg") -eq 1 ]] || fail 'seed did not add one serve bind'
+  THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h5-run" "$launcher" 2>"$tmp/h5.err"
+h5_dir="$tmp/h5/.config/thegn-dev"
+[[ ! -e $h5_dir/config.toml && -f $h5_dir/config.toml.pre-overlay ]] || fail 'old dev config was not set aside'
+h5_cfg="$(<"$h5_dir/overlay.toml")"
+contains "$h5_cfg" 'worktrees_dir = "/w/dev"'
+contains "$h5_cfg" 'bind = "127.0.0.1:5399"'
+contains "$h5_cfg" 'listen = "127.0.0.1:8384"'
+[[ $h5_cfg != *'/nested'* ]] || fail 'a worktrees_dir inside a table was carried'
+[[ $h5_cfg == *'worktrees_dir'*'[serve]'* ]] || fail 'worktrees_dir was not written before the first table'
+h5_err="$(<"$tmp/h5.err")"
+contains "$h5_err" 'dropped (only in the old dev config): other.worktrees_dir'
+contains "$h5_err" 'dropped (only in the old dev config): other.only'
+contains "$h5_err" 'dropped (shared value now applies): ui.x was 1, shared has 2'
+contains "$h5_err" '1 other key(s) were identical to the shared config'
 
 readonly_home="$tmp/readonly-home"
 mkdir -p "$readonly_home"

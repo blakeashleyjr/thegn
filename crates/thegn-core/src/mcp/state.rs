@@ -367,6 +367,71 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                       label and granted scopes. Requires a running daemon.",
         args: &[],
     },
+    // THE-3965: the greeting, the view snapshot and the native action
+    // registry, scope-gated like every other tool.
+    StateToolSpec {
+        cap: "hello",
+        description: "The control service's greeting: server label, protocol version, \
+                      features and the caller's scopes. Read-only; requires a running daemon.",
+        args: &[],
+    },
+    StateToolSpec {
+        cap: "views.get",
+        description: "Read one view topic's current body (sessions, worktrees, panel, \
+                      status, …) without subscribing. Read-only; requires a running daemon.",
+        args: &[ArgSpec {
+            name: "topic",
+            kind: ArgKind::String,
+            required: true,
+            description: "View topic id, e.g. `sessions` or `worktrees`",
+        }],
+    },
+    StateToolSpec {
+        cap: "actions.list",
+        description: "List native actions with their audited dispatch routes, contexts, \
+                      whether each is invokable, and default chords. Read-only; requires a \
+                      running daemon.",
+        args: &[],
+    },
+    StateToolSpec {
+        cap: "actions.invoke",
+        description: "Invoke an audited Catalog or Session native action by id (see \
+                      `actions_list`). Needs `write` plus the scope of the capability a \
+                      Catalog action maps to; an action whose capability this server does \
+                      not expose is refused. Requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "id",
+                kind: ArgKind::String,
+                required: true,
+                description: "Action id from `actions_list`",
+            },
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: false,
+                description: "Target worktree path, for worktree-context actions",
+            },
+            ArgSpec {
+                name: "session",
+                kind: ArgKind::String,
+                required: false,
+                description: "Target session id, for session-context actions",
+            },
+            ArgSpec {
+                name: "path",
+                kind: ArgKind::String,
+                required: false,
+                description: "Target path, for path-context actions",
+            },
+            ArgSpec {
+                name: "args",
+                kind: ArgKind::Object,
+                required: false,
+                description: "Action arguments, matching the action's published schema",
+            },
+        ],
+    },
     StateToolSpec {
         cap: "ci.runs",
         description: "List cached CI runs and their bounded job metadata for a worktree. \
@@ -1744,6 +1809,11 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "pr.status",
     "leases.list",
     "me",
+    // THE-3965: greeting, view snapshot and native action registry.
+    "hello",
+    "views.get",
+    "actions.list",
+    "actions.invoke",
     "ci.runs",
     "ci.logs",
     "calendar.events",
@@ -1803,6 +1873,70 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "workers.cancel",
 ];
 
+/// Keep only MCP capabilities that the Lead confinement policy permits.
+/// Unknown capability ids fail closed, as do capabilities whose catalog verb
+/// is refused to a Lead.
+pub fn lead_allowed_caps(caps: &[&'static str]) -> Vec<&'static str> {
+    caps.iter()
+        .copied()
+        .filter(|id| {
+            lookup(id).is_some_and(|cap| {
+                !matches!(
+                    crate::lead_confine::rule(cap.verb),
+                    crate::lead_confine::Rule::Refuse(_)
+                )
+            })
+        })
+        .collect()
+}
+
+/// Render the documentation table for capabilities available to a Lead.
+pub fn lead_tool_surface_table() -> String {
+    let mut rows = vec![(
+        "Tool".to_string(),
+        "Scope".to_string(),
+        "What it does".to_string(),
+    )];
+    for cap_id in lead_allowed_caps(MCP_STATE_CAPS) {
+        if let Some(cap) = lookup(cap_id) {
+            rows.push((
+                format!("`{}`", cap.id.tool_name()),
+                scope_of(cap).as_str().to_string(),
+                cap.summary.to_string(),
+            ));
+        }
+    }
+    let widths = [
+        rows.iter().map(|row| row.0.len()).max().unwrap_or(4),
+        rows.iter().map(|row| row.1.len()).max().unwrap_or(5),
+        rows.iter().map(|row| row.2.len()).max().unwrap_or(12),
+    ];
+    let mut table = format!(
+        "| {:width0$} | {:width1$} | {:width2$} |\n| {} | {} | {} |\n",
+        rows[0].0,
+        rows[0].1,
+        rows[0].2,
+        "-".repeat(widths[0]),
+        "-".repeat(widths[1]),
+        "-".repeat(widths[2]),
+        width0 = widths[0],
+        width1 = widths[1],
+        width2 = widths[2],
+    );
+    for row in rows.iter().skip(1) {
+        table.push_str(&format!(
+            "| {:width0$} | {:width1$} | {:width2$} |\n",
+            row.0,
+            row.1,
+            row.2,
+            width0 = widths[0],
+            width1 = widths[1],
+            width2 = widths[2],
+        ));
+    }
+    table
+}
+
 /// The injected data fetch: `(capability id, tool arguments) → payload JSON`.
 /// `Err(msg)` becomes a JSON-RPC error (e.g. "daemon not reachable — …").
 /// Arguments have already passed [`validate_args`] against the tool's
@@ -1820,6 +1954,9 @@ pub struct StateRouter<'a> {
     /// Allowed capability ids (host-computed from `--scopes` and any
     /// tool-specific interlock, e.g. `--allow-session-input`).
     allowed: Vec<&'static str>,
+    /// When set, Lead-refused rows are hidden from discovery while calls still
+    /// reach the daemon's confinement policy for its authoritative refusal.
+    lead_confined: bool,
     fetch: Box<FetchFn<'a>>,
     typed_fetch: Option<Box<TypedFetchFn<'a>>>,
     /// Self-asserted caller label (`THEGN_CALLER`), audit-only: it is logged
@@ -1836,6 +1973,7 @@ impl<'a> StateRouter<'a> {
     ) -> Self {
         Self {
             allowed,
+            lead_confined: false,
             fetch: Box::new(fetch),
             typed_fetch: None,
             caller: None,
@@ -1850,11 +1988,19 @@ impl<'a> StateRouter<'a> {
     ) -> Self {
         Self {
             allowed,
+            lead_confined: false,
             fetch: Box::new(|_, _| Err("typed fetch is not installed".to_string())),
             typed_fetch: Some(Box::new(fetch)),
             caller: None,
             worktree_scope: None,
         }
+    }
+
+    /// Hide capabilities refused by Lead confinement from `tools/list`.
+    #[must_use]
+    pub fn with_lead_confinement(mut self, lead_confined: bool) -> Self {
+        self.lead_confined = lead_confined;
+        self
     }
 
     /// Attach the audit-only caller label (see [`super::caller`]). Never
@@ -1881,7 +2027,16 @@ impl<'a> StateRouter<'a> {
     pub fn tool_entries(&self) -> Vec<Value> {
         STATE_TOOLS
             .iter()
-            .filter(|t| self.allowed.contains(&t.cap))
+            .filter(|t| {
+                self.allowed.contains(&t.cap)
+                    && (!self.lead_confined
+                        || lookup(t.cap).is_some_and(|cap| {
+                            !matches!(
+                                crate::lead_confine::rule(cap.verb),
+                                crate::lead_confine::Rule::Refuse(_)
+                            )
+                        }))
+            })
             .map(|t| {
                 json!({
                     "name": tool_name(t.cap),
@@ -2355,6 +2510,22 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
         | "workers.cancel" => {
             crate::worker_api::validate_id(args.get("id").and_then(Value::as_str).unwrap_or(""))?;
         }
+        // The topic fills one URL path segment of `GET /v1/views/{topic}`; the
+        // route builder encodes it whole, so the only question is whether it is
+        // a topic the wire contract names (`panel:/repo/wt` and its
+        // percent-encoded spelling both are; `a/b` and `..` are not).
+        "views.get" => {
+            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                crate::view::TopicId::parse(topic),
+                crate::view::TopicId::Unknown(_)
+            ) {
+                return Err("`topic` must be a known view topic id".into());
+            }
+        }
+        "actions.invoke" if !non_empty("id") => {
+            return Err("`id` must be a non-empty string".into());
+        }
         _ => {}
     }
     Ok(())
@@ -2404,6 +2575,14 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
             if let Some(v) = out.get("prompt").and_then(Value::as_str) {
                 let digest = text_digest(v);
                 out.insert("prompt".to_string(), json!(digest));
+            }
+        }
+        // Native action arguments are free-form (they can carry typed text):
+        // audit their shape, never their content.
+        "actions.invoke" => {
+            if let Some(v) = out.get("args").filter(|v| !v.is_null()) {
+                let digest = text_digest(&v.to_string());
+                out.insert("args".to_string(), json!(digest));
             }
         }
         "workers.send" => {
@@ -3056,6 +3235,83 @@ mod tests {
         assert_eq!(split["properties"]["rows"]["type"], "integer");
         assert_eq!(split["properties"]["cols"]["type"], "integer");
         assert_eq!(split["properties"].as_object().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn lead_tool_filter_removes_every_refused_capability() {
+        let allowed = lead_allowed_caps(MCP_STATE_CAPS);
+        assert!(!allowed.contains(&"sessions.split"));
+        assert!(!allowed.contains(&"sessions.fork"));
+        assert!(!allowed.contains(&"merge.drain"));
+        assert!(allowed.contains(&"sessions.input"));
+        assert!(allowed.iter().all(|id| {
+            lookup(id).is_some_and(|cap| {
+                !matches!(
+                    crate::lead_confine::rule(cap.verb),
+                    crate::lead_confine::Rule::Refuse(_)
+                )
+            })
+        }));
+
+        let router = StateRouter::new(allowed, |_, _| Ok(json!(null)));
+        let entries = router.tool_entries();
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&"sessions_split"));
+        assert!(!names.contains(&"sessions_fork"));
+        assert!(names.contains(&"sessions_input"));
+        for name in names {
+            let cap_id = MCP_STATE_CAPS
+                .iter()
+                .find(|id| tool_name(id) == name)
+                .unwrap();
+            let cap = lookup(cap_id).unwrap();
+            assert!(matches!(
+                crate::lead_confine::rule(cap.verb),
+                crate::lead_confine::Rule::Allow | crate::lead_confine::Rule::AllowIf
+            ));
+        }
+    }
+
+    #[test]
+    fn lead_confined_listing_still_routes_hidden_calls_to_daemon() {
+        use std::cell::Cell;
+
+        let fetched = Cell::new(false);
+        let router = StateRouter::new(vec!["sessions.split"], |cap, _| {
+            fetched.set(true);
+            Ok(json!({"cap": cap}))
+        })
+        .with_lead_confinement(true);
+        assert!(router.tool_entries().is_empty());
+        let result = router.call("sessions_split", &json!({"session": "s1"}));
+        assert!(result.is_some());
+        assert!(result.unwrap().is_ok());
+        assert!(fetched.get());
+    }
+
+    #[test]
+    fn lead_tool_surface_docs_match_the_confinement_filter() {
+        let doc = include_str!("../../../../docs/help/ai-usage.md");
+        let start = doc.find("<!-- lead-tool-surface-start -->").unwrap()
+            + "<!-- lead-tool-surface-start -->\n".len();
+        let end = doc.find("<!-- lead-tool-surface-end -->").unwrap();
+        assert!(start < end);
+        let table = &doc[start..end];
+        assert_eq!(table, lead_tool_surface_table());
+    }
+
+    #[test]
+    fn lead_skill_capabilities_match_authoring_policy() {
+        let skill = include_str!("../../../../extensions/skills/lead/SKILL.md");
+        assert!(skill.starts_with("---\nname: lead\n"));
+        assert!(skill.contains("harnesses: claude\n"));
+        assert!(skill.contains("limited to four actions:"));
+        for action in crate::automation_authoring::LEAD_ALLOWED_ACTIONS {
+            assert!(skill.contains(&format!("`{action}`")), "missing {action}");
+        }
     }
 
     #[test]
@@ -3791,6 +4047,77 @@ mod tests {
     }
 
     #[test]
+    fn greeting_views_and_actions_are_scope_gated_tools() {
+        // THE-3965: hello / views.get / actions.list are read tools,
+        // actions.invoke needs write — the scope table decides, not a tag.
+        let read_only: Vec<&'static str> = MCP_STATE_CAPS
+            .iter()
+            .copied()
+            .filter(|cap| lookup(cap).is_some_and(|c| scope_of(c) == Scope::Read))
+            .collect();
+        let r = StateRouter::new(read_only, |cap, args| Ok(json!({"cap": cap, "args": args})));
+        let names: Vec<String> = r
+            .tool_entries()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+        for listed in ["hello", "views_get", "actions_list"] {
+            assert!(
+                names.iter().any(|n| n == listed),
+                "{listed} listed for read"
+            );
+        }
+        assert!(!names.iter().any(|n| n == "actions_invoke"));
+        assert!(r.call("hello", &json!({})).unwrap().is_ok());
+        assert!(
+            r.call("views_get", &json!({"topic": "sessions"}))
+                .unwrap()
+                .is_ok()
+        );
+        assert!(r.call("actions_list", &json!({})).unwrap().is_ok());
+        let (code, msg) = r
+            .call("actions_invoke", &json!({"id": "fork-session"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code, -32001);
+        assert!(msg.contains("scope `write`"), "{msg}");
+
+        let w = StateRouter::new(all_caps(), |_, _| Ok(json!({"ok": true})));
+        assert!(
+            w.call(
+                "actions_invoke",
+                &json!({"id": "fork-session", "args": {}})
+            )
+            .unwrap()
+            .is_ok()
+        );
+        // A panel topic names a worktree path: both spellings are valid and
+        // reach the route builder as one encoded path segment.
+        for ok in ["panel:/repo/wt", "panel:%2Frepo%2Fwt", "sessions"] {
+            assert!(w.call("views_get", &json!({"topic": ok})).unwrap().is_ok());
+        }
+        for bad in [
+            json!({"topic": ""}),
+            json!({"topic": "a/b"}),
+            json!({"topic": ".."}),
+            json!({"topic": "panel:/repo/../other"}),
+        ] {
+            let (code, _) = w.call("views_get", &bad).unwrap().unwrap_err();
+            assert_eq!(code, -32602, "{bad}");
+        }
+        let (code, _) = w
+            .call("actions_invoke", &json!({"id": " "}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code, -32602);
+        let audited = redact_for_audit(
+            "actions.invoke",
+            &json!({"id": "x", "args": {"text": "secret words"}}),
+        );
+        assert!(!audited.to_string().contains("secret words"), "{audited}");
+    }
+
+    #[test]
     fn call_unknown_tool_is_not_mine() {
         let r = StateRouter::new(all_caps(), |_, _| Ok(json!(null)));
         assert!(r.call("read_doc", &json!({})).is_none());
@@ -3904,8 +4231,12 @@ mod tests {
             "workers.list",
             "workers.status",
             "workers.transcript",
+            "hello",
+            "views.get",
+            "actions.list",
         ];
         let write = [
+            "actions.invoke",
             "editor.open",
             "notify.push",
             "sessions.open",

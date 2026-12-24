@@ -1756,6 +1756,9 @@ command = "git diff"
 # persisted; a failure degrades to skipping the key):
 # [secrets]
 # key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
+#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
+# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
+# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key, or keychain:ACCOUNT (macOS login Keychain); seals the managed file store
 # [secrets.resolvers]
 # pass = "pass show {ref}"        # value "pass:work/anthropic" → runs `pass show work/anthropic`
 # op   = "op read {value}"        # {value} = the full "op://vault/item/field"
@@ -2076,67 +2079,6 @@ command = "git diff"
 # on_blocked = "escalate"
 # requires = []
 
-# ── Declarative workflows ([workflow] and [workflows.<name>]) ───────────────
-# Workflow charts are format-neutral configuration data. `next` can be one
-# destination name or an ordered list of conditional `{ if, goto }` rules.
-# Legacy [[pipeline.stages]] above is projected into the reserved in-memory
-# `pipeline` workflow. Define another name here for a custom chart.
-# [workflow]
-# default = "project"
-# paused = false
-# select = [{ labels_any = ["urgent"], workflow = "project" }]
-#
-# [workflows.project]
-# start = "implement"
-# max_total_step_runs = 20
-# [[workflows.project.steps]]
-# name = "implement"
-# kind = "implement"          # implement | review | docs | agent | gate | approval | lead_decision | land
-# when = { all = [{ label = "urgent" }, { any = [{ path = "src/**" }, { not = { tests = "test-failure" } }] }, { verdict = "pass" }, { cost = ">=10" }, { visits = "<2" }] }
-# agent = "coder"
-# prompt = "Implement the requested change."
-# inputs = []
-# after = []
-# verdicts = ["pass", "fail", "needs_human"]
-# block_verdict = "needs_human"
-# block_severity = "high"
-# failover = "reviewer"
-# next = "review"
-#
-# [[workflows.project.steps]]
-# name = "review"
-# kind = "review"
-# inputs = ["implement"]
-# after = ["implement"]
-# verdict_of = "implement"
-# requires = ["parent_artifact"]
-# use = "implement"
-# max_visits = 2
-# max_step_runs = 4
-# on_exhausted = "gate"
-# verdicts = ["pass", "fail", "needs_human"]
-# next = [
-#   { if = { verdict = "pass" }, goto = "decision" },
-#   { if = { verdict = "fail" }, goto = "implement" },
-#   { goto = "decision" },
-# ]
-#
-# [[workflows.project.steps]]
-# name = "decision"
-# kind = "lead_decision"
-# choices = ["gate", "land"]
-# next = "gate"
-#
-# [[workflows.project.steps]]
-# name = "gate"
-# kind = "gate"
-# tasks = ["nextest"]
-# next = "land"
-#
-# [[workflows.project.steps]]
-# name = "land"
-# kind = "land"
-#
 # Headless transport-error retry (THE-86): the daemon parks nonzero exits for
 # human review unless a future trusted typed exit signal is available. Final
 # terminal screen is ignored as exit evidence and never authorizes a relaunch.
@@ -2144,14 +2086,17 @@ command = "git diff"
 # can park a row but never finish one (it writes neither `done` nor `failed`).
 # Signature lists below remain for compatibility but are not consulted.
 #
-#   enabled               master switch for automatic retry (default true)
+#   enabled               master switch (default false). INERT even when true:
+#                         no typed exit category exists yet (LD-38), so every
+#                         nonzero exit is parked and nothing is relaunched;
+#                         `config validate` and `doctor lead` warn about it
 #   max_attempts          retry budget for trusted typed evidence; no typed
 #                         evidence is wired yet, so current exits do not retry
 #   backoff_ms            base backoff; doubles per attempt, capped at 60 s
 #   transport_signatures  deprecated compatibility setting; ignored
 #   limit_signatures      deprecated compatibility setting; ignored
 # [pipeline.transport_retry]
-# enabled = true
+# enabled = false
 # max_attempts = 3
 # backoff_ms = 2000
 # transport_signatures = ["connection error.", "overloaded_error", "bad gateway"]
@@ -4845,13 +4790,13 @@ bind = "127.0.0.1:5380"
 # only on a private network such as a Fly 6PN address (`[::]:8080`).
 health_bind = ""
 # `direct`: plaintext and loopback-only. `tls-terminated`: a TLS reverse proxy
-# on this same machine owns certificates and forwards HTTP, WebSocket, and gRPC
+# on this same machine owns certificates and forwards HTTP and WebSocket
 # to the loopback backend. `tunnel`: an SSH/other encrypted tunnel exposes a
 # client-local plaintext endpoint while the backend remains loopback.
 topology = "direct"
 # Host/port clients actually dial. `advertise_host` is required for
 # tls-terminated/tunnel. Port 0 derives the backend port, except TLS defaults to
-# 443. Pairing URLs derive http/https and ws/wss/grpc/grpcs from this policy.
+# 443. Pairing URLs derive http/https and ws/wss from this policy.
 advertise_host = ""
 advertise_port = 0
 # Emergency-only direct plaintext exposure. Without this exact opt-in, any
@@ -4890,11 +4835,16 @@ device_token_idle_days = 30
 device_token_max_days = 90
 
 [serve.iroh]
+# Iroh control listener `thegn serve` starts when no --iroh-direct/--iroh-relay
+# flag is given: "off" (default), "direct" (direct-only, never relays or
+# lookup) or "relay" (uses the relay policy below; dev channel only). A flag
+# always wins.
+listen = "off"
 # Relay for the Iroh listener: "off" (default, no relay), "custom" (your own
 # self-hosted iroh-relay; list it in relay_urls), or "n0" (n0's public relays,
 # an explicit opt-in: third-party servers that see connection metadata such as
 # IP addresses and timing, but not content). Validated by `config validate`;
-# `thegn serve` does not read it yet. Global user config only.
+# relay policy is read by `thegn serve` in relay mode. Global user config only.
 relay = "off"
 # https://host[:port] only: no path beyond "/", no query, no credentials.
 # Required for "custom"; must be empty for "n0"; ignored (with a warning) for
@@ -5051,6 +5001,8 @@ regenerate_paths = ["**/Cargo.lock", "**/pnpm-lock.yaml", "**/package-lock.json"
                               # Matched by exact repo-relative path; **/name matches that file in any
                               # directory. A bare name matches only the repo root.
 regenerate_command = ""        # e.g. "cargo update --workspace"; rebuilds regenerate_paths to auto-land them ("" defers instead)
+strip_paths = [".lane/**"]    # remove matching entries from every folded tree; [] disables stripping
+                              # exact paths and **/<name> work as above; <dir>/** matches below that dir
 conflict_handoff = "agent"    # agent | notify | manual — fate of a deferred branch
 #
 # Agent autopilot: with conflict_handoff = "agent" and agent_command set, the
@@ -5438,6 +5390,8 @@ remote_dir = "~/.cache/thegn/paste"  # confined remote drop dir (0700); leading 
 keep_hours = 24                # sweep drops older than this on the next paste (age-based; no reaper thread)
 persist_registers = false      # true ⇒ yanked text is kept in thegn.db across restarts; default keeps it in memory only
 allow_pane_writes = false      # true ⇒ pane OSC 52 sets may write the outer terminal clipboard; reads remain disabled
+copy_on_select = true          # false ⇒ a mouse selection only highlights; the copy key copies it
+word_separators = ",│`|:\"' ()[]{}<>\t"  # characters that end a word when a double click selects one
 
 # ── Media player control (optional) ────────────────────────────────────────
 # Drive your music/media player from thegn: play/pause, next/previous,
@@ -5566,9 +5520,10 @@ vocabulary = []
 # a "resets in …" countdown, modeled on orca. Strictly additive — the AI-free
 # shell never depends on it. It only READS credentials the harnesses already
 # wrote locally; thegn never asks for or stores an API key.
-# Opt in to gathering usage. Off by default, including on the stable channel;
-# while off, no usage polls, transcript scans, or credential reads occur.
-enabled = false
+# Gather local usage by default. Set false to stop all usage polls, transcript
+# scans, and credential reads. Live Claude and Antigravity fetches remain off
+# until allow_network is enabled below.
+enabled = true
 # Allow live fetches for Claude and Antigravity. Claude's /api/oauth/usage is
 # undocumented, and Anthropic documents subscription OAuth for native apps;
 # enabling this sends the saved token to an unsupported third-party endpoint.
@@ -5579,11 +5534,19 @@ allow_network = false
 # Account labels or credential-home paths to hide from the overlay and badge.
 # Press `t` in the Usage overlay to reveal these accounts for this session.
 hidden = []
-# The always-on statusbar gauge (the worst window across all tracked accounts).
+# The always-on statusbar gauge. By default it uses the general Claude window
+# on the first Claude account; "worst" restores the all-window behavior, and
+# another value selects an exact provider window label.
 # Unlike the other badges it is NOT silent when healthy: it is a gauge, not an
 # alarm, and one that only appears when you are nearly out is no use. Turn it off
 # to keep the overlay and panel section without spending statusbar width.
 statusbar = true
+# Which window drives the gauge: "general", "worst", or an exact label such
+# as "weekly Fable". Default: "general".
+statusbar_window = "general"
+# Optional account label to pin the gauge. Empty prefers an account matching
+# the running profile name, then falls back to the first Claude account.
+statusbar_account = ""
 # Percent used at which a window turns amber / red. These also drive the alert
 # thresholds below unless [usage.alerts] overrides them.
 warn_percent = 75.0
@@ -5603,6 +5566,10 @@ discover_profiles = true
 # child itself (an adopted CLAUDE_CONFIG_DIR) or one level in (a fake-$HOME
 # profile dir, e.g. ~/.claude-profiles/work/.claude). Absent roots are ignored.
 profile_roots = ["~/.claude-profiles"]
+# Extra Codex homes (CODEX_HOME directories) to track, in addition to both
+# $CODEX_HOME and ~/.codex (each tracked when it exists). A home with no auth.json shows as "signed out", not unavailable.
+# An explicit [[usage.accounts]] with provider = "codex" works too.
+codex_homes = []
 # Aggregate token counts from the harnesses' local transcripts. HOST-WIDE ONLY,
 # and deliberately labelled as such in the UI: transcript records carry no
 # account field, and profiles routinely share one transcript directory, so these
@@ -5622,6 +5589,12 @@ history_days = 14
 # dir = "~/.claude-profiles/work/.claude"  # the credential home
 # label = "Work (Acme)"                 # display override; beats the account's own identity
 # enabled = true                        # false excludes it even if discovery finds it
+#
+# A Codex login in a non-default CODEX_HOME:
+# [[usage.accounts]]
+# name = "codex-pipeline"
+# provider = "codex"
+# dir = "~/.superzej/codex-pipeline"
 
 # Warn as an account approaches its limit. Same knob vocabulary as
 # [stats.alerts] — sustain/repeat/clear_margin/notify_clear mean exactly what
@@ -5706,6 +5679,10 @@ heartbeat_secs = 10
 #                                     #   the lane is never skipped on size)
 # # defaults = { temperature = 0.2 }  # request-body params merged in for keys the
 #                                     #   caller left unset (caller values always win)
+# # defaults = { max_tokens = 32768 } # output floor for upstreams with a tiny default
+#                                     #   limit (e.g. DeepSeek); applied only when the
+#                                     #   caller sent neither max_tokens nor
+#                                     #   max_completion_tokens
 # # subscription = true               # flat-rate lane: accounts every request at $0
 #
 # [[model_proxy.providers]]

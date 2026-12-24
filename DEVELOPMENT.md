@@ -59,7 +59,7 @@ sandboxing — each with the gate that enforces it. Behavioural contracts are
   object-safe trait, caps ⇔ optional ops, `kind` implemented-or-`reserved`,
   `Probe` in `thegn doctor`. Vendor CLIs (`gh`, `glab`, …) only inside their
   implementation files.
-- **One capability catalog.** Control API, gRPC, CLI verbs, MCP tools and
+- **One capability catalog.** Control API, CLI verbs, MCP tools and
   plugin host calls project `thegn_core::capability::CATALOG`.
 - **git is the source of truth** for worktrees, the forge for PRs; SQLite is a
   cache + resurrection layer.
@@ -340,8 +340,9 @@ fix. Keep the test near the behavior it protects and run the narrow crate/test
 filter described above when the machine permits.
 
 The dev shell also **caps `CARGO_BUILD_JOBS`** (leaves ~2 cores free) and wires
-**sccache** (`RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`) so cold worktrees / branch
-switches reuse compiled crates instead of rebuilding from scratch.
+**sccache** (`RUSTC_WRAPPER`) for registry dependencies, so cold worktrees /
+branch switches reuse compiled crates, while workspace crates build
+incrementally (Cargo's dev default).
 
 **Merge-queue gate cost.** `thegn merge`'s fold gate runs `[merge_queue]
 gate_command` per fold. By default it now reuses a stable per-repo worktree +

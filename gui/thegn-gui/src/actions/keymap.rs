@@ -495,6 +495,8 @@ pub fn defaults() -> Vec<Binding> {
     // context a pane can have (a terminal would otherwise see Ctrl+C).
     add(one(ch(cs(), 'c')), g, false, UiAction::CopySelection);
     add(one(ch(Mods::SUPER, 'c')), g, false, UiAction::CopySelection);
+    // The whole pane has its own chord, the TUI's Ctrl+Alt+C, selection or not.
+    add(one(ch(ctrl | alt, 'c')), g, false, UiAction::CopyPane);
     add(one(ch(cs(), 's')), g, false, UiAction::SearchPane);
     add(one(ch(ctrl | alt, '/')), g, false, UiAction::SearchPane);
     // File search is the GUI's own (the TUI's `search-global`, Ctrl+/, searches

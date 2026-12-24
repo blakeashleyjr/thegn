@@ -956,6 +956,10 @@ pub struct MergeQueueConfig {
     /// Throwaway-worktree command rebuilding `regenerate_paths` to auto-land a
     /// lockfile-only conflict. Empty defers instead.
     pub regenerate_command: String,
+    /// Paths removed from every folded tree, including clean merges. Conflicts
+    /// confined to these paths fold clean. Uses exact paths, `**/<path>`, and
+    /// `<dir>/**` for paths strictly under a directory. Empty disables stripping.
+    pub strip_paths: Vec<String>,
     /// What to do with a deferred (conflicting) branch.
     pub conflict_handoff: ConflictHandoff,
     /// Headless CLI agent the driver runs in the branch's worktree to rebase/fix,
@@ -1147,6 +1151,7 @@ impl Default for MergeQueueConfig {
             .map(|s| (*s).to_string())
             .collect(),
             regenerate_command: String::new(),
+            strip_paths: vec![".lane/**".to_string()],
             conflict_handoff: ConflictHandoff::default(),
             agent_command: String::new(),
             agent: String::new(),
@@ -1262,6 +1267,8 @@ pub struct MergeQueueOverlay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub regenerate_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub strip_paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub regenerate_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_handoff: Option<ConflictHandoff>,
@@ -1361,6 +1368,7 @@ impl MergeQueueOverlay {
             && self.require_enqueue.is_none()
             && self.snapshot_dirty.is_none()
             && self.regenerate_paths.is_none()
+            && self.strip_paths.is_none()
             && self.regenerate_command.is_none()
             && self.conflict_handoff.is_none()
             && self.agent_command.is_none()
@@ -1409,6 +1417,7 @@ impl MergeQueueOverlay {
             require_enqueue,
             snapshot_dirty,
             regenerate_paths,
+            strip_paths,
             regenerate_command,
             conflict_handoff,
             agent_command,
@@ -1484,6 +1493,9 @@ impl MergeQueueOverlay {
         }
         if let Some(v) = regenerate_paths {
             base.regenerate_paths = v;
+        }
+        if let Some(v) = strip_paths {
+            base.strip_paths = v;
         }
         if let Some(v) = regenerate_command {
             base.regenerate_command = v;
@@ -1822,6 +1834,13 @@ pub struct ClipboardConfig {
     /// `false`: enabling this is explicit user consent for pane output to
     /// change the clipboard; OSC 52 reads remain unsupported.
     pub allow_pane_writes: bool,
+    /// Copy text as soon as a mouse selection ends (drag, double or triple
+    /// click), to the clipboard and to the PRIMARY selection where there is
+    /// one. `false`: selecting only highlights; the copy key copies.
+    pub copy_on_select: bool,
+    /// The characters that end a word when a double click selects one. Blank
+    /// cells are spaces, so keep the space in this list.
+    pub word_separators: String,
 }
 
 impl Default for ClipboardConfig {
@@ -1833,6 +1852,8 @@ impl Default for ClipboardConfig {
             keep_hours: 24,
             persist_registers: false,
             allow_pane_writes: false,
+            copy_on_select: true,
+            word_separators: ",│`|:\"' ()[]{}<>\t".to_string(),
         }
     }
 }
@@ -1970,7 +1991,7 @@ impl Default for MediaConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Master switch. Off by default; set to `true` to opt into usage tracking.
+    /// Master switch. On by default; set to `false` to turn off usage tracking.
     /// `false` ⇒ no badge, no panel section, no gathering, and the
     /// `open-usage` overlay reports the feature off.
     pub enabled: bool,
@@ -1992,13 +2013,21 @@ pub struct UsageConfig {
     /// Show the statusbar badge. The badge is the always-on affordance; turn it
     /// off to keep the overlay and panel section without spending bar width.
     pub statusbar: bool,
+    /// Which Claude window drives the statusbar gauge: `"general"` selects
+    /// the all-model window, `"worst"` considers every window, and any other
+    /// value selects a window by its exact provider label.
+    pub statusbar_window: String,
+    /// Account label to pin for the statusbar gauge. Empty prefers the Claude
+    /// account matching the running profile name, then the first Claude account.
+    pub statusbar_account: String,
     /// Percent used at which a window turns amber.
     pub warn_percent: f32,
     /// Percent used at which a window turns red.
     pub crit_percent: f32,
     /// Scan the profile roots for additional credential homes, so several logins
     /// are tracked without configuring each one. `false` ⇒ only the harness's
-    /// own default home and explicit `[[usage.accounts]]` / `[[accounts]]`.
+    /// own default homes, explicit `[usage] codex_homes` and
+    /// `[[usage.accounts]]` / `[[accounts]]`.
     pub discover_profiles: bool,
     /// Aggregate token counts from the harnesses' local transcripts.
     ///
@@ -2023,6 +2052,10 @@ pub struct UsageConfig {
     /// when it contains the provider's auth marker, at the child itself or one
     /// level in (so both `<root>/work` and `<root>/work/.claude` are found).
     pub profile_roots: Vec<String>,
+    /// Extra Codex credential homes (`CODEX_HOME` directories) to track, `~`
+    /// expanded. Added to both `$CODEX_HOME` and `~/.codex` (each is tracked when
+    /// it exists); a home with no `auth.json` is reported as signed out.
+    pub codex_homes: Vec<String>,
     /// Extra credential homes to track, and overrides for discovered ones.
     /// See [`crate::usage::UsageAccount`].
     pub accounts: Vec<crate::usage::UsageAccount>,
@@ -2033,10 +2066,12 @@ pub struct UsageConfig {
 impl Default for UsageConfig {
     fn default() -> Self {
         UsageConfig {
-            enabled: false,
+            enabled: true,
             allow_network: false,
             hidden: Vec::new(),
             statusbar: true,
+            statusbar_window: "general".into(),
+            statusbar_account: String::new(),
             warn_percent: crate::usage::DEFAULT_WARN_PERCENT,
             crit_percent: crate::usage::DEFAULT_CRIT_PERCENT,
             discover_profiles: true,
@@ -2046,6 +2081,7 @@ impl Default for UsageConfig {
             providers: vec!["codex".into(), "claude".into(), "antigravity".into()],
             // Claude Code's own multi-account convention. Harmless when absent.
             profile_roots: vec!["~/.claude-profiles".into()],
+            codex_homes: Vec::new(),
             accounts: Vec::new(),
             alerts: crate::usage::UsageAlertsConfig::default(),
         }
@@ -3221,9 +3257,17 @@ pub struct SecretsConfig {
     /// scheme → command template (`pass = "pass show {ref}"`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolvers: std::collections::BTreeMap<String, String>,
+    /// Optional managed-store key source: `env:NAME`, `file:PATH`,
+    /// `systemd-creds:NAME`, `aws-secretsmanager:SECRET_ID` or `aws-kms:PATH`.
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file and systemd credential sources must be owner-only.
     /// Optional managed-store key source (`env:NAME` or `file:PATH`).
     /// Environment sources are removed from the host process after startup
     /// reads them; file sources must be owner-only.
+    /// Optional managed-store key source (`env:NAME`, `file:PATH` or
+    /// `keychain:ACCOUNT`). Environment sources are removed from the host
+    /// process after startup reads them; file sources must be owner-only;
+    /// keychain sources read the macOS login Keychain item `thegn-seal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_source: Option<String>,
 }
@@ -4008,10 +4052,6 @@ pub use crate::config_loc::LocConfig;
 pub use crate::config_pipeline::{OnBlocked, Pipeline, PipelineStage};
 pub use crate::config_presets::{Preset, PresetCommand, PresetMode};
 pub use crate::config_push::{PushConfig, PushInboxConfig, PushKind};
-pub use crate::config_workflow::{
-    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection,
-    WorkflowStepKind, Workflows,
-};
 
 pub use crate::config_calendar::{
     CalendarAccount, CalendarConfig, CalendarProviderKind, TimeFormat, WeekStart, WorldClock,
@@ -4177,6 +4217,29 @@ impl Default for LogConfig {
 }
 
 impl LogConfig {
+    /// Whether `[log] level` is set by a source other than the built-in default:
+    /// the config file (`path`, else the default location), the active profile
+    /// overlay, or a `--set` override. The loaded `level` alone cannot say,
+    /// because an explicit `info` equals the default. Environment variables are
+    /// not consulted here. A source that cannot be read counts as not set.
+    pub fn level_configured(path: Option<PathBuf>, overrides: &[String]) -> bool {
+        if overrides.iter().any(|ov| {
+            ov.split_once('=')
+                .is_some_and(|(key, _)| crate::config_compat::canonical_key(key) == "log.level")
+        }) {
+            return true;
+        }
+        let sets_level = |file: &Path| {
+            matches!(read_tolerant_config_source(file), Ok(Some(body))
+                if toml::from_str::<toml::Value>(&body)
+                    .ok()
+                    .and_then(|raw| raw.get("log")?.get("level").cloned())
+                    .is_some())
+        };
+        sets_level(&path.unwrap_or_else(Config::path))
+            || Config::profile_overlay_path(&ProcessEnv).is_some_and(|file| sets_level(&file))
+    }
+
     /// The resolved log directory (default under `$XDG_STATE_HOME/thegn`).
     /// A nonblank `dir` is used literally, trailing whitespace included, so an
     /// existing destination keeps naming the same directory.
@@ -6027,17 +6090,13 @@ pub struct Config {
     /// `[jobs]` — the explicitly selected build/test runner (`thegn job run`):
     /// an `[env.<name>]` whose provider is `sprites` or `vercel`.
     pub jobs: JobsConfig,
-    /// `[pipeline]` — the declarative `[[pipeline.stages]]` org chart a
+    /// `[pipeline]` — the configured declarative `[[pipeline.stages]]` chart a
     /// supervising agent reads (`thegn config get pipeline --json`) to run a
     /// multi-stage pipeline. **Structure, not judgment**: thegn validates and
-    /// displays it and never advances a stage itself. Empty by default; its
-    /// workflow projection uses the shipped minimal chart when no stages exist.
+    /// displays it and never advances a stage itself. Empty by default, with no
+    /// stages configured.
     /// See [`crate::config_pipeline`].
     pub pipeline: Pipeline,
-    /// `[workflow]` selection policy and named `[workflows.<name>]` charts.
-    pub workflow: WorkflowConfig,
-    #[serde(serialize_with = "crate::config_workflow::serialize_user_workflows")]
-    pub workflows: Workflows,
     /// `[skills]` — embedded and configured agent recipes seeded into native
     /// per-project harness layouts. Discovery and path access are host-owned.
     pub skills: SkillsConfig,
@@ -6058,8 +6117,9 @@ pub struct Config {
     /// `[voice]` — opt-in experimental command, embedded, or HTTP dictation. No audio
     /// worker or child process exists while this is disabled.
     pub voice: VoiceConfig,
-    /// `[usage]` — the AI-account usage tracker overlay (`open-usage`). Opt-in,
-    /// additive; the shell never depends on it. See [`UsageConfig`].
+    /// `[usage]` — the AI-account usage tracker overlay (`open-usage`). Local
+    /// gathering and the statusbar gauge are on by default; live fetches need
+    /// separate consent. See [`UsageConfig`].
     pub usage: UsageConfig,
     /// `[model_proxy]` — the opt-in local model proxy (tier routing, failover,
     /// cost accounting). Disabled by default; nothing runs unless enabled. NOT
@@ -6275,14 +6335,6 @@ impl Default for Config {
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
             pipeline: Pipeline::default(),
-            workflow: WorkflowConfig {
-                default: Some("pipeline".to_string()),
-                ..WorkflowConfig::default()
-            },
-            workflows: std::collections::BTreeMap::from([(
-                "pipeline".to_string(),
-                crate::config_workflow::default_pipeline_workflow(),
-            )]),
             skills: SkillsConfig::default(),
             replay: ReplayConfig::default(),
             recording: RecordingConfig::default(),
@@ -7070,10 +7122,6 @@ pub(crate) fn apply_json_overlay(
     cfg: &mut Config,
     overlay: serde_json::Value,
 ) -> Result<(), String> {
-    let explicitly_overlays_pipeline_chart = overlay
-        .get("workflows")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|workflows| workflows.contains_key("pipeline"));
     let explicit_model_credentials: Vec<String> = cfg
         .env
         .iter()
@@ -7088,9 +7136,6 @@ pub(crate) fn apply_json_overlay(
     let explicit = overlay.clone();
     deep_merge_json(&mut base, overlay);
     *cfg = serde_json::from_value(base).map_err(|e| e.to_string())?;
-    if !explicitly_overlays_pipeline_chart {
-        crate::config_workflow::install_pipeline_workflow(cfg);
-    }
     for name in explicit_model_credentials {
         if let Some(env) = cfg.env.get_mut(&name) {
             env.provider.mark_model_credentials_explicit();
@@ -7129,9 +7174,90 @@ fn apply_env_duration_checked(cfg: &mut Config, env: &dyn EnvSource) -> Option<b
 }
 
 impl Config {
-    /// The default config path (overridable with `--config`).
+    /// The default config path (overridable with `--config`): the file that
+    /// `config set`, the env wizard and onboarding edit. A second instance (dev)
+    /// that has an `overlay.toml` gets that overlay here, so its writes land in
+    /// its own instance keys and never in the shared workspace config; loaders
+    /// read [`Config::base_source_path`] plus the overlay instead.
     pub fn path() -> PathBuf {
+        match Self::instance_overlay_path() {
+            Some(overlay) if overlay.is_file() => overlay,
+            _ => Self::instance_config_path(),
+        }
+    }
+
+    /// `<instance config dir>/config.toml`, ignoring any overlay.
+    fn instance_config_path() -> PathBuf {
         util::thegn_config_dir().join("config.toml")
+    }
+
+    /// The shared workspace config (`<config home>/thegn/config.toml`), read by
+    /// every instance regardless of `THEGN_CONFIG_DIR`.
+    pub fn shared_path() -> PathBuf {
+        util::xdg_config_home().join("thegn").join("config.toml")
+    }
+
+    /// `<instance config dir>/overlay.toml`: the instance-only keys of a second
+    /// instance. `None` when this instance's config dir is the shared one (the
+    /// stable instance never layers an overlay).
+    ///
+    /// Paths are compared as written, not canonicalised: a `THEGN_CONFIG_DIR`
+    /// that is a symlink to, or a trailing-slash spelling of, the shared dir
+    /// counts as a second instance. That only matters if it also holds an
+    /// `overlay.toml`, which the launcher writes only for the dev dir.
+    pub fn instance_overlay_path() -> Option<PathBuf> {
+        let dir = util::thegn_config_dir();
+        (dir != util::xdg_config_home().join("thegn")).then(|| dir.join("overlay.toml"))
+    }
+
+    /// The file every reader should treat as the base config: the shared config
+    /// when this instance has an `overlay.toml`, else the instance's own
+    /// `config.toml`.
+    pub fn base_source_path() -> PathBuf {
+        if Self::instance_overlay_path().is_some_and(|p| p.is_file()) {
+            Self::shared_path()
+        } else {
+            Self::instance_config_path()
+        }
+    }
+
+    /// Deep-merge `overlay` over `shared` (overlay keys win; tables merge key
+    /// by key) and return the merged TOML. An absent shared file merges over an
+    /// empty table. Used by the admission capture, which needs one byte source.
+    pub fn merge_instance_overlay(
+        shared: Option<&[u8]>,
+        overlay: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        fn table(bytes: &[u8]) -> Result<toml::Table, String> {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            toml::from_str::<toml::Table>(text).map_err(|e| e.to_string())
+        }
+        fn merge(base: &mut toml::Table, over: toml::Table) {
+            for (key, value) in over {
+                match value {
+                    toml::Value::Table(over_table) => {
+                        if matches!(base.get(&key), Some(toml::Value::Table(_))) {
+                            if let Some(toml::Value::Table(base_table)) = base.get_mut(&key) {
+                                merge(base_table, over_table);
+                            }
+                        } else {
+                            base.insert(key, toml::Value::Table(over_table));
+                        }
+                    }
+                    other => {
+                        base.insert(key, other);
+                    }
+                }
+            }
+        }
+        let mut merged = match shared {
+            Some(bytes) => table(bytes)?,
+            None => toml::Table::new(),
+        };
+        merge(&mut merged, table(overlay)?);
+        toml::to_string(&merged)
+            .map(String::into_bytes)
+            .map_err(|e| e.to_string())
     }
 
     fn known_cli_override_key(key: &str) -> Option<String> {
@@ -7152,8 +7278,12 @@ impl Config {
         env: &dyn EnvSource,
         path: Option<PathBuf>,
     ) -> Result<(), String> {
-        let file = path.unwrap_or_else(Self::path);
+        let explicit = path.is_some();
+        let file = path.unwrap_or_else(Self::base_source_path);
         let _ = read_tolerant_config_source(&file)?;
+        if !explicit && let Some(overlay) = Self::instance_overlay_path().filter(|p| p.is_file()) {
+            let _ = read_tolerant_config_source(&overlay)?;
+        }
         if let Some(profile) = Self::profile_overlay_path(env) {
             let _ = read_tolerant_config_source(&profile)?;
         }
@@ -7169,7 +7299,18 @@ impl Config {
         path: Option<PathBuf>,
     ) -> Result<Self, String> {
         let _span = tracing::info_span!("config_load_layered").entered();
-        let file = path.unwrap_or_else(Self::path);
+        // A second instance (dev) that has an `overlay.toml` in its config dir
+        // reads the shared workspace config as its base and layers only its
+        // instance keys over it, so a key added to the shared file reaches it.
+        let instance_overlay = if path.is_none() {
+            Self::instance_overlay_path().filter(|p| p.is_file())
+        } else {
+            None
+        };
+        let file = match (&instance_overlay, path) {
+            (Some(_), _) => Self::shared_path(),
+            (None, path) => path.unwrap_or_else(Self::instance_config_path),
+        };
         // Only a *missing* file falls back to empty. An existing but unreadable
         // file (EACCES/EIO/invalid-UTF-8) must NOT masquerade as absent — return
         // Err so load_layered's warn-and-default path fires instead of silently
@@ -7225,11 +7366,36 @@ impl Config {
             if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body) {
                 for key in crate::config_validate::LEGACY_KEYS {
                     if raw.get(key).is_some() {
-                        config_warn(&format!("[{key}] is no longer supported and is ignored"));
+                        // THE-4024: a static fact about the file, not worth a
+                        // line on every CLI invocation. `thegn config doctor`
+                        // lists it per file until the section is removed;
+                        // `THEGN_LOG=debug` shows it here.
+                        tracing::debug!(
+                            target: "thegn::config",
+                            "[{key}] is no longer supported and is ignored \
+                             (`thegn config doctor` lists it)"
+                        );
                     }
                 }
             }
         });
+
+        // Instance overlay: the instance keys (ports, worktrees_dir, ...) win
+        // over the shared base. An unreadable overlay warns and is skipped.
+        if let Some(ofile) = &instance_overlay {
+            match read_tolerant_config_source(ofile) {
+                Ok(Some(os)) => {
+                    // Scopes diagnostics to the overlay while it applies; keep
+                    // the guard alive to the end of this arm.
+                    let _overlay_source = crate::config_diagnostics::source(ofile, &os);
+                    if let Err(e) = Self::apply_toml_overlay(&mut cfg, &os) {
+                        config_warn(&format!("instance overlay {}: {e}", ofile.display()));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => config_warn(&format!("instance overlay {}: {e}", ofile.display())),
+            }
+        }
 
         // Profile overlay (H): a named profile's own `config.toml` (a full
         // Config-shaped overlay) merges over the shared base, from the REAL
@@ -7486,9 +7652,8 @@ impl Config {
             }
         }
 
-        let mut new_cfg: Config =
+        let new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
-        crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
         // the path survived the round-trip. A known leaf (including an optional
@@ -7558,7 +7723,6 @@ impl Config {
     }
 
     fn post_process_inner(&mut self, emit_runtime_effects: bool, paths: &PathExpansionContext) {
-        crate::config_workflow::install_pipeline_workflow(self);
         if emit_runtime_effects {
             crate::config_drawer::warn_policy_issues(self);
         }
@@ -7679,7 +7843,6 @@ impl Config {
                 },
             ];
         }
-        crate::config_workflow::install_pipeline_workflow(self);
 
         if emit_runtime_effects {
             for diagnostic in crate::custom_cmd::validate_commands(&self.git_commands) {
@@ -9059,13 +9222,18 @@ mod usage_default_tests {
     use super::*;
 
     #[test]
-    fn usage_is_opt_in_by_default_on_stable() {
+    fn usage_is_on_by_default_on_stable_and_can_be_disabled() {
         let cfg = UsageConfig::default();
-        assert!(!cfg.enabled, "fresh stable config does not gather usage");
+        assert!(cfg.enabled, "fresh stable config gathers local usage");
         assert!(
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
+        let omitted: Config = toml::from_str("profile = \"default\"\n")
+            .expect("config without a usage table parses");
+        assert!(omitted.usage.enabled);
+        assert!(omitted.usage.statusbar);
+        assert!(!omitted.usage.allow_network);
         let mut stable = Config {
             usage: cfg,
             ..Config::default()
@@ -9075,7 +9243,7 @@ mod usage_default_tests {
                 .clamp_to_channel(crate::channel::Channel::Stable)
                 .is_empty()
         );
-        assert!(!stable.usage.enabled);
+        assert!(stable.usage.enabled);
 
         let mut shipped: Config =
             toml::from_str(include_str!("../../../config/config.toml.example"))
@@ -9085,7 +9253,11 @@ mod usage_default_tests {
             clamp_notes.iter().all(|feature| feature.id() != "usage"),
             "usage is not a channel-gated feature"
         );
-        assert!(!shipped.usage.enabled, "fresh installs keep usage disabled");
+        assert!(shipped.usage.enabled, "fresh installs gather local usage");
+
+        let opted_out: Config = toml::from_str("[usage]\nenabled = false\n")
+            .expect("usage opt-out parses");
+        assert!(!opted_out.usage.enabled, "explicit opt-out disables usage");
     }
 
     #[test]

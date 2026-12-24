@@ -56,23 +56,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::control_dto::{SessionInfo, WorktreeInfo};
 use crate::control_wire::{EventFrame, MAX_WIRE_PAYLOAD};
 
-/// `Hello.features` entry advertising the view stream.
-pub const FEATURE_VIEWS_V1: &str = "views.v1";
-/// `Hello.features` entry advertising the typed sidebar stream.
-pub const FEATURE_SIDEBAR_V1: &str = "sidebar.v1";
-/// `Hello.features` entry advertising rich pull-request review views.
-pub const FEATURE_REVIEW_V1: &str = "review.v1";
-/// `Hello.features` entry advertising the personal notification inbox view.
-pub const FEATURE_NOTIFICATIONS_V1: &str = "notifications.v1";
-/// `Hello.features` entry advertising the monthly calendar view.
-pub const FEATURE_CALENDAR_V1: &str = "calendar.v1";
-/// `Hello.features` entry advertising the pipeline board view.
-pub const FEATURE_PIPELINE_V1: &str = "pipeline.v1";
-/// `Hello.features` entry advertising the open share/forward view.
-pub const FEATURE_SHARES_V1: &str = "shares.v1";
-/// `Hello.features` entry advertising the plugin counters and status-bar
-/// segments view.
-pub const FEATURE_PLUGINS_V1: &str = "plugins.v1";
+pub use crate::features::{
+    FEATURE_CALENDAR_V1, FEATURE_NOTIFICATIONS_V1, FEATURE_PIPELINE_V1, FEATURE_PLUGINS_V1,
+    FEATURE_REVIEW_V1, FEATURE_SHARES_V1, FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1,
+};
 
 /// Body schema number carried by every snapshot. Bumped only when an existing
 /// field changes meaning; additive fields never bump it.
@@ -926,6 +913,16 @@ pub struct UsageWindowView {
     pub resets_at: Option<i64>,
     /// The window's own length in minutes, when the provider states it.
     pub window_minutes: Option<u32>,
+    /// Provider-declared scope; absent in snapshots written before this field.
+    pub scope: Option<UsageWindowScopeView>,
+}
+
+/// Whether a usage window applies to every model or a scoped model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageWindowScopeView {
+    General,
+    ModelScoped,
 }
 
 /// Whether an account's usage is known. Unknown values from a newer daemon read

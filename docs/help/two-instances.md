@@ -10,28 +10,36 @@ You can run a **stable** thegn for your daily work and a **dev** thegn built
 from a checkout, side by side, as one user on one machine. The dev instance
 can be rebuilt and restarted freely without touching the stable one.
 
-| Item        | stable                                            | dev                                                                             |
-| ----------- | ------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Binary      | `~/.local/lib/thegn/thegn` (`just update stable`) | `~/.thegn-devel/bin/thegn` (`just live`) or `target/debug/thegn` (`just devel`) |
-| Launch      | `thegn` or the app launcher                       | `just live` or `just devel`                                                     |
-| Config dir  | `~/.config/thegn`                                 | `~/.config/thegn-dev` (`THEGN_CONFIG_DIR`)                                      |
-| State       | the default state dir                             | `~/.thegn-devel/state` (`XDG_STATE_HOME`)                                       |
-| Runtime     | the login runtime dir (not overridden)            | the login runtime dir (not overridden)                                          |
-| `THEGN_DIR` | `~/.thegn`                                        | `~/.thegn-devel/home`                                                           |
-| Channel     | stable                                            | dev (`THEGN_CHANNEL=dev`)                                                       |
+| Item        | stable                                            | dev                                        |
+| ----------- | ------------------------------------------------- | ------------------------------------------ |
+| Binary      | `~/.local/lib/thegn/thegn` (`just update stable`) | `~/.thegn-devel/bin/thegn` (`just live`)   |
+| Launch      | `thegn` or the app launcher                       | `thegn-dev` or `just live`                 |
+| Config dir  | `~/.config/thegn`                                 | `~/.config/thegn-dev` (`THEGN_CONFIG_DIR`) |
+| State       | the default state dir                             | `~/.thegn-devel/state` (`XDG_STATE_HOME`)  |
+| Runtime     | the login runtime dir (not overridden)            | the login runtime dir (not overridden)     |
+| `THEGN_DIR` | `~/.thegn`                                        | `~/.thegn-devel/home`                      |
+| Channel     | stable                                            | dev (`THEGN_CHANNEL=dev`)                  |
 
 Each instance has its own daemon, database, worktrees and config.
 
-`just start` and `just start-dev` remain throwaway instances with their own state but the shared config.
+`thegn` on `PATH` always means stable. `thegn-dev` (short form `tg-dev`) means
+the dev instance, with or without a command: `thegn-dev`, `thegn-dev doctor`.
+
+The instance selector also sets `THEGN_STATE_DIR` to the instance's state root.
+It outranks `XDG_STATE_HOME`, so a shell that re-exports `XDG_STATE_HOME` cannot point the dev instance at the stable database or crash directory.
+The dev instance also sets `THEGN_CACHE_DIR` and `THEGN_DATA_DIR` under `~/.thegn-devel`, which outrank `XDG_CACHE_HOME` and `XDG_DATA_HOME` for thegn's own cache and data.
+
+`just start` and `just start-dev` remain throwaway instances with their own state but the shared config. `just start` has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
 
 ## Set it up
 
 1. Run `just live`. It builds if the source changed, installs the binary to
-   `~/.thegn-devel/bin/thegn` and starts the dev instance. On the first launch,
-   with no `~/.config/thegn-dev`, it seeds that dir once: it copies only
-   `config.toml` from stable and shifts the serve and model-proxy ports by +1.
-   It never overwrites an existing dev config. Review the copy: it may hold
-   secrets.
+   `~/.thegn-devel/bin/thegn`, writes the `thegn-dev` and `tg-dev` launchers to
+   `~/.local/bin` (a file there that it did not write is kept) and starts the
+   dev instance. On the first launch, with no
+   `~/.config/thegn-dev/overlay.toml`, it writes that overlay once with the dev
+   serve and model-proxy ports only. Everything else comes from the shared
+   `~/.config/thegn/config.toml`. It never overwrites an existing overlay.
 2. `just live-plan` shows what `just live` would do without building or
    starting anything.
 3. The dev daemon is kept across `just live` by default. Pass
@@ -45,7 +53,21 @@ Each instance has its own daemon, database, worktrees and config.
 `just live` never touches the stable installation. Its old flags
 `--relink-launchers`, `--install-dir`, `--yes` and `--no-scope` are refused with
 a message pointing at `just update stable`: stable is the binary at
-`~/.local/lib/thegn/thegn`, installed from a verified release. `just devel` is the debug-build variant and runs `target/debug/thegn`.
+`~/.local/lib/thegn/thegn`, installed from a verified release.
+
+## Debug builds
+
+A debug build (`target/debug/thegn`) refuses to open an installed instance's
+state: it exits with an error and writes nothing. The installers mark those
+state roots with a `thegn.instance` file beside the `thegn` directory:
+`just live` and `just update dev` mark dev, `just update stable` and the Home
+Manager module mark stable. Do not delete the file.
+
+- `thegn-debug`, in the repo's dev shell, runs the checkout's debug build with
+  throwaway state and config under `target/thegn-debug`. `just run` and
+  `just host` do the same.
+- `just devel` runs the debug build with the dev config but its own state,
+  `~/.thegn-devel-debug`.
 
 ## Updating an instance
 
@@ -89,9 +111,12 @@ podman shares the login runroot, as it does for the stable instance.
 
 The launcher also puts the dev binary's directory (`~/.thegn-devel/bin`) first
 on `PATH` for the dev TUI, the dev daemon and `--print-env`, so a pane in the dev
-instance finds the dev `thegn`. NixOS login shells reset `PATH`, so a pane's
-shell may still resolve the stable `thegn`; run `$THEGN_BIN` there.
-`thegn doctor` names that mismatch ("`thegn` on PATH is X, not this binary
+instance finds the dev `thegn`. `thegn` remains the stable command outside the
+dev instance; use `thegn-dev` there. Login files can reset `PATH` and
+`XDG_STATE_HOME`, so launched panes receive the selected instance's cleaned
+environment and a local shell restores it after its rc files run. Remote and
+sandboxed launchers receive the cleaned environment without instance paths.
+`thegn doctor` names a remaining mismatch ("`thegn` on PATH is X, not this binary
 (Y)") and a pane that belongs to the other instance.
 Local `thegn api call` commands also verify the daemon's channel before making
 the request, and include the daemon's channel and state-scope identity in their
@@ -121,10 +146,10 @@ a copy of the stable database, then remove from each copy the projects that
 belong to the other. `thegn repo forget` does the removal. It deletes database
 rows only: files on disk, git worktrees and branches are never touched.
 
-1. Quit both instances and stop their daemons (`thegn daemon stop`, and again
-   after `eval "$(just devel-env)"`). `repo forget` refuses while the instance
+1. Quit both instances and stop their daemons (`thegn daemon stop`, and
+   `thegn-dev daemon stop`). `repo forget` refuses while the instance
    it targets is running, because a running instance would write the rows back.
-2. In the dev instance's environment, seed its empty state dir from the stable
+2. With `thegn-dev`, seed the dev instance's empty state dir from the stable
    database and keep only the projects it owns. `--copy-from` replaces the old
    `sqlite3 .backup` step: it copies through SQLite's own backup (verified),
    then forgets. It refuses when the dev instance already has a `thegn.db`,
@@ -133,9 +158,8 @@ rows only: files on disk, git worktrees and branches are never touched.
    what would go:
 
    ```
-   eval "$(just devel-env)"
-   thegn repo forget --copy-from ~/.local/state/thegn/thegn.db --keep ~/code/thegn
-   thegn repo forget --copy-from ~/.local/state/thegn/thegn.db --keep ~/code/thegn --apply
+   thegn-dev repo forget --copy-from ~/.local/state/thegn/thegn.db --keep ~/code/thegn
+   thegn-dev repo forget --copy-from ~/.local/state/thegn/thegn.db --keep ~/code/thegn --apply
    ```
 
 3. (Already done by step 2.)
@@ -190,19 +214,45 @@ Seeding the dev config leaves out stable's `worktrees_dir` and `branch_prefix`.
 With `THEGN_CHANNEL=dev`, `branch_prefix` defaults to `tgd/` instead of `tg/`,
 and `sandbox.git.push_refs` also allows `refs/heads/tgd/*`.
 
+## Config and secrets
+
+The dev instance reads the shared `~/.config/thegn/config.toml` as its base and
+layers `~/.config/thegn-dev/overlay.toml` over it. The launcher writes the
+`[serve]` and `[model_proxy]` ports and, on migration, `worktrees_dir`. You can
+add any other key: every key in the overlay wins over the shared file. Theme
+and keybindings are workspace keys and come from the shared file.
+
+Writes made from the dev instance (`config set`, the env wizard, onboarding)
+go to the overlay, never to the shared file, so they stay dev-only.
+`thegn config explain` and the theme loader follow the same rule. Once
+`overlay.toml` exists, a `config.toml` in the dev config dir is not read.
+
+If an older dev `config.toml` exists, the first `just live` or `just devel`
+migrates it: the file is kept as `config.toml.pre-overlay`, the new overlay
+carries `[serve] bind`, `[model_proxy] listen` and any top-level
+`worktrees_dir` from it, and the launcher prints every other key it dropped,
+marking those whose value differs from the shared config.
+
+The keyring service follows the instance, not the channel: an instance whose
+`THEGN_CONFIG_DIR` is not the shared config dir (the dev instance) stores
+secrets under `thegn-dev`; the default instance uses `thegn`, even when it is
+opened with `THEGN_CHANNEL=dev`. A dev secret write never touches a stable
+entry, and secrets you want in dev must be stored again there.
+
 ## What is shared
 
 These are not separated, and you should know it:
 
 - The systemd user slice `thegn.slice` has one CPU and memory cap. The last
   instance to write it wins.
-- The keyring service `thegn` is the same for both, so both read the same
-  stored secrets.
+- The workspace config `~/.config/thegn/config.toml` is read by both instances,
+  so a key added there reaches dev without a copy. See "Config and secrets"
+  above.
 - `thegn serve` (127.0.0.1:5380) and the model proxy (127.0.0.1:8383) use fixed
-  default ports when enabled. Only one instance can bind each. Give the dev
-  instance its own in `~/.config/thegn-dev/config.toml`:
+  default ports when enabled. Only one instance can bind each. The dev
+  instance's own live in `~/.config/thegn-dev/overlay.toml`:
   `[serve] bind = "127.0.0.1:5381"` and `[model_proxy] listen = "127.0.0.1:8384"`
-  (seeding does this for you on the first launch).
+  (the first launch writes this for you).
 - A repo's `.thegn.toml` overlay is read by whichever instance opens the repo.
 
 ## Which instance is this?
@@ -230,11 +280,7 @@ stable config and daemon. Put `--instance` before other arguments.
 for scripts. For hooks, `thegn instance exec stable -- git push` runs the
 command directly and keeps the clean environment scoped to it.
 
-`just devel-env` prints `export` lines for the dev instance and changes nothing:
-
-```
-eval "$(just devel-env)"
-```
-
-After that, `thegn` commands in that shell target the dev instance. See also
+For the dev instance, run `thegn-dev` from any shell. `just devel-env` prints the
+dev instance's `export` lines for scripts and changes nothing; it sets
+`THEGN_BIN` to the dev binary and leaves `PATH` alone. See also
 [[release-channels]] and [[upgrading-and-uninstalling]].

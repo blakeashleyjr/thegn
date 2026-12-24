@@ -14,7 +14,9 @@
 //! Invariant: `Local` remains a passthrough, while SSH keeps its target and
 //! option ordering and sends remote scripts through the shared safe wrapper.
 
-use crate::remote::{control_mux, ssh_base_with, ssh_remote_command, ssh_remote_command_body};
+use crate::remote::{
+    control_mux, ssh_base_with, ssh_remote_command, ssh_remote_command_body, REMOTE_PATH_PRELUDE,
+};
 use crate::util;
 use sha2::{Digest, Sha256};
 
@@ -90,9 +92,10 @@ pub fn dtach_missing_warning() -> &'static str {
     )
 }
 
-/// Build the remote `sh -lc` script: dtach when present, else refuse a plain
-/// SSH launch. Mosh keeps its own session alive, so its successful path does
-/// not need dtach. A fallback from mosh to SSH uses this refusal path.
+/// Build the remote `sh -lc` script with the shared PATH prelude first, so
+/// Homebrew and Nix binaries are found without profile setup. Use dtach when
+/// present, else refuse a plain SSH launch; a fallback from mosh uses the same
+/// refusal path.
 fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> String {
     let fallback = match kind {
         TransportKind::Ssh => format!(
@@ -102,7 +105,7 @@ fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> Str
         TransportKind::Mosh => format!("exec {raw}"),
     };
     format!(
-        "if command -v dtach >/dev/null 2>&1 && d=\"${{XDG_RUNTIME_DIR:-$HOME/.cache}}/thegn/dtach\" && (umask 077; mkdir -p \"$d\") && [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ] && chmod 700 \"$d\"; then exec dtach -A \"$d/{session_id}\" -E -z -r winch {raw}; else {fallback}; fi"
+        "{REMOTE_PATH_PRELUDE}if command -v dtach >/dev/null 2>&1 && d=\"${{XDG_RUNTIME_DIR:-$HOME/.cache}}/thegn/dtach\" && (umask 077; mkdir -p \"$d\") && [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ] && chmod 700 \"$d\"; then exec dtach -A \"$d/{session_id}\" -E -z -r winch {raw}; else {fallback}; fi"
     )
 }
 
@@ -927,7 +930,9 @@ impl Placement {
         }
     }
 
-    /// The control-plane argv that probes for `bin` on a remote placement.
+    /// The control-plane argv that probes for `bin` on a remote placement,
+    /// with the shared PATH prelude first so Homebrew and Nix binaries are
+    /// found without profile setup.
     /// Probes through a *login* shell (`sh -lc`), matching the login-shell
     /// semantics of every real remote exec (OciRunner::control_shell_argv,
     /// interactive_wrap, host_exec). On Nix/WSL2 hosts podman lands only on the
@@ -946,7 +951,7 @@ impl Placement {
             "/bin/sh".to_string(),
             "-lc".to_string(),
             format!(
-                "command -v {bin} >/dev/null 2>&1 && printf %s {PROBE_HIT} || printf %s {PROBE_MISS}"
+                "{REMOTE_PATH_PRELUDE}command -v {bin} >/dev/null 2>&1 && printf %s {PROBE_HIT} || printf %s {PROBE_MISS}"
             ),
         ];
         self.control_argv(&probe)
@@ -979,7 +984,7 @@ impl Placement {
                 let argv = self.probe_argv(bin);
                 // Bounded: a wedged control transport (ssh/provider exec that
                 // connects then black-holes) must NOT block resolution forever.
-                // On timeout/spawn-failure we get `None` ⇒ `Unreachable`, which the
+                // On timeout/spawn-failure we get a typed error ⇒ `Unreachable`, which the
                 // caller's retry + backend chain already handle. A clean exit maps
                 // back through `classify_probe` (nonzero ⇒ transport failure ⇒
                 // Unreachable; exit 0 ⇒ the stdout sentinel decides present/absent).
@@ -987,10 +992,10 @@ impl Placement {
                     &argv,
                     crate::sandbox::REMOTE_PROBE_TIMEOUT,
                 ) {
-                    Some((success, stdout)) => {
+                    Ok((success, stdout)) => {
                         classify_probe(Some(if success { 0 } else { 255 }), &stdout)
                     }
-                    None => RuntimeProbe::Unreachable,
+                    Err(_) => RuntimeProbe::Unreachable,
                 }
             }
         }
@@ -1130,15 +1135,23 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
         other => {
             let success = other.exit_success();
             match other.into_stderr() {
-                Some((true, _)) => Ok(()),
-                Some((false, stderr)) => Err(format!(
-                    "`{shown}` failed: {}",
-                    lifecycle_stderr_display(&stderr)
-                )),
-                None if success == Some(true) => Ok(()),
-                None => Err(format!(
-                    "`{shown}` failed (its exit could not be read cleanly)"
-                )),
+                Ok((true, _)) => Ok(()),
+                Ok((false, stderr)) => {
+                    Err(format!("`{shown}` failed: {}", lifecycle_stderr_display(&stderr)))
+                }
+                Err(error)
+                    if success == Some(true)
+                        && matches!(
+                            &error,
+                            thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr)
+                        ) =>
+                {
+                    // Stderr is diagnostic only: preserve a successful side effect when
+                    // the bounded diagnostic capture alone filled. Pipe read and
+                    // supervision failures remain visible to the caller.
+                    Ok(())
+                }
+                Err(error) => Err(format!("`{shown}` failed: {error}")),
             }
         }
     }
@@ -1585,6 +1598,32 @@ mod tests {
     }
 
     #[test]
+    fn probe_argv_extends_path_before_lookup() {
+        let placement = Placement::Ssh(SshPlacement::plain(
+            "dev@box".into(),
+            22,
+            true,
+            TransportKind::Ssh,
+        ));
+        let argv = placement.probe_argv("podman");
+        let decoded = decode_ssh_wrapper(argv.last().unwrap());
+        let prelude = decoded.find(REMOTE_PATH_PRELUDE).unwrap();
+        let lookup = decoded.find("command -v podman").unwrap();
+        assert!(prelude < lookup, "PATH prelude follows probe lookup: {decoded}");
+    }
+
+    #[test]
+    fn remote_launch_script_extends_path_before_dtach_lookup() {
+        for kind in [TransportKind::Ssh, TransportKind::Mosh] {
+            let script = remote_launch_script(kind, "id", "echo hi");
+            assert!(script.starts_with(REMOTE_PATH_PRELUDE));
+            let path = script.find("/opt/homebrew/bin").unwrap();
+            let lookup = script.find("command -v dtach").unwrap();
+            assert!(path < lookup, "PATH prelude follows dtach lookup: {script}");
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn probe_argv_quotes_the_binary_name_so_it_cannot_run_as_script() {
         // `probe_runtime` is public; a name carrying shell syntax must be
@@ -1726,6 +1765,19 @@ mod tests {
     fn ssh_without_dtach_warns_and_refuses_to_run_remote_command() {
         let raw = "printf 'remote command ran\\n'";
         let script = remote_launch_script(TransportKind::Ssh, "test-session", raw);
+        // This test exercises the refusal branch; a host-installed dtach in
+        // the shared PATH would launch a detached session instead.
+        if [
+            "/opt/homebrew/bin/dtach",
+            "/usr/local/bin/dtach",
+            "/run/current-system/sw/bin/dtach",
+        ]
+        .iter()
+        .any(|path| std::path::Path::new(path).exists())
+        {
+            return;
+        }
+        let home = tempfile::tempdir().expect("create isolated remote home");
         let Some(shell) = crate::util::which_path("sh") else {
             return;
         };
@@ -1733,6 +1785,8 @@ mod tests {
             .arg("-c")
             .arg(script)
             .env("PATH", "")
+            .env("HOME", home.path())
+            .current_dir(home.path())
             .output()
             .expect("run fake remote launch script");
         assert_eq!(output.status.code(), Some(125));

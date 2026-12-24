@@ -1634,6 +1634,36 @@ pub(super) fn rig(local_admin: bool) -> Rig {
     rig_with(FakeApi::default(), local_admin)
 }
 
+#[tokio::test]
+async fn malformed_body_is_rejected_after_auth() {
+    let r = rig(false);
+    let unauthenticated = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .body(Body::from("[]"))
+        .unwrap();
+    let response = router(r.state.clone())
+        .oneshot(unauthenticated)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let read = token(&r, "read");
+    let malformed = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::from(r#"{"limit":"x"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(malformed).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "bad_request");
+}
+
 fn state_with(
     api: Arc<FakeApi>,
     store: Arc<Mutex<dyn thegn_core::store::ControlStore + Send>>,
@@ -4034,147 +4064,6 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
     assert_eq!(passed, expected, "full sweep: {table:#?}");
 }
 
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-        .to_json()
-        .unwrap();
-    let token = device_token(&r, "phone", Some(&policy));
-    let mut grpc = grpc_rig(&r);
-    grpc.local_admin = true;
-    grpc.daemon_euid = Some(1000);
-
-    for peer in [None, Some(crate::ipc::PeerIdentity::UnixEuid(1000))] {
-        let mut request = tonic::Request::new(proto::MeRequest {});
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        if let Some(peer) = peer {
-            request.extensions_mut().insert(axum::extract::ConnectInfo(
-                crate::ipc::IpcConnectInfo {
-                    endpoint: "test".into(),
-                    peer,
-                },
-            ));
-        }
-        let status = grpc.me(request).await.unwrap_err();
-        // fint-16 review (F): indistinguishable from a garbage bearer, so gRPC
-        // is no oracle for valid device tokens (the audit keeps the reason).
-        assert_eq!(status.code(), tonic::Code::Unauthenticated);
-        assert_eq!(status.message(), "invalid or revoked token");
-    }
-    let mut garbage = tonic::Request::new(proto::MeRequest {});
-    garbage.metadata_mut().insert(
-        "authorization",
-        "Bearer tgp1_0123456789abcdef_00".parse().unwrap(),
-    );
-    let garbage = grpc.me(garbage).await.unwrap_err();
-    assert_eq!(garbage.code(), tonic::Code::Unauthenticated);
-    assert_eq!(garbage.message(), "invalid or revoked token");
-    assert!(r.api.calls().is_empty());
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn device_token_is_refused_on_every_grpc_method() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let captured = audit_capture::Captured::default();
-    let _guard = audit_capture::install(&captured);
-    let r = rig(false);
-    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-        .to_json()
-        .unwrap();
-    let token = device_token(&r, "phone", Some(&policy));
-    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
-    let grpc = grpc_rig(&r);
-
-    fn request<T>(token: &str, body: T) -> tonic::Request<T> {
-        let mut request = tonic::Request::new(body);
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        request
-    }
-
-    let expected_message = "invalid or revoked token";
-    let statuses = [
-        grpc.list_sessions(request(&token, proto::ListSessionsRequest::default()))
-            .await
-            .unwrap_err(),
-        grpc.send_input(request(&token, proto::SendInputRequest::default()))
-            .await
-            .unwrap_err(),
-        grpc.open_session(request(&token, proto::OpenSessionRequest::default()))
-            .await
-            .unwrap_err(),
-        grpc.me(request(&token, proto::MeRequest {}))
-            .await
-            .unwrap_err(),
-    ];
-    for status in statuses {
-        assert_eq!(status.code(), tonic::Code::Unauthenticated);
-        assert_eq!(status.message(), expected_message);
-    }
-
-    assert!(r.api.calls().is_empty());
-    let records = captured.records();
-    assert_eq!(records.len(), 4, "{records:?}");
-    let mut capabilities = records
-        .iter()
-        .map(|record| {
-            assert_eq!(
-                record.get("outcome").map(String::as_str),
-                Some("device_policy"),
-                "{record:?}"
-            );
-            assert_eq!(
-                record.get("pairing_id").map(String::as_str),
-                Some(pairing_id.as_str()),
-                "{record:?}"
-            );
-            record
-                .get("capability")
-                .expect("capability is recorded")
-                .as_str()
-        })
-        .collect::<Vec<_>>();
-    capabilities.sort_unstable();
-    assert_eq!(
-        capabilities,
-        ["me", "sessions.input", "sessions.list", "sessions.open"]
-    );
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn ordinary_token_still_works_on_grpc() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-
-    grpc.list_sessions(grpc_request(
-        &r,
-        "read",
-        proto::ListSessionsRequest::default(),
-    ))
-    .await
-    .unwrap();
-    grpc.me(grpc_request(&r, "read", proto::MeRequest {}))
-        .await
-        .unwrap();
-
-    assert_eq!(r.api.calls(), ["list_sessions"]);
-}
-
 fn empty_bindings(worktree: String) -> super::BindingsReply {
     super::BindingsReply {
         worktree,
@@ -4356,7 +4245,6 @@ async fn control_oversized_body_413() {
     assert!(r.api.calls().is_empty());
 }
 
-#[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn control_unknown_route_404() {
     let r = rig(false);
@@ -4365,9 +4253,7 @@ async fn control_unknown_route_404() {
         .uri("/v1/not-a-route")
         .body(Body::empty())
         .unwrap();
-    let assembled =
-        router(r.state.clone()).merge(tonic::service::Routes::default().into_axum_router());
-    let response = super::http::normalize_assembled_router(assembled)
+    let response = super::http::normalize_assembled_router(router(r.state.clone()))
         .oneshot(request)
         .await
         .unwrap();
@@ -4378,7 +4264,6 @@ async fn control_unknown_route_404() {
     );
 }
 
-#[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn retired_calendar_ingest_route_returns_control_not_found() {
     let r = rig(false);
@@ -4395,33 +4280,6 @@ async fn retired_calendar_ingest_route_returns_control_not_found() {
     assert_eq!(
         error_code(response).await,
         (StatusCode::NOT_FOUND, super::ControlErrorCode::NotFound)
-    );
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn assembled_control_router_keeps_tonic_fallback() {
-    let r = rig(false);
-    let assembled =
-        router(r.state.clone()).merge(tonic::service::Routes::default().into_axum_router());
-    let request = Request::builder()
-        .method("POST")
-        .uri("/unimplemented")
-        .header("content-type", "application/grpc")
-        .body(Body::empty())
-        .unwrap();
-    let response = super::http::normalize_assembled_router(assembled)
-        .oneshot(request)
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/grpc"))
     );
 }
 
@@ -5246,261 +5104,12 @@ async fn native_client_request_shapes_are_strict() {
     }
 }
 
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_folder_assignment_requires_git_scope() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let req = |scope: &str, clear: bool, folder: Option<&str>| {
-        let token = token(&r, scope);
-        let mut request = tonic::Request::new(proto::AssignWorktreeFolderRequest {
-            worktree: "/w".into(),
-            folder: folder.map(str::to_string),
-            clear,
-        });
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        request
-    };
-    for scope in ["read", "write"] {
-        let error = grpc
-            .assign_worktree_folder(req(scope, true, None))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::PermissionDenied, "{scope}");
-    }
-    assert!(r.api.calls().is_empty(), "denial must not reach the API");
-    let error = grpc
-        .assign_worktree_folder(req("git", false, None))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    grpc.assign_worktree_folder(req("git", true, None))
-        .await
-        .unwrap();
-    assert_eq!(r.api.calls(), ["folder_assign:/w:None"]);
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_new_surface_handlers_match_http_scopes_shapes_and_bounds() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    macro_rules! request {
-        ($token:expr, $request:expr) => {{
-            let mut request = tonic::Request::new($request);
-            request.metadata_mut().insert(
-                "authorization",
-                format!("Bearer {}", $token).parse().unwrap(),
-            );
-            request
-        }};
-    }
-    let read = token(&r, "read");
-    let write = token(&r, "write");
-    let none = token(&r, "");
-    let git = token(&r, "git");
-
-    let agent_request = proto::AgentSessionsRequest {
-        worktree: "/w".into(),
-        harness: "claude".into(),
-    };
-    assert_eq!(
-        grpc.agent_sessions(request!(&none, agent_request.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    let agent_reply = grpc
-        .agent_sessions(request!(&read, agent_request))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(agent_reply.sessions.len(), 1);
-    assert_eq!(agent_reply.sessions[0].id, "native-1");
-    let too_large = proto::AgentSessionsRequest {
-        worktree: "x".repeat(64 * 1024 + 1),
-        harness: String::new(),
-    };
-    assert_eq!(
-        grpc.agent_sessions(request!(&read, too_large))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::ResourceExhausted
-    );
-    assert_eq!(
-        grpc.agent_sessions(request!(
-            &read,
-            proto::AgentSessionsRequest {
-                worktree: String::new(),
-                harness: "missing".into(),
-            }
-        ))
-        .await
-        .unwrap_err()
-        .code(),
-        tonic::Code::NotFound
-    );
-
-    let record_request = proto::SessionsRecordRequest {
-        session: "s1".into(),
-        op: "start".into(),
-    };
-    assert_eq!(
-        grpc.sessions_record(request!(&read, record_request.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    let record_reply = grpc
-        .sessions_record(request!(&write, record_request))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(record_reply.recording);
-    assert_eq!(record_reply.path.as_deref(), Some("/tmp/session.cast"));
-    assert_eq!(record_reply.bytes, 17);
-    assert_eq!(
-        grpc.sessions_record(request!(
-            &write,
-            proto::SessionsRecordRequest {
-                session: "s1".into(),
-                op: "bogus".into(),
-            }
-        ))
-        .await
-        .unwrap_err()
-        .code(),
-        tonic::Code::InvalidArgument
-    );
-    assert_eq!(
-        grpc.sessions_record(request!(
-            &write,
-            proto::SessionsRecordRequest {
-                session: "missing".into(),
-                op: "status".into(),
-            }
-        ))
-        .await
-        .unwrap_err()
-        .code(),
-        tonic::Code::NotFound
-    );
-
-    let create_request = proto::WorktreesCreateRequest {
-        repo: Some("/r".into()),
-        issue: None,
-        branch: Some("feature-x".into()),
-    };
-    assert_eq!(
-        grpc.worktrees_create(request!(&read, create_request.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    let created = grpc
-        .worktrees_create(request!(&git, create_request))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(created.path, "/w/new");
-    assert_eq!(created.branch, "feature-x");
-    assert_eq!(
-        grpc.worktrees_create(request!(
-            &git,
-            proto::WorktreesCreateRequest {
-                repo: None,
-                issue: None,
-                branch: Some("missing".into()),
-            }
-        ))
-        .await
-        .unwrap_err()
-        .code(),
-        tonic::Code::NotFound
-    );
-    assert_eq!(
-        grpc.worktrees_create(request!(
-            &git,
-            proto::WorktreesCreateRequest {
-                repo: None,
-                issue: None,
-                branch: Some("x".repeat(64 * 1024 + 1)),
-            }
-        ))
-        .await
-        .unwrap_err()
-        .code(),
-        tonic::Code::ResourceExhausted
-    );
-
-    assert_eq!(
-        r.api.calls(),
-        [
-            "agent_sessions:Some(\"/w\"):Some(\"claude\")",
-            "agent_sessions:None:Some(\"missing\")",
-            "record_session:s1:Start",
-            "record_session:missing:Status",
-            "worktree_create:Some(\"/r\"):None:Some(\"feature-x\")",
-            "worktree_create:None:None:Some(\"missing\")",
-        ]
-    );
-}
-
 /// THE-3417 guard: a route-to-host token (the only target-bound credential)
-/// holds just `merge_add`, so every gRPC session verb, `split` included, is
-/// refused by the scope check before the API — the same as its HTTP twin.
-/// Target binding only narrows `merge.add`/`merge.drain`. gRPC has no
-/// `merge.drain` RPC and checks `merge.add` in `authed_merge_add`.
-#[cfg(feature = "control-grpc")]
+/// holds just `merge_add`, so a session verb such as `split` is refused by the
+/// scope check before the API.
 #[tokio::test]
-async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
+async fn route_to_host_token_is_refused_on_session_verbs() {
     let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
     let bound = token_with_label(
         &r,
         "merge_add",
@@ -5510,42 +5119,6 @@ async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
         }
         .label(),
     );
-    fn authed<T>(bearer: &str, msg: T) -> tonic::Request<T> {
-        let mut request = tonic::Request::new(msg);
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-        request
-    }
-    let denied = |status: tonic::Status| status.code() == tonic::Code::PermissionDenied;
-    let split = proto::SplitRequest {
-        session: "s1".into(),
-        ..Default::default()
-    };
-    assert!(denied(grpc.split(authed(&bound, split)).await.unwrap_err()));
-    let fork = proto::ForkSessionRequest {
-        session: "s1".into(),
-        ..Default::default()
-    };
-    assert!(denied(
-        grpc.fork_session(authed(&bound, fork)).await.unwrap_err()
-    ));
-    let kill = proto::KillSessionRequest {
-        session: "s1".into(),
-    };
-    assert!(denied(
-        grpc.kill_session(authed(&bound, kill)).await.unwrap_err()
-    ));
-    let input = proto::SendInputRequest {
-        session: "s1".into(),
-        bytes: b"x".to_vec(),
-    };
-    assert!(denied(
-        grpc.send_input(authed(&bound, input)).await.unwrap_err()
-    ));
-    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
-
-    // The HTTP twin refuses the same token on the same session.
     let (status, _) = post_json(
         &r,
         "/v1/sessions/s1/split",
@@ -5555,299 +5128,6 @@ async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_mcp_proxy_reload_requires_write_before_calling_api() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let bearer = token(&r, "read");
-    let mut request = tonic::Request::new(proto::McpProxyReloadRequest {});
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-    let error = grpc.mcp_proxy_reload(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    assert!(r.api.calls().is_empty(), "denial must not reach the API");
-
-    let read = token(&r, "read");
-    let mut status_request = tonic::Request::new(proto::McpProxyStatusRequest {});
-    status_request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {read}").parse().unwrap());
-    let status = grpc.mcp_proxy_status(status_request).await.unwrap();
-    let status_json: serde_json::Value =
-        serde_json::from_str(&status.into_inner().status_json).unwrap();
-    assert_eq!(status_json["enabled"], true);
-
-    let writer = token(&r, "write");
-    let mut reload_request = tonic::Request::new(proto::McpProxyReloadRequest {});
-    reload_request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {writer}").parse().unwrap());
-    let report = grpc.mcp_proxy_reload(reload_request).await.unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&report.into_inner().report_json).unwrap()["tools_changed"],
-        false
-    );
-    assert_eq!(r.api.calls(), ["mcp_proxy_status", "mcp_proxy_reload"]);
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_issue_handlers_authenticate_and_forward_context() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let bearer = token(&r, "read");
-    let mut list_request = tonic::Request::new(proto::IssuesListRequest {
-        status: vec!["todo".into()],
-        limit: 3,
-        project: "project-1".into(),
-        query: "needle".into(),
-        repo: "/tmp/repo".into(),
-        cursor: Some("page-2".into()),
-    });
-    list_request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-    assert_eq!(
-        grpc.issues_list(list_request).await.unwrap_err().code(),
-        tonic::Code::Unimplemented
-    );
-
-    let mut get_request = tonic::Request::new(proto::IssuesGetRequest {
-        id: "linear:ABC-1".into(),
-        repo: "/tmp/repo".into(),
-        account: "work".into(),
-    });
-    get_request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-    assert_eq!(
-        grpc.issues_get(get_request).await.unwrap_err().code(),
-        tonic::Code::Unimplemented
-    );
-    assert_eq!(
-        r.api.calls(),
-        [
-            "issues_list:repo=/tmp/repo",
-            "issues_get:linear:ABC-1:repo=/tmp/repo:account=work"
-        ]
-    );
-    let filters = r.api.issue_filters.lock().unwrap();
-    assert_eq!(filters[0].statuses, [thegn_core::issue::IssueStatus::Todo]);
-    assert_eq!(filters[0].limit, 3);
-    assert_eq!(filters[0].project_id.as_deref(), Some("project-1"));
-    assert_eq!(filters[0].query.as_deref(), Some("needle"));
-    assert_eq!(filters[0].cursor.as_deref(), Some("page-2"));
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_agent_write_and_dispatch_handlers_match_http_auth_and_shapes() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    macro_rules! request {
-        ($token:expr, $request:expr) => {{
-            let mut request = tonic::Request::new($request);
-            request.metadata_mut().insert(
-                "authorization",
-                format!("Bearer {}", $token).parse().unwrap(),
-            );
-            request
-        }};
-    }
-    let read = token(&r, "read");
-    let write = token(&r, "write");
-    let merge_only = token(&r, "merge_add");
-
-    let update = proto::IssuesUpdateRequest {
-        id: "linear:ABC-1".into(),
-        patch: Some(proto::IssuePatch {
-            status: Some("in_progress".into()),
-            title: Some("new title".into()),
-            assignee_me: Some(true),
-            priority: Some("high".into()),
-        }),
-        repo: "/tmp/repo".into(),
-        account: "work".into(),
-    };
-    assert_eq!(
-        grpc.issues_update(request!(&read, update.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    assert!(r.api.calls().is_empty(), "denial must not reach the API");
-    assert_eq!(
-        grpc.issues_update(request!(&write, update))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Unimplemented
-    );
-    let patch = r.api.issue_patches.lock().unwrap().pop().unwrap();
-    assert_eq!(
-        patch.status,
-        Some(thegn_core::issue::IssueStatus::InProgress)
-    );
-    assert_eq!(patch.title.as_deref(), Some("new title"));
-    assert_eq!(patch.assignee_me, Some(true));
-    assert_eq!(patch.priority, Some(thegn_core::issue::IssuePriority::High));
-
-    let comment = proto::IssuesCommentRequest {
-        id: "linear:ABC-1".into(),
-        body: "done".into(),
-        repo: "/tmp/repo".into(),
-        account: "work".into(),
-    };
-    assert_eq!(
-        grpc.issues_comment(request!(&read, comment.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    assert_eq!(
-        grpc.issues_comment(request!(&write, comment))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Unimplemented
-    );
-
-    let list = proto::DispatchesListRequest {
-        before: Some(7),
-        limit: 5,
-    };
-    assert_eq!(
-        grpc.dispatches_list(request!(&merge_only, list))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    let list_reply = grpc
-        .dispatches_list(request!(&read, list))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(list_reply.dispatches_json, "[]");
-    assert!(!list_reply.truncated);
-    assert_eq!(list_reply.next_before, None);
-
-    let invalid_limit = proto::DispatchesListRequest {
-        before: None,
-        limit: 4097,
-    };
-    assert_eq!(
-        grpc.dispatches_list(request!(&read, invalid_limit))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::InvalidArgument
-    );
-
-    let put = proto::DispatchesPutRequest {
-        issue_id: "linear:ABC-1".into(),
-        worktree_path: "/tmp/wt".into(),
-        agent_name: "coder".into(),
-        stage: Some("code".into()),
-        parent_id: Some(4),
-        session_id: Some("session-1".into()),
-        artifact_path: Some("handoff.md".into()),
-        lead: Some(proto::DispatchLead {
-            lease: "repo:linear:ABC-1".into(),
-            owner: "lead".into(),
-            lease_gen: Some(2),
-        }),
-    };
-    assert_eq!(
-        grpc.dispatches_put(request!(&read, put.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    assert_eq!(
-        grpc.dispatches_put(request!(&write, put))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Unimplemented
-    );
-
-    let set_status = proto::DispatchesSetStatusRequest {
-        id: 42,
-        status: "running".into(),
-        lead: None,
-    };
-    assert_eq!(
-        grpc.dispatches_set_status(request!(&read, set_status.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
-    let status = grpc
-        .dispatches_set_status(request!(&write, set_status))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(status.id, 42);
-    assert_eq!(status.status, "running");
-
-    assert_eq!(
-        r.api.calls(),
-        [
-            "issues_update:linear:ABC-1:repo=/tmp/repo:account=work:title=new title",
-            "issues_comment:linear:ABC-1:repo=/tmp/repo:account=work:body=done",
-            "dispatches_list:before=Some(7):limit=5",
-            "dispatch_put:linear:ABC-1:/tmp/wt:coder:Some(DispatchLeadReq { lease: \"repo:linear:ABC-1\", owner: \"lead\", lease_gen: Some(2) })",
-            "dispatch_set_status:42:running",
-        ]
-    );
 }
 
 #[tokio::test]
@@ -5976,150 +5256,6 @@ async fn route_to_host_token_cannot_enqueue_another_remote_or_local_worktree() {
         "a route token must not enqueue a registered local worktree"
     );
     assert_eq!(r.api.calls(), ["merge_add"]);
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::control::Verb;
-    use thegn_core::store::ControlStore;
-
-    let captured = audit_capture::Captured::default();
-    let _guard = audit_capture::install(&captured);
-    let r = rig(false);
-    let token = token(&r, "merge_add");
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let mut request = tonic::Request::new(proto::MergeAddRequest {
-        worktree: "/host/local-worktree".into(),
-    });
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {token}").parse().unwrap());
-
-    let error = grpc.merge_add(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    assert!(error.message().contains("not authorized for this worktree"));
-    assert!(r.api.calls().is_empty(), "rejection must not reach the API");
-    assert_eq!(
-        audit_resource(&captured.records(), Verb::MergeAdd, "no_scope").as_deref(),
-        Some(""),
-        "the scope check uses the supplied worktree without logging it"
-    );
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
-    use super::grpc::{GrpcControl, proto};
-    use futures_util::StreamExt as _;
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    r.api
-        .keep_attach_open
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let minted = auth::mint(
-        TokenKind::Control,
-        ScopeSet::parse("admin"),
-        "grpc stream revocation",
-        None,
-        None,
-        1_000,
-    );
-    let pairing_id = minted.row.pairing_id.clone();
-    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let mut events_request = tonic::Request::new(proto::EventsRequest {
-        kinds: Vec::new(),
-        session: String::new(),
-        signal_lag: false,
-    });
-    events_request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", minted.token).parse().unwrap(),
-    );
-    let mut events = grpc.events(events_request).await.unwrap().into_inner();
-    let mut attach_request = tonic::Request::new(proto::AttachRequest {
-        client_id: "grpc-revoke-test".into(),
-        session: "s1".into(),
-        observer: false,
-        rows: 24,
-        cols: 80,
-    });
-    attach_request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", minted.token).parse().unwrap(),
-    );
-    let mut attach = grpc.attach(attach_request).await.unwrap().into_inner();
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        events.next().await.expect("gRPC events hello").unwrap();
-        attach.next().await.expect("gRPC attach snapshot").unwrap();
-    })
-    .await
-    .expect("gRPC stream bootstrap deadline");
-
-    r.db.lock()
-        .unwrap()
-        .revoke_pairing(&pairing_id, super::http::now_ms())
-        .unwrap();
-    for stream in [&mut events, &mut attach] {
-        let item = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
-            .await
-            .expect("revoked gRPC stream deadline")
-            .expect("gRPC stream should return a terminal status");
-        assert_eq!(item.unwrap_err().code(), tonic::Code::PermissionDenied);
-    }
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_events_stream_ends_when_shutdown_is_cancelled() {
-    use super::grpc::proto::{self, control_server::Control as _};
-    use futures_util::StreamExt as _;
-
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-    let request = grpc_request(
-        &r,
-        "read",
-        proto::EventsRequest {
-            kinds: Vec::new(),
-            session: String::new(),
-            signal_lag: false,
-        },
-    );
-    let mut events = grpc.events(request).await.unwrap().into_inner();
-    events.next().await.expect("gRPC events hello").unwrap();
-
-    r.state.shutdown.cancel();
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
-        .await
-        .expect("gRPC event stream shutdown deadline");
-    assert!(
-        ended.is_none(),
-        "shutdown should close the gRPC event stream"
-    );
 }
 
 #[tokio::test]
@@ -7853,6 +6989,104 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
 
 #[cfg(feature = "iroh")]
 #[tokio::test]
+async fn direct_peer_relay_only_invitation_redeems_and_me_uses_saved_policy() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::ControlPath;
+        use super::direct_peer::{ProfileRelay, me, redeem};
+        use super::iroh::{RelayPolicy, control_address, relay_mode, relay_tls, serve};
+        use iroh::endpoint::presets::Minimal;
+        use thegn_core::control_invite::Invitation;
+        use thegn_core::store::ControlStore;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+        // No IP transports: the relay is the only route, so the reported path
+        // is deterministic.
+        let endpoint = relay_tls(
+            iroh::Endpoint::builder(Minimal)
+                .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+                .secret_key(iroh::SecretKey::from_bytes(&[6; 32]))
+                .relay_mode(relay_mode(&policy).unwrap())
+                .clear_ip_transports(),
+            &policy,
+        )
+        .clear_address_lookup()
+        .bind()
+        .await
+        .unwrap();
+        let address = control_address(&endpoint, &policy).await.unwrap();
+        let server = tokio::spawn(serve(endpoint, r.state));
+
+        // A relay-only invitation: no direct address, as `pair direct new
+        // --relay-url` writes it, then parsed as `redeem` reads it.
+        let invite = Invitation::new(
+            address.id.to_string(),
+            Vec::new(),
+            vec![relay_url.to_string()],
+            code.token.clone(),
+            "relay peer".into(),
+        )
+        .unwrap();
+        let invite = Invitation::parse(invite.encode().unwrap().as_bytes()).unwrap();
+        let redeemed = redeem(&invite).await.unwrap();
+        assert_eq!(redeemed.scopes, "read");
+        assert_eq!(redeemed.endpoint.ip_addrs().count(), 0);
+        assert_eq!(
+            redeemed.relay,
+            ProfileRelay::Custom {
+                urls: vec![relay_url.to_string()]
+            }
+        );
+
+        // `me` reloads the saved policy from its serialized form.
+        let saved: ProfileRelay =
+            serde_json::from_slice(&serde_json::to_vec(&redeemed.relay).unwrap()).unwrap();
+        let reply = me(&redeemed.endpoint, &saved, redeemed.token.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply.me["scopes"].as_str(), Some("read"));
+        assert!(matches!(
+            &reply.path,
+            Some(ControlPath::Relay(url)) if url == &relay_url.to_string()
+        ));
+
+        // A saved profile that drops its relay policy cannot dial the relay.
+        let error = me(&redeemed.endpoint, &ProfileRelay::Disabled, redeemed.token)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("refuses relay addresses"));
+
+        // Credentialed relay URLs are refused before anything is dialled.
+        let credentialed = ProfileRelay::Custom {
+            urls: vec![format!(
+                "https://user:secret@{}/",
+                relay_url.host_str().unwrap()
+            )],
+        };
+        let error = me(&redeemed.endpoint, &credentialed, String::new())
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("index 0"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        server.abort();
+    })
+    .await
+    .expect("relay-only redeem and me should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
 async fn relay_policy_disabled_matches_bind_direct() {
     use super::iroh::{RelayPolicy, bind_control, bind_direct, control_address, direct_address};
 
@@ -9342,64 +8576,6 @@ async fn a_local_unix_caller_may_use_keys_under_the_local_principal() {
     };
     assert_eq!(send().await.unwrap().status(), StatusCode::OK);
     assert_eq!(send().await.unwrap().headers()["idempotent-replay"], "true");
-    assert_eq!(create_calls(&r), 1);
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_refuses_an_idempotency_key_on_a_keyed_verb_and_does_not_advertise_it() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        local_admin: false,
-        daemon_euid: None,
-        shutdown: r.state.shutdown.clone(),
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let bearer = token(&r, "admin");
-    let request = |key: Option<&str>| {
-        let mut request = tonic::Request::new(proto::WorktreesCreateRequest {
-            repo: Some("/r".into()),
-            issue: None,
-            branch: Some("feature-a".into()),
-        });
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-        if let Some(key) = key {
-            request
-                .metadata_mut()
-                .insert("idempotency-key", key.parse().unwrap());
-        }
-        request
-    };
-    let refused = grpc
-        .worktrees_create(request(Some("AbCdEfGhIjKlMnOpQrStUv")))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::Unimplemented);
-    assert!(
-        refused.message().starts_with("idempotency_unsupported"),
-        "{refused}"
-    );
-    assert_eq!(create_calls(&r), 0, "a refused call never reaches the API");
-    // Unauthenticated callers get the authentication error, not a hint.
-    let mut anon = tonic::Request::new(proto::WorktreesCreateRequest::default());
-    anon.metadata_mut()
-        .insert("idempotency-key", "AbCdEfGhIjKlMnOpQrStUv".parse().unwrap());
-    assert_eq!(
-        grpc.worktrees_create(anon).await.unwrap_err().code(),
-        tonic::Code::Unauthenticated
-    );
-    // Without a key the call is unchanged.
-    grpc.worktrees_create(request(None)).await.unwrap();
     assert_eq!(create_calls(&r), 1);
 }
 
@@ -11245,40 +10421,6 @@ async fn lead_confined_session_search_hits_are_redacted() {
     );
 }
 
-/// The gRPC `SearchSessions` carries the same Lead redaction as HTTP.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_lead_confined_session_search_hits_are_redacted() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-    let search = || proto::SearchSessionsRequest {
-        query: "tgp1_".into(),
-        ..Default::default()
-    };
-    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
-    let mut request = tonic::Request::new(search());
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {lead}").parse().unwrap());
-    let reply = grpc.search_sessions(request).await.unwrap().into_inner();
-    assert!(!reply.hits[0].line.contains(SNAPSHOT_SECRET), "{reply:?}");
-    assert!(
-        reply.hits[0]
-            .line
-            .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL),
-        "{reply:?}"
-    );
-    let reply = grpc
-        .search_sessions(grpc_request(&r, "read", search()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(reply.hits[0].line.contains(SNAPSHOT_SECRET), "{reply:?}");
-}
-
 /// b155: redeem is Write and refused for the Lead; halt is Admin (a Write
 /// token is refused); profile_env is Read and reaches the daemon for the
 /// Lead; none of the three is an MCP surface.
@@ -11309,7 +10451,7 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
         assert_eq!(required_scope(entry.verb), scope, "{capability}");
         assert!(
             !entry
-                .surfaces
+                .surfaces()
                 .contains(thegn_core::capability::Surface::Mcp),
             "{capability} must never be an MCP tool"
         );
@@ -12525,107 +11667,6 @@ async fn http_bearer_scheme_is_case_insensitive() {
     }
 }
 
-/// Regression (THE-3416): a gRPC client sending `authorization: bearer <t>`
-/// authenticates like `Bearer <t>`.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_bearer_scheme_is_case_insensitive() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let read = token(&r, "read");
-    for scheme in ["Bearer", "bearer", "BEARER"] {
-        let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
-        request
-            .metadata_mut()
-            .insert("authorization", format!("{scheme} {read}").parse().unwrap());
-        grpc.list_sessions(request)
-            .await
-            .unwrap_or_else(|e| panic!("{scheme}: {e:?}"));
-    }
-}
-
-/// Regression (THE-3416): gRPC `sessions.record` and `dispatches.set_status`
-/// audit records name the acted-on session / dispatch, on success and on a
-/// scope rejection.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_record_and_dispatch_status_audits_name_their_target() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::control::Verb;
-    use thegn_core::store::ControlStore;
-
-    let captured = audit_capture::Captured::default();
-    let _guard = audit_capture::install(&captured);
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    fn request<T>(token: &str, body: T) -> tonic::Request<T> {
-        let mut request = tonic::Request::new(body);
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        request
-    }
-    let read = token(&r, "read");
-    let write = token(&r, "write");
-    let record = proto::SessionsRecordRequest {
-        session: "s1".into(),
-        op: "start".into(),
-    };
-    grpc.sessions_record(request(&read, record.clone()))
-        .await
-        .unwrap_err();
-    grpc.sessions_record(request(&write, record)).await.unwrap();
-    let set_status = proto::DispatchesSetStatusRequest {
-        id: 42,
-        status: "running".into(),
-        lead: None,
-    };
-    grpc.dispatches_set_status(request(&read, set_status.clone()))
-        .await
-        .unwrap_err();
-    grpc.dispatches_set_status(request(&write, set_status))
-        .await
-        .unwrap();
-
-    let recs = captured.records();
-    for outcome in ["ok", "no_scope"] {
-        assert_eq!(
-            audit_resource(&recs, Verb::RecordSession, outcome).as_deref(),
-            Some("s1"),
-            "{outcome}: {recs:?}"
-        );
-        assert_eq!(
-            audit_resource(&recs, Verb::DispatchesSetStatus, outcome).as_deref(),
-            Some("42"),
-            "{outcome}: {recs:?}"
-        );
-    }
-}
-
 /// Regression (THE-3416): HTTP mutating handlers whose target is in the body
 /// or path audit that resource instead of an empty one.
 #[tokio::test]
@@ -12978,8 +12019,8 @@ impl ControlApi for SplitApi {
     }
 }
 
-/// The default `ControlApi::split` (the path the gRPC adapter takes with no
-/// target lookup of its own) refuses a missing or exited target without
+/// The default `ControlApi::split` (for adapters with no target lookup of
+/// their own) refuses a missing or exited target without
 /// opening anything, and the sibling inherits the live target's worktree,
 /// cwd and geometry instead of opening a worktree-less 1x1 pane.
 #[tokio::test]
@@ -13248,172 +12289,6 @@ async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
     }
 }
 
-#[cfg(feature = "control-grpc")]
-fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
-    super::grpc::GrpcControl {
-        api: r.api.clone(),
-        store: r.state.store.clone(),
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    }
-}
-
-#[cfg(feature = "control-grpc")]
-fn grpc_request<T>(r: &Rig, scope: &str, message: T) -> tonic::Request<T> {
-    let bearer = token(r, scope);
-    let mut request = tonic::Request::new(message);
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-    request
-}
-
-/// Wait (bounded) until `cond` holds; the gRPC stream producers run on
-/// spawned tasks.
-#[cfg(feature = "control-grpc")]
-async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
-    for _ in 0..200 {
-        if cond() {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    cond()
-}
-
-/// A gRPC attach must unregister the expected client and session when an idle
-/// response is dropped; no frame arrival should be needed to notice hangup.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
-    use super::grpc::proto;
-    use futures_util::StreamExt as _;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-    let reply = grpc
-        .attach(grpc_request(
-            &r,
-            "write",
-            proto::AttachRequest {
-                client_id: "c1".into(),
-                session: "s1".into(),
-                observer: false,
-                rows: 24,
-                cols: 80,
-            },
-        ))
-        .await
-        .unwrap();
-    // Keep the frame sender alive so only dropping the response detects hangup.
-    let mut stream = reply.into_inner();
-    assert!(stream.next().await.is_some(), "the snapshot frame");
-    drop(stream);
-    assert!(
-        eventually(|| r
-            .api
-            .calls()
-            .iter()
-            .any(|c| c == "detach_attachment:c1:s1:1")
-            && r.api.calls().iter().any(|c| c == "release_layout:c1:s1"))
-        .await,
-        "idle attach stream did not detach and release layout admission: {:?}",
-        r.api.calls()
-    );
-    let calls = r.api.calls();
-    let admitted = calls
-        .iter()
-        .position(|c| c == "admit_layout:c1:s1")
-        .unwrap();
-    let attached = calls.iter().position(|c| c.starts_with("attach:")).unwrap();
-    let detached = calls
-        .iter()
-        .position(|c| c == "detach_attachment:c1:s1:1")
-        .unwrap();
-    let released = calls
-        .iter()
-        .position(|c| c == "release_layout:c1:s1")
-        .unwrap();
-    assert!(
-        admitted < attached && attached < detached && detached < released,
-        "{calls:?}"
-    );
-}
-
-/// A gRPC request from a live Lead token refreshes its sliding expiry.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_lead_token_use_slides_expiry() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-    use thegn_core::control::{ScopeSet, TokenKind};
-    use thegn_core::store::ControlStore;
-
-    let (r, store) = counting_rig(false);
-    let now = super::http::now_ms();
-    let minted = auth::mint(
-        TokenKind::Control,
-        ScopeSet::parse("read"),
-        LEAD_LABEL,
-        None,
-        Some(now + 20_000),
-        now,
-    );
-    let pairing_id = minted.row.pairing_id.clone();
-    store.lock().unwrap().put_pairing(&minted.row).unwrap();
-    let mut grpc = grpc_rig(&r);
-    grpc.lead_token_ttl_secs = 3_600;
-    let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", minted.token).parse().unwrap(),
-    );
-    grpc.list_sessions(request).await.unwrap();
-
-    assert_eq!(
-        store.lock().unwrap().auth_reads(),
-        1,
-        "a Lead gRPC request reads its pairing row once"
-    );
-    let row = store
-        .lock()
-        .unwrap()
-        .pairing_for_auth(&pairing_id, super::http::now_ms())
-        .unwrap()
-        .unwrap();
-    assert!(row.expires_at.unwrap() > now + 20_000);
-}
-
-/// A Lead listener confines ordinary bearer tokens on gRPC too.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_lead_listener_confines_non_lead_tokens() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let mut grpc = grpc_rig(&r);
-    grpc.lead_listener = true;
-    let error = grpc
-        .open_session(grpc_request(
-            &r,
-            "write",
-            proto::OpenSessionRequest {
-                argv: vec!["/bin/sh".into()],
-                ..Default::default()
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    assert!(r.api.calls().is_empty());
-}
-
 /// HTTP reports the poison-specific safe response, not a generic task panic.
 #[tokio::test]
 async fn http_auth_returns_safe_error_when_store_mutex_is_poisoned() {
@@ -13447,304 +12322,6 @@ async fn http_auth_returns_safe_error_when_store_mutex_is_poisoned() {
     assert!(
         String::from_utf8_lossy(&body).contains("control store is unavailable"),
         "poison response was not the safe internal error: {body:?}"
-    );
-}
-
-/// gRPC reports a poisoned control-store mutex as an internal status.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_auth_returns_internal_error_when_store_mutex_is_poisoned() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let request = grpc_request(&r, "read", proto::ListSessionsRequest::default());
-    let db = r.db.clone();
-    let poisoner = std::thread::spawn(move || {
-        let _guard = db.lock().unwrap();
-        panic!("poison control-store mutex for regression test");
-    });
-    assert!(poisoner.join().is_err());
-
-    let grpc = grpc_rig(&r);
-    let error = grpc.list_sessions(request).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Internal);
-    let request_id = error
-        .message()
-        .split("[request id: ")
-        .nth(1)
-        .expect("correlated gRPC error")
-        .trim_end_matches(']');
-    assert!(super::http::valid_internal_request_id(request_id));
-    let logged = super::http::internal_error_log_line(
-        request_id,
-        &anyhow::anyhow!("control store mutex was poisoned during authentication"),
-    );
-    assert!(logged.contains(&format!("request_id={request_id}")));
-    assert!(logged.contains("control store mutex was poisoned during authentication"));
-}
-
-/// A held store mutex does not block a current-thread gRPC executor.
-#[cfg(feature = "control-grpc")]
-#[tokio::test(flavor = "current_thread")]
-async fn grpc_authenticated_route_waits_for_store_without_blocking_executor() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let bearer = token(&r, "read");
-    let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-    let db = Arc::clone(&r.db);
-    let (held_tx, held_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let holder = std::thread::spawn(move || {
-        let _guard = db.lock().unwrap();
-        held_tx.send(()).unwrap();
-        release_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .is_ok()
-    });
-    held_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .unwrap();
-
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        release_tx.send(()).unwrap();
-    });
-    let response = grpc_rig(&r).list_sessions(request).await.unwrap();
-    assert_eq!(response.into_inner().sessions.len(), 0);
-    release.await.unwrap();
-    assert!(
-        holder.join().unwrap(),
-        "current-thread executor could not release the deliberately held store"
-    );
-}
-
-/// Replacing a client's old frame sender wakes its producer, but cleanup must
-/// preserve the replacement subscription that reused the client ID.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
-    use super::grpc::proto;
-    use futures_util::StreamExt as _;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-    let bearer = token(&r, "write");
-    let request = || {
-        let mut request = tonic::Request::new(proto::AttachRequest {
-            client_id: "c1".into(),
-            session: "s1".into(),
-            ..Default::default()
-        });
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-        request
-    };
-    let mut old = grpc.attach(request()).await.unwrap().into_inner();
-    assert!(old.next().await.is_some(), "old snapshot");
-    let mut replacement = grpc.attach(request()).await.unwrap().into_inner();
-    assert!(replacement.next().await.is_some(), "replacement snapshot");
-    assert!(
-        eventually(|| r
-            .api
-            .calls()
-            .iter()
-            .any(|c| c == "detach_attachment:c1:s1:1")
-            && r.api.calls().iter().any(|c| c == "release_layout:c1:s1")
-            && *r.api.active_layout_admissions.lock().unwrap() == 1)
-        .await
-    );
-    assert_eq!(
-        *r.api.active_layout_admissions.lock().unwrap(),
-        1,
-        "old stream cleanup must preserve the replacement's layout admission"
-    );
-
-    let delta = EventFrame::PaneDelta {
-        session: "s1".into(),
-        seq: 1,
-        bytes: b"live".to_vec(),
-    };
-    let replacement_sender = r.api.attachment_senders.lock().unwrap()[&2].clone();
-    replacement_sender.send(delta).await.unwrap();
-    assert!(
-        replacement.next().await.is_some(),
-        "replacement should receive a delta"
-    );
-    assert_eq!(
-        r.api
-            .current_attachments
-            .lock()
-            .unwrap()
-            .get(&("s1".into(), "c1".into())),
-        Some(&2)
-    );
-    drop(replacement);
-    assert!(eventually(|| *r.api.active_layout_admissions.lock().unwrap() == 0).await);
-}
-
-/// Cancelling attach setup after admission releases that attempt's layout row.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_cancelled_attach_setup_releases_layout_admission() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    r.api
-        .hold_attach
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let grpc = Arc::new(grpc_rig(&r));
-    let request = grpc_request(
-        &r,
-        "write",
-        proto::AttachRequest {
-            client_id: "c1".into(),
-            session: "s1".into(),
-            ..Default::default()
-        },
-    );
-    let attach = tokio::spawn(async move { grpc.attach(request).await });
-    r.api.attach_started.notified().await;
-    assert_eq!(*r.api.active_layout_admissions.lock().unwrap(), 1);
-    attach.abort();
-    let _ = attach.await;
-    assert!(eventually(|| *r.api.active_layout_admissions.lock().unwrap() == 0).await);
-}
-
-/// Dropping a gRPC event stream must release the broadcast receiver right
-/// away, not only after the next published event.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_events_release_the_subscription_when_the_client_hangs_up() {
-    use super::grpc::proto;
-    use futures_util::StreamExt as _;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-    let mut stream = grpc
-        .events(grpc_request(&r, "read", proto::EventsRequest::default()))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(stream.next().await.is_some(), "hello frame");
-    assert_eq!(r.api.event_receivers(), 1);
-    drop(stream);
-    assert!(
-        eventually(|| r.api.event_receivers() == 0).await,
-        "an idle feed kept its subscription after the client hung up"
-    );
-}
-
-/// `SplitRequest` documents "empty cwd / 0 rows,cols = inherit the target's";
-/// the new pane must also land in the target's worktree, and a split of an
-/// unknown or finished session is NOT_FOUND, as on HTTP.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_split_inherits_the_live_targets_worktree_and_geometry() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    *r.api.sessions.lock().unwrap() = vec![
-        SessionInfo {
-            id: "s1".into(),
-            worktree: Some("/w".into()),
-            cwd: Some("/w/sub".into()),
-            rows: 40,
-            cols: 120,
-            ..Default::default()
-        },
-        SessionInfo {
-            id: "dead".into(),
-            exited_at_ms: Some(1),
-            ..Default::default()
-        },
-    ];
-    let grpc = grpc_rig(&r);
-    let split = |session: &str, dir: &str| proto::SplitRequest {
-        session: session.into(),
-        dir: dir.into(),
-        argv: vec!["sh".into()],
-        ..Default::default()
-    };
-    grpc.split(grpc_request(&r, "write", split("s1", "")))
-        .await
-        .unwrap();
-    let spec = r.api.split_specs.lock().unwrap()[0].clone();
-    assert_eq!(spec.worktree.as_deref(), Some("/w"));
-    // THE-3691: an empty cwd is passed through; the daemon resolves the
-    // target's live cwd itself, so the edge no longer copies a stale one.
-    assert_eq!(spec.cwd, None);
-    assert_eq!((spec.rows, spec.cols), (40, 120));
-
-    for missing in ["nope", "dead"] {
-        let error = grpc
-            .split(grpc_request(&r, "write", split(missing, "down")))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), tonic::Code::NotFound, "{missing}");
-    }
-    let error = grpc
-        .split(grpc_request(&r, "write", split("s1", "left")))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(r.api.split_specs.lock().unwrap().len(), 1);
-}
-
-/// An unknown `condition_kind` (a typo such as `idel`) is refused instead of
-/// silently waiting for the PTY to exit.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_wait_rejects_an_unknown_condition_kind() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-    let default = grpc
-        .wait(grpc_request(
-            &r,
-            "read",
-            proto::WaitRequest {
-                session: "s1".into(),
-                ..Default::default()
-            },
-        ))
-        .await
-        .unwrap();
-    assert_eq!(default.into_inner().condition, "exited");
-    let error = grpc
-        .wait(grpc_request(
-            &r,
-            "read",
-            proto::WaitRequest {
-                session: "s1".into(),
-                condition_kind: "idel".into(),
-                ..Default::default()
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(
-        r.api
-            .calls()
-            .iter()
-            .filter(|c| c.starts_with("wait:"))
-            .count(),
-        1,
-        "only the empty default should reach ControlApi::wait: {:?}",
-        r.api.calls()
     );
 }
 
@@ -14035,95 +12612,6 @@ async fn same_id_observer_detach_does_not_detach_interactive_subscription() {
         .unwrap();
     assert!(matches!(next_msg(&mut interactive).await, Message::Pong(_)));
     server.abort();
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_observer_attach_needs_only_read_scope() {
-    use super::grpc::{GrpcControl, proto};
-    use futures_util::StreamExt as _;
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: r.state.shutdown.clone(),
-        local_admin: false,
-        daemon_euid: None,
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let req = |scope: &str, observer: bool| {
-        let token = token(&r, scope);
-        let mut request = tonic::Request::new(proto::AttachRequest {
-            client_id: "c1".into(),
-            session: "s1".into(),
-            observer,
-            rows: 24,
-            cols: 80,
-        });
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        request
-    };
-
-    let mut stream = grpc
-        .attach(req("read", true))
-        .await
-        .expect("a read token may attach as an observer")
-        .into_inner();
-    let first = stream.next().await.expect("snapshot").expect("snapshot ok");
-    assert!(
-        matches!(first.kind, Some(proto::event::Kind::Snapshot(_))),
-        "{first:?}"
-    );
-    assert_eq!(r.api.calls(), ["attach:Observer"]);
-    let observer_id = r.api.attached_ids.lock().unwrap()[0].clone();
-
-    drop(stream);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if r.api.detached_ids.lock().unwrap().contains(&observer_id) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("quiet disconnected observer is detached without more PTY output");
-
-    let error = grpc
-        .attach(req("read", false))
-        .await
-        .err()
-        .expect("refused");
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    let attaches = |calls: &[String]| calls.iter().filter(|c| c.starts_with("attach:")).count();
-    let calls = r.api.calls();
-    assert_eq!(
-        attaches(&calls),
-        1,
-        "denial must not reach the API: {calls:?}"
-    );
-    assert!(
-        !calls.iter().any(|c| c.starts_with("admit_layout:")),
-        "observer and refused attaches take no layout admission: {calls:?}"
-    );
-
-    let _interactive = grpc
-        .attach(req("write", false))
-        .await
-        .expect("a write token may attach interactively");
-    let calls = r.api.calls();
-    assert_eq!(attaches(&calls), 2, "{calls:?}");
-    assert!(
-        calls.iter().any(|c| c.starts_with("admit_layout:c1:")),
-        "interactive gRPC attach still uses layout admission: {calls:?}"
-    );
 }
 
 // ── browser websocket tickets (auth.ws_ticket) ──────────────────────────────
@@ -14686,58 +13174,6 @@ async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription()
         "{principals:?}"
     );
     server.abort();
-}
-
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn grpc_attach_scope_follows_the_observer_flag() {
-    use super::grpc::{GrpcControl, proto};
-    use proto::control_server::Control;
-    use thegn_core::store::ControlStore;
-
-    let r = rig(false);
-    let grpc = GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        local_admin: false,
-        daemon_euid: None,
-        shutdown: r.state.shutdown.clone(),
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    };
-    let req = |scope: &str, observer: bool| {
-        let token = token(&r, scope);
-        let mut request = tonic::Request::new(proto::AttachRequest {
-            client_id: "c1".into(),
-            session: "s1".into(),
-            observer,
-            rows: 24,
-            cols: 80,
-        });
-        request
-            .metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        request
-    };
-    let error = grpc.attach(req("read", false)).await.err().unwrap();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    let error = grpc.attach(req("", true)).await.err().unwrap();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
-    assert!(r.api.calls().is_empty(), "denial must not reach the API");
-    // Hold the streams: dropping one detaches it, which is recorded too.
-    let _observer = grpc.attach(req("read", true)).await.unwrap();
-    assert_eq!(r.api.calls(), ["attach:Observer"]);
-    let _interactive = grpc.attach(req("write", false)).await.unwrap();
-    // An interactive attach is admitted to the session layout first (main).
-    assert_eq!(
-        r.api.calls(),
-        [
-            "attach:Observer",
-            "admit_layout:c1:s1",
-            "attach:Interactive"
-        ]
-    );
 }
 
 // ── lane C: revocation, principals, caps, origin/host, paste ────────────────
@@ -15451,165 +13887,6 @@ async fn raw_status_line(addr: &str, request: &str) -> u16 {
         .unwrap_or_else(|| panic!("no status in {line:?}"))
 }
 
-#[cfg(feature = "control-grpc")]
-fn grpc_for(r: &Rig) -> super::grpc::GrpcControl {
-    use thegn_core::store::ControlStore;
-    super::grpc::GrpcControl {
-        api: r.api.clone(),
-        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        local_admin: false,
-        daemon_euid: None,
-        shutdown: r.state.shutdown.clone(),
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        server_label: "test thegn".into(),
-    }
-}
-
-#[cfg(feature = "control-grpc")]
-fn grpc_authed<T>(token: &str, message: T) -> tonic::Request<T> {
-    let mut request = tonic::Request::new(message);
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    request
-}
-
-/// M4: a gRPC attach detaches its own subscription when its stream ends — it
-/// used to leak the subscription until a later failed send pruned it.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn a_dropped_grpc_attach_detaches_its_subscription() {
-    use super::grpc::proto;
-    use proto::control_server::Control;
-    let r = rig(false);
-    let grpc = grpc_for(&r);
-    let read = token(&r, "read");
-    let stream = grpc
-        .attach(grpc_authed(
-            &read,
-            proto::AttachRequest {
-                client_id: "c1".into(),
-                session: "s1".into(),
-                observer: true,
-                rows: 24,
-                cols: 80,
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(
-        !r.api.calls().iter().any(|c| c.starts_with("detach")),
-        "still attached while the stream is held"
-    );
-    drop(stream);
-    wait_for_call_prefix(&r.api, "detach").await;
-    // The close detaches by the server-held attachment id AND the caller's
-    // principal: a client id is the client's choice, never a capability.
-    let principals = r.api.principals.lock().unwrap().clone();
-    assert!(
-        principals
-            .iter()
-            .any(|p| p.starts_with(&format!("detach_attachment:t:{}:", pairing_id_of(&read)))),
-        "{principals:?}"
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while r.api.admission.held_by(&pairing_id_of(&read)) != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the admission slot is released with the stream");
-}
-
-/// H2 over gRPC: revoking a token ends its attach and event streams, and a
-/// pending token gets the stable code in the status message.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn revoking_a_token_ends_its_grpc_streams() {
-    use super::grpc::proto;
-    use futures_util::StreamExt as _;
-    use proto::control_server::Control;
-    use thegn_core::control_wire::PairingState;
-    let r = rig(false);
-    let grpc = grpc_for(&r);
-    let read = token(&r, "read");
-    let id = pairing_id_of(&read);
-    let mut events = grpc
-        .events(grpc_authed(&read, proto::EventsRequest::default()))
-        .await
-        .unwrap()
-        .into_inner();
-    let mut attach = grpc
-        .attach(grpc_authed(
-            &read,
-            proto::AttachRequest {
-                client_id: "c1".into(),
-                session: "s1".into(),
-                observer: true,
-                rows: 24,
-                cols: 80,
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(events.next().await.unwrap().is_ok(), "hello");
-    assert!(attach.next().await.unwrap().is_ok(), "snapshot");
-
-    revoke_silently(&r, &id);
-    r.api.publish(EventFrame::Pairing {
-        pairing_id: id,
-        label: String::new(),
-        scope: "read".into(),
-        state: PairingState::Revoked,
-    });
-    for (name, stream) in [("events", &mut events), ("attach", &mut attach)] {
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while let Some(item) = stream.next().await {
-                if let Err(status) = item {
-                    return Some(status.code());
-                }
-            }
-            None
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{name} stream did not end after revocation"));
-        assert!(
-            // Main ends a revoked event stream with PermissionDenied.
-            matches!(
-                ended,
-                None | Some(tonic::Code::Unauthenticated | tonic::Code::PermissionDenied)
-            ),
-            "{name}: {ended:?}"
-        );
-    }
-
-    use thegn_core::store::ControlStore;
-    let mut pending = auth::mint(
-        TokenKind::Control,
-        ScopeSet::parse("read"),
-        "p",
-        None,
-        None,
-        1_000,
-    );
-    pending.row.approved_at = None;
-    r.db.lock().unwrap().put_pairing(&pending.row).unwrap();
-    let error = grpc
-        .events(grpc_authed(&pending.token, proto::EventsRequest::default()))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(error.code(), tonic::Code::Unauthenticated);
-    assert!(
-        error.message().starts_with("pending_approval"),
-        "{}",
-        error.message()
-    );
-}
-
 /// `GET /v1/hello` is the stream greeting as one read-scoped call: the same
 /// protocol version, server label, features and the caller's own scopes.
 #[tokio::test]
@@ -15649,6 +13926,16 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
             .any(|feature| feature == "idempotency.v1")
     );
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
+    // The caps are advertised on the wire, and are the ones enforced.
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["limits"]["paste_bytes"], super::MAX_PASTE_BYTES);
+    assert_eq!(json["limits"]["feed_streams_per_pairing"], 4);
+    assert_eq!(json["limits"]["attach_streams_per_pairing"], 16);
+    assert_eq!(json["limits"]["request_body_bytes"], 2 * 1024 * 1024);
+    assert_eq!(json["limits"]["ws_tickets_per_pairing"], 16);
+    assert_eq!(json["limits"]["idempotency_ttl_secs"], 24 * 60 * 60);
+    assert_eq!(json["limits"]["input_idempotency_ttl_secs"], 600);
+    assert_eq!(*unary.limits, super::http::shipped_limits());
 
     // Identical to what the event stream greets with.
     let (base, server) = base_server(&r).await;
@@ -15851,13 +14138,31 @@ async fn actions_invoke_requires_the_mapped_capability_scope_for_every_audited_a
                 "{id}: a mapped capability needs {} in addition to Write",
                 mapped.as_str()
             );
-            let exact = token(&r, &format!("write,{}", mapped.as_str()));
+            // The full requirement list: `merge-drain` also needs `git`,
+            // like `POST /v1/merge/drain`'s `may_route_merge`.
+            let needs = thegn_core::action_authz::action_requirements(id)
+                .unwrap_or_else(|e| panic!("{id}: {e:?}"))
+                .scopes;
+            let grant = needs
+                .iter()
+                .map(Scope::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            let exact = token(&r, &grant);
             assert_eq!(
                 invoke_action_as(&r, &exact, id).await,
                 StatusCode::OK,
-                "{id}: a {} token should reach the action",
-                mapped.as_str()
+                "{id}: a {grant} token should reach the action"
             );
+            if needs.len() > 2 {
+                let narrow = token(&r, &format!("write,{}", mapped.as_str()));
+                assert_eq!(
+                    invoke_action_as(&r, &narrow, id).await,
+                    StatusCode::FORBIDDEN,
+                    "{id}: write,{} alone is narrower than {grant}",
+                    mapped.as_str()
+                );
+            }
         } else {
             assert_eq!(
                 invoke_action_as(&r, &write, id).await,
@@ -16367,112 +14672,4 @@ async fn another_principal_cannot_detach_or_drive_an_attachment_over_http() {
     push_delta_to_attachment(&r, 0).await;
     assert!(matches!(next_message(&mut wa).await, Message::Binary(_)));
     server.abort();
-}
-
-/// Cross-principal isolation over gRPC: the same guarantees as the HTTP
-/// test above, through the gRPC attach, detach, input and resize verbs.
-#[cfg(feature = "control-grpc")]
-#[tokio::test]
-async fn another_principal_cannot_detach_or_drive_an_attachment_over_grpc() {
-    use super::grpc::proto;
-    use futures_util::StreamExt as _;
-    use proto::control_server::Control;
-    let r = rig(false);
-    let grpc = grpc_rig(&r);
-    let a = token(&r, "read,write");
-    let b = token(&r, "read,write");
-    let b_read = token(&r, "read");
-    let (ia, ib) = (pairing_id_of(&a), pairing_id_of(&b));
-    let attach = |bearer: &str| {
-        grpc_authed(
-            bearer,
-            proto::AttachRequest {
-                client_id: "shared".into(),
-                session: "s1".into(),
-                observer: false,
-                rows: 24,
-                cols: 80,
-            },
-        )
-    };
-
-    let mut sa = grpc.attach(attach(&a)).await.unwrap().into_inner();
-    assert!(sa.next().await.is_some(), "A's snapshot");
-    let mut sb = grpc.attach(attach(&b)).await.unwrap().into_inner();
-    assert!(sb.next().await.is_some(), "B's snapshot");
-
-    grpc.detach(grpc_authed(
-        &b,
-        proto::DetachRequest {
-            client_id: "shared".into(),
-            session: "s1".into(),
-        },
-    ))
-    .await
-    .unwrap();
-    drop(sb);
-    assert!(
-        eventually(|| r
-            .api
-            .principals
-            .lock()
-            .unwrap()
-            .contains(&format!("detach_attachment:t:{ib}:shared")))
-        .await,
-        "B's dropped stream detaches as B: {:?}",
-        r.api.principals.lock().unwrap()
-    );
-
-    let input = grpc
-        .send_input(grpc_authed(
-            &b_read,
-            proto::SendInputRequest {
-                session: "s1".into(),
-                bytes: b"x".to_vec(),
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(input.code(), tonic::Code::PermissionDenied);
-    let resize = grpc
-        .resize(grpc_authed(
-            &b_read,
-            proto::ResizeRequest {
-                session: "s1".into(),
-                rows: 10,
-                cols: 20,
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(resize.code(), tonic::Code::PermissionDenied);
-
-    let principals = r.api.principals.lock().unwrap().clone();
-    assert!(
-        principals.contains(&format!("detach:t:{ib}")),
-        "{principals:?}"
-    );
-    assert!(
-        !principals
-            .iter()
-            .any(|p| p.starts_with("detach") && (p.contains(&ia) || p.contains("local"))),
-        "nothing B did detached as A or as the local principal: {principals:?}"
-    );
-    assert!(
-        !r.api
-            .calls()
-            .iter()
-            .any(|c| c == "send_input" || c == "resize"),
-        "{:?}",
-        r.api.calls()
-    );
-
-    push_delta_to_attachment(&r, 0).await;
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), sa.next())
-        .await
-        .expect("A's stream still delivers");
-    assert!(
-        matches!(frame, Some(Ok(_))),
-        "A's stream still open: {frame:?}"
-    );
 }

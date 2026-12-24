@@ -890,6 +890,13 @@ ready. Coding-agent install, agent logins, shell history and the snapshot finish
 in the background, with progress on the status line (`background setup: <step>…`).
 On Vercel the agent install and snapshot also run after the prompt now.
 
+- The snapshot is taken after the agent install and user-listed
+  `[sandbox.home] dotfiles`, and before agent logins, integrations and
+  shell-history sync. A base checkpoint, machine0 image or warm-pool spare
+  therefore excludes agent login files and atuin credentials, but includes
+  configured dotfiles. A fresh create copies logins after the snapshot. After
+  `thegn env restore` or warm-spare recycling, bring-up only re-syncs
+  auth-critical files; agent settings, integrations and atuin are not re-applied.
 - An agent launched meanwhile waits for its CLI and login before it starts.
 - `thegn env up` in a terminal returns as soon as a shell can open and finishes
   the background steps in a detached `thegn env up --wait` (log:
@@ -987,7 +994,7 @@ applying either reaper.
 
 | command                         | behaviour                                                                                                                                                                                                                                                                                                                                                                 | instead                                                                      |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `wt rm`, TUI delete             | pulls Git commits and synced files first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`      |
+| `wt rm`, TUI delete             | pulls Git commits and synced files first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` also discards local changes. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`      |
 | `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                                                                                                                                                                                              | `env down --force`, or `env down --stop` to park it                          |
 | `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                                                                                                                                                                                                | `env down --worktree <wt>` or `wt rm <wt>` first                             |
 | `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                                                                                                                                                                                          | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |

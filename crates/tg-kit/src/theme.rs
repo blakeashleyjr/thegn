@@ -570,8 +570,25 @@ impl Theme {
 
 /// `$THEGN_CONFIG_DIR/config.toml` when that is an absolute path, else
 /// `$XDG_CONFIG_HOME/thegn/config.toml`, or `~/.config/thegn/...`.
+///
+/// A second instance whose config dir holds an `overlay.toml` reads the shared
+/// `.../thegn/config.toml` instead (theme is a workspace key; see
+/// `thegn_core::config::Config::base_source_path`).
 fn config_path() -> Option<std::path::PathBuf> {
-    config_path_from(&|key| std::env::var_os(key))
+    let path = config_path_from(&|key| std::env::var_os(key))?;
+    if path
+        .parent()
+        .is_some_and(|dir| dir.join("overlay.toml").is_file())
+    {
+        return config_path_from(&|key| {
+            if key == "THEGN_CONFIG_DIR" {
+                None
+            } else {
+                std::env::var_os(key)
+            }
+        });
+    }
+    Some(path)
 }
 
 /// Pure form of [`config_path`]. The same rule as

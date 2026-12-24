@@ -277,6 +277,9 @@ pub(crate) struct ConfigCaptureSeed {
     profile_name: String,
     base: CapturedSource,
     profile: Option<CapturedSource>,
+    /// `(shared config, instance overlay)` of a second instance (dev) with no
+    /// explicit `--config`; `None` for the stable instance.
+    instance_overlay: Option<(PathBuf, PathBuf)>,
     #[cfg_attr(not(test), allow(dead_code))]
     state_db: PathBuf,
     env: FrozenEnv,
@@ -667,6 +670,14 @@ impl ConfigCaptureSeed {
             path: base_path,
             explicit: cli.config.is_some(),
         };
+        let shared_dir = config_home.join("thegn");
+        let instance_overlay = if cli.config.is_none() && thegn_config_dir != shared_dir {
+            let shared = settle(&cwd, &shared_dir.join("config.toml"))?;
+            let overlay = settle(&cwd, &thegn_config_dir.join("overlay.toml"))?;
+            Some((shared, overlay))
+        } else {
+            None
+        };
         let profile = if profile_name != "default" {
             let path = thegn_config_dir
                 .join("profiles")
@@ -731,6 +742,7 @@ impl ConfigCaptureSeed {
             profile_name,
             base,
             profile,
+            instance_overlay,
             state_db,
             env: FrozenEnv {
                 values: frozen_values,
@@ -815,6 +827,40 @@ impl ConfigCaptureSeed {
         .map_err(CaptureFailure::WorktreeStore)
     }
 
+    /// The merged shared-config-plus-overlay bytes when this is a second
+    /// instance whose `overlay.toml` exists; `None` otherwise. An overlay that
+    /// cannot be read or parsed refuses admission (as a bad profile does).
+    fn merged_instance_base(
+        &self,
+        reader: &dyn ConfigSourceReader,
+    ) -> Result<Option<Vec<u8>>, CaptureFailure> {
+        let Some((shared, overlay)) = &self.instance_overlay else {
+            return Ok(None);
+        };
+        let limit = thegn_core::config_budget::MAX_SOURCE_BYTES;
+        let Some(overlay_bytes) = reader
+            .read_bounded(overlay, limit)
+            .map_err(|error| CaptureFailure::SourceAt(error, overlay.clone()))?
+        else {
+            return Ok(None);
+        };
+        let shared_bytes = reader
+            .read_bounded(shared, limit)
+            .map_err(|error| CaptureFailure::SourceAt(error, shared.clone()))?;
+        Config::merge_instance_overlay(shared_bytes.as_deref(), &overlay_bytes)
+            .map(Some)
+            .map_err(|_| {
+                CaptureFailure::Admission(
+                    ConfigAdmissionError::ParseInvalid,
+                    Some(format!(
+                        "{}: instance overlay is not valid TOML",
+                        escaped_path(overlay)
+                    )),
+                )
+            })
+    }
+
+
     /// Two-stage admission over ONE read of each config source:
     ///
     /// 1. every non-DB layer (base, selected profile, frozen env, CLI) is
@@ -839,9 +885,20 @@ impl ConfigCaptureSeed {
     ) -> Result<CapturedConfig, CaptureFailure> {
         let config_load_t0 = std::time::Instant::now();
         self.env.missing.set(false);
-        let base = reader
-            .read_bounded(&self.base.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
-            .map_err(|error| CaptureFailure::SourceAt(error, self.base.path.clone()))?;
+        // A second instance with an `overlay.toml` reads the shared config as
+        // its base with the overlay merged over it (overlay keys win). Without
+        // an overlay file it keeps reading its own full `config.toml`.
+        let merged_base = self.merged_instance_base(reader)?;
+        let base_label = match (&merged_base, &self.instance_overlay) {
+            (Some(_), Some((shared, _))) => shared,
+            _ => &self.base.path,
+        };
+        let base = match merged_base {
+            Some(merged) => Some(merged),
+            None => reader
+                .read_bounded(&self.base.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
+                .map_err(|error| CaptureFailure::SourceAt(error, self.base.path.clone()))?,
+        };
         let profile = match &self.profile {
             Some(source) => Some(
                 reader
@@ -882,7 +939,7 @@ impl ConfigCaptureSeed {
             // not used as source identities or logged on a successful load.
             let detail = config_admission::rejection_detail(&layer_inputs()).map(|detail| {
                 if let Some(rest) = detail.strip_prefix("config file:") {
-                    format!("{}:{rest}", escaped_path(&self.base.path))
+                    format!("{}:{rest}", escaped_path(base_label))
                 } else if let (Some(profile), Some(rest)) = (
                     self.profile.as_ref(),
                     detail.strip_prefix("profile overlay:"),

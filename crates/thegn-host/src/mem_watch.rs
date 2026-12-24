@@ -5,9 +5,9 @@
 //!
 //! - **Sample.** A sampler thread reads each pane scope's `memory.current`,
 //!   `memory.max`, `memory.swap.current` and `memory.events` every
-//!   [`SAMPLE_EVERY`]. The blocking cgroupfs reads never touch the event loop:
+//!   `SAMPLE_EVERY`. The blocking cgroupfs reads never touch the event loop:
 //!   the loop only *publishes* `(pane id, pid, program)` triples into
-//!   [`Shared`] (throttled, atomics and a map swap) and the thread resolves each
+//!   `Shared` (throttled, atomics and a map swap) and the thread resolves each
 //!   pid's scope through `/proc/<pid>/cgroup`. The thread exists only while
 //!   there are published panes and exits when there are none, like the other
 //!   ticker threads — a host with no cgroup v2 never starts it.
@@ -16,15 +16,15 @@
 //!   notification path (`crate::notify`, kind `resource_alert`, Alert), so
 //!   they reach the inbox, the red flag and the desktop, and name the worktree.
 //!   While a pane is at or above the warn threshold its card title carries a
-//!   badge ([`badge`]), cleared once usage drops below the re-arm threshold.
+//!   badge (`badge`), cleared once usage drops below the re-arm threshold.
 //! - **Restart.** When a pane's shell exits and that exit coincides with an
 //!   `oom_kill` and the user did not type into the pane after it (that exit is
-//!   the user closing the pane), [`on_pane_exit`] tells the exit handler to
+//!   the user closing the pane), `on_pane_exit` tells the exit handler to
 //!   keep the pane's leaf for the materialize pipeline. If the pane was running
 //!   a recognised agent (cached on every sample, since it is gone by exit time)
-//!   with a fixed continue command, [`carry_over`] queues that command for the
-//!   fresh shell and [`deliver_relaunches`] types it only once the pane is in
-//!   the foreground tab, within [`RELAUNCH_TTL`]. Nothing reconstructed from
+//!   with a fixed continue command, `carry_over` queues that command for the
+//!   fresh shell and `deliver_relaunches` types it only once the pane is in
+//!   the foreground tab, within `RELAUNCH_TTL`. Nothing reconstructed from
 //!   the dead process's command line is ever typed. The 10-minute cooldown
 //!   follows the pane slot across the id change.
 //!
@@ -142,7 +142,7 @@ pub(crate) fn install_notice(
 }
 
 /// Publish the live pane set to the sampler. Called from the drain on every loop
-/// turn; throttled to once per [`SAMPLE_EVERY`] so the common call is one atomic
+/// turn; throttled to once per `SAMPLE_EVERY` so the common call is one atomic
 /// load. Does no I/O.
 pub(crate) fn publish(
     table: &HashMap<u32, crate::pane::PtyPane>,
@@ -289,6 +289,19 @@ fn earliest_oom_at(previous: Option<Instant>, observed: Instant) -> Instant {
     previous.unwrap_or(observed)
 }
 
+fn remove_gone_targets(
+    targets: &mut HashMap<u32, Target>,
+    badges: &mut HashMap<u32, u64>,
+    gone: &[(u32, u32)],
+) {
+    for (id, pid) in gone {
+        badges.remove(id);
+        if targets.get(id).is_some_and(|target| target.pid == *pid) {
+            targets.remove(id);
+        }
+    }
+}
+
 /// The scope directory of `pid`, from its `/proc/<pid>/cgroup`. `Err` means the
 /// process is gone; `Ok(None)` means it is alive but not in a pane scope.
 fn resolve_dir(pid: u32) -> Result<Option<PathBuf>, ()> {
@@ -315,7 +328,7 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
         return false;
     }
     watches.retain(|id, _| targets.iter().any(|(live, _, _, _)| live == id));
-    let mut gone: Vec<u32> = Vec::new();
+    let mut gone: Vec<(u32, u32)> = Vec::new();
     // Applied under one lock at the end of the round.
     let mut agents: Vec<(u32, Option<AgentCache>)> = Vec::new();
     let mut badges: Vec<(u32, Option<u64>)> = Vec::new();
@@ -332,7 +345,7 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
             match resolve_dir(pid) {
                 Ok(dir) => watch.dir = dir,
                 Err(()) => {
-                    gone.push(id);
+                    gone.push((id, pid));
                     continue;
                 }
             }
@@ -434,9 +447,8 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
     }
     let now = now_ms();
     let mut guard = lock();
-    for id in gone {
-        guard.targets.remove(&id);
-    }
+    let Shared { targets, badge, .. } = &mut *guard;
+    remove_gone_targets(targets, badge, &gone);
     for (id, agent) in agents {
         match agent {
             Some(agent) => {
@@ -649,7 +661,7 @@ pub(crate) fn exit_status(verdict: pmw::RestartVerdict, ran: Option<&str>) -> Op
 /// Called by materialize for each respawned leaf: moves the restart stamp from
 /// dead pane `old` onto `fresh` so the cooldown follows the pane slot, and
 /// hands the queued relaunch line to `fresh` (host panes only; anything else
-/// drops it). Typing happens later, in [`deliver_relaunches`].
+/// drops it). Typing happens later, in `deliver_relaunches`.
 pub(crate) fn carry_over(old: u32, fresh: u32, host: bool) {
     let mut guard = lock();
     if let Some(at) = guard.last_restart_ms.get(&old).copied() {
@@ -664,7 +676,7 @@ pub(crate) fn carry_over(old: u32, fresh: u32, host: bool) {
 
 /// Type each queued relaunch line into its respawned pane, but only while that
 /// pane is in the foreground tab (`visible`): never into a background tab hours
-/// later. Lines older than [`RELAUNCH_TTL`] are dropped. One lock and an
+/// later. Lines older than `RELAUNCH_TTL` are dropped. One lock and an
 /// `is_empty` check when nothing is queued.
 pub(crate) fn deliver_relaunches(
     table: &mut HashMap<u32, crate::pane::PtyPane>,
@@ -707,6 +719,44 @@ pub(crate) fn deliver_relaunches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_gone_sample_does_not_remove_replacement_pid() {
+        let mut targets = HashMap::from([(
+            9_000_012,
+            Target {
+                pid: 456,
+                program: "shell".into(),
+                worktree: String::new(),
+            },
+        )]);
+        let mut badges = HashMap::from([(9_000_012, 91)]);
+
+        remove_gone_targets(&mut targets, &mut badges, &[(9_000_012, 123)]);
+
+        assert_eq!(targets.get(&9_000_012).map(|target| target.pid), Some(456));
+        assert!(!badges.contains_key(&9_000_012));
+        assert!(!Watch::new(456).badged);
+    }
+
+    #[test]
+    fn gone_target_cleanup_removes_matching_pid_and_ignores_absent_id() {
+        let mut targets = HashMap::from([(
+            9_000_013,
+            Target {
+                pid: 789,
+                program: "shell".into(),
+                worktree: String::new(),
+            },
+        )]);
+        let mut badges = HashMap::from([(9_000_013, 91)]);
+
+        remove_gone_targets(&mut targets, &mut badges, &[(9_000_013, 789), (9_000_014, 123)]);
+
+        assert!(!targets.contains_key(&9_000_013));
+        assert!(!badges.contains_key(&9_000_013));
+        assert!(targets.is_empty());
+    }
 
     #[test]
     fn unreadable_memory_cap_is_distinct_from_an_explicit_uncapped_scope() {

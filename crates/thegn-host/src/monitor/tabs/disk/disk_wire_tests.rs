@@ -31,6 +31,71 @@ fn overlay() -> MonitorOverlay {
 }
 
 #[test]
+fn worktree_reclaimable_total_saturates_on_overflow() {
+    let rows = [
+        crate::monitor::build::DiskWtRow {
+            path: std::path::PathBuf::from("/tmp/worktree-one"),
+            name: "one".into(),
+            total_bytes: u64::MAX,
+            target_bytes: u64::MAX,
+            age_secs: None,
+            measured_at_secs: None,
+        },
+        crate::monitor::build::DiskWtRow {
+            path: std::path::PathBuf::from("/tmp/worktree-two"),
+            name: "two".into(),
+            total_bytes: 1,
+            target_bytes: 1,
+            age_secs: None,
+            measured_at_secs: None,
+        },
+    ];
+
+    assert_eq!(super::worktrees_reclaimable(&rows), u64::MAX);
+}
+
+#[test]
+fn worktrees_heading_reports_saturated_reclaimable_total() {
+    let rows = [
+        crate::monitor::build::DiskWtRow {
+            path: std::path::PathBuf::from("/tmp/worktree-one"),
+            name: "one".into(),
+            total_bytes: i64::MAX as u64,
+            target_bytes: i64::MAX as u64,
+            age_secs: None,
+            measured_at_secs: None,
+        },
+        crate::monitor::build::DiskWtRow {
+            path: std::path::PathBuf::from("/tmp/worktree-two"),
+            name: "two".into(),
+            total_bytes: i64::MAX as u64,
+            target_bytes: i64::MAX as u64,
+            age_secs: None,
+            measured_at_secs: None,
+        },
+        crate::monitor::build::DiskWtRow {
+            path: std::path::PathBuf::from("/tmp/worktree-three"),
+            name: "three".into(),
+            total_bytes: 2,
+            target_bytes: 2,
+            age_secs: None,
+            measured_at_secs: None,
+        },
+    ];
+
+    let expected = format!(
+        "3 · {} reclaimable",
+        thegn_core::viz::Unit::Bytes.fmt(u64::MAX as f32)
+    );
+    match super::worktrees_heading(&rows) {
+        crate::sections::Section::Heading { note, .. } => {
+            assert_eq!(note.as_deref(), Some(expected.as_str()));
+        }
+        _ => panic!("worktrees heading must be a heading section"),
+    }
+}
+
+#[test]
 fn disk_opens_as_board_view_with_the_worktree_panel_and_placed_demand() {
     use crate::monitor::board::TabView;
 
