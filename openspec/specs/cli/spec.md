@@ -21,10 +21,15 @@ cleanup). New worktree registrations MUST record their creation time; `wt list`
 MUST display `?` for rows whose creation time is unknown (`created_at = 0`).
 `wt new` MUST NOT provision sandboxes (the compositor prepares
 lazily), MUST print the created worktree's absolute path as its only plain
-output, and MUST roll back the git worktree if registration fails. `wt rm`
+output, and MUST roll back the git worktree if registration fails. An explicit
+`--env` that differs from the ambient default MUST be registered atomically with
+the worktree row. When a blocking `post_create` hook fails, the row MUST be
+removed only together with the checkout it describes. `wt rm`
 MUST refuse to remove a main worktree, MUST prompt unless `--yes`, and MUST
 clean the worktree's DB rows including its tab-group rows so a removed
-worktree is never resurrected at next launch. `--yes` MUST skip only the
+worktree is never resurrected at next launch. That cleanup MUST be all or
+nothing, a cleanup failure MUST be reported, and the registration of a worktree
+created at the same path during the removal MUST be kept. `--yes` MUST skip only the
 confirmation prompt. A provider sandbox whose Git pull or provider file-sync
 pull fails, or that has uncommitted changes, MUST remain with its row unless
 `--discard-sandbox` is supplied;
@@ -134,6 +139,17 @@ least one non-empty member name; an empty filter is a public usage refusal.
 - **WHEN** `wt rm <remote path> --delete-branch` cannot learn the row's branch
 - **THEN** it warns that the branch will be kept for the matched checkout path
   before confirming, and leaves sandbox outcome reporting to the lifecycle
+
+#### Scenario: Requested env cannot be recorded
+
+- **WHEN** `wt new <name> --env box` cannot write the env pin
+- **THEN** it fails and rolls back the checkout, branch and row instead of
+  leaving a worktree on the ambient env
+
+#### Scenario: Registry cleanup fails after a removal
+
+- **WHEN** `wt rm <path>` removes the checkout but cannot clear its rows
+- **THEN** it warns, keeps every row, and a second `wt rm <path>` clears them
 
 ### Requirement: Worktree creation filing retries locks against the registered identity
 

@@ -571,7 +571,8 @@ will be lost. Local uncommitted and untracked files are kept; Git refuses
 removal unless `--discard-changes` is passed. Deprecated `--force` aliases
 `--yes --discard-sandbox --discard-changes` and warns on stderr. The combined
 flags retain the legacy hook-veto override and offline remote branch resolution.
-Repo hooks are still warn-only.
+Repo hooks are still warn-only. If the checkout is removed but its registration
+cannot be cleared, `wt rm` warns; run it again with the same path to finish.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous. In ordinary mode, a local

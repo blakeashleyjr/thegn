@@ -142,6 +142,23 @@ fn pruning_registrations_keeps_another_instances_missing_worktree() {
 }
 
 #[test]
+fn a_missing_unregistered_worktree_is_unowned_only_when_git_proves_it() {
+    let fixture = Fixture::new();
+    let gone = fixture.lane.with_file_name("gone");
+    assert_eq!(ownership(&fixture.root, &gone), Ownership::Unowned);
+
+    // A registration that cannot be read might be the missing worktree's.
+    let admin = admin_dir(&fixture.root, &fixture.lane).unwrap();
+    std::fs::write(admin.join("gitdir"), "").unwrap();
+    assert!(matches!(
+        ownership(&fixture.root, &gone),
+        Ownership::Unreadable(_)
+    ));
+    // So might one in a repository that cannot be read at all.
+    assert!(matches!(ownership(&gone, &gone), Ownership::Unreadable(_)));
+}
+
+#[test]
 fn claim_stamps_unowned_and_never_steals_without_take_over() {
     let fixture = Fixture::new();
     let marker = admin_dir(&fixture.root, &fixture.lane)

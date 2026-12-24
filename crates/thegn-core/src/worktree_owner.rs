@@ -131,9 +131,12 @@ pub fn ownership_for(root: &Path, path: &Path, viewer: &InstanceOwner) -> Owners
             "could not verify the worktree registration against {}: {error}",
             root.display()
         )),
-        Err(error) => match admin_dir(root, path) {
-            Some(admin) => read_marker(&admin, viewer),
-            None => Ownership::Unreadable(format!(
+        Err(_) => match missing_admin_dir(root, path) {
+            Ok(Some(admin)) => read_marker(&admin, viewer),
+            // Neither a checkout nor a registration is left to own, so a row
+            // that outlived both can still be cleaned up.
+            Ok(None) => Ownership::Unowned,
+            Err(error) => Ownership::Unreadable(format!(
                 "could not verify the missing worktree registration against {}: {error}",
                 root.display()
             )),
@@ -231,6 +234,28 @@ fn admin_dir(root: &Path, path: &Path) -> Option<PathBuf> {
                             == resolved
                 })
     })
+}
+
+/// [`admin_dir`] for a folder that is gone. `Ok(None)` is proof that the
+/// repository has no registration for it; any entry that cannot be read might
+/// be the one, so it is an error instead.
+fn missing_admin_dir(root: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
+    if let Some(admin) = admin_dir(root, path) {
+        return Ok(Some(admin));
+    }
+    crate::repo::canonical_common_dir(root).map_err(|error| error.to_string())?;
+    let entries = match std::fs::read_dir(util::git_common_dir(root).join("worktrees")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let admin = entry.map_err(|error| error.to_string())?.path();
+        if checkout_pointer(&admin).is_none() || admin_common_dir(&admin).is_none() {
+            return Err(format!("unreadable registration {}", admin.display()));
+        }
+    }
+    Ok(None)
 }
 
 fn admin_entries(root: &Path) -> impl Iterator<Item = PathBuf> {

@@ -659,14 +659,23 @@ fn create_and_register(
     // non-interactive CLI path may do the bounded work synchronously.
     crate::skill_seed::seed_if_enabled(cfg, &path, thegn_core::skills::SeedPhase::Create);
 
-    // Register the row and isolation pin atomically. A failed pin must leave
-    // no row behind before Git rollback frees this deterministic path for a
-    // concurrent retry.
+    // Register the row and its env and isolation pins atomically, like the
+    // wizard: a lost env pin would silently open the worktree on the ambient
+    // env instead of the requested one. A failed pin must leave no row behind
+    // before Git rollback frees this deterministic path for a concurrent retry.
     let root_s = root.to_string_lossy().into_owned();
     let path_s = path.to_string_lossy().into_owned();
     let tab = thegn_core::repo::branch_tab(&workspace, branch);
     let registration = db.transaction(|db| {
         db.put_worktree(&tab, &root_s, &path_s, branch, None, None)?;
+        // Pin the env only when it differs from the ambient default this
+        // worktree would inherit anyway (same rule as the wizard: a matching
+        // choice stays NULL for a clean inherit).
+        if let Some(e) = options.env
+            && e != crate::wizard::ambient_env_name(Some(db), cfg, root)
+        {
+            db.set_worktree_env(&path_s, e)?;
+        }
         if let Some(profile) = options.profile {
             let ambient_env = options
                 .env
@@ -691,15 +700,6 @@ fn create_and_register(
         };
         return Err(anyhow::anyhow!(message));
     }
-    // Pin the env only when it differs from the ambient default this worktree
-    // would inherit anyway (same rule as the wizard: a matching choice stays
-    // NULL for a clean inherit).
-    if let Some(e) = options.env
-        && e != crate::wizard::ambient_env_name(Some(db), cfg, root)
-    {
-        // best-effort: the worktree exists; a missed pin re-resolves ambient.
-        let _ = db.set_worktree_env(&path_s, e);
-    }
     // A CLI has no compositor to keep alive, so it waits for post-create
     // completion before printing success and exiting. Warn-only failures are
     // reported by the lifecycle runner but do not roll back a real worktree.
@@ -714,14 +714,21 @@ fn create_and_register(
         Some(db),
     );
     if post.blocked() {
-        let message = crate::worktree_lifecycle::create_failure_with_rollback(
-            format!("post_create: {}", post.message()),
-            cfg,
-            root,
-            &path,
-            branch,
-        );
-        let _ = db.del_worktree(&path_s);
+        let mut message = format!("post_create: {}", post.message());
+        // The row goes only with the checkout it describes. A failed rollback
+        // leaves the checkout, which `wt rm` needs the row and its env pin to
+        // tear down; after a successful one, a checkout here belongs to a
+        // concurrent retry that took the freed path.
+        let keep_row = match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, branch) {
+            Ok(()) => has_checkout(&path),
+            Err(cleanup) => {
+                message.push_str(&format!("; rollback failed: {cleanup}"));
+                path.exists()
+            }
+        };
+        if !keep_row && let Err(e) = db.del_worktree(&path_s) {
+            message.push_str(&format!("; registry cleanup failed: {e}"));
+        }
         return Err(anyhow::anyhow!(message));
     }
     // File last. A filing failure does NOT roll back the worktree: registration
@@ -751,6 +758,11 @@ fn create_and_register(
         })
     });
     Ok((path_s, filing_error))
+}
+
+/// Whether a linked checkout (not just a leftover directory) is at `path`.
+fn has_checkout(path: &std::path::Path) -> bool {
+    path.join(".git").exists()
 }
 
 /// Retry only the final filing operation. Checkout creation, registration and
@@ -1988,9 +2000,11 @@ pub(super) fn rm_with(
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
-    // This instance's database need not list another instance's worktree.
+    // This instance's database need not list another instance's worktree. A
+    // folder that is gone (or remote) cannot name its repository: it is checked
+    // below against the root its row records.
     let named = std::path::Path::new(&target_path);
-    if named.is_absolute() {
+    if named.is_absolute() && named.exists() {
         refuse_foreign(named, named)?;
     }
     let path_match = find_registered_path_match(&rows, target, &target_path);
@@ -2160,6 +2174,8 @@ pub(super) fn rm_with(
         }
     };
 
+    let target_is_remote = remote_paths.contains(path.as_str());
+
     if delete_branch {
         let root_path = repo_root
             .as_deref()
@@ -2289,22 +2305,48 @@ pub(super) fn rm_with(
         anyhow::bail!("{message}{recovery}");
     }
 
-    // DB cleanup (best-effort: the DB is a cache; git above was the truth).
-    // The matched row's OWN tab, never one rebuilt from the live branch: a
-    // sibling worktree created as `feat-b` and later checked out elsewhere
-    // still owns tab `app/feat-b`, and a branch-derived name would delete it.
-    let _ = db.del_worktree(&path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-    if let Some(tab) = &row_tab {
-        let _ = db.del_worktree_for_tab(&root_s, tab); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+    // The post_destroy hooks ran after the path was freed, so a concurrent
+    // create may own it by now: its registration is not ours to delete.
+    if !target_is_remote && has_checkout(std::path::Path::new(&path)) {
+        msg::warn(&format!(
+            "a new worktree was created at {path} during the removal; its registration was kept"
+        ));
+    } else if let Err(e) = clear_removed_rows(&db, &root_s, &path, row_tab.as_deref()) {
+        // The checkout is gone, so this is not a failed removal, but the stale
+        // rows would bring the worktree back at the next launch.
+        msg::warn(&format!(
+            "removed {path}, but could not clear its registration: {e:#}; \
+             run `thegn wt rm {path}` again to clear it"
+        ));
     }
-    // Session id == the workspace repo path; key tab-group rows by worktree
-    // path so a renamed display group can't leave a resurrecting row behind.
-    let _ = db.delete_tab_groups_for_worktree(&root_s, &path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
 
     if announce {
         outln!("{}", rm_success_line(&path, &message));
     }
     Ok(())
+}
+
+/// Drop every row of a removed worktree in one transaction, retrying a
+/// transient lock. All or nothing: `wt rm` finds its target through the
+/// worktree row, so losing that row while the tab groups survive would leave
+/// nothing able to clear them.
+fn clear_removed_rows(db: &Db, root: &str, path: &str, row_tab: Option<&str>) -> Result<()> {
+    thegn_core::db::retry_transient(|| {
+        db.transaction_immediate(|db| {
+            db.del_worktree(path)?;
+            // The matched row's OWN tab, never one rebuilt from the live
+            // branch: a sibling worktree created as `feat-b` and later checked
+            // out elsewhere still owns tab `app/feat-b`, and a branch-derived
+            // name would delete it.
+            if let Some(tab) = row_tab {
+                db.del_worktree_for_tab(root, tab)?;
+            }
+            // Session id == the workspace repo path; key tab-group rows by
+            // worktree path so a renamed display group can't leave a
+            // resurrecting row behind.
+            db.delete_tab_groups_for_worktree(root, path)
+        })
+    })
 }
 
 /// Printed before confirmation and teardown, so it must not claim either ran.
@@ -2578,6 +2620,66 @@ mod rm_tests {
             .unwrap()
             .iter()
             .all(|row| row.worktree != worktree_s));
+    }
+
+    /// A registry write that fails after the checkout is gone must leave the
+    /// whole registration, so running the command again can finish the job.
+    #[test]
+    fn rm_retry_clears_rows_left_by_a_failed_registry_cleanup() {
+        let (_state, base, db, cfg, worktree, worktree_s) = rm_local_fixture();
+        std::fs::remove_file(worktree.join("notes.txt")).unwrap();
+        let root_s = base.path().join("repo").to_string_lossy().into_owned();
+        db.put_tab_group(
+            &root_s,
+            &thegn_core::models::TabGroupRow {
+                name: "repo/feature".into(),
+                kind: "branch".into(),
+                worktree: worktree_s.clone(),
+                ordinal: 0,
+                active_tab: 0,
+            },
+        )
+        .unwrap();
+        let raw = rusqlite::Connection::open(thegn_core::db::state_db_path()).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_tab_groups BEFORE DELETE ON tab_groups \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+
+        rm_with(&cfg, &worktree_s, false, true, false, false, false, false)
+            .expect("the checkout itself was removed");
+        assert!(!worktree.exists());
+
+        raw.execute_batch("DROP TRIGGER fail_tab_groups").unwrap();
+        rm_with(&cfg, &worktree_s, false, true, false, false, false, false)
+            .expect("a second rm still finds the row and clears it");
+        assert!(db.worktree_record(&worktree_s).unwrap().is_none());
+        assert!(db.groups_for_session(&root_s).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rm_keeps_the_registration_of_a_worktree_recreated_during_post_destroy() {
+        let (_state, base, db, mut cfg, worktree, worktree_s) = rm_local_fixture();
+        std::fs::remove_file(worktree.join("notes.txt")).unwrap();
+        let root_s = base.path().join("repo").to_string_lossy().into_owned();
+        // Stands in for a concurrent `wt new` taking the freed path.
+        cfg.hooks.post_destroy = vec![thegn_core::hooks::HookEntry::Command(format!(
+            "git -C {} worktree add -q {} feature",
+            thegn_core::util::sh_quote(&root_s),
+            thegn_core::util::sh_quote(&worktree_s),
+        ))];
+
+        rm_with(&cfg, &worktree_s, false, true, false, false, false, false).unwrap();
+
+        assert!(
+            worktree.join(".git").exists(),
+            "hook recreated the checkout"
+        );
+        assert!(
+            db.worktree_record(&worktree_s).unwrap().is_some(),
+            "the new worktree lost its registration"
+        );
     }
 
     #[test]
@@ -3700,6 +3802,150 @@ mod folder_tests {
             &repo,
             "tg/profile-rollback"
         ));
+    }
+
+    fn blocking_post_create(command: &str) -> thegn_core::hooks::HookEntry {
+        thegn_core::hooks::HookEntry::Spec(thegn_core::hooks::HookEntrySpec {
+            command: command.into(),
+            wait: Some(true),
+            timeout_secs: Some(10),
+            on_failure: Some(thegn_core::hooks::HookFailure::Block),
+        })
+    }
+
+    /// Create `branch` in a fresh repo with `--env box` under `hooks`, expecting
+    /// a failure. `prepare` runs against the state database file first.
+    fn failed_env_create(
+        state: &crate::testenv::IsolatedState,
+        branch: &str,
+        hooks: impl FnOnce(&std::path::Path, &std::path::Path) -> thegn_core::hooks::HooksConfig,
+        prepare: impl FnOnce(&rusqlite::Connection),
+    ) -> (Db, std::path::PathBuf, std::path::PathBuf, String) {
+        let repo = temp_repo(state.root(), "repo");
+        let db = Db::open().unwrap();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        prepare(&rusqlite::Connection::open(thegn_core::db::state_db_path()).unwrap());
+        let mut cfg = Config {
+            worktrees_dir: state
+                .root()
+                .join("checkouts")
+                .to_string_lossy()
+                .into_owned(),
+            ..Config::default()
+        };
+        let path = thegn_core::worktree::allocate_worktree_path(&repo, branch, &cfg).unwrap();
+        cfg.hooks = hooks(&repo, &path);
+        let error = create_and_register(
+            &cfg,
+            &repo,
+            branch,
+            "main",
+            WorktreeCreateOptions {
+                env: Some("box"),
+                profile: None,
+                folder: None,
+            },
+            &db,
+        )
+        .unwrap_err()
+        .to_string();
+        (db, repo, path, error)
+    }
+
+    #[test]
+    fn failed_env_pin_rolls_back_creation_instead_of_using_the_ambient_env() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, repo, path, error) = failed_env_create(
+            &state,
+            "tg/env-pin",
+            |_, _| Default::default(),
+            |raw| {
+                raw.execute_batch(
+                    "CREATE TRIGGER fail_env BEFORE UPDATE OF env_name ON worktrees \
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                )
+                .unwrap();
+            },
+        );
+
+        assert!(error.contains("injected"), "{error}");
+        assert!(db.worktrees().unwrap().is_empty());
+        assert!(!path.exists());
+        assert!(!thegn_core::worktree::branch_exists(&repo, "tg/env-pin"));
+    }
+
+    #[test]
+    fn failed_post_create_rollback_keeps_the_row_of_the_surviving_checkout() {
+        let state = crate::testenv::IsolatedState::new();
+        // A locked worktree refuses removal, so the rollback cannot finish.
+        let (db, _repo, path, error) = failed_env_create(
+            &state,
+            "tg/post-create",
+            |repo, path| thegn_core::hooks::HooksConfig {
+                post_create: vec![blocking_post_create(&format!(
+                    "git -C {} worktree lock {}; exit 9",
+                    thegn_core::util::sh_quote(&repo.to_string_lossy()),
+                    thegn_core::util::sh_quote(&path.to_string_lossy()),
+                ))],
+                ..Default::default()
+            },
+            |_| {},
+        );
+
+        assert!(error.contains("rollback failed"), "{error}");
+        assert!(path.is_dir());
+        let row = db
+            .worktree_record(&path.to_string_lossy())
+            .unwrap()
+            .expect("the surviving checkout must stay registered");
+        assert_eq!(row.env_name.as_deref(), Some("box"));
+    }
+
+    #[test]
+    fn post_create_rollback_keeps_the_row_of_a_retry_that_took_the_path() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, _repo, path, error) = failed_env_create(
+            &state,
+            "tg/post-create",
+            |repo, path| thegn_core::hooks::HooksConfig {
+                post_create: vec![blocking_post_create("exit 9")],
+                // Stands in for a concurrent `wt new` taking the freed path.
+                post_destroy: vec![thegn_core::hooks::HookEntry::Command(format!(
+                    "git -C {} worktree add -q -b tg/post-create {} main",
+                    thegn_core::util::sh_quote(&repo.to_string_lossy()),
+                    thegn_core::util::sh_quote(&path.to_string_lossy()),
+                ))],
+                ..Default::default()
+            },
+            |_| {},
+        );
+
+        assert!(!error.contains("rollback failed"), "{error}");
+        assert!(path.join(".git").exists(), "hook recreated the checkout");
+        assert!(
+            db.worktree_record(&path.to_string_lossy())
+                .unwrap()
+                .is_some(),
+            "the retry lost its registration"
+        );
+    }
+
+    #[test]
+    fn post_create_rollback_drops_the_row_with_the_checkout() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, _repo, path, _error) = failed_env_create(
+            &state,
+            "tg/post-create",
+            |_, _| thegn_core::hooks::HooksConfig {
+                post_create: vec![blocking_post_create("exit 9")],
+                ..Default::default()
+            },
+            |_| {},
+        );
+
+        assert!(!path.exists());
+        assert!(db.worktrees().unwrap().is_empty());
     }
 
     #[test]
