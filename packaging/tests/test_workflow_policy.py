@@ -633,6 +633,18 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertFalse(any(step.get("uses") == "./.github/actions/ci-setup" for step in job["steps"]))
         self.assertNotIn("NIX_GITHUB_TOKEN", yaml.safe_dump(job))
 
+    def test_no_workflow_or_setup_action_handles_the_nix_token(self) -> None:
+        workflows = ROOT / ".github" / "workflows"
+        for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("secrets.NIX_GITHUB_TOKEN", text)
+                self.assertNotIn("nix-token:", text)
+        action_path = ROOT / ".github" / "actions" / "ci-setup" / "action.yml"
+        action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+        self.assertNotIn("nix-token", action.get("inputs", {}))
+        self.assertNotIn("access-tokens", yaml.safe_dump(action))
+
     def test_committed_known_hosts_match_published_fingerprints(self) -> None:
         known_hosts = ROOT / ".github" / "known_hosts"
         fingerprints: dict[str, list[str]] = {}
