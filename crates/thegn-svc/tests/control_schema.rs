@@ -40,7 +40,8 @@ use thegn_core::overview::{
 use thegn_core::producer_status::{InboxAccountStatus, ProducerKindStatus, ProducersStatusReply};
 use thegn_core::store::AutomationRunRow;
 use thegn_core::view::{
-    PanelView, PipelineRowView, PipelineView, SessionsView, ShareViewItem, SharesView, StatusView,
+    LeadMeterView, LeadStatusView, PanelView, PipelineRowView, PipelineView, SessionsView,
+    ShareViewItem, SharesView, StatusView,
     ViewCommand, ViewReply, WorktreesView,
 };
 use thegn_core::worker_api::{
@@ -229,6 +230,8 @@ fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
         PluginCountersView,
         PluginSegmentView,
         PluginsView,
+        LeadMeterView,
+        LeadStatusView,
         ShareStartReq,
         ShareStartReply,
         ShareStopReq,

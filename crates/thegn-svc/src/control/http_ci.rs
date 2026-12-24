@@ -8,13 +8,13 @@ use axum::{
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
 use thegn_core::control::Verb;
 
 use super::http::{ControlState, RequestAuth, authed_target};
-
 pub(super) use thegn_core::control_dto::CiRunsQuery;
 
+/// Query parameters for the CI log endpoint. Kept local so the service's
+/// OpenAPI projection can register its schema.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct CiLogsQuery {
     #[serde(default)]

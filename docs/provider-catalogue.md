@@ -108,3 +108,20 @@ Runtime and a Droplet. Pursue integration only if the trial demonstrates a
 Thegn workload that benefits from direct OCI plus idle pause enough to justify
 the image, shell, team-feature, auto-pause, and single-region constraints;
 otherwise defer it.
+
+## Budgets and vendor ceilings
+
+The Sprites and Vercel job runners take their attempt budgets from `[jobs]`,
+or from `[env.<name>.provider]` when the per-env key is nonzero.
+
+| Key                                                                  | Default | Floor | Vendor ceiling                                                                                                                                                  |
+| -------------------------------------------------------------------- | ------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[jobs] attempt_deadline_secs` (per env `job_attempt_deadline_secs`) | 1800 s  | 60 s  | Vercel: deadline + transfer budget + 300 s teardown must fit 18000 s (5 h, paid plans) and `max_lifetime_secs`. Sprites: no vendor session ceiling is enforced. |
+| `[jobs] transfer_budget_secs` (per env `job_transfer_budget_secs`)   | 900 s   | 30 s  | The same sum.                                                                                                                                                   |
+
+`thegn config validate` refuses a value below its floor. It refuses a Vercel env
+over the ceiling when the env runs jobs: it is a `runner`, or it sets a
+per-env job budget. Any other Vercel env selected with `--runner` is checked by
+the runner before a sandbox is created. The Hobby plan caps a session at 45
+minutes and thegn cannot see the plan, so on Hobby set
+`max_lifetime_secs = 2700` and lower the budgets to fit.

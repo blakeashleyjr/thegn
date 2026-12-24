@@ -215,7 +215,9 @@ in a deployment-specific CSP header or build; do not use a generic `https:` or
   `capability_ids` and `worktree_count` summarize the inherited policy;
   ordinary replies omit both device fields. A phone token is always parked
   (`approved: false`) until `thegn pair approve <id>` / an in-app approval;
-  ordinary tokens follow `[serve] require_approval`.
+  ordinary tokens follow `[serve] require_approval`. Redeems are
+  rate-limited (10/s, burst 20, 2 concurrent); excess requests get 429 with
+  `Retry-After`.
 - Device callers' snapshot, wait and input requests are limited to the policy's
   worktrees; input is limited to agent panes, and wait requires `timeout_ms`
   clamped to 0–30 seconds (negative values become 0).
@@ -738,6 +740,7 @@ same per-listener stream cap as the event feed.
 | `calendar:<yyyy-mm>` | `CalendarView`           | month grid settings, expanded events and their reminder offsets for visible grid dates, plus configured clock zones; user-level data                                                                                                                                                                 |
 | `pipeline`           | `PipelineView`           | bounded dispatch roster folded in the TUI pipeline board's configured stage order, with status, issue, worktree, agent and elapsed timing                                                                                                                                                            |
 | `shares`             | `SharesView`             | ingress shares and port forwards (stored rows plus what the service supervises), including their URLs, state and owning worktree; user-level data                                                                                                                                                    |
+| `lead`               | `LeadStatusView`         | Lead state, configuration/login/listener flags, approvals, budget lanes and spawns, live automation lanes, last action and kill switch; unfinished headless turns expire at the configured automation action timeout plus 60 seconds; user-level data |
 | `plugins`            | `PluginsView`            | the plugin runtime's published per-plugin counters and status-bar segments, read from the snapshot a running terminal UI publishes; user-level data                                                                                                                                                  |
 
 `notifications.items` are ordered newest first and each item carries

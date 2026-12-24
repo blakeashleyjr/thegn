@@ -475,7 +475,8 @@ Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address or relay URL. Transfer the file securely. Add `--qr`
+the printed direct address or relay URL. A missing `--out` parent directory is
+created with mode 0700. Transfer the file securely. Add `--qr`
 to print the invitation as a terminal QR code for a phone to scan
 (`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
 is then optional. The QR holds the one-time code: do not screenshot or share
@@ -601,7 +602,9 @@ registration survives, `--missing` leaves it and its branch in place. Branches
 are kept unless `--delete-branch` is passed. `--wip --stale-days N` commits old dirty
 worktrees to their own branch as `wip: preserved before prune` before removal;
 that WIP branch is kept even with `--delete-branch` so the commit stays reachable.
-See [[workspaces-and-worktrees]].
+`--json` writes NDJSON: one line per worktree as it is decided, then a summary
+line. SIGINT or SIGTERM stops the run between lines (exit status 130): every
+line written is whole and no summary follows. See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the
@@ -783,7 +786,8 @@ worktree/branch, PR, timestamps, and reason fields. It never starts, stops,
 retries, or exposes issue bodies, commands, secrets, or CI logs. With autopilot
 disabled it reports the disabled state and an empty/bounded journal view.
 (`notify list --json`
-is NDJSON and `doctor --json` is a single object — both historical.)
+is NDJSON and `doctor --json` is a single object — both historical.
+`wt prune --json` is NDJSON so that an interrupted run keeps its results.)
 
 `thegn ci logs <run-id> <job-id> --worktree <path>` prints a redacted,
 bounded window of the cached job log (newest lines, or a window around the
@@ -1197,7 +1201,8 @@ same for a live row, but does not stop the old worker session.
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
 and changes it. A timeout leaves
-the agent session running. `--pull` fetches the agent's commits from a provider
+the agent session running; on Fly or machine0 the machine is stopped once that
+session exits (unless `--keep-running`). `--pull` fetches the agent's commits from a provider
 sandbox after exit, and `--keep-running` leaves Fly or machine0 running after
 the agent exits; both require `--wait`. `--json` emits the run/session result
 as JSON. If `--track` is refused because the issue already has an active row,
