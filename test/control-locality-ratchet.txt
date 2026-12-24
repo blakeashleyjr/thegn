@@ -51,4 +51,3 @@ thegn-svc/src/control/stream_guard.rs::timer_only::.is_local() = 1  # PairingWat
 thegn-svc/src/control/ws_ticket.rs::may_mint_ticket::.is_local() = 1  # a ticket carries only a stored pairing identity; local transport authority must stay local (the admitted case is refused in the handler too)
 thegn-svc/src/control/http.rs::is_pairing_revocation::pairing_id "local" = 1  # transport identity: the owner has no pairing row, so no revocation frame can name it
 thegn-svc/src/control/http.rs::pairing_is_live::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket
-thegn-svc/src/control/http.rs::pairing_is_live_after_lag::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket (the lag-path twin of pairing_is_live)

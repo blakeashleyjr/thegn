@@ -314,7 +314,6 @@ crates/thegn-host/src/worktree_lifecycle.rs 2
 crates/thegn-host/src/worktree_snapshot.rs 2
 crates/thegn-svc/src/control/auth.rs 1
 crates/thegn-svc/src/control/client.rs 10
-crates/thegn-svc/src/control/grpc.rs 1
 crates/thegn-svc/src/control/http.rs 7
 crates/thegn-svc/src/control/http_liveness.rs 5
 crates/thegn-svc/src/control/idempotency.rs 2
