@@ -5395,6 +5395,7 @@ presence = "server"              # server | client
 # Needs a platform clipboard-image tool: wl-paste (Wayland), xclip (X11),
 # pngpaste (macOS). Missing tool ⇒ an honest status message, nothing sent.
 [clipboard]
+copy_pane = "screen"          # screen or scrollback; history copies are refused above the 1 MiB clipboard cap
 image_paste = true             # master switch; false ⇒ paste-image inert, no `"+` image fallback
 max_image_bytes = 10485760     # refuse clipboard images larger than this (10 MiB), before any byte leaves the machine
 remote_dir = "~/.cache/thegn/paste"  # confined remote drop dir (0700); leading ~ expands via the remote $HOME
