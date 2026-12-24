@@ -4,7 +4,22 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
 
+# A launcher is a throwaway instance: it must carry its own HOME, config dir, THEGN_DIR and state
+# root, so it never reads the stable config or home (the state root alone is not isolation).
+assert_isolated() {
+  local recipe="$1" plan="$2"
+  # shellcheck disable=SC2016 # literal match of the recipe's shell text
+  [[ $plan == *'"HOME=$base/home"'* && $plan == *'"THEGN_CONFIG_DIR=$base/config"'* &&
+    $plan == *'"THEGN_DIR=$base/dir"'* && $plan == *'"XDG_STATE_HOME=$state"'* &&
+    $plan == *'base="$HOME/.thegn-'* ]] || {
+    echo "$recipe must isolate HOME, THEGN_CONFIG_DIR, THEGN_DIR and XDG_STATE_HOME under ~/.thegn-<name>" >&2
+    echo "$plan" >&2
+    exit 1
+  }
+}
+
 start_plan="$(just --dry-run start-term dev 2>&1)"
+assert_isolated start-term "$start_plan"
 [[ $start_plan == *'target/debug/thegn'* ]] || {
   echo "start-term should launch the native thegn binary" >&2
   echo "$start_plan" >&2
@@ -43,6 +58,9 @@ start_plan="$(just --dry-run start-term dev 2>&1)"
 }
 
 inline_plan="$(just --dry-run start term 2>&1)"
+assert_isolated start "$inline_plan"
+attach_plan="$(just --dry-run attach 2>&1)"
+assert_isolated attach "$attach_plan"
 # shellcheck disable=SC2016 # literal match
 [[ $inline_plan == *'thegn.pid'* && $inline_plan == *'inst_restart "$pidfile" $$'* && $inline_plan == *'exec env'* ]] || {
   echo "start name should restart the prior named thegn (identity-checked) before execing inline" >&2
@@ -54,8 +72,9 @@ inline_plan="$(just --dry-run start term 2>&1)"
   echo "start-term's ghostty child must record its generation via inst_record" >&2
   exit 1
 }
-for recipe in start-dev start-mq; do
+for recipe in start-mq; do
   r_plan="$(just --dry-run "$recipe" dev 2>&1)"
+  assert_isolated "$recipe" "$r_plan"
   # shellcheck disable=SC2016 # literal match
   [[ $r_plan == *'inst_restart "$pidfile" $$'* && $r_plan != *'kill "$(cat'* && $r_plan != *pkill* ]] || {
     echo "$recipe must restart via the identity-checked helper" >&2
@@ -63,6 +82,7 @@ for recipe in start-dev start-mq; do
   }
 done
 release_plan="$(just --dry-run start-term-release dev 2>&1)"
+assert_isolated start-term-release "$release_plan"
 # shellcheck disable=SC2016 # literal match
 [[ $release_plan == *'inst_record "$pidfile"'* ]] || {
   echo "start-term-release's ghostty child must record its generation via inst_record" >&2

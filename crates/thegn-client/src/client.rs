@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use thegn_proto::control_dto::{CiRunsReply, GitStatusReply, PrStatusReply};
 use thegn_proto::control_dto::OpenSpec;
 use thegn_proto::control_wire::FeedFilter;
 use thegn_proto::open_fields::{OpenField, OpenSpecSecurity, check_honoured};
@@ -247,6 +248,16 @@ impl Client {
             .await
     }
 
+    async fn call_typed<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: String,
+    ) -> Result<T, ClientError> {
+        let bytes = self.call::<()>(method, path, None).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| ClientError::InvalidResponse(format!("response body: {error}")))
+    }
+
     async fn call_with<B: Serialize>(
         &self,
         method: &'static str,
@@ -478,18 +489,18 @@ impl Client {
     }
 
     /// `GET /v1/git/status?worktree=…` — `{"files":[{"code","path"}…]}`.
-    pub async fn git_status(&self, worktree: &str) -> Result<serde_json::Value, ClientError> {
-        self.call_json(
+    pub async fn git_status(&self, worktree: &str) -> Result<GitStatusReply, ClientError> {
+        self.call_typed::<GitStatusReply>(
             "GET",
             format!("/v1/git/status?worktree={}", escape(worktree)),
-            None,
         )
         .await
     }
 
     /// `GET /v1/pr/status` — `{"prs":[…]}`, the cached PR row per worktree.
-    pub async fn pr_status(&self) -> Result<serde_json::Value, ClientError> {
-        self.call_json("GET", "/v1/pr/status".into(), None).await
+    pub async fn pr_status(&self) -> Result<PrStatusReply, ClientError> {
+        self.call_typed::<PrStatusReply>("GET", "/v1/pr/status".into())
+            .await
     }
 
     /// `GET /v1/ci/runs?worktree=…&limit=…` — the cached CI run history.
@@ -497,11 +508,10 @@ impl Client {
         &self,
         worktree: &str,
         limit: usize,
-    ) -> Result<serde_json::Value, ClientError> {
-        self.call_json(
+    ) -> Result<CiRunsReply, ClientError> {
+        self.call_typed::<CiRunsReply>(
             "GET",
             format!("/v1/ci/runs?worktree={}&limit={limit}", escape(worktree)),
-            None,
         )
         .await
     }

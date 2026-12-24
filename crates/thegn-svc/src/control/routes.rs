@@ -634,7 +634,7 @@ mod tests {
                     );
                 }
                 let surfaces = capability
-                    .surfaces
+                    .surfaces()
                     .names()
                     .into_iter()
                     .filter(|surface| {
@@ -1122,6 +1122,21 @@ mod tests {
             .unwrap();
         let (_, path, _) = build_call("git.status", params).unwrap();
         assert_eq!(path, "/v1/git/status?optional=");
+    }
+
+    #[test]
+    fn build_call_sends_a_panel_view_topic_as_one_path_segment() {
+        for (topic, segment) in [
+            ("panel:/repo/wt", "panel%3A%2Frepo%2Fwt"),
+            ("panel:%2Frepo%2Fwt", "panel%3A%252Frepo%252Fwt"),
+        ] {
+            let params = serde_json::json!({ "topic": topic })
+                .as_object()
+                .cloned()
+                .unwrap();
+            let (_, path, _) = build_call("views.get", params).unwrap();
+            assert_eq!(path, format!("/v1/views/{segment}"));
+        }
     }
 
     #[test]

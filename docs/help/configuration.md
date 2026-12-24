@@ -373,14 +373,25 @@ These keys are accepted only from trusted user/profile config (or the
 `THEGN_DATABASE_MIGRATION_EXECUTABLE` launcher overrides), never from a repo
 overlay, so code in a worktree cannot grant itself authority.
 
-## Iroh relays: `[serve.iroh]`
+## Iroh listener and relays: `[serve.iroh]`
 
-`[serve.iroh]` chooses which relay the Iroh listener for `thegn serve` may
-use. A relay helps two endpoints connect when they cannot reach each other
-directly.
+`[serve.iroh] listen` selects the Iroh control listener that `thegn serve`
+starts when neither Iroh flag is passed. The flags take precedence. `off`
+(default) starts no Iroh listener, `direct` starts direct only without relays
+or lookup, and `relay` starts the listener using the relay policy below. Relay
+mode is refused on the stable channel just like `--iroh-relay`.
 
 ```toml
 [serve.iroh]
+listen = "direct"
+```
+
+The relay policy chooses which relay the listener may use. A relay helps two
+endpoints connect when they cannot reach each other directly.
+
+```toml
+[serve.iroh]
+listen = "relay"
 relay = "custom"
 relay_urls = ["https://relay.example.com"]
 ```
@@ -403,9 +414,8 @@ metadata: which endpoints connect, their IP addresses, and the timing and
 volume of traffic. They do not see content, which stays end-to-end encrypted.
 Use `custom` with your own relay if that metadata must stay on your servers.
 
-These keys are validated today, but `thegn serve` does not use them yet. Like
-the rest of `[serve]`, they are accepted only from your user config, never
-from a repo overlay, and a change needs a restart.
+Like the rest of `[serve]`, these keys are accepted only from your user config,
+never from a repo overlay, and a change needs a restart.
 
 ## Quit confirmation: `[ui] confirm_quit`
 
@@ -717,6 +727,7 @@ thegn config show        # the effective merged config
 thegn config get ui.language          # any dotted key; --json for real types
 thegn config set merge_queue.regenerate_paths '["**/Cargo.lock", "pnpm-lock.yaml"]'
                           # **/<name>: that file in any directory; a bare name: the repo root only
+thegn config set merge_queue.strip_paths '[".lane/**"]' # removed from folded trees; [] disables it
 thegn config explain merge_queue.gate_command   # value + which layer set it
 thegn config validate    # strict validation; reserved provider kinds are
                           # reported by name, malformed repo-overlay sandbox
@@ -946,8 +957,9 @@ exposes `confirmDelete` and the scalar theme options
 It also exposes `sessionScrollbackLines`, `sessionRestoreGraceSecs`,
 `sessionFocusOnCreate` and `sessionResidentPoolLimit` for `[session]`, and
 `clipboardImagePaste`, `clipboardMaxImageBytes`, `clipboardRemoteDir` and
-`clipboardKeepHours`, `clipboardPersistRegisters` and
-`clipboardAllowPaneWrites` for `[clipboard]`.
+`clipboardKeepHours`, `clipboardPersistRegisters`,
+`clipboardAllowPaneWrites`, `clipboardCopyOnSelect` and
+`clipboardWordSeparators` for `[clipboard]`.
 It also exposes `locEnabled`, `locScanIntervalSecs`, `locMaxScanPerRound` and
 `locWatchInvalidateSecs` for `[loc]`, and `replayEnabled`,
 `replayMaxBytesPerPane`, `replayMaxDurationSecs`, `replayKeyframeIntervalMs`,

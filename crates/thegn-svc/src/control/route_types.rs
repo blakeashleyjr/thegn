@@ -148,7 +148,7 @@ mod tests {
     /// Shrink-only ratchet (THE-3969): replacing an inline shape with a named
     /// wire type lowers the count, so lower this pin in the same change. A new
     /// inline string raises the count and fails the test: add a DTO instead.
-    const INLINE_SHAPE_PIN: usize = 112;
+    const INLINE_SHAPE_PIN: usize = 56;
 
     #[test]
     fn inline_shape_count_is_pinned_and_shrink_only() {
@@ -160,7 +160,7 @@ mod tests {
         );
         assert_eq!(
             count, INLINE_SHAPE_PIN,
-            "inline shapes shrank to {count}: lower INLINE_SHAPE_PIN to match"
+            "inline shapes shrank to {count}: lower INLINE_SHAPE_PIN to match; never raise it"
         );
     }
 

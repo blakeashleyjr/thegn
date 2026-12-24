@@ -40,6 +40,8 @@ pub use thegn_core::harness::SessionRecord;
 pub mod action_authz;
 pub mod auth;
 pub mod client;
+#[cfg(feature = "iroh")]
+pub mod direct_peer;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
@@ -54,6 +56,7 @@ mod iroh_session;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
+mod promotion;
 pub mod route_docs;
 pub mod route_types;
 pub mod routes;
@@ -86,15 +89,17 @@ pub use thegn_core::control_dto::{
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 pub use thegn_core::control_dto::{
-    CiLogsQuery, CiRunsQuery, CommitBody, FolderAssignReq, IssuesQuery, MergeBody, PrQueueQuery,
-    SandboxProfileQuery, SandboxProfileReply, StageBody, WorktreeCreateReq, WorktreeQuery,
+    CiLogsQuery, CiRunsQuery, CiRunsReply, CommitBody, EmptyRequest, FolderAssignReq,
+    GitFileStatus, GitStatusReply, IssuesQuery, MergeBody, PrQueueQuery, PrStatusReply,
+    PrStatusRow, ProfileEnvReply, ProfileServerEnv, SandboxProfileQuery,
+    SandboxProfileReply, StageBody, WorktreeCreateReq, WorktreeQuery,
 };
 pub use thegn_core::control_dto::{
     ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
     ShareStartReq, ShareStopReply, ShareStopReq,
 };
 pub use thegn_core::control_dto::{
-    AutomationTestReply, AutomationTestRequest, CiLogsReply, CiRunsReply, PushedNote,
+    AutomationTestReply, AutomationTestRequest, CiLogsReply, PushedNote,
     SessionSearchHit, SessionSearchReply, ToolRunRequest, ZoneAssignReply, ZoneListReply,
     ZoneListReq,
 };
@@ -389,38 +394,6 @@ pub struct IssueListing {
     pub incomplete: Vec<IssueListGap>,
 }
 
-/// One changed file in a worktree (the mobile stage/commit contract).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct GitFileStatus {
-    pub path: String,
-    /// Porcelain-style two-letter code (`"M "`, `" M"`, `"??"`, …).
-    pub code: String,
-    /// The file's worktree blob id (`git hash-object`): the `expected_blob` a
-    /// `git.discard` of this row must echo. Empty when the file has none.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub blob: String,
-}
-
-/// One worktree's cached PR facts (the `pr.status` verb). Projected from the
-/// daemon's `pr_cache` table — a TTL'd read-through cache of the forge's
-/// answer, so `fetched_at` tells the client how stale the row is (the forge
-/// itself stays the source of truth).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PrStatusRow {
-    /// Absolute worktree path the PR is cached for.
-    pub worktree: String,
-    /// The PR's head branch.
-    pub branch: String,
-    pub number: u64,
-    pub title: String,
-    /// Forge state word: `OPEN` | `CLOSED` | `MERGED`.
-    pub state: String,
-    pub url: String,
-    #[serde(default)]
-    pub is_draft: bool,
-    /// Unix seconds the cache row was fetched at.
-    pub fetched_at: i64,
-}
 
 /// Extract the worktree encoded in an agent-hook notification source.
 ///

@@ -56,7 +56,19 @@ fn secrets_lock_wait() -> std::time::Duration {
 }
 
 /// The keyring "service" all thegn secrets live under.
-const KEYRING_SERVICE: &str = "thegn";
+///
+/// Keyed on the *instance*, not the channel: a second instance (one whose
+/// `THEGN_CONFIG_DIR` differs from the shared config dir, the same test that
+/// selects its `overlay.toml`) uses `thegn-dev`, so its secret writes never
+/// touch the stable instance's keyring entries. `THEGN_CHANNEL=dev` alone (how a
+/// stable user opens the stable instance in dev mode) keeps `thegn`.
+fn keyring_service() -> &'static str {
+    keyring_service_for(thegn_core::config::Config::instance_overlay_path().is_some())
+}
+
+fn keyring_service_for(second_instance: bool) -> &'static str {
+    if second_instance { "thegn-dev" } else { "thegn" }
+}
 
 /// Resolve a [`SecretRef`](self) string to a token value, with the historic
 /// bare-as-env-name semantics of the provider `api_key_env` family. `None` when
@@ -1185,7 +1197,7 @@ fn probe_keyring_bounded() -> bool {
 /// Always call it through `probe_keyring_bounded`.
 fn probe_keyring() -> bool {
     let probe = "__thegn_keyring_probe__";
-    match keyring::Entry::new(KEYRING_SERVICE, probe) {
+    match keyring::Entry::new(keyring_service(), probe) {
         Ok(e) => {
             let ok = e.set_password("1").is_ok();
             if ok {
@@ -1475,7 +1487,8 @@ fn keyring_get(account: &str) -> Result<Option<String>, KeyringReadError> {
     let account = account.to_string();
     match run_keyring_op_with_timeout("get", KEYRING_PROBE_TIMEOUT, move || {
         keyring_read_outcome(
-            keyring::Entry::new(KEYRING_SERVICE, &account).and_then(|entry| entry.get_password()),
+            keyring::Entry::new(keyring_service(), &account)
+                .and_then(|entry| entry.get_password()),
         )
     }) {
         KeyringOutcome::Completed(value) => value,
@@ -1537,7 +1550,7 @@ fn keyring_set(account: &str, token: &str, hold: Option<KeyringHold>) -> Keyring
         KEYRING_PROBE_TIMEOUT,
         hold,
         move || {
-            keyring::Entry::new(KEYRING_SERVICE, &account)
+            keyring::Entry::new(keyring_service(), &account)
                 .and_then(|entry| entry.set_password(&token))
                 .map_err(keyring_write_error)
         },
@@ -1552,7 +1565,7 @@ fn keyring_del(account: &str, hold: Option<KeyringHold>) -> KeyringMutation {
         "delete",
         KEYRING_PROBE_TIMEOUT,
         hold,
-        move || match keyring::Entry::new(KEYRING_SERVICE, &account)
+        move || match keyring::Entry::new(keyring_service(), &account)
             .and_then(|entry| entry.delete_credential())
         {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -5031,5 +5044,37 @@ mod tests {
         };
         assert!(error.message().contains("accessible to other users"));
         assert!(!error.message().contains(VALUE));
+    }
+
+    #[test]
+    fn second_instance_uses_its_own_keyring_service() {
+        assert_eq!(keyring_service_for(true), "thegn-dev");
+        assert_eq!(keyring_service_for(false), "thegn");
+    }
+
+    #[test]
+    fn stable_instance_in_dev_channel_keeps_the_stable_keyring_service() {
+        // THEGN_CHANNEL=dev opens the stable instance in dev mode; it must not
+        // fork the keyring. The instance test is the config dir, not the channel.
+        let root = std::env::temp_dir().join("thegn-keyring-service-instance");
+        let shared = root.join("thegn");
+        let shared_str = shared.to_str().expect("UTF-8").to_string();
+        let root_str = root.to_str().expect("UTF-8").to_string();
+        let env = thegn_core::testenv::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", root_str.as_str()),
+            ("THEGN_CONFIG_DIR", shared_str.as_str()),
+            ("THEGN_CHANNEL", "dev"),
+        ]);
+        assert_eq!(keyring_service(), "thegn");
+        // The guard holds a non-reentrant lock: release it before the second set.
+        drop(env);
+        let dev = root.join("thegn-dev");
+        let dev_str = dev.to_str().expect("UTF-8").to_string();
+        let _dev = thegn_core::testenv::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", root_str.as_str()),
+            ("THEGN_CONFIG_DIR", dev_str.as_str()),
+            ("THEGN_CHANNEL", "dev"),
+        ]);
+        assert_eq!(keyring_service(), "thegn-dev");
     }
 }

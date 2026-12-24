@@ -11,12 +11,15 @@ pub mod action_authz;
 pub mod attach_stream;
 pub mod capability;
 pub mod caps;
+pub mod client_timeouts;
 pub mod control;
 pub mod control_dto;
 pub mod control_error;
 pub mod control_routes;
 pub mod control_wire;
 pub mod open_fields;
+
+pub mod features;
 pub mod term_snapshot;
 pub mod termcaps;
 pub mod terminal_text;

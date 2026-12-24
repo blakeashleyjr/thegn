@@ -42,6 +42,7 @@ fn hello() -> EventFrame {
         server: "mock".into(),
         scopes: vec![Scope::Read, Scope::Write],
         features: vec!["mock-feature".into()],
+        limits: Box::default(),
     })
 }
 
@@ -416,6 +417,7 @@ fn version_mismatch_is_distinct() {
         server: "new".into(),
         scopes: vec![],
         features: vec![],
+        limits: Box::default(),
     });
     let (t, _) = Scripted::new(vec![Ok(vec![bin(future)])]);
     let err = block_on(client(t, fast()).attach("s1", AttachKind::Interactive, 1, 1))
@@ -1718,4 +1720,69 @@ fn an_unacknowledged_open_is_refused_and_its_session_killed() {
             ("DELETE", "/v1/sessions/s1")
         );
     }
+}
+
+
+fn hello_with_paste_limit(paste_bytes: Option<u64>) -> EventFrame {
+    let EventFrame::Hello(mut greeting) = hello() else {
+        unreachable!("hello() builds a Hello");
+    };
+    greeting.limits.paste_bytes = paste_bytes;
+    EventFrame::Hello(greeting)
+}
+
+async fn attach_with_paste_limits(greetings: &[Option<u64>]) -> LiveStream {
+    let sockets = greetings
+        .iter()
+        .map(|limit| Ok(vec![bin(hello_with_paste_limit(*limit)), bin(snap(1))]))
+        .collect();
+    let (t, _) = Scripted::new(sockets);
+    client(t, ReconnectPolicy::default())
+        .attach("s1", AttachKind::Interactive, 24, 80)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn a_paste_over_the_advertised_limit_is_refused_locally() {
+    block_on(async {
+        let s = attach_with_paste_limits(&[Some(4)]).await;
+        assert_eq!(s.limits().unwrap().paste_bytes, Some(4));
+        let err = s.sender().send_paste("hello").unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Oversized(m) if m.contains("5 bytes") && m.contains("4 byte")),
+            "{err:?}"
+        );
+        assert_eq!(s.sender().send_paste("hiya"), Ok(()));
+
+        // An older daemon advertises nothing, so nothing is refused here.
+        let s = attach_with_paste_limits(&[None]).await;
+        assert_eq!(s.sender().send_paste("x".repeat(100_000)), Ok(()));
+
+        let s = attach_with_paste_limits(&[Some(0)]).await;
+        assert!(matches!(s.sender().send_paste("x"), Err(ClientError::Oversized(_))));
+    });
+}
+
+#[test]
+fn a_reconnect_adopts_the_new_daemons_paste_limit() {
+    block_on(async {
+        let mut s = attach_with_paste_limits(&[Some(4), Some(0)]).await;
+        let sender = s.sender();
+        assert!(sender.send_paste("hello").is_err());
+        let mut greetings = 0;
+        while greetings < 2 {
+            let item = s
+                .next()
+                .await
+                .unwrap_or_else(|error| panic!("stream failed: {error:?}"));
+            let Some(item) = item else {
+                panic!("stream ended after {greetings} greetings");
+            };
+            if let StreamItem::Frame(EventFrame::Hello(_)) = item {
+                greetings += 1;
+            }
+        }
+        assert!(matches!(sender.send_paste("hello"), Err(ClientError::Oversized(_))));
+    });
 }

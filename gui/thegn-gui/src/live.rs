@@ -854,11 +854,14 @@ async fn events_loop(ctx: Rc<Ctx>, mut stop: oneshot::Receiver<()>) {
                                 .iter()
                                 .any(|f| f == crate::app::tui_mode::SESSION_PROGRAM_TUI),
                         );
-                        ctx.idempotency_v1.set(h.supports("idempotency.v1"));
+                        ctx.idempotency_v1
+                            .set(h.supports(thegn_proto::features::FEATURE_IDEMPOTENCY_V1));
                         ctx.sink
                             .send(NetEvent::Features(DaemonFeatures::from_hello(&h.features)));
                         ctx.sink.send(NetEvent::LaunchFeature(
-                            h.features.iter().any(|f| f == "launch.v1"),
+                            h.features
+                                .iter()
+                                .any(|f| f == thegn_proto::features::FEATURE_LAUNCH_V1),
                         ));
                         ctx.sink.send(NetEvent::Hello { server: h.server });
                         // Events in a reconnect gap are lost: the chrome feed

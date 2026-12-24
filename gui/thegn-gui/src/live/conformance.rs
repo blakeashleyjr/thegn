@@ -427,6 +427,7 @@ impl Daemon {
             server: "scripted daemon".into(),
             scopes: vec![],
             features,
+            limits: Box::default(),
         });
         // best-effort: the receiver is held by the connection built below.
         let _ = tx.unbounded_send(WsIncoming::Binary(hello.encode()));

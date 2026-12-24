@@ -1738,7 +1738,6 @@ fn install_credential_audit_sink() {
         tracing::warn!(%error, "could not start credential audit writer");
     }
 }
-
 #[cfg(test)]
 mod user_error_tests {
     use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
@@ -2287,6 +2286,55 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         return systemd_secret_exec::run(std::env::args_os().skip(2));
     }
     run::mark_process_start();
+    // Preflight both the active profile state and the saved default state
+    // before selector errors, completion, diagnostics, or background workers
+    // can write. The actual refusal waits until read-free help is dispatched.
+    let mut protected_roots = vec![thegn_core::util::xdg_state_home()];
+    if let Some(root) = std::env::var_os("THEGN_DEFAULT_STATE_HOME") {
+        protected_roots.push(std::path::PathBuf::from(root));
+    }
+    let mut profile_hint = std::env::var("THEGN_PROFILE").unwrap_or_default();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg.as_os_str() == std::ffi::OsStr::new("--") {
+            break;
+        } else if arg.as_os_str() == std::ffi::OsStr::new("--profile") {
+            if let Some(value) = args.next().and_then(|value| value.into_string().ok()) {
+                profile_hint = value;
+            }
+        } else if let Some(value) = arg.to_str().and_then(|text| text.strip_prefix("--profile=")) {
+            profile_hint = value.to_owned();
+        }
+    }
+    let profile_hint = thegn_core::profile::normalize_name(&profile_hint);
+    let profile_base = thegn_core::util::thegn_dir();
+    let profile_base = if std::env::var_os("THEGN_DEFAULT_STATE_HOME").is_some() {
+        profile_base
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(profile_base)
+    } else {
+        profile_base
+    };
+    if let Some(profile_root) = thegn_core::profile::profile_root(
+        &profile_base,
+        &profile_hint,
+    ) {
+        protected_roots.push(profile_root.join("state"));
+    }
+    let protected = thegn_core::instance::check_state_roots(
+        protected_roots.iter().map(std::path::PathBuf::as_path),
+        thegn_core::instance::RELEASE_STAMPED,
+    );
+    let mut protected_refusal = protected.err();
+    if protected_refusal.is_some() {
+        error_policy.record = false;
+        thegn_core::diagnostics::configure_crash(
+            false,
+            thegn_core::diagnostics::DEFAULT_CRASH_RETENTION,
+        );
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
@@ -2314,6 +2362,12 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // worktree add` leak `core.worktree` into the shared main `.git/config`.
     thegn_core::util::scrub_git_env();
 
+    if let Some(message) = protected_refusal.as_ref()
+        && std::env::var_os("COMPLETE").is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        return Err(anyhow::anyhow!(message.clone()));
+    }
+
     // Serve a shell `<TAB>` and exit, if that is what this process is. One
     // `env::var_os` otherwise. Position is load-bearing in both directions:
     // AFTER `scrub_git_env` because it reroots the profile via `set_var` and env
@@ -2323,14 +2377,6 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // `report_migration` (a `<TAB>` must never create or migrate state).
     // See `crate::complete`.
     crate::complete::maybe_complete();
-
-    // Install the panic hook unconditionally and as early as possible —
-    // independent of THEGN_LOG and of any tracing subscriber. It restores the
-    // terminal first (via a host-registered callback, set once the compositor
-    // owns the screen), writes a best-effort crash report, and prints a notice.
-    // See `thegn_core::log_trace::install_panic_hook`.
-    thegn_core::log_trace::install_panic_hook();
-    thegn_core::db::set_background_worker_hook(background_qos);
 
     // Parse through the grouped-help wrapper (cli_help) so top-level --help
     // renders commands under semantic headings; behavior is otherwise
@@ -2346,6 +2392,33 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         .unwrap_or_else(|e| e.exit());
     let mut cli =
         <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let selected_profile = cli
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("THEGN_PROFILE").ok())
+        .unwrap_or_default();
+    let profile_name = thegn_core::profile::normalize_name(&selected_profile);
+    if let Some(profile_root) = thegn_core::profile::profile_root(
+        &thegn_core::util::thegn_dir(),
+        &profile_name,
+    )
+        && let Err(message) = thegn_core::instance::check_state_root(
+            &profile_root.join("state"),
+            thegn_core::instance::RELEASE_STAMPED,
+        )
+    {
+        protected_refusal.get_or_insert(message);
+    }
+    if protected_refusal.is_some() {
+        error_policy.record = false;
+        thegn_core::diagnostics::configure_crash(
+            false,
+            thegn_core::diagnostics::DEFAULT_CRASH_RETENTION,
+        );
+    }
     if let Some(lvl) = cli.log_level.as_deref() {
         cli.overrides.push(format!("log.level={lvl}"));
     }
@@ -2357,6 +2430,14 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     {
         return command_intent::dispatch_static(intent, cli.config.as_deref());
     }
+    if let Some(message) = protected_refusal {
+        return Err(public_refusal(message));
+    }
+    // Install diagnostics only after inherited and selected-profile roots have
+    // passed the marked-root gate. The crash hook writes beneath state.
+    thegn_core::log_trace::install_panic_hook();
+    thegn_core::db::set_background_worker_hook(background_qos);
+    cmd::secret_audit::install_persistence_sink();
 
     // One-time superzej → thegn state migration (renames the old state/config/
     // app-home roots). MUST run before profile::reroot (profile roots live
@@ -2406,20 +2487,14 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
             cli.config.clone(),
         )
     });
-    let selected_profile = cli
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|profile| !profile.is_empty())
-        .map(str::to_owned)
-        .or_else(|| std::env::var("THEGN_PROFILE").ok())
-        .unwrap_or_default();
-    let profile_name = thegn_core::profile::normalize_name(&selected_profile);
     let read_only_state_command = match startup_mcp_config.as_ref() {
         Some(cfg) => command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name),
         None => command_intent::classify(cli.command.as_ref()),
     } == command_intent::CommandIntent::StateReadOnly;
     *error_policy = startup_error_policy(is_stdio_bridge, read_only_state_command);
+    if protected_refusal.is_some() {
+        error_policy.record = false;
+    }
     if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
@@ -3241,18 +3316,35 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             iroh_direct,
             #[cfg(feature = "iroh")]
             iroh_relay,
-        } => daemon::serve_blocking(
-            &cfg,
-            daemon::ServeOpts {
-                bind,
-                no_pair_url,
-                unsafe_allow_plaintext_non_loopback,
-                advertise_host,
-                advertise_port,
-                #[cfg(feature = "iroh")]
-                iroh_listen: daemon::IrohListen::from_flags(iroh_direct, iroh_relay),
-            },
-        ),
+        } => {
+            #[cfg(feature = "iroh")]
+            let iroh_listen = resolve_iroh_listen(
+                iroh_direct,
+                iroh_relay,
+                cfg.serve.iroh.listen,
+                channel,
+            )
+            .map_err(crate::public_refusal)?;
+            #[cfg(not(feature = "iroh"))]
+            if cfg.serve.iroh.listen != thegn_core::config_daemon::ServeIrohListen::Off {
+                return Err(crate::public_refusal(format!(
+                    "`serve.iroh.listen = \"{}\"` needs a thegn built with Iroh support; this build has none. Set it to \"off\".",
+                    cfg.serve.iroh.listen.as_str()
+                )));
+            }
+            daemon::serve_blocking(
+                &cfg,
+                daemon::ServeOpts {
+                    bind,
+                    no_pair_url,
+                    unsafe_allow_plaintext_non_loopback,
+                    advertise_host,
+                    advertise_port,
+                    #[cfg(feature = "iroh")]
+                    iroh_listen,
+                },
+            )
+        },
         Command::Session { action } => cmd::session::run(&cfg, action),
         Command::Events { action } => cmd::events::run(&cfg, action),
         Command::Views { action } => cmd::views::run(&cfg, action),
@@ -3476,11 +3568,125 @@ mod stable_refusal_tests {
             };
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn config_relay_without_flag_selects_relay() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Relay,
+                thegn_core::channel::Channel::Dev,
+            ),
+            Ok(crate::daemon::IrohListen::Relay)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn config_direct_without_flag_selects_direct() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Direct,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Ok(crate::daemon::IrohListen::Direct)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_direct_flag_overrides_config() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                true,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Relay,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Ok(crate::daemon::IrohListen::Direct)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_relay_flag_overrides_config_direct() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                true,
+                thegn_core::config_daemon::ServeIrohListen::Direct,
+                thegn_core::channel::Channel::Dev,
+            ),
+            Ok(crate::daemon::IrohListen::Relay)
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn stable_refuses_config_relay_with_the_flag_message() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Relay,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Err(stable_refusal_message("serve --iroh-relay", "remote"))
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn config_off_and_no_flag_is_off() {
+        assert_eq!(
+            super::resolve_iroh_listen(
+                false,
+                false,
+                thegn_core::config_daemon::ServeIrohListen::Off,
+                thegn_core::channel::Channel::Stable,
+            ),
+            Ok(crate::daemon::IrohListen::Off)
+        );
+    }
 }
 
 #[cfg(feature = "iroh")]
 fn relay_mode_allowed_in(channel: thegn_core::channel::Channel) -> bool {
     matches!(channel, thegn_core::channel::Channel::Dev)
+}
+
+/// Pick the Iroh listener for `thegn serve`: an explicit flag wins over
+/// `[serve.iroh] listen`. Relay mode is refused off the dev channel with the
+/// same message as `--iroh-relay`, whichever source asked for it.
+#[cfg(feature = "iroh")]
+fn resolve_iroh_listen(
+    direct: bool,
+    relay: bool,
+    configured: thegn_core::config_daemon::ServeIrohListen,
+    channel: thegn_core::channel::Channel,
+) -> Result<daemon::IrohListen, String> {
+    let listen = if direct || relay {
+        daemon::IrohListen::from_flags(direct, relay)
+    } else {
+        daemon::IrohListen::from(configured)
+    };
+    let verb = match listen {
+        daemon::IrohListen::Off => return Ok(listen),
+        daemon::IrohListen::Direct => "serve --iroh-direct",
+        daemon::IrohListen::Relay => "serve --iroh-relay",
+    };
+    if listen == daemon::IrohListen::Relay && !relay_mode_allowed_in(channel) {
+        return Err(stable_refusal_message(verb, "remote"));
+    }
+    let feature = thegn_core::channel::Feature::Remote;
+    if !feature.allowed_in(channel) {
+        return Err(stable_refusal_message(verb, feature.id()));
+    }
+    Ok(listen)
 }
 
 /// The interactive client is mostly I/O-bound; keep its async scheduler small
