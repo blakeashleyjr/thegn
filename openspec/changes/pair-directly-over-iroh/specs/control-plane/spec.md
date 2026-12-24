@@ -25,10 +25,14 @@ SHALL start the direct listener and print its Peer ID, concrete IP socket
 addresses, and the command for creating an invitation. It SHALL NOT print the
 invitation or its code. `--no-pair-url` is accepted with direct mode but is
 redundant because direct mode does not print a pairing URL. An ordinary pane
-daemon SHALL NOT start this listener.
+daemon SHALL NOT start this listener. When `THEGN_ADMIN_WRAPPER` is set and not
+blank, the printed command SHALL run through that wrapper, SHALL request the
+`read`, `write`, `git` and `exec` scopes with a ten-minute code, and SHALL NOT
+request `admin`.
 
 `thegn pair direct new --endpoint-id <peer-id> --address <ip:port> --out
-<path>` SHALL create an owner-only invitation file; `--address` MAY be
+<path>` SHALL create an owner-only invitation file, creating a missing parent
+directory owner-only and leaving an existing one unchanged; `--address` MAY be
 repeated, and `--scope` and `--ttl-mins` are optional. `thegn pair direct
 redeem <name> --invitation-file <path>` SHALL redeem that file and save a
 reconnectable profile; when `--invitation-file` is absent, it SHALL read the
@@ -44,6 +48,12 @@ pairing code. The redemption store does not bind a code to an endpoint ID.
   explicit direct addresses
 - **THEN** the peer receives only the code's scopes and can make an authorized
   control request over the separate Iroh control ALPN
+
+#### Scenario: The server image prints its admin wrapper command
+
+- **WHEN** the direct listener starts with `THEGN_ADMIN_WRAPPER=/bin/thegn-admin`
+- **THEN** the printed command starts with that wrapper, requests
+  `read,write,git,exec`, and writes to `/data/tmp/desktop.invite`
 
 #### Scenario: A pending pairing cannot authorize protected routes
 

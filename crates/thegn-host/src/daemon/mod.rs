@@ -1577,6 +1577,21 @@ fn registry_control_origin(
     transport.advertised_origin(actual_bind_port)
 }
 
+/// Invitation options printed with the server image's admin wrapper: enough to
+/// drive the server from a desktop client, never `admin`.
+#[cfg(feature = "iroh")]
+const ADMIN_WRAPPER_INVITE_SUFFIX: &str =
+    " --scope read,write,git,exec --label desktop --ttl-mins 10 --out /data/tmp/desktop.invite";
+
+/// `THEGN_ADMIN_WRAPPER`: the server image's admin entrypoint, one command name
+/// or path. Unset or blank means there is no wrapper.
+#[cfg(feature = "iroh")]
+fn admin_wrapper_from_env() -> Option<String> {
+    std::env::var("THEGN_ADMIN_WRAPPER")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 #[cfg(feature = "iroh")]
 fn direct_invitation_command(
     executable: &std::path::Path,
@@ -1584,10 +1599,20 @@ fn direct_invitation_command(
     peer_id: &str,
     addresses: &[String],
     relay_urls: &[String],
+    admin_wrapper: Option<&str>,
 ) -> String {
+    let (program, suffix) = match admin_wrapper {
+        Some(wrapper) => (shell_quote_arg(wrapper), ADMIN_WRAPPER_INVITE_SUFFIX),
+        None => (
+            format!(
+                "THEGN_CHANNEL=dev {}",
+                shell_quote_arg(&executable.display().to_string())
+            ),
+            " --scope read --out invite.json",
+        ),
+    };
     let mut command = format!(
-        "THEGN_CHANNEL=dev {} --profile {} pair direct new --endpoint-id {}",
-        shell_quote_arg(&executable.display().to_string()),
+        "{program} --profile {} pair direct new --endpoint-id {}",
         shell_quote_arg(profile),
         shell_quote_arg(peer_id)
     );
@@ -1599,7 +1624,7 @@ fn direct_invitation_command(
         command.push_str(" --relay-url ");
         command.push_str(&shell_quote_arg(relay_url));
     }
-    command.push_str(" --scope read --out invite.json");
+    command.push_str(suffix);
     command
 }
 
@@ -2377,6 +2402,7 @@ async fn run(
                             &address.id.to_string(),
                             &addresses,
                             &relay_urls,
+                            admin_wrapper_from_env().as_deref(),
                         )
                     );
                 }
@@ -3801,6 +3827,7 @@ mod tests {
             "peer-id",
             &["192.0.2.7:4567".into(), "[fd00::1]:4568".into()],
             &[],
+            None,
         );
         assert_eq!(
             command,
@@ -3818,6 +3845,7 @@ mod tests {
             "peer-id",
             &[],
             &relay_urls,
+            None,
         );
         assert!(relay_only.contains("--relay-url 'https://relay.example.com/'"));
         let mixed = direct_invitation_command(
@@ -3826,9 +3854,28 @@ mod tests {
             "peer-id",
             &["192.0.2.7:4567".into()],
             &relay_urls,
+            None,
         );
         assert!(mixed.contains("--address '192.0.2.7:4567'"));
         assert!(mixed.contains("--relay-url 'https://relay.example.com/'"));
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn direct_pair_startup_hint_uses_admin_wrapper_with_desktop_scopes() {
+        let command = direct_invitation_command(
+            std::path::Path::new("/nix/store/thegn/bin/thegn"),
+            "default",
+            "peer-id",
+            &["192.0.2.7:4567".into()],
+            &["https://relay.example.com/".into()],
+            Some("/bin/thegn-admin"),
+        );
+        // The exact text also proves there is no store path and no `admin` scope.
+        assert_eq!(
+            command,
+            "'/bin/thegn-admin' --profile 'default' pair direct new --endpoint-id 'peer-id' --address '192.0.2.7:4567' --relay-url 'https://relay.example.com/' --scope read,write,git,exec --label desktop --ttl-mins 10 --out /data/tmp/desktop.invite"
+        );
     }
 
     #[cfg(unix)]
