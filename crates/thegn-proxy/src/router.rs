@@ -14,7 +14,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use thegn_core::config_model_proxy::RoutingStrategy;
 use thegn_core::proxy::classify::{FailKind, classify_response};
-use thegn_core::proxy::cost::{PriceTable, Usage, cost_usd};
+use thegn_core::proxy::cost::{CostSource, PriceTable, Usage, cost_usd};
 use thegn_core::proxy::creds::provider_base;
 use thegn_core::proxy::transform;
 use thegn_core::proxy::usage_order::usage_order;
@@ -195,7 +195,8 @@ fn ordered_priority(
         },
         RoutingStrategy::CostAware => {
             // Cheapest backend first (stable, so equal-cost ties keep natural
-            // order). Subscription/free lanes price to 0 → tried first.
+            // order). Subscription lanes price to 0 and go first. Unpriced
+            // lanes (Unknown) go last.
             order_by_cost(slots.len(), |s| slot_cost(prices, &lanes[slots[s][0]]))
         }
     };
@@ -224,7 +225,12 @@ fn slot_cost(prices: &PriceTable, lane: &Backend) -> f64 {
         completion_tokens: 1_000_000,
         ..Default::default()
     };
-    cost_usd(prices, &lane.name, &lane.model, nominal, None).0
+    let (cost, source) = cost_usd(prices, &lane.name, &lane.model, nominal, None);
+    if source == CostSource::Unknown {
+        f64::INFINITY
+    } else {
+        cost
+    }
 }
 
 /// A per-request seed for the `Random` lane strategy.
@@ -1000,7 +1006,12 @@ fn finalize_closure(
             cost,
             now_ms(),
         );
-        let row = build_row(
+        let outcome = if stats.end.is_truncation() {
+            "stream_truncated"
+        } else {
+            "ok_stream"
+        };
+        let mut row = build_row(
             &identity,
             protocol,
             &route_name,
@@ -1009,11 +1020,26 @@ fn finalize_closure(
             usage,
             cost,
             source.as_str(),
-            "ok_stream",
+            outcome,
             duration_ms,
             Some(ttfb_ms),
         );
+        if stats.end.is_truncation() {
+            row.error_code = Some(stats.end.as_str().to_string());
+        }
         put_audit_row(&state, &row);
+        if matches!(
+            stats.end,
+            relay::StreamEnd::UpstreamError | relay::StreamEnd::IdleTimeout
+        ) {
+            state.health.mark_soft_cooldown(
+                &ident,
+                &bmodel,
+                "stream truncated after commit",
+                std::time::Duration::from_millis(100),
+                now_ms(),
+            );
+        }
         if !stats.tool_proposal_signals.is_empty()
             && let Some(suppressed) = signal_log_permit()
         {
@@ -1487,7 +1513,30 @@ mod tests {
                 socket.write_all(event).await.unwrap();
                 socket.write_all(b"\r\n").await.unwrap();
             }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
             tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn drop_after_event_stream_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let event = b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n";
+            socket
+                .write_all(format!("{:x}\r\n", event.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(event).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
         });
         format!("http://{addr}")
     }
@@ -1723,6 +1772,7 @@ mod tests {
 
     fn prices() -> PriceTable {
         let mut t = PriceTable::new();
+        t.add_subscription("codex");
         t.add_cost_bearing("openrouter");
         t.set_price(
             "openrouter:pro",
@@ -1816,6 +1866,19 @@ mod tests {
             RoutingStrategy::CostAware,
         );
         assert_eq!(ordered_priority(&route, 0, &prices(), false), vec![1, 0]);
+    }
+
+    #[test]
+    fn cost_aware_orders_unpriced_lane_last() {
+        let route = route_with(
+            vec![
+                lane_model("groq", "x"),
+                lane_model("openrouter", "pro"),
+                lane_model("codex", "gpt"),
+            ],
+            RoutingStrategy::CostAware,
+        );
+        assert_eq!(ordered_priority(&route, 0, &prices(), false), vec![2, 1, 0]);
     }
 
     #[test]
@@ -2176,6 +2239,53 @@ mod tests {
         );
         assert_eq!(rows[0].outcome, "ok_stream");
         assert_eq!(rows[0].backend, "openai-good");
+    }
+
+    #[tokio::test]
+    async fn committed_stream_upstream_drop_audits_stream_truncated() {
+        let mut backend = lane("dropper", "", None);
+        backend.base_url = drop_after_event_stream_server().await;
+        let ident = backend.identity();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::Anthropic,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        let StreamOutcome::Body(body) = outcome else {
+            panic!("the upstream should commit a usable stream");
+        };
+        let chunks = body.into_data_stream().collect::<Vec<_>>().await;
+        let output = chunks
+            .into_iter()
+            .map(|chunk| chunk.unwrap())
+            .collect::<Vec<_>>();
+        let output_bytes = output
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect::<Vec<_>>();
+        let output = String::from_utf8_lossy(&output_bytes);
+        assert!(output.contains("event: error"));
+
+        let rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(rows[0].outcome, "stream_truncated");
+        assert_eq!(rows[0].error_code.as_deref(), Some("upstream_error"));
+        let status = state.health.status(now_ms());
+        assert!(status.iter().any(|(key, reason, _, _)| {
+            key == &format!("{ident}:m") && reason == "stream truncated after commit"
+        }));
     }
 
     #[tokio::test]

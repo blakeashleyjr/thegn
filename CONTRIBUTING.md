@@ -126,6 +126,11 @@ The heavy gates are full-workspace compiles — don't run them per-edit:
 - **While iterating:** `just quick [crate]` — clippy on lib/bin code only,
   seconds not minutes; run a touched test with
   `cargo nextest run -p <crate> <filter>`.
+- **After a merge or autofix round:** `just gate-0` (no compile: ratchets,
+  OpenSpec, treefmt, lockfile), then `just gate-fast [base]` (one
+  `--all-targets` clippy plus the tests of crates changed since `base`, default
+  `origin/main`, and of their dependents; any change outside `crates/` runs
+  every test).
 - **Before pushing:** `just test` and `just smoke` (pre-push hooks run these).
 - **Once, before opening a PR:** `just ci` — fmt-check + lint + build + test +
   coverage + smoke + nix-build. This is the merge gate; save it for the end.
@@ -298,7 +303,7 @@ fails the run.
   build+test job (`macos-15`), which is opt-in because GitHub bills those
   minutes at 10x. It runs only on a manual dispatch with `extras`:
   `gh workflow run ci.yml --ref <branch> -f extras=true`. (There is **no**
-  `[ci-macos]` commit-message trigger — nor `[ci-windows]` or `[ci-e2e]`; the
+  `[ci-macos]` commit-message trigger — nor `[ci-windows]`; the
   extras jobs are gated on `if: ${{ inputs.extras }}`. Pull requests run the
   lean CI set; pushes do not trigger remote CI.)
 - **State paths** follow XDG conventions (`~/.config/thegn`,
@@ -319,12 +324,10 @@ fails the run.
   `pbcopy` / `fc-list` / `mediaremote-adapter` are actually present. Each of
   those degrades silently at runtime, so check it before reporting a
   "missing feature".
-- **`just ci` does NOT pass on a Mac yet.** Two legs self-skip cleanly and say
-  so — the `check-cross` windows-gnu leg (the mingw cross-cc is gated to Linux)
-  and the podman-backed `sandbox-e2e-*` tiers — but `e2e` does not: all 45
-  committed muse baselines are `__linux`, and `--ci` makes a missing baseline a
-  hard failure. Until darwin baselines are recorded (`just e2e-update` on a
-  Mac), run the other gates individually rather than the `ci` aggregate.
+- Three legs self-skip on a Mac and say so — the `check-cross` windows-gnu leg
+  (the mingw cross-cc is gated to Linux), the podman-backed `sandbox-e2e-*`
+  tiers, and the muse `e2e` snapshot diffs (the committed baselines are all
+  `__linux`; the semantic asserts and the log guard still run).
 
 ### On-device checklist
 
@@ -408,7 +411,7 @@ don't apply:
   kill-on-close Job Objects), the SIGUSR2 flamegraph profiler, and the
   merge-queue headless agent (POSIX quoting).
 - **CI:** `just check-cross` includes the Linux-side
-  `x86_64-pc-windows-gnu` workspace check. Pull requests run the lean CI set
+  `x86_64-pc-windows-gnu` workspace check. Pull requests and pushes to `main` run the lean CI set
   (fmt, clippy, nextest and smoke); heavy jobs run nightly or on dispatch. The
   full `windows-latest` MSVC job (check + IPC/Job-Object kernel tests, release
   build, and downloaded-artifact smoke) runs only when `ci.yml` is dispatched

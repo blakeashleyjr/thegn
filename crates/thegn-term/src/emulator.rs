@@ -345,6 +345,23 @@ pub trait PaneEmulator: Send {
     fn scrollback_text(&self, _max_lines: usize, _include_screen: bool) -> Option<Vec<String>> {
         None
     }
+    /// As `scrollback_text`, but stops after observing more than `max_bytes`
+    /// of logical text. `Some(Err(n))` reports an observed lower bound when
+    /// the copy is too large, without returning a truncated copy.
+    fn scrollback_text_bounded(
+        &self,
+        max_lines: usize,
+        include_screen: bool,
+        max_bytes: usize,
+    ) -> Option<Result<Vec<String>, usize>> {
+        self.scrollback_text(max_lines, include_screen).map(|lines| {
+            let bytes = lines
+                .iter()
+                .fold(0usize, |total, line| total.saturating_add(line.len()))
+                .saturating_add(lines.len().saturating_sub(1));
+            if bytes > max_bytes { Err(bytes) } else { Ok(lines) }
+        })
+    }
     /// Logical primary-screen lines for search. Includes soft-wrapped rows even
     /// when the grid has no scrollback; other history consumers retain the
     /// `scrollback_text` fallback signal.
@@ -866,36 +883,37 @@ fn conv_color(c: alacritty_terminal::vte::ansi::Color) -> CellColor {
     }
 }
 
-fn collect_scrollback_line(
-    newest: &mut Vec<String>,
-    skipping_trailing_blanks: &mut bool,
-    line: String,
-    max_lines: usize,
-) -> bool {
-    let line = line.trim_end_matches(' ').to_string();
-    if *skipping_trailing_blanks && line.trim().is_empty() {
-        return false;
-    }
-    *skipping_trailing_blanks = false;
-    newest.push(line);
-    newest.len() >= max_lines
-}
-
 fn collect_logical_grid_lines(
     grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
     first: i32,
     last: i32,
     max_lines: usize,
 ) -> Vec<String> {
+    collect_logical_grid_lines_bounded(grid, first, last, max_lines, usize::MAX)
+        .unwrap_or_default()
+}
+
+fn collect_logical_grid_lines_bounded(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    first: i32,
+    last: i32,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Result<Vec<String>, usize> {
     use alacritty_terminal::index::{Column, Line, Point};
     use alacritty_terminal::term::cell::Flags;
 
     if max_lines == 0 || grid.columns() == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let cols = grid.columns();
     let mut newest = Vec::new();
-    let mut current: Option<String> = None;
+    // Keep wrapped rows as fragments until their logical line is complete.
+    // Prepending each older row into one growing String was quadratic for a
+    // long continuously wrapped line.
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    let mut total_bytes = 0usize;
     let mut skipping_trailing_blanks = true;
 
     for line_no in (first..last).rev() {
@@ -911,38 +929,59 @@ fn collect_logical_grid_lines(
             }
         }
         let wraps = grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        match current.take() {
-            Some(logical) if wraps => {
-                segment.push_str(&logical);
-                current = Some(segment);
+        current_bytes = current_bytes.saturating_add(segment.len());
+        current.push(segment);
+        if current_bytes
+            .saturating_add(total_bytes)
+            .saturating_add(if newest.is_empty() { 0 } else { 1 })
+            > max_bytes
+        {
+            return Err(max_bytes.saturating_add(1));
+        }
+        if wraps {
+            continue;
+        }
+        let mut logical = String::with_capacity(current_bytes);
+        for part in current.drain(..).rev() {
+            logical.push_str(&part);
+        }
+        current_bytes = 0;
+        let logical = logical.trim_end_matches(' ').to_owned();
+        if !(skipping_trailing_blanks && logical.trim().is_empty()) {
+            skipping_trailing_blanks = false;
+            total_bytes = total_bytes.saturating_add(logical.len());
+            if !newest.is_empty() {
+                total_bytes = total_bytes.saturating_add(1);
             }
-            Some(logical) => {
-                if collect_scrollback_line(
-                    &mut newest,
-                    &mut skipping_trailing_blanks,
-                    logical,
-                    max_lines,
-                ) {
-                    break;
-                }
-                current = Some(segment);
+            if total_bytes > max_bytes {
+                return Err(max_bytes.saturating_add(1));
             }
-            None => current = Some(segment),
+            newest.push(logical);
+            if newest.len() >= max_lines {
+                break;
+            }
         }
     }
 
-    if newest.len() < max_lines
-        && let Some(logical) = current
-    {
-        collect_scrollback_line(
-            &mut newest,
-            &mut skipping_trailing_blanks,
-            logical,
-            max_lines,
-        );
+    if newest.len() < max_lines && !current.is_empty() {
+        let mut logical = String::with_capacity(current_bytes);
+        for part in current.drain(..).rev() {
+            logical.push_str(&part);
+        }
+        let logical = logical.trim_end_matches(' ').to_owned();
+        if !(skipping_trailing_blanks && logical.trim().is_empty()) {
+            total_bytes = total_bytes.saturating_add(logical.len());
+            if !newest.is_empty() {
+                total_bytes = total_bytes.saturating_add(1);
+            }
+            if total_bytes > max_bytes {
+                return Err(max_bytes.saturating_add(1));
+            }
+            newest.push(logical);
+        }
     }
     newest.reverse();
-    newest
+    Ok(newest)
 }
 
 /// The feed handle for [`AlacrittyEmulator`]: a clone of the
@@ -1364,6 +1403,29 @@ impl PaneEmulator for AlacrittyEmulator {
         let first = -(history as i32);
         let last = if include_screen { screen } else { 0 };
         Some(collect_logical_grid_lines(grid, first, last, max_lines))
+    }
+
+    fn scrollback_text_bounded(
+        &self,
+        max_lines: usize,
+        include_screen: bool,
+        max_bytes: usize,
+    ) -> Option<Result<Vec<String>, usize>> {
+        let term = self.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let grid = term.grid();
+        let history = grid.history_size();
+        if history == 0 {
+            return None;
+        }
+        let screen = grid.screen_lines() as i32;
+        let first = -(history as i32);
+        let last = if include_screen { screen } else { 0 };
+        Some(collect_logical_grid_lines_bounded(
+            grid, first, last, max_lines, max_bytes,
+        ))
     }
 
     fn search_text(&self, max_lines: usize) -> Option<Vec<String>> {
@@ -2040,6 +2102,14 @@ mod tests {
 
         e.scroll_reset();
         assert_eq!(e.scrollback(), 0);
+    }
+
+    #[test]
+    fn bounded_scrollback_stops_inside_one_long_wrapped_line() {
+        let mut e = AlacrittyEmulator::new(2, 80, 1_000);
+        e.advance("x".repeat(80 * 40).as_bytes());
+
+        assert_eq!(e.scrollback_text_bounded(usize::MAX, true, 128), Some(Err(129)));
     }
 
     #[test]

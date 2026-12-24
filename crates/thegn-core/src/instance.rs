@@ -3,6 +3,277 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// The two installed thegn instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceKind {
+    Stable,
+    Dev,
+}
+
+impl InstanceKind {
+    /// Parse an instance name used by the CLI and marker files.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "stable" => Ok(Self::Stable),
+            "dev" => Ok(Self::Dev),
+            _ => Err(format!("unknown instance {value:?}; known instances: stable, dev")),
+        }
+    }
+
+    /// The canonical marker and environment value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
+    }
+}
+
+/// Resolve explicit instance selection before environment and binary location.
+pub fn selected_instance(
+    cli: Option<&str>,
+    env: Option<&str>,
+    binary: &Path,
+    home: &Path,
+) -> Result<InstanceKind, String> {
+    if let Some(value) = cli {
+        return InstanceKind::parse(value);
+    }
+    if let Some(value) = env {
+        return InstanceKind::parse(value);
+    }
+    let binary = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    if binary.starts_with("/nix/store")
+        && binary.file_name().is_some_and(|name| name == "thegn")
+    {
+        return Ok(InstanceKind::Stable);
+    }
+    let file_name = binary
+        .file_name()
+        .ok_or_else(|| format!("cannot determine thegn instance for {}", binary.display()))?;
+    let mut stable_candidates = vec![
+        home.join(".nix-profile/bin").join(file_name),
+        PathBuf::from("/nix/var/nix/profiles/default/bin").join(file_name),
+    ];
+    for (kind, layout_key) in [
+        (InstanceKind::Dev, "dev_binary"),
+        (InstanceKind::Stable, "stable_binary"),
+    ] {
+        let Some(relative) = layout_path(layout_key) else {
+            continue;
+        };
+        let mut candidates = vec![home.join(relative).with_file_name(file_name)];
+        if kind == InstanceKind::Stable {
+            candidates.append(&mut stable_candidates);
+        }
+        if candidates.into_iter().any(|candidate| {
+            let expected = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            binary == expected
+        }) {
+            return Ok(kind);
+        }
+    }
+    Err(format!(
+        "cannot determine the thegn instance for {}; set THEGN_INSTANCE=stable or dev",
+        binary.display()
+    ))
+}
+
+/// Marker value shared by one instance's state, config, and app-home roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceMarker {
+    pub kind: InstanceKind,
+    pub root_id: String,
+}
+
+impl InstanceMarker {
+    /// Parse the on-disk `instance` marker (`stable <root-id>` or `dev <root-id>`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let mut fields = value.split_whitespace();
+        let kind = fields.next().ok_or_else(|| "empty instance marker".to_owned())?;
+        let root_id = fields.next().ok_or_else(|| "instance marker has no root id".to_owned())?;
+        if fields.next().is_some() || root_id.is_empty() {
+            return Err("malformed instance marker".to_owned());
+        }
+        let bytes = root_id.as_bytes();
+        if bytes.len() != 36
+            || ![8, 13, 18, 23].into_iter().all(|index| bytes[index] == b'-')
+            || bytes
+                .iter()
+                .enumerate()
+                .any(|(index, byte)| ![8, 13, 18, 23].contains(&index) && !byte.is_ascii_hexdigit())
+        {
+            return Err("malformed instance marker root id".to_owned());
+        }
+        Ok(Self {
+            kind: InstanceKind::parse(kind)?,
+            root_id: root_id.to_owned(),
+        })
+    }
+
+    /// Render a marker suitable for an `instance` file.
+    pub fn render(&self) -> String {
+        format!("{} {}\n", self.kind.as_str(), self.root_id)
+    }
+}
+
+/// Derive a stable UUID-shaped identity for a set of roots.
+pub fn root_id(kind: InstanceKind, roots: [&Path; 3]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(kind.as_str().as_bytes());
+    for root in roots {
+        digest.update([0]);
+        digest.update(root.as_os_str().as_encoded_bytes());
+    }
+    let bytes = digest.finalize();
+    let hex = bytes
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("");
+    let mut hex = hex;
+    hex.replace_range(12..13, "5");
+    let variant = match hex.as_bytes()[16] {
+        b'0'..=b'7' => '8',
+        b'8'..=b'b' => '9',
+        b'c'..=b'd' => 'a',
+        _ => 'b',
+    };
+    hex.replace_range(16..17, &variant.to_string());
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Check that all present markers and a control socket agree with the selection.
+/// Missing markers are accepted only for roots equal to the selected defaults.
+pub fn check_root_markers(
+    selected: InstanceKind,
+    roots: [&Path; 3],
+    defaults: [&Path; 3],
+    markers: [Option<&str>; 3],
+    socket_instance: Option<&str>,
+) -> Result<InstanceMarker, String> {
+    let labels = ["state", "config", "THEGN_DIR"];
+    let mut parsed: [Option<InstanceMarker>; 3] = [None, None, None];
+    let mut invalid = [false; 3];
+    for (index, value) in markers.into_iter().enumerate() {
+        if let Some(value) = value {
+            match InstanceMarker::parse(value) {
+                Ok(marker) => parsed[index] = Some(marker),
+                Err(_) => invalid[index] = true,
+            }
+        }
+    }
+    if invalid.iter().any(|is_invalid| *is_invalid) {
+        let summary = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let value = if invalid[index] {
+                    "invalid"
+                } else if let Some(marker) = parsed[index].as_ref() {
+                    return format!(
+                        "{label} root {} marker {}",
+                        roots[index].display(),
+                        marker.render().trim()
+                    );
+                } else {
+                    "missing"
+                };
+                format!("{label} root {} marker {value}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "instance roots disagree for selected {}: {summary}; repair malformed markers without copying unvalidated marker contents, then select the owning instance with --instance or THEGN_INSTANCE",
+            selected.as_str()
+        ));
+    }
+    let marker = parsed
+        .iter()
+        .flatten()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| InstanceMarker {
+            kind: selected,
+            root_id: format!("legacy-{}", selected.as_str()),
+        });
+    if parsed.iter().any(Option::is_none) && roots != defaults {
+        let summary = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let value = parsed[index]
+                    .as_ref()
+                    .map(|marker| marker.render().trim().to_owned())
+                    .unwrap_or_else(|| "missing".to_owned());
+                format!("{label} root {} marker {value}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "instance roots disagree: one or more roots have no instance marker; {summary}; legacy adoption requires all roots to match the selected {} layout; restore the matching roots or set THEGN_INSTANCE and use that instance's roots",
+            selected.as_str()
+        ));
+    }
+    for current in &parsed {
+        if let Some(current) = current
+            && current != &marker
+        {
+            let summary = labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    let value = parsed[index]
+                        .as_ref()
+                        .map(|marker| marker.render().trim().to_owned())
+                        .unwrap_or_else(|| "missing".to_owned());
+                    format!("{label} root {} marker {value}", roots[index].display())
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "instance roots disagree: {summary}; fix --instance/THEGN_INSTANCE and restore matching roots"
+            ));
+        }
+    }
+    if marker.kind != selected {
+        let summary = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let value = parsed[index]
+                    .as_ref()
+                    .map(|marker| marker.render().trim().to_owned())
+                    .unwrap_or_else(|| "missing".to_owned());
+                format!("{label} root {} marker {value}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "instance roots disagree: selected {}; {summary}; fix --instance/THEGN_INSTANCE or restore matching roots",
+            selected.as_str()
+        ));
+    }
+    if let Some(socket) = socket_instance
+        && socket != selected.as_str()
+    {
+        return Err(format!(
+            "THEGN_CONTROL_SOCKET belongs to the {socket} instance while selected instance is {}; clear or replace THEGN_CONTROL_SOCKET",
+            selected.as_str()
+        ));
+    }
+    Ok(marker)
+}
+
 const INSTALL_LAYOUT: &str = include_str!("../../../instance-layout.txt");
 
 /// Relative installation path shared with the update and dev launch scripts.
@@ -87,6 +358,7 @@ pub const INSTANCE_VARS: &[&str] = &[
     "THEGN_EVENT",
     "THEGN_NO_MIGRATE",
     "THEGN_BIN",
+    "THEGN_INSTANCE",
     "THEGN_DEVEL_BIN",
     "THEGN_SESSION_ID",
     "THEGN_PROFILE",
@@ -155,6 +427,7 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
     let mut set = vec![
         ("HOME", installed.home.as_os_str().to_owned()),
         ("THEGN_BIN", binary.as_os_str().to_owned()),
+        ("THEGN_INSTANCE", OsString::from(name)),
         ("PATH", path),
     ];
     if name == "stable" {
@@ -246,6 +519,124 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
         set,
         unset: INSTANCE_VARS.to_vec(),
     })
+}
+
+/// Default `branch_prefix` of the dev instance, so its branches never look like
+/// stable's `tg/` ones.
+pub const DEV_BRANCH_PREFIX: &str = "tgd/";
+
+/// Whether `state_home` belongs to the installed dev instance (its own state
+/// root, or a profile's below it).
+pub fn is_dev_state(home: &Path, state_home: &Path) -> bool {
+    layout_path("dev_root")
+        .is_some_and(|root| resolve(state_home).starts_with(resolve(&home.join(root))))
+}
+
+/// Apply the defaults that differ in the dev instance. `channel` is its
+/// `THEGN_CHANNEL`; call this on defaults, before any config layer.
+pub fn apply_channel_defaults(cfg: &mut crate::config::Config, channel: Option<&str>) {
+    if channel.and_then(crate::channel::Channel::parse) != Some(crate::channel::Channel::Dev) {
+        return;
+    }
+    cfg.branch_prefix = DEV_BRANCH_PREFIX.into();
+    cfg.sandbox
+        .git
+        .push_refs
+        .push(format!("refs/heads/{DEV_BRANCH_PREFIX}*"));
+}
+
+/// Apply channel defaults using the resolved instance route when no explicit
+/// channel override was captured.
+pub fn apply_resolved_channel_defaults(
+    cfg: &mut crate::config::Config,
+    home: &Path,
+    state_home: &Path,
+    channel: Option<&str>,
+) {
+    if channel.and_then(crate::channel::Channel::parse).is_some() {
+        apply_channel_defaults(cfg, channel);
+    } else if is_dev_state(home, state_home) {
+        apply_channel_defaults(cfg, Some("dev"));
+    }
+}
+
+/// [`apply_channel_defaults`] for a loader that deserializes a file straight
+/// into a config: only settings `body` leaves unset take the dev defaults.
+pub(crate) fn apply_channel_defaults_to_unset(
+    cfg: &mut crate::config::Config,
+    channel: Option<&str>,
+    body: &str,
+) {
+    if channel.and_then(crate::channel::Channel::parse) != Some(crate::channel::Channel::Dev) {
+        return;
+    }
+    let mut defaults = crate::config::Config::default();
+    apply_channel_defaults(&mut defaults, channel);
+    let table = body.parse::<toml::Table>().unwrap_or_default();
+    if !table.contains_key("branch_prefix") {
+        cfg.branch_prefix = defaults.branch_prefix;
+    }
+    let push_refs = table
+        .get("sandbox")
+        .and_then(|sandbox| sandbox.get("git")?.get("push_refs"));
+    if push_refs.is_none() {
+        cfg.sandbox.git.push_refs = defaults.sandbox.git.push_refs;
+    }
+}
+
+/// `apply_channel_defaults_to_unset` using the resolved installed-instance
+/// route as the fallback when `THEGN_CHANNEL` is absent or invalid.
+pub(crate) fn apply_resolved_channel_defaults_to_unset(
+    cfg: &mut crate::config::Config,
+    home: &Path,
+    state_home: &Path,
+    channel: Option<&str>,
+    body: &str,
+) {
+    if channel.and_then(crate::channel::Channel::parse).is_some() {
+        apply_channel_defaults_to_unset(cfg, channel, body);
+    } else if is_dev_state(home, state_home) {
+        apply_channel_defaults_to_unset(cfg, Some("dev"), body);
+    }
+}
+
+/// Refuse a `worktrees_dir` that is the other installed instance's store.
+///
+/// The dev instance compares with the store named by `stable_config` (the text
+/// of stable's `config.toml`, when it could be read), else stable's default.
+/// Any other instance compares with dev's default store only: a dev config
+/// that wrongly points at stable's store must stop dev, never stable.
+pub fn refuse_shared_store(
+    home: &Path,
+    state_home: &Path,
+    worktrees_dir: &str,
+    stable_config: Option<&str>,
+) -> Result<(), String> {
+    let (own, other, other_store) = if is_dev_state(home, state_home) {
+        let configured = stable_config
+            .and_then(|body| body.parse::<toml::Table>().ok())
+            .and_then(|table| table.get("worktrees_dir")?.as_str().map(str::to_owned))
+            .map(|dir| crate::util::expand_tilde_path_in(&dir, home));
+        let store = configured.unwrap_or_else(|| home.join(".thegn").join("worktrees"));
+        ("dev", "stable", store)
+    } else {
+        let Some(dev_home) = layout_path("dev_home") else {
+            return Ok(());
+        };
+        ("stable", "dev", home.join(dev_home).join("worktrees"))
+    };
+    if resolve(Path::new(worktrees_dir)) != resolve(&other_store) {
+        return Ok(());
+    }
+    Err(format!(
+        "worktrees_dir is the {other} instance's worktree store ({}); the {own} instance needs \
+         its own: remove `worktrees_dir` from its config to use the default (THEGN_DIR/worktrees)",
+        other_store.display()
+    ))
+}
+
+fn resolve(path: &Path) -> PathBuf {
+    crate::sandbox_runtime_escape::canonical_or_normalized(path)
 }
 
 /// Variable naming the instance a pane, agent or hook belongs to.
@@ -705,6 +1096,159 @@ mod tests {
     }
 
     #[test]
+    fn selection_prefers_cli_then_environment_then_managed_binary() {
+        let home = fixture_path("/home/example");
+        let dev_binary = home.join(".thegn-devel/bin/thegn");
+        assert_eq!(
+            selected_instance(Some("stable"), Some("dev"), &dev_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        assert_eq!(
+            selected_instance(None, Some("stable"), &dev_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        assert_eq!(
+            selected_instance(None, None, &dev_binary, &home).unwrap(),
+            InstanceKind::Dev
+        );
+        let stable_binary = home.join(".local/lib/thegn/thegn");
+        assert_eq!(
+            selected_instance(None, None, &stable_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        let home_manager_binary = home.join(".nix-profile/bin/thegn");
+        assert_eq!(
+            selected_instance(None, None, &home_manager_binary, &home).unwrap(),
+            InstanceKind::Stable
+        );
+        if !cfg!(windows) {
+            let nix_run_binary = fixture_path("/nix/store/example-thegn/bin/thegn");
+            assert_eq!(
+                selected_instance(None, None, &nix_run_binary, &home).unwrap(),
+                InstanceKind::Stable
+            );
+        }
+    }
+
+    #[test]
+    fn root_markers_accept_matching_roots_and_reject_each_mismatch_pair() {
+        let roots = [
+            fixture_path("/roots/state"),
+            fixture_path("/roots/config"),
+            fixture_path("/roots/home"),
+        ];
+        let defaults = roots.clone();
+        let stable = "stable 00000000-0000-5000-8000-000000000001";
+        let dev = "dev 00000000-0000-5000-8000-000000000002";
+        assert!(check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&defaults[0], &defaults[1], &defaults[2]],
+            [Some(stable), Some(stable), Some(stable)],
+            None,
+        )
+        .is_ok());
+        for pair in [[0, 1], [0, 2], [1, 2]] {
+            let mut markers = [Some(stable), Some(stable), Some(stable)];
+            markers[pair[0]] = Some(dev);
+            let error = check_root_markers(
+                InstanceKind::Stable,
+                [&roots[0], &roots[1], &roots[2]],
+                [&defaults[0], &defaults[1], &defaults[2]],
+                markers,
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("roots disagree"), "{error}");
+        }
+    }
+
+    #[test]
+    fn marker_parser_requires_a_uuid_and_legacy_adoption_requires_all_defaults() {
+        assert!(InstanceMarker::parse("stable -").is_err());
+        assert!(InstanceMarker::parse("stable 00000000000050008000000000000001").is_err());
+        let roots = [
+            fixture_path("/defaults/state"),
+            fixture_path("/defaults/config"),
+            fixture_path("/defaults/home"),
+        ];
+        let stable = "stable 00000000-0000-5000-8000-000000000001";
+        let marker = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [None, None, None],
+            None,
+        )
+        .unwrap();
+        assert_eq!(marker.kind, InstanceKind::Stable);
+        assert_eq!(marker.root_id, "legacy-stable");
+        let wrong_kind = check_root_markers(
+            InstanceKind::Dev,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [Some(stable), Some(stable), Some(stable)],
+            None,
+        )
+        .unwrap_err();
+        assert!(wrong_kind.contains("selected dev"), "{wrong_kind}");
+        assert!(check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [Some(stable), None, Some(stable)],
+            None,
+        )
+        .is_ok());
+        let custom = fixture_path("/custom/config");
+        let error = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &custom, &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [Some(stable), None, Some(stable)],
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("legacy adoption requires all roots"), "{error}");
+    }
+
+    #[test]
+    fn unmarked_custom_root_is_refused_and_control_instance_must_match() {
+        let roots = [
+            fixture_path("/roots/state"),
+            fixture_path("/roots/config"),
+            fixture_path("/roots/home"),
+        ];
+        let different_defaults = [
+            fixture_path("/defaults/state"),
+            fixture_path("/defaults/config"),
+            fixture_path("/defaults/home"),
+        ];
+        let error = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [
+                &different_defaults[0],
+                &different_defaults[1],
+                &different_defaults[2],
+            ],
+            [None, None, None],
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("no instance marker"), "{error}");
+        let error = check_root_markers(
+            InstanceKind::Stable,
+            [&roots[0], &roots[1], &roots[2]],
+            [&roots[0], &roots[1], &roots[2]],
+            [None, None, None],
+            Some("dev"),
+        )
+        .unwrap_err();
+        assert!(error.contains("THEGN_CONTROL_SOCKET"), "{error}");
+    }
+
+    #[test]
     fn release_identity_requires_approved_stamp_and_no_test_helpers() {
         assert!(!release_stamped(false, false), "unstamped optimized build");
         assert!(release_stamped(true, false), "authorized release build");
@@ -830,5 +1374,79 @@ mod tests {
         assert!(error.contains("not an absolute path"), "{error}");
         installed.dev_binary = PathBuf::from("\\tools\\dev\\thegn.exe");
         assert!(resolve_instance("dev", &installed).is_err());
+    }
+
+    #[test]
+    fn dev_refuses_stables_worktree_store_however_it_is_spelled() {
+        let temp = crate::testenv::symlinked_tempdir();
+        let home = temp.path();
+        let dev = home.join(".thegn-devel/state");
+        let check = |state: &Path, dir: &Path, stable: Option<&str>| {
+            refuse_shared_store(home, state, &dir.to_string_lossy(), stable)
+        };
+        let own = home.join(".thegn-devel/home/worktrees");
+        let stable_default = home.join(".thegn/worktrees");
+        let custom = "worktrees_dir = \"~/shared/worktrees\"";
+
+        assert_eq!(check(&dev, &own, Some(custom)), Ok(()));
+        let error = check(&dev, &home.join("shared/worktrees"), Some(custom)).unwrap_err();
+        assert!(
+            error.contains("stable instance's worktree store"),
+            "{error}"
+        );
+        // No stable config, or one that does not set or cannot parse the key.
+        for stable in [None, Some("picker = \"auto\""), Some("= broken")] {
+            assert!(check(&dev, &stable_default, stable).is_err());
+        }
+        assert_eq!(check(&dev, &stable_default, Some(custom)), Ok(()));
+        std::fs::create_dir_all(home.join("shared")).unwrap();
+        assert!(check(
+            &dev,
+            &temp.real_path().join("shared/worktrees"),
+            Some(custom)
+        )
+        .is_err());
+
+        // Stable is refused dev's store, but never because dev points at its.
+        let stable = home.join(".local/state");
+        assert!(check(&stable, &own, None).is_err());
+        assert_eq!(check(&stable, &stable_default, None), Ok(()));
+    }
+
+    #[test]
+    fn dev_defaults_use_their_own_branch_prefix() {
+        let mut stable = crate::config::Config::default();
+        apply_channel_defaults(&mut stable, Some("stable"));
+        assert_eq!(stable.branch_prefix, "tg/");
+        let mut dev = crate::config::Config::default();
+        apply_channel_defaults(&mut dev, Some("dev"));
+        assert_eq!(dev.branch_prefix, "tgd/");
+        let pushable = &dev.sandbox.git.push_refs;
+        assert!(pushable.contains(&"refs/heads/tgd/*".to_owned()));
+
+        let mut configured: crate::config::Config =
+            toml::from_str("branch_prefix = \"mine/\"").unwrap();
+        apply_channel_defaults_to_unset(&mut configured, Some("dev"), "branch_prefix = \"mine/\"");
+        assert_eq!(configured.branch_prefix, "mine/");
+        assert_eq!(&configured.sandbox.git.push_refs, pushable);
+    }
+
+    #[test]
+    fn resolved_dev_route_defaults_without_channel_but_explicit_channel_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let state = home
+            .join(layout_path("dev_root").unwrap())
+            .join("state");
+        let mut dev = crate::config::Config::default();
+        apply_resolved_channel_defaults(&mut dev, home, &state, None);
+        assert_eq!(dev.branch_prefix, DEV_BRANCH_PREFIX);
+        let mut recovered = crate::config::Config::default();
+        apply_resolved_channel_defaults_to_unset(&mut recovered, home, &state, None, "");
+        assert_eq!(recovered.branch_prefix, DEV_BRANCH_PREFIX);
+
+        let mut stable_override = crate::config::Config::default();
+        apply_resolved_channel_defaults(&mut stable_override, home, &state, Some("stable"));
+        assert_eq!(stable_override.branch_prefix, "tg/");
     }
 }

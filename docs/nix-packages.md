@@ -4,16 +4,16 @@ The flake exposes stable packages for ordinary use and a dev-channel package
 for experimental provider and remote features. The bridge posture below is the
 one currently built by each attribute.
 
-| Attribute              | What it is                                                                                | Provider bridge                                            |
-| ---------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `.#default`            | Stable host package and default profile install.                                          | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none. |
-| `.#thegn`              | Alias of the default stable package.                                                      | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none. |
-| `.#thegn-nobridge`     | Stable host package without the adjacent bridge; used by the routine Nix build check.     | no bridge                                                  |
-| `.#batteries`          | Stable host with the pinned terminal and font setup.                                      | no bridge                                                  |
-| `.#dev`                | Experimental dev-channel host, installed as `thegn-dev`.                                 | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
-| `.#thegn-dev`          | Alias of the dev-channel host package.                                                    | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
-| `.#thegn-musl`         | Static musl bridge binary for provider microVMs.                                          | the bridge itself                                          |
-| `.#thegn-server-image` | Versioned Linux OCI archive; on Apple silicon macOS it uses a remote Linux builder.        | Bundles `thegn-musl` as `/bin/thegn-musl`                  |
+| Attribute              | What it is                                                                            | Provider bridge                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `.#default`            | Stable host package and default profile install.                                      | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none.                     |
+| `.#thegn`              | Alias of the default stable package.                                                  | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none.                     |
+| `.#thegn-nobridge`     | Stable host package without the adjacent bridge; used by the routine Nix build check. | no bridge                                                                      |
+| `.#batteries`          | Stable host with the pinned terminal and font setup.                                  | no bridge                                                                      |
+| `.#dev`                | Experimental dev-channel host, installed as `thegn-dev`.                              | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.                        |
+| `.#thegn-dev`          | Alias of the dev-channel host package.                                                | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.                        |
+| `.#thegn-musl`         | Static musl bridge binary for provider microVMs.                                      | the bridge itself                                                              |
+| `.#thegn-server-image` | Versioned Linux OCI archive; on Apple silicon macOS it uses a remote Linux builder.   | Bundles `thegn-musl` as `/bin/thegn-musl`; mosh-server, terminfo, UTF-8 locale |
 
 ## Server image release artifact
 
@@ -30,6 +30,10 @@ Omit `--dry-run` to push. The publisher verifies the archive digest and release
 identity from the artifact manifest before it tags the image. On macOS, the
 configured Linux builder produces the same transferable archive, which native
 Podman can load.
+
+To run the published image on AWS (EC2, an EBS volume at `/data`, no public
+ingress, the seal key from KMS or Secrets Manager), follow
+[packaging/aws-host/README.md](../packaging/aws-host/README.md).
 
 ## Server operating contract
 
@@ -58,7 +62,7 @@ The server image and its per-host recipes share one contract:
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.
 - Run the server under a restart-always supervisor: Fly `[[restart]] policy =
-  "always"`, systemd `Restart=always`, or the host's equivalent. The supervisor
+"always"`, systemd `Restart=always`, or the host's equivalent. The supervisor
   must forward SIGTERM and treat a non-zero server exit as a failed unit or
   machine.
 - `[serve] health_bind` is optional. When set, it is a second, unauthenticated

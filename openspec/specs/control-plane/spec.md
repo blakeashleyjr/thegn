@@ -429,6 +429,13 @@ and unavailable pairing data SHALL remain unknown and make the overall posture
 incomplete unless a known finding already determines the result. An absent
 state database SHALL report an empty pairing set.
 
+#### Scenario: Pairing redeem flood is admission-limited
+
+- **WHEN** unauthenticated `POST /v1/pair` requests exceed 10 per second
+  (burst 20) or 2 concurrent redeems on one listener state
+- **THEN** the excess requests get `429 rate_limited` with `Retry-After` and
+  do not read the control store
+
 #### Scenario: Headless Sprites credentials are implicit
 
 - **WHEN** doctor inspects a Sprites provider env whose `model_credentials` was
@@ -812,6 +819,33 @@ query fields with JSON `null` SHALL be omitted where the route treats them as
 absent; unsupported fields on strict query routes SHALL be retained for handler
 validation, including when their value is null. Other `POST` parameters SHALL
 remain in the JSON body.
+Query parameter names SHALL be percent-encoded as values are.
+An empty, `.` or `..` path value SHALL be rejected.
+The daemon's clients SHALL share one implementation of these rules.
+
+### Requirement: The client library covers every routed capability
+
+One route table SHALL list each routed capability with its method, path, path
+parameters, request type and reply type.
+`API_CALLS`, `ROUTE_TYPES` and the typed `thegn-client` builders SHALL be
+generated from that table.
+The client library SHALL offer a typed builder for every routed row, including a
+typed stream entry point for each streaming route, and a generic call by
+capability id that follows the routing rules above.
+A generic call to a streaming route SHALL be refused.
+A builder whose request and reply DTOs are in the shared wire-type crate SHALL
+name them in its signature.
+The rows that are still untyped SHALL be pinned and may only shrink.
+
+#### Scenario: A routed row without a typed builder fails
+
+- **WHEN** the set of typed builders differs from the set of routed capabilities
+- **THEN** a test fails naming the difference
+
+#### Scenario: A builder's types differ from the route table
+
+- **WHEN** a row names a wire type and its builder does not use it
+- **THEN** a test fails unless the row is in the pinned untyped list
 
 ### Requirement: Security-relevant OpenSpec fields need a daemon honoured echo
 
@@ -830,6 +864,12 @@ established.
 - **THEN** the client kills the new session and returns `daemon-skew` naming
   `secret_env_file_path`
 
+#### Scenario: A client library open against an older daemon
+
+- **WHEN** a typed or generic `thegn-client` `sessions.open` sends a
+  security-relevant field and the reply does not list it in `honoured`
+- **THEN** the client kills the new session and returns its daemon-skew error
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
@@ -841,6 +881,22 @@ The number of inline shapes in `ROUTE_TYPES` SHALL be pinned and may only shrink
 
 - **WHEN** a control wire type changes shape without the snapshot being regenerated
 - **THEN** the snapshot test fails naming the drift
+
+#### Scenario: Lead and worker capabilities publish typed schemas
+
+- **WHEN** an orchestrator reads the control schema for Lead, approval,
+  automation or worker capabilities
+- **THEN** each request and reply refers to a registered wire DTO, and each
+  request accepted by the Lead skill can be constructed from that schema
+
+#### Scenario: Empty control requests reject undeclared fields
+
+- **WHEN** a client calls `producers.status`, `automations.pause` or
+  `automations.resume`
+- **THEN** the request body is the published empty request DTO and unknown
+  fields are rejected
+- **AND** malformed Lead request bodies are authorized before the HTTP adapter
+  returns its body error
 
 ### Requirement: The gRPC transport is retired
 
@@ -1103,6 +1159,56 @@ be free when no tracing subscriber is installed.
 - **AND** a relative worktree path still splits at the first `@`, so an agent
   name containing `@` followed by a relative path is ambiguous and the worktree
   is taken from the first `@`
+
+### Requirement: Lead control calls are kept in a local log
+
+The daemon SHALL store one row in the local `lead_events` table for every
+audited HTTP control call a Lead-confined caller makes, and for every call it
+refuses such a caller: the time, the pairing id and label, the capability id,
+the bounded resource, the final outcome, the refusal or failure text returned
+to the caller, and redacted arguments when the call arrived on the Lead's
+listener. A call admitted by the transport and then refused or failed by the
+daemon SHALL be stored once, with the later outcome. A keyed call refused before
+its handler runs SHALL be stored with an empty resource, never one derived from
+the request path. Successful reads and idempotent replays SHALL NOT be stored.
+Calls are stored only once the Lead's listener has started. Storing MUST NOT
+block or fail the call. The table SHALL keep the newest 10,000 rows.
+
+Stored arguments MUST NOT contain prompts, messages, comment bodies,
+environment values, terminal input or unrecognized strings; these become a
+digest, a count or a size. `thegn lead log` SHALL print the rows, and the Lead
+footer's last action SHALL describe the newest one in plain words without a
+capability id, refusal text or arguments.
+
+#### Scenario: A worker spawn is logged and described
+
+- **WHEN** a Lead calls `workers.spawn` for worktree `/w/repo/x` and it succeeds
+- **THEN** one row is stored with capability `workers.spawn` and outcome `ok`
+- **AND** the Lead footer's last action reads "opened worker x"
+
+#### Scenario: A refusal keeps its text
+
+- **WHEN** a Lead calls `sessions.open` with a raw `argv`
+- **THEN** one row is stored with outcome `lead_confined` and the
+  `lead-confined:` text the Lead received
+
+#### Scenario: A keyed retry adds no row
+
+- **WHEN** a Lead sends the same `sessions.open` twice with one
+  `Idempotency-Key` and the second is answered from the stored reply
+- **THEN** only the first call has a row, and the footer's last action names
+  its worktree
+
+#### Scenario: Arguments are redacted
+
+- **WHEN** a Lead's call carries a prompt and environment variables
+- **THEN** the stored arguments hold a digest of the prompt and the number of
+  variables, and neither the prompt text nor any variable name or value
+
+#### Scenario: Other callers are not logged
+
+- **WHEN** a caller that is not Lead-confined opens a session
+- **THEN** no `lead_events` row is stored
 
 ### Requirement: Sessions record server-side as asciicast
 

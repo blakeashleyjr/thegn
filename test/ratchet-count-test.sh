@@ -45,6 +45,7 @@ run_isolated() {
 }
 check() { run_isolated bash test/ratchet.sh --count pc "$pat" src >"$tmp/out" 2>&1; }
 update() { run_isolated env RATCHET_UPDATE=1 bash test/ratchet.sh --count pc "$pat" src >"$tmp/out" 2>&1; }
+check_list() { run_isolated bash test/ratchet.sh lt 'bad\(' src >"$tmp/out" 2>&1; }
 expect() {
   local want="$1" what="$2"
   shift 2
@@ -83,6 +84,20 @@ expect pass "the seeded list is clean" check
 grep -qx 'src/a.rs 5' test/pc-ratchet.txt || {
   echo "ratchet-count-test: FAIL: seed should pin src/a.rs at 5 (test items excluded; qualified types counted and CAPTURE_LEN excluded)" >&2
   cat test/pc-ratchet.txt >&2
+  fails=1
+}
+
+printf 'src/a.rs 5\nsrc/a.rs 5\n' >test/pc-ratchet.txt
+expect fail "duplicate count entry fails" check
+grep -q 'duplicate entry src/a.rs' "$tmp/out" || {
+  echo "ratchet-count-test: FAIL: count duplicate should be the reported failure" >&2
+  fails=1
+}
+printf 'src/a.rs 5\n' >test/pc-ratchet.txt
+printf 'src/a.rs\nsrc/a.rs\n' >test/lt-ratchet.txt
+expect fail "duplicate list entry fails" check_list
+grep -q 'duplicate entry src/a.rs' "$tmp/out" || {
+  echo "ratchet-count-test: FAIL: list duplicate should be the reported failure" >&2
   fails=1
 }
 
