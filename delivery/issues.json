@@ -2870,6 +2870,13 @@
       ]
     },
     {
+      "issue": "THE-4321",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-inbox"
+      ]
+    },
+    {
       "issue": "THE-4424",
       "project": "Host Lifecycle & Reliability",
       "changes": [
@@ -2888,13 +2895,6 @@
       "project": "Client API & Remote Access",
       "changes": [
         "device-policy-workspaces"
-      ]
-    },
-    {
-      "issue": "THE-4321",
-      "project": "Client API & Remote Access",
-      "changes": [
-        "device-inbox"
       ]
     }
   ]

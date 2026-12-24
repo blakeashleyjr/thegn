@@ -268,6 +268,9 @@ impl ControlApi for FakeApi {
             if req["unread"] == true {
                 rows.retain(|row| row["read"] == false);
             }
+            if let Some(worktree) = req["worktree"].as_str() {
+                rows.retain(|row| row["worktree_path"] == worktree);
+            }
             if let Some(limit) = req["limit"].as_u64() {
                 rows.truncate(usize::try_from(limit).unwrap());
             }
@@ -10851,6 +10854,53 @@ async fn device_mark_read_refuses_ids_outside_its_worktrees() {
             "ok"
         ]
     );
+}
+
+/// A row the device can list stays markable however many newer rows sit above
+/// it, whether those are read history or belong to another worktree.
+#[tokio::test]
+async fn device_can_mark_old_rows_below_a_deep_inbox() {
+    let r = rig(false);
+    let phone = inbox_phone(&r);
+    let row = |id: i64, worktree: &str, read: bool| {
+        serde_json::json!({
+            "id": id, "kind": "agent_done", "issue_id": "ref", "message": "m",
+            "created_at_ms": id, "read": read, "worktree_path": worktree,
+        })
+    };
+    let limit = i64::try_from(thegn_core::notification_query::MAX_LIMIT).unwrap();
+    for (newer_worktree, newer_read, request) in [
+        ("/work", true, serde_json::json!({ "unread": true })),
+        ("/other", true, serde_json::json!({ "unread": true })),
+        ("/other", false, serde_json::json!({ "worktree": "/work" })),
+    ] {
+        let mut rows: Vec<serde_json::Value> = (0..limit)
+            .map(|n| row(2 * limit - n, newer_worktree, newer_read))
+            .collect();
+        rows.push(row(1, "/work", false));
+        *r.api.notifications.lock().unwrap() = Some(rows);
+        r.api.calls.lock().unwrap().clear();
+
+        let (status, body) =
+            device_post_json(&r, "/v1/notifications/list", &phone, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{request}: {body}");
+        let listed = body["notifications"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{request}");
+        assert_eq!(listed[0]["id"], 1, "{request}");
+
+        for (path, mark) in [
+            ("/v1/notify/read", serde_json::json!({ "id": 1 })),
+            ("/v1/notify/read-all", serde_json::json!({})),
+        ] {
+            let (status, body) = device_post_json(&r, path, &phone, mark).await;
+            assert_eq!(status, StatusCode::OK, "{path} after {request}: {body}");
+        }
+        assert_eq!(
+            r.api.calls(),
+            ["notify_mark_read:1", "notify_mark_read:1"],
+            "{request}"
+        );
+    }
 }
 
 #[tokio::test]

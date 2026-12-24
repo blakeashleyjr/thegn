@@ -25,13 +25,21 @@ newest 500 rows that match the request's other filters.
 ### Requirement: Devices mark read only within their allowlist
 
 For a device caller, `notify.mark_read` SHALL be refused with 403 and audited
-as `device_policy` unless the id names a row of an allowed worktree among the
-newest 500 notifications. An unknown id SHALL receive the same refusal as a
-disallowed one. `notify.mark_all_read` SHALL mark only unread rows of allowed
-worktrees among the newest 500 unread notifications, narrowed to `worktree`
-when given, and SHALL be refused with 403 when `worktree` is not allowed.
-Neither call SHALL retire an approval request. Non-device callers SHALL be
-unaffected.
+as `device_policy` unless the id names a row of an allowed worktree that is
+among that worktree's newest 500 rows or its newest 500 unread rows. Rows of
+other worktrees SHALL NOT count towards either window. An unknown id SHALL
+receive the same refusal as a disallowed one. `notify.mark_all_read` SHALL mark
+only unread rows of allowed worktrees, the newest 500 unread rows of each,
+narrowed to `worktree` when given, and SHALL be refused with 403 when `worktree`
+is not allowed. Neither call SHALL retire an approval request, and a device's
+`notify.mark_all_read` SHALL NOT clear session attention. Non-device callers
+SHALL be unaffected.
+
+#### Scenario: An old unread row stays markable
+
+- **WHEN** a device lists an unread row of its worktree with 500 or more newer
+  rows above it, read or from other worktrees, and marks it read
+- **THEN** the request succeeds and the row is marked read
 
 #### Scenario: Marking a foreign id is refused
 

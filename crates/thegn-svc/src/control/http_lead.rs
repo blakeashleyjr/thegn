@@ -412,11 +412,29 @@ fn is_approval_request_row(row: &Value) -> bool {
             .is_some_and(|source| thegn_core::approval_request::parse_source_ref(source).is_some())
 }
 
-/// The ids a device with `policy` may mark read. Only the newest `MAX_LIMIT`
-/// rows of the whole inbox are considered, so an older row fails closed.
-pub(super) async fn device_markable_ids(
+/// The `worktree` filter values that cover a policy's worktrees. That filter is
+/// an exact match while `allows_worktree` ignores a trailing slash, so each
+/// worktree is looked up with and without one.
+fn device_worktree_filters(
+    policy: &thegn_core::device_policy::DevicePolicy,
+) -> std::collections::BTreeSet<String> {
+    policy
+        .worktrees
+        .iter()
+        .flat_map(|worktree| {
+            let path = worktree.trim_end_matches('/');
+            [path.to_owned(), format!("{path}/")]
+        })
+        .collect()
+}
+
+/// The ids tagged `worktree` that a device with `policy` may mark read, from
+/// the newest `MAX_LIMIT` rows (or unread rows) with that tag. Rows of other
+/// worktrees never use up the window.
+async fn device_markable_ids(
     state: &ControlState,
     policy: &thegn_core::device_policy::DevicePolicy,
+    worktree: &str,
     unread_only: bool,
 ) -> ControlResult<Vec<i64>> {
     let reply = state
@@ -424,12 +442,46 @@ pub(super) async fn device_markable_ids(
         .notifications_list(serde_json::json!({
             "limit": thegn_core::notification_query::MAX_LIMIT,
             "unread": unread_only,
+            "worktree": worktree,
         }))
         .await?;
     Ok(device_notification_rows(policy, &reply)
         .filter(|row| !is_approval_request_row(row))
         .filter_map(|row| row.get("id").and_then(Value::as_i64))
         .collect())
+}
+
+/// The unread ids a device's mark-all-read clears: the newest `MAX_LIMIT` of
+/// each worktree filter.
+pub(super) async fn device_unread_ids(
+    state: &ControlState,
+    policy: &thegn_core::device_policy::DevicePolicy,
+) -> ControlResult<Vec<i64>> {
+    let mut ids = Vec::new();
+    for worktree in device_worktree_filters(policy) {
+        ids.extend(device_markable_ids(state, policy, &worktree, true).await?);
+    }
+    Ok(ids)
+}
+
+/// Whether a device with `policy` may mark `id` read. Unread rows are searched
+/// apart from the full history, so read rows cannot hide an old unread one. A
+/// row below both windows of its worktree fails closed.
+pub(super) async fn device_may_mark(
+    state: &ControlState,
+    policy: &thegn_core::device_policy::DevicePolicy,
+    id: i64,
+) -> ControlResult<bool> {
+    let worktrees = device_worktree_filters(policy);
+    for unread_only in [true, false] {
+        for worktree in &worktrees {
+            let ids = device_markable_ids(state, policy, worktree, unread_only).await?;
+            if ids.contains(&id) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `mcp_proxy.profile_env` (THE-2222). Read scope; a Lead-confined caller

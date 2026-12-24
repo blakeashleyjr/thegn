@@ -3800,11 +3800,15 @@ pub(super) async fn notify_mark_read(
         Err(r) => return r,
     };
     if let Some(device) = &ctx.device {
-        let ids = match super::http_lead::device_markable_ids(&state, &device.policy, false).await {
-            Ok(ids) => ids,
-            Err(e) => return e.into_response(),
-        };
-        if !ids.contains(&body.0.id) {
+        let allowed =
+            match super::http_lead::device_may_mark(&state, &device.policy, body.0.id).await {
+                Ok(allowed) => allowed,
+                Err(e) => {
+                    audit(&ctx, verb, audit_resource(&target), AuditOutcome::Error);
+                    return e.into_response();
+                }
+            };
+        if !allowed {
             return device_refusal(
                 &ctx,
                 verb,
@@ -3848,7 +3852,7 @@ pub(super) async fn notify_mark_all_read(
             fence.worktrees = vec![worktree.clone()];
         }
         audit(&ctx, verb, audit_resource(&target), AuditOutcome::Ok);
-        let ids = match super::http_lead::device_markable_ids(&state, &fence, true).await {
+        let ids = match super::http_lead::device_unread_ids(&state, &fence).await {
             Ok(ids) => ids,
             Err(e) => return e.into_response(),
         };

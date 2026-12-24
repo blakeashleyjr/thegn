@@ -167,8 +167,13 @@ The app sees only notifications tagged with a worktree in the pairing
 allowlist, and its unread count covers only those. Untagged notifications are
 hidden. Marking a notification outside the allowlist is refused, and marking
 all read leaves every other notification unread. Pending approval requests
-are not cleared this way; answer them instead. The app reaches only
-notifications among the newest 500 in the whole inbox.
+are not cleared this way; answer them instead. Marking all read from the app
+does not lower raised hands, unlike the same action on the host.
+
+A list covers the newest 500 notifications that match its filters, counted
+before the allowlist is applied. The app can mark a notification read when it
+is among the newest 500 of its own worktree, or among that worktree's newest
+500 unread. Marking all read clears the newest 500 unread of each worktree.
 
 ## A terminal on your phone (mosh)
 
