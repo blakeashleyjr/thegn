@@ -149,7 +149,9 @@ not give an in-environment agent an authenticated control endpoint. The host rem
 the orchestrator; use host-side `thegn agent run`, pipeline dispatch, or the
 other host controls to start and track remote work. A user-owned MCP entry is
 left untouched. Re-provisioning or restoring a snapshot preserves user-owned
-settings and skills. See [[environments]].
+settings and skills. If a call to the sandbox drops while these files are
+written, thegn retries it a few times, then warns and continues; a sandbox that
+stops answering ends this step early. See [[environments]].
 
 ## Ordered backends
 
