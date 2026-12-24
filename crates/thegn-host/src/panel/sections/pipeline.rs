@@ -242,7 +242,16 @@ fn composed_sections(ctx: &SectionCtx) -> Vec<PanelRow> {
             hue(Hue::Blue),
             label,
         )])));
-        let mut rows = super::content(section, &scoped);
+        // Task runs carry no lane identity, so the scoped body says so rather
+        // than listing repository-wide tasks. Standalone Jobs ignores the lane.
+        let mut rows = if section == Section::Jobs && scoped.pipeline_lane.is_some() {
+            vec![PanelRow::plain(Line::segs(vec![seg(
+                g2(),
+                "no task run is linked to this lane",
+            )]))]
+        } else {
+            super::content(section, &scoped)
+        };
         for row in &mut rows {
             row.hit = None;
         }
@@ -307,10 +316,6 @@ fn lane_rows<'a>(
             })
         })
         .collect()
-}
-
-pub(super) fn selected_worktree_paths(ctx: &SectionCtx) -> Option<HashSet<String>> {
-    lane_worktree_paths(ctx.model, ctx.pipeline_lane.as_deref())
 }
 
 /// The path identities of the worktrees in the lane keyed `key`, or `None`
@@ -394,5 +399,43 @@ mod tests {
             full.len() >= 4,
             "full view includes row, artifact and verdict detail"
         );
+    }
+
+    /// The lane message belongs to the composed body: tasks carry no lane
+    /// identity, and the standalone Jobs section ignores the scope.
+    #[test]
+    fn composed_tasks_body_states_no_lane_link() {
+        let mut model = FrameModel::default();
+        model.dispatches.rows = vec![dispatch(
+            1,
+            "THE-694",
+            "worktrees/THE-694",
+            AgentDispatchStatus::Running,
+        )];
+        model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
+        model.panel.task_specs = vec![thegn_core::config::Task {
+            name: "deploy-everything".into(),
+            command: "true".into(),
+            args: vec![],
+            cwd: None,
+            env: Default::default(),
+            kind: thegn_core::config::TaskKind::Build,
+            matcher: None,
+            scope: None,
+        }];
+        let ui = PanelUi {
+            width: PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            pipeline_lane: Some("THE-694".into()),
+            cols: 80,
+            rows: 30,
+        });
+        let rendered = format!("{rows:?}");
+        assert!(rendered.contains("no task run is linked to this lane"));
+        assert!(!rendered.contains("deploy-everything"));
     }
 }
