@@ -1969,14 +1969,11 @@ pub(crate) fn features() -> Vec<String> {
         thegn_core::view::FEATURE_PIPELINE_V1.to_owned(),
         thegn_core::view::FEATURE_SHARES_V1.to_owned(),
         thegn_core::view::FEATURE_PLUGINS_V1.to_owned(),
-        FEATURE_OBSERVER_READONLY.to_owned(),
-        "input-ack.v1".to_owned(),
-        "idempotency.v1".to_owned(),
+        thegn_core::features::FEATURE_OBSERVER_READONLY.to_owned(),
+        thegn_core::features::FEATURE_INPUT_ACK_V1.to_owned(),
+        thegn_core::features::FEATURE_IDEMPOTENCY_V1.to_owned(),
     ]
 }
-
-/// `Hello.features` entry: observer attaches are read-only.
-const FEATURE_OBSERVER_READONLY: &str = "observer-readonly";
 
 // --- the daemon's builder ------------------------------------------------------------------
 

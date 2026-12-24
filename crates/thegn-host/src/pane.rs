@@ -1650,6 +1650,10 @@ impl PtyPane {
         self.emulator.as_ref()
     }
 
+    pub fn emulator_mut(&mut self) -> &mut dyn PaneEmulator {
+        self.emulator.as_mut()
+    }
+
     /// The last `n` lines of this pane's plain-text history, newline-joined
     /// (ANSI already stripped by the history ring). Empty when `n` is 0 or the
     /// pane has produced no output. Captured at persist time for the session

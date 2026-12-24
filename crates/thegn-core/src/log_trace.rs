@@ -147,7 +147,9 @@ fn audit_to_dir(dir: &Path, event: &str) {
 }
 
 /// Initialize tracing. Fails silently if called twice (e.g., e2e tests).
-/// daemon (whose stdout/stderr are nulled) skips the pointless stderr layer.
+/// The plain daemon (whose stdout/stderr are nulled) skips the pointless stderr
+/// layer; `thegn serve` runs the same daemon in the foreground and gets one when
+/// its stderr is not a terminal.
 pub enum Role {
     Cli,
     Watch {
@@ -160,6 +162,11 @@ pub enum Role {
     /// the daemon never share one rotation state machine. No stderr layer (its
     /// stdio is nulled).
     Daemon,
+    /// `thegn serve` (foreground, often in a container): writes the daemon's file
+    /// (`thegn-daemon.log`) when requested, AND writes a stderr layer when stderr
+    /// is not a TTY, so container log collectors (`fly logs`) see warnings and
+    /// errors.
+    Serve,
 }
 
 impl Role {
@@ -168,17 +175,24 @@ impl Role {
             Role::Cli => "thegn.log".into(),
             Role::Watch { session } => format!("watch-{}.log", crate::util::slugify(session)),
             Role::Host => "thegn.log".into(),
-            Role::Daemon => "thegn-daemon.log".into(),
+            Role::Daemon | Role::Serve => "thegn-daemon.log".into(),
         }
     }
-    fn wants_stderr(&self) -> bool {
-        matches!(self, Role::Cli)
+    /// Whether this role gets a stderr sink. CLI: only when the env asked for
+    /// logs. Serve: only when stderr is NOT a terminal (a container/log
+    /// collector). The host, watch and plain daemon roles never get one.
+    fn wants_stderr(&self, level_requested: bool, stderr_is_tty: bool) -> bool {
+        match self {
+            Role::Cli => level_requested,
+            Role::Serve => !stderr_is_tty,
+            Role::Host | Role::Watch { .. } | Role::Daemon => false,
+        }
     }
     /// The process-kind discriminator stamped on every line and crash report.
     fn proc_kind(&self) -> diagnostics::ProcKind {
         match self {
             Role::Host => diagnostics::ProcKind::Host,
-            Role::Daemon => diagnostics::ProcKind::Daemon,
+            Role::Daemon | Role::Serve => diagnostics::ProcKind::Daemon,
             Role::Cli | Role::Watch { .. } => diagnostics::ProcKind::Cli,
         }
     }
@@ -264,10 +278,45 @@ pub fn reload_level(level: LogLevel) {
     }
 }
 
+/// The stderr mirror for [`Role::Serve`], or `None` when `on` is false. Generic
+/// over the subscriber because each `install` branch stacks it on a different
+/// registry type. Its level is fixed at install: only the compositor reloads.
+fn serve_stderr_layer<S>(on: bool, cfg: &LogConfig) -> Option<impl Layer<S>>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    on.then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(io::stderr)
+            .event_format(Brand {
+                ansi: false,
+                // The log collector stamps each line with its own time.
+                timestamp: false,
+                json: matches!(cfg.format, LogFormat::Json),
+            })
+            .with_filter(level_filter(cfg.level))
+    })
+}
+
+/// The `[log]` settings `thegn serve` installs with. Serve's stderr feeds a log
+/// collector, so an unconfigured level defaults to WARN instead of the usual
+/// INFO. `level_configured` says `[log] level` was set by the config file, the
+/// profile overlay or a `--set` override; `THEGN_LOG` and `THEGN_LOG_LEVEL` are
+/// read here. Any of them keeps `cfg.level` untouched, so an explicit `info`
+/// still means INFO.
+pub fn serve_log_config(cfg: &LogConfig, level_configured: bool) -> LogConfig {
+    let mut cfg = cfg.clone();
+    if !level_configured && !level_requested() {
+        cfg.level = LogLevel::Warn;
+    }
+    cfg
+}
+
 /// Install the global subscriber. Called unconditionally at process start: the
 /// minimal WARN+ in-memory ring layer is ALWAYS installed (it does zero I/O
 /// until a crash report or bundle reads it); a file/stderr sink is added only
-/// when requested (`THEGN_LOG` / `[log]`), exactly as before. Idempotent and
+/// when requested (`THEGN_LOG` / `[log]`), except that [`Role::Serve`] always
+/// mirrors to a stderr that is not a terminal. Idempotent and
 /// best-effort — a second call, or a failure to open the log file, is swallowed
 /// so logging never aborts a run.
 pub fn install(role: Role, cfg: &LogConfig) {
@@ -291,10 +340,16 @@ pub fn install(role: Role, cfg: &LogConfig) {
     // per-event target match is paid only at WARN and above.
     let ring = RingLayer.with_filter(bridged_filter("warn"));
 
-    // At most one sink per process (see `Role`): a file for host/daemon/watch,
-    // stderr for a CLI verb (and then only when the env asked for logs).
-    let want_file = cfg.file && matches!(role, Role::Host | Role::Daemon | Role::Watch { .. });
-    let want_stderr = role.wants_stderr() && level_requested();
+    // Sinks per role (see `Role`): a file for host/daemon/watch, stderr for a
+    // CLI verb (and then only when the env asked for logs). `thegn serve` may
+    // have both: the daemon's file plus a stderr mirror for log collectors.
+    let want_file = cfg.file
+        && matches!(
+            role,
+            Role::Host | Role::Daemon | Role::Serve | Role::Watch { .. }
+        );
+    let want_stderr = role.wants_stderr(level_requested(), stderr_ansi);
+    let serve_stderr = want_stderr && matches!(role, Role::Serve);
 
     let (reload_filter, reload_handle) =
         tracing_subscriber::reload::Layer::new(level_filter(cfg.level));
@@ -316,6 +371,7 @@ pub fn install(role: Role, cfg: &LogConfig) {
                 let ok = tracing_subscriber::registry()
                     .with(ring)
                     .with(file_layer)
+                    .with(serve_stderr_layer(serve_stderr, cfg))
                     .try_init()
                     .is_ok();
                 if ok {
@@ -330,10 +386,15 @@ pub fn install(role: Role, cfg: &LogConfig) {
             Err(e) => {
                 // Can't log via tracing yet — say so on stderr directly.
                 eprintln!("thegn: could not open log file: {e}");
-                tracing_subscriber::registry().with(ring).try_init().is_ok()
+                has_sink = serve_stderr;
+                tracing_subscriber::registry()
+                    .with(ring)
+                    .with(serve_stderr_layer(serve_stderr, cfg))
+                    .try_init()
+                    .is_ok()
             }
         }
-    } else if want_stderr {
+    } else if want_stderr && matches!(role, Role::Cli) {
         let stderr_layer = tracing_subscriber::fmt::layer()
             .with_writer(io::stderr)
             .event_format(Brand {
@@ -356,8 +417,14 @@ pub fn install(role: Role, cfg: &LogConfig) {
         }
         ok
     } else {
-        // Ring only — no file, no stderr, no I/O until a crash/bundle reads it.
-        tracing_subscriber::registry().with(ring).try_init().is_ok()
+        // No file. Ring only (no I/O until a crash/bundle reads it), plus the
+        // stderr mirror for `thegn serve`.
+        has_sink = serve_stderr;
+        tracing_subscriber::registry()
+            .with(ring)
+            .with(serve_stderr_layer(serve_stderr, cfg))
+            .try_init()
+            .is_ok()
     };
 
     // `READY` means "a user-facing sink is installed" — `msg::*` consults it to
@@ -1836,16 +1903,24 @@ mod tests {
         assert_eq!(watch.log_file(), "watch-pair-session-one.log");
         assert_eq!(Role::Host.log_file(), "thegn.log");
         assert_eq!(Role::Daemon.log_file(), "thegn-daemon.log");
+        assert_eq!(Role::Serve.log_file(), "thegn-daemon.log");
 
-        assert!(Role::Cli.wants_stderr());
-        assert!(!watch.wants_stderr());
-        assert!(!Role::Host.wants_stderr());
-        assert!(!Role::Daemon.wants_stderr());
+        for level_requested in [false, true] {
+            for stderr_is_tty in [false, true] {
+                let wants = |role: &Role| role.wants_stderr(level_requested, stderr_is_tty);
+                assert_eq!(wants(&Role::Cli), level_requested);
+                assert_eq!(wants(&Role::Serve), !stderr_is_tty);
+                assert!(!wants(&watch));
+                assert!(!wants(&Role::Host));
+                assert!(!wants(&Role::Daemon));
+            }
+        }
 
         assert_eq!(Role::Cli.proc_kind(), diagnostics::ProcKind::Cli);
         assert_eq!(watch.proc_kind(), diagnostics::ProcKind::Cli);
         assert_eq!(Role::Host.proc_kind(), diagnostics::ProcKind::Host);
         assert_eq!(Role::Daemon.proc_kind(), diagnostics::ProcKind::Daemon);
+        assert_eq!(Role::Serve.proc_kind(), diagnostics::ProcKind::Daemon);
     }
 
     #[test]
@@ -2099,6 +2174,10 @@ mod tests {
             command.env("THEGN_LOG", "debug");
         } else if case == "host-filter-override" {
             command.env("THEGN_LOG", "warn,log=warn");
+        } else if case == "serve-env-filter" {
+            command.env("THEGN_LOG", "info");
+        } else if case == "serve-env-level" {
+            command.env("THEGN_LOG_LEVEL", "info");
         }
         command.output().unwrap()
     }
@@ -2113,6 +2192,14 @@ mod tests {
             "host-config-dedup",
             "host-filter-override",
             "cli",
+            "daemon-default",
+            "serve-default",
+            "serve-level",
+            "serve-info",
+            "serve-env-filter",
+            "serve-env-level",
+            "serve-json-file",
+            "serve-bad-file",
             "bad-file",
             "restore",
             "poison",
@@ -2143,6 +2230,40 @@ mod tests {
                 assert!(stderr.contains("installed cli stderr"), "{stderr}");
                 assert!(stderr.contains("count=3 healthy=false"), "{stderr:?}");
                 assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+            } else if case == "daemon-default" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(!stderr.contains("daemon stays silent"), "{stderr}");
+            } else if case == "serve-default" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains("serve warning"), "{stderr}");
+                assert!(stderr.contains("WARN"), "{stderr}");
+                assert_eq!(stderr.matches("serve msg warning").count(), 1, "{stderr}");
+                assert!(!stderr.contains("serve debug"), "{stderr}");
+                assert!(!stderr.contains("serve info"), "{stderr}");
+                assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+            } else if matches!(case, "serve-info" | "serve-env-filter" | "serve-env-level") {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains("serve info"), "case={case} {stderr}");
+            } else if case == "serve-level" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains("serve error"), "{stderr}");
+                assert!(!stderr.contains("serve warning"), "{stderr}");
+            } else if case == "serve-json-file" {
+                let log = std::fs::read_to_string(dir.join("thegn-daemon.log")).unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                for text in [log.as_str(), stderr.as_ref()] {
+                    let line = text
+                        .lines()
+                        .find(|line| line.contains("serve json"))
+                        .unwrap_or_else(|| panic!("event missing from {text}"));
+                    let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(value["level"], "WARN");
+                    assert_eq!(value["proc"], "daemon");
+                }
+            } else if case == "serve-bad-file" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains("could not open log file"), "{stderr}");
+                assert!(stderr.contains("serve without its file"), "{stderr}");
             } else if case == "bad-file" {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(stderr.contains("could not open log file"), "{stderr}");
@@ -2322,6 +2443,62 @@ mod tests {
                 install(Role::Cli, &LogConfig::default());
                 assert!(ready());
                 tracing::warn!(target: "thegn::install-test", count = 3, healthy = false, "installed cli stderr");
+            }
+            "daemon-default" => {
+                install(Role::Daemon, &LogConfig::default());
+                assert!(!ready());
+                tracing::warn!(target: "thegn::install-test", "daemon stays silent");
+            }
+            "serve-default" => {
+                install(Role::Serve, &serve_log_config(&LogConfig::default(), false));
+                assert!(ready());
+                tracing::debug!(target: "thegn::install-test", "serve debug");
+                tracing::info!(target: "thegn::install-test", "serve info");
+                tracing::warn!(target: "thegn::install-test", "serve warning");
+                crate::msg::warn("serve msg warning");
+            }
+            "serve-level" => {
+                let cfg = LogConfig {
+                    level: LogLevel::Error,
+                    ..LogConfig::default()
+                };
+                install(Role::Serve, &serve_log_config(&cfg, true));
+                tracing::warn!(target: "thegn::install-test", "serve warning");
+                tracing::error!(target: "thegn::install-test", "serve error");
+            }
+            "serve-info" | "serve-env-filter" | "serve-env-level" => {
+                // Explicit `[log] level = "info"` (`serve-info`) or the
+                // environment (`THEGN_LOG`, `THEGN_LOG_LEVEL`) beat the WARN default.
+                let configured = case == "serve-info";
+                install(
+                    Role::Serve,
+                    &serve_log_config(&LogConfig::default(), configured),
+                );
+                assert!(ready());
+                tracing::info!(target: "thegn::install-test", "serve info");
+            }
+            "serve-json-file" => {
+                let cfg = LogConfig {
+                    file: true,
+                    dir: dir.to_string_lossy().into_owned(),
+                    format: LogFormat::Json,
+                    ..LogConfig::default()
+                };
+                install(Role::Serve, &cfg);
+                assert!(ready());
+                tracing::warn!(target: "thegn::install-test", "serve json");
+            }
+            "serve-bad-file" => {
+                let invalid_dir = dir.join("not-a-directory");
+                std::fs::write(&invalid_dir, b"file").unwrap();
+                let cfg = LogConfig {
+                    file: true,
+                    dir: invalid_dir.to_string_lossy().into_owned(),
+                    ..LogConfig::default()
+                };
+                install(Role::Serve, &cfg);
+                assert!(ready());
+                tracing::warn!(target: "thegn::install-test", "serve without its file");
             }
             "bad-file" => {
                 let invalid_dir = dir.join("not-a-directory");
