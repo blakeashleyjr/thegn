@@ -1127,16 +1127,21 @@ impl FlyProvider {
                 "fly: machine {name} not {want} after {}s",
                 BUDGET.as_secs()
             );
-            let cur = self
+            let cur = match self
                 .get_json_timeout(
                     &machines::machine_url(&base, &app, &m.id),
                     remaining.min(crate::provider::CONTROL_TIMEOUT),
                 )
                 .await
-                .ok()
-                .and_then(|v| machines::parse_machine(&v))
-                .map(|m| m.state)
-                .unwrap_or_default();
+            {
+                Ok(v) => machines::parse_machine(&v)
+                    .map(|m| m.state)
+                    .unwrap_or_default(),
+                Err(error) if crate::provider::is_provider_auth_expired(&error) => {
+                    return Err(error);
+                }
+                Err(_) => String::new(),
+            };
             if cur == want {
                 return Ok(());
             }
@@ -3325,6 +3330,59 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn stop_returns_auth_expired_when_the_state_poll_is_refused() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let controller = crate::vps::controller::controller_id().unwrap();
+        let account = std::sync::Arc::new(Mutex::new(String::new()));
+        let owner_account = account.clone();
+        let poll_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let routed_poll_hits = poll_hits.clone();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits, move |method, path, _| {
+            if method == "GET" && path.ends_with("/machines") {
+                (
+                    200,
+                    format!(
+                        r#"[{{"id":"machine-1","name":"x","state":"started","config":{{"metadata":{{"managed-by":"thegn","{}":"{}","{}":"{}"}}}}}}]"#,
+                        crate::vps::CONTROLLER_KEY,
+                        controller,
+                        FLY_ACCOUNT_KEY,
+                        owner_account.lock().unwrap()
+                    ),
+                )
+            } else if method == "GET" && path.ends_with("/machines/machine-1") {
+                routed_poll_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (401, r#"{"error":"unauthorized"}"#.into())
+            } else if method == "POST" && path.ends_with("/stop") {
+                (200, "{}".into())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: "tg-stop-auth".into(),
+            ..spec()
+        });
+        *account.lock().unwrap() = provider.account().unwrap();
+        install_scoped_ready(&provider, "tg-stop-auth").await;
+
+        let error = tokio::time::timeout(Duration::from_secs(10), provider.stop("tg-stop-auth"))
+            .await
+            .expect("stop must not spin the 90 s budget")
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(poll_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -269,17 +269,29 @@ impl ObjectStore {
         Ok(bytes)
     }
 
-    /// Removes stored objects not named by `referenced` and returns the count.
+    /// Removes stored objects not reachable from `roots` or named by `blobs`,
+    /// and returns the count.
+    ///
+    /// Each root is a Directory digest whose full closure (subdirectories and
+    /// files) is kept. `blobs` are kept individually and are never decoded.
+    /// Collection fails, removing nothing, when a root or anything it reaches
+    /// is missing, corrupt, or not a valid Directory.
     ///
     /// Callers must keep external reference changes stable while this sweep
     /// runs; store pin publication is serialized with the sweep internally.
-    pub fn collect_garbage(&self, referenced: &[Digest]) -> Result<usize> {
+    pub fn collect_garbage(&self, roots: &[Digest], blobs: &[Digest]) -> Result<usize> {
         let _guard = self
             .lock
             .lock()
             .map_err(|_| anyhow::anyhow!("object store lock poisoned"))?;
         let _process_guard = lock_store_processes(&self.root)?;
-        let referenced = referenced.iter().map(Digest::hash).collect::<BTreeSet<_>>();
+        let mut referenced = blobs
+            .iter()
+            .map(|digest| digest.hash().to_owned())
+            .collect::<BTreeSet<String>>();
+        for root in roots {
+            referenced.extend(self.verified_closure(root)?.into_iter().map(|(hash, _)| hash));
+        }
         let pins_dir = self.root.join("pins");
         let mut pinned = BTreeSet::new();
         if pins_dir.exists() {
@@ -621,7 +633,7 @@ mod tests {
         );
         store.pin(&root, &closure).unwrap();
         let extra = store.put(b"collect me").unwrap();
-        assert_eq!(store.collect_garbage(&[]).unwrap(), 1);
+        assert_eq!(store.collect_garbage(&[], &[]).unwrap(), 1);
         assert!(store.read(&root).is_ok());
         assert!(store.read(&nested).is_ok());
         assert!(store.read(&file).is_ok());
@@ -667,9 +679,14 @@ mod tests {
         assert!(crashed.is_err());
         assert!(!pin_path.exists());
 
-        assert_eq!(store.collect_garbage(&closure).unwrap(), 0);
+        assert_eq!(
+            store
+                .collect_garbage(std::slice::from_ref(&root), &[])
+                .unwrap(),
+            0
+        );
         store.pin(&root, &closure).unwrap();
-        assert_eq!(store.collect_garbage(&[]).unwrap(), 0);
+        assert_eq!(store.collect_garbage(&[], &[]).unwrap(), 0);
         assert!(store.read(&file).is_ok());
     }
 
@@ -691,12 +708,70 @@ mod tests {
         fs::create_dir_all(&pins).unwrap();
         // A manifest left truncated by a crashed non-atomic writer.
         fs::write(pins.join(root.hash()), &file.hash()[..10]).unwrap();
-        assert!(store.collect_garbage(&[]).is_err());
+        assert!(store.collect_garbage(&[], &[]).is_err());
 
         store.pin(&root, &[root.clone(), file.clone()]).unwrap();
-        assert_eq!(store.collect_garbage(&[]).unwrap(), 0);
+        assert_eq!(store.collect_garbage(&[], &[]).unwrap(), 0);
         assert!(store.read(&file).is_ok());
         assert!(store.read(&root).is_ok());
+    }
+
+    #[test]
+    fn gc_keeps_closure_of_referenced_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let child = store.put(b"child").unwrap();
+        let deep = store.put(b"deep").unwrap();
+        let sub_bytes = super::encode_directory(vec![(
+            "deep".into(),
+            super::Entry::File {
+                digest: deep.clone(),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let sub = store.put(&sub_bytes).unwrap();
+        let root_bytes = super::encode_directory(vec![
+            (
+                "child".into(),
+                super::Entry::File {
+                    digest: child.clone(),
+                    executable: false,
+                },
+            ),
+            ("sub".into(), super::Entry::Directory(sub.clone())),
+        ])
+        .unwrap();
+        let root = store.put(&root_bytes).unwrap();
+        let garbage = store.put(b"garbage").unwrap();
+        assert_eq!(
+            store
+                .collect_garbage(std::slice::from_ref(&root), &[])
+                .unwrap(),
+            1
+        );
+        for kept in [&root, &child, &sub, &deep] {
+            assert!(store.read(kept).is_ok());
+        }
+        assert!(store.read(&garbage).is_err());
+    }
+
+    #[test]
+    fn gc_refuses_root_with_missing_child() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(parent.path()).unwrap();
+        let root_bytes = super::encode_directory(vec![(
+            "gone".into(),
+            super::Entry::File {
+                digest: Digest::of(b"never stored"),
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let root = store.put(&root_bytes).unwrap();
+        let unrelated = store.put(b"unrelated").unwrap();
+        assert!(store.collect_garbage(&[root], &[]).is_err());
+        assert!(store.read(&unrelated).is_ok());
     }
 
     #[test]
@@ -791,7 +866,7 @@ mod tests {
         let (finished_tx, finished_rx) = mpsc::channel();
         let thread = thread::spawn(move || {
             started_tx.send(()).unwrap();
-            let removed = collector.collect_garbage(&[]).unwrap();
+            let removed = collector.collect_garbage(&[], &[]).unwrap();
             finished_tx.send(removed).unwrap();
         });
         started_rx.recv().unwrap();

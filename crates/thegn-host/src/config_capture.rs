@@ -154,6 +154,8 @@ pub(crate) enum CaptureFailure {
     /// tests; production composes hosts from the migrated store (`Hosts`).
     #[cfg_attr(not(test), allow(dead_code))]
     State(crate::state_host_capture::StateHostReadError),
+    /// `worktrees_dir` is the other installed instance's worktree store.
+    WorktreeStore(String),
 }
 
 /// Why the strict host-definition layer could not be captured from the
@@ -240,6 +242,7 @@ impl std::fmt::Display for CaptureFailure {
                 return write!(f, "configuration admission failed: {error}");
             }
             Self::State(_) => "configuration host-state capture failed",
+            Self::WorktreeStore(reason) => return write!(f, "configuration refused: {reason}"),
         })
     }
 }
@@ -266,12 +269,17 @@ impl std::fmt::Debug for CapturedSource {
 
 pub(crate) struct ConfigCaptureSeed {
     defaults: Config,
+    home: PathBuf,
+    state_home: PathBuf,
     paths: PathExpansionContext,
     #[cfg_attr(not(test), allow(dead_code))]
     app_root: PathBuf,
     profile_name: String,
     base: CapturedSource,
     profile: Option<CapturedSource>,
+    /// `(shared config, instance overlay)` of a second instance (dev) with no
+    /// explicit `--config`; `None` for the stable instance.
+    instance_overlay: Option<(PathBuf, PathBuf)>,
     #[cfg_attr(not(test), allow(dead_code))]
     state_db: PathBuf,
     env: FrozenEnv,
@@ -581,6 +589,7 @@ impl ConfigCaptureSeed {
         // later receives FrozenEnv and can therefore never consult ambient
         // process state a second time.
         let env_profile = env.raw("THEGN_PROFILE");
+        let channel = env.raw("THEGN_CHANNEL");
         drop(thegn_core::config::env_overlay(&env));
         if let Some(error) = env.error.get() {
             return Err(error);
@@ -661,6 +670,14 @@ impl ConfigCaptureSeed {
             path: base_path,
             explicit: cli.config.is_some(),
         };
+        let shared_dir = config_home.join("thegn");
+        let instance_overlay = if cli.config.is_none() && thegn_config_dir != shared_dir {
+            let shared = settle(&cwd, &shared_dir.join("config.toml"))?;
+            let overlay = settle(&cwd, &thegn_config_dir.join("overlay.toml"))?;
+            Some((shared, overlay))
+        } else {
+            None
+        };
         let profile = if profile_name != "default" {
             let path = thegn_config_dir
                 .join("profiles")
@@ -701,6 +718,12 @@ impl ConfigCaptureSeed {
             .to_str()
             .ok_or(CaptureInputError::InvalidUtf8)?
             .to_owned();
+        thegn_core::instance::apply_resolved_channel_defaults(
+            &mut defaults,
+            &home,
+            &selected_state_home,
+            channel.as_deref(),
+        );
 
         let mut frozen_values = env.values.into_inner();
         if cli.profile.is_some() || env_profile.is_some() || profile_name != "default" {
@@ -712,11 +735,14 @@ impl ConfigCaptureSeed {
 
         Ok(Self {
             defaults,
+            state_home: selected_state_home,
+            home: home.clone(),
             paths: PathExpansionContext::from_home(home.clone()),
             app_root: resolved_profile.root,
             profile_name,
             base,
             profile,
+            instance_overlay,
             state_db,
             env: FrozenEnv {
                 values: frozen_values,
@@ -773,6 +799,68 @@ impl ConfigCaptureSeed {
         })
     }
 
+    /// Refuse a config whose worktrees would land in the other installed
+    /// instance's store. Only the dev instance reads stable's config file, and
+    /// an unreadable one falls back to stable's default store: the owner
+    /// markers still protect the worktrees themselves.
+    fn refuse_shared_worktree_store(
+        &self,
+        reader: &dyn ConfigSourceReader,
+        cfg: &Config,
+    ) -> Result<(), CaptureFailure> {
+        let stable = thegn_core::instance::is_dev_state(&self.home, &self.state_home)
+            .then(|| thegn_core::instance::layout_path("stable_config"))
+            .flatten()
+            .map(|dir| self.home.join(dir).join("config.toml"))
+            .and_then(|path| {
+                reader
+                    .read_bounded(&path, thegn_core::config_budget::MAX_SOURCE_BYTES)
+                    .ok()?
+            })
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        thegn_core::instance::refuse_shared_store(
+            &self.home,
+            &self.state_home,
+            &cfg.worktrees_dir,
+            stable.as_deref(),
+        )
+        .map_err(CaptureFailure::WorktreeStore)
+    }
+
+    /// The merged shared-config-plus-overlay bytes when this is a second
+    /// instance whose `overlay.toml` exists; `None` otherwise. An overlay that
+    /// cannot be read or parsed refuses admission (as a bad profile does).
+    fn merged_instance_base(
+        &self,
+        reader: &dyn ConfigSourceReader,
+    ) -> Result<Option<Vec<u8>>, CaptureFailure> {
+        let Some((shared, overlay)) = &self.instance_overlay else {
+            return Ok(None);
+        };
+        let limit = thegn_core::config_budget::MAX_SOURCE_BYTES;
+        let Some(overlay_bytes) = reader
+            .read_bounded(overlay, limit)
+            .map_err(|error| CaptureFailure::SourceAt(error, overlay.clone()))?
+        else {
+            return Ok(None);
+        };
+        let shared_bytes = reader
+            .read_bounded(shared, limit)
+            .map_err(|error| CaptureFailure::SourceAt(error, shared.clone()))?;
+        Config::merge_instance_overlay(shared_bytes.as_deref(), &overlay_bytes)
+            .map(Some)
+            .map_err(|_| {
+                CaptureFailure::Admission(
+                    ConfigAdmissionError::ParseInvalid,
+                    Some(format!(
+                        "{}: instance overlay is not valid TOML",
+                        escaped_path(overlay)
+                    )),
+                )
+            })
+    }
+
+
     /// Two-stage admission over ONE read of each config source:
     ///
     /// 1. every non-DB layer (base, selected profile, frozen env, CLI) is
@@ -797,9 +885,20 @@ impl ConfigCaptureSeed {
     ) -> Result<CapturedConfig, CaptureFailure> {
         let config_load_t0 = std::time::Instant::now();
         self.env.missing.set(false);
-        let base = reader
-            .read_bounded(&self.base.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
-            .map_err(|error| CaptureFailure::SourceAt(error, self.base.path.clone()))?;
+        // A second instance with an `overlay.toml` reads the shared config as
+        // its base with the overlay merged over it (overlay keys win). Without
+        // an overlay file it keeps reading its own full `config.toml`.
+        let merged_base = self.merged_instance_base(reader)?;
+        let base_label = match (&merged_base, &self.instance_overlay) {
+            (Some(_), Some((shared, _))) => shared,
+            _ => &self.base.path,
+        };
+        let base = match merged_base {
+            Some(merged) => Some(merged),
+            None => reader
+                .read_bounded(&self.base.path, thegn_core::config_budget::MAX_SOURCE_BYTES)
+                .map_err(|error| CaptureFailure::SourceAt(error, self.base.path.clone()))?,
+        };
         let profile = match &self.profile {
             Some(source) => Some(
                 reader
@@ -840,7 +939,7 @@ impl ConfigCaptureSeed {
             // not used as source identities or logged on a successful load.
             let detail = config_admission::rejection_detail(&layer_inputs()).map(|detail| {
                 if let Some(rest) = detail.strip_prefix("config file:") {
-                    format!("{}:{rest}", escaped_path(&self.base.path))
+                    format!("{}:{rest}", escaped_path(base_label))
                 } else if let (Some(profile), Some(rest)) = (
                     self.profile.as_ref(),
                     detail.strip_prefix("profile overlay:"),
@@ -857,6 +956,7 @@ impl ConfigCaptureSeed {
                 CaptureInputError::UncapturedEnvironmentKey,
             ));
         }
+        self.refuse_shared_worktree_store(reader, layers.config())?;
         // Canonicalize configured workspace bindings on this capture worker,
         // after pure core admission and before the generation is published.
         layers.capture_workspace_repo_identities();
