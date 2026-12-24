@@ -3643,6 +3643,18 @@
       "summary": "Live health, restart/OOM classification and events for every remote sandbox."
     },
     {
+      "change": "remote-tui-system-tab",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-3749",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "The containers topic and initial System locality labels are in place; ownership, truthful service projection, remote controls, and the remaining M2 service verbs and tests remain open."
+    },
+    {
       "change": "remote-worktree-command-snapshot",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

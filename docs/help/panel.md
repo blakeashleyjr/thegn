@@ -655,6 +655,13 @@ and `Esc` returns to the per-file outline.
 
 ## The system tab, section by section
 
+When thegn is attached to a remote service (`--connect` or `THEGN_CONNECT`),
+**sandbox** lists the service host's containers and **usage** shows the
+service's accounts. Every other system section still shows the machine you
+are typing on and carries a dim `seat` label. On a remote service the sandbox
+section's stop, restart and logs keys are refused, because they would run
+the container engine on your own machine.
+
 ### notifications
 
 The inbox. In row mode, `x` marks the row read and `d` **deletes** it. **/** searches

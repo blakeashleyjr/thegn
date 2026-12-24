@@ -15384,6 +15384,8 @@ async fn event_loop<T: Terminal>(
             // without carrying it across the swap the sidebar would re-advertise
             // Ctrl+<digit> hints on the first hydration tick.
             let ctrl_digits_reportable = model.ctrl_digits_reportable;
+            // Remote-service mode is stamped by the view feed, not hydration.
+            let view_remote = model.view_remote;
             // Delivery accounting is loop-owned and shared with the worker;
             // hydration must not replace it with its empty default.
             let notification_delivery = model.notification_delivery.clone();
@@ -15397,6 +15399,7 @@ async fn event_loop<T: Terminal>(
             next_model.carry_monitor_state_from(&mut model);
             model = next_model;
             model.ctrl_digits_reportable = ctrl_digits_reportable;
+            model.view_remote = view_remote;
             model.notification_delivery = notification_delivery;
             model.notification_delivery_configured = notification_delivery_configured;
             let active_context = active_cwd(&session);
@@ -16173,6 +16176,12 @@ async fn event_loop<T: Terminal>(
         // Container list from the demand-tiered ticker — replaces the old inline call
         // inside model hydration so `podman ps` never blocks the hydrate path.
         while let Some((_, refresh)) = container_slot.take() {
+            // A TUI attached to a remote service draws the service host's
+            // containers from the `containers` topic (`view_feed`); this
+            // machine's listing must not overwrite them.
+            if view_feed.is_remote() {
+                continue;
+            }
             let mut containers = refresh.containers;
             crate::handlers::sandbox_panel::stamp_ownership(
                 &mut containers,
@@ -23333,6 +23342,7 @@ async fn event_loop<T: Terminal>(
                                 session.active_tab().map(|t| t.focused_pane).unwrap_or(0);
                             let d = crate::monitor_action::dispatch(
                                 req,
+                                model.view_remote,
                                 &current_config,
                                 &mut session,
                                 &mut panes,
@@ -30175,13 +30185,14 @@ async fn event_loop<T: Terminal>(
                         // width and scope model; destructive actions confirm.
                         (Section::Sandbox, KeyCode::Char(c @ ('s' | 'r' | 'l'))) => {
                             let show_all = crate::panel::scope::system_all();
-                            match crate::handlers::sandbox_panel::key(
+                            match crate::handlers::sandbox_panel::key_at(
                                 c,
                                 &model.containers,
                                 &model.active_container_name,
                                 show_all,
                                 panel_ui.width,
                                 panel_ui.cursor,
+                                model.view_remote,
                             ) {
                                 crate::handlers::sandbox_panel::SandboxKey::NoTarget(status)
                                 | crate::handlers::sandbox_panel::SandboxKey::Refused(status) => {

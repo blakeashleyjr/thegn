@@ -923,3 +923,73 @@ async fn a_usage_gather_reaches_the_loop_through_the_stream() {
     feed.set_wanted(Vec::new());
     assert!(matches!(feed.link, Link::Idle));
 }
+
+#[test]
+fn only_a_remote_tui_wants_the_service_hosts_containers() {
+    assert!(!is_remote_origin(None, None));
+    assert!(!is_remote_origin(Some("  "), Some("")));
+    assert!(is_remote_origin(Some("build-host-1:8484"), None));
+    assert!(is_remote_origin(None, Some("https://build-host-1")));
+
+    let base = wanted_topics(&bare_cfg());
+    // Locally the container ticker lists this machine, which is the service
+    // host: no topic, so nothing is listed twice.
+    assert!(!wanted_for(base.clone(), false).contains(&TopicId::Containers));
+    let remote = wanted_for(base, true);
+    assert!(remote.contains(&TopicId::Containers));
+    // Idempotent: a reload that re-derives the set does not duplicate it.
+    assert_eq!(wanted_for(remote.clone(), true), remote);
+}
+
+fn container_item(name: &str, status: &str, ours: bool) -> thegn_core::view::ContainerViewItem {
+    thegn_core::view::ContainerViewItem {
+        name: name.into(),
+        image: "img:1".into(),
+        status: status.into(),
+        ours,
+        backend: "podman".into(),
+    }
+}
+
+#[test]
+fn a_containers_body_replaces_the_listing_and_tracks_active_health() {
+    let mut model = crate::chrome::FrameModel {
+        active_container_name: "thegn-active".into(),
+        ..Default::default()
+    };
+    let view = thegn_core::view::ContainersView {
+        items: vec![
+            container_item("thegn-active", "Up 2 minutes", true),
+            container_item("postgres-dev", "Up 1 hour", false),
+        ],
+        truncated: false,
+    };
+    assert!(apply_containers(&mut model, &view, "default"));
+    assert!(model.containers_listed);
+    let names: Vec<_> = model.containers.iter().map(|c| c.name.as_str()).collect();
+    // Ownership is re-stamped against this TUI's registry (no worktree
+    // here, so nothing is owned) and the rows re-sorted the way the local
+    // listing is.
+    assert_eq!(names, ["postgres-dev", "thegn-active"]);
+    assert!(model.containers.iter().all(|c| !c.ours));
+    assert_eq!(
+        model.container_health,
+        crate::chrome::ContainerHealth::Healthy
+    );
+    // An identical redelivery repaints nothing.
+    assert!(!apply_containers(&mut model, &view, "default"));
+
+    let degraded = thegn_core::view::ContainersView {
+        items: vec![container_item("thegn-active", "Exited (1) 3s ago", true)],
+        truncated: false,
+    };
+    assert!(apply_containers(&mut model, &degraded, "default"));
+    assert!(matches!(
+        model.container_health,
+        crate::chrome::ContainerHealth::Degraded(_)
+    ));
+    // An empty host is a listing, not "never listed".
+    let empty = thegn_core::view::ContainersView::default();
+    assert!(apply_containers(&mut model, &empty, "default"));
+    assert!(model.containers.is_empty() && model.containers_listed);
+}

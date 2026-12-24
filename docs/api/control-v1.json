@@ -1094,6 +1094,12 @@
     "SharesView": {
       "$ref": "#/definitions/SharesView"
     },
+    "ContainerViewItem": {
+      "$ref": "#/definitions/ContainerViewItem"
+    },
+    "ContainersView": {
+      "$ref": "#/definitions/ContainersView"
+    },
     "LeadMeterView": {
       "$ref": "#/definitions/LeadMeterView"
     },
@@ -4771,120 +4777,6 @@
         }
       ]
     },
-    "ConnectionRow": {
-      "type": "object",
-      "properties": {
-        "provider": {
-          "type": "string"
-        },
-        "account": {
-          "type": "string"
-        },
-        "client": {
-          "type": "string",
-          "description": "The client that uses the account (`claude`, `linear`, `agents`)."
-        },
-        "owner_kind": {
-          "$ref": "#/definitions/ConnectionOwnerKind"
-        },
-        "owner": {
-          "type": "string",
-          "description": "Stable id of the owner that applies this row's actions."
-        },
-        "scope": {
-          "type": "string",
-          "description": "What the row's permission covers (`workspace thegn`, `issue tracker`)."
-        },
-        "capabilities": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "The capabilities inside that scope.",
-          "default": []
-        },
-        "actions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/ConnectionActionState"
-          },
-          "description": "Every action, supported or explained.",
-          "default": []
-        }
-      },
-      "required": [
-        "provider",
-        "account",
-        "client",
-        "owner_kind",
-        "owner",
-        "scope"
-      ],
-      "description": "One account or agent-access target and its owner. It never carries a\ncredential value, a URL or a credential path."
-    },
-    "ConnectionOwnerKind": {
-      "oneOf": [
-        {
-          "type": "string",
-          "const": "provider",
-          "description": "The configured provider that holds the account."
-        },
-        {
-          "type": "string",
-          "const": "policy",
-          "description": "The policy owner that decides which agents may use it."
-        },
-        {
-          "type": "string",
-          "const": "unknown",
-          "description": "An owner kind this build cannot name; its actions are refused."
-        }
-      ],
-      "description": "Who applies a Connections action."
-    },
-    "ConnectionActionState": {
-      "type": "object",
-      "properties": {
-        "action": {
-          "$ref": "#/definitions/ConnectionAction"
-        },
-        "supported": {
-          "type": "boolean"
-        },
-        "reason": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Why the owner cannot do this here. Present when `supported` is false."
-        }
-      },
-      "required": [
-        "action",
-        "supported"
-      ],
-      "description": "Whether one action can be taken on a row, and why not when it cannot."
-    },
-    "ConnectionAction": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "reconnect",
-            "replace_credential",
-            "disconnect",
-            "grant",
-            "revoke"
-          ]
-        },
-        {
-          "type": "string",
-          "const": "unknown",
-          "description": "What an older peer reads for an action a newer one adds. Never\ndispatched: `connections.act` refuses it."
-        }
-      ],
-      "description": "An access control a Connections row can name."
-    },
     "BindingSetReq": {
       "type": "object",
       "additionalProperties": false,
@@ -4918,55 +4810,6 @@
         "kind"
       ],
       "description": "`bindings.set`: pin (`name`) or clear (no `name`) a binding. The scope is\nthe worktree's workspace, as in the TUI's pickers."
-    },
-    "ConnectionActionReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "provider": {
-          "type": "string"
-        },
-        "account": {
-          "type": "string"
-        },
-        "client": {
-          "type": "string"
-        },
-        "owner_kind": {
-          "$ref": "#/definitions/ConnectionOwnerKind"
-        },
-        "owner": {
-          "type": "string"
-        },
-        "scope": {
-          "type": "string"
-        },
-        "capabilities": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
-        "action": {
-          "$ref": "#/definitions/ConnectionAction"
-        }
-      },
-      "required": [
-        "worktree",
-        "provider",
-        "account",
-        "client",
-        "owner_kind",
-        "owner",
-        "scope",
-        "action"
-      ],
-      "description": "`connections.act`: apply one confirmed action to exactly the row the\nconfirmation showed. The daemon rebuilds its inventory and refuses when the\nidentity, owner or scope no longer match. There is no credential field:\nthe owner reads its own store."
     },
     "WorkspaceInfo": {
       "type": "object",
@@ -5779,65 +5622,65 @@
     },
     "TopicId": {
       "type": "string",
-      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `lead`, `containers`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
     },
     "ViewReply": {
-      "type": "object",
-      "properties": {
-        "topic": {
-          "$ref": "#/definitions/TopicId"
-        },
-        "epoch": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "description": "The daemon instance this answer came from (the `epoch` of its frames).",
-          "default": 0
-        },
-        "incarnation": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "description": "The topic's incarnation when it is being streamed; `0` for a one-shot\nread of a topic nobody subscribes to.",
-          "default": 0
-        },
-        "rev": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "description": "The topic's revision when it is being streamed to a subscriber; `0` for\na one-shot read of a topic nobody subscribes to (there is no stream to\norder against).",
-          "default": 0
-        },
-        "schema": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0,
-          "default": 0
-        },
-        "stale": {
-          "type": "boolean",
-          "description": "A persisted warm body that is being refreshed in the background.",
-          "default": false
-        },
-        "stale_since_ms": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0,
-          "description": "When that persisted body was written (Unix ms): present only with\n`stale`, and only when the writer recorded a time."
-        },
-        "body": {
-          "description": "The body, typed by the topic (see [`ViewData`]).",
-          "default": null
-        }
+    "type": "object",
+    "properties": {
+      "topic": {
+        "$ref": "#/definitions/TopicId"
       },
-      "required": [
-        "topic"
-      ],
-      "description": "`GET /v1/views/{topic}`: the current body of one topic."
+      "epoch": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0,
+        "description": "The daemon instance this answer came from (the `epoch` of its frames).",
+        "default": 0
+      },
+      "incarnation": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0,
+        "description": "The topic's incarnation when it is being streamed; `0` for a one-shot\nread of a topic nobody subscribes to.",
+        "default": 0
+      },
+      "rev": {
+        "type": "integer",
+        "format": "uint64",
+        "minimum": 0,
+        "description": "The topic's revision when it is being streamed to a subscriber; `0` for\na one-shot read of a topic nobody subscribes to (there is no stream to\norder against).",
+        "default": 0
+      },
+      "schema": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0,
+        "default": 0
+      },
+      "stale": {
+        "type": "boolean",
+        "description": "A persisted warm body that is being refreshed in the background.",
+        "default": false
+      },
+      "stale_since_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint64",
+        "minimum": 0,
+        "description": "When that persisted body was written (Unix ms): present only with\n`stale`, and only when the writer recorded a time."
+      },
+      "body": {
+        "description": "The body, typed by the topic (see [`ViewData`]).",
+        "default": null
+      }
     },
+    "required": [
+      "topic"
+    ],
+    "description": "`GET /v1/views/{topic}`: the current body of one topic."
+  },
     "SessionsView": {
       "type": "object",
       "properties": {
@@ -6880,111 +6723,43 @@
       },
       "description": "The daemon's current Lead status and bounded activity facts."
     },
-    "PluginCountersView": {
+    "ContainerViewItem": {
       "type": "object",
       "properties": {
-        "plugin": {
+        "name": {
           "type": "string",
           "default": ""
         },
-        "in_flight": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "rejected": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "timed_out": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "lost": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "queue_drops": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "coalesced": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "sched_skipped": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "sched_overloaded": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        }
-      },
-      "description": "One plugin's runtime counters, as the `plugins` topic carries them."
-    },
-    "PluginSegmentView": {
-      "type": "object",
-      "properties": {
-        "plugin": {
+        "image": {
           "type": "string",
-          "description": "The contributing plugin's id.",
           "default": ""
         },
-        "label": {
+        "status": {
           "type": "string",
-          "description": "The contribution's declared label.",
+          "description": "The engine's status text (`Up 3 minutes`, `Exited (0) …`).",
           "default": ""
         },
-        "text": {
+        "ours": {
+          "type": "boolean",
+          "description": "Whether thegn owns the container (its name carries thegn's prefix).\nForeign containers are listed read-only.",
+          "default": false
+        },
+        "backend": {
           "type": "string",
-          "description": "The segment's text, at most [`MAX_PLUGIN_SEGMENT_BYTES`] bytes.",
+          "description": "The container engine that reported it (`docker`, `podman`, …).",
           "default": ""
         }
       },
-      "description": "One plugin-contributed status-bar segment: the contribution's label and the\nplain text it currently shows."
+      "description": "One container on the service host, as the Sandbox section lists it."
     },
-    "PluginsView": {
+    "ContainersView": {
       "type": "object",
       "properties": {
-        "published": {
-          "type": "boolean",
-          "description": "Whether a plugin runtime has published anything.",
-          "default": false
-        },
-        "live": {
-          "type": "boolean",
-          "description": "Whether that runtime is still running. Segments of a runtime that is\ngone are dropped rather than shown stale.",
-          "default": false
-        },
-        "rows": {
+        "items": {
           "type": "array",
           "items": {
-            "$ref": "#/definitions/PluginCountersView"
+            "$ref": "#/definitions/ContainerViewItem"
           },
-          "default": []
-        },
-        "segments": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/PluginSegmentView"
-          },
-          "description": "In stable (plugin id, contribution) order.",
           "default": []
         },
         "truncated": {
@@ -6992,225 +6767,7 @@
           "default": false
         }
       },
-      "description": "`plugins`: the plugin runtime's counters and status-bar segments."
-    },
-    "ShareStartReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "The worktree-local TCP port to expose."
-        },
-        "reach": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Reach intent: `public`, `team` or `peer`. Omitted uses `[share] provider`."
-        }
-      },
-      "required": [
-        "worktree",
-        "port"
-      ],
-      "description": "`shares.start`: start an ingress share the service supervises."
-    },
-    "ShareStartReply": {
-      "type": "object",
-      "properties": {
-        "worktree": {
-          "type": "string"
-        },
-        "port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535
-        },
-        "provider": {
-          "type": "string",
-          "description": "The provider that was selected (`bore`, `frp`, `tailscale`, `iroh`)."
-        },
-        "public": {
-          "type": "boolean",
-          "description": "Whether the share is reachable from the public internet."
-        }
-      },
-      "required": [
-        "worktree",
-        "port",
-        "provider",
-        "public"
-      ],
-      "description": "Reply of `shares.start`. The share is still coming up: its URL arrives on\nthe `shares` topic."
-    },
-    "ShareStopReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "port": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "One port; omitted stops every share on the worktree."
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "description": "`shares.stop`: stop service-supervised shares on a worktree."
-    },
-    "ShareStopReply": {
-      "type": "object",
-      "properties": {
-        "stopped": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0,
-            "maximum": 65535
-          },
-          "description": "Ports whose share is gone and whose record was removed.",
-          "default": []
-        },
-        "stopping": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0,
-            "maximum": 65535
-          },
-          "description": "Ports whose tunnel is still tearing down; the `shares` topic reports\nthe end.",
-          "default": []
-        },
-        "failed": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0,
-            "maximum": 65535
-          },
-          "description": "Ports whose tunnel could not be stopped; stop again to retry.",
-          "default": []
-        },
-        "message": {
-          "type": "string",
-          "description": "One line for a status bar.",
-          "default": ""
-        }
-      },
-      "description": "Reply of `shares.stop`."
-    },
-    "ForwardAddReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree with a running sandbox."
-        },
-        "container_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "The port inside the sandbox."
-        }
-      },
-      "required": [
-        "worktree",
-        "container_port"
-      ],
-      "description": "`forwards.add`: forward a sandbox port to a host port from the service."
-    },
-    "ForwardAddReply": {
-      "type": "object",
-      "properties": {
-        "worktree": {
-          "type": "string"
-        },
-        "container_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535
-        },
-        "host_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "The host port that was bound."
-        },
-        "url": {
-          "type": "string"
-        },
-        "remapped": {
-          "type": "boolean",
-          "description": "Whether the host port differs from the container port."
-        }
-      },
-      "required": [
-        "worktree",
-        "container_port",
-        "host_port",
-        "url",
-        "remapped"
-      ],
-      "description": "Reply of `forwards.add`."
-    },
-    "ForwardRemoveReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "container_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535
-        }
-      },
-      "required": [
-        "worktree",
-        "container_port"
-      ],
-      "description": "`forwards.remove`: remove a service-supervised forward."
-    },
-    "ForwardRemoveReply": {
-      "type": "object",
-      "properties": {
-        "removed": {
-          "type": "boolean",
-          "description": "Whether a forward was running and was removed."
-        }
-      },
-      "required": [
-        "removed"
-      ],
-      "description": "Reply of `forwards.remove`."
+      "description": "`containers`: the containers running on the service host, thegn-owned\nfirst. Workspace data: it describes the machine the service runs on, so a\nremote client sees the service host's estate, never its own."
     },
     "PairBody": {
       "type": "object",
@@ -8135,6 +7692,501 @@
         "allow"
       ],
       "description": "`workers.approve` request (operator only)."
+    },
+    "ConnectionRow": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string",
+          "description": "The client that uses the account (`claude`, `linear`, `agents`)."
+        },
+        "owner_kind": {
+          "$ref": "#/definitions/ConnectionOwnerKind"
+        },
+        "owner": {
+          "type": "string",
+          "description": "Stable id of the owner that applies this row's actions."
+        },
+        "scope": {
+          "type": "string",
+          "description": "What the row's permission covers (`workspace thegn`, `issue tracker`)."
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The capabilities inside that scope.",
+          "default": []
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ConnectionActionState"
+          },
+          "description": "Every action, supported or explained.",
+          "default": []
+        }
+      },
+      "required": [
+        "provider",
+        "account",
+        "client",
+        "owner_kind",
+        "owner",
+        "scope"
+      ],
+      "description": "One account or agent-access target and its owner. It never carries a\ncredential value, a URL or a credential path."
+    },
+    "ConnectionOwnerKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "provider",
+          "description": "The configured provider that holds the account."
+        },
+        {
+          "type": "string",
+          "const": "policy",
+          "description": "The policy owner that decides which agents may use it."
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "An owner kind this build cannot name; its actions are refused."
+        }
+      ],
+      "description": "Who applies a Connections action."
+    },
+    "ConnectionActionState": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/ConnectionAction"
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the owner cannot do this here. Present when `supported` is false."
+        }
+      },
+      "required": [
+        "action",
+        "supported"
+      ],
+      "description": "Whether one action can be taken on a row, and why not when it cannot."
+    },
+    "ConnectionAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "reconnect",
+            "replace_credential",
+            "disconnect",
+            "grant",
+            "revoke"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "What an older peer reads for an action a newer one adds. Never\ndispatched: `connections.act` refuses it."
+        }
+      ],
+      "description": "An access control a Connections row can name."
+    },
+    "ConnectionActionReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "$ref": "#/definitions/ConnectionOwnerKind"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "action": {
+          "$ref": "#/definitions/ConnectionAction"
+        }
+      },
+      "required": [
+        "worktree",
+        "provider",
+        "account",
+        "client",
+        "owner_kind",
+        "owner",
+        "scope",
+        "action"
+      ],
+      "description": "`connections.act`: apply one confirmed action to exactly the row the\nconfirmation showed. The daemon rebuilds its inventory and refuses when the\nidentity, owner or scope no longer match. There is no credential field:\nthe owner reads its own store."
+    },
+    "PluginCountersView": {
+      "type": "object",
+      "properties": {
+        "plugin": {
+          "type": "string",
+          "default": ""
+        },
+        "in_flight": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "rejected": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "timed_out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "lost": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "queue_drops": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "coalesced": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "sched_skipped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "sched_overloaded": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "description": "One plugin's runtime counters, as the `plugins` topic carries them."
+    },
+    "PluginSegmentView": {
+      "type": "object",
+      "properties": {
+        "plugin": {
+          "type": "string",
+          "description": "The contributing plugin's id.",
+          "default": ""
+        },
+        "label": {
+          "type": "string",
+          "description": "The contribution's declared label.",
+          "default": ""
+        },
+        "text": {
+          "type": "string",
+          "description": "The segment's text, at most [`MAX_PLUGIN_SEGMENT_BYTES`] bytes.",
+          "default": ""
+        }
+      },
+      "description": "One plugin-contributed status-bar segment: the contribution's label and the\nplain text it currently shows."
+    },
+    "PluginsView": {
+      "type": "object",
+      "properties": {
+        "published": {
+          "type": "boolean",
+          "description": "Whether a plugin runtime has published anything.",
+          "default": false
+        },
+        "live": {
+          "type": "boolean",
+          "description": "Whether that runtime is still running. Segments of a runtime that is\ngone are dropped rather than shown stale.",
+          "default": false
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PluginCountersView"
+          },
+          "default": []
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PluginSegmentView"
+          },
+          "description": "In stable (plugin id, contribution) order.",
+          "default": []
+        },
+        "truncated": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "`plugins`: the plugin runtime's counters and status-bar segments."
+    },
+    "ShareStartReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The worktree-local TCP port to expose."
+        },
+        "reach": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Reach intent: `public`, `team` or `peer`. Omitted uses `[share] provider`."
+        }
+      },
+      "required": [
+        "worktree",
+        "port"
+      ],
+      "description": "`shares.start`: start an ingress share the service supervises."
+    },
+    "ShareStartReply": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "provider": {
+          "type": "string",
+          "description": "The provider that was selected (`bore`, `frp`, `tailscale`, `iroh`)."
+        },
+        "public": {
+          "type": "boolean",
+          "description": "Whether the share is reachable from the public internet."
+        }
+      },
+      "required": [
+        "worktree",
+        "port",
+        "provider",
+        "public"
+      ],
+      "description": "Reply of `shares.start`. The share is still coming up: its URL arrives on\nthe `shares` topic."
+    },
+    "ShareStopReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "One port; omitted stops every share on the worktree."
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "`shares.stop`: stop service-supervised shares on a worktree."
+    },
+    "ShareStopReply": {
+      "type": "object",
+      "properties": {
+        "stopped": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "description": "Ports whose share is gone and whose record was removed.",
+          "default": []
+        },
+        "stopping": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "description": "Ports whose tunnel is still tearing down; the `shares` topic reports\nthe end.",
+          "default": []
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "description": "Ports whose tunnel could not be stopped; stop again to retry.",
+          "default": []
+        },
+        "message": {
+          "type": "string",
+          "description": "One line for a status bar.",
+          "default": ""
+        }
+      },
+      "description": "Reply of `shares.stop`."
+    },
+    "ForwardAddReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree with a running sandbox."
+        },
+        "container_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The port inside the sandbox."
+        }
+      },
+      "required": [
+        "worktree",
+        "container_port"
+      ],
+      "description": "`forwards.add`: forward a sandbox port to a host port from the service."
+    },
+    "ForwardAddReply": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "container_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "host_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The host port that was bound."
+        },
+        "url": {
+          "type": "string"
+        },
+        "remapped": {
+          "type": "boolean",
+          "description": "Whether the host port differs from the container port."
+        }
+      },
+      "required": [
+        "worktree",
+        "container_port",
+        "host_port",
+        "url",
+        "remapped"
+      ],
+      "description": "Reply of `forwards.add`."
+    },
+    "ForwardRemoveReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "container_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "worktree",
+        "container_port"
+      ],
+      "description": "`forwards.remove`: remove a service-supervised forward."
+    },
+    "ForwardRemoveReply": {
+      "type": "object",
+      "properties": {
+        "removed": {
+          "type": "boolean",
+          "description": "Whether a forward was running and was removed."
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "description": "Reply of `forwards.remove`."
     },
     "Decision": {
       "type": "string",

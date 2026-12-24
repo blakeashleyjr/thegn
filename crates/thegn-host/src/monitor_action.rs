@@ -76,6 +76,7 @@ pub struct Dispatched {
 
 pub fn dispatch(
     req: ContainerRequest,
+    remote: bool,
     cfg: &Config,
     session: &mut Session,
     panes: &mut Panes,
@@ -87,6 +88,9 @@ pub fn dispatch(
         notice: s,
         opened_pane: false,
     };
+    if remote {
+        return notice("remote monitor container actions are not available".into());
+    }
     // Structural ownership: a foreign name yields no witness, so nothing runs.
     let Some(owned) = OwnedContainer::claim(&req.name) else {
         return notice(format!("{} is not a thegn-owned container", req.name));
@@ -347,6 +351,7 @@ mod tests {
                     backend: "docker".into(),
                     running: true,
                 },
+                false,
                 &Config::default(),
                 &mut session,
                 &mut panes,
@@ -411,5 +416,39 @@ mod tests {
             "stop x",
         );
         assert!(succeeded.ok);
+    }
+
+    #[test]
+    fn remote_owned_container_rows_cannot_dispatch_any_monitor_action() {
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut session = Session::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut panes = Panes::new(tx);
+        for kind in [
+            ContainerReqKind::Stop,
+            ContainerReqKind::Restart,
+            ContainerReqKind::Remove,
+            ContainerReqKind::Logs,
+            ContainerReqKind::Shell,
+        ] {
+            let dispatched = dispatch(
+                ContainerRequest {
+                    kind,
+                    name: "thegn-test".into(),
+                    backend: "docker".into(),
+                    running: true,
+                },
+                true,
+                &Config::default(),
+                &mut session,
+                &mut panes,
+                0,
+                Rect::full(80, 24),
+                &waker,
+            );
+            assert!(!dispatched.opened_pane, "{kind:?}");
+            assert!(dispatched.notice.contains("remote"), "{kind:?}");
+        }
+        assert!(session.active_tab().is_none());
     }
 }

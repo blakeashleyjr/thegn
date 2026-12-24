@@ -72,6 +72,30 @@ pub(crate) enum SandboxKey {
     Confirm(MenuOverlay),
 }
 
+/// What a remote TUI says for a Sandbox key. The rows are the service host's
+/// containers (the `containers` topic), while stop, restart and logs run the
+/// container engine on *this* machine, so acting on one could hit a same-named
+/// local container. Refused until `containers.control` is served remotely.
+pub(crate) const REMOTE_REFUSAL: &str =
+    "container actions run on this machine; the list is the service host's — run them there";
+
+/// [`key`] for a TUI that may be attached to a remote service: refuses every
+/// action when `remote`.
+pub(crate) fn key_at(
+    c: char,
+    containers: &[ContainerInfo],
+    active: &str,
+    show_all: bool,
+    width: PanelWidth,
+    cursor: usize,
+    remote: bool,
+) -> SandboxKey {
+    if remote {
+        return SandboxKey::Refused(REMOTE_REFUSAL.into());
+    }
+    key(c, containers, active, show_all, width, cursor)
+}
+
 pub(crate) fn key(
     c: char,
     containers: &[ContainerInfo],
@@ -324,6 +348,22 @@ mod tests {
             arg: "podman\u{1f}thegn-foo".into(),
         };
         assert!(resolve_choice(&choice, &containers).is_some_and(|result| result.is_err()));
+    }
+
+    #[test]
+    fn a_remote_tui_refuses_every_container_action() {
+        let containers = fixtures();
+        let own = containers[0].name.clone();
+        for action in ['s', 'r', 'l'] {
+            match key_at(action, &containers, &own, true, PanelWidth::Full, 0, true) {
+                SandboxKey::Refused(status) => assert_eq!(status, REMOTE_REFUSAL),
+                _ => panic!("{action}: a remote TUI must not run the local engine"),
+            }
+        }
+        assert!(matches!(
+            key_at('s', &containers, &own, true, PanelWidth::Full, 0, false),
+            SandboxKey::Confirm(_)
+        ));
     }
 
     #[test]

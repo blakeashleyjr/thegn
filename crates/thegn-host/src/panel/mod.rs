@@ -248,6 +248,15 @@ pub enum Section {
     Help,
 }
 
+/// Which side a System-tab section's data lives on ([`Section::system_locality`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locality {
+    /// Fed from the service's topics: correct for a remote TUI.
+    Service,
+    /// Read from the machine the TUI runs on.
+    Seat,
+}
+
 /// The accordion's built-in display order — the default when `[panel]
 /// sections` is unset. Grouped by tab:
 /// - Git (5): Changes, Commits, Branches, Stash, Files
@@ -362,6 +371,36 @@ impl Section {
             | Section::Keys => PanelTab::System,
             Section::Help => PanelTab::Help,
         }
+    }
+
+    /// Where a System-tab section's data comes from when the TUI is attached
+    /// to a remote service; `None` outside the System tab.
+    ///
+    /// `Service`: the section is fed from a service topic, so a remote TUI
+    /// shows the service host's facts. `Seat`: the section still reads this
+    /// machine (its database, logs, config, processes), so a remote TUI shows
+    /// the seat's own data and the panel labels it `seat`. Keys and media are
+    /// seat facts by nature; the rest move to `Service` as their topics and
+    /// verbs land (shares and forwards wait on the service-owned supervisors).
+    pub fn system_locality(self) -> Option<Locality> {
+        match self {
+            Section::Sandbox | Section::Usage => Some(Locality::Service),
+            Section::Notifications
+            | Section::Logs
+            | Section::Hosts
+            | Section::Environments
+            | Section::Share
+            | Section::Forward
+            | Section::Telemetry
+            | Section::Keys
+            | Section::Media => Some(Locality::Seat),
+            _ => None,
+        }
+    }
+
+    /// Whether a remote TUI labels this section `seat` ([`Self::system_locality`]).
+    pub fn seat_labelled(self, remote: bool) -> bool {
+        remote && self.system_locality() == Some(Locality::Seat)
     }
 
     /// The sections that share [`gitui::GitUi`] state and the Full-width git frame.
@@ -2049,6 +2088,31 @@ pub fn accordion_key(key: &KeyCode, mods: Modifiers, ui: &PanelUi) -> Option<Pan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_system_section_is_served_remotely_or_labelled_seat() {
+        for section in SECTION_ORDER {
+            let locality = section.system_locality();
+            assert_eq!(
+                locality.is_some(),
+                section.tab() == PanelTab::System,
+                "{section:?}: System sections, and only they, declare a locality"
+            );
+            // A local TUI never labels anything.
+            assert!(!section.seat_labelled(false), "{section:?}");
+            assert_eq!(
+                section.seat_labelled(true),
+                locality == Some(Locality::Seat),
+                "{section:?}"
+            );
+        }
+        // Fed from service topics (`containers`, `usage`).
+        assert!(!Section::Sandbox.seat_labelled(true));
+        assert!(!Section::Usage.seat_labelled(true));
+        // Shares and forwards still read this machine's supervisors.
+        assert!(Section::Share.seat_labelled(true));
+        assert!(Section::Forward.seat_labelled(true));
+    }
 
     #[test]
     fn hydration_keeps_short_page_appended_after_its_snapshot() {

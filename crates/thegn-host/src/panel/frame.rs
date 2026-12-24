@@ -751,6 +751,12 @@ pub fn build_panel(
             left.push(sp(1));
         }
         left.push(label);
+        // A remote TUI marks the System sections that still show this
+        // machine's data rather than the service host's.
+        if section.seat_labelled(model.view_remote) {
+            left.push(sp(1));
+            left.push(seg(Tok::Slot(S::Ghost), "seat"));
+        }
         let right = if section == crate::panel::Section::Help {
             // A Split row lets its right side win, so an unbounded query
             // pushed the section label off the row and `cut` dropped the
@@ -932,7 +938,11 @@ fn rail_rows_and_spans(ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpa
     for (i, section) in visible.iter().copied().enumerate() {
         let on = section == ui.open;
         let num = crate::panel::section_digit(i).map(|digit| digit.to_string());
-        let label = section.label();
+        let label = if section.seat_labelled(model.view_remote) {
+            format!("{} seat", section.label())
+        } else {
+            section.label().to_owned()
+        };
         let entry_w =
             num.as_ref().map_or(0, |number| number.chars().count() + 1) + label.chars().count();
         let sep_w = if x > 1 { 3 } else { 0 };
@@ -2275,6 +2285,47 @@ mod tests {
         assert!(frame.rows.iter().any(|row| {
             matches!(row.hit, Some(super::super::PanelHit::OpenSection(section)) if section.tab() == PanelTab::Work)
         }));
+    }
+
+    #[test]
+    fn a_remote_tui_labels_seat_sections_in_the_system_accordion() {
+        let header = |model: &FrameModel, width, open, section: Section| {
+            let mut ui = chip_ui(width, open);
+            ui.tab = PanelTab::System;
+            build_panel(model, &ui, 60, 60, true)
+                .rows
+                .iter()
+                .find(|row| {
+                    matches!(row.hit, Some(super::super::PanelHit::OpenSection(s)) if s == section)
+                })
+                .map(|row| text_of(&row.line))
+                .unwrap_or_else(|| panic!("{section:?} row is drawn"))
+        };
+        let mut model = model_with(PanelData::default());
+        assert!(!header(&model, crate::layout::PanelWidth::Normal, Section::Share, Section::Share)
+            .contains("seat"));
+        model.view_remote = true;
+        for width in [crate::layout::PanelWidth::Normal, crate::layout::PanelWidth::Half] {
+            assert!(header(&model, width, Section::Share, Section::Share).contains("share seat"));
+            assert!(header(&model, width, Section::Forward, Section::Forward)
+                .contains("forward seat"));
+        }
+        // The Sandbox section draws the service host's containers topic.
+        assert!(!header(
+            &model,
+            crate::layout::PanelWidth::Normal,
+            Section::Sandbox,
+            Section::Sandbox
+        )
+        .contains("seat"));
+
+        let mut full = chip_ui(crate::layout::PanelWidth::Full, Section::Share);
+        full.tab = PanelTab::System;
+        let frame = build_panel(&model, &full, 100, 50, true);
+        assert!(frame.rows.iter().any(|row| text_of(&row.line).contains("share seat")));
+        let span = frame.rail.iter().find(|span| span.section == Section::Share).unwrap();
+        assert!(span.row < frame.rows.len());
+        assert!(span.cols.start < span.cols.end);
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub(crate) mod workers;
 pub(crate) mod tui_seed;
 pub(crate) mod view_calendar;
 pub(crate) mod view_config;
+pub(crate) mod view_containers;
 pub(crate) mod view_db_watch;
 pub(crate) mod view_metrics;
 pub(crate) mod view_notifications;

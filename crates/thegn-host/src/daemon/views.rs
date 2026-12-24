@@ -352,6 +352,20 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         time_driven: false,
         user_level: true,
     },
+    // The service host's containers: one engine listing per build on the
+    // blocking pool, re-listed every 5 s while subscribed. Workspace data
+    // (it describes the service host), so not user-level.
+    TopicSpec {
+        kind: "containers",
+        pacing: Pacing {
+            debounce: Duration::from_millis(100),
+            min_interval: Duration::from_secs(2),
+            max_wait: Duration::from_secs(5),
+        },
+        feed: None,
+        time_driven: true,
+        user_level: false,
+    },
     TopicSpec {
         kind: "lead",
         pacing: Pacing {
@@ -1980,6 +1994,7 @@ pub(crate) fn features() -> Vec<String> {
         FEATURE_CALENDAR_V1.to_owned(),
         thegn_core::view::FEATURE_PIPELINE_V1.to_owned(),
         thegn_core::view::FEATURE_SHARES_V1.to_owned(),
+        thegn_core::view::FEATURE_CONTAINERS_V1.to_owned(),
         thegn_core::view::FEATURE_PLUGINS_V1.to_owned(),
         thegn_core::features::FEATURE_OBSERVER_READONLY.to_owned(),
         thegn_core::features::FEATURE_INPUT_ACK_V1.to_owned(),
@@ -2132,6 +2147,7 @@ impl TopicBuilder for ServiceBuilder {
                     super::view_db_watch::ensure_watching(&svc).await;
                     super::view_shares::build(&svc).await
                 }
+                TopicId::Containers => super::view_containers::build(&svc).await,
                 TopicId::Lead => {
                     let cfg = super::view_config::current(&svc);
                     let now_ms = thegn_core::util::now_ms();
@@ -2243,6 +2259,7 @@ impl TopicBuilder for ServiceBuilder {
             // Pipeline and shares have no clock: they are poked by writes
             // (`view_db_watch`), never by a timer.
             TopicId::Pipeline | TopicId::Shares => None,
+            TopicId::Containers => Some(super::view_containers::REFRESH),
             TopicId::Plugins => Some(super::view_plugins::LIVENESS_REFRESH),
             TopicId::PanelSection {
                 section: PanelSection::Pr,
