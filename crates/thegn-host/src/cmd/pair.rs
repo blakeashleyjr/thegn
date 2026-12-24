@@ -15,6 +15,8 @@ use thegn_core::db::Db;
 use thegn_core::outln;
 use thegn_core::store::{ControlStore, PairingRow};
 use thegn_svc::control::auth;
+#[cfg(feature = "iroh")]
+use thegn_svc::control::direct_peer::ProfileRelay;
 
 #[derive(clap::Subcommand, Clone)]
 pub enum PairAction {
@@ -73,7 +75,7 @@ pub enum PairAction {
     Revoke { id: String },
     /// Approve a parked token (the `[serve] require_approval` flow).
     Approve { id: String },
-    /// Direct-only Iroh control pairing and the reconnectable scoped profile.
+    /// Iroh control pairing over direct or relay paths and the reconnectable scoped profile.
     #[cfg(feature = "iroh")]
     Direct {
         #[command(subcommand)]
@@ -139,8 +141,32 @@ struct DirectProfile {
     token_ref: String,
     pairing_id: String,
     scopes: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The relay policy `me` dials under. Absent in profiles saved before it
+    /// existed, which fall back to `relay_urls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<ProfileRelay>,
+    /// Legacy relay URL list; read for older profiles, never written.
+    #[serde(default, skip_serializing)]
     relay_urls: Vec<String>,
+}
+
+#[cfg(feature = "iroh")]
+impl DirectProfile {
+    /// The saved relay policy, validated. Older profiles derive it from their
+    /// relay URL list (none means direct-only).
+    fn relay(&self) -> Result<ProfileRelay> {
+        match &self.relay {
+            Some(relay) => {
+                anyhow::ensure!(
+                    self.relay_urls.is_empty(),
+                    "saved direct peer profile has both `relay` and legacy `relay_urls`"
+                );
+                relay.policy()?;
+                Ok(relay.clone())
+            }
+            None => ProfileRelay::from_urls(&self.relay_urls),
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -624,7 +650,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 !addresses.is_empty() || !relay_urls.is_empty(),
                 "give at least one --address or --relay-url"
             );
-            relay_policy(&relay_urls).context("validate --relay-url")?;
+            ProfileRelay::from_urls(&relay_urls).context("validate --relay-url")?;
             let relay_count = relay_urls.len();
             let scopes = ScopeSet::parse(&scope);
             anyhow::ensure!(!scopes.is_empty(), "no valid scopes in {scope:?}");
@@ -688,7 +714,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
             let (endpoint, relay) = invitation_endpoint(&invite)?;
             let client = ControlClient::new(ControlAddr::Iroh {
                 endpoint: endpoint.clone(),
-                relay: relay.clone(),
+                relay: relay.policy()?,
                 token: String::new(),
             })
             .with_iroh_secret(&client_identity(name)?);
@@ -722,11 +748,13 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 token_ref,
                 pairing_id: pairing_id.to_owned(),
                 scopes: scopes.to_owned(),
-                relay_urls: invite.relay_urls,
+                relay: Some(relay),
+                relay_urls: Vec::new(),
             };
             let dir = profile_dir()?;
             dir.write_owner_only_atomic(&format!("{name}.json"), &serde_json::to_vec(&profile)?)?;
             let line = direct_redeem_line(name, &profile.endpoint.id.to_string(), &profile.scopes);
+            let line = format!("{line} · {}", relay_label(profile.relay()?.urls().len()));
             outln!("{}", line);
         }
         DirectAction::Me { name, json } => {
@@ -734,12 +762,12 @@ fn run_direct(action: DirectAction) -> Result<()> {
             let client = ControlClient::new(addr).with_iroh_secret(&client_identity(&name)?);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?;
-            let reply = runtime.block_on(async {
-                let reply = client.me_with_path().await;
-                client.close_iroh_session().await;
-                reply
-            })?;
+                .build()?
+                .block_on(async {
+                    let reply = client.me_with_path().await;
+                    client.close_iroh_session().await;
+                    reply
+                })?;
             if json {
                 let value = redact_json_credentials(me_json(reply.me, reply.path.as_ref())?);
                 super::emit_json(&value)?;
@@ -783,7 +811,7 @@ fn load_peer(name: &str) -> Result<(DirectProfile, thegn_svc::control::client::C
     let token = crate::secret::resolve(&profile.token_ref).context("resolve direct peer token")?;
     let addr = thegn_svc::control::client::ControlAddr::Iroh {
         endpoint: profile.endpoint.clone(),
-        relay: relay_policy(&profile.relay_urls)?,
+        relay: profile.relay()?.policy()?,
         token,
     };
     Ok((profile, addr))
@@ -801,6 +829,15 @@ fn ensure_stored_token_ref(token_ref: &str) -> Result<()> {
         "saved direct peer token reference must use the keyring or protected file store"
     );
     Ok(())
+}
+
+#[cfg(feature = "iroh")]
+fn relay_label(relays: usize) -> String {
+    match relays {
+        0 => "direct only".to_owned(),
+        1 => "1 relay".to_owned(),
+        n => format!("{n} relays"),
+    }
 }
 
 #[cfg(feature = "iroh")]
@@ -1265,6 +1302,15 @@ mod direct_tests {
         );
     }
 
+    fn relay_endpoint() -> iroh::EndpointAddr {
+        iroh::EndpointAddr::from_parts(
+            iroh::SecretKey::from_bytes(&[7; 32]).public(),
+            [iroh::TransportAddr::Relay(
+                iroh::RelayUrl::from_str("https://relay.example.com/").unwrap(),
+            )],
+        )
+    }
+
     #[test]
     fn direct_profile_without_relay_field_still_loads() {
         let endpoint = iroh::EndpointAddr::from_parts(
@@ -1278,53 +1324,112 @@ mod direct_tests {
             "scopes": "read"
         });
         let profile: DirectProfile = serde_json::from_value(old_profile).unwrap();
-        assert!(profile.relay_urls.is_empty());
+        assert_eq!(profile.relay().unwrap(), ProfileRelay::Disabled);
         assert_eq!(
-            relay_policy(&profile.relay_urls).unwrap(),
+            profile.relay().unwrap().policy().unwrap(),
             thegn_svc::control::iroh::RelayPolicy::Disabled
         );
-
-        let serialized = serde_json::to_value(&profile).unwrap();
-        assert!(serialized.get("relay_urls").is_none());
     }
 
     #[test]
-    fn direct_redeem_uses_custom_relay_policy_for_relay_invitations() {
-        let relay_urls = vec![
-            "https://relay.example.com/".into(),
-            "https://relay2.example.com/".into(),
-        ];
-        let invite = Invitation::new(
-            iroh::SecretKey::from_bytes(&[7; 32]).public().to_string(),
-            Vec::new(),
-            relay_urls.clone(),
-            "tgc1_x".into(),
-            String::new(),
-        )
-        .unwrap();
-        let (endpoint, policy) = invitation_endpoint(&invite).unwrap();
-        let relays = relay_urls
-            .iter()
-            .map(|url| iroh::RelayUrl::from_str(url).unwrap())
-            .collect::<Vec<_>>();
-        assert!(
-            endpoint
-                .addrs
-                .contains(&iroh::TransportAddr::Relay(relays[0].clone()))
-        );
+    fn legacy_relay_url_profile_loads_as_custom_policy() {
+        let legacy = serde_json::json!({
+            "endpoint": serde_json::to_value(relay_endpoint()).unwrap(),
+            "token_ref": "keyring:x",
+            "pairing_id": "p",
+            "scopes": "read",
+            "relay_urls": ["https://relay.example.com/"]
+        });
+        let profile: DirectProfile = serde_json::from_value(legacy).unwrap();
         assert_eq!(
-            policy,
-            thegn_svc::control::iroh::RelayPolicy::Custom(relays)
+            profile.relay().unwrap(),
+            ProfileRelay::Custom {
+                urls: vec!["https://relay.example.com/".into()]
+            }
         );
+        // Rewriting it stores the policy, not the legacy list.
+        let rewritten = serde_json::to_value(DirectProfile {
+            relay: Some(profile.relay().unwrap()),
+            relay_urls: Vec::new(),
+            ..profile
+        })
+        .unwrap();
+        assert!(rewritten.get("relay_urls").is_none());
+        assert_eq!(rewritten["relay"]["mode"], "custom");
+    }
+
+    #[test]
+    fn relay_profile_stores_its_policy_and_round_trips() {
+        let relay = ProfileRelay::Custom {
+            urls: vec![
+                "https://relay.example.com/".into(),
+                "https://relay2.example.com/".into(),
+            ],
+        };
+        let profile = DirectProfile {
+            endpoint: relay_endpoint(),
+            token_ref: "keyring:x".into(),
+            pairing_id: "p".into(),
+            scopes: "read".into(),
+            relay: Some(relay.clone()),
+            relay_urls: Vec::new(),
+        };
+        let value = serde_json::to_value(&profile).unwrap();
+        assert_eq!(value["relay"]["mode"], "custom");
+        assert!(value.get("relay_urls").is_none());
+        let loaded: DirectProfile = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.relay().unwrap(), relay);
+        assert_eq!(
+            loaded.relay().unwrap().policy().unwrap(),
+            thegn_svc::control::iroh::RelayPolicy::Custom(vec![
+                iroh::RelayUrl::from_str("https://relay.example.com/").unwrap(),
+                iroh::RelayUrl::from_str("https://relay2.example.com/").unwrap(),
+            ])
+        );
+    }
+
+    #[test]
+    fn saved_profile_with_credentialed_relay_is_refused_without_echoing_it() {
+        let profile = DirectProfile {
+            endpoint: relay_endpoint(),
+            token_ref: "keyring:x".into(),
+            pairing_id: "p".into(),
+            scopes: "read".into(),
+            relay: Some(ProfileRelay::Custom {
+                urls: vec!["https://user:secret@relay.example.com/".into()],
+            }),
+            relay_urls: Vec::new(),
+        };
+        let error = format!("{:#}", profile.relay().unwrap_err());
+        assert!(error.contains("index 0"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+
+        let mixed = serde_json::json!({
+            "endpoint": serde_json::to_value(relay_endpoint()).unwrap(),
+            "token_ref": "keyring:x",
+            "pairing_id": "p",
+            "scopes": "read",
+            "relay": {"mode": "disabled"},
+            "relay_urls": ["https://relay.example.com/"]
+        });
+        let profile: DirectProfile = serde_json::from_value(mixed).unwrap();
+        assert!(profile.relay().is_err());
     }
 
     #[test]
     fn relay_url_errors_do_not_echo_credentials() {
-        let error = relay_policy(&["https://user:secret@relay.example.com/".into()])
+        let error = ProfileRelay::from_urls(&["https://user:secret@relay.example.com/".into()])
             .unwrap_err()
             .to_string();
         assert!(error.contains("index 0"));
         assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn redeem_summary_names_the_relay_policy() {
+        assert_eq!(relay_label(0), "direct only");
+        assert_eq!(relay_label(1), "1 relay");
+        assert_eq!(relay_label(2), "2 relays");
     }
 
     #[test]
@@ -1345,36 +1450,6 @@ mod direct_tests {
         thegn_core::fsperm::write_owner_only_new(&oversized_path, &oversized).unwrap();
         assert!(read_invitation(Some(oversized_path)).is_err());
         assert!(read_invitation_from(std::io::Cursor::new(oversized)).is_err());
-    }
-
-    #[test]
-    fn relay_profile_serialization_preserves_multiple_relays() {
-        let endpoint = iroh::EndpointAddr::from_parts(
-            iroh::SecretKey::from_bytes(&[7; 32]).public(),
-            [iroh::TransportAddr::Relay(
-                iroh::RelayUrl::from_str("https://relay.example.com/").unwrap(),
-            )],
-        );
-        let profile = DirectProfile {
-            endpoint,
-            token_ref: "keyring:x".into(),
-            pairing_id: "p".into(),
-            scopes: "read".into(),
-            relay_urls: vec![
-                "https://relay.example.com/".into(),
-                "https://relay2.example.com/".into(),
-            ],
-        };
-        let bytes = serde_json::to_vec(&profile).unwrap();
-        let loaded: DirectProfile = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(loaded.relay_urls, profile.relay_urls);
-        assert_eq!(
-            relay_policy(&loaded.relay_urls).unwrap(),
-            thegn_svc::control::iroh::RelayPolicy::Custom(vec![
-                iroh::RelayUrl::from_str("https://relay.example.com/").unwrap(),
-                iroh::RelayUrl::from_str("https://relay2.example.com/").unwrap(),
-            ])
-        );
     }
 }
 
