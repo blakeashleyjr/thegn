@@ -193,7 +193,7 @@ pub fn validate_presets(cfg: &Config) -> Vec<String> {
     out
 }
 
-/// Soft, best-effort warnings surfaced at config load (never block a launch):
+/// Soft, best-effort warnings surfaced by `config validate`/`doctor` (never block a launch):
 /// duplicate preset names (first wins) and a `[[worktree_templates]] preset`
 /// ref naming no configured preset. An unknown saved-`layout` ref is checked at
 /// apply time (it needs the SQLite layout registry) and falls back to

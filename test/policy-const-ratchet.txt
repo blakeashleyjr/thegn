@@ -50,7 +50,6 @@ crates/thegn-host/src/cmd/doctor_lead.rs 1
 crates/thegn-host/src/cmd/doctor_remote.rs 2
 crates/thegn-host/src/cmd/env.rs 4
 crates/thegn-host/src/cmd/env_image.rs 1
-crates/thegn-host/src/cmd/env_reap.rs 1
 crates/thegn-host/src/cmd/env_status.rs 1
 crates/thegn-host/src/cmd/fleet.rs 2
 crates/thegn-host/src/cmd/fleet_inspect.rs 1
@@ -133,7 +132,6 @@ crates/thegn-host/src/e2e_freeze.rs 1
 crates/thegn-host/src/fd_limit.rs 1
 crates/thegn-host/src/fff_backend.rs 4
 crates/thegn-host/src/fleet_read.rs 2
-crates/thegn-host/src/fly_reaper.rs 2
 crates/thegn-host/src/font.rs 7
 crates/thegn-host/src/frame_write.rs 1
 crates/thegn-host/src/frame_writer.rs 3
@@ -156,7 +154,7 @@ crates/thegn-host/src/handlers/usage_alert.rs 1
 crates/thegn-host/src/handlers/worktree_attach.rs 2
 crates/thegn-host/src/handlers/worktree_launch.rs 2
 crates/thegn-host/src/heavy_slot.rs 3
-crates/thegn-host/src/hibernator.rs 5
+crates/thegn-host/src/hibernator.rs 4
 crates/thegn-host/src/hook_run.rs 6
 crates/thegn-host/src/host_flow.rs 2
 crates/thegn-host/src/hydrate.rs 19
@@ -288,7 +286,6 @@ crates/thegn-host/src/sidebar_view.rs 3
 crates/thegn-host/src/skill_seed.rs 1
 crates/thegn-host/src/spawn_progress.rs 5
 crates/thegn-host/src/sprite_bridge.rs 6
-crates/thegn-host/src/sprites_reaper.rs 3
 crates/thegn-host/src/ssh_probe.rs 2
 crates/thegn-host/src/state_gc.rs 4
 crates/thegn-host/src/statusbar_fit.rs 1
@@ -305,13 +302,10 @@ crates/thegn-host/src/toast.rs 2
 crates/thegn-host/src/update_notice.rs 1
 crates/thegn-host/src/vercel_bridge.rs 2
 crates/thegn-host/src/vercel_login.rs 1
-crates/thegn-host/src/vercel_reaper.rs 2
 crates/thegn-host/src/view_feed.rs 1
 crates/thegn-host/src/voice.rs 2
 crates/thegn-host/src/voice_worker.rs 1
-crates/thegn-host/src/vps_reaper.rs 3
 crates/thegn-host/src/welcome.rs 5
-crates/thegn-host/src/worker_reaper.rs 1
 crates/thegn-host/src/worker_ui/source.rs 1
 crates/thegn-host/src/worker_ui/transcript.rs 3
 crates/thegn-host/src/workspace_create.rs 8
