@@ -2828,6 +2828,13 @@
       ]
     },
     {
+      "issue": "THE-4032",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "select-installed-instance"
+      ]
+    },
+    {
       "issue": "THE-4037",
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
