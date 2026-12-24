@@ -466,13 +466,10 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
     recv_frames(&mut sub, 2).await; // sidebar + worktrees
     sub.control.subscribe(std::slice::from_ref(&wt0));
     recv_frames(&mut sub, 1).await;
-    // Let the git panel's first build (which clears its worktree's facts and
-    // pokes the sidebar, by design) and the sidebar rebuild it asks for finish.
-    // The sidebar's pacing floor between two builds is 2s, and that rebuild
-    // waits it out on the real clock, so settle for longer than the floor: a
-    // rebuild still pending when the clock is paused would fire on the first
-    // advance and count as an idle git call.
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    // Let the git panel build, its sidebar rebuild, and the follow-up rebuild
+    // from landed glyph reads finish. Each sidebar build is paced by 2s, so
+    // settle for more than two pacing floors before pausing the clock.
+    tokio::time::sleep(Duration::from_millis(4600)).await;
     let baseline: Vec<usize> = paths.iter().map(|p| recording.glyph_reads_of(p)).collect();
     assert!(
         baseline.iter().all(|reads| *reads >= 1),
@@ -538,6 +535,294 @@ async fn an_idle_subscribed_daemon_makes_zero_git_calls() {
     .await
     .expect("an external HEAD change is re-read through the watcher");
     assert_eq!(recording.glyph_reads_of(&paths[0]), before_event[0]);
+}
+
+struct SleepyGit {
+    inner: Arc<dyn thegn_svc::git::GitBackend>,
+    starts: std::sync::Mutex<Vec<String>>,
+    active: AtomicUsize,
+    maximum: AtomicUsize,
+}
+
+impl SleepyGit {
+    fn new() -> Self {
+        Self {
+            inner: thegn_svc::git::backend_for(Default::default()),
+            starts: std::sync::Mutex::new(Vec::new()),
+            active: AtomicUsize::new(0),
+            maximum: AtomicUsize::new(0),
+        }
+    }
+
+    fn read(&self, loc: &thegn_core::remote::GitLoc) -> thegn_svc::git::GlyphReads {
+        self.starts.lock().unwrap().push(loc.path().to_string());
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.maximum.fetch_max(active, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        let result = self.inner.glyph_reads(loc);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+impl thegn_core::seam::Probe for SleepyGit {
+    fn probe(&self) -> thegn_core::seam::ProbeReport {
+        self.inner.probe()
+    }
+}
+
+impl thegn_svc::git::GitBackend for SleepyGit {
+    fn status(
+        &self,
+        loc: &thegn_core::remote::GitLoc,
+    ) -> anyhow::Result<Vec<thegn_svc::git::FileStatus>> {
+        self.inner.status(loc)
+    }
+
+    fn diff_files(
+        &self,
+        loc: &thegn_core::remote::GitLoc,
+        base: &str,
+    ) -> anyhow::Result<Vec<thegn_svc::git::DiffEntry>> {
+        self.inner.diff_files(loc, base)
+    }
+
+    fn branches(
+        &self,
+        loc: &thegn_core::remote::GitLoc,
+    ) -> anyhow::Result<Vec<thegn_svc::git::Branch>> {
+        self.inner.branches(loc)
+    }
+
+    fn current_branch(&self, loc: &thegn_core::remote::GitLoc) -> anyhow::Result<String> {
+        self.inner.current_branch(loc)
+    }
+
+    fn ahead_behind(
+        &self,
+        loc: &thegn_core::remote::GitLoc,
+    ) -> anyhow::Result<Option<(usize, usize)>> {
+        self.inner.ahead_behind(loc)
+    }
+
+    fn glyph_reads(&self, loc: &thegn_core::remote::GitLoc) -> thegn_svc::git::GlyphReads {
+        self.read(loc)
+    }
+
+    fn glyph_reads_with_submodules(
+        &self,
+        loc: &thegn_core::remote::GitLoc,
+        _include_submodules: bool,
+    ) -> thegn_svc::git::GlyphReads {
+        self.read(loc)
+    }
+
+    fn worktrees(
+        &self,
+        root: &std::path::Path,
+    ) -> anyhow::Result<Vec<thegn_svc::git::WorktreeInfo>> {
+        self.inner.worktrees(root)
+    }
+
+    fn add_worktree(
+        &self,
+        root: &std::path::Path,
+        branch: &str,
+        base: &str,
+        path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        self.inner.add_worktree(root, branch, base, path)
+    }
+
+    fn remove_worktree(
+        &self,
+        root: &std::path::Path,
+        path: &std::path::Path,
+        delete_branch: bool,
+    ) -> anyhow::Result<()> {
+        self.inner.remove_worktree(root, path, delete_branch)
+    }
+}
+
+fn glyph_row(path: String, repo_root: String, position: i64) -> thegn_core::models::WorktreeRow {
+    thegn_core::models::WorktreeRow {
+        worktree: path,
+        branch: "main".into(),
+        agent: String::new(),
+        created_at: 0,
+        repo_root,
+        tab_name: String::new(),
+        session_name: String::new(),
+        location: String::new(),
+        position,
+        sandbox_backend: None,
+        observed_backend: None,
+        folder_id: None,
+        env_name: None,
+        sandbox_profile: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_glyph_reads_run_bounded_parallel() {
+    let builder = Arc::new(Ticking {
+        builds: AtomicUsize::new(0),
+        refresh: None,
+    });
+    let hub = hub(&builder);
+    let sleepy = Arc::new(SleepyGit::new());
+    let queue = (0..200)
+        .map(|n| {
+            glyph_row(format!("/example/worktree-{n}"), "/example/repo".into(), n)
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    super::read_glyphs_in_background(hub.clone(), sleepy.clone(), queue, 4).await;
+    assert!(started.elapsed() < Duration::from_millis(3500));
+    assert_eq!(sleepy.maximum.load(Ordering::SeqCst), 4);
+    assert_eq!(sleepy.starts.lock().unwrap().len(), 200);
+    for n in 0..200 {
+        assert!(hub.glyph_facts(&format!("/example/worktree-{n}")).is_some());
+    }
+}
+
+#[test]
+fn glyph_read_order_prioritizes_focused_workspace_then_sessions() {
+    let rows = (0..12)
+        .map(|n| {
+            let root = if n < 4 { "/example/focused" } else { "/example/repo" };
+            glyph_row(format!("/example/worktree-{n}"), root.into(), n)
+        })
+        .collect();
+    let focused = ["/example/focused".to_string()].into_iter().collect();
+    let sessions = (4..8).map(|n| format!("/example/worktree-{n}")).collect();
+    let ordered = super::glyph_read_order(rows, &focused, &sessions);
+    let paths = ordered.iter().map(|(row, _)| row.worktree.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        &paths[..4],
+        [
+            "/example/worktree-0",
+            "/example/worktree-1",
+            "/example/worktree-2",
+            "/example/worktree-3"
+        ]
+    );
+    assert_eq!(
+        &paths[4..8],
+        [
+            "/example/worktree-4",
+            "/example/worktree-5",
+            "/example/worktree-6",
+            "/example/worktree-7"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalidated_claim_reads_with_the_current_generation_when_dequeued() {
+    let builder = Arc::new(Ticking {
+        builds: AtomicUsize::new(0),
+        refresh: None,
+    });
+    let hub = hub(&builder);
+    let row = glyph_row("/example/worktree".into(), "/example/repo".into(), 0);
+    assert!(hub.claim_glyph_read(&row.worktree));
+    hub.register_paths(&[("wt-id".into(), row.worktree.clone())]);
+    hub.poke(&TopicId::Panel(row.worktree.clone()));
+    let sleepy = Arc::new(SleepyGit::new());
+
+    super::read_glyphs_in_background(hub.clone(), sleepy, vec![row.clone()], 1).await;
+
+    assert!(hub.glyph_facts(&row.worktree).is_some());
+}
+
+#[test]
+fn an_in_flight_read_is_not_claimed_twice_and_invalidation_rejects_it() {
+    let builder = Arc::new(Ticking {
+        builds: AtomicUsize::new(0),
+        refresh: None,
+    });
+    let hub = hub(&builder);
+    let path = "/example/worktree";
+    assert!(hub.claim_glyph_read(path));
+    assert!(!hub.claim_glyph_read(path));
+    assert!(hub.finish_glyph_read(path, 0, Some((1, 2, 3))));
+    assert!(hub.claim_glyph_read(path));
+    hub.register_paths(&[("wt-id".into(), path.into())]);
+    hub.poke(&TopicId::Panel(path.into()));
+    assert!(!hub.finish_glyph_read(path, 0, Some((4, 5, 6))));
+    assert!(hub.glyph_facts(path).is_none());
+    assert!(hub.claim_glyph_read(path));
+}
+
+async fn next_sidebar(
+    sub: &mut thegn_svc::control::ViewSubscription,
+) -> thegn_core::view::SidebarView {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), sub.frames.recv())
+            .await
+            .expect("a sidebar frame within 10s")
+            .expect("the stream is open");
+        let body = match frame {
+            EventFrame::ViewSnapshot { topic, body, .. }
+            | EventFrame::ViewDelta { topic, body, .. }
+                if TopicId::parse(&topic) == TopicId::Sidebar => body,
+            _ => continue,
+        };
+        return serde_json::from_str(&body).expect("a sidebar body");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_sidebar_publishes_before_its_git_reads_finish() {
+    use crate::daemon::in_process::InProcessSeed;
+    use thegn_core::config::Config;
+    use thegn_core::db::Db;
+    use thegn_core::store::WorkspaceStore as _;
+
+    let state = crate::testenv::IsolatedState::new();
+    let sleepy = Arc::new(SleepyGit::new());
+    assert!(crate::git_handle::install_for_test(sleepy.clone()));
+    let db = Db::open_memory().expect("in-memory db");
+    let repo = state.root().join("repo").to_string_lossy().into_owned();
+    let paths = (0..200)
+        .map(|n| {
+            state
+                .root()
+                .join(format!("repo/wt{n}"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    for path in &paths {
+        db.put_worktree("tab", &repo, path, "main", None, None).unwrap();
+    }
+    let svc = super::DaemonService::new_in_process(InProcessSeed {
+        config: Arc::new(Config::default()),
+        db: Arc::new(std::sync::Mutex::new(db)),
+        socket: state.root().join("ctl").join("c.sock"),
+        profile_root: state.root().join("profile"),
+    });
+    let mut sub = svc.views.connect();
+    sub.control.subscribe(&[TopicId::Sidebar]);
+    let started = std::time::Instant::now();
+    let first = next_sidebar(&mut sub).await;
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    assert!(first.worktrees.iter().filter(|row| row.git_pending).count() > 100);
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(5500);
+    while paths.iter().any(|path| svc.views.glyph_facts(path).is_none())
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(paths.iter().all(|path| svc.views.glyph_facts(path).is_some()));
+    loop {
+        let later = next_sidebar(&mut sub).await;
+        if later.worktrees.iter().all(|row| !row.git_pending) {
+            break;
+        }
+    }
 }
 
 fn fake_checkout(root: &std::path::Path, name: &str) -> String {
