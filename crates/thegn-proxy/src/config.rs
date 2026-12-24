@@ -447,23 +447,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            thegn_core::proxy::cost::cost_usd(
-                &runtime.price_table,
-                "codex",
-                "gpt",
-                usage,
-                None,
-            ),
+            thegn_core::proxy::cost::cost_usd(&runtime.price_table, "codex", "gpt", usage, None,),
             (0.0, thegn_core::proxy::cost::CostSource::Subscription)
         );
         assert_eq!(
-            thegn_core::proxy::cost::cost_usd(
-                &runtime.price_table,
-                "groq",
-                "llama",
-                usage,
-                None,
-            ),
+            thegn_core::proxy::cost::cost_usd(&runtime.price_table, "groq", "llama", usage, None,),
             (0.0, thegn_core::proxy::cost::CostSource::Unknown)
         );
     }
@@ -620,6 +608,7 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.providers.push(ProviderEntry {
             name: "weighted".into(),
+            base_url: "https://weighted.example.test".into(),
             api_keys: vec![
                 "env:WEIGHTED_MISSING".into(),
                 "env:WEIGHTED_K2".into(),

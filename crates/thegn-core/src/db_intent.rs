@@ -167,7 +167,9 @@ mod tests {
         let (commit_now_tx, commit_now_rx) = mpsc::channel();
         let (commit_tx, commit_rx) = mpsc::channel();
         let commit = std::thread::spawn(move || {
-            match commit_now_rx.recv_timeout(Duration::from_secs(1)) {
+            // Much longer than the coordinator waits below: with equal waits
+            // the writer could stop listening before the coordinator sends.
+            match commit_now_rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     panic!("take contention coordinator stopped before commit")

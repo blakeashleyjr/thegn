@@ -605,7 +605,8 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         let escaped_counter_backend = "provider\\\"quoted\\\\name\\nnext";
-        let escaped_gauge_ident = "provider\\\"quoted\\\\name\\nnext:model";
+        // The identity escapes the provider's backslash, the label both again.
+        let escaped_gauge_ident = "provider\\\"quoted\\\\\\\\name\\nnext:model";
         assert!(body.contains(&format!(
             "model_proxy_backend_attempts_total{{backend=\"{escaped_counter_backend}\",outcome=\"network_error\"}} 1"
         )));

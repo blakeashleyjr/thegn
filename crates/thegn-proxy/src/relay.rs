@@ -318,7 +318,10 @@ pub fn parse_openai_usage(usage: &serde_json::Value) -> Usage {
 pub(crate) fn chunk_has_output(chunk: &OpenAiChunk) -> bool {
     #[cfg(test)]
     test_probe::record_output_check();
-    chunk.content.as_deref().is_some_and(|s| !s.trim().is_empty())
+    chunk
+        .content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
         || !chunk.tool_calls.is_empty()
         || chunk.finish_reason.as_deref() == Some("tool_calls")
 }
@@ -326,7 +329,9 @@ pub(crate) fn chunk_has_output(chunk: &OpenAiChunk) -> bool {
 /// Whether an SSE `data:` line carries usable output (text, a tool call, or a
 /// tool-call finish). Port of `sseChunkHasOutput`.
 pub fn sse_chunk_has_output(line: &[u8]) -> bool {
-    parse_sse_data_line(line).as_ref().is_some_and(chunk_has_output)
+    parse_sse_data_line(line)
+        .as_ref()
+        .is_some_and(chunk_has_output)
 }
 
 /// Maps upstream SSE lines to client bytes while accumulating usage. Each surface
@@ -381,10 +386,7 @@ pub type ByteStream = std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Resu
 
 /// Processes one complete line and clears the buffer while retaining its
 /// capacity for the next line in the stream.
-fn process_line_and_clear<S: StreamSink>(
-    sink: &mut S,
-    line_buf: &mut Vec<u8>,
-) -> (Vec<u8>, bool) {
+fn process_line_and_clear<S: StreamSink>(sink: &mut S, line_buf: &mut Vec<u8>) -> (Vec<u8>, bool) {
     let result = sink.process_line(line_buf);
     line_buf.clear();
     result
@@ -440,8 +442,7 @@ pub async fn peek<S: StreamSink>(
                         if line_buf.last() != Some(&b'\n') {
                             break;
                         }
-                        let (out, has_output) =
-                            process_line_and_clear(&mut sink, &mut line_buf);
+                        let (out, has_output) = process_line_and_clear(&mut sink, &mut line_buf);
                         if has_output {
                             committed = true;
                         }
@@ -455,8 +456,7 @@ pub async fn peek<S: StreamSink>(
                 None => {
                     // EOF: flush any trailing partial line, then decide.
                     if !line_buf.is_empty() {
-                        let (out, has_output) =
-                            process_line_and_clear(&mut sink, &mut line_buf);
+                        let (out, has_output) = process_line_and_clear(&mut sink, &mut line_buf);
                         if has_output {
                             committed = true;
                         }
@@ -745,7 +745,10 @@ where
                     Ok(Ok(()))
                 )
             {
-                tracing::debug!(cause = end.as_str(), "stream error frame could not be delivered");
+                tracing::debug!(
+                    cause = end.as_str(),
+                    "stream error frame could not be delivered"
+                );
             }
         }
         on_finish(RelayStats {
@@ -1014,6 +1017,17 @@ mod tests {
         assert!(output.contains("event: message_stop"));
     }
 
+    /// Nothing of the oversized line is relayed: the client gets the error
+    /// frame that names the cause, and nothing else.
+    fn assert_only_line_cap_frame(output: &[u8]) {
+        let expected = OpenAiSink::default().error_frame(StreamEnd::LineCap);
+        assert!(expected.windows(8).any(|part| part == b"line_cap"));
+        assert_eq!(
+            String::from_utf8_lossy(output),
+            String::from_utf8_lossy(&expected)
+        );
+    }
+
     #[tokio::test]
     async fn oversized_unterminated_sse_line_is_dropped() {
         let bytes = Bytes::from(vec![b'x'; MAX_SSE_LINE_BYTES + 1]);
@@ -1033,7 +1047,7 @@ mod tests {
         while let Some(chunk) = data.next().await {
             output.extend_from_slice(&chunk.unwrap());
         }
-        assert!(output.is_empty());
+        assert_only_line_cap_frame(&output);
     }
 
     async fn chunked_upstream(chunks: Vec<Vec<u8>>) -> String {
@@ -1117,11 +1131,11 @@ mod tests {
                 .into_iter()
                 .map(|chunk| chunk.unwrap())
                 .collect::<Vec<_>>();
-            let output_len = output.iter().map(Bytes::len).sum::<usize>();
+            let output = output.concat();
             if expect_full_line {
-                assert_eq!(output_len, expected_len);
+                assert_eq!(output.len(), expected_len);
             } else {
-                assert_eq!(output_len, 0);
+                assert_only_line_cap_frame(&output);
             }
         }
     }
@@ -1234,8 +1248,12 @@ mod tests {
             partial_line,
             rest,
             sink,
-        } = peek(response, crate::anthropic_stream::AnthropicSink::new("msg_t", "m", 0), cfg)
-            .await
+        } = peek(
+            response,
+            crate::anthropic_stream::AnthropicSink::new("msg_t", "m", 0),
+            cfg,
+        )
+        .await
         else {
             panic!("mock upstream should produce a first event");
         };
@@ -1334,9 +1352,11 @@ mod tests {
             .collect::<Vec<_>>();
         let stats = finished_rx.await.expect("on_finish should run");
         assert_eq!(stats.end, StreamEnd::Eof);
-        assert!(!output
-            .iter()
-            .any(|chunk| String::from_utf8_lossy(chunk).contains("\"error\"")));
+        assert!(
+            !output
+                .iter()
+                .any(|chunk| String::from_utf8_lossy(chunk).contains("\"error\""))
+        );
     }
 
     #[test]
@@ -1500,16 +1520,15 @@ mod tests {
     async fn peek_parses_each_line_once_for_both_builtin_sinks() {
         let openai = peek_parse_counts(OpenAiSink::default()).await;
         assert_eq!(openai, (3, 2));
-        let anthropic = peek_parse_counts(
-            crate::anthropic_stream::AnthropicSink::new("msg", "model", 0),
-        )
+        let anthropic = peek_parse_counts(crate::anthropic_stream::AnthropicSink::new(
+            "msg", "model", 0,
+        ))
         .await;
         assert_eq!(anthropic, (3, 2));
     }
 
     async fn committed_parse_counts<S: StreamSink>(sink: S) -> (usize, usize) {
-        let first =
-            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n");
+        let first = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n");
         let second = Bytes::from_static(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n");
         let rest: ByteStream = Box::pin(futures::stream::iter(vec![
             Ok::<_, reqwest::Error>(first),
@@ -1547,8 +1566,10 @@ mod tests {
     async fn committed_relay_processes_lines_once_without_output_classification() {
         let cases = [
             committed_parse_counts(OpenAiSink::default()).await,
-            committed_parse_counts(crate::anthropic_stream::AnthropicSink::new("msg", "model", 0))
-                .await,
+            committed_parse_counts(crate::anthropic_stream::AnthropicSink::new(
+                "msg", "model", 0,
+            ))
+            .await,
             committed_parse_counts(DefaultParsingSink::default()).await,
         ];
         for counts in cases {
