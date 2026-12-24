@@ -2015,13 +2015,6 @@ pub struct SandboxProfileReply {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CiRunsQuery {
-    #[serde(default)]
-    pub worktree: String,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiLogsQuery {
     #[serde(default)]
     pub worktree: String,
@@ -2064,28 +2057,6 @@ pub struct SessionSearchQuery {
 
 fn default_search_scope() -> String {
     "workspace".to_string()
-}
-
-/// Cached CI run history projected through the control plane. `runs` is kept
-/// as JSON because the provider-neutral CI model intentionally belongs to
-/// `thegn-core` without a control-wire schema dependency; the response still
-/// carries its source (`cache`, `provider`, or `stale-cache`) and timestamp
-/// explicitly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct CiRunsReply {
-    pub worktree: String,
-    pub runs: serde_json::Value,
-    /// Malformed rows discarded from provider output or cached values.
-    #[serde(default)]
-    pub discarded_rows: usize,
-    pub source: String,
-    pub fetched_at: i64,
-    /// Provider operations available for runs and jobs in this response.
-    #[serde(default)]
-    pub caps: CiControlCaps,
-    /// Why a cached list was served after a failed or incomplete provider read (`source == "stale-cache"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stale_reason: Option<String>,
 }
 
 /// One cache-first CI log projection. Entries contain only the bounded,

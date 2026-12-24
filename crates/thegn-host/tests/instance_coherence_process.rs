@@ -16,6 +16,10 @@ fn mixed_dev_roots_refuse_without_touching_database_or_crash_state() {
     fs::write(db_dir.join("thegn.db-wal"), b"existing WAL").expect("seed WAL");
     fs::write(db_dir.join("thegn.db-shm"), b"existing SHM").expect("seed SHM");
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process integration test executes the real doctor CLI"
+    )]
     let output = Command::new(env!("CARGO_BIN_EXE_thegn"))
         .env_clear()
         .env("HOME", home_path)

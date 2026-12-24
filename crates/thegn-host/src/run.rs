@@ -34057,8 +34057,7 @@ async fn event_loop<T: Terminal>(
                                         emu,
                                         focused,
                                         selection,
-                                        saved_text,
-                                        frozen_text.as_deref(),
+                                        (saved_text, frozen_text.as_deref()),
                                         keymap.config().clipboard.copy_pane,
                                         crate::clipboard::MAX_PAYLOAD_BYTES,
                                     );
@@ -35342,8 +35341,7 @@ fn copy_action_text_bounded(
     emu: &dyn crate::emulator::PaneEmulator,
     focused: u32,
     selection: Option<(u32, crate::copymode::Selection)>,
-    saved_text: Option<&str>,
-    frozen_text: Option<&str>,
+    (saved_text, frozen_text): (Option<&str>, Option<&str>),
     mode: thegn_core::config::CopyPaneMode,
     max_bytes: usize,
 ) -> Result<Option<String>, usize> {
@@ -35352,7 +35350,7 @@ fn copy_action_text_bounded(
             .or(frozen_text)
             .map(str::to_owned)
             .or_else(|| copy_selection_text(emu, focused, selection));
-        if let Some(text) = text
+        if let Some(text) = &text
             && text.len() > max_bytes
         {
             Err(text.len())
@@ -35573,9 +35571,9 @@ mod copy_pane_selection_tests {
 
         // Lane-base's selection-dismissal coverage remains useful for the
         // shared held-selection lifecycle, independently of action dispatch.
-        for modifiers in [
-            Modifiers::CTRL | Modifiers::ALT,
-            Modifiers::CTRL | Modifiers::SHIFT,
+        for (modifiers, expected) in [
+            (Modifiers::CTRL | Modifiers::ALT, Action::CopyPane),
+            (Modifiers::CTRL | Modifiers::SHIFT, Action::CopySelection),
         ] {
             let mut emu = AlacrittyEmulator::new(1, 24, 0);
             emu.advance(b"selected text and more");
@@ -35598,11 +35596,10 @@ mod copy_pane_selection_tests {
             let mut keymap = keymap::default_keymap();
             let dispatch =
                 keymap.dispatch(Mode::Normal, Key::modified(KeyCode::Char('c'), modifiers));
-            assert_eq!(dispatch, MatchResult::Matched(Action::CopyPane));
+            assert_eq!(dispatch, MatchResult::Matched(expected));
 
             let text = copy_pane_text(&emu, 7, cleared_mouse_sel);
             assert_eq!(text, "selected text");
-        }
         }
     }
 
@@ -35722,8 +35719,7 @@ mod copy_pane_selection_tests {
                 &emu,
                 7,
                 Some((7, selection)),
-                None,
-                Some(&freeze.extract(&selection)),
+                (None, Some(&freeze.extract(&selection))),
                 thegn_core::config::CopyPaneMode::Screen,
                 crate::clipboard::MAX_PAYLOAD_BYTES,
             ),
@@ -35742,26 +35738,24 @@ mod copy_pane_selection_tests {
                 &emu,
                 7,
                 None,
-                None,
-                None,
+                (None, None),
                 thegn_core::config::CopyPaneMode::Screen,
                 text.len(),
             ),
             Ok(Some(text.clone()))
         );
-        assert!(matches!(
+        assert!(
             copy_action_text_bounded(
                 &Action::CopyPane,
                 &emu,
                 7,
                 None,
-                None,
-                None,
+                (None, None),
                 thegn_core::config::CopyPaneMode::Screen,
                 text.len() - 1,
-            ),
-            Err(_)
-        ));
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -35775,8 +35769,7 @@ mod copy_pane_selection_tests {
                 &emu,
                 7,
                 None,
-                Some(&at_limit),
-                None,
+                (Some(&at_limit), None),
                 thegn_core::config::CopyPaneMode::Screen,
                 crate::clipboard::MAX_PAYLOAD_BYTES,
             ),
@@ -35788,8 +35781,7 @@ mod copy_pane_selection_tests {
                 &emu,
                 7,
                 None,
-                Some(&over_limit),
-                None,
+                (Some(&over_limit), None),
                 thegn_core::config::CopyPaneMode::Screen,
                 crate::clipboard::MAX_PAYLOAD_BYTES,
             ),
@@ -35808,12 +35800,11 @@ mod copy_pane_selection_tests {
             &emu,
             7,
             None,
-            None,
-            None,
+            (None, None),
             thegn_core::config::CopyPaneMode::Scrollback,
             16,
         );
-        assert!(matches!(result, Err(_)));
+        assert!(result.is_err());
 
         let source = include_str!("run.rs");
         let arm = source
@@ -35859,15 +35850,15 @@ mod copy_pane_selection_tests {
             ),
             Ok(text.clone())
         );
-        assert!(matches!(
+        assert!(
             super::copy_pane_contents_bounded(
                 &emu,
                 7,
                 thegn_core::config::CopyPaneMode::Scrollback,
                 text.len() - 1,
-            ),
-            Err(_)
-        ));
+            )
+            .is_err()
+        );
     }
 }
 

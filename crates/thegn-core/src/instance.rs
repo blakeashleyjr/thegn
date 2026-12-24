@@ -206,9 +206,7 @@ pub fn check_root_markers(
             kind: selected,
             root_id: format!("legacy-{}", selected.as_str()),
         });
-    if parsed.iter().any(Option::is_none)
-        && roots.iter().zip(defaults).any(|(root, default)| root != default)
-    {
+    if parsed.iter().any(Option::is_none) && roots != defaults {
         let summary = labels
             .iter()
             .enumerate()
@@ -222,7 +220,7 @@ pub fn check_root_markers(
             .collect::<Vec<_>>()
             .join("; ");
         return Err(format!(
-            "instance roots disagree: {summary}; legacy adoption requires all roots to match the selected {} layout; restore the matching roots or set THEGN_INSTANCE and use that instance's roots",
+            "instance roots disagree: one or more roots have no instance marker; {summary}; legacy adoption requires all roots to match the selected {} layout; restore the matching roots or set THEGN_INSTANCE and use that instance's roots",
             selected.as_str()
         ));
     }

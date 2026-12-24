@@ -7378,15 +7378,6 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     server.abort();
 }
 
-fn pair_request(code: &str) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri("/v1/pair")
-        .header("content-type", "application/json")
-        .body(Body::from(format!(r#"{{"code":"{code}","label":"phone"}}"#)))
-        .unwrap()
-}
-
 /// THE-4122: a flood of well-formed but unknown codes is refused with 429
 /// before it reaches the control store, and a valid code still redeems once
 /// the bucket has refilled.
@@ -7407,7 +7398,7 @@ async fn pair_flood_is_rate_limited_before_the_store() {
         );
         let app = router(r.state.clone());
         set.spawn(async move {
-            let res = app.oneshot(pair_request(&code.token)).await.unwrap();
+            let res = app.oneshot(pair_request(&code.token, "phone")).await.unwrap();
             let retry_after = res.headers().contains_key("retry-after");
             let status = res.status();
             let body = res.into_body().collect().await.unwrap().to_bytes();
@@ -7446,7 +7437,7 @@ async fn pair_flood_is_rate_limited_before_the_store() {
     );
     r.db.lock().unwrap().put_pairing(&code.row).unwrap();
     let res = router(r.state.clone())
-        .oneshot(pair_request(&code.token))
+        .oneshot(pair_request(&code.token, "phone"))
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);

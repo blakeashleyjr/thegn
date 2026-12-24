@@ -2969,7 +2969,7 @@ fn read_instance_marker(path: &std::path::Path) -> std::io::Result<Option<String
             "instance marker is not a bounded regular file",
         ));
     }
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(257).read_to_end(&mut bytes)?;
     if bytes.len() > 256 {

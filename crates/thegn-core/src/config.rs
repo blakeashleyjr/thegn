@@ -7322,13 +7322,13 @@ impl Config {
         }
         let base = Self::try_load_layered(&WithoutProfile(env), &[], path)?;
         let mut views = vec![base.clone()];
-        if let Some(pfile) = Self::profile_overlay_path(env) {
-            if let Some(text) = read_tolerant_config_source(&pfile)? {
-                let mut merged = base;
-                Self::apply_toml_overlay(&mut merged, &text)
-                    .map_err(|e| format!("profile config {}: {e}", pfile.display()))?;
-                views.push(merged);
-            }
+        if let Some(pfile) = Self::profile_overlay_path(env)
+            && let Some(text) = read_tolerant_config_source(&pfile)?
+        {
+            let mut merged = base;
+            Self::apply_toml_overlay(&mut merged, &text)
+                .map_err(|e| format!("profile config {}: {e}", pfile.display()))?;
+            views.push(merged);
         }
         Ok(views)
     }
