@@ -16,7 +16,9 @@ impl InstanceKind {
         match value {
             "stable" => Ok(Self::Stable),
             "dev" => Ok(Self::Dev),
-            _ => Err(format!("unknown instance {value:?}; known instances: stable, dev")),
+            _ => Err(format!(
+                "unknown instance {value:?}; known instances: stable, dev"
+            )),
         }
     }
 
@@ -43,9 +45,7 @@ pub fn selected_instance(
         return InstanceKind::parse(value);
     }
     let binary = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-    if binary.starts_with("/nix/store")
-        && binary.file_name().is_some_and(|name| name == "thegn")
-    {
+    if binary.starts_with("/nix/store") && binary.file_name().is_some_and(|name| name == "thegn") {
         return Ok(InstanceKind::Stable);
     }
     let file_name = binary
@@ -90,14 +90,20 @@ impl InstanceMarker {
     /// Parse the on-disk `instance` marker (`stable <root-id>` or `dev <root-id>`).
     pub fn parse(value: &str) -> Result<Self, String> {
         let mut fields = value.split_whitespace();
-        let kind = fields.next().ok_or_else(|| "empty instance marker".to_owned())?;
-        let root_id = fields.next().ok_or_else(|| "instance marker has no root id".to_owned())?;
+        let kind = fields
+            .next()
+            .ok_or_else(|| "empty instance marker".to_owned())?;
+        let root_id = fields
+            .next()
+            .ok_or_else(|| "instance marker has no root id".to_owned())?;
         if fields.next().is_some() || root_id.is_empty() {
             return Err("malformed instance marker".to_owned());
         }
         let bytes = root_id.as_bytes();
         if bytes.len() != 36
-            || ![8, 13, 18, 23].into_iter().all(|index| bytes[index] == b'-')
+            || ![8, 13, 18, 23]
+                .into_iter()
+                .all(|index| bytes[index] == b'-')
             || bytes
                 .iter()
                 .enumerate()
@@ -272,6 +278,27 @@ pub fn check_root_markers(
         ));
     }
     Ok(marker)
+}
+
+/// Whether a process touches no installed instance, so there is no identity to
+/// check or stamp: no root carries a marker, and either nothing selects an
+/// instance (a cargo build, a package outside the managed install paths) or no
+/// root is any instance's default. One default among custom roots is a mix,
+/// which [`check_root_markers`] refuses.
+pub fn roots_are_unmanaged(
+    selected: Option<InstanceKind>,
+    roots: [&Path; 3],
+    layouts: [[&Path; 3]; 2],
+    markers: [Option<&str>; 3],
+) -> bool {
+    markers.iter().all(Option::is_none)
+        && (selected.is_none()
+            || layouts.iter().all(|layout| {
+                layout
+                    .iter()
+                    .zip(roots)
+                    .all(|(default, root)| *default != root)
+            }))
 }
 
 const INSTALL_LAYOUT: &str = include_str!("../../../instance-layout.txt");
@@ -805,7 +832,8 @@ pub fn reassert_unset(exports: &[(String, String)]) -> Vec<&'static str> {
         .iter()
         .copied()
         .filter(|key| {
-            !LAUNCH_CONTEXT_VARS.contains(key) && !exports.iter().any(|(set, _)| set.as_str() == *key)
+            !LAUNCH_CONTEXT_VARS.contains(key)
+                && !exports.iter().any(|(set, _)| set.as_str() == *key)
         })
         .collect()
 }
@@ -950,7 +978,9 @@ precmd_functions=(__thegn_reassert_precmd $precmd_functions)
 mod tests {
     use super::*;
 
-    fn pair(key: &str, value: &str) -> (String, String) {
+    /// `NAME=value` as an environment pair: data only, nothing is exported.
+    fn pair(entry: &str) -> (String, String) {
+        let (key, value) = entry.split_once('=').expect("NAME=value");
         (key.to_owned(), value.to_owned())
     }
 
@@ -968,24 +998,24 @@ mod tests {
     #[test]
     fn composed_env_drops_inherited_and_overlay_routing_but_keeps_launch_context() {
         let inherited = vec![
-            pair("PATH", "/usr/bin"),
-            pair("THEGN_CONTROL_TOKEN", "secret"),
-            pair("THEGN_ROUTE_TOKEN", "secret"),
-            pair("THEGN_DIR", "/stale"),
-            pair("THEGN_PROFILE", "stale"),
-            pair("XDG_CONFIG_HOME", "/stale"),
-            pair("THEGN_SESSION_ID", "inherited"),
-            pair(REASSERT_VAR, "stale"),
-            pair("LANG", "C"),
+            pair("PATH=/usr/bin"),
+            pair("THEGN_CONTROL_TOKEN=secret"),
+            pair("THEGN_ROUTE_TOKEN=secret"),
+            pair("THEGN_DIR=/stale"),
+            pair("THEGN_PROFILE=stale"),
+            pair("XDG_CONFIG_HOME=/stale"),
+            pair("THEGN_SESSION_ID=inherited"),
+            (REASSERT_VAR.to_owned(), "stale".to_owned()),
+            pair("LANG=C"),
         ];
         let overlay = vec![
-            pair("THEGN_SESSION_ID", "fresh"),
-            pair("THEGN_CONTROL_SOCKET", "/run/d.sock"),
-            pair("THEGN_CONTROL_ADDR", "stale"),
-            pair("XDG_STATE_HOME", "/stale"),
-            pair("EXTRA", "1"),
+            pair("THEGN_SESSION_ID=fresh"),
+            pair("THEGN_CONTROL_SOCKET=/run/d.sock"),
+            pair("THEGN_CONTROL_ADDR=stale"),
+            pair("XDG_STATE_HOME=/stale"),
+            pair("EXTRA=1"),
         ];
-        let exports = vec![pair("XDG_STATE_HOME", "/dev/state"), pair("PATH", "/dev/bin")];
+        let exports = vec![pair("XDG_STATE_HOME=/dev/state"), pair("PATH=/dev/bin")];
         let env = compose_launch_env(inherited, &overlay, &exports);
         assert_eq!(get(&env, "THEGN_CONTROL_TOKEN"), None);
         assert_eq!(get(&env, "THEGN_ROUTE_TOKEN"), None);
@@ -1004,7 +1034,10 @@ mod tests {
 
     #[test]
     fn launches_are_classified_through_benign_wrappers() {
-        assert_eq!(classify_launch(&argv(&["/bin/bash", "-i"])), LaunchKind::Shell(0));
+        assert_eq!(
+            classify_launch(&argv(&["/bin/bash", "-i"])),
+            LaunchKind::Shell(0)
+        );
         assert_eq!(
             classify_launch(&argv(&[
                 "systemd-run",
@@ -1021,32 +1054,54 @@ mod tests {
             classify_launch(&argv(&["env", "-u", "GIT_DIR", "bash", "-i"])),
             LaunchKind::Shell(3)
         );
-        assert_eq!(classify_launch(&argv(&["claude", "--print"])), LaunchKind::Local);
+        assert_eq!(
+            classify_launch(&argv(&["claude", "--print"])),
+            LaunchKind::Local
+        );
         assert_eq!(
             classify_launch(&argv(&["systemd-run", "--", "bwrap", "--", "bash"])),
             LaunchKind::Isolated
         );
-        assert_eq!(classify_launch(&argv(&["ssh", "host"])), LaunchKind::Isolated);
+        assert_eq!(
+            classify_launch(&argv(&["ssh", "host"])),
+            LaunchKind::Isolated
+        );
     }
 
     #[test]
     fn reassert_snippet_unsets_stale_routing_quotes_values_and_is_set_u_safe() {
-        let exports = vec![pair("A", "it's"), pair("bad key", "x"), pair("THEGN_DIR", "/d")];
+        let exports = vec![pair("A=it's"), pair("bad key=x"), pair("THEGN_DIR=/d")];
         let s = reassert_snippet(&exports);
         assert!(s.contains(r"export A='it'\''s';"), "{s}");
         assert!(!s.contains("bad key"));
         assert!(s.contains("${__thegn_reasserted-}"), "{s}");
         assert!(s.contains("unset -v "), "{s}");
         assert!(s.contains("THEGN_CONTROL_TOKEN"), "{s}");
-        assert!(!s.contains(" THEGN_DIR "), "an exported key is not unset: {s}");
-        assert!(!s.contains("THEGN_SESSION_ID "), "context is never unset: {s}");
-        assert!(!s.contains("export __thegn_reasserted"), "marker stays local: {s}");
+        assert!(
+            !s.contains(" THEGN_DIR "),
+            "an exported key is not unset: {s}"
+        );
+        assert!(
+            !s.contains("THEGN_SESSION_ID "),
+            "context is never unset: {s}"
+        );
+        assert!(
+            !s.contains("export __thegn_reasserted"),
+            "marker stays local: {s}"
+        );
     }
 
     #[test]
     fn shell_entry_prefixes_command_scripts_and_hooks_interactive_shells() {
-        let exports = vec![pair("XDG_STATE_HOME", "/dev/state")];
-        let login = shell_entry(&argv(&["sh", "-lc", "echo hi"]), 0, &exports, None, None, None);
+        let exports = vec![pair("XDG_STATE_HOME=/dev/state")];
+        let login = shell_entry(
+            &argv(&["sh", "-lc", "echo hi"]),
+            0,
+            &exports,
+            None,
+            None,
+            None,
+        );
         assert_eq!(login.argv[..2], argv(&["sh", "-lc"])[..]);
         assert!(login.argv[2].starts_with("if [ -z "), "{:?}", login.argv);
         assert!(login.argv[2].ends_with("\necho hi"), "{:?}", login.argv);
@@ -1061,7 +1116,10 @@ mod tests {
         );
         assert_eq!(bash.argv, argv(&["bash", "-i"]));
         let hook = get(&bash.env, "PROMPT_COMMAND").unwrap_or_default();
-        assert!(hook.starts_with("eval \"${THEGN_ENV_REASSERT-}\""), "{hook}");
+        assert!(
+            hook.starts_with("eval \"${THEGN_ENV_REASSERT-}\""),
+            "{hook}"
+        );
         assert!(hook.ends_with("\nhistory -a"), "existing hook kept: {hook}");
         assert!(get(&bash.env, REASSERT_VAR).is_some());
 
@@ -1071,7 +1129,14 @@ mod tests {
         assert_eq!(fish.argv[3], "-i");
 
         let zdir = Path::new("/state/zsh");
-        let zsh = shell_entry(&argv(&["zsh", "-i"]), 0, &exports, None, Some(zdir), Some("/home/u"));
+        let zsh = shell_entry(
+            &argv(&["zsh", "-i"]),
+            0,
+            &exports,
+            None,
+            Some(zdir),
+            Some("/home/u"),
+        );
         assert_eq!(get(&zsh.env, "ZDOTDIR"), Some("/state/zsh"));
         assert_eq!(get(&zsh.env, ZDOTDIR_USER_VAR), Some("/home/u"));
     }
@@ -1140,14 +1205,16 @@ mod tests {
         let defaults = roots.clone();
         let stable = "stable 00000000-0000-5000-8000-000000000001";
         let dev = "dev 00000000-0000-5000-8000-000000000002";
-        assert!(check_root_markers(
-            InstanceKind::Stable,
-            [&roots[0], &roots[1], &roots[2]],
-            [&defaults[0], &defaults[1], &defaults[2]],
-            [Some(stable), Some(stable), Some(stable)],
-            None,
-        )
-        .is_ok());
+        assert!(
+            check_root_markers(
+                InstanceKind::Stable,
+                [&roots[0], &roots[1], &roots[2]],
+                [&defaults[0], &defaults[1], &defaults[2]],
+                [Some(stable), Some(stable), Some(stable)],
+                None,
+            )
+            .is_ok()
+        );
         for pair in [[0, 1], [0, 2], [1, 2]] {
             let mut markers = [Some(stable), Some(stable), Some(stable)];
             markers[pair[0]] = Some(dev);
@@ -1192,14 +1259,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(wrong_kind.contains("selected dev"), "{wrong_kind}");
-        assert!(check_root_markers(
-            InstanceKind::Stable,
-            [&roots[0], &roots[1], &roots[2]],
-            [&roots[0], &roots[1], &roots[2]],
-            [Some(stable), None, Some(stable)],
-            None,
-        )
-        .is_ok());
+        assert!(
+            check_root_markers(
+                InstanceKind::Stable,
+                [&roots[0], &roots[1], &roots[2]],
+                [&roots[0], &roots[1], &roots[2]],
+                [Some(stable), None, Some(stable)],
+                None,
+            )
+            .is_ok()
+        );
         let custom = fixture_path("/custom/config");
         let error = check_root_markers(
             InstanceKind::Stable,
@@ -1209,7 +1278,56 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(error.contains("legacy adoption requires all roots"), "{error}");
+        assert!(
+            error.contains("legacy adoption requires all roots"),
+            "{error}"
+        );
+    }
+
+    /// Every cargo build and every process test runs from a path no installer
+    /// manages; refusing those made the whole CLI exit 2 before doing anything.
+    #[test]
+    fn only_marked_or_default_roots_are_managed() {
+        let paths = |base: &str| {
+            [
+                fixture_path(&format!("{base}/state")),
+                fixture_path(&format!("{base}/config")),
+                fixture_path(&format!("{base}/home")),
+            ]
+        };
+        let (stable, dev, own) = (paths("/stable"), paths("/dev"), paths("/own"));
+        fn refs(p: &[PathBuf; 3]) -> [&Path; 3] {
+            [&p[0], &p[1], &p[2]]
+        }
+        let layouts = [refs(&stable), refs(&dev)];
+        let none = [None; 3];
+        let marker = "dev 00000000-0000-5000-8000-000000000001";
+
+        // An unrecognised binary is free to use unmarked roots...
+        assert!(roots_are_unmanaged(None, refs(&stable), layouts, none));
+        assert!(roots_are_unmanaged(None, refs(&own), layouts, none));
+        // ...but never an instance's marked one.
+        for index in 0..3 {
+            let mut markers = none;
+            markers[index] = Some(marker);
+            assert!(!roots_are_unmanaged(None, refs(&own), layouts, markers));
+            assert!(!roots_are_unmanaged(
+                Some(InstanceKind::Dev),
+                refs(&own),
+                layouts,
+                markers
+            ));
+        }
+        // A selected instance may run on throwaway roots, not on a mix.
+        for kind in [InstanceKind::Stable, InstanceKind::Dev] {
+            assert!(roots_are_unmanaged(Some(kind), refs(&own), layouts, none));
+            assert!(!roots_are_unmanaged(Some(kind), refs(&dev), layouts, none));
+            for (index, borrowed) in stable.iter().enumerate() {
+                let mut mixed = refs(&own);
+                mixed[index] = borrowed;
+                assert!(!roots_are_unmanaged(Some(kind), mixed, layouts, none));
+            }
+        }
     }
 
     #[test]
@@ -1400,12 +1518,14 @@ mod tests {
         }
         assert_eq!(check(&dev, &stable_default, Some(custom)), Ok(()));
         std::fs::create_dir_all(home.join("shared")).unwrap();
-        assert!(check(
-            &dev,
-            &temp.real_path().join("shared/worktrees"),
-            Some(custom)
-        )
-        .is_err());
+        assert!(
+            check(
+                &dev,
+                &temp.real_path().join("shared/worktrees"),
+                Some(custom)
+            )
+            .is_err()
+        );
 
         // Stable is refused dev's store, but never because dev points at its.
         let stable = home.join(".local/state");
@@ -1435,9 +1555,7 @@ mod tests {
     fn resolved_dev_route_defaults_without_channel_but_explicit_channel_wins() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
-        let state = home
-            .join(layout_path("dev_root").unwrap())
-            .join("state");
+        let state = home.join(layout_path("dev_root").unwrap()).join("state");
         let mut dev = crate::config::Config::default();
         apply_resolved_channel_defaults(&mut dev, home, &state, None);
         assert_eq!(dev.branch_prefix, DEV_BRANCH_PREFIX);

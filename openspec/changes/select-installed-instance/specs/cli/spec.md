@@ -19,6 +19,10 @@ At startup, the binary SHALL resolve its instance from the explicit selector,
 instance and root identity markers to the state, config, and app-home roots,
 and refuse a mismatch before opening the database. An unmarked legacy root may
 be adopted only when all roots match that instance's managed layout defaults.
+A process that touches no installed instance SHALL start without a check and
+SHALL NOT be stamped: none of its roots has a marker, and either nothing
+selects an instance (a binary outside the managed install paths, such as a
+cargo build) or none of its roots is an instance's layout default.
 The startup check SHALL also validate a configured control socket against the
 selected state endpoint and SHALL refuse unverifiable socket identities. Named
 profiles SHALL inherit the validated instance base while using their derived
@@ -111,6 +115,13 @@ issues.list` with dev overrides in its environment
 - **WHEN** a dev process has a stable state, config, or app-home root
 - **THEN** startup refuses with exit status 2, names the mismatched roots and
   marker values, and does not open the database or write a crash report
+
+#### Scenario: A build outside the managed install paths
+
+- **WHEN** a cargo-built `thegn` runs with no `THEGN_INSTANCE` and unmarked
+  roots
+- **THEN** the command runs, no marker is written, and doctor reports that the
+  roots belong to no installed instance
 
 #### Scenario: Instance identity is visible in doctor
 

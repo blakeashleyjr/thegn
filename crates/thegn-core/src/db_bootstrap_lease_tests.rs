@@ -136,3 +136,27 @@ fn existing_schema_conflict_keeps_the_immediate_refusal() {
         "positive control must preserve the immediate refusal, got: {error}"
     );
 }
+
+/// A process without a migration policy (every library and test process) still
+/// has to order schema creation: a second first opener used to read the
+/// winner's tables under `user_version` 0 and refuse the database.
+#[test]
+fn concurrent_first_opens_without_a_policy_all_succeed() {
+    let _state = crate::testenv::IsolatedState::new();
+    assert!(MIGRATION_RUNTIME.get().is_none(), "no policy is installed");
+    let openers = 6;
+    let barrier = std::sync::Barrier::new(openers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..openers)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    Db::open().map(|_| ())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().expect("every first open succeeds");
+        }
+    });
+}
