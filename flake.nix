@@ -554,6 +554,15 @@
             # (unfetched registry entry) right after a dependency is added.
             # `just lint` / CI run plain `cargo clippy`, so match them.
             settings.offline = false;
+            # Same pass as `just lint` (`cargo clippy --workspace --all-targets
+            # -- -D warnings`). Without --all-targets the hook checked lib/bin
+            # only, so dev-dep feature unification (e.g. thegn-host's tokio
+            # test-util) gave it a different feature set from lint's: its
+            # artifacts could not be reused, and it missed test-cfg breakage.
+            # The module's denyWarnings default is false; lint denies.
+            # test/nix_metadata_test.py pins both (THE-4345).
+            settings.extraArgs = "--workspace --all-targets";
+            settings.denyWarnings = true;
           };
           shellcheck.enable = true;
           yamllint.enable = true;

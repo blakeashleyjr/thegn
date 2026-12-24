@@ -56,8 +56,8 @@ does not install the guard or write into `.git/hooks`. It does not install a
 `post-checkout` hook or run a healer after checkout/worktree
 creation. Git checkout and `git worktree
 add` therefore do not execute files selected by the branch being entered.
-The pre-push hook runs local workspace clippy, tests, and smoke checks for any
-Git remote. Its successful notice hook may have its output suppressed by prek,
+The pre-push hook runs workspace clippy (the same pass as `just lint`: all
+targets, `-D warnings`), tests, and smoke checks for any Git remote. Its successful notice hook may have its output suppressed by prek,
 so the notice is not guaranteed to appear before those checks begin.
 
 `PREK_ALLOW_NO_CONFIG=1` remains an optional local-development compatibility

@@ -626,6 +626,36 @@ def validate_run_entrypoint(flake: str, package: str, docs: str) -> list[str]:
     return problems
 
 
+LINT_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
+
+
+def validate_clippy_hook(flake: str, justfile: str) -> list[str]:
+    """The pre-push clippy hook must run the same pass as `just lint` (THE-4345)."""
+    problems: list[str] = []
+    # A whole recipe line, so a comment quoting the command does not satisfy it.
+    recipe_line = rf"^[ \t]+{re.escape(LINT_CLIPPY)}[ \t]*$"
+    if not re.search(recipe_line, justfile, re.MULTILINE):
+        problems.append(
+            f"justfile lint no longer runs `{LINT_CLIPPY}`; update the clippy hook to match"
+        )
+    # Scoped to `hooks` first: `tools` also binds a `clippy =`.
+    hooks = block_after(flake, "hooks =")
+    clippy = block_after(hooks, "clippy =") if hooks else None
+    if clippy is None:
+        return problems + ["flake.nix git-hooks clippy hook block is missing"]
+    clippy = "\n".join(line.split("#", 1)[0] for line in clippy.splitlines())
+    args = re.search(r'settings\.extraArgs\s*=\s*"([^"]*)"', clippy)
+    tokens = args.group(1).split() if args else []
+    for flag in ("--workspace", "--all-targets"):
+        if flag not in tokens:
+            problems.append(f"flake.nix clippy hook settings.extraArgs must include {flag}")
+    if not re.search(r"settings\.denyWarnings\s*=\s*true\s*;", clippy):
+        problems.append("flake.nix clippy hook must set settings.denyWarnings = true")
+    if re.search(r"settings\.allFeatures\s*=\s*true", clippy):
+        problems.append("flake.nix clippy hook must not set allFeatures; `just lint` does not")
+    return problems
+
+
 def expected_nix_licenses(spdx: str) -> list[str] | None:
     try:
         return [SPDX_TO_NIX[item.strip()] for item in spdx.split(" OR ")]
@@ -966,6 +996,7 @@ def validate(root: Path = ROOT) -> list[str]:
     }
     docs_path = root / "docs/nix-packages.md"
     docs = docs_path.read_text() if docs_path.is_file() else ""
+    nix_problems += validate_clippy_hook(flake, (root / "justfile").read_text())
     return nix_problems + validate_include_source_roots(root) + validate_release_texts(
         cargo_text,
         (root / ".github/workflows/release.yml").read_text(),
@@ -1161,7 +1192,8 @@ def main(root: Path = ROOT) -> int:
         return 1
     print(
         "OK: Nix package metadata, release templates, upload matrix, archive files, "
-        "and the bare-run app entrypoint follow Cargo and packaging metadata"
+        "and the bare-run app entrypoint follow Cargo and packaging metadata; "
+        "the pre-push clippy hook matches `just lint`"
     )
     return 0
 
@@ -1337,6 +1369,25 @@ def toolchain_fixture() -> tuple[str, str, str]:
     return toolchain_toml, flake, release_yml
 
 
+def clippy_hook_fixture() -> tuple[str, str]:
+    """A minimal flake/justfile pair whose clippy hook matches lint."""
+    flake = '''
+      tools = {
+        clippy = rustToolchain;
+      };
+      hooks = {
+        clippy = {
+          enable = true;
+          settings.offline = false;
+          settings.extraArgs = "--workspace --all-targets";
+          settings.denyWarnings = true;
+        };
+      };
+    '''
+    justfile = f"lint:\n    {LINT_CLIPPY}\n"
+    return flake, justfile
+
+
 def self_test() -> int:
     fixture_problem = include_source_roots_fixture_problem()
     if fixture_problem:
@@ -1473,6 +1524,55 @@ def self_test() -> int:
     )
     for toolchain_toml, flake, release_yml, expected_problem, label in toolchain_cases:
         problems = validate_rust_toolchain(toolchain_toml, flake, release_yml)
+        if expected_problem not in "\n".join(problems):
+            print(
+                f"SELF-TEST FAIL: {label} did not produce the expected problem: "
+                f"{expected_problem!r}; got {problems!r}"
+            )
+            return 1
+        print(f"SELF-TEST OK: rejected {label}")
+
+    hook_flake, hook_justfile = clippy_hook_fixture()
+    hook_problems = validate_clippy_hook(hook_flake, hook_justfile)
+    if hook_problems:
+        print(f"SELF-TEST FAIL: good clippy hook fixture rejected: {hook_problems}")
+        return 1
+    print("SELF-TEST OK: accepted the clippy hook fixture")
+    deny = "settings.denyWarnings = true;"
+    hook_cases = (
+        (
+            hook_flake.replace(" --all-targets", "", 1),
+            hook_justfile,
+            "must include --all-targets",
+            "clippy hook without --all-targets",
+        ),
+        (
+            hook_flake.replace(deny, "settings.denyWarnings = false;", 1),
+            hook_justfile,
+            "denyWarnings = true",
+            "clippy hook allowing warnings",
+        ),
+        (
+            hook_flake.replace(deny, f"# {deny}", 1),
+            hook_justfile,
+            "denyWarnings = true",
+            "commented-out denyWarnings",
+        ),
+        (
+            hook_flake.replace(deny, f"{deny}\n          settings.allFeatures = true;", 1),
+            hook_justfile,
+            "must not set allFeatures",
+            "clippy hook with allFeatures",
+        ),
+        (
+            hook_flake,
+            f"# {LINT_CLIPPY}\n",
+            "justfile lint no longer runs",
+            "lint recipe drift",
+        ),
+    )
+    for flake, justfile, expected_problem, label in hook_cases:
+        problems = validate_clippy_hook(flake, justfile)
         if expected_problem not in "\n".join(problems):
             print(
                 f"SELF-TEST FAIL: {label} did not produce the expected problem: "
