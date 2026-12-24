@@ -140,6 +140,59 @@ succeeds.
 - **THEN** the operation returns an error identifying that the loop mode was
   partially applied
 
+### Requirement: mpv snapshots are one exchange and changes are pushed
+
+The mpv backend SHALL read every property of a snapshot over a single IPC
+connection. While mpv is reachable it SHALL offer a push watcher built on
+`observe_property`, which MUST NOT observe per-frame properties such as
+`time-pos`. When no mpv is listening the backend SHALL offer no watcher, so the
+host polls.
+
+#### Scenario: Snapshot uses one connection
+
+- **WHEN** a snapshot is read from mpv
+- **THEN** exactly one connection is opened for all of its properties
+
+#### Scenario: Observed property change wakes the watcher
+
+- **WHEN** mpv reports a `property-change` event on the watcher's connection
+- **THEN** the watcher resolves so the host reads a new snapshot
+
+### Requirement: MPD queue and stored playlists
+
+The MPD backend SHALL offer the queue and stored playlists only when the server
+permits every command each needs. It SHALL read the queue in windows that fit
+the per-reply row cap, and SHALL report a reply over that cap as an error.
+Activating a playlist SHALL append it and play its first song without removing
+queued songs. Play/pause SHALL send an explicit `pause 0` or `pause 1`.
+
+#### Scenario: Long queue with many tags
+
+- **WHEN** the queue's rows exceed the per-reply row cap in total
+- **THEN** the first 500 songs are listed and the full queue length is reported
+
+#### Scenario: Pausing a playing server
+
+- **WHEN** play/pause is requested while the server reports `state: play`
+- **THEN** the backend sends `pause 1`
+
+### Requirement: SMTC session selection and position
+
+The SMTC backend SHALL list every open session, SHALL read and control the first
+session matched by `players_priority`, and SHALL otherwise use the system's
+current session. While a session plays, its position SHALL be advanced by the
+time since `LastUpdatedTime` at the reported playback rate, limited to the track.
+
+#### Scenario: Stale timeline while playing
+
+- **WHEN** a playing session last updated its timeline five seconds ago
+- **THEN** the snapshot position is five seconds past the reported one
+
+#### Scenario: Paused session is not advanced
+
+- **WHEN** a paused session has an old `LastUpdatedTime`
+- **THEN** the snapshot position is the reported one
+
 ### Requirement: Queue row labels skip invisible-only fields
 
 Queue row labels SHALL treat an artist or title containing no visible content

@@ -1953,8 +1953,9 @@ pub struct MediaConfig {
     /// Open the Now-Playing overlay when the statusbar media badge is clicked.
     pub overlay_on_badge_click: bool,
     /// Fallback poll cadence (seconds) for backends without a push-signal stream
-    /// (mpv IPC / `playerctl`). The native MPRIS path uses D-Bus signals instead,
-    /// so this never fires for it (preserving the ~0%-idle contract).
+    /// (`playerctl`, AppleScript, mpv while it is not running). The native MPRIS
+    /// path uses D-Bus signals instead, so this never fires for it (preserving
+    /// the ~0%-idle contract).
     #[schemars(range(max = "crate::time_policy::MAX_CADENCE_SECS"))]
     pub poll_interval_secs: u64,
     pub mpv: MpvMediaConfig,

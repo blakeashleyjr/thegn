@@ -755,8 +755,8 @@ pub(crate) fn media_effective_cfg(
 }
 
 /// Spawn the now-playing watcher: a push-signal stream on the native MPRIS path,
-/// else a slow poll for backends without signals (mpv / playerctl). Returns the
-/// task handle so the caller can abort it on a config/player change; `None` when
+/// else a slow poll for backends without signals (playerctl / AppleScript).
+/// Returns the task handle so the caller can abort it on a config/player change; `None` when
 /// media is disabled.
 fn spawn_media_watch(
     cfg: thegn_core::config::MediaConfig,

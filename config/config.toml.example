@@ -5400,8 +5400,9 @@ word_separators = ",│`|:\"' ()[]{}<>\t"  # characters that end a word when a d
 #               `playerctl` CLI. Controls Spotify, mpv (mpris plugin), ncspot,
 #               spotify-player, musikcube, moc, VLC, cmus, … (install `playerctl`
 #               if zbus can't reach your session bus).
-#   • Windows → SMTC (System Media Transport Controls) — whatever app owns the
-#               system media session (Spotify, browsers, Groove, …).
+#   • Windows → SMTC (System Media Transport Controls) — the first open session
+#               matching players_priority, else whatever app owns the system media
+#               session (Spotify, browsers, Groove, …).
 #   • macOS   → AppleScript via `osascript` — Music.app + Spotify.
 # Force a specific backend with `mpris` / `smtc` / `applescript`, or `mpv` to
 # drive a single mpv instance over its JSON IPC socket (see [media.mpv]).
@@ -5440,13 +5441,13 @@ show_art = true
 # Open/focus the docked System ▸ Media panel when the statusbar media badge is clicked.
 # (The compatibility key retains its historical name.)
 overlay_on_badge_click = true
-# Fallback poll cadence (seconds) for backends WITHOUT a push stream (a live mpv
-# IPC socket / playerctl). Native MPRIS (D-Bus signals), native MPD (`idle`),
-# SMTC session events, and the MediaRemote `stream` are all push, so this never
-# fires for them (the ~0%-idle contract holds).
+# Fallback poll cadence (seconds) for backends WITHOUT a push stream (playerctl,
+# AppleScript, and mpv while it is not running). Native MPRIS (D-Bus signals),
+# native MPD (`idle`), a live mpv (`observe_property`), SMTC session events, and
+# the MediaRemote `stream` are all push, so this never fires for them (the ~0%-idle contract holds).
 poll_interval_secs = 3
 
-# [media.mpv]   # backend = "mpv" (or auto, when the socket exists): launch mpv
+# [media.mpv]   # backend = "mpv" (or Linux auto, when the socket already exists): launch mpv
 # socket = "/tmp/mpvsocket"    # with --input-ipc-server=<socket>
 
 # [media.mpd]   # native MPD — picks up mpd/mpc/rmpc/ncmpcpp with no mpd-mpris bridge.
