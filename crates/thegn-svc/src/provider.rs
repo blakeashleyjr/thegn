@@ -453,6 +453,9 @@ pub fn authority_key(base: &str) -> Result<String> {
 /// a retry; other 4xx are terminal (see [`transient_status`]/[`transient_err`]).
 const CONTROL_ATTEMPTS: u32 = 3;
 const CONTROL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+/// Clock skew allowed between this host and the Sprites control plane when
+/// attributing a 409 sprite to this create's first POST.
+const AMBIGUOUS_CREATE_SKEW_MS: i64 = 60_000;
 
 /// How to exec into a provider sandbox once it exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1332,6 +1335,48 @@ impl SpritesProvider {
         }
     }
 
+    /// Whether the existing sprite of our name was created at or after this
+    /// create's first POST (minus clock skew). Missing or unparseable time,
+    /// or a 404, is `false`: unproven.
+    async fn ambiguous_conflict_is_ours(&self, first_post_ms: i64) -> Result<bool> {
+        let Some(info) = self.inspect(&self.name).await? else {
+            return Ok(false);
+        };
+        let Some(at) = info.created_at else {
+            return Ok(false);
+        };
+        let created_ms =
+            inventory_time_ms(&serde_json::json!({ "created_at": at }), &["created_at"]);
+        Ok(created_ms.is_some_and(|ms| ms >= first_post_ms - AMBIGUOUS_CREATE_SKEW_MS))
+    }
+
+    /// Rewrite this fresh reservation as non-proving `ambiguous` (a 409 after
+    /// an ambiguous attempt that could not be attributed to this create).
+    async fn mark_ambiguous(
+        &self,
+        dir: &std::path::Path,
+        guard: &crate::vps::registry::IntentGuard,
+        scope: &crate::sprites::ledger::OwnerScope,
+    ) {
+        let Some(record) = guard.record().cloned() else {
+            return;
+        };
+        let (dir, scope, inherited) = (dir.to_path_buf(), scope.clone(), guard.inherited());
+        match tokio::task::spawn_blocking(move || {
+            crate::sprites::ledger::mark_ambiguous_at(&dir, &scope, &record, inherited)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "thegn::sprites", error = %format!("{error:#}"), "sprites: ambiguous reservation left as creating");
+            }
+            Err(error) => {
+                tracing::warn!(target: "thegn::sprites", %error, "sprites: ambiguous-mark worker failed");
+            }
+        }
+    }
+
     /// The exec handle for a sprite: thegn's own `sprite-exec` self-bridge, which
     /// streams a PTY over the native exec API (reattaching across network blips),
     /// so the handle never depends on the vendor `sprite` CLI being installed.
@@ -1717,6 +1762,7 @@ impl RemoteProvider for SpritesProvider {
             let mut refused = false;
             let mut created: Option<String> = None;
             let mut ambiguous = false;
+            let first_post_ms = chrono::Utc::now().timestamp_millis();
             for attempt in 0..CONTROL_ATTEMPTS {
                 match self
                     .client
@@ -1791,18 +1837,32 @@ impl RemoteProvider for SpritesProvider {
                                 created = Some(self.name.clone());
                                 break;
                             }
+                            if ambiguous {
+                                // An earlier attempt in this create probably made
+                                // it: keep the intent only if the sprite is new.
+                                match self.ambiguous_conflict_is_ours(first_post_ms).await {
+                                    Ok(true) => {
+                                        created = Some(self.name.clone());
+                                        break;
+                                    }
+                                    verdict => {
+                                        if let Err(error) = &verdict {
+                                            tracing::debug!(target: "thegn::sprites", sprite = %self.name, "ambiguous 409 inspect failed: {error:#}");
+                                        }
+                                        self.mark_ambiguous(&dir, &guard, &scope).await;
+                                        return Err(anyhow!(
+                                            "sprites: a sprite named {name} already exists and an earlier attempt in this create may have made it; its create intent is kept as unproven (thegn env reap --provider sprites lists it; if it is yours: thegn env adopt {name} --env <env>)",
+                                            name = self.name
+                                        ));
+                                    }
+                                }
+                            }
                             // Someone else's name: drop the fresh intent so it
                             // can never prove a foreign sprite ours.
                             self.forget_reservation(&dir, &guard, &scope).await;
-                            let ambiguity = if ambiguous {
-                                " (an earlier attempt in this create may have made it: thegn env reap --provider sprites --unrecorded lists it, and thegn env adopt records it)"
-                            } else {
-                                ""
-                            };
                             return Err(anyhow!(
-                                "sprites: a sprite named {} already exists and is not recorded by this host; refusing to adopt it{}",
-                                self.name,
-                                ambiguity
+                                "sprites: a sprite named {} already exists and is not recorded by this host; refusing to adopt it",
+                                self.name
                             ));
                         }
                         last = Some(status.to_string());
@@ -7023,6 +7083,119 @@ mod tests {
         .unwrap()
         .expect("a rate-limited retry must preserve the existing ownership record");
         assert_eq!(record.state, "creating");
+    }
+
+    fn unrecorded_sprites(base: &str, ledger_dir: &Path) -> SpritesProvider {
+        SpritesProvider::new(base, "tok", "sprite")
+            .with_scope(crate::sprites::ledger::OwnerScope {
+                owner: "test-owner".into(),
+                account: "test-account".into(),
+            })
+            .with_ledger_dir(ledger_dir.to_path_buf())
+    }
+
+    fn ambiguous_test_scope() -> crate::sprites::ledger::OwnerScope {
+        crate::sprites::ledger::OwnerScope {
+            owner: "test-owner".into(),
+            account: "test-account".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sprites_create_409_after_503_commits_when_the_sprite_is_new() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let (base, server) = http_sequence_server(
+            vec![
+                ("503 Service Unavailable".into(), String::new()),
+                ("409 Conflict".into(), String::new()),
+                (
+                    "200 OK".into(),
+                    format!(r#"{{"name":"sprite","status":"cold","created_at":"{now}"}}"#),
+                ),
+            ],
+            None,
+        )
+        .await;
+        unrecorded_sprites(&base, ledger.path())
+            .create()
+            .await
+            .expect("a 409 on a sprite made after our first POST is ours");
+        assert_eq!(server.await.unwrap().len(), 3);
+        let record = crate::vps::registry::read_checked_at(ledger.path(), "sprite")
+            .unwrap()
+            .expect("record kept");
+        assert_eq!(record.state, "ready");
+        crate::sprites::ledger::prove_owned_at(ledger.path(), &ambiguous_test_scope(), "sprite", &[])
+            .expect("a committed intent proves the sprite");
+    }
+
+    #[tokio::test]
+    async fn sprites_create_409_after_503_keeps_an_unproven_record_for_an_old_sprite() {
+        for inspect_body in [
+            r#"{"name":"sprite","status":"cold","created_at":"2020-01-01T00:00:00Z"}"#,
+            r#"{"name":"sprite","status":"cold"}"#,
+        ] {
+            let _state = thegn_core::testenv::IsolatedState::new();
+            let ledger = tempfile::tempdir().unwrap();
+            let (base, server) = http_sequence_server(
+                vec![
+                    ("503 Service Unavailable".into(), String::new()),
+                    ("409 Conflict".into(), String::new()),
+                    ("200 OK".into(), inspect_body.into()),
+                ],
+                None,
+            )
+            .await;
+            let error = unrecorded_sprites(&base, ledger.path())
+                .create()
+                .await
+                .expect_err("an unattributable sprite must be refused");
+            assert!(error.to_string().contains("thegn env adopt"), "{error:#}");
+            assert_eq!(server.await.unwrap().len(), 3);
+            let record = crate::vps::registry::read_checked_at(ledger.path(), "sprite")
+                .unwrap()
+                .expect("the intent is kept");
+            assert_eq!(record.state, "ambiguous");
+            assert!(
+                crate::sprites::ledger::prove_owned_at(
+                    ledger.path(),
+                    &ambiguous_test_scope(),
+                    "sprite",
+                    &[]
+                )
+                .is_err()
+            );
+            assert!(
+                crate::sprites::ledger::scoped_record_at(
+                    ledger.path(),
+                    &ambiguous_test_scope(),
+                    "sprite"
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sprites_create_fresh_409_forgets_and_refuses() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, server) =
+            http_sequence_server(vec![("409 Conflict".into(), String::new())], None).await;
+        let error = unrecorded_sprites(&base, ledger.path())
+            .create()
+            .await
+            .expect_err("a foreign sprite must be refused");
+        assert!(error.to_string().contains("already exists"), "{error:#}");
+        assert_eq!(server.await.unwrap().len(), 1);
+        assert!(
+            crate::vps::registry::read_checked_at(ledger.path(), "sprite")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

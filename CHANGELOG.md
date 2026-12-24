@@ -10,10 +10,12 @@ All notable changes to **thegn** are documented here. The format follows
 ### Changed
 
 - The release gate now typechecks `thegn-host` for both macOS and Windows, and fails when it cannot check one of them.
+- `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
 
 ### Fixed
 
 - The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
+- A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 
 ## [0.1.0-alpha.183] — 2026-12-19

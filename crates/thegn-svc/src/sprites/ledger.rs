@@ -12,6 +12,10 @@
 //! here filters on `provider == "sprites"`, and nothing here removes or
 //! rewrites another provider's record.
 //!
+//! A create whose outcome could not be attributed (a 409 after an ambiguous
+//! attempt, the sprite older than the attempt) is kept as an `ambiguous`
+//! record: it never proves a sprite ours, and `thegn env adopt` upgrades it.
+//!
 //! [`adopt`] is the one exception to "only a record written before the create
 //! proves a sprite": adoption is the only way a sprite not created by this host
 //! becomes provable; it needs an explicit, confirmed user action
@@ -25,6 +29,10 @@ use crate::vps::registry::{self, IntentGuard, ReserveError, ReserveScope, VpsRec
 
 /// The ledger `provider` value for sprites records.
 pub const LEDGER_PROVIDER: &str = "sprites";
+
+/// A create intent whose outcome could not be attributed: never proves
+/// ownership; `thegn env adopt` upgrades it.
+pub const AMBIGUOUS_STATE: &str = "ambiguous";
 
 /// Who may create and destroy: this host's controller id and the provider
 /// account fingerprint.
@@ -70,6 +78,17 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
 fn in_scope(record: &VpsRecord, scope: &OwnerScope) -> bool {
     record.provider == LEDGER_PROVIDER
         && record.state != "disowned"
+        && record.state != AMBIGUOUS_STATE
+        && !scope.owner.is_empty()
+        && !scope.account.is_empty()
+        && record.owner == scope.owner
+        && record.account == scope.account
+}
+
+/// An `ambiguous` sprites record under `scope` (non-proving, see `in_scope`).
+fn ambiguous_ours(record: &VpsRecord, scope: &OwnerScope) -> bool {
+    record.provider == LEDGER_PROVIDER
+        && record.state == AMBIGUOUS_STATE
         && !scope.owner.is_empty()
         && !scope.account.is_empty()
         && record.owner == scope.owner
@@ -111,6 +130,7 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     // The other-provider refusal runs under the reserve lock, on the same
     // single strict read as the owner/account checks.
     let mut foreign = None;
+    let mut unresolved = false;
     let mut inherited = false;
     let reserved = registry::reserve_checked_replacement_at(
         dir,
@@ -122,6 +142,10 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
                 foreign = Some(existing.provider.clone());
                 bail!("recorded by another provider");
             }
+            if ambiguous_ours(existing, scope) {
+                unresolved = true;
+                bail!("an earlier create is unresolved");
+            }
             inherited = in_scope(existing, scope);
             Ok(())
         },
@@ -129,6 +153,11 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     if let Some(provider) = foreign {
         bail!(
             "sprites: the name {name} is recorded by another provider ({provider}); refusing to reuse it"
+        );
+    }
+    if unresolved {
+        bail!(
+            "sprites: an earlier create of {name} had an ambiguous outcome and is unresolved; if the sprite is yours: thegn env adopt {name} --env <env>; if it is gone: thegn env reap --provider sprites --apply"
         );
     }
     reserved.map_err(|error| reserve_error(name, error))?;
@@ -161,6 +190,44 @@ pub fn forget_reservation_at(
     .with_context(|| {
         format!(
             "sprites: cannot forget rejected reservation for {}",
+            expected.name
+        )
+    })
+}
+
+/// Rewrite a fresh `creating` intent as non-proving `ambiguous` (keeping its
+/// `created_at` and intent id) when a 409 follows an ambiguous attempt and the
+/// sprite cannot be attributed to this create. An inherited record already
+/// proves ownership and is kept as is. Only the exact `expected` record is
+/// rewritten, under the ledger lock.
+pub fn mark_ambiguous_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    expected: &VpsRecord,
+    inherited: bool,
+) -> Result<()> {
+    if inherited {
+        return Ok(());
+    }
+    registry::update_locked_at(dir, &expected.name, |current| {
+        Ok(match current {
+            Some(current)
+                if &current == expected
+                    && current.state == "creating"
+                    && in_scope(&current, scope) =>
+            {
+                Some(VpsRecord {
+                    state: AMBIGUOUS_STATE.into(),
+                    instance_id: String::new(),
+                    ..expected.clone()
+                })
+            }
+            _ => None,
+        })
+    })
+    .with_context(|| {
+        format!(
+            "sprites: cannot mark the create intent for {} ambiguous",
             expected.name
         )
     })
@@ -205,6 +272,22 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
     }
     let cap = if cap == 0 { usize::MAX } else { cap };
     let adopted = record(scope, name, "ready", thegn_core::util::now());
+    // An unresolved ambiguous create is upgraded in place, under the lock; it
+    // already counts toward the cap, so no cap check runs.
+    let mut upgraded = false;
+    registry::update_locked_at(dir, name, |existing| {
+        Ok(match existing {
+            Some(existing) if ambiguous_ours(&existing, scope) => {
+                upgraded = true;
+                Some(adopted.clone())
+            }
+            _ => None,
+        })
+    })
+    .with_context(|| format!("sprites: cannot upgrade the ambiguous record for {name}"))?;
+    if upgraded {
+        return Ok(AdoptOutcome::Adopted);
+    }
     // Any existing record aborts the write from inside the lock; `found` says
     // why. Only an absent record reaches the cap check and the write.
     let mut found = None;
@@ -267,6 +350,7 @@ pub fn check_adoptable_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<
         .with_context(|| format!("sprites: cannot read the ledger record for {name}"))?;
     match existing {
         None => Ok(false),
+        Some(existing) if ambiguous_ours(&existing, scope) => Ok(false),
         Some(existing) if in_scope(&existing, scope) => Ok(true),
         Some(existing) if existing.provider != LEDGER_PROVIDER => bail!(
             "sprites: the name {name} is recorded by another provider ({}); refusing to adopt it",
@@ -477,7 +561,7 @@ fn forget_where(
                 existing.provider
             );
         }
-        if !in_scope(existing, scope) {
+        if !(in_scope(existing, scope) || ambiguous_ours(existing, scope)) {
             bail!("sprites: {name} is recorded by another controller/account; left alone");
         }
         also(existing)?;
@@ -1221,5 +1305,94 @@ mod tests {
         let names: Vec<&str> = view.recorded.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["sx-a"]);
         assert!(view.unreadable.is_empty());
+    }
+
+    /// A fresh `creating` intent for `name`, preserved, and its record.
+    fn fresh_intent(dir: &Path, name: &str) -> VpsRecord {
+        let mut guard = reserve_at(dir, &scope(), name, 0).unwrap();
+        guard.preserve();
+        guard.record().cloned().unwrap()
+    }
+
+    #[test]
+    fn mark_ambiguous_makes_a_fresh_intent_non_proving() {
+        let (_state, dir) = ledger();
+        let intent = fresh_intent(dir.path(), "sx-a");
+        mark_ambiguous_at(dir.path(), &scope(), &intent, false).unwrap();
+        let stored = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, AMBIGUOUS_STATE);
+        assert_eq!(stored.created_at, intent.created_at);
+        assert!(prove_owned_at(dir.path(), &scope(), "sx-a", &[]).is_err());
+        assert!(commit_at(dir.path(), &scope(), "sx-a").is_err());
+        assert!(owned_at(dir.path(), &scope()).unwrap().recorded.is_empty());
+        assert!(
+            scoped_record_at(dir.path(), &scope(), "sx-a")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mark_ambiguous_keeps_inherited_ownership() {
+        let (_state, dir) = ledger();
+        let intent = fresh_intent(dir.path(), "sx-a");
+        mark_ambiguous_at(dir.path(), &scope(), &intent, true).unwrap();
+        let stored = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, intent);
+    }
+
+    #[test]
+    fn adopt_upgrades_an_ambiguous_record_to_ready() {
+        let (_state, dir) = ledger();
+        let intent = fresh_intent(dir.path(), "sx-a");
+        mark_ambiguous_at(dir.path(), &scope(), &intent, false).unwrap();
+        assert!(!check_adoptable_at(dir.path(), &scope(), "sx-a").unwrap());
+        assert!(adopt_at(dir.path(), &other_owner(), "sx-a", 0).is_err());
+        assert_eq!(
+            adopt_at(dir.path(), &scope(), "sx-a", 0).unwrap(),
+            AdoptOutcome::Adopted
+        );
+        assert!(prove_owned_at(dir.path(), &scope(), "sx-a", &[]).is_ok());
+    }
+
+    #[test]
+    fn reserve_refuses_over_an_ambiguous_record() {
+        let (_state, dir) = ledger();
+        let intent = fresh_intent(dir.path(), "sx-a");
+        mark_ambiguous_at(dir.path(), &scope(), &intent, false).unwrap();
+        let before = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        let error = reserve_at(dir.path(), &scope(), "sx-a", 0)
+            .err()
+            .expect("an unresolved ambiguous create blocks a fresh create");
+        assert!(
+            format!("{error:#}").contains("thegn env adopt"),
+            "{error:#}"
+        );
+        let after = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn forget_reaped_removes_an_ambiguous_record() {
+        let (_state, dir) = ledger();
+        let intent = fresh_intent(dir.path(), "sx-a");
+        mark_ambiguous_at(dir.path(), &scope(), &intent, false).unwrap();
+        let stored = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        forget_reaped_at(dir.path(), &scope(), &stored, false).unwrap();
+        assert!(
+            registry::read_checked_at(dir.path(), "sx-a")
+                .unwrap()
+                .is_none()
+        );
     }
 }

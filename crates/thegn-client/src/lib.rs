@@ -55,7 +55,7 @@ pub use transport::{
 pub use views::{ViewEvent, ViewStream};
 
 pub use thegn_proto::attach_stream::{StreamError, StreamPhase};
-pub use thegn_proto::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION};
+pub use thegn_proto::control_wire::{EventFrame, FeedFilter, Hello, HelloLimits, PROTO_VERSION};
 pub use thegn_proto::view::{self as view_model, TopicId, ViewCache, ViewData, ViewReply};
 
 /// The platform's default transport for `endpoint`.

@@ -73,7 +73,7 @@ Every `just` recipe, which ones are heavy, and `just update stable|dev` are cata
 
 ## Dev loop
 
-Develop thegn in the dev instance (`just live` for a release build, `just devel` for a debug build), not in the stable instance you use for other projects. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
+Develop thegn in the dev instance (`just live`, then `thegn-dev`), not in the stable instance you use for other projects. A debug build refuses both instances' state; run it with `thegn-debug` (throwaway state) or `just devel`. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
 allow` to auto-enter per-cd). The dev shell exposes the generated prek config
