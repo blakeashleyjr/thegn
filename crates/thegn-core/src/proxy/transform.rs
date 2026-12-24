@@ -1,6 +1,6 @@
 //! Request-body transforms applied before dispatch.
 //!
-//! Port of `ensureMaxTokens` / `applyBackendDefaults` / `requestHasTools` /
+//! Port of `applyBackendDefaults` / `requestHasTools` /
 //! `estimatedRequestTokens` / `exceedsContextLimit` / `ensureStreamUsage`. The
 //! proxy parses the body once into a [`serde_json::Value`] and applies these
 //! transforms in place, re-serializing at dispatch.
@@ -11,40 +11,15 @@
 
 use serde_json::{Map, Value, json};
 
-/// Minimum `max_tokens` the proxy will send. DeepSeek and others default to a
-/// tiny limit (4096) that truncates tool calls, so a missing or too-small value
-/// is bumped to this floor.
-pub const MIN_MAX_TOKENS: i64 = 32768;
-
-/// Ensures `max_tokens` is at least [`MIN_MAX_TOKENS`]. Reads either
-/// `max_tokens` or `max_completion_tokens`; when bumping, normalizes onto
-/// `max_tokens` and drops `max_completion_tokens`. Returns `true` if the body was
-/// modified. Mirrors `ensureMaxTokens`.
-pub fn ensure_max_tokens(body: &mut Value) -> bool {
-    let Some(obj) = body.as_object_mut() else {
-        return false;
-    };
-    let current = obj
-        .get("max_tokens")
-        .and_then(positive_int)
-        .or_else(|| obj.get("max_completion_tokens").and_then(positive_int))
-        .unwrap_or(0);
-
-    if current > 0 && current < MIN_MAX_TOKENS {
-        obj.insert("max_tokens".into(), json!(MIN_MAX_TOKENS));
-        obj.remove("max_completion_tokens");
-        true
-    } else if current == 0 {
-        obj.insert("max_tokens".into(), json!(MIN_MAX_TOKENS));
-        true
-    } else {
-        false
-    }
-}
+/// Output-limit fields that name the same budget. A caller that sets any one of
+/// them has set the limit, so a provider default for another is not injected
+/// (OpenAI rejects a body carrying both).
+const OUTPUT_LIMIT_KEYS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
 
 /// Merges a backend's default body params for keys the caller did not set, so
-/// explicit caller values win. Returns `true` if anything changed. Mirrors
-/// `applyBackendDefaults`.
+/// explicit caller values win. The output-limit fields (`max_tokens`,
+/// `max_completion_tokens`) count as one key. Returns `true` if anything
+/// changed. Mirrors `applyBackendDefaults`.
 pub fn apply_backend_defaults(body: &mut Value, defaults: &Map<String, Value>) -> bool {
     if defaults.is_empty() {
         return false;
@@ -52,8 +27,12 @@ pub fn apply_backend_defaults(body: &mut Value, defaults: &Map<String, Value>) -
     let Some(obj) = body.as_object_mut() else {
         return false;
     };
+    let caller_set_limit = OUTPUT_LIMIT_KEYS.iter().any(|k| obj.contains_key(*k));
     let mut changed = false;
     for (k, v) in defaults {
+        if caller_set_limit && OUTPUT_LIMIT_KEYS.contains(&k.as_str()) {
+            continue;
+        }
         if !obj.contains_key(k) {
             obj.insert(k.clone(), v.clone());
             changed = true;
@@ -97,52 +76,44 @@ pub fn ensure_stream_usage(body: &mut Value) {
     }
 }
 
-/// Converts a JSON value to an `i64` only for positive integers (matching
-/// `toPositiveInt`, which accepts integral floats too).
-fn positive_int(v: &Value) -> Option<i64> {
-    match v {
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                (i > 0).then_some(i)
-            } else if let Some(f) = n.as_f64() {
-                if f > 0.0 && f.fract() == 0.0 {
-                    Some(f as i64)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
+    fn limit_defaults() -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("max_tokens".into(), json!(32768));
+        m
+    }
+
     #[test]
-    fn injects_default_when_unset() {
+    fn default_limit_applies_only_when_caller_omitted() {
         let mut b = json!({"model": "x"});
-        assert!(ensure_max_tokens(&mut b));
-        assert_eq!(b["max_tokens"], json!(MIN_MAX_TOKENS));
+        assert!(apply_backend_defaults(&mut b, &limit_defaults()));
+        assert_eq!(b["max_tokens"], json!(32768));
     }
 
     #[test]
-    fn bumps_too_small_and_drops_completion_variant() {
+    fn explicit_small_max_tokens_is_kept() {
+        let mut b = json!({"max_tokens": 10});
+        assert!(!apply_backend_defaults(&mut b, &limit_defaults()));
+        assert_eq!(b["max_tokens"], json!(10));
+    }
+
+    #[test]
+    fn max_completion_tokens_is_preserved() {
         let mut b = json!({"max_completion_tokens": 4096});
-        assert!(ensure_max_tokens(&mut b));
-        assert_eq!(b["max_tokens"], json!(MIN_MAX_TOKENS));
-        assert!(b.get("max_completion_tokens").is_none());
+        assert!(!apply_backend_defaults(&mut b, &limit_defaults()));
+        assert_eq!(b["max_completion_tokens"], json!(4096));
+        assert!(b.get("max_tokens").is_none());
     }
 
     #[test]
-    fn leaves_large_enough_untouched() {
-        let mut b = json!({"max_tokens": 100000});
-        assert!(!ensure_max_tokens(&mut b));
-        assert_eq!(b["max_tokens"], json!(100000));
+    fn no_defaults_means_no_limit_injected() {
+        let mut b = json!({"model": "x"});
+        assert!(!apply_backend_defaults(&mut b, &Map::new()));
+        assert!(b.get("max_tokens").is_none());
     }
 
     #[test]
@@ -195,7 +166,6 @@ mod tests {
     #[test]
     fn non_object_bodies_are_left_alone() {
         let mut arr = json!([1, 2]);
-        assert!(!ensure_max_tokens(&mut arr));
         assert!(!apply_backend_defaults(&mut arr, &{
             let mut m = Map::new();
             m.insert("a".into(), json!(1));
@@ -203,17 +173,6 @@ mod tests {
         }));
         ensure_stream_usage(&mut arr); // no panic, no change
         assert_eq!(arr, json!([1, 2]));
-    }
-
-    #[test]
-    fn float_and_non_integer_max_tokens() {
-        // Integral float is accepted as the current value (≥ min → untouched).
-        let mut b = json!({"max_tokens": 40000.0});
-        assert!(!ensure_max_tokens(&mut b));
-        // A non-integral / non-positive value is treated as unset → injects default.
-        let mut b = json!({"max_tokens": 0});
-        assert!(ensure_max_tokens(&mut b));
-        assert_eq!(b["max_tokens"], json!(MIN_MAX_TOKENS));
     }
 
     #[test]

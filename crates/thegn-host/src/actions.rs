@@ -50,19 +50,31 @@ pub(crate) fn open_argv_tab(
     cwd: Option<&std::path::Path>,
     center: Rect,
 ) -> bool {
+    open_argv_tab_id(session, panes, argv, cwd, center).is_some()
+}
+
+/// [`open_argv_tab`], returning the spawned pane's id (the Lead setup watches
+/// its login tab for exit).
+pub(crate) fn open_argv_tab_id(
+    session: &mut Session,
+    panes: &mut Panes,
+    argv: &[String],
+    cwd: Option<&std::path::Path>,
+    center: Rect,
+) -> Option<u32> {
     let Ok(id) = panes.spawn_argv(argv, cwd, center) else {
-        return false;
+        return None;
     };
     if let Some(group) = session.active_group_mut() {
         group.add_tab();
         if let Some(tab) = group.active_tab_mut() {
             tab.center = crate::center::CenterTree::Leaf(id);
             tab.focus_pane(id);
-            return true;
+            return Some(id);
         }
     }
     panes.table.remove(&id);
-    false
+    None
 }
 
 /// Forward a custom Git command to the pane spawn chokepoint. Local PTYs start

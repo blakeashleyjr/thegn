@@ -41,7 +41,7 @@ pub struct ModelProxyRequestRow {
     pub cost_usd: f64,
     /// Where the cost came from: `subscription` | `header` | `estimate` | `unknown`.
     pub cost_source: String,
-    /// Outcome classification: `ok` | `ok_stream` | `all_failed`.
+    /// Outcome classification: `ok` | `ok_stream` | `stream_truncated` | `all_failed`.
     pub outcome: String,
     /// Optional error/status code on failure.
     pub error_code: Option<String>,
