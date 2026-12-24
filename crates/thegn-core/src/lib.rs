@@ -527,6 +527,7 @@ pub mod worker_untrusted;
 pub mod workspace_mode;
 pub mod workspace_overlay;
 pub mod worktree;
+pub mod worktree_owner;
 pub mod worktree_suppress;
 pub mod wt_batch;
 pub mod wt_prune;

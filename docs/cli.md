@@ -266,6 +266,8 @@ thegn wt rm fix-parser --yes                      # teardown + git + DB
 `wt folder <worktree> (<name> | --clear)` assigns or clears a sidebar folder.
 `wt reopen <path>` clears a worktree's close record and adds it back to the
 sidebar without starting a pane.
+`wt claim [<path>...]` records this thegn instance as the owner of its unowned
+worktrees, or takes over the named ones, so other instances leave them alone.
 `wt new --program <name> [--repos <names>]` creates a feature across a
 program's member repositories. `wt clean [--worktree <path>] [--all] [--force]`
 cleans build artifacts for one or all known worktrees.

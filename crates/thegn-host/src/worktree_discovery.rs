@@ -43,6 +43,8 @@ struct EntryFingerprint {
     gitdir_target_exists: Option<bool>,
     head: Option<MetadataFingerprint>,
     locked: Option<MetadataFingerprint>,
+    owner: Option<MetadataFingerprint>,
+    owner_contents: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,6 +174,16 @@ fn best_effort_metadata(path: &Path) -> Option<MetadataFingerprint> {
     metadata(path).ok().flatten()
 }
 
+fn owner_marker(id: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(id.join("thegn-instance"))
+        .ok()?
+        .take(16 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= 16 * 1024).then_some(bytes)
+}
+
 fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
     let worktrees_dir = common_dir.join("worktrees");
     let directory = metadata(&worktrees_dir)?;
@@ -210,6 +222,8 @@ fn fingerprint(common_dir: &Path) -> Result<Fingerprint> {
                 gitdir_target_exists: checkout_gitdir_exists,
                 head: best_effort_metadata(&id.join("HEAD")),
                 locked: best_effort_metadata(&id.join("locked")),
+                owner: best_effort_metadata(&id.join("thegn-instance")),
+                owner_contents: owner_marker(&id),
                 id,
             }
         })
@@ -274,6 +288,9 @@ fn add_missing(
     claimed: &HashSet<PathBuf>,
     entries: Vec<WorktreeEntry>,
 ) -> Result<usize> {
+    let _mutation = thegn_core::worktree::acquire_mutation_lock(root).map_err(|error| {
+        anyhow::anyhow!("could not take repository mutation lock for worktree discovery: {error}")
+    })?;
     let root_string = root.to_string_lossy().into_owned();
     let known_canonical: HashSet<PathBuf> = known
         .iter()
@@ -302,6 +319,25 @@ fn add_missing(
                 || claimed.contains(path)
                 || std::fs::canonicalize(path)
                     .is_ok_and(|canonical| claimed_canonical.contains(&canonical)))
+        })
+        .collect();
+    // Another instance's worktree is its own to list: adopting it here would
+    // give two registries a claim on one checkout.
+    let viewer = thegn_core::worktree_owner::InstanceOwner::current();
+    let candidates: Vec<WorktreeEntry> = candidates
+        .into_iter()
+        .filter(|entry| {
+            let path = Path::new(&entry.path);
+            let refusal = thegn_core::worktree_owner::ownership_for(root, path, &viewer).refusal();
+            if let Some(reason) = &refusal {
+                tracing::info!(
+                    target: "thegn::worktree",
+                    path = %path.display(),
+                    %reason,
+                    "not adopting a worktree of another thegn instance"
+                );
+            }
+            refusal.is_none()
         })
         .collect();
     // Suppression keys need each candidate's git admin identity: resolve them
@@ -407,6 +443,9 @@ fn discover_root<F>(
             entry.id.file_name().is_some_and(|name| {
                 metadata(&worktrees_dir.join(name).join("locked")).ok()
                     == Some(entry.locked.clone())
+                    && metadata(&worktrees_dir.join(name).join("thegn-instance")).ok()
+                        == Some(entry.owner.clone())
+                    && owner_marker(&worktrees_dir.join(name)) == entry.owner_contents
             }) && entry.gitdir_target.as_deref().is_none_or(|target| {
                 metadata(target).ok().is_some_and(|target_metadata| {
                     Some(target_metadata.is_some()) == entry.gitdir_target_exists
@@ -618,6 +657,47 @@ mod tests {
         })
         .unwrap();
         assert!(db.worktrees().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_worktree_owned_by_another_instance_is_not_adopted() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let (_temp, root, worktree) = fixture();
+        let admin = root.join(".git/worktrees/feature");
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        let db = db_for(&state, &root);
+        let mut cache = HashMap::new();
+        let mut failures = HashMap::new();
+        let discover = || {
+            discover_with(&db, &mut cache, &mut failures, |_| {
+                Some(vec![entry(&worktree, Some("feature"))])
+            })
+            .unwrap();
+            db.worktrees().unwrap().len()
+        };
+        thegn_core::worktree_owner::stamp_admin_dir(
+            &admin,
+            &thegn_core::worktree_owner::InstanceOwner {
+                label: "dev".into(),
+                state_dir: "/elsewhere".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            discover(),
+            0
+        );
+        thegn_core::worktree_owner::stamp_admin_dir(
+            &admin,
+            &thegn_core::worktree_owner::InstanceOwner::current(),
+        )
+        .unwrap();
+        assert_eq!(discover(), 1, "same cache observes an ownership transfer");
     }
 
     #[test]

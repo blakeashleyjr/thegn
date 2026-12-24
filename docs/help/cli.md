@@ -103,7 +103,7 @@ below do not cover in detail:
 | `config schema`                                                                                                                                                                                                                                                                            | Print the JSON schema for editor autocomplete                                                            |
 | `api list [--json]` · `coverage [--json]` · `schema` · `call <cap> [--params JSON]`                                                                                                                                                                                                        | List capabilities, print coverage/schema, or call a nonstreaming HTTP capability with JSON-object params |
 | `autopilot status [--repo PATH] [--json]` · `usage [--json] [--tokens]`                                                                                                                                                                                                                    | Inspect autopilot runs and local AI usage                                                                |
-| `wt folder <worktree> (<name>\|--clear)` · `wt reopen <path>` · `wt new --program <name> [--repos <names>]` · `wt clean [--worktree <path>] [--all] [--force]`                                                                                                                             | File/reopen worktrees, create across a program, or clean build output                                    |
+| `wt folder <worktree> (<name>\|--clear)` · `wt reopen <path>` · `wt claim [<path>...]` · `wt new --program <name> [--repos <names>]` · `wt clean [--worktree <path>] [--all] [--force]`                                                                                                                             | File/reopen worktrees, create across a program, or clean build output                                    |
 
 Global flags everywhere: `--config`, `--log-level`, `--set key=value`
 (repeatable), and `--profile <name>`.
@@ -649,6 +649,11 @@ Close keeps a worktree's files and records that you closed it, so automatic
 discovery will not bring it back. Run `thegn wt reopen <path>` to clear that
 record and register it again without starting a pane. Worktrees closed before
 this release have no close record.
+
+`thegn wt claim` records this instance as the owner of every local worktree in
+its database that has no owner yet; with paths, it takes those worktrees over
+from another instance. Prune, removal and discovery leave another instance's
+worktrees and branches alone. See [[two-instances]].
 
 If thegn cannot record a close, a notice says “Close not recorded for N
 worktree(s); they stay registered and reappear on the next refresh: …”.

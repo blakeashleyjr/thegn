@@ -712,6 +712,7 @@ fn failure_category(
         CaptureFailure::SourceAt(_, _) => E::Unreadable,
         CaptureFailure::Input(_) => E::EnvironmentInvalid,
         CaptureFailure::State(_) => E::HostInvalid,
+        CaptureFailure::WorktreeStore(_) => E::SemanticInvalid,
     }
 }
 

@@ -270,6 +270,10 @@ later hydration does not immediately rediscover it. Use `thegn wt reopen
 start a pane. If close bookkeeping fails, the worktree remains registered and
 the status line reports the number of failures and the first reason.
 
+A worktree that another thegn instance on this machine created is never removed
+or rediscovered here; `thegn wt claim <path>` takes it over. See
+[[two-instances]].
+
 From the sidebar delete menu, the worktree row and its pipeline rows disappear
 at once, and focus moves on. If removal fails, the row returns in place and
 the status line says `Worktree delete failed for <path>: <reason>`.
@@ -336,6 +340,9 @@ the repo's merge target). `--json` writes one JSON line per worktree, with its
 class, as soon as that worktree is decided, in no particular order. A summary
 line comes last. If the run is interrupted, the lines already written are still
 usable and the summary is missing. A bare `wt prune` is refused.
+
+A worktree owned by another thegn instance is skipped and reported as
+`owned by <instance>`, and its branch is kept (see [[two-instances]]).
 
 A worktree is kept when it is the primary checkout, holds the target branch,
 is bound to a provider sandbox, is locked in Git, or has a detached HEAD.

@@ -674,6 +674,7 @@ pub const CATALOG: &[Slot] = &[
         "expected_provider",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot("wt claim", "paths", SourceKind::Structural),
     slot("wt clean", "worktree", SourceKind::Worktree),
     slot("wt diff", "worktree", SourceKind::Worktree),
     slot("wt disk", "worktree", SourceKind::Worktree),

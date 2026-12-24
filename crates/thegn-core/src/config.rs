@@ -7369,6 +7369,13 @@ impl Config {
             config_warn(diagnostic);
         }
         let mut cfg: Config = toml::from_str(&normalized.body).map_err(|e| format!("{e}"))?;
+        crate::instance::apply_resolved_channel_defaults_to_unset(
+            &mut cfg,
+            &crate::util::home(),
+            &crate::util::xdg_state_home(),
+            env.get("THEGN_CHANNEL").as_deref(),
+            &normalized.body,
+        );
         // The marker only ever lands on a parsed `[env.<name>]`, so a file
         // with none skips this second full parse of the body.
         if !cfg.env.is_empty() {
@@ -7494,6 +7501,12 @@ impl Config {
             Err(e) => {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
+                crate::instance::apply_resolved_channel_defaults(
+                    &mut cfg,
+                    &crate::util::home(),
+                    &crate::util::xdg_state_home(),
+                    env.get("THEGN_CHANNEL").as_deref(),
+                );
                 let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
                     let Some((key, val)) = ov.split_once('=') else {

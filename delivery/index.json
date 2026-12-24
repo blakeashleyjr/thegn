@@ -4002,6 +4002,18 @@
       "summary": "Idle background measurement lanes and a self-maintaining state database."
     },
     {
+      "change": "separate-worktree-ownership-per-instance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4036",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Separate per-instance worktree stores and ownership; creation rollback, effective store admission, foreign registration pruning, discovery and registry reconciliation still need reviewer-requested fixes and central regression evidence."
+    },
+    {
       "change": "serialize-validate-frp-configuration",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
