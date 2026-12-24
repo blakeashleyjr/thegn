@@ -259,7 +259,7 @@ async fn serve_with_header_timeout(
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            (io, info) = listener.accept() => {
+            (io, info) = axum::serve::Listener::accept(&mut listener) => {
                 connections.spawn(serve_connection(io, info, app.clone(), header_read_timeout));
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
