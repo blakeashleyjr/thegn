@@ -1622,8 +1622,7 @@ start-dev name="dev": build
       "THEGN_NO_MIGRATE=1" \
       "THEGN_CHANNEL=dev" \
       "{{bin}}"
-
-# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch seeds ~/.config/thegn-dev from the stable config (ports shifted, secrets not copied). See `thegn help two-instances`.
+# Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch writes ~/.config/thegn-dev/overlay.toml with instance keys (dev ports shifted, secrets not copied) over the shared stable config. See `thegn help two-instances`.
 devel: build
     exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh" --debug
 

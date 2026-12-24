@@ -349,6 +349,18 @@
       "summary": "Host substrate exists; readiness UI, warm volumes, and cloud lowering remain."
     },
     {
+      "change": "add-instance-config-overlay",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4037",
+          "project": "Alpha Reliability & State Compatibility"
+        }
+      ],
+      "summary": "Second instance reads the shared workspace config with a per-instance overlay; keyring service follows the instance."
+    },
+    {
       "change": "add-issue-autopilot",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",

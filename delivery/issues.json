@@ -2793,6 +2793,13 @@
       ]
     },
     {
+      "issue": "THE-3730",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3730-mac-host-recipe"
+      ]
+    },
+    {
       "issue": "THE-3965",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2818,6 +2825,13 @@
       "project": "Agent & Workflow Platform",
       "changes": [
         "select-installed-instance"
+      ]
+    },
+    {
+      "issue": "THE-4037",
+      "project": "Alpha Reliability & State Compatibility",
+      "changes": [
+        "add-instance-config-overlay"
       ]
     }
   ]
