@@ -408,6 +408,15 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        diagnostics.extend(
+            crate::config_presets::preset_warnings(&cfg)
+                .into_iter()
+                .chain(crate::config_pipeline::pipeline_warnings(&cfg))
+                .map(|message| ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    message,
+                }),
+        );
         diagnostics.extend(list_value_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
@@ -3508,11 +3517,13 @@ mod tests {
         // - OpenAI Agents worker network mode.
         // 130 -> 131 (THE-3700): `[sidebar] inactive_workspaces` folds
         // inactive workspace rows to the main worktree.
-        // 131 -> 132 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
+        // 131 -> 132 (THE-4027): `[clipboard] copy_pane` selects screen or
+        // scrollback text.
+        // 132 -> 133 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
         // which Iroh listener serve starts.
         assert_eq!(
             defs.len(),
-            132,
+            133,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3556,6 +3567,7 @@ mod tests {
         has("ui.sidebar_detail_when", "DetailWhen");
         has("sidebar.emphasize", "SidebarEmphasis");
         has("sidebar.inactive_workspaces", "InactiveWorkspaces");
+        has("clipboard.copy_pane", "CopyPaneMode");
         has("serve.iroh.listen", "ServeIrohListen");
         has("sandbox.git.mode", "SandboxGitMode");
         has("sandbox.git.transport", "GitTransport");
@@ -5421,6 +5433,51 @@ on_blocked = "escalate"
             errs.iter()
                 .any(|e| e.contains("pipeline.stages[0].prompt") && e.contains("artifcat")),
             "{errs:#?}"
+        );
+    }
+
+    /// THE-4045: `entry = true` parses through the schema walk, makes a stage a
+    /// root, and a genuinely orphaned stage still warns in `config validate`.
+    #[test]
+    fn entry_stage_is_a_root_and_an_orphan_still_warns() {
+        let body = r#"
+[[agents]]
+name = "worker"
+command = "worker --run"
+
+[[pipeline.stages]]
+name = "first"
+agent = "worker"
+prompt = "do {stage}"
+
+[[pipeline.stages]]
+name = "maintenance-chain"
+agent = "worker"
+prompt = "do {stage}"
+entry = true
+
+[[pipeline.stages]]
+name = "orphan"
+agent = "worker"
+prompt = "do {stage}"
+"#;
+        let diagnostics = validate_diagnostics(body);
+        let orphan_warnings = diagnostics
+            .iter()
+            .filter(|d| d.severity == ValidationSeverity::Warning && d.message.contains("\"orphan\""))
+            .count();
+        assert_eq!(orphan_warnings, 1, "{diagnostics:#?}");
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("maintenance-chain")),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("entry") && d.message.contains("unknown")),
+            "{diagnostics:#?}"
         );
     }
 

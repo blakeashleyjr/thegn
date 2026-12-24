@@ -18,12 +18,14 @@
 
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde_json::Value;
+use thegn_client::api::{self, ApiRequest};
 use thegn_client::{CallOptions, Client, ClientError};
 
 use super::Ctx;
 use crate::net::fault::{Fault, MAX_READ_RETRIES, is_outcome_unknown};
-use crate::net::{Affects, NetEvent, routes};
+use crate::net::{Affects, NetEvent};
 use crate::platform::sleep;
 
 /// The kinds of call, by how long each may take.
@@ -67,8 +69,33 @@ impl Budget {
     }
 }
 
+/// [`once`] for a request built by [`thegn_client::api`]: the answer decoded.
+/// A request that could not be built is that error, and nothing is sent.
+pub(super) async fn once_typed<R: DeserializeOwned>(
+    ctx: &Ctx,
+    req: Result<ApiRequest<R>, ClientError>,
+    budget: Budget,
+) -> Result<R, ClientError> {
+    let req = req?;
+    let reply = once(ctx, req.method, req.path.clone(), req.body.as_ref(), budget).await?;
+    req.decode(reply)
+}
+
+/// [`read`] for a request built by [`thegn_client::api`]: the answer decoded.
+pub(super) async fn read_typed<R: DeserializeOwned>(
+    ctx: &Ctx,
+    what: &str,
+    req: Result<ApiRequest<R>, ClientError>,
+    budget: Budget,
+) -> Result<R, ClientError> {
+    let req = req?;
+    let (path, body) = (req.path.clone(), req.body.as_ref());
+    let reply = read(ctx, what, req.method, path, body, budget).await?;
+    req.decode(reply)
+}
+
 /// One logical call under `budget`, with at most one same-key replay.
-pub(super) async fn once(
+async fn once(
     ctx: &Ctx,
     method: &'static str,
     path: String,
@@ -122,7 +149,10 @@ pub(super) async fn once(
 /// a specific action supports keys.
 fn keyed_route(method: &str, path: &str) -> bool {
     let route = path.split('?').next().unwrap_or(path);
-    method == "POST" && [routes::LAUNCH_OPEN, routes::CI_RERUN, routes::GIT_SYNC].contains(&route)
+    method == "POST"
+        && ["launch.open", "ci.rerun", "git.sync"]
+            .iter()
+            .any(|cap| api::route_path(cap) == Some(route))
 }
 
 /// Tell the app a mutation's reply was lost, if `e` says so. Sent BEFORE the
@@ -145,7 +175,7 @@ fn advertised_retry_after(_e: &ClientError) -> Option<u64> {
 
 /// A read under `budget`, repeated after a rate limit. `what` names it for
 /// the countdown the user sees.
-pub(super) async fn read(
+async fn read(
     ctx: &Ctx,
     what: &str,
     method: &'static str,
@@ -229,8 +259,11 @@ mod tests {
         let o = Budget::Search.options(None);
         assert_eq!(o.timeout, Some(Duration::from_secs(25)));
         assert_eq!(o.idempotency_key, None);
-        assert!(keyed_route("POST", routes::LAUNCH_OPEN));
-        assert!(!keyed_route("POST", routes::SESSIONS));
-        assert!(!keyed_route("GET", routes::LAUNCH_OPEN));
+        let path = |cap| api::route_path(cap).unwrap();
+        for keyed in ["launch.open", "ci.rerun", "git.sync"] {
+            assert!(keyed_route("POST", path(keyed)), "{keyed}");
+        }
+        assert!(!keyed_route("POST", path("sessions.open")));
+        assert!(!keyed_route("GET", path("launch.open")));
     }
 }

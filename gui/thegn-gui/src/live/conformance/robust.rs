@@ -9,8 +9,12 @@
 
 use super::*;
 use crate::net::fault::OUTCOME_UNKNOWN_TEXT;
-use crate::net::routes;
 use crate::net::{Affects, ConnState};
+
+/// The path the driver calls `cap` on.
+fn path_of(cap: &str) -> &'static str {
+    thegn_client::api::route_path(cap).unwrap()
+}
 
 fn requests_to(d: &Daemon, method: &str, route: &str) -> usize {
     d.0.lock()
@@ -115,26 +119,29 @@ fn every_call_hands_the_library_its_budget() {
         .await;
         let secs = Duration::from_secs;
         assert_eq!(
-            asked_timeout(&d, "GET", routes::GIT_DIFF),
+            asked_timeout(&d, "GET", path_of("git.diff")),
             Some(secs(15)),
             "a read is short"
         );
         assert_eq!(
-            asked_timeout(&d, "POST", routes::GIT_SYNC),
+            asked_timeout(&d, "POST", path_of("git.sync")),
             Some(secs(15 * 60 + 30)),
             "a git mutation gets the daemon's deadline plus 30 s"
         );
         assert_eq!(
-            asked_timeout(&d, "POST", routes::SEARCH_QUERY),
+            asked_timeout(&d, "POST", path_of("search.query")),
             Some(secs(25))
         );
         assert_eq!(
-            asked_timeout(&d, "POST", routes::LAUNCH_OPEN),
+            asked_timeout(&d, "POST", path_of("launch.open")),
             Some(secs(60))
         );
-        assert_eq!(asked_timeout(&d, "POST", routes::CI_RERUN), Some(secs(60)));
         assert_eq!(
-            asked_timeout(&d, "POST", routes::SESSIONS),
+            asked_timeout(&d, "POST", path_of("ci.rerun")),
+            Some(secs(60))
+        );
+        assert_eq!(
+            asked_timeout(&d, "POST", path_of("sessions.open")),
             Some(secs(60)),
             "opening a session starts a process"
         );
@@ -149,7 +156,7 @@ fn a_lost_git_reply_is_an_unknown_outcome_and_the_mutation_is_sent_exactly_once(
     d.0.lock()
         .unwrap()
         .faults
-        .push(fault("POST", routes::GIT_SYNC, Reply::Timeout));
+        .push(fault("POST", path_of("git.sync"), Reply::Timeout));
     run_local(async {
         let (h, driver) = live(&d).await;
         h.send(NetCmd::GitSync {
@@ -176,7 +183,11 @@ fn a_lost_git_reply_is_an_unknown_outcome_and_the_mutation_is_sent_exactly_once(
         let err = result.expect_err("the reply was lost");
         assert!(err.is_outcome_unknown(), "{err:?}");
         assert_eq!(err.message, OUTCOME_UNKNOWN_TEXT);
-        assert_eq!(requests_to(&d, "POST", routes::GIT_SYNC), 1, "never resent");
+        assert_eq!(
+            requests_to(&d, "POST", path_of("git.sync")),
+            1,
+            "never resent"
+        );
         assert!(
             d.0.lock().unwrap().git_calls.is_empty(),
             "and the daemon never saw it twice"
@@ -192,7 +203,7 @@ fn the_text_only_channels_announce_a_lost_reply_before_their_result_and_send_onc
     d.0.lock()
         .unwrap()
         .faults
-        .push(fault("POST", routes::NOTIFY_READ, Reply::Timeout));
+        .push(fault("POST", path_of("notify.mark_read"), Reply::Timeout));
     run_local(async {
         let (h, driver) = live(&d).await;
         h.send(NetCmd::NotificationRead { id: 4, req: 5 });
@@ -225,7 +236,7 @@ fn the_text_only_channels_announce_a_lost_reply_before_their_result_and_send_onc
             NetEvent::NotificationResult { result: Err(why), .. } if why == OUTCOME_UNKNOWN_TEXT
         ));
         assert_eq!(
-            requests_to(&d, "POST", routes::NOTIFY_READ),
+            requests_to(&d, "POST", path_of("notify.mark_read")),
             1,
             "never resent"
         );
@@ -239,7 +250,7 @@ fn a_gone_notification_counts_as_read() {
     let d = scripted(Daemons::Old);
     d.0.lock().unwrap().faults.push(fault(
         "POST",
-        routes::NOTIFY_READ,
+        path_of("notify.mark_read"),
         Reply::Status(
             410,
             serde_json::json!({"error": "no such notification", "code": "gone"}),
@@ -277,8 +288,8 @@ fn a_rate_limited_read_is_repeated_after_the_wait_with_a_countdown_but_a_mutatio
                 serde_json::json!({"error": "busy", "code": "rate_limited"}),
             )
         };
-        st.faults.push(fault("GET", routes::GIT_DIFF, busy()));
-        st.faults.push(fault("POST", routes::GIT_STAGE, busy()));
+        st.faults.push(fault("GET", path_of("git.diff"), busy()));
+        st.faults.push(fault("POST", path_of("git.stage"), busy()));
     }
     run_local(async {
         let (h, driver) = live(&d).await;
@@ -308,7 +319,7 @@ fn a_rate_limited_read_is_repeated_after_the_wait_with_a_countdown_but_a_mutatio
         })
         .await;
         assert_eq!(
-            requests_to(&d, "GET", routes::GIT_DIFF),
+            requests_to(&d, "GET", path_of("git.diff")),
             2,
             "one refusal, one repeat"
         );
@@ -351,7 +362,7 @@ fn a_rate_limited_read_is_repeated_after_the_wait_with_a_countdown_but_a_mutatio
             .unwrap();
         assert!(stage.expect_err("refused").is_rate_limited());
         assert_eq!(
-            requests_to(&d, "POST", routes::GIT_STAGE),
+            requests_to(&d, "POST", path_of("git.stage")),
             1,
             "a mutation is never repeated"
         );
@@ -368,7 +379,7 @@ fn a_read_that_stays_rate_limited_gives_up_after_its_bound() {
         for _ in 0..10 {
             st.faults.push(fault(
                 "GET",
-                routes::GIT_DIFF,
+                path_of("git.diff"),
                 Reply::Status(
                     429,
                     serde_json::json!({"error": "busy", "code": "rate_limited"}),
@@ -396,7 +407,7 @@ fn a_read_that_stays_rate_limited_gives_up_after_its_bound() {
         })
         .await;
         assert_eq!(
-            requests_to(&d, "GET", routes::GIT_DIFF),
+            requests_to(&d, "GET", path_of("git.diff")),
             1 + crate::net::fault::MAX_READ_RETRIES as usize,
             "the first try and no more than the bound"
         );
@@ -412,9 +423,9 @@ fn a_connection_that_breaks_after_a_mutation_was_written_is_an_unknown_outcome_b
     {
         let mut st = d.0.lock().unwrap();
         st.faults
-            .push(fault("POST", routes::GIT_COMMIT, Reply::Broken));
+            .push(fault("POST", path_of("git.commit"), Reply::Broken));
         st.faults
-            .push(fault("GET", routes::GIT_DIFF, Reply::Broken));
+            .push(fault("GET", path_of("git.diff"), Reply::Broken));
     }
     run_local(async {
         let (h, driver) = live(&d).await;
@@ -460,7 +471,7 @@ fn a_connection_that_breaks_after_a_mutation_was_written_is_an_unknown_outcome_b
             "a read has no outcome to be unknown about"
         );
         assert_eq!(
-            requests_to(&d, "POST", routes::GIT_COMMIT),
+            requests_to(&d, "POST", path_of("git.commit")),
             1,
             "never resent"
         );
@@ -496,7 +507,7 @@ fn a_view_socket_refused_with(status: u16) {
             );
         }
         assert_eq!(
-            requests_to(&d, "GET", routes::SESSIONS),
+            requests_to(&d, "GET", path_of("sessions.open")),
             0,
             "it never fell back to polling the list"
         );

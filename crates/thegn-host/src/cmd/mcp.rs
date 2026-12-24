@@ -434,8 +434,8 @@ pub(crate) fn serve_scope_is_read_only_for_worktree(
 
 /// Serve the docs/help/config (+ scoped live-state) MCP endpoint over stdio
 /// (newline-delimited JSON-RPC — the MCP stdio contract). Builds the help
-/// registry, the redacted config, and the schema once, then loops reading one
-/// request per line. State tools fetch from the pane daemon per call
+/// registry and the config payload once, then loops reading one request per
+/// line. State tools fetch from the pane daemon per call
 /// (`block_on` on a current-thread runtime — the loop is synchronous stdio),
 /// with a DB-cache fallback for `worktrees_list` when no daemon is up.
 fn serve(
@@ -444,7 +444,7 @@ fn serve(
     scopes: Option<&[String]>,
     allow_session_input: bool,
 ) -> Result<()> {
-    use thegn_core::mcp::docs::{DocResource, DocsRouter, redact};
+    use thegn_core::mcp::docs::{DocResource, DocsRouter};
 
     // Authored pages + the generated keybindings & config-reference pages.
     let (reg, errors) = crate::help::pages::build_registry(cfg);
@@ -452,15 +452,8 @@ fn serve(
         tracing::warn!(target: "thegn::help", "help page validation: {e}");
     }
 
-    // Current config as JSON with secrets masked, plus its schema.
-    let mut config_val = serde_json::to_value(cfg).unwrap_or(serde_json::Value::Null);
-    redact(&mut config_val);
-    let schema = serde_json::to_value(
-        schemars::generate::SchemaSettings::draft07()
-            .into_generator()
-            .into_root_schema_for::<thegn_core::config::Config>(),
-    )
-    .unwrap_or(serde_json::Value::Null);
+    // Current config as JSON; the router masks its secrets.
+    let config_val = serde_json::to_value(cfg).unwrap_or(serde_json::Value::Null);
 
     let docs = vec![
         DocResource {
@@ -527,7 +520,6 @@ fn serve(
     let router = DocsRouter::new(
         &reg,
         config_val,
-        schema,
         docs,
         &crate::fff_backend::fuzzy_rank,
         explain,
@@ -2461,7 +2453,6 @@ mod tests {
         let router = thegn_core::mcp::docs::DocsRouter::new(
             &registry,
             serde_json::json!({}),
-            serde_json::json!({}),
             vec![],
             &crate::fff_backend::fuzzy_rank,
             |_| String::new(),
@@ -3366,7 +3357,6 @@ mod tests {
         let router = DocsRouter::new(
             &registry,
             serde_json::json!({}),
-            serde_json::json!({}),
             Vec::new(),
             &crate::fff_backend::fuzzy_rank,
             |_| String::new(),
@@ -3590,6 +3580,32 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(calendar.contains("khal-thegn"), "{calendar}");
         assert!(calendar.contains("KHAL_AUTH"), "{calendar}");
         assert!(token.contains(thegn_core::redact::PLACEHOLDER), "{token}");
+    }
+
+    /// The served path (`explain_key_loaded`), on success and on both refusals:
+    /// neither a trace layer nor an error may quote the config source.
+    #[test]
+    fn mcp_explain_config_loaded_path_and_errors_stay_redacted() {
+        const SENTINEL: &str = "mcp-loaded-sentinel-7c1";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        let key = "issues.linear.api_key";
+        let valid = format!("[issues.linear]\napi_key = \"{SENTINEL}\"\n");
+        let cfg: thegn_core::config::Config = toml::from_str(&valid).expect("parse config");
+        std::fs::write(&path, &valid).expect("write config");
+        let traced = explain_key_loaded(key, path.clone(), &cfg, None);
+        assert!(!traced.contains(SENTINEL), "{traced}");
+        assert!(traced.contains(thegn_core::redact::PLACEHOLDER), "{traced}");
+
+        for invalid in [
+            format!("[issues.linear]\napi_key = \"{SENTINEL}\n"),
+            format!("{valid}team = [\"{SENTINEL}\"]\n[sandbox]\nbackend = 7\n"),
+        ] {
+            std::fs::write(&path, &invalid).expect("write config");
+            let refused = explain_key_loaded(key, path.clone(), &cfg, None);
+            assert!(refused.contains("unadmitted configuration"), "{refused}");
+            assert!(!refused.contains(SENTINEL), "{refused}");
+        }
     }
 
     #[test]

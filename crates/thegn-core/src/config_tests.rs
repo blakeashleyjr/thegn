@@ -796,6 +796,7 @@ fn missing_monitor_table_uses_defaults() {
 #[test]
 fn clipboard_defaults_are_on_with_a_10mib_cap() {
     let c = ClipboardConfig::default();
+    assert_eq!(c.copy_pane, CopyPaneMode::Screen);
     assert!(
         c.image_paste,
         "image paste on by default (explicit-action only)"
@@ -823,6 +824,9 @@ fn parses_clipboard_table() {
     assert_eq!(cfg.clipboard.remote_dir, "/srv/drop");
     assert_eq!(cfg.clipboard.keep_hours, 6);
     assert!(cfg.clipboard.allow_pane_writes);
+    let scrollback: Config =
+        toml::from_str("[clipboard]\ncopy_pane = \"scrollback\"\n").unwrap();
+    assert_eq!(scrollback.clipboard.copy_pane, CopyPaneMode::Scrollback);
     let mouse: Config =
         toml::from_str("[clipboard]\ncopy_on_select = false\nword_separators = \" /\"\n").unwrap();
     assert!(!mouse.clipboard.copy_on_select);

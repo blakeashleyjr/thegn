@@ -36,6 +36,11 @@ explicit mount.
 - **Agent runtime state only.** The carve lists the runtime entries Claude
   Code and Codex write plus the provider's login file; everything else in the
   config dir stays under the read-only `$HOME`.
+- **Hide thegn's state and data by entry.** Standard hides both `thegn` roots
+  and their top-level entries. When an explicit account or harness mount sits
+  under a root, the planner leaves its ancestors visible, so account provider
+  and sibling entries are masked at the next levels. Sandbox secret env-files
+  live under `thegn/run/sandbox-env`, which all backends already protect.
 
 ## Risks
 
