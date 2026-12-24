@@ -12,6 +12,14 @@ fn unset_mode_is_local_and_the_test_guard_restores_it() {
 }
 
 #[test]
+fn a_local_subsystem_is_not_started_in_remote_mode() {
+    assert_eq!(unless_remote(|| 1), Some(1));
+    let _remote = set_for_test();
+    let started: Option<()> = unless_remote(|| panic!("started on a remote client"));
+    assert_eq!(started, None);
+}
+
+#[test]
 fn client_root_is_one_component_under_clients() {
     let base = thegn_core::util::xdg_state_home().join("thegn/clients");
     let plain = client_root("9f8e7d6c5b4a3921");

@@ -11409,21 +11409,22 @@ async fn event_loop<T: Terminal>(
             // successful composed-frame write, not when bytes enter its queue.
             crate::db_maintain::arm_after_first_frame();
             tokio::task::spawn_blocking(thegn_core::diff_highlight::warm);
-            if plugins_host.is_none() && !crate::remote_mode::active() {
+            if plugins_host.is_none() {
                 let config_dir = thegn_core::config::Config::path()
                     .parent()
                     .map(std::path::Path::to_path_buf)
                     .unwrap_or_default();
-                let host = crate::plugins::spawn_plugins_host(
+                if let Some(host) = crate::plugins::spawn_plugins_host_unless_remote(
                     resident_supervisor.clone(),
                     current_config.plugins.clone(),
                     current_config.daemon.clone(),
                     config_dir,
                     plugin_tx.clone(),
                     waker.clone(),
-                );
-                plugin_rx.bind_host(host.generation());
-                plugins_host = Some(host);
+                ) {
+                    plugin_rx.bind_host(host.generation());
+                    plugins_host = Some(host);
+                }
             }
             dirty = true;
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
@@ -16101,7 +16102,15 @@ async fn event_loop<T: Terminal>(
                 sb.load(&prefs.sidebar);
                 want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
                 sidebar_cols = sb.effective_cols(cols);
-                crate::panel_util::restore_panel_state(&prefs.panel, &mut panel_ui);
+                let restored =
+                    crate::panel_util::restore_panel_state(&prefs.panel, &mut panel_ui);
+                panel_cols_pref = restored.cols_pref;
+                help_persisted = restored.help_persisted;
+                panel_ui.apply_config(keymap.config());
+                layout::set_panel_width_cfg(
+                    panel_cols_pref.or(keymap.config().panel.width),
+                    keymap.config().panel.half_ratio,
+                );
                 chrome = recompute_chrome!();
                 sb.rebuild(&mut model, &session);
                 need_relayout = true;
@@ -17316,16 +17325,17 @@ async fn event_loop<T: Terminal>(
                             .parent()
                             .map(std::path::Path::to_path_buf)
                             .unwrap_or_default();
-                        let host = crate::plugins::spawn_plugins_host(
+                        if let Some(host) = crate::plugins::spawn_plugins_host_unless_remote(
                             resident_supervisor.clone(),
                             current_config.plugins.clone(),
                             current_config.daemon.clone(),
                             plugin_config_dir,
                             plugin_tx.clone(),
                             waker.clone(),
-                        );
-                        plugin_rx.bind_host(host.generation());
-                        plugins_host = Some(host);
+                        ) {
+                            plugin_rx.bind_host(host.generation());
+                            plugins_host = Some(host);
+                        }
                     }
                     need_relayout = true;
                 }
@@ -35522,7 +35532,7 @@ mod startup_deferred_work_tests {
             "thegn-crashscan",
             "crate::db_maintain::arm_after_first_frame()",
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
-            "crate::plugins::spawn_plugins_host(",
+            "crate::plugins::spawn_plugins_host_unless_remote(",
             "drawer_runtime.prewarm_files_with_identity(",
             "crate::drawer_state::capture_group_identities(",
         ] {
@@ -35542,6 +35552,18 @@ mod startup_deferred_work_tests {
         assert!(
             !include_str!("run.rs").contains(needle),
             "call crate::hydrate::request_model_refresh instead of {needle}…)"
+        );
+    }
+
+    #[test]
+    fn plugin_host_starts_go_through_the_remote_gate() {
+        // The launch and the config reload both start the plugin host, and a
+        // remote client must start it from neither. The needle is split so
+        // this test does not find itself.
+        let needle = concat!("spawn_plugins_", "host(");
+        assert!(
+            !include_str!("run.rs").contains(needle),
+            "call crate::plugins::spawn_plugins_host_unless_remote instead of {needle}…)"
         );
     }
 

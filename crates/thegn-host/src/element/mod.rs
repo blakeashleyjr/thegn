@@ -424,15 +424,7 @@ mod tests {
         // help context system understands, so the help-context ratchet ties an
         // element to its docs page. A drift here (a renamed zone key) fails.
         let vocab = crate::help::context::vocabulary();
-        for z in [
-            Zone::Masthead,
-            Zone::Statusbar,
-            Zone::Tabbar,
-            Zone::Pins,
-            Zone::Sidebar,
-            Zone::Panel,
-            Zone::Layer,
-        ] {
+        for z in Zone::ALL {
             assert!(
                 vocab.iter().any(|k| k == z.context_key()),
                 "{z:?} -> {} not in help vocabulary",

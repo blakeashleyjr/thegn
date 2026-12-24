@@ -9,7 +9,13 @@ When the launch selects a remote server (`--connect`, `THEGN_CONNECT`, or the
 database, launch `git`, or launch a forge tool. The decision SHALL be made
 before configuration admission. The UI SHALL NOT start local model hydration,
 the refresh ticker, the database writer, glyph scans, pull request or CI
-pollers, or the startup heal.
+pollers, or the startup heal, and SHALL NOT start the plugin host, at launch or
+on a config reload.
+
+The one-time brand migration is the exception. It runs before the decision, so a
+remote launch on a machine that still has legacy roots renames them. Skipping it
+would let the client root create the new state directory and block the
+migration on a later local launch.
 
 A local database open, git launch or forge launch in remote mode SHALL be
 counted. A build with debug assertions SHALL panic at the call site; a release
@@ -20,7 +26,14 @@ build SHALL warn once per kind and continue.
 - **WHEN** the UI attaches to a running `thegn serve` with an empty local state
   directory
 - **THEN** no local database is created and no local git or forge process runs
-- **AND** the only local state written is logs and the client root
+- **AND** the only local state written is logs and the client root, apart from
+  the brand migration of legacy roots
+
+#### Scenario: Config reload on a remote client
+
+- **WHEN** the configuration changes in a way that restarts plugins while the UI
+  is attached to a server
+- **THEN** no local plugin is started
 
 #### Scenario: Local launch is unchanged
 

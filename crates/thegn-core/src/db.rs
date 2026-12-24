@@ -1295,6 +1295,7 @@ impl Db {
     /// which lets daemon workers release the service mutex before resolution.
     /// A read-only handle yields a read-only peer with the same immutable or
     /// WAL-aware mode.
+    #[track_caller]
     pub fn open_peer(&self) -> Result<Db> {
         if let Some(uri) = &self.memory_uri {
             let conn = Connection::open_with_flags(
@@ -1327,7 +1328,9 @@ impl Db {
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
+    #[track_caller]
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         refuse_real_state_write(path);
         // Only a missing file is absence. A directory, a dangling link or a
         // path that cannot be inspected is an error, not an empty store.
@@ -2098,10 +2101,12 @@ impl Db {
 
     /// Explicit-path form of [`Self::open_compatible`], used by the
     /// compatibility matrix and by callers operating on a named state file.
+    #[track_caller]
     pub fn open_compatible_at(
         path: &std::path::Path,
         operation: SchemaOperation,
     ) -> Result<Option<CompatibleDb>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             refuse_real_state_write(path);
         }

@@ -63,6 +63,12 @@ pub(crate) fn active() -> bool {
     MODE.load(Ordering::Relaxed) == REMOTE
 }
 
+/// Run `start` only in a process that owns its machine: a remote client starts
+/// no local subsystem.
+pub(crate) fn unless_remote<T>(start: impl FnOnce() -> T) -> Option<T> {
+    (!active()).then(start)
+}
+
 /// Remote mode on this test's thread until the guard drops.
 #[cfg(test)]
 pub(crate) struct TestGuard;
