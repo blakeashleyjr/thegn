@@ -603,6 +603,22 @@ fn shared_setup_wizard_id_resolves_a_user_binding() {
 }
 
 #[test]
+fn a_summon_id_bound_in_keybinds_dispatches() {
+    let mut km = Keymap::new();
+    let report = km.apply_overrides(&[("summon-worktree-2", "Ctrl Shift 2")]);
+    assert!(report.errors.is_empty(), "{:#?}", report.errors);
+    assert_eq!(
+        once_with(
+            &km,
+            Ctx::PaneInteractive,
+            Key::Char('2'),
+            Mods::CTRL | Mods::SHIFT
+        ),
+        act(UiAction::SummonWorktree(2))
+    );
+}
+
+#[test]
 fn a_bare_key_override_never_steals_typing() {
     let mut km = Keymap::new();
     km.apply_overrides(&[("gui-refresh", "g g")]);

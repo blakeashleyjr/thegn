@@ -3016,8 +3016,16 @@ impl App {
             UiAction::BreakPaneToTab => self.break_pane_to_tab(fx),
             UiAction::NextWorktree => self.step_worktree(true, fx),
             UiAction::PrevWorktree => self.step_worktree(false, fx),
+            UiAction::SummonWorktree(n) => self.summon_worktree(n, fx),
             UiAction::NextProject => self.step_project(true, fx),
             UiAction::PrevProject => self.step_project(false, fx),
+            UiAction::SummonProject(n) => self.summon_project(n, fx),
+            UiAction::SummonPin(n) => self.summon_pin(n, fx),
+            UiAction::Composite(actions) => {
+                for action in actions {
+                    self.dispatch(action, fx);
+                }
+            }
             UiAction::SwitchProject => self.open_palette_with(self.project_actions()),
             UiAction::GoProject(root) => {
                 let first = self
