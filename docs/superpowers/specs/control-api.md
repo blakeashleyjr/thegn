@@ -469,7 +469,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `GET /v1/zones` | `zones.list` | `read` | `stable` | `http cli plugin` | `ZoneListReq` | `ZoneListReply` | List configured workspace zones and an optional repository's current assignment |
 | `POST /v1/zones/assign` | `zones.assign` | `git` | `stable` | `http cli plugin` | `ZoneAssignReq` | `ZoneAssignReply` | Assign or clear a repository's workspace zone; widening policy requires confirmation |
 | `POST /v1/push/register` | `—` | `—` | `—` | — | — | — | **reserved** for push notifications; absent in v1 |
-| `POST /v1/approvals/answer`              | `approvals.answer`              | `write`     | `stable`  | `http cli`                 | `{notification_id, decision}`                                           | `{resolved, issue_id, stage}`                                                | Answer a pending approval from a paired device (device only; never MCP or plugin)                                                                  |
+| `POST /v1/approvals/answer` | `approvals.answer` | `write` | `stable` | `http cli` | `ApprovalAnswer` | `ApprovalAnswerReply` | Answer a pending approval from a paired device (device only; never MCP or plugin) |
 <!-- END GENERATED ROUTES -->
 
 ### Retrying sessions.input safely

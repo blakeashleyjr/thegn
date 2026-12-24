@@ -1421,7 +1421,7 @@ impl EventDecoder {
 
 /// `mcp_proxy.profile_env` (Read; HTTP + CLI; b155 THE-2222): which
 /// `[mcp_proxy.profiles]` entry's resolved server env to return.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileEnvRequest {
     pub profile: String,
