@@ -1769,7 +1769,7 @@ fn dispatch_row_of(spec: &OpenSpec) -> Option<Result<i64, String>> {
 /// stage launches carry the triggering event as their origin and have not yet
 /// recorded their automation rule; relaunches carry a `dispatch:` origin and
 /// must agree with the rule already stored on the row.
-fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
+pub(super) fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let Some(agent) = spec.agent.as_ref() else {
         return Ok(());
@@ -2657,6 +2657,43 @@ fn lead_rule_caller(spec: &OpenSpec) -> Option<LeadCaller> {
     })
 }
 
+/// The env a stage dispatch binds its launch with (`stage_dispatch_env`).
+const STAGE_BINDING_ENV: [&str; 4] = [
+    thegn_core::issue::DISPATCH_ROW_ENV,
+    super::stage_launch::STAGE_LAUNCH_ENV,
+    super::stage_launch::STAGE_RUN_GEN_ENV,
+    thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV,
+];
+
+/// The shape a confined open is judged by in the daemon.
+///
+/// An automation origin is set by the daemon's own executor; a Lead transport
+/// call carrying one was refused before reaching here. A stage launch with an
+/// origin also carries its roster binding in env, which is not an override:
+/// `validate_confined_agent_roster` and the stage launch registry check it.
+/// Its prompt is the owner's stage prompt plus the completion contract, and a
+/// Lead's own addition was capped by `check_agent_run`, so the cap on a
+/// Lead-written prompt does not apply to the whole. Any other variable still
+/// counts as an override.
+pub(super) fn confined_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'_> {
+    let mut shape = thegn_svc::control::lead_open_shape(spec);
+    let stage_launch = spec.automation_origin.is_some()
+        && spec.agent.as_ref().is_some_and(|a| a.stage.is_some())
+        && matches!(dispatch_row_of(spec), Some(Ok(_)));
+    if stage_launch {
+        shape.env_len = spec
+            .env
+            .iter()
+            .filter(|(key, _)| !STAGE_BINDING_ENV.contains(&key.as_str()))
+            .count();
+        if let Some(agent) = shape.agent.as_mut() {
+            agent.prompt_len = 0;
+        }
+    }
+    shape.automation_origin = false;
+    shape
+}
+
 /// Audit a daemon-side Lead `sessions.open` refusal and turn it into the
 /// caller's error.
 fn lead_refusal(
@@ -2744,10 +2781,7 @@ impl DaemonService {
     async fn lead_open_precheck(&self, spec: &OpenSpec, caller: &LeadCaller) -> ControlResult<()> {
         use thegn_core::lead_confine::{RequestShape, ResolvedOpen, check, check_resolved_open};
         let worktree = super::agent_open::spec_worktree(spec).unwrap_or_default();
-        let mut shape = thegn_svc::control::lead_open_shape(spec);
-        // A rule's ancestry is set by the daemon's own executor; a Lead
-        // transport call carrying one was refused before reaching here.
-        shape.automation_origin = false;
+        let shape = confined_open_shape(spec);
         if let Err(refusal) = check(
             thegn_core::control::Verb::OpenSession,
             &RequestShape::Open(shape),
@@ -12364,6 +12398,37 @@ esac
             "x".into(),
         )]);
         assert!(matches!(dispatch_row_of(&invalid), Some(Err(_))));
+    }
+
+    #[test]
+    fn a_confined_stage_launch_may_carry_only_its_roster_binding_env() {
+        use thegn_core::lead_confine::{ConfineRefusal, RequestShape, check};
+        let judge = |spec: &OpenSpec| {
+            check(
+                thegn_core::control::Verb::OpenSession,
+                &RequestShape::Open(confined_open_shape(spec)),
+            )
+        };
+        let mut spec = lead_agent_spec("/w");
+        spec.env = STAGE_BINDING_ENV
+            .iter()
+            .map(|key| (key.to_string(), "1".to_string()))
+            .collect();
+        spec.agent.as_mut().unwrap().stage = Some("code".into());
+        // Without the executor's origin the same env is a caller's override.
+        assert_eq!(judge(&spec), Err(ConfineRefusal::EnvOverride));
+        spec.automation_origin = Some(thegn_svc::control::AutomationOrigin {
+            root_event_id: "lead-run:1".into(),
+            rule_id: "lead:agents.run".into(),
+            run_id: "lead-run:1".into(),
+        });
+        assert_eq!(judge(&spec), Ok(()));
+        spec.env.push(("PATH".into(), "/tmp".into()));
+        assert_eq!(judge(&spec), Err(ConfineRefusal::EnvOverride));
+        spec.env.pop();
+        // A launch that is not a stage's gets no exemption.
+        spec.agent.as_mut().unwrap().stage = None;
+        assert_eq!(judge(&spec), Err(ConfineRefusal::EnvOverride));
     }
 
     #[test]

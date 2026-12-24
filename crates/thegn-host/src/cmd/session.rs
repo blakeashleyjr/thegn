@@ -2265,6 +2265,7 @@ async fn open_stage(cfg: &Config, client: &ControlClient, d: StageDispatch<'_>) 
         bind: d.bind,
         adopt: d.adopt,
         launch_id: None,
+        task: None,
     };
     let opened = match open_stage_dispatch(cfg, client, request).await {
         Ok(opened) => opened,
@@ -2320,6 +2321,9 @@ pub(crate) struct StageOpenRequest<'a> {
     pub adopt: bool,
     /// A registry slot reserved before the executor inserts its child row.
     pub launch_id: Option<&'a str>,
+    /// Extra text for this launch, added after the rendered stage prompt. It
+    /// is not recorded, so a relaunch of the row renders without it.
+    pub task: Option<&'a str>,
 }
 
 impl<'a> StageOpenRequest<'a> {
@@ -2341,6 +2345,7 @@ impl<'a> StageOpenRequest<'a> {
             bind: false,
             adopt: false,
             launch_id: None,
+            task: None,
         }
     }
 }
@@ -2632,8 +2637,13 @@ pub(crate) async fn open_stage_dispatch(
             &parent_artifact,
             row_id,
         );
-        let prompt = crate::stage_prompt::render_stage(&stage.name, &stage.prompt, &vars)
-            .map_err(|error| stage_prompt_refusal(row_id, &stage.name, &error))?;
+        let prompt = crate::stage_prompt::render_stage_with_task(
+            &stage.name,
+            &stage.prompt,
+            &vars,
+            d.task,
+        )
+        .map_err(|error| stage_prompt_refusal(row_id, &stage.name, &error))?;
         let spec = OpenSpec {
             automation_origin: d.automation_origin.clone(),
             program: None,
@@ -5648,7 +5658,7 @@ mod stage_refusal_tests {
         assert!(r.agent.is_none() && r.automation_origin.is_none());
         assert!(r.parent.is_none() && r.parent_artifact.is_none() && r.chunk.is_none());
         assert!(r.lease.is_none() && r.owner.is_none() && r.lease_gen.is_none());
-        assert!(!r.bind && !r.adopt);
+        assert!(!r.bind && !r.adopt && r.task.is_none());
     }
 }
 

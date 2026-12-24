@@ -268,6 +268,8 @@ fn revalidate(db: &Db, cfg: &Config, row: &ProposalRow) -> anyhow::Result<Revali
             stage,
             linked,
             agent: None,
+            prompt: None,
+            skip_hooks: false,
         },
     })
 }

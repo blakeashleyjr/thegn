@@ -288,18 +288,25 @@ surface", each gated by its scope. All repositories are read-only to it.
 The Lead starts work on an issue with `agents_run`: the `issue_id`, the
 registered `repo`, and either `new_worktree: true` or the path of a registered
 `worktree`. It may also name a pipeline `stage` (default: the first configured
-stage) and an `agent` (default: the stage's agent).
+stage), an `agent` (default: the stage's agent) and a `prompt` of up to 64 KiB.
+The prompt is added after the stage's own prompt. It is not stored, so a
+relaunch of the lane runs without it.
 
 The daemon does the rest. It creates and registers the worktree, applies the
-sandbox, uses the stage's own prompt and records the lane on the dispatch
-roster. Worktree create hooks run as they do for `thegn wt new`. A request that
-carries a path of its own, a command, a prompt or any other field is refused
-with a `lead-confined:` message.
+sandbox and records the lane on the dispatch roster. A request that carries a
+path of its own, a command, a base branch, a placement or any other field is
+refused.
+
+No create hook runs for a worktree the Lead asks for, because hooks run on your
+host, outside the sandbox. If a lane needs the setup your `pre_create` or
+`post_create` hooks do, create the worktree yourself with `thegn wt new` and let
+the Lead use it.
 
 Each start counts against the `[automations]` lane budget and is refused at the
-cap, or while automations are paused. `new_worktree` is refused when the issue
-already has a worktree; the message names it, so the Lead can pass it as
-`worktree`. The start appears in the automation run history as
+cap, or while automations are paused. It is also refused for an agent that is
+not configured, and for an issue autopilot is working on. `new_worktree` is
+refused when the issue already has a worktree; the message names it, so the Lead
+can pass it as `worktree`. The start appears in the automation run history as
 `lead:agents.run`.
 
 ## Mail and tasks

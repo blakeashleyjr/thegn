@@ -48,6 +48,10 @@ pub trait AutopilotStore {
         provider: &str,
         account: &str,
     ) -> Result<Vec<AutopilotSummary>>;
+    /// Every non-terminal run of one repo (its `autopilot_repo_key`), for any
+    /// provider and account and without a row cap: the ownership check of a
+    /// caller that knows only the issue id.
+    fn list_active_autopilot_runs_for_repo(&self, repo_root: &str) -> Result<Vec<AutopilotSummary>>;
     fn transition_autopilot(
         &self,
         id: i64,

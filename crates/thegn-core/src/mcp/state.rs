@@ -1012,8 +1012,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                       No caller argv or environment. A local caller sends `agent`, `worktree`, \
                       `issue_id` and `prompt`. Over a scoped control token (the Lead) the daemon \
                       starts the lane: send `issue_id`, `repo` and either `new_worktree: true` or \
-                      a registered `worktree`, with an optional `stage` and `agent`; any other \
-                      field is refused, and the stage supplies the prompt. \
+                      a registered `worktree`, with an optional `stage`, `agent` and `prompt`; any \
+                      other field is refused. \
                       Write-scoped (`--scopes write`); requires a running daemon.",
         args: &[
             ArgSpec {
@@ -1040,8 +1040,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 name: "prompt",
                 kind: ArgKind::String,
                 required: false,
-                description: "Non-empty first-turn task (required locally; refused for the \
-                              Lead)",
+                description: "Non-empty first-turn task (required locally; optional for the \
+                              Lead, up to 64 KiB, added after the stage's own prompt)",
             },
             ArgSpec {
                 name: "repo",
@@ -1068,7 +1068,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 kind: ArgKind::String,
                 required: false,
                 description: "Owner-allowlisted [env.<name>] to pin for this worktree \
-                              before launch",
+                              before launch (local callers only; the Lead starts a cloud \
+                              worker with `workers_spawn`)",
             },
         ],
     },
@@ -3598,6 +3599,9 @@ mod tests {
             .with_lead_confinement(true);
         let lead = json!({ "issue_id": "linear:THE-123", "repo": "/r", "new_worktree": true });
         assert!(router.call("agents_run", &lead).unwrap().is_ok());
+        let mut with_prompt = lead;
+        with_prompt["prompt"] = json!("start with the parser");
+        assert!(router.call("agents_run", &with_prompt).unwrap().is_ok());
         for bad in [
             json!({ "issue_id": "linear:THE-123", "worktree": "relative" }),
             json!({ "repo": "/r", "new_worktree": true }),

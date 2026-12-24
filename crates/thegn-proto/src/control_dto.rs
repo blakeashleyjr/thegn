@@ -1525,8 +1525,8 @@ pub struct WorkspaceInfo {
 }
 
 /// `agents.run`: the Lead starts one lane for an issue. The daemon chooses the
-/// worktree path, the command and the prompt, so no field carries one; any
-/// other field is refused. Exactly one of `worktree` and `new_worktree`.
+/// path of a new worktree and the command, so no field carries one; any other
+/// field is refused. Exactly one of `worktree` and `new_worktree`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRunReq {
@@ -1540,6 +1540,9 @@ pub struct AgentRunReq {
     /// A configured `[[agents]]` name. Default: the stage's agent.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Task text added after the stage's own prompt, at most 64 KiB.
+    #[serde(default)]
+    pub prompt: Option<String>,
     /// The absolute path of a registered worktree to run in.
     #[serde(default)]
     pub worktree: Option<String>,

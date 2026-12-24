@@ -1264,7 +1264,7 @@ pub(crate) fn destroy_one_with_loss(
         delete_branch,
         mode,
         discard_sandbox,
-        mode == HookExecutionMode::Force,
+        accept_loss(mode),
         false,
         db,
     )
@@ -1363,7 +1363,7 @@ pub(crate) fn destroy_one_checked(
         delete_branch,
         mode,
         accept_loss(mode),
-        mode == HookExecutionMode::Force,
+        accept_loss(mode),
         false,
         db,
         guard,
@@ -1641,7 +1641,7 @@ impl ProviderSyncResult {
 }
 
 fn accept_loss(mode: HookExecutionMode) -> bool {
-    mode == HookExecutionMode::Force
+    matches!(mode, HookExecutionMode::Force | HookExecutionMode::Skip)
 }
 
 /// Refuse local edits before ending the session or tearing down runtime state.
@@ -2357,18 +2357,27 @@ pub fn rollback_remove(
     worktree: &Path,
     branch: &str,
 ) -> Result<(), String> {
-    rollback_remove_with_branch_created(cfg, repo_root, worktree, branch, true)
+    rollback_remove_with_branch_created(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        true,
+        HookExecutionMode::Force,
+    )
 }
 
 /// Roll back a failed `git worktree add` without deleting a branch that was
 /// already present before that add attempt. `branch_created` comes from the
-/// core add operation while its git mutation lock was held.
+/// core add operation while its git mutation lock was held. `mode` is `Force`,
+/// or `Skip` when the create ran no hooks either.
 pub fn rollback_remove_with_branch_created(
     cfg: &Config,
     repo_root: &Path,
     worktree: &Path,
     branch: &str,
     branch_created: bool,
+    mode: HookExecutionMode,
 ) -> Result<(), String> {
     let workspace = thegn_core::repo::repo_slug(repo_root);
     let db = Db::open().ok();
@@ -2381,7 +2390,7 @@ pub fn rollback_remove_with_branch_created(
             &workspace,
             false,
             branch_created,
-            HookExecutionMode::Force,
+            mode,
             db.as_ref(),
         )
     } else {
@@ -2415,7 +2424,7 @@ pub fn rollback_remove_with_branch_created(
             branch,
             &workspace,
             HookEvent::PostDestroy,
-            HookExecutionMode::Force,
+            mode,
             db.as_ref(),
         );
         if post.results.iter().any(|result| !result.succeeded()) {
@@ -2465,6 +2474,27 @@ pub fn create_failure_after_add(
     branch: &str,
     add: &thegn_core::worktree::AddError,
 ) -> String {
+    create_failure_after_add_in_mode(
+        primary,
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        add,
+        HookExecutionMode::Force,
+    )
+}
+
+/// [`create_failure_after_add`] with the hook mode of the rollback.
+pub fn create_failure_after_add_in_mode(
+    primary: impl Into<String>,
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    add: &thegn_core::worktree::AddError,
+    mode: HookExecutionMode,
+) -> String {
     let primary = primary.into();
     if add.destination_preexisted {
         return format!("{primary}; the existing destination was left untouched");
@@ -2481,6 +2511,7 @@ pub fn create_failure_after_add(
         worktree,
         branch,
         add.branch_created,
+        mode,
     )
 }
 
@@ -2491,9 +2522,18 @@ pub fn create_failure_with_add_state(
     worktree: &Path,
     branch: &str,
     branch_created: bool,
+    mode: HookExecutionMode,
 ) -> String {
     let primary = primary.into();
-    match rollback_remove_with_branch_created(cfg, repo_root, worktree, branch, branch_created) {
+    let rolled_back = rollback_remove_with_branch_created(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        branch_created,
+        mode,
+    );
+    match rolled_back {
         Ok(()) => primary,
         Err(cleanup) => format!("{primary}; rollback failed: {cleanup}"),
     }
@@ -3740,6 +3780,7 @@ mod tests {
         assert!(!accept_loss(HookExecutionMode::User));
         assert!(!accept_loss(HookExecutionMode::Unattended));
         assert!(accept_loss(HookExecutionMode::Force));
+        assert!(accept_loss(HookExecutionMode::Skip));
     }
 
     #[test]
@@ -4902,6 +4943,7 @@ mod tests {
             &root.join("missing"),
             "partial",
             true,
+            HookExecutionMode::Force,
         );
 
         assert!(error.contains("git worktree add failed: partial checkout"));
@@ -4914,6 +4956,7 @@ mod tests {
             &root.join("missing-preexisting"),
             "preexisting",
             false,
+            HookExecutionMode::Force,
         );
         assert!(result.is_ok(), "rollback failed: {result:?}");
         assert!(thegn_core::worktree::branch_exists(&root, "preexisting"));
@@ -4929,6 +4972,7 @@ mod tests {
             &dir.path().join("missing"),
             "partial",
             true,
+            HookExecutionMode::Force,
         );
         let Err(message) = result else {
             panic!("rollback unexpectedly succeeded for an unverifiable repository");

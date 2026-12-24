@@ -15,9 +15,9 @@
 //! - [`check_rule_open_action`] holds Lead-authored automation rules to the
 //!   same agent-by-name-only shape;
 //! - [`check_agent_run`] decides which `agents.run` fields the Lead may send:
-//!   an issue, a registered repo, an optional stage and agent name, and either
-//!   a registered worktree or a request for a new one. The daemon chooses the
-//!   path, the command and the prompt (THE-4051);
+//!   an issue, a registered repo, an optional stage, agent name and prompt, and
+//!   either a registered worktree or a request for a new one. The daemon
+//!   chooses the path and the command (THE-4051);
 //! - `sessions.input` is shape-checked here (plain text and Enter only, see
 //!   [`crate::lead_input`]); the daemon then allows it only into a session the
 //!   Lead itself opened ([`ConfineRefusal::NotLeadWorker`]).
@@ -252,7 +252,7 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::AgentDispatch => Rule::Refuse(NO_AGENT_DISPATCH),
         // THE-4051: the daemon starts the lane itself. It holds the body to
         // `check_agent_run`, charges the automation budget and creates the
-        // worktree; the Lead never names a path, a command or a prompt.
+        // worktree; the Lead never names a new path or a command.
         Verb::AgentRun => Rule::AllowIf,
         Verb::Split => Rule::Refuse(NO_SPLIT),
         Verb::Attach | Verb::Detach | Verb::Resize => Rule::Refuse(NO_ATTACH),
@@ -404,6 +404,8 @@ pub enum ConfineRefusal {
     },
     DispatchSession,
     UnregisteredWorktree(String),
+    /// `agents.run` for a repo that is not a registered `repo` workspace.
+    UnregisteredRepo(String),
     Unsandboxed {
         worktree: String,
         backend: String,
@@ -464,6 +466,9 @@ impl std::fmt::Display for ConfineRefusal {
             ConfineRefusal::UnregisteredWorktree(wt) => {
                 write!(f, "{wt} is not a worktree registered with thegn")
             }
+            ConfineRefusal::UnregisteredRepo(repo) => {
+                write!(f, "{repo} is not a repo workspace registered with thegn")
+            }
             ConfineRefusal::Unsandboxed { worktree, backend } => write!(
                 f,
                 "the Lead may only launch sandboxed workers, but {worktree} resolves to sandbox \
@@ -486,8 +491,8 @@ impl std::fmt::Display for ConfineRefusal {
             ConfineRefusal::AgentRunField(field) => write!(
                 f,
                 "agents.run `{field}` is missing, invalid or not available to the Lead; send \
-                 issue_id, repo, an optional stage and agent, and a worktree choice (the daemon \
-                 chooses the path, command and prompt)"
+                 issue_id, repo, an optional stage, agent and prompt, and a worktree choice (the \
+                 daemon chooses the path and command; workers_spawn starts a cloud worker)"
             ),
             ConfineRefusal::AgentRunTarget => f.write_str(
                 "agents.run needs exactly one of `worktree` (the absolute path of a registered \
@@ -656,21 +661,24 @@ pub struct LeadRun {
     pub repo: String,
     pub stage: Option<String>,
     pub agent: Option<String>,
+    /// Task text added after the stage's own prompt. Never logged.
+    pub prompt: Option<String>,
     pub target: LeadRunTarget,
 }
 
 /// Every `agents.run` field a Lead may send.
-const AGENT_RUN_KEYS: [&str; 6] = [
+const AGENT_RUN_KEYS: [&str; 7] = [
     "issue_id",
     "repo",
     "stage",
     "agent",
+    "prompt",
     "worktree",
     "new_worktree",
 ];
 
 /// The daemon-side shape check of a Lead's `agents.run` body. Any other field
-/// (`argv`, `prompt`, `cwd`, `path`, `exec_env`, …) is refused rather than
+/// (`argv`, `cwd`, `path`, `base`, `exec_env`, …) is refused rather than
 /// ignored, so the Lead learns that it has no effect. A `null` optional field
 /// counts as absent.
 pub fn check_agent_run(body: &serde_json::Value) -> Result<LeadRun, ConfineRefusal> {
@@ -701,6 +709,12 @@ pub fn check_agent_run(body: &serde_json::Value) -> Result<LeadRun, ConfineRefus
         crate::identity::validate_path_identity_name(agent, "agent name", false)
             .map_err(|_| field("agent"))?;
     }
+    let prompt = optional("prompt")?;
+    if let Some(prompt) = &prompt
+        && prompt.len() > MAX_LEAD_PROMPT_BYTES
+    {
+        return Err(ConfineRefusal::PromptTooLarge { len: prompt.len() });
+    }
     let new_worktree = match map.get("new_worktree") {
         None | Some(serde_json::Value::Null) => false,
         Some(serde_json::Value::Bool(new)) => *new,
@@ -718,6 +732,7 @@ pub fn check_agent_run(body: &serde_json::Value) -> Result<LeadRun, ConfineRefus
         repo,
         stage,
         agent,
+        prompt,
         target,
     })
 }
@@ -1124,6 +1139,7 @@ mod tests {
                 repo: "/r".into(),
                 stage: None,
                 agent: None,
+                prompt: None,
                 target: LeadRunTarget::New,
             })
         );
@@ -1138,11 +1154,24 @@ mod tests {
     }
 
     #[test]
+    fn agent_run_accepts_a_prompt_up_to_the_leads_limit() {
+        let mut body = agent_run_body();
+        body["prompt"] = serde_json::json!("p".repeat(MAX_LEAD_PROMPT_BYTES));
+        let prompt = check_agent_run(&body).unwrap().prompt.unwrap();
+        assert_eq!(prompt.len(), MAX_LEAD_PROMPT_BYTES);
+        let len = MAX_LEAD_PROMPT_BYTES + 1;
+        body["prompt"] = serde_json::json!("p".repeat(len));
+        assert_eq!(
+            check_agent_run(&body),
+            Err(ConfineRefusal::PromptTooLarge { len })
+        );
+    }
+
+    #[test]
     fn agent_run_refuses_caller_paths_and_argv() {
         for key in [
             "argv",
             "command",
-            "prompt",
             "cwd",
             "path",
             "base",
@@ -1161,6 +1190,7 @@ mod tests {
             ("repo", serde_json::json!("  ")),
             ("stage", serde_json::json!(3)),
             ("agent", serde_json::json!("../sh")),
+            ("prompt", serde_json::json!(" \n")),
             ("new_worktree", serde_json::json!("yes")),
         ] {
             let mut body = agent_run_body();

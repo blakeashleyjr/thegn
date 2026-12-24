@@ -126,6 +126,17 @@ impl AutopilotStore for Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn list_active_autopilot_runs_for_repo(
+        &self,
+        repo_root: &str,
+    ) -> Result<Vec<AutopilotSummary>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "{SELECT} WHERE state IN {ACTIVE_STATES} AND repo_root=?1 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([repo_root], map_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     fn transition_autopilot(
         &self,
         id: i64,

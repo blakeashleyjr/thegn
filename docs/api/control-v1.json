@@ -8227,6 +8227,14 @@
           "description": "A configured `[[agents]]` name. Default: the stage's agent.",
           "default": null
         },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Task text added after the stage's own prompt, at most 64 KiB.",
+          "default": null
+        },
         "worktree": {
           "type": [
             "string",
@@ -8245,7 +8253,7 @@
         "issue_id",
         "repo"
       ],
-      "description": "`agents.run`: the Lead starts one lane for an issue. The daemon chooses the\nworktree path, the command and the prompt, so no field carries one; any\nother field is refused. Exactly one of `worktree` and `new_worktree`."
+      "description": "`agents.run`: the Lead starts one lane for an issue. The daemon chooses the\npath of a new worktree and the command, so no field carries one; any other\nfield is refused. Exactly one of `worktree` and `new_worktree`."
     },
     "AgentRunReply": {
       "type": "object",

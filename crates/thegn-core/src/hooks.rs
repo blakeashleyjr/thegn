@@ -214,6 +214,9 @@ pub enum HookExecutionMode {
     User,
     Force,
     Unattended,
+    /// Run no hook at all: the owner did not ask for this worktree (the Lead's
+    /// `agents.run`). A rollback in this mode accepts loss as `Force` does.
+    Skip,
 }
 
 /// The normalized policy for all six events, plus repo trust requests.
@@ -530,6 +533,7 @@ mod tests {
         };
         assert!(spec.blocks_failure(HookExecutionMode::User));
         assert!(!spec.blocks_failure(HookExecutionMode::Force));
+        assert!(!spec.blocks_failure(HookExecutionMode::Skip));
         assert!(!spec.blocks_failure(HookExecutionMode::Unattended));
     }
 

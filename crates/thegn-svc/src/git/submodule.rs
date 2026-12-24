@@ -426,7 +426,11 @@ pub(crate) fn init(loc: &GitLoc, recursive: bool) -> Result<()> {
     if recursive {
         return Err(RecursiveSubmoduleInitRefused.into());
     }
+    // Host-automatic Git runs no hooks (THE-225). Git hands this `-c` down to
+    // the checkout it runs in each submodule.
     let args = [
+        "-c",
+        "core.hooksPath=/dev/null",
         "-c",
         "submodule.recurse=false",
         "submodule",
