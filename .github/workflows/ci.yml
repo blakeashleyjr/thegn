@@ -82,11 +82,13 @@ on:
         default: false
 permissions:
   contents: read
-# Concurrency: PR runs cancel superseded commits; push, schedule and dispatch
-# runs never cancel each other (event_name is in the group). Back-to-back lands
-# queue, and GitHub runs only the newest pending tip.
+# Only pull_request runs share a per-ref group and cancel superseded pushes.
+# Push, schedule and workflow_dispatch runs get per-run groups, so they never
+# cancel or queue behind one another. In particular, the 05:17 nightly cannot
+# cancel or queue behind the extras=true Darwin candidate dispatch required by
+# release admission. THE-4125.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }} # yamllint disable-line rule:line-length
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Runner selection. This expression constrains this workflow only. GitHub
 # runner-group access must also limit who can target registered runners. The
