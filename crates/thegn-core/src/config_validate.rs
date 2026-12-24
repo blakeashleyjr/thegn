@@ -3517,11 +3517,13 @@ mod tests {
         // - OpenAI Agents worker network mode.
         // 130 -> 131 (THE-3700): `[sidebar] inactive_workspaces` folds
         // inactive workspace rows to the main worktree.
-        // 131 -> 132 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
+        // 131 -> 132 (THE-4027): `[clipboard] copy_pane` selects screen or
+        // scrollback text.
+        // 132 -> 133 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
         // which Iroh listener serve starts.
         assert_eq!(
             defs.len(),
-            132,
+            133,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3565,6 +3567,7 @@ mod tests {
         has("ui.sidebar_detail_when", "DetailWhen");
         has("sidebar.emphasize", "SidebarEmphasis");
         has("sidebar.inactive_workspaces", "InactiveWorkspaces");
+        has("clipboard.copy_pane", "CopyPaneMode");
         has("serve.iroh.listen", "ServeIrohListen");
         has("sandbox.git.mode", "SandboxGitMode");
         has("sandbox.git.transport", "GitTransport");

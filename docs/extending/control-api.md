@@ -3,7 +3,9 @@
 Keep the verb catalog, transports, typed DTOs and docs in lockstep.
 
 1. Add the verb and its scope in `thegn-proto`'s control model and capability
-   catalog. A verb with a route needs a route registry row, `ROUTE_TYPES`, and
+   catalog. A verb with a route needs a route registry row, a row in
+   `for_each_control_route!` (`crates/thegn-proto/src/control_routes.rs`, which
+   generates `API_CALLS`, `ROUTE_TYPES` and the typed client builder), and
    both HTTP and `ControlHandle` projections. CLI-only verbs need an
    explicit `NoRoute` reason.
 2. Add request and reply DTOs with tolerant serde behavior. New fields on an

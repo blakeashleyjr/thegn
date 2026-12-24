@@ -475,7 +475,8 @@ Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address or relay URL. Transfer the file securely. Add `--qr`
+the printed direct address or relay URL. A missing `--out` parent directory is
+created with mode 0700. Transfer the file securely. Add `--qr`
 to print the invitation as a terminal QR code for a phone to scan
 (`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
 is then optional. The QR holds the one-time code: do not screenshot or share
@@ -1200,7 +1201,8 @@ same for a live row, but does not stop the old worker session.
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
 and changes it. A timeout leaves
-the agent session running. `--pull` fetches the agent's commits from a provider
+the agent session running; on Fly or machine0 the machine is stopped once that
+session exits (unless `--keep-running`). `--pull` fetches the agent's commits from a provider
 sandbox after exit, and `--keep-running` leaves Fly or machine0 running after
 the agent exits; both require `--wait`. `--json` emits the run/session result
 as JSON. If `--track` is refused because the issue already has an active row,
