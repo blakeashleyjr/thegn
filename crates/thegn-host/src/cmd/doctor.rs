@@ -2482,6 +2482,7 @@ fn doctor_json_reports_the_instance_identity() {
     )]);
     let report = doctor_json(&Config::default());
     let instance = report["instance"].as_object().expect("instance object");
+    assert!(instance["coherence"].is_string());
     for key in [
         "binary",
         "build",
@@ -4294,6 +4295,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
 /// Human `doctor` block for `instance_info`.
 fn instance_report(cfg: &Config) {
     let info = instance_info(cfg);
+    let coherence = instance_coherence_status();
     outln!("Instance");
     outln!("  binary        {}", info.binary);
     outln!("  build         {}", info.build);
@@ -4303,6 +4305,8 @@ fn instance_report(cfg: &Config) {
     outln!("  channel       {}", info.channel);
     outln!("  daemon socket {}", info.daemon_socket);
     outln!("  runtime dir   {}", info.runtime_dir);
+    outln!("Instance coherence");
+    outln!("  {}", coherence);
     match info.controller_id {
         Some(id) => outln!("  controller id  {id}… (sandboxes this instance created carry it)"),
         None => outln!("  controller id  (none yet)"),
@@ -4341,7 +4345,12 @@ fn instance_json(cfg: &Config) -> serde_json::Value {
             .collect::<Vec<_>>(),
         "shared": INSTANCE_SHARED,
         "notes": info.notes,
+        "coherence": instance_coherence_status(),
     })
+}
+
+fn instance_coherence_status() -> String {
+    crate::instance_coherence_status()
 }
 
 /// Report thegn's own identity: version, channel, build, OS, the daemon's

@@ -511,8 +511,8 @@ part of the shipped `thegn` binary.
   schedule and with `gh workflow run ci.yml --ref <branch>`. Add
   `-f extras=true` to opt into macOS, Windows, e2e and windows-artifact-smoke.
   The pre-push hook (`cargo test` + `clippy` + `smoke`) remains the gate before
-  code leaves the machine and must stay enabled. A push to `main` does not run
-  CI; the nightly schedule covers it. The original spend reasoning (~101
+  code leaves the machine and must stay enabled. A push to `main` runs the
+  lean set; the nightly schedule runs the full gate. The original spend reasoning (~101
   billable minutes per push, ~55 fixed overhead) is why the PR set is lean.
   Pull request CI runs the lean jobs (fmt, clippy, nextest, smoke); the heavy
   jobs stay dispatch/nightly (see the ci.yml header).

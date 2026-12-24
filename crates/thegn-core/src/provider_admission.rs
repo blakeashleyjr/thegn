@@ -730,6 +730,21 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
                 ));
             }
         }
+        if !matches!(
+            crate::config::EnvProviderKind::of(&provider),
+            crate::config::EnvProviderKind::Sprites | crate::config::EnvProviderKind::Vercel
+        ) {
+            for (key, value) in [
+                ("job_attempt_deadline_secs", p.job_attempt_deadline_secs),
+                ("job_transfer_budget_secs", p.job_transfer_budget_secs),
+            ] {
+                if value != 0 {
+                    warnings.push(format!(
+                        "env.{env_name}.provider.{key}: {key} applies only to provider = \"sprites\" or \"vercel\"; it is ignored here"
+                    ));
+                }
+            }
+        }
         if provider.is_empty() {
             continue;
         }
@@ -771,8 +786,9 @@ pub fn provider_table_warnings(cfg: &crate::config::Config) -> Vec<String> {
 }
 
 /// The refusal for `model_credentials` set on any provider but Vercel/Sprites.
-pub const NON_VERCEL_MODEL_CREDENTIALS: &str = "model_credentials applies only to provider = \"vercel\" or \"sprites\"; \
-     other providers upload agent logins through [sandbox.home] agents";
+pub const NON_VERCEL_MODEL_CREDENTIALS: &str = "model_credentials accepts only \"none\" on providers other than \"vercel\" and \"sprites\"; \
+     \"none\" withholds host model API keys and agent logins, and leaving it unset keeps uploading agent \
+     logins through [sandbox.home] agents";
 
 /// Warn when a configured lifetime ceiling has no scheduled destroy reaper.
 pub fn unenforced_lifetime_warnings(cfg: &crate::config::Config) -> Vec<String> {

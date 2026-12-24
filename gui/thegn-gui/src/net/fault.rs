@@ -244,7 +244,7 @@ mod tests {
         );
         assert_eq!(
             Fault::of(&ClientError::OutcomeUnknown {
-                capability: "/v1/git/push".into()
+                capability: "git.push".into()
             }),
             Fault::OutcomeUnknown
         );
