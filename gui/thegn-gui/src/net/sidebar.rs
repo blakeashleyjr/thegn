@@ -71,7 +71,9 @@ pub enum SidebarCmd {
         /// The new name.
         to: String,
     },
-    /// `sidebar.pin`: pin to (or unpin from) the top of the project.
+    /// Pin to (or unpin from) the top of the project. Only the `--demo` daemon
+    /// serves it: live pins are seat preferences
+    /// (`ClientConfig::pinned_worktrees`).
     Pin {
         /// The worktree.
         path: String,

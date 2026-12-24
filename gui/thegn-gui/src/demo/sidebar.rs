@@ -318,6 +318,7 @@ mod tests {
                 collapsed: &none,
                 detail: Some(&s.detail),
                 filter: "",
+                pins: &[],
             },
         )
     }

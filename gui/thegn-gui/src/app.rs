@@ -1897,6 +1897,7 @@ impl App {
             collapsed: &self.collapsed,
             detail: self.sb.detail.as_ref(),
             filter: self.sb.filter.text(),
+            pins: &self.surfaces.prefs.pinned_worktrees,
         };
         self.rows = build_sidebar_with(&self.worktrees, &self.sessions, &self.activity, opts);
         self.rebuild_sidebar_geometry();

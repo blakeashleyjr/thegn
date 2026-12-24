@@ -196,6 +196,8 @@ impl App {
             self.theme = self.theme.high_contrast();
         }
         self.surfaces.prefs = cfg;
+        // Saved pins can arrive after the worktree list.
+        self.rebuild_rows();
     }
 
     /// The frame-latency mode in force (the pacer lives in the shell).
