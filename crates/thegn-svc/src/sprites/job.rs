@@ -117,10 +117,12 @@ pub const DEFAULT_CHECKOUT_ROOT: &str = "/workspace/.thegn/jobs";
 /// Prefix of the job-spec alias a `runner:` selects (`sprites-<sprite>`).
 pub const ALIAS_PREFIX: &str = "sprites-";
 
+// policy: jobs.attempt_deadline_secs
 /// Longest wall clock an attempt may run, and the default when the route
 /// forwards none shorter. The route's deadline is clamped to this.
 pub const DEFAULT_ATTEMPT_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
+// policy: jobs.transfer_budget_secs
 /// Default budget for moving the snapshot onto the sprite. Separate from the
 /// build deadline: a slow transfer never shortens the build.
 pub const DEFAULT_TRANSFER_BUDGET: Duration = Duration::from_secs(15 * 60);
@@ -917,6 +919,10 @@ pub struct AttemptRecord {
     pub spent_micros: Option<u64>,
     pub created_ms: i64,
     pub deadline_ms: i64,
+    /// Transfer budget pinned by the reserving runner. Older ledgers used the
+    /// default 900-second allowance and deserialize with that value.
+    #[serde(default = "legacy_transfer_budget_secs")]
+    pub transfer_budget_secs: u64,
     pub finished_ms: Option<i64>,
     /// The original exit code, when one was proven.
     pub exit: Option<i32>,
@@ -939,6 +945,10 @@ pub struct AttemptRecord {
     /// and on rows no run has started yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<OwnerLease>,
+}
+
+fn legacy_transfer_budget_secs() -> u64 {
+    DEFAULT_TRANSFER_BUDGET.as_secs()
 }
 
 impl AttemptRecord {
@@ -1079,6 +1089,7 @@ pub struct ReserveRequest<'a> {
     /// Where per-attempt directories live on the sprite.
     pub checkout_root: &'a str,
     pub deadline_ms: i64,
+    pub transfer_budget_secs: u64,
     pub spend_cap_micros: u64,
     pub spend_envelope_micros: u64,
 }
@@ -1442,6 +1453,7 @@ impl AttemptStore {
             spent_micros: None,
             created_ms: thegn_core::util::now_ms(),
             deadline_ms: request.deadline_ms,
+            transfer_budget_secs: request.transfer_budget_secs,
             finished_ms: None,
             exit: None,
             signal: None,
@@ -1621,6 +1633,15 @@ impl Default for AttemptOptions {
 }
 
 impl AttemptOptions {
+    /// The defaults with the configured attempt deadline and transfer budget.
+    pub fn with_budgets(deadline: Duration, transfer_budget: Duration) -> Self {
+        Self {
+            deadline,
+            transfer_budget,
+            ..Self::default()
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.deadline.is_zero(), "attempt deadline must be nonzero");
         ensure!(
@@ -2092,6 +2113,21 @@ const RECONCILE_SLACK: Duration = Duration::from_secs(60);
 /// that gap: a live lease is never stale).
 const RECONCILE_CLOCK_MARGIN: Duration = Duration::from_secs(120);
 
+fn recovery_is_stale(record: &AttemptRecord, now_ms: i64) -> bool {
+    if record
+        .lease
+        .as_ref()
+        .is_some_and(|lease| lease.is_live(now_ms))
+    {
+        return false;
+    }
+    let allowance = Duration::from_secs(record.transfer_budget_secs)
+        + CLEANUP_BUDGET
+        + RECONCILE_SLACK
+        + RECONCILE_CLOCK_MARGIN;
+    now_ms >= record.deadline_ms.saturating_add(millis_i64(allowance))
+}
+
 /// The `Instant` an attempt's build clock is read from when it is concluded
 /// later, capped at its deadline window so downtime is never billed.
 fn begun_for(record: &AttemptRecord) -> tokio::time::Instant {
@@ -2131,15 +2167,25 @@ impl SpritesSelectedRunner {
         snapshot: Box<dyn SnapshotSource>,
         handle: tokio::runtime::Handle,
     ) -> Result<Self> {
-        let store = AttemptStore::for_project(binding.project());
-        Self::with_options(
+        Self::new_with_options(
             provider,
             binding,
-            store,
             snapshot,
             handle,
             AttemptOptions::default(),
         )
+    }
+
+    /// [`new`](Self::new) with explicit options, in the project's own ledger.
+    pub fn new_with_options(
+        provider: SpritesProvider,
+        binding: ProjectBinding,
+        snapshot: Box<dyn SnapshotSource>,
+        handle: tokio::runtime::Handle,
+        options: AttemptOptions,
+    ) -> Result<Self> {
+        let store = AttemptStore::for_project(binding.project());
+        Self::with_options(provider, binding, store, snapshot, handle, options)
     }
 
     /// [`new`](Self::new) with an explicit ledger directory and options.
@@ -2167,6 +2213,11 @@ impl SpritesSelectedRunner {
     /// The job-spec alias this runner answers to.
     pub fn alias(&self) -> &str {
         &self.alias
+    }
+
+    /// The execution parameters every attempt of this runner uses.
+    pub fn options(&self) -> &AttemptOptions {
+        &self.options
     }
 
     /// The durable ledger, readable after the process is gone.
@@ -2208,28 +2259,10 @@ impl SpritesSelectedRunner {
         matches!(current, Ok(Ok(Some(ref record))) if record == expected)
     }
 
-    /// The age past which a non-terminal row can no longer belong to a live run:
-    /// deadline plus transfer budget, kill budget, slack and clock margin.
-    fn stale_after_ms(&self) -> i64 {
-        millis_i64(
-            self.options.transfer_budget
-                + CLEANUP_BUDGET
-                + RECONCILE_SLACK
-                + RECONCILE_CLOCK_MARGIN,
-        )
-    }
-
     /// False for a row whose owner lease is live, whatever its age; otherwise
     /// the age-only rule (rows without a lease keep it).
     fn is_stale(&self, record: &AttemptRecord, now_ms: i64) -> bool {
-        if record
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_live(now_ms))
-        {
-            return false;
-        }
-        now_ms >= record.deadline_ms.saturating_add(self.stale_after_ms())
+        recovery_is_stale(record, now_ms)
     }
 
     /// Refresh the owner's heartbeat by compare-and-swap against the row this
@@ -2275,6 +2308,7 @@ impl SpritesSelectedRunner {
         let binding = self.binding.clone();
         let source = source.clone();
         let root = self.options.checkout_root.clone();
+        let transfer_budget_secs = self.options.transfer_budget.as_secs();
         let deadline_ms = thegn_core::util::now_ms().saturating_add(millis_i64(deadline));
         let spend_cap_micros = self.options.spend_cap_micros;
         let spend_envelope_micros = self.options.spend_envelope_micros;
@@ -2287,6 +2321,7 @@ impl SpritesSelectedRunner {
                     source: &source,
                     checkout_root: &root,
                     deadline_ms,
+                    transfer_budget_secs,
                     spend_cap_micros,
                     spend_envelope_micros,
                 },
@@ -3514,7 +3549,7 @@ impl SpritesSelectedRunner {
         let expected = record.clone();
         let owner_deadline = record
             .deadline_ms
-            .saturating_add(millis_i64(self.options.transfer_budget));
+            .saturating_add(millis_i64(Duration::from_secs(record.transfer_budget_secs)));
         let remaining = Duration::from_millis(
             u64::try_from(owner_deadline.saturating_sub(thegn_core::util::now_ms())).unwrap_or(0),
         )
@@ -4115,6 +4150,32 @@ mod tests {
     }
 
     #[test]
+    fn pre_budget_ledger_rows_keep_the_legacy_transfer_allowance() {
+        let mut value = serde_json::to_value(ledger_row(1)).expect("encode ledger row");
+        value.as_object_mut().unwrap().remove("transferBudgetSecs");
+        let record: AttemptRecord = serde_json::from_value(value).expect("decode old ledger row");
+        assert_eq!(record.transfer_budget_secs, 900);
+    }
+
+    #[test]
+    fn recovery_uses_the_attempt_budget_even_when_current_budget_is_shorter() {
+        let mut record = ledger_row(1);
+        record.deadline_ms = 10_000;
+        record.transfer_budget_secs = 900;
+        let current_budget_threshold = record.deadline_ms.saturating_add(millis_i64(
+            Duration::from_secs(30) + CLEANUP_BUDGET + RECONCILE_SLACK + RECONCILE_CLOCK_MARGIN,
+        ));
+        assert!(!recovery_is_stale(&record, current_budget_threshold + 1));
+        let persisted_threshold = record.deadline_ms.saturating_add(millis_i64(
+            Duration::from_secs(record.transfer_budget_secs)
+                + CLEANUP_BUDGET
+                + RECONCILE_SLACK
+                + RECONCILE_CLOCK_MARGIN,
+        ));
+        assert!(recovery_is_stale(&record, persisted_threshold + 1));
+    }
+
+    #[test]
     fn the_hold_ceiling_follows_the_attempt_deadline_unless_it_is_pinned() {
         let options = AttemptOptions::default();
         let deadline = Duration::from_secs(60);
@@ -4148,6 +4209,7 @@ mod tests {
             spent_micros: None,
             created_ms: 0,
             deadline_ms: 0,
+            transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
             finished_ms: None,
             exit: None,
             signal: None,
@@ -4302,6 +4364,7 @@ mod tests {
             spent_micros: None,
             created_ms: 0,
             deadline_ms: 0,
+            transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
             finished_ms: None,
             exit: None,
             signal: None,

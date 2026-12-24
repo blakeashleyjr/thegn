@@ -1,4 +1,5 @@
 # thegn starter config: the handful of settings that matter on day one.
+#:schema https://raw.githubusercontent.com/blakeashleyjr/thegn/main/docs/api/config-v1.json
 # Copy this file to your config path (`thegn config path` prints it; default:
 # ~/.config/thegn/config.toml), then check it with `thegn config validate`.
 # Find every key in the generated config-reference help page or in

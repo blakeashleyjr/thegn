@@ -26,11 +26,11 @@ thegn targets Linux, macOS and Windows and every terminal from kitty to a bare `
 
 ### Requirement: Features and MSRV build
 
-`just check-features` SHALL type-check the workspace with `--all-features` and each named feature (`control-grpc`, `test-utils`, `profiling`, `dev`, `standalone`) individually, and `just check-msrv` SHALL type-check the workspace on the declared `rust-version`; both run in `just ci` and CI.
+`just check-features` SHALL type-check the workspace with `--all-features` and each named feature (`test-utils`, `profiling`, `dev`, `standalone`) individually, and `just check-msrv` SHALL type-check the workspace on the declared `rust-version`; both run in `just ci` and CI.
 
 #### Scenario: A feature rots
 
-- **WHEN** code behind `control-grpc` no longer compiles
+- **WHEN** code behind the `profiling` feature no longer compiles
 - **THEN** `check-features` fails
 
 ### Requirement: Release candidates pass the shared integration gate

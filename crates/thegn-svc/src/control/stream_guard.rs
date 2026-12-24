@@ -99,7 +99,9 @@ pub const REAUTH_PERIOD: std::time::Duration = std::time::Duration::from_millis(
 /// adds is contention tolerance: the check uses `try_lock`, so an async worker
 /// never blocks on the shared store mutex, and when the store is busy or
 /// errors a recent success is trusted for at most two consecutive misses
-/// within [`REAUTH_PERIOD`]; the third consecutive miss fails closed. A
+/// within three [`REAUTH_PERIOD`]s (so the periodic re-check, which runs once
+/// per period, still has a success to lean on); the third consecutive miss
+/// fails closed. A
 /// definite "row gone" answer always fails immediately.
 #[derive(Default)]
 pub struct ReauthCache {
@@ -150,12 +152,20 @@ impl ReauthCache {
         }
     }
 
+    /// Record that the credential was just verified by another path (the
+    /// admission check), so a busy store at the first periodic re-check is
+    /// tolerated rather than read as revocation.
+    pub fn record_success(&mut self) {
+        self.last_success = Some(std::time::Instant::now());
+        self.consecutive_errors = 0;
+    }
+
     fn tolerate_store_error(&mut self, now: std::time::Instant) -> bool {
         self.consecutive_errors = self.consecutive_errors.saturating_add(1);
         self.consecutive_errors < 3
             && self
                 .last_success
-                .is_some_and(|checked| now.saturating_duration_since(checked) <= REAUTH_PERIOD)
+                .is_some_and(|checked| now.saturating_duration_since(checked) <= REAUTH_PERIOD * 3)
     }
 }
 
@@ -248,7 +258,7 @@ impl PairingWatch {
 pub const MAX_ATTACH_STREAMS_PER_PAIRING: usize = 16;
 /// Live attach streams all remote pairings together may hold.
 pub const MAX_REMOTE_ATTACH_STREAMS: usize = 256;
-/// Events, views, SSE and gRPC events held by one remote pairing.
+/// Events, views and SSE feeds held by one remote pairing.
 pub const MAX_FEED_STREAMS_PER_PAIRING: usize = 4;
 /// Feed streams across all remote pairings.
 pub const MAX_REMOTE_FEED_STREAMS: usize = 128;
@@ -543,14 +553,24 @@ mod reauth_cache_tests {
     }
 
     #[test]
-    fn a_success_older_than_the_reauth_period_is_not_trusted_on_a_miss() {
+    fn record_success_makes_the_first_busy_miss_tolerable() {
+        let mut cache = ReauthCache::default();
+        cache.record_success();
+        assert!(cache.tolerate_store_error(std::time::Instant::now()));
+    }
+
+    #[test]
+    fn a_success_older_than_three_reauth_periods_is_not_trusted_on_a_miss() {
         let then = std::time::Instant::now();
         let mut cache = ReauthCache {
             last_success: Some(then),
             consecutive_errors: 0,
         };
+        assert!(cache.tolerate_store_error(then + REAUTH_PERIOD * 2));
         assert!(
-            !cache.tolerate_store_error(then + REAUTH_PERIOD + std::time::Duration::from_millis(1))
+            !cache.tolerate_store_error(
+                then + REAUTH_PERIOD * 3 + std::time::Duration::from_millis(1)
+            )
         );
     }
 }

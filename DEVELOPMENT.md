@@ -59,7 +59,7 @@ sandboxing — each with the gate that enforces it. Behavioural contracts are
   object-safe trait, caps ⇔ optional ops, `kind` implemented-or-`reserved`,
   `Probe` in `thegn doctor`. Vendor CLIs (`gh`, `glab`, …) only inside their
   implementation files.
-- **One capability catalog.** Control API, gRPC, CLI verbs, MCP tools and
+- **One capability catalog.** Control API, CLI verbs, MCP tools and
   plugin host calls project `thegn_core::capability::CATALOG`.
 - **git is the source of truth** for worktrees, the forge for PRs; SQLite is a
   cache + resurrection layer.
@@ -340,8 +340,9 @@ fix. Keep the test near the behavior it protects and run the narrow crate/test
 filter described above when the machine permits.
 
 The dev shell also **caps `CARGO_BUILD_JOBS`** (leaves ~2 cores free) and wires
-**sccache** (`RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`) so cold worktrees / branch
-switches reuse compiled crates instead of rebuilding from scratch.
+**sccache** (`RUSTC_WRAPPER`) for registry dependencies, so cold worktrees /
+branch switches reuse compiled crates, while workspace crates build
+incrementally (Cargo's dev default).
 
 **Merge-queue gate cost.** `thegn merge`'s fold gate runs `[merge_queue]
 gate_command` per fold. By default it now reuses a stable per-repo worktree +
@@ -510,8 +511,8 @@ part of the shipped `thegn` binary.
   schedule and with `gh workflow run ci.yml --ref <branch>`. Add
   `-f extras=true` to opt into macOS, Windows, e2e and windows-artifact-smoke.
   The pre-push hook (`cargo test` + `clippy` + `smoke`) remains the gate before
-  code leaves the machine and must stay enabled. A push to `main` does not run
-  CI; the nightly schedule covers it. The original spend reasoning (~101
+  code leaves the machine and must stay enabled. A push to `main` runs the
+  lean set; the nightly schedule runs the full gate. The original spend reasoning (~101
   billable minutes per push, ~55 fixed overhead) is why the PR set is lean.
   Pull request CI runs the lean jobs (fmt, clippy, nextest, smoke); the heavy
   jobs stay dispatch/nightly (see the ci.yml header).

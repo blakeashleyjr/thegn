@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use super::Ctx;
-use super::calls::{Budget, announce_unknown, once};
+use super::calls::{Budget, announce_unknown, once_typed};
 use crate::net::fault::describe;
 use crate::net::{Affects, NetEvent, SidebarCmd, SidebarOp};
 use crate::platform::spawn;
@@ -37,8 +37,7 @@ async fn call(ctx: &Ctx, cmd: &SidebarCmd) -> Result<Option<String>, String> {
     if cmd.needs_sidebar_v1() && !ctx.chrome.sidebar_offered() {
         return Err(format!("this daemon does not offer {}", cmd.verb()));
     }
-    let (path, body) = cmd.request()?;
-    once(ctx, "POST", path.to_string(), Some(&body), Budget::Slow)
+    once_typed(ctx, Ok(cmd.request()?), Budget::Slow)
         .await
         .inspect_err(|e| announce_unknown(ctx, e, Affects::Sidebar, cmd.verb()))
         .map(|v| created_path(&v))

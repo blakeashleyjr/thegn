@@ -1195,6 +1195,26 @@ fn lifetime_reap_warnings_name_their_field() {
     }
 }
 
+#[test]
+fn job_budget_warnings_name_the_kinds_that_ignore_them() {
+    use crate::config::PlacementMode::Provider;
+    let warn = |provider: &str| {
+        provider_table_warnings(&sprites_cfg(Provider, |p| {
+            p.provider = provider.into();
+            p.job_attempt_deadline_secs = 600;
+            p.job_transfer_budget_secs = 60;
+        }))
+    };
+    for key in ["job_attempt_deadline_secs", "job_transfer_budget_secs"] {
+        let label = format!("env.s.provider.{key}:");
+        assert_eq!(labelled(&warn("fly"), &label).len(), 1, "{key}");
+        for provider in ["sprites", "vercel"] {
+            let w = warn(provider);
+            assert!(labelled(&w, &label).is_empty(), "{provider}: {w:?}");
+        }
+    }
+}
+
 /// `login_homes` and `lifetime_reap` are user-config only: a repo overlay has
 /// no route to them (the overlay schema has no such key, and an overlay that
 /// tries never reaches the effective table admission checks).

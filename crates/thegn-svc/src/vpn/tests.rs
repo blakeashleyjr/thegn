@@ -1695,6 +1695,7 @@ fn captured(bytes: &[u8], truncated: bool) -> thegn_proc::Capture {
         bytes: bytes.to_vec(),
         total: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         truncated,
+        read_error: false,
         eof: true,
     }
 }

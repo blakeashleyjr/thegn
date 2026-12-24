@@ -1129,8 +1129,8 @@ fn synthesize_anthropic_sse(completion: &[u8], client_model: &str, input_est: u6
     out
 }
 
-/// Applies the per-backend body transforms (model rewrite, min max_tokens,
-/// injected defaults) and re-serializes. Falls back to the original bytes on any
+/// Applies the per-backend body transforms (model rewrite, injected
+/// provider defaults, stream usage) and re-serializes. Falls back to the original bytes on any
 /// parse failure. (Token-reduction/compression is out of scope for the
 /// resurrection.)
 fn apply_transforms(backend: &Backend, mut body: Value, original: &[u8]) -> Vec<u8> {
@@ -1138,7 +1138,6 @@ fn apply_transforms(backend: &Backend, mut body: Value, original: &[u8]) -> Vec<
         if !backend.model.is_empty() {
             body["model"] = Value::String(backend.model.clone());
         }
-        transform::ensure_max_tokens(&mut body);
         transform::apply_backend_defaults(&mut body, &backend.defaults);
         if body.get("stream").and_then(Value::as_bool) == Some(true) {
             transform::ensure_stream_usage(&mut body);
@@ -2044,6 +2043,34 @@ mod tests {
         let transformed = apply_transforms(&backend, parsed, buffered);
         let sent: Value = serde_json::from_slice(&transformed).unwrap();
         assert!(sent.get("stream_options").is_none());
+    }
+
+    fn transformed_body(backend: &Backend, raw: &str) -> Value {
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        let out = apply_transforms(backend, parsed, raw.as_bytes());
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn apply_transforms_keeps_caller_max_tokens() {
+        let backend = lane("openai", "", None);
+        let sent = transformed_body(&backend, r#"{"model":"c","max_tokens":10,"messages":[]}"#);
+        assert_eq!(sent["max_tokens"], serde_json::json!(10));
+        let sent = transformed_body(&backend, r#"{"model":"c","messages":[]}"#);
+        assert!(sent.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn apply_transforms_injects_opted_in_floor() {
+        let mut backend = lane("openai", "", None);
+        backend
+            .defaults
+            .insert("max_tokens".into(), serde_json::json!(32768));
+        let sent = transformed_body(&backend, r#"{"model":"c","messages":[]}"#);
+        assert_eq!(sent["max_tokens"], serde_json::json!(32768));
+        let sent = transformed_body(&backend, r#"{"model":"c","max_completion_tokens":100}"#);
+        assert_eq!(sent["max_completion_tokens"], serde_json::json!(100));
+        assert!(sent.get("max_tokens").is_none());
     }
 
     #[test]
