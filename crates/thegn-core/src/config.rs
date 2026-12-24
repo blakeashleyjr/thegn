@@ -354,6 +354,12 @@ config_enum! {
         Auto = "auto", Gum = "gum", Fzf = "fzf", Select = "select",
     } default = Auto;
 }
+config_enum! {
+    /// Content copied by the `copy-pane` action.
+    pub enum CopyPaneMode: "copy pane mode" {
+        Screen = "screen", Scrollback = "scrollback",
+    } default = Screen;
+}
 // `FailoverMode` + its deserializers live in `config_placement` (re-exported).
 pub use crate::config_placement::AgentFailover;
 pub use crate::config_placement::FailoverMode;
@@ -1810,6 +1816,9 @@ mod recording_config_tests {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ClipboardConfig {
+    /// Text included by the `copy-pane` action: the visible screen or full
+    /// retained scrollback history. Scrollback copies use the clipboard payload cap.
+    pub copy_pane: CopyPaneMode,
     /// Master switch for image paste. `false` ⇒ `paste-image` is inert and the
     /// `"+` register never falls back to an image read. Text paste is unchanged.
     pub image_paste: bool,
@@ -1846,6 +1855,7 @@ pub struct ClipboardConfig {
 impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
+            copy_pane: CopyPaneMode::default(),
             image_paste: true,
             max_image_bytes: 10 * 1024 * 1024,
             remote_dir: "~/.cache/thegn/paste".to_string(),
@@ -7288,6 +7298,39 @@ impl Config {
             let _ = read_tolerant_config_source(&profile)?;
         }
         Ok(())
+    }
+
+    /// Every config view a credential reference can survive in: the shared
+    /// global file alone, then (when `THEGN_PROFILE` names one) the profile
+    /// overlay merged over it. Unlike `try_load_layered`, an unreadable or
+    /// unparsable profile overlay is an `Err`, because a caller deciding
+    /// whether a stored secret is still referenced must not act on an
+    /// incomplete view.
+    pub fn try_load_reference_views(
+        env: &dyn EnvSource,
+        path: Option<PathBuf>,
+    ) -> Result<Vec<Self>, String> {
+        struct WithoutProfile<'a>(&'a dyn EnvSource);
+        impl EnvSource for WithoutProfile<'_> {
+            fn get(&self, key: &str) -> Option<String> {
+                if key == "THEGN_PROFILE" {
+                    None
+                } else {
+                    self.0.get(key)
+                }
+            }
+        }
+        let base = Self::try_load_layered(&WithoutProfile(env), &[], path)?;
+        let mut views = vec![base.clone()];
+        if let Some(pfile) = Self::profile_overlay_path(env)
+            && let Some(text) = read_tolerant_config_source(&pfile)?
+        {
+            let mut merged = base;
+            Self::apply_toml_overlay(&mut merged, &text)
+                .map_err(|e| format!("profile config {}: {e}", pfile.display()))?;
+            views.push(merged);
+        }
+        Ok(views)
     }
 
     /// Legacy tolerant loader retained until host callers migrate to

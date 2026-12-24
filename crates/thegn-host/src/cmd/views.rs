@@ -53,7 +53,7 @@ fn topics(raw: &[String]) -> Result<Vec<TopicId>> {
                 Ok(topic)
             } else {
                 Err(anyhow!(
-                    "unknown view topic {arg:?}; use sessions, worktrees, sidebar, status, weather, metrics, usage, notifications, panel:<worktree path> or panel:<worktree id>:<section>"
+                    "unknown view topic {arg:?}; use sessions, worktrees, sidebar, status, weather, metrics, usage, notifications, lead, panel:<worktree path> or panel:<worktree id>:<section>"
                 ))
             }
         })
@@ -222,5 +222,10 @@ mod tests {
         };
         assert_eq!(topics, vec!["sessions".to_owned(), "panel:/w".to_owned()]);
         assert!(json);
+    }
+
+    #[test]
+    fn lead_is_a_known_view_topic() {
+        assert_eq!(topics(&["lead".into()]).unwrap(), vec![TopicId::Lead]);
     }
 }

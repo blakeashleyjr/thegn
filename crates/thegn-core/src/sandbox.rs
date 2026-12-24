@@ -2419,27 +2419,119 @@ fn remote_ensure_real_dir(
 
 /// Read-only pins for the worktree files the host later executes (`.claude/`,
 /// `.mcp.json`, `.envrc`, `.vscode/tasks.json`), for profile `standard` and
-/// above. Only entries that exist at launch are pinned. Emit these AFTER the
-/// worktree bind so the sub-path override wins.
-fn host_exec_mounts(worktree: &std::path::Path, profile: SandboxProfile) -> Vec<Mount> {
+/// above. Entries that exist at launch are pinned, and a missing `.claude/`
+/// is created empty first so a sandbox cannot plant Claude hooks there. A
+/// symlinked entry whose target is inside the worktree has that target
+/// pinned; otherwise it is warned about. On `sealed` any symlinked entry makes
+/// the worktree bind itself read-only. The placeholder `.claude/` is never
+/// removed, so an empty one stays behind (git ignores empty directories). Emit
+/// these AFTER the worktree bind so the sub-path override wins.
+fn host_exec_mounts(
+    mounts: &mut Vec<Mount>,
+    worktree: &std::path::Path,
+    profile: SandboxProfile,
+) {
+    use crate::host_exec_paths::HostExecPathFacts;
     if profile == SandboxProfile::Open {
-        return Vec::new();
+        return;
     }
-    crate::host_exec_paths::existing_host_exec_pins(
-        worktree,
-        |path| match std::fs::symlink_metadata(path) {
-            Ok(meta) => crate::host_exec_paths::HostExecPathFacts {
-                exists: true,
-                directory: meta.file_type().is_dir(),
-                regular_file: meta.file_type().is_file(),
-                symlink: meta.file_type().is_symlink(),
-            },
-            Err(_) => crate::host_exec_paths::HostExecPathFacts::default(),
+    let fail_closed = matches!(
+        profile,
+        SandboxProfile::Sealed | SandboxProfile::SealedTunnel
+    );
+    let facts = |path: &std::path::Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) => HostExecPathFacts {
+            exists: true,
+            directory: meta.file_type().is_dir(),
+            regular_file: meta.file_type().is_file(),
+            symlink: meta.file_type().is_symlink(),
         },
-    )
-    .iter()
-    .map(|path| path_mount(path, true))
-    .collect()
+        Err(_) => HostExecPathFacts::default(),
+    };
+    let mut worktree_ro = false;
+    let claude = worktree.join(".claude");
+    let worktree_is_dir = std::fs::symlink_metadata(worktree)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    let claude_missing = matches!(
+        std::fs::symlink_metadata(&claude),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if worktree_is_dir && claude_missing {
+        match std::fs::create_dir(&claude) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %claude.display(),
+                    %error,
+                    "could not create a read-only .claude placeholder; host-executed config is not pinned"
+                );
+                worktree_ro = fail_closed;
+            }
+        }
+    }
+    let symlinked = crate::host_exec_paths::symlinked_host_exec_entries(worktree, facts);
+    let mut target_pins = Vec::new();
+    for path in &symlinked {
+        // `standard` is an accident guard: pin the in-worktree target so writes
+        // through the link land on a read-only path. The link itself stays
+        // replaceable, which `sealed` closes by mounting the worktree read-only.
+        match symlink_target_pin(worktree, path) {
+            Some(target) if !fail_closed => target_pins.push(target),
+            _ => tracing::warn!(
+                target: "thegn::sandbox",
+                path = %path.display(),
+                "host-executed entry is a symlink and cannot be pinned"
+            ),
+        }
+    }
+    if !symlinked.is_empty() && fail_closed {
+        worktree_ro = true;
+    }
+    if worktree_ro {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %worktree.display(),
+            "worktree mounted read-only: a host-executed entry could not be pinned"
+        );
+        for m in mounts
+            .iter_mut()
+            .filter(|m| std::path::Path::new(&m.dest) == worktree)
+        {
+            m.ro = true;
+        }
+        return;
+    }
+    mounts.extend(
+        crate::host_exec_paths::existing_host_exec_pins(worktree, facts)
+            .iter()
+            .map(|path| path_mount(path, true)),
+    );
+    mounts.extend(target_pins.iter().map(|path| path_mount(path, true)));
+}
+
+/// The canonical target of a symlinked host-executed `entry` when it resolves
+/// strictly inside `worktree` and has the entry's type (directory for
+/// `.claude`, regular file otherwise); `None` when it cannot be pinned.
+fn symlink_target_pin(
+    worktree: &std::path::Path,
+    entry: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let root = std::fs::canonicalize(worktree).ok()?;
+    let target = std::fs::canonicalize(entry).ok()?;
+    if target == root || !target.starts_with(&root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&target).ok()?;
+    let wants_dir = entry.file_name().is_some_and(|name| name == ".claude");
+    let right_type = if wants_dir {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    right_type.then_some(target)
 }
 
 /// Empty directory kept inside each writable `refs/heads/<parent>/` and
@@ -2912,7 +3004,7 @@ fn resolve_placed_with(
         // THE-2147: files the host later executes from the worktree, pinned
         // after the worktree bind (local worktrees, profile standard and up).
         if !loc.is_remote() {
-            mounts.extend(host_exec_mounts(&worktree, profile));
+            host_exec_mounts(mounts, &worktree, profile);
         }
     };
     // Inject host toolchain paths (dotfiles, $HOME, /nix/store, etc.) so the
@@ -4772,7 +4864,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // Keep the create's stderr: it is the only place the runtime says WHY, and
     // for the commonest macOS failure (a bind the VM cannot resolve) it names the
     // exact path. `run_control_owned` would drop it.
-    let envfile_dir = util::xdg_state_home().join("thegn/sandbox-env");
+    let envfile_dir = util::xdg_state_home().join(SECRET_ENV_DIR_REL);
     let envfile = oci_env_file_arg(&argv);
     let create_result = match stdin {
         Some(input) => stderr_with_timeout_stdin(&argv, RUN_TIMEOUT, input),
@@ -6329,13 +6421,13 @@ fn backend_enter_argv_guarded_with_env(
                 let state_home = util::xdg_state_home();
                 if let Some(envfile) = write_secret_env_file_as(
                     &state_home,
-                    std::path::Path::new("thegn/sandbox-env"),
+                    std::path::Path::new(SECRET_ENV_DIR_REL),
                     &spec.name,
                     &secret_env,
                     true,
                     EnvFileSyntax::Systemd,
                 ) {
-                    let dir = state_home.join("thegn/sandbox-env");
+                    let dir = state_home.join(SECRET_ENV_DIR_REL);
                     let guard = SecretEnvFile::adopt(dir, envfile);
                     let envfile_prop = systemd_unit_path(guard.path()).ok_or_else(|| {
                         refusal(
@@ -6546,7 +6638,7 @@ fn write_secret_env_file(
     let anchor = util::xdg_state_home();
     write_secret_env_file_in(
         &anchor,
-        std::path::Path::new("thegn/sandbox-env"),
+        std::path::Path::new(SECRET_ENV_DIR_REL),
         name,
         secret,
         generation,
@@ -6752,6 +6844,11 @@ fn systemd_env_cleanup_prop(rm: &str, path: &std::path::Path) -> Option<String> 
 /// Remove secret env-file residue older than this bound. A crash can therefore
 /// leave plaintext credentials for at most one hour before the next startup GC.
 const SECRET_ENV_FILE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// Secret env-files for systemd and OCI panes, below the daemon's protected
+/// `run/` dir so every backend masks them (THE-4096).
+const SECRET_ENV_DIR_REL: &str = "thegn/run/sandbox-env";
+/// Where releases before THE-4096 wrote them; swept by `run_gc_detailed` only.
+const LEGACY_SECRET_ENV_DIR_REL: &str = "thegn/sandbox-env";
 
 fn sweep_stale_env_files_in(
     anchor: &std::path::Path,
@@ -7014,7 +7111,7 @@ impl SecretEnvFile {
     /// it refuses paths outside the private sandbox-env directory and files
     /// that are not regular, owner-only files owned by this user.
     pub fn adopt_private_path(path: PathBuf) -> Option<Self> {
-        let dir = crate::util::xdg_state_home().join("thegn/sandbox-env");
+        let dir = crate::util::xdg_state_home().join(SECRET_ENV_DIR_REL);
         if path.parent() != Some(dir.as_path())
             || path.extension().and_then(std::ffi::OsStr::to_str) != Some("env")
         {
@@ -7073,7 +7170,7 @@ impl EnterArgv {
     pub fn omitted_secrets_warning(&self) -> Option<String> {
         (!self.omitted_secrets.is_empty()).then(|| {
             format!(
-                "these host-sourced secrets could not be delivered confidentially to sandbox {}, so they were left out of the pane: {}; the pane runs without them (a remote placement has no carrier for them, and a local pane needs $XDG_STATE_HOME/thegn/sandbox-env to be a private directory you own)",
+                "these host-sourced secrets could not be delivered confidentially to sandbox {}, so they were left out of the pane: {}; the pane runs without them (a remote placement has no carrier for them, and a local pane needs $XDG_STATE_HOME/thegn/run/sandbox-env to be a private directory you own)",
                 self.sandbox_name,
                 self.omitted_secrets.join(", ")
             )
@@ -8039,7 +8136,13 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     let state_home = util::xdg_state_home();
     sweep_stale_env_files_in(
         &state_home,
-        std::path::Path::new("thegn/sandbox-env"),
+        std::path::Path::new(SECRET_ENV_DIR_REL),
+        SystemTime::now(),
+        SECRET_ENV_FILE_MAX_AGE,
+    );
+    sweep_stale_env_files_in(
+        &state_home,
+        std::path::Path::new(LEGACY_SECRET_ENV_DIR_REL),
         SystemTime::now(),
         SECRET_ENV_FILE_MAX_AGE,
     );

@@ -2807,10 +2807,24 @@
       ]
     },
     {
+      "issue": "THE-3989",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "publish-config-schema"
+      ]
+    },
+    {
       "issue": "THE-4023",
       "project": "Workspace Product & Observability",
       "changes": [
         "usage-tracking-opt-in-default"
+      ]
+    },
+    {
+      "issue": "THE-4032",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "select-installed-instance"
       ]
     },
     {
@@ -2832,6 +2846,13 @@
       "project": "Cross-Platform Support & Verification",
       "changes": [
         "gate-host-cross-typecheck"
+      ]
+    },
+    {
+      "issue": "THE-4103",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "honour-explicit-model-credentials-none"
       ]
     }
   ]
