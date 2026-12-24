@@ -86,6 +86,8 @@ pub(super) struct FakeApi {
     /// Every overview request body, in call order.
     overview_bodies: Mutex<Vec<serde_json::Value>>,
     approvals_pending: Mutex<serde_json::Value>,
+    /// Canned `notifications.list` rows; absent keeps the trait's 501 behavior.
+    notifications: Mutex<Option<Vec<serde_json::Value>>>,
     semantic_model: Mutex<Option<super::SessionModel>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
@@ -252,6 +254,24 @@ impl ControlApi for FakeApi {
         let pending = self.approvals_pending.lock().unwrap().clone();
         Box::pin(async move {
             Ok(serde_json::json!({ "approvals": [{"issue_id":"history"}], "pending": pending }))
+        })
+    }
+
+    fn notifications_list(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        let rows = self.notifications.lock().unwrap().clone();
+        Box::pin(async move {
+            let mut rows = rows.ok_or(super::ControlError::Unimplemented("notifications.list"))?;
+            let unread_total = rows.iter().filter(|row| row["read"] == false).count();
+            if req["unread"] == true {
+                rows.retain(|row| row["read"] == false);
+            }
+            if let Some(limit) = req["limit"].as_u64() {
+                rows.truncate(usize::try_from(limit).unwrap());
+            }
+            Ok(serde_json::json!({ "notifications": rows, "unread_total": unread_total }))
         })
     }
 
@@ -10718,6 +10738,147 @@ async fn device_approvals_list_is_filtered() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(body["pending"].as_array().unwrap().len(), 3);
+}
+
+/// An inbox with rows inside and outside `/work`, and a phone holding
+/// `pair phone --worktree /work --inbox`.
+fn inbox_phone(r: &Rig) -> String {
+    let row = |id: i64, worktree: &str, read: bool| {
+        serde_json::json!({
+            "id": id, "kind": "agent_done", "issue_id": "ref", "message": "m",
+            "created_at_ms": 1, "read": read, "worktree_path": worktree,
+        })
+    };
+    let mut request = row(4, "/work", false);
+    request["kind"] = serde_json::json!("agent_attention");
+    request["issue_id"] = serde_json::json!(thegn_core::approval_request::source_ref(
+        "linear:THE-1",
+        "code",
+        "4babb0901f2c3d4e5f60718293a4b5c6d7e8f901",
+    ));
+    *r.api.notifications.lock().unwrap() = Some(vec![
+        row(2, "/other", false),
+        row(3, "", false),
+        row(1, "/work", false),
+        request,
+        row(5, "/work/", false),
+        row(6, "/work", true),
+    ]);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .with_inbox()
+        .to_json()
+        .unwrap();
+    device_token_with_scopes(r, "phone", "read,write", Some(&policy))
+}
+
+#[tokio::test]
+async fn device_notifications_list_only_shows_allowed_worktrees() {
+    let r = rig(false);
+    let phone = inbox_phone(&r);
+    // Foreign rows come first, so a limit applied before the filter hides row 1.
+    for (request, expected) in [
+        (serde_json::json!({}), vec![1, 4, 5, 6]),
+        (serde_json::json!({ "limit": 1 }), vec![1]),
+    ] {
+        let (status, body) =
+            device_post_json(&r, "/v1/notifications/list", &phone, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids: Vec<i64> = body["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(body["unread_total"], 3);
+    }
+
+    // Without `--inbox` the capabilities themselves are refused.
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let plain = device_token_with_scopes(&r, "plain", "read,write", Some(&policy));
+    for (path, request) in [
+        ("/v1/notifications/list", serde_json::json!({})),
+        ("/v1/notify/read", serde_json::json!({ "id": 1 })),
+        ("/v1/notify/read-all", serde_json::json!({})),
+    ] {
+        let (status, body) = device_post_json(&r, path, &plain, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
+#[tokio::test]
+async fn device_mark_read_refuses_ids_outside_its_worktrees() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let phone = inbox_phone(&r);
+    let mut refusals = Vec::new();
+    // Foreign, untagged, approval request (THE-3421) and unknown ids.
+    for id in [2, 3, 4, 99] {
+        let request = serde_json::json!({ "id": id });
+        let (status, body) = device_post_json(&r, "/v1/notify/read", &phone, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id}: {body}");
+        refusals.push(body["error"].clone());
+    }
+    assert!(refusals[0].is_string(), "{refusals:?}");
+    assert!(
+        refusals.iter().all(|error| *error == refusals[0]),
+        "an unknown id must look like a foreign one: {refusals:?}"
+    );
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+
+    let request = serde_json::json!({ "id": 1 });
+    let (status, body) = device_post_json(&r, "/v1/notify/read", &phone, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.api.calls(), ["notify_mark_read:1"]);
+
+    let outcomes: Vec<String> = captured
+        .records()
+        .iter()
+        .filter(|record| record.get("capability").map(String::as_str) == Some("notify.mark_read"))
+        .filter_map(|record| record.get("outcome").cloned())
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            "device_policy",
+            "device_policy",
+            "device_policy",
+            "device_policy",
+            "ok"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn device_mark_all_read_leaves_foreign_rows_unread() {
+    let r = rig(false);
+    let phone = inbox_phone(&r);
+    let path = "/v1/notify/read-all";
+    let request = serde_json::json!({ "worktree": "/other" });
+    let (status, body) = device_post_json(&r, path, &phone, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+
+    for request in [
+        serde_json::json!({}),
+        serde_json::json!({ "worktree": "/work" }),
+    ] {
+        r.api.calls.lock().unwrap().clear();
+        let (status, body) = device_post_json(&r, path, &phone, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(r.api.calls(), ["notify_mark_read:1", "notify_mark_read:5"]);
+    }
+
+    // An ordinary token still gets the daemon's own clear.
+    r.api.calls.lock().unwrap().clear();
+    let ordinary = token(&r, "write");
+    let (status, body) = post_json(&r, path, &ordinary, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.api.calls(), ["notify_mark_all_read:None"]);
 }
 
 #[tokio::test]

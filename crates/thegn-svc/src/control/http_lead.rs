@@ -62,8 +62,9 @@ fn lead_target(verb: Verb, body: &Value) -> String {
 /// For an ordinary pairing, `notifications.list` is the inbox itself and
 /// `overview.get` folds the same rows into its attention list, so the pairing
 /// needs the `notifications` topic for either, exactly as
-/// `views.get notifications` does. A paired device's filtered `overview.get`
-/// is exempt (see `inbox_refused`); its `notifications.list` is not.
+/// `views.get notifications` does. A paired device's `overview.get` and
+/// `notifications.list` are filtered to its worktrees and exempt (see
+/// `inbox_refused`).
 const INBOX_TOPIC: &str = "notifications";
 
 /// Whether `ctx` may not call `verb` because it would read the notification
@@ -71,14 +72,13 @@ const INBOX_TOPIC: &str = "notifications";
 /// OWNER and the Lead (confined by design, never topic-scoped) are exempt; an
 /// in-process dispatch admitted for a remote sender is neither.
 ///
-/// A paired device's `overview.get` is exempt too: its reply is rebuilt from
-/// the policy's own worktrees alone and carries no inbox row, so there is
-/// nothing for the topic to guard. Without this the default phone policy
-/// names a capability that every phone is refused.
+/// A paired device is exempt too: `lead_post` reduces both replies to rows of
+/// the policy's own worktrees, and the device policy must name the capability
+/// (`pair phone --inbox` for `notifications.list`), so the topic, which guards
+/// the whole inbox, has nothing left to guard.
 fn inbox_refused(verb: Verb, ctx: &super::auth::AuthCtx) -> bool {
-    let device_filtered = verb == Verb::OverviewGet && ctx.device.is_some();
     matches!(verb, Verb::NotificationsList | Verb::OverviewGet)
-        && !device_filtered
+        && ctx.device.is_none()
         && !ctx.is_local_owner()
         && !ctx.lead_confined
         && !ctx.allows_user_topic(INBOX_TOPIC)
@@ -186,6 +186,27 @@ where
                     .into_response(),
                 Err(error) => ControlError::Internal(error.into()).into_response(),
             },
+            Err(error) => error.into_response(),
+        };
+    }
+    if verb == Verb::NotificationsList
+        && let Some(device) = &ctx.device
+    {
+        let request: NotificationsListRequest = match serde_json::from_value(body.clone()) {
+            Ok(request) => request,
+            Err(error) => return bad_request(&error.to_string()),
+        };
+        let limit = request.effective_limit();
+        // Fetch the full bounded set so filtering happens before the caller's limit.
+        let mut full = body;
+        full["limit"] = serde_json::json!(thegn_core::notification_query::MAX_LIMIT);
+        return match state.api.notifications_list(full).await {
+            Ok(reply) => axum::Json(filter_notifications_for_device(
+                &device.policy,
+                &reply,
+                limit,
+            ))
+            .into_response(),
             Err(error) => error.into_response(),
         };
     }
@@ -345,6 +366,72 @@ fn filter_approvals_for_device(
     reply
 }
 
+/// The rows of a `notifications.list` reply tagged with one of the device's
+/// worktrees, in reply order. Untagged rows are outside every fence.
+fn device_notification_rows<'a>(
+    policy: &'a thegn_core::device_policy::DevicePolicy,
+    reply: &'a Value,
+) -> impl Iterator<Item = &'a Value> {
+    reply
+        .get("notifications")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(move |row| {
+            row.get("worktree_path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| thegn_core::device_policy::allows_worktree(policy, path))
+        })
+}
+
+/// Build the `notifications.list` reply visible to a device: only rows from
+/// its worktrees, then its limit. `unread_total` is recounted over the rows
+/// inside the fence, so a device never learns the size of other inboxes.
+fn filter_notifications_for_device(
+    policy: &thegn_core::device_policy::DevicePolicy,
+    reply: &Value,
+    limit: usize,
+) -> Value {
+    let rows: Vec<&Value> = device_notification_rows(policy, reply).collect();
+    let unread_total = rows
+        .iter()
+        .filter(|row| row.get("read").and_then(Value::as_bool) == Some(false))
+        .count();
+    let notifications: Vec<&Value> = rows.into_iter().take(limit).collect();
+    serde_json::json!({ "notifications": notifications, "unread_total": unread_total })
+}
+
+/// Whether a listed row is an approval request, which only an approval answer
+/// may retire (THE-3421).
+fn is_approval_request_row(row: &Value) -> bool {
+    row.get("kind").and_then(Value::as_str)
+        == Some(thegn_core::notification::NotificationKind::AgentAttention.as_str())
+        && row
+            .get("issue_id")
+            .and_then(Value::as_str)
+            .is_some_and(|source| thegn_core::approval_request::parse_source_ref(source).is_some())
+}
+
+/// The ids a device with `policy` may mark read. Only the newest `MAX_LIMIT`
+/// rows of the whole inbox are considered, so an older row fails closed.
+pub(super) async fn device_markable_ids(
+    state: &ControlState,
+    policy: &thegn_core::device_policy::DevicePolicy,
+    unread_only: bool,
+) -> ControlResult<Vec<i64>> {
+    let reply = state
+        .api
+        .notifications_list(serde_json::json!({
+            "limit": thegn_core::notification_query::MAX_LIMIT,
+            "unread": unread_only,
+        }))
+        .await?;
+    Ok(device_notification_rows(policy, &reply)
+        .filter(|row| !is_approval_request_row(row))
+        .filter_map(|row| row.get("id").and_then(Value::as_i64))
+        .collect())
+}
+
 /// `mcp_proxy.profile_env` (THE-2222). Read scope; a Lead-confined caller
 /// passes the transport as [`thegn_core::lead_confine::RequestShape::DaemonGated`]
 /// and the daemon decides from [`ProfileEnvCaller`], which is built here from
@@ -394,7 +481,10 @@ fn profile_env_caller(ctx: &super::auth::AuthCtx) -> ProfileEnvCaller {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_approvals_for_device, inbox_refused, lead_target, profile_env_caller};
+    use super::{
+        filter_approvals_for_device, filter_notifications_for_device, inbox_refused, lead_target,
+        profile_env_caller,
+    };
     use crate::control::auth::AuthCtx;
     use thegn_core::control::{ScopeSet, Verb};
 
@@ -439,17 +529,17 @@ mod tests {
         ));
     }
 
-    /// A device's overview is rebuilt without any inbox row, so the topic
-    /// gate does not apply to it; the inbox itself stays gated.
+    /// Both device replies are reduced to the policy's own worktrees, so the
+    /// topic gate does not apply to them; the capability list still does.
     #[test]
-    fn a_device_overview_needs_no_notifications_topic_but_its_inbox_does() {
+    fn a_device_overview_and_inbox_need_no_notifications_topic() {
         let mut device = pairing("phone", false, &[]);
         device.device = Some(crate::control::auth::DeviceCtx {
             policy: thegn_core::device_policy::DevicePolicy::phone_default(["/work"]),
             bound_peer: Some("device-peer".into()),
         });
         assert!(!inbox_refused(Verb::OverviewGet, &device));
-        assert!(inbox_refused(Verb::NotificationsList, &device));
+        assert!(!inbox_refused(Verb::NotificationsList, &device));
     }
 
     fn verb_capability(verb: Verb) -> &'static str {
@@ -539,5 +629,28 @@ mod tests {
         assert!(filtered.approvals.is_empty());
         assert_eq!(filtered.pending.len(), 1);
         assert_eq!(filtered.pending[0].notification_id, 2);
+    }
+
+    #[test]
+    fn filter_notifications_for_device_filters_before_limit() {
+        let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+        let row = |id: i64, worktree: &str, read: bool| {
+            json!({ "id": id, "worktree_path": worktree, "read": read })
+        };
+        let reply = json!({
+            "notifications": [
+                row(1, "/other", false),
+                row(2, "", false),
+                row(3, "/work/", false),
+                row(4, "/work", true),
+                row(5, "/work", false),
+            ],
+            "unread_total": 40,
+        });
+        let filtered = filter_notifications_for_device(&policy, &reply, 1);
+        assert_eq!(
+            filtered,
+            json!({ "notifications": [row(3, "/work/", false)], "unread_total": 2 })
+        );
     }
 }

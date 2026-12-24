@@ -1352,7 +1352,15 @@ async fn authed_with(
 }
 
 fn device_target_verb(verb: Verb) -> bool {
-    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer)
+    matches!(
+        verb,
+        Verb::Snapshot
+            | Verb::Wait
+            | Verb::SendInput
+            | Verb::ApprovalsAnswer
+            | Verb::NotifyMarkRead
+            | Verb::NotifyMarkAllRead
+    )
 }
 
 fn device_refusal(
@@ -3778,21 +3786,33 @@ pub(super) async fn pool_target_adjust(
     }
 }
 
-/// `notify.mark_read` (write scope).
+/// `notify.mark_read` (write scope). A device may mark only a row from its own
+/// worktrees; a foreign id and an unknown one get the same refusal.
 pub(super) async fn notify_mark_read(
     State(state): State<ControlState>,
     headers: HeaderMap,
     body: axum::Json<super::NotifyMarkReadReq>,
 ) -> Response {
-    if let Err(r) = authed_target(
-        &state,
-        &headers,
-        Verb::NotifyMarkRead,
-        &body.0.id.to_string(),
-    )
-    .await
-    {
-        return r;
+    let verb = Verb::NotifyMarkRead;
+    let target = body.0.id.to_string();
+    let ctx = match authed_target(&state, &headers, verb, &target).await {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    if let Some(device) = &ctx.device {
+        let ids = match super::http_lead::device_markable_ids(&state, &device.policy, false).await {
+            Ok(ids) => ids,
+            Err(e) => return e.into_response(),
+        };
+        if !ids.contains(&body.0.id) {
+            return device_refusal(
+                &ctx,
+                verb,
+                &target,
+                &thegn_core::device_policy::DeviceRefusal::WorktreeNotAllowed { verb },
+            );
+        }
+        audit(&ctx, verb, audit_resource(&target), AuditOutcome::Ok);
     }
     match state.api.notify_mark_read(body.0).await {
         Ok(()) => axum::Json(json!({"ok": true})).into_response(),
@@ -3800,15 +3820,48 @@ pub(super) async fn notify_mark_read(
     }
 }
 
-/// `notify.mark_all_read` (write scope).
+/// `notify.mark_all_read` (write scope). For a device it marks each unread row
+/// of its own worktrees: the daemon's repository-wide clear also covers
+/// untagged rows and sibling worktrees, which are outside the device's fence.
 pub(super) async fn notify_mark_all_read(
     State(state): State<ControlState>,
     headers: HeaderMap,
     body: axum::Json<super::NotifyMarkAllReadReq>,
 ) -> Response {
     let target = body.0.worktree.clone().unwrap_or_default();
-    if let Err(r) = authed_target(&state, &headers, Verb::NotifyMarkAllRead, &target).await {
-        return r;
+    let verb = Verb::NotifyMarkAllRead;
+    let ctx = match authed_target(&state, &headers, verb, &target).await {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
+    if let Some(device) = &ctx.device {
+        let mut fence = device.policy.clone();
+        if let Some(worktree) = &body.0.worktree {
+            if !thegn_core::device_policy::allows_worktree(&fence, worktree) {
+                return device_refusal(
+                    &ctx,
+                    verb,
+                    &target,
+                    &thegn_core::device_policy::DeviceRefusal::WorktreeNotAllowed { verb },
+                );
+            }
+            fence.worktrees = vec![worktree.clone()];
+        }
+        audit(&ctx, verb, audit_resource(&target), AuditOutcome::Ok);
+        let ids = match super::http_lead::device_markable_ids(&state, &fence, true).await {
+            Ok(ids) => ids,
+            Err(e) => return e.into_response(),
+        };
+        for id in ids {
+            if let Err(e) = state
+                .api
+                .notify_mark_read(super::NotifyMarkReadReq { id })
+                .await
+            {
+                return e.into_response();
+            }
+        }
+        return axum::Json(json!({"ok": true})).into_response();
     }
     match state.api.notify_mark_all_read(body.0).await {
         Ok(()) => axum::Json(json!({"ok": true})).into_response(),

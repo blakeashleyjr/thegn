@@ -2889,6 +2889,13 @@
       "changes": [
         "device-policy-workspaces"
       ]
+    },
+    {
+      "issue": "THE-4321",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-inbox"
+      ]
     }
   ]
 }
