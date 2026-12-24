@@ -25,10 +25,10 @@
 //!    slack and is never extended. Every claim re-reads the sandbox and checks
 //!    the controller tag and the admitted vCPU ceiling.
 //! 4. **materialize** — the authorized snapshot is written into a unique
-//!    per-attempt checkout, every file is read back and hashed, and the REAPI
-//!    root `Directory` digest of what the sandbox holds must equal the pinned
-//!    digest. Tracked edits, deletions and untracked inputs are exactly the
-//!    snapshot: a deleted file is absent from the fresh checkout.
+//!    per-attempt checkout as tar archives where possible, then every file is
+//!    hashed in the sandbox and the REAPI root `Directory` digest must equal
+//!    the pinned digest. Tracked edits, deletions and untracked inputs are
+//!    exactly the snapshot: a deleted file is absent from the fresh checkout.
 //! 5. **dispatch** — the record moves to [`AttemptState::Dispatching`] before
 //!    the detached command starts, and the sandbox and command handles are
 //!    persisted ([`AttemptState::Running`]) before a result is trusted. If that
@@ -69,6 +69,7 @@ use thegn_cas::Digest;
 use thegn_core::fsperm::{PrivateDir, ensure_private_dir, open_private_dir, owned_by_current_user};
 use thegn_core::vercel::admit;
 use thegn_core::vercel::api::LogLine;
+use thegn_core::vercel::ustar::TarEntry;
 use thegn_job_spec::selected::MAX_SELECTED_LOG_BYTES;
 use thegn_job_spec::{
     Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedJobResult, SelectedRunner,
@@ -76,6 +77,7 @@ use thegn_job_spec::{
 
 use super::VercelProvider;
 use super::client::WAIT_COMMAND_DEADLINE;
+use super::files::fits_tar;
 use crate::provider::{ProviderFiles, RemoteProvider, STDERR_TAIL_CAP, join_remote};
 pub use crate::sprites::job::{
     AttemptState, CancelToken, Cleanup, DirSnapshot, OwnerLease, ReconcileOutcome, Reconciled,
@@ -150,6 +152,28 @@ const WAIT_ERROR_LIMIT: u32 = 3;
 /// Files in flight at once while materializing.
 const TRANSFER_CONCURRENCY: usize = 8;
 
+/// Raw tar bytes per `fs/write` upload chunk.
+const UPLOAD_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// Stdout budget per verify exec, below the provider's 4 MiB exec capture.
+const VERIFY_OUT_BUDGET: usize = 3 * 1024 * 1024;
+const VERIFY_BEGIN: &str = "THEGN-VERIFY-BEGIN ";
+const VERIFY_END: &str = "THEGN-VERIFY-END\n";
+/// `$1` checkout, `$2` shard index, `$3` shard count. Lists every regular file
+/// in C-locale order and prints the selected shard with mode, size and hash.
+const VERIFY_SCRIPT: &str = r#"cd -- "$1" || exit 2
+t=$(mktemp -d) || exit 3
+trap 'rm -rf -- "$t"' EXIT
+find . -type f -printf '%P\n' | LC_ALL=C sort > "$t/all" || exit 3
+sed -n "$(($2 + 1))~$3p" "$t/all" > "$t/mine" || exit 3
+printf 'THEGN-VERIFY-BEGIN %s\n' "$(wc -l < "$t/all" | tr -d ' ')"
+if [ -s "$t/mine" ]; then
+  xargs -d '\n' -a "$t/mine" stat -c '%a %s' -- > "$t/meta" || exit 4
+  xargs -d '\n' -a "$t/mine" sha256sum -- > "$t/sum" || exit 4
+  paste -d ' ' "$t/meta" "$t/sum" || exit 4
+fi
+printf 'THEGN-VERIFY-END\n'
+"#;
+
 /// Largest ledger record read back.
 const RECORD_LIMIT: u64 = 256 * 1024;
 
@@ -165,6 +189,139 @@ const SIGKILL: i32 = 9;
 /// Written to stderr by the launcher when it could not start the recipe, so a
 /// launcher failure is never confused with a recipe that exits 125.
 pub const LAUNCH_FAILED_MARKER: &str = "thegn-job-launch-failed";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Observed {
+    path: String,
+    mode: u32,
+    size: u64,
+    hash: String,
+}
+
+fn parse_verify_output(out: &str) -> Result<(usize, Vec<Observed>)> {
+    let body = out
+        .strip_prefix(VERIFY_BEGIN)
+        .and_then(|rest| rest.strip_suffix(VERIFY_END))
+        .ok_or_else(|| anyhow!("vercel: incomplete checkout verification output"))?;
+    let (total, records) = body
+        .split_once('\n')
+        .map_or((body, ""), |(total, records)| (total, records));
+    let total = total
+        .parse::<usize>()
+        .map_err(|_| anyhow!("vercel: malformed checkout verification record"))?;
+    let mut observed = Vec::new();
+    for line in records.lines() {
+        let malformed = || anyhow!("vercel: malformed checkout verification record");
+        let mut fields = line.splitn(3, ' ');
+        let mode = fields.next().ok_or_else(malformed)?;
+        let size = fields.next().ok_or_else(malformed)?;
+        let rest = fields.next().ok_or_else(malformed)?;
+        if mode.is_empty()
+            || mode.len() > 4
+            || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        {
+            return Err(malformed());
+        }
+        let mode = u32::from_str_radix(mode, 8).map_err(|_| malformed())?;
+        let size = size.parse::<u64>().map_err(|_| malformed())?;
+        let (hash, path) = rest.split_once("  ").ok_or_else(malformed)?;
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || path.is_empty()
+            || path.starts_with('\\')
+        {
+            return Err(malformed());
+        }
+        observed.push(Observed {
+            path: path.to_owned(),
+            mode,
+            size,
+            hash: hash.to_owned(),
+        });
+    }
+    Ok((total, observed))
+}
+
+fn verify_shards(content: &SnapshotContent) -> usize {
+    let estimate = content
+        .files()
+        .map(|(path, _)| path.len() + 100)
+        .sum::<usize>()
+        + 64;
+    estimate.div_ceil(VERIFY_OUT_BUDGET).max(1)
+}
+
+fn check_verified<'a>(
+    content: &'a SnapshotContent,
+    checkout: &str,
+    shards: Vec<(usize, Vec<Observed>)>,
+) -> Result<Vec<(&'a str, Digest, bool)>> {
+    let mut seen = BTreeMap::new();
+    for (total, records) in shards {
+        ensure!(
+            total == content.len(),
+            "vercel: the checkout holds {total} files, the snapshot {}",
+            content.len()
+        );
+        for record in records {
+            ensure!(
+                !seen.contains_key(record.path.as_str()),
+                "vercel: malformed checkout verification record"
+            );
+            let bytes = content
+                .get(&record.path)
+                .ok_or_else(|| anyhow!("vercel: the checkout holds an unexpected file"))?;
+            let expected = Digest::of(bytes);
+            ensure!(
+                record.hash == expected.hash() && record.size == expected.size_bytes() as u64,
+                "vercel: {} did not round-trip ({} bytes written, {} bytes observed)",
+                join_remote(checkout, &record.path),
+                bytes.len(),
+                record.size
+            );
+            seen.insert(record.path, (expected, record.mode & 0o100 != 0));
+        }
+    }
+    ensure!(
+        seen.len() == content.len(),
+        "vercel: the checkout holds {} files, the snapshot {}",
+        seen.len(),
+        content.len()
+    );
+    content
+        .files()
+        .map(|(path, _)| {
+            let (digest, executable) = seen
+                .remove(path)
+                .ok_or_else(|| anyhow!("vercel: checkout verification omitted a snapshot file"))?;
+            Ok((path, digest, executable))
+        })
+        .collect()
+}
+
+fn plan_chunks<'a>(files: &[(&'a str, &'a [u8], u32)], cap: usize) -> Vec<Vec<TarEntry<'a>>> {
+    let mut chunks: Vec<Vec<TarEntry<'a>>> = Vec::new();
+    let mut used = 1024usize;
+    for (path, data, mode) in files {
+        let entry_size = 512 + data.len().next_multiple_of(512);
+        if chunks.is_empty()
+            || (chunks.last().is_some_and(|chunk| !chunk.is_empty())
+                && used.saturating_add(entry_size) > cap)
+        {
+            chunks.push(Vec::new());
+            used = 1024;
+        }
+        if let Some(chunk) = chunks.last_mut() {
+            chunk.push(TarEntry {
+                path: *path,
+                data: *data,
+                mode: *mode,
+            });
+        }
+        used = used.saturating_add(entry_size);
+    }
+    chunks
+}
 
 /// The launcher the recipe runs behind. Positional arguments: the checkout, the
 /// per-attempt `HOME`, then the recipe argv. It enters the checkout and `exec`s
@@ -521,13 +678,13 @@ fn store_error<T>(result: Result<T>) -> Result<T, ReserveRefusal> {
     result.map_err(ReserveRefusal::Store)
 }
 
-/// How long [`lock_ledger`] retries a held lock before refusing. Long enough to
+/// How long `lock_ledger` retries a held lock before refusing. Long enough to
 /// outwait a running attempt's heartbeat or a reserve, short enough that a stuck
 /// holder is still a prompt, retryable refusal.
 const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// Take the ledger's reservation lock, retrying a held lock with a short
-/// backoff for at most [`LEDGER_LOCK_WAIT`]: a writer that keeps it longer is a
+/// backoff for at most `LEDGER_LOCK_WAIT`: a writer that keeps it longer is a
 /// retryable refusal, never an unbounded block. Callers run on blocking threads.
 fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
     lock_ledger_with_wait(root, std::thread::sleep)
@@ -1013,7 +1170,7 @@ fn attempt_argv(recipe: Recipe, checkout: &str, home: &str) -> Vec<String> {
 /// Most stderr bytes kept in a ledger row's `error`.
 const ERROR_STDERR_BYTES: usize = 1024;
 
-/// The last [`ERROR_STDERR_BYTES`] of stderr, trimmed, for the ledger row.
+/// The last `ERROR_STDERR_BYTES` of stderr, trimmed, for the ledger row.
 fn stderr_excerpt(stderr: &Tail) -> String {
     let text = stderr.render();
     let text = text.trim();
@@ -1694,7 +1851,7 @@ impl VercelSelectedRunner {
         self.unavailable(error)
     }
 
-    /// [`reject`](Self::reject) after tearing the sandbox down.
+    /// `reject` after tearing the sandbox down.
     async fn reject_and_teardown(
         &self,
         record: AttemptRecord,
@@ -1709,45 +1866,73 @@ impl VercelSelectedRunner {
         self.reject(record, error, cleanup, Some(begun)).await
     }
 
-    /// Write the authorized bytes into the attempt checkout, read every file
-    /// back and hash it, and return the REAPI root digest of what the sandbox
-    /// holds. Files go through bounded parallel writes; each read-back is hashed
-    /// and dropped, so memory holds the snapshot once.
+    /// Upload the authorized snapshot and verify the sandbox's file set and
+    /// hashes before returning its REAPI root digest.
     async fn materialize(
         &self,
         name: &str,
         checkout: &str,
         content: &SnapshotContent,
     ) -> Result<Transfer> {
+        let checkout_argv = ["mkdir", "-p", "--", checkout].map(String::from);
+        let (code, _) = self
+            .provider
+            .run_exec(name, &checkout_argv, None, &[], super::Wake::Allow)
+            .await?;
+        ensure!(code == 0, "vercel: cannot create the checkout (exit {code})");
+
+        let mut tar_files = Vec::new();
+        let mut other_files = Vec::new();
+        for (path, bytes) in content.files() {
+            let mode = if content.is_executable(path) { 0o755 } else { 0o644 };
+            if fits_tar(path) {
+                tar_files.push((path, bytes, mode));
+            } else {
+                other_files.push((path, bytes, mode));
+            }
+        }
+        for chunk in plan_chunks(&tar_files, UPLOAD_CHUNK_BYTES) {
+            self.provider
+                .write_tree(name, checkout, &chunk)
+                .await
+                .context("vercel: cannot upload the snapshot")?;
+        }
         let provider = &self.provider;
-        let verified: Vec<(&str, Digest, bool)> = stream::iter(content.files())
-            .map(|(path, wanted)| async move {
+        stream::iter(other_files)
+            .map(|(path, wanted, mode)| async move {
                 let remote = join_remote(checkout, path);
-                let executable = content.is_executable(path);
-                let expected = Digest::of(wanted);
-                let written = if executable {
+                let written = if mode & 0o111 != 0 {
                     provider.write_exec(name, &remote, wanted).await
                 } else {
                     provider.write(name, &remote, wanted).await
                 };
                 written.with_context(|| format!("vercel: cannot write {remote}"))?;
-                let read_back = provider
-                    .read(name, &remote)
-                    .await
-                    .with_context(|| format!("vercel: cannot verify {remote}"))?;
-                let observed = Digest::of(&read_back);
-                ensure!(
-                    observed == expected,
-                    "vercel: {remote} did not round-trip ({} bytes written, {} bytes read)",
-                    wanted.len(),
-                    read_back.len()
-                );
-                Ok::<_, anyhow::Error>((path, observed, executable))
+                Ok::<_, anyhow::Error>(())
             })
             .buffer_unordered(TRANSFER_CONCURRENCY)
-            .try_collect()
+            .try_collect::<Vec<()>>()
             .await?;
-        let transferred = verified.len();
+        let shard_count = verify_shards(content);
+        let mut shards = Vec::with_capacity(shard_count);
+        for shard in 0..shard_count {
+            let argv = [
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                VERIFY_SCRIPT.to_string(),
+                "sh".to_string(),
+                checkout.to_string(),
+                shard.to_string(),
+                shard_count.to_string(),
+            ];
+            let (code, output) = self
+                .provider
+                .run_exec(name, &argv, None, &[], super::Wake::Allow)
+                .await?;
+            ensure!(code == 0, "vercel: checkout verification failed (exit {code})");
+            shards.push(parse_verify_output(&output)?);
+        }
+        let verified = check_verified(content, checkout, shards)?;
+        let transferred = content.len();
         let digest = root_digest(verified)?;
         Ok(Transfer {
             digest,
@@ -1974,7 +2159,7 @@ impl VercelSelectedRunner {
         RunnerRefusal::NotStarted(format!("{}: {error:#}", self.alias))
     }
 
-    /// [`persist`](Self::persist) guarded by [`AttemptStore::mark_if_unchanged`].
+    /// `persist` guarded by [`AttemptStore::mark_if_unchanged`].
     async fn persist_if_unchanged(
         &self,
         expected: &AttemptRecord,
@@ -2266,6 +2451,137 @@ impl SelectedRunner for VercelSelectedRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(entries: &[(&str, &[u8], bool)]) -> SnapshotContent {
+        let mut content = SnapshotContent::new();
+        for (path, bytes, executable) in entries {
+            content
+                .insert_file(path, bytes.to_vec(), *executable)
+                .expect("valid snapshot file");
+        }
+        content
+    }
+
+    fn verify_line(path: &str, bytes: &[u8], mode: &str) -> String {
+        format!("{mode} {} {}  {path}", bytes.len(), Digest::of(bytes).hash())
+    }
+
+    #[test]
+    fn verify_output_needs_both_frames() {
+        let good = format!("{VERIFY_BEGIN}0\n{VERIFY_END}");
+        assert!(parse_verify_output(&good).is_ok());
+        assert!(parse_verify_output("0\nTHEGN-VERIFY-END\n").is_err());
+        assert!(parse_verify_output(&format!("{VERIFY_BEGIN}0\n")).is_err());
+        assert!(parse_verify_output(&good[..good.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn verify_output_parses_paths_with_spaces() {
+        let line = verify_line("a b/c.txt", b"hello", "644");
+        let out = format!("{VERIFY_BEGIN}1\n{line}\n{VERIFY_END}");
+        let (total, rows) = parse_verify_output(&out).expect("parse");
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].mode, 0o644);
+        assert_eq!(rows[0].size, 5);
+        assert_eq!(rows[0].path, "a b/c.txt");
+    }
+
+    #[test]
+    fn verify_output_refuses_escaped_and_malformed_lines() {
+        let hash = Digest::of(b"x").hash().to_owned();
+        for line in [
+            format!("\\644 1 {hash}  a"),
+            format!("644 1 {}  a", &hash[..63]),
+            format!("89x 1 {hash}  a"),
+        ] {
+            let out = format!("{VERIFY_BEGIN}1\n{line}\n{VERIFY_END}");
+            assert!(parse_verify_output(&out).is_err(), "accepted {line:?}");
+        }
+    }
+
+    #[test]
+    fn check_verified_refuses_tamper_missing_and_extra() {
+        let content = snapshot(&[("src/main.rs", b"source", false)]);
+        let good = vec![Observed {
+            path: "src/main.rs".into(),
+            mode: 0o644,
+            size: 6,
+            hash: Digest::of(b"source").hash().into(),
+        }];
+        let verified = check_verified(&content, "/co", vec![(1, good.clone())]).expect("good");
+        assert_eq!(root_digest(verified).expect("root"), content.digest().expect("digest"));
+
+        let mut tampered = good.clone();
+        tampered[0].hash = Digest::of(b"tamper").hash().into();
+        assert!(
+            check_verified(&content, "/co", vec![(1, tampered)])
+                .unwrap_err()
+                .to_string()
+                .contains("did not round-trip")
+        );
+        assert!(check_verified(&content, "/co", vec![(0, Vec::new())]).is_err());
+        assert!(check_verified(&content, "/co", vec![(2, good.clone())]).is_err());
+        let mut extra = good;
+        extra.push(Observed {
+            path: "unexpected".into(),
+            mode: 0o644,
+            size: 0,
+            hash: Digest::of(b"").hash().into(),
+        });
+        assert!(check_verified(&content, "/co", vec![(1, extra)]).is_err());
+    }
+
+    #[test]
+    fn plan_chunks_splits_at_the_cap_and_isolates_a_big_file() {
+        let large = vec![0; 1024];
+        let files = [
+            ("a", b"x".as_slice(), 0o644),
+            ("b", b"y".as_slice(), 0o644),
+            ("big", large.as_slice(), 0o755),
+        ];
+        let chunks = plan_chunks(&files, 1024 + 1024);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 2);
+        assert_eq!(chunks[1].len(), 1);
+        assert_eq!(chunks[1][0].path, "big");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_script_hashes_a_real_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("space name"), b"plain").expect("file");
+        let executable = dir.path().join("run.sh");
+        std::fs::write(&executable, b"#!/bin/sh\n").expect("exec file");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("permissions");
+        std::os::unix::fs::symlink("space name", dir.path().join("link")).expect("symlink");
+        let run = |shard: usize, count: usize| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(VERIFY_SCRIPT)
+                .arg("sh")
+                .arg(dir.path())
+                .arg(shard.to_string())
+                .arg(count.to_string())
+                .output()
+                .expect("run verify script");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            parse_verify_output(&String::from_utf8(out.stdout).expect("UTF-8 output"))
+                .expect("parse script output")
+        };
+        let (total, records) = run(0, 1);
+        assert_eq!(total, 2);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|row| row.path == "space name" && row.mode == 0o644));
+        assert!(records.iter().any(|row| row.path == "run.sh" && row.mode == 0o755));
+        let left = run(0, 2);
+        let right = run(1, 2);
+        assert_eq!(left.0, 2);
+        assert_eq!(right.0, 2);
+        assert_eq!(left.1.len() + right.1.len(), 2);
+    }
 
     #[test]
     fn the_config_mirrors_the_vercel_ceiling_slack_and_default_budgets() {

@@ -40,6 +40,8 @@ pub(super) struct FakeApi {
     pub(super) interactive_stopped: Mutex<u32>,
     /// File calls answer SessionStopped this many times before succeeding.
     pub(super) fs_stopped: Mutex<u32>,
+    /// Scripted file write failures: `missing` or `500`.
+    pub(super) fs_write_fail: Mutex<VecDeque<&'static str>>,
     /// Whether the snapshot listing reports itself complete (default false: set it).
     pub(super) snapshots_incomplete: bool,
     /// The resume (`get … resume=true`) answers SnapshotExpired.
@@ -447,6 +449,16 @@ impl Api for FakeApi {
                     status: 410,
                 }
                 .into());
+            }
+            if let Some(failure) = self.fs_write_fail.lock().unwrap().pop_front() {
+                return match failure {
+                    "missing" => Err(client::FsDirMissing {
+                        message: "vercel: write files returned HTTP 404".into(),
+                    }
+                    .into()),
+                    "500" => Err(anyhow!("vercel: write files returned HTTP 500")),
+                    _ => Err(anyhow!("unknown scripted fs/write failure")),
+                };
             }
             Ok(())
         })
@@ -1615,6 +1627,50 @@ async fn file_write_retries_a_stopped_upload_once() {
         .unwrap();
     assert_eq!(fake.count("fs_write"), 2, "{:?}", fake.calls());
     assert_eq!(fake.count("get"), 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn file_write_mkdirs_and_retries_only_when_the_dir_is_missing() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        fs_write_fail: Mutex::new(VecDeque::from(["missing"])),
+        gets: Mutex::new(VecDeque::from([Some(view(
+            NAME,
+            SessionStatus::Running,
+            Some("sess_1"),
+        ))])),
+        ..FakeApi::default()
+    });
+    let p = provider(&fake, ledger.path(), 2);
+    ProviderFiles::write(&p, NAME, "/tmp/file", b"data")
+        .await
+        .unwrap();
+    assert_eq!(fake.count("fs_write"), 2, "{:?}", fake.calls());
+    assert_eq!(fake.count("run"), 1, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn file_write_does_not_retry_a_server_error() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        fs_write_fail: Mutex::new(VecDeque::from(["500"])),
+        gets: Mutex::new(VecDeque::from([Some(view(
+            NAME,
+            SessionStatus::Running,
+            Some("sess_1"),
+        ))])),
+        ..FakeApi::default()
+    });
+    let p = provider(&fake, ledger.path(), 2);
+    assert!(
+        ProviderFiles::write(&p, NAME, "/tmp/file", b"data")
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.count("fs_write"), 1, "{:?}", fake.calls());
+    assert_eq!(fake.count("run"), 0, "{:?}", fake.calls());
 }
 
 #[tokio::test]

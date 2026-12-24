@@ -29,6 +29,14 @@ token, agent home and model credentials MUST NOT enter the sandbox.
   the exit code is reported, the sandbox is stopped and deleted, and cleanup is
   done only when the delete was confirmed (otherwise pending, for the reaper)
 
+#### Scenario: Snapshot uploads are archived and verified before dispatch
+
+- **WHEN** the runner materializes a pinned snapshot into a fresh checkout
+- **THEN** ustar-compatible files are uploaded in tar archives, and one or more
+  verification commands compare the complete file set, sizes and hashes with
+  the snapshot before dispatch; any missing, unexpected or changed file refuses
+  the attempt
+
 #### Scenario: Deadline stops owned work
 
 - **WHEN** the forwarded deadline passes before the recipe exits

@@ -140,6 +140,20 @@ impl fmt::Display for SessionStopped {
 
 impl std::error::Error for SessionStopped {}
 
+/// `fs/write` refused because its `x-cwd` directory does not exist.
+#[derive(Debug)]
+pub struct FsDirMissing {
+    pub message: String,
+}
+
+impl fmt::Display for FsDirMissing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FsDirMissing {}
+
 /// A sandbox GET answered 410 with `error.code` `snapshot_not_found`: the
 /// sandbox's saved state has expired and it cannot be resumed.
 #[derive(Debug)]
@@ -918,6 +932,24 @@ impl VercelClient {
                     .body(body))
             })
             .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
+            let body = self.error_body(resp).await;
+            let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
+            let missing = status == reqwest::StatusCode::NOT_FOUND
+                || api_error_code(&body)
+                    .is_some_and(|code| code.to_ascii_lowercase().contains("not_found"))
+                || ["not_found", "no such file", "enoent"]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
+            if missing {
+                return Err(FsDirMissing {
+                    message: self.error_from(status, &body, p.op).to_string(),
+                }
+                .into());
+            }
+            return Err(self.error_from(status, &body, p.op));
+        }
         self.ok_session(resp, p.op).await.map(drop)
     }
 
