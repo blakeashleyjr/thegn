@@ -2,7 +2,7 @@
 
 use thegn_proto::view::SharesView;
 
-pub const FEATURE: &str = "shares.v1";
+pub const FEATURE: &str = thegn_proto::features::FEATURE_SHARES_V1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SharesState {

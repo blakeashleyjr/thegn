@@ -6,6 +6,8 @@ use crate::seam::Kind;
 fn config_enum_defaults_and_displays() {
     // Default variant matches the macro `default =` clause for every enum.
     assert_eq!(Picker::default(), Picker::Auto);
+    assert_eq!(CopyPaneMode::default(), CopyPaneMode::Screen);
+    assert_eq!(CopyPaneMode::Scrollback.to_string(), "scrollback");
     assert_eq!(UndercurlMode::default(), UndercurlMode::Auto);
     assert_eq!(WorktreeMode::default(), WorktreeMode::Global);
     assert_eq!(NameScheme::default(), NameScheme::Words);
@@ -1534,6 +1536,25 @@ fn post_process_populates_default_agents_and_tools() {
     // repo_roots stays empty when unset: nothing is scanned until the user
     // answers the first-run question.
     assert!(c.repo_roots.is_empty());
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn builtin_claude_agent_resumes_by_default() {
+    let dir = tmpdir("ppresume");
+    let f = dir.join("missing.toml");
+    let c = Config::load_layered(&MapEnv::default(), &[], Some(f));
+    let claude = c.agents.iter().find(|a| a.name == "claude").unwrap();
+    assert!(claude.resume);
+    let h = crate::harness::harness(&crate::agent_task::provider_id(claude)).unwrap();
+    assert!(h.caps().contains(crate::harness::HarnessCaps::RESUME));
+    assert_eq!(
+        crate::agent_task::auto_resume_id(&c, "claude", Some("sess-abc")),
+        Some("sess-abc".to_string()),
+    );
+    assert!(c.agents.iter().filter(|a| a.name == "shell").all(|a| !a.resume));
+    assert!(c.tools.iter().all(|t| !t.resume));
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
 }

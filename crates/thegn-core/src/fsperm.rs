@@ -378,7 +378,7 @@ fn rotate_log_if_over_checked(
 }
 
 /// Open a regular file while following a final-component symlink.
-pub(crate) fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
     open_regular_file(path, false)
 }
 

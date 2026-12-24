@@ -179,6 +179,14 @@
       # Allowlisted build source — see nix/source.nix for why it is an
       # allowlist and what has to be on it.
       rootSrc = import ./nix/source.nix {inherit (pkgs) lib;} ./.;
+      # Package source plus the test-only include roots; only for checks that
+      # compile tests.
+      testSrc =
+        import ./nix/source.nix {
+          inherit (pkgs) lib;
+          withTests = true;
+        }
+        ./.;
       # The package source is just the filtered repo. This used to splice
       # private `apps/*` submodules in (local flake `self` sources carry only
       # gitlinks), which made the flake unevaluable for anyone without access to
@@ -338,48 +346,44 @@
       # PATH wrapping — the bridge only speaks the stdio protocol on stdin/stdout).
       muslTarget = "x86_64-unknown-linux-musl";
       muslCross = pkgs.pkgsCross.musl64;
-      rustMusl = rustStable.default.override {
+      # Keep the bridge toolchain minimal while matching the pinned Rust
+      # channel used by the rest of this flake.
+      rustMusl = rustStable.minimal.override {
         targets = [muslTarget];
       };
-      muslRustPlatform = pkgs.makeRustPlatform {
-        cargo = rustMusl;
-        rustc = rustMusl;
-      };
+      # Crane keeps musl dependencies in their own derivation, so crate edits
+      # reuse them instead of recompiling the full dependency tree.
+      muslCraneLib = (crane.mkLib pkgs).overrideToolchain rustMusl;
       muslCc = "${muslCross.stdenv.cc}/bin/${muslCross.stdenv.cc.targetPrefix}cc";
-      thegnMusl = muslRustPlatform.buildRustPackage {
+      # Keep compilation inputs identical for deps and package so Cargo can
+      # reuse the dependency artifacts.
+      muslCommonArgs = {
+        src = thegnSrc;
         pname = "thegn-musl";
         version = cargoVersion;
-        src = thegnSrc;
-        cargoLock.lockFile = ./Cargo.lock;
-        # Force the musl target explicitly (env-only CARGO_BUILD_TARGET was being
-        # overridden by buildRustPackage → a glibc host binary that can't run in a
-        # bare microVM). `+crt-static` makes it fully static (no ld-musl loader
-        # needed in the sandbox). Install from the cross target dir, not target/release.
-        # musl cannot link ALSA/whisper.cpp: build without the default voice feature.
-        cargoBuildFlags = ["-p" "thegn-host" "--bin" "thegn" "--no-default-features" "--target" muslTarget];
+        CARGO_BUILD_TARGET = muslTarget;
+        cargoExtraArgs = "-p thegn-host --bin thegn --no-default-features --target ${muslTarget}";
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
-        # Nix's pkg-config setup can request system SQLite even though the
-        # workspace enables rusqlite's bundled feature. Force libsqlite3-sys
-        # to compile its bundled copy for both host and musl build scripts.
-        # cargoUseSystemLibs resets this in preConfigureHooks, so set it again
-        # in preBuild, which the Cargo hook runs immediately before Cargo.
-        preBuild = ''
-          export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
-        '';
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCc;
         CC_x86_64_unknown_linux_musl = muslCc;
+        LIBSQLITE3_SYS_USE_PKG_CONFIG = "0";
         nativeBuildInputs = [muslCross.stdenv.cc];
         doCheck = false;
-        installPhase = ''
-          runHook preInstall
-          mkdir -p $out/bin
-          cp target/${muslTarget}/release/thegn $out/bin/thegn
-          install -Dm644 ${thegnSrc}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
-          install -Dm644 ${thegnSrc}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
-          runHook postInstall
-        '';
-        meta.license = with pkgs.lib.licenses; [mit asl20];
       };
+      muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;
+      thegnMusl = muslCraneLib.buildPackage (muslCommonArgs
+        // {
+          version = cargoVersion;
+          cargoArtifacts = muslCargoArtifacts;
+          # Install from the cross target dir, not target/release.
+          installPhaseCommand = ''
+            mkdir -p $out/bin
+            cp target/${muslTarget}/release/thegn $out/bin/thegn
+            install -Dm644 ${thegnSrc}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
+            install -Dm644 ${thegnSrc}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
+          '';
+          meta.license = with pkgs.lib.licenses; [mit asl20];
+        });
 
       # Host-neutral Linux server image. The server image is x86_64 because its
       # bundled static worker (`thegn-musl`) targets x86_64 Linux.
@@ -550,6 +554,15 @@
             # (unfetched registry entry) right after a dependency is added.
             # `just lint` / CI run plain `cargo clippy`, so match them.
             settings.offline = false;
+            # Same pass as `just lint` (`cargo clippy --workspace --all-targets
+            # -- -D warnings`). Without --all-targets the hook checked lib/bin
+            # only, so dev-dep feature unification (e.g. thegn-host's tokio
+            # test-util) gave it a different feature set from lint's: its
+            # artifacts could not be reused, and it missed test-cfg breakage.
+            # The module's denyWarnings default is false; lint denies.
+            # test/nix_metadata_test.py pins both (THE-4345).
+            settings.extraArgs = "--workspace --all-targets";
+            settings.denyWarnings = true;
           };
           shellcheck.enable = true;
           yamllint.enable = true;
@@ -706,14 +719,18 @@
         # cheaper. Scoped to this triple so `check-cross` (macOS/Windows/wasm)
         # is unaffected; the packaged `nix build` never enters this shell.
         export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
-        # Compilation cache. sccache reuses per-crate rustc output across cold
-        # worktrees / branch switches; it and Cargo incremental are mutually
-        # exclusive, so CARGO_INCREMENTAL=0 lets it work (the fast single-crate
-        # iterative path is `just quick <crate>`).
+        # Compilation cache, split by crate kind. sccache (RUSTC_WRAPPER) caches
+        # registry/git dependencies, which Cargo never builds incrementally, so
+        # cold worktrees and branch switches reuse them. Workspace crates build
+        # with Cargo's dev-profile incremental (the default; do NOT export
+        # CARGO_INCREMENTAL=0). sccache declines to cache incremental units, and
+        # a crate a lane edits would miss the cache anyway, so this costs nothing
+        # and makes the second clippy/check after an edit fast. Cost: extra
+        # target/debug/incremental disk per worktree; throwaway gate targets
+        # lose nothing.
         # Host/dev-shell input only. `[sandbox].compiler_cache` is the sole
         # authority at the containment boundary and strips this by default.
         export RUSTC_WRAPPER=sccache
-        export CARGO_INCREMENTAL=0
         # Bound the sccache cache so it can't creep unbounded on the dev box
         # (the compile cache is disk; a full fs makes target/ writes fail with
         # ENOSPC/EROFS mid-build). Honor an already-set value.
@@ -963,6 +980,7 @@
               test "$(${thegnMusl}/bin/thegn --version)" = "thegn ${cargoVersion}"
               test -f ${thegnMusl}/share/licenses/thegn-musl/LICENSE-MIT
               test -f ${thegnMusl}/share/licenses/thegn-musl/LICENSE-APACHE
+              ${pkgs.file}/bin/file -b ${thegnMusl}/bin/thegn | grep -q 'static'
               grep -q 'THEGN_BRIDGE_BINARY' ${thegnDev}/bin/thegn-dev
               grep -q '${thegnMusl}/bin/thegn' ${thegnDev}/bin/thegn-dev
             ''}
@@ -1015,6 +1033,8 @@
           '';
         clippy = thegn.overrideAttrs (old: {
           pname = "thegn-clippy";
+          # --all-targets compiles test code, which embeds the test-only roots.
+          src = testSrc;
           nativeBuildInputs = (old.nativeBuildInputs or []) ++ [pkgs.clippy];
           buildPhase = "cargo clippy --all-targets --offline -- -D warnings";
           installPhase = "touch $out";
@@ -1079,7 +1099,7 @@
         {
           name = "thegn-mobile";
           packages =
-            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
+            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just pkgs.gradle_8]
             ++ pkgs.lib.optionals androidSupported [androidSdk];
         }
         // pkgs.lib.optionalAttrs androidSupported {

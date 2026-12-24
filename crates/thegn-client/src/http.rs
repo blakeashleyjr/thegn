@@ -133,11 +133,12 @@ fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, ClientError> {
         if size == 0 {
             return Ok(body);
         }
-        if rest.len() < size + 2 {
-            return Err(invalid("chunk truncated"));
-        }
+        let end = size
+            .checked_add(2)
+            .filter(|&end| end <= rest.len())
+            .ok_or_else(|| invalid("chunk truncated"))?;
         body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[end..];
     }
 }
 
@@ -247,6 +248,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nab",
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n0\r\n\r\n",
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\xff\r\n",
             b"HTTP/1.1 \xff\r\n\r\n",
         ] {
@@ -256,6 +258,15 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[test]
+    fn oversized_chunk_size_is_rejected_not_panicking() {
+        let raw = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n0\r\n\r\n";
+        assert!(matches!(
+            decode_response(raw),
+            Err(ClientError::InvalidResponse(_))
+        ));
     }
 
     #[test]

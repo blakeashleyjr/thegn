@@ -422,6 +422,7 @@ fn rows_with(
             let grant = thegn_core::provider_credentials::model_grant(
                 kind,
                 mode,
+                pc.model_credentials_is_explicit(),
             );
             let forwarded: Vec<String> = if credential_free {
                 Vec::new()

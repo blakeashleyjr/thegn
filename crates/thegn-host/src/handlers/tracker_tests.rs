@@ -1392,3 +1392,118 @@ fn self_assign_worker_toasts_for_a_selected_issue_without_a_tracker() {
         other => panic!("expected an assignment alert toast, got {other:?}"),
     }
 }
+
+/// `s`/`b` at Mine cursor 0 under a pipeline lane act on the row the section
+/// highlights, not on the unfiltered first row.
+#[test]
+fn mine_cursor_row_follows_the_lane_filtered_list() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let row = |number: &str, account: &str, urgency: u8, path: &str| thegn_core::work::WorkRow {
+        kind: thegn_core::work::WorkKind::Issue,
+        group: thegn_core::work::WorkGroup::Assigned,
+        provider: "linear".into(),
+        account: Some(account.into()),
+        issue_id: Some(format!("linear:{number}")),
+        number: number.into(),
+        urgency,
+        worktree_path: Some(path.into()),
+        ..Default::default()
+    };
+    let mut model = FrameModel::default();
+    model.panel.my_work = vec![
+        row("ABC-1", "work", 9, "/wt/a"),
+        row("ABC-2", "work", 1, "/wt/b"),
+    ];
+    model.dispatches.rows = vec![thegn_core::issue::AgentDispatch {
+        id: 1,
+        issue_id: "THE-ISO-1".into(),
+        worktree_path: "/wt/b".into(),
+        agent_name: "worker".into(),
+        dispatched_at_ms: 1_000,
+        status: thegn_core::issue::AgentDispatchStatus::Running,
+        stage: Some("code".into()),
+        parent_id: None,
+        session_id: None,
+        artifact_path: None,
+        note: None,
+        chunk_path: None,
+        report: None,
+        exit_code: None,
+        exited_at_ms: None,
+    }];
+    model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
+    let keys: Vec<String> = model
+        .dispatches
+        .lanes
+        .iter()
+        .map(|l| l.key.clone())
+        .collect();
+
+    let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+    let (refresh_tx, _refresh_rx) = tokio_mpsc::unbounded_channel();
+    let (create_tx, _create_rx) = tokio_mpsc::unbounded_channel();
+    let cfg = Config::default();
+    let session = crate::session::Session::default();
+    let mut panel_ui = crate::panel::PanelUi {
+        open: crate::panel::Section::Mine,
+        ..Default::default()
+    };
+    let subject_at_cursor = |model: &mut FrameModel, panel_ui: &mut crate::panel::PanelUi| {
+        start_subject(&TrackerCtx {
+            model,
+            panel_ui,
+            session: &session,
+            cfg: &cfg,
+            live_cfg: &cfg,
+            waker: &waker,
+            refresh_tx: &refresh_tx,
+            create_gen: &mut 0,
+            create_tx: &create_tx,
+            inflight: &mut Default::default(),
+            wizard_ui: &mut None,
+            pending_issue_starts: &mut Default::default(),
+            host_input: &mut None,
+            active_menu: &mut None,
+        })
+        .map(|subject| (subject.number, subject.linked))
+    };
+
+    // The lane is per test thread; still reset it on every exit, since a
+    // single-threaded run can reuse the thread.
+    struct ResetLane;
+    impl Drop for ResetLane {
+        fn drop(&mut self) {
+            crate::panel::scope::set_pipeline_lane(None, &[]);
+        }
+    }
+    let _reset = ResetLane;
+    let selected = crate::panel::scope::set_pipeline_lane(Some("THE-ISO-1"), &keys);
+    let first = mine_cursor_row(&model, 0).map(|r| r.number);
+    let second = mine_cursor_row(&model, 1).map(|r| r.number);
+    let subject = subject_at_cursor(&mut model, &mut panel_ui);
+    let summary: String = crate::panel::sections::summary(crate::panel::Section::Mine, &model)
+        .into_iter()
+        .map(|seg| seg.text)
+        .collect();
+    // The same issue id under another account, outside the lane: still
+    // ambiguous, so the row's own worktree is not trusted as a link.
+    model
+        .panel
+        .my_work
+        .push(row("ABC-2", "home", 1, "/wt/elsewhere"));
+    let ambiguous = subject_at_cursor(&mut model, &mut panel_ui);
+    crate::panel::scope::set_pipeline_lane(None, &[]);
+
+    assert!(selected);
+    assert_eq!(first.as_deref(), Some("ABC-2"));
+    assert_eq!(second, None);
+    assert_eq!(subject, Ok(("ABC-2".into(), vec!["/wt/b".into()])));
+    assert_eq!(summary, "1");
+    assert_eq!(ambiguous, Ok(("ABC-2".into(), vec![])));
+    assert_eq!(
+        mine_cursor_row(&model, 0).map(|r| r.number).as_deref(),
+        Some("ABC-1")
+    );
+}

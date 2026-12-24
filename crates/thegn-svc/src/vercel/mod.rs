@@ -140,6 +140,10 @@ trait Api: Send + Sync {
         name: &'a str,
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>>;
+    fn network_policy<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>>;
     fn set_session_network_policy<'a>(
         &'a self,
         name: &'a str,
@@ -238,6 +242,12 @@ impl Api for client::VercelClient {
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(client::VercelClient::set_network_policy(self, name, body))
+    }
+    fn network_policy<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>> {
+        Box::pin(client::VercelClient::network_policy(self, name))
     }
     fn set_session_network_policy<'a>(
         &'a self,
@@ -562,6 +572,10 @@ pub struct VercelProvider {
 pub struct DeleteWithSnapshotsReport {
     /// Whether the sandbox was confirmed absent before snapshot cleanup.
     pub confirmed_absent: bool,
+    /// Whether this call issued a DELETE and confirmed the sandbox gone.
+    /// False when the first GET already answered 404, which after an
+    /// ambiguous create may only mean the create is not visible yet.
+    pub delete_confirmed: bool,
     /// Snapshot cleanup status, kept separate so callers can retire local
     /// sandbox state while still reporting cleanup failures.
     pub snapshot_cleanup: Result<()>,
@@ -1111,6 +1125,7 @@ impl VercelProvider {
     ) -> Result<(DeleteWithSnapshotsReport, Option<registry::VpsRecord>)> {
         checked_name(name)?;
         let record = self.checked_ledger_record(name).await?;
+        let mut delete_confirmed = false;
         match self.api().get(name, false).await? {
             Some(view) => {
                 let controller = self.controller().await?;
@@ -1121,6 +1136,7 @@ impl VercelProvider {
                 }
                 self.api().delete(name).await?;
                 self.confirm_gone(name).await?;
+                delete_confirmed = true;
             }
             None => {
                 // Already gone: only clear snapshots of a name our ledger holds.
@@ -1129,6 +1145,7 @@ impl VercelProvider {
                     return Ok((
                         DeleteWithSnapshotsReport {
                             confirmed_absent: true,
+                            delete_confirmed: false,
                             snapshot_cleanup: Ok(()),
                         },
                         None,
@@ -1175,6 +1192,7 @@ impl VercelProvider {
         Ok((
             DeleteWithSnapshotsReport {
                 confirmed_absent: true,
+                delete_confirmed,
                 snapshot_cleanup,
             },
             record,
@@ -1627,25 +1645,30 @@ impl VercelProvider {
     }
 
     /// After a create POST that may have taken effect: best-effort delete,
-    /// clearing the intent only when the delete landed. A failed delete keeps
-    /// the record so the reaper and `destroy` can reconcile the leak.
+    /// clearing the intent only when the delete landed. A first GET that
+    /// answers 404 is not proof the create failed (an accepted create may not
+    /// be visible yet), so the intent is kept and the reaper's stale-`creating`
+    /// pass reconciles it.
     async fn cleanup_after_failed_create(&self, name: &str) {
-        let result = match self.delete_with_snapshots_record(name).await {
-            Ok((report, record)) => match report.snapshot_cleanup {
-                Ok(()) => {
-                    self.retire_record(record.as_ref()).await;
-                    Ok(())
-                }
-                Err(error) => Err(error),
+        match self.delete_with_snapshots_record(name).await {
+            Ok((report, record)) if report.delete_confirmed => match report.snapshot_cleanup {
+                Ok(()) => self.retire_record(record.as_ref()).await,
+                Err(error) => tracing::warn!(
+                    sandbox = %name,
+                    "vercel: create failed and cleanup DELETE failed; intent record kept for \
+                     reconciliation: {error:#}"
+                ),
             },
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            tracing::warn!(
+            Ok(_) => tracing::warn!(
+                sandbox = %name,
+                "vercel: create failed and the sandbox is not visible yet; intent record kept \
+                 until the reaper confirms absence"
+            ),
+            Err(error) => tracing::warn!(
                 sandbox = %name,
                 "vercel: create failed and cleanup DELETE failed; intent record kept for \
                  reconciliation: {error:#}"
-            );
+            ),
         }
     }
 }
@@ -1661,7 +1684,10 @@ impl ProviderEgress for VercelProvider {
             checked_name(id)?;
             let (domains, rules) = vercel_policy_domains(allow, block)?;
             let body = api::network_policy_body(&domains);
-            self.api().set_network_policy(id, &body).await?;
+            if let Err(error) = self.api().set_network_policy(id, &body).await {
+                self.policies.lock().unwrap().remove(id);
+                return Err(error);
+            }
             self.policies.lock().unwrap().insert(id.to_string(), rules);
             Ok(())
         })
@@ -1670,17 +1696,86 @@ impl ProviderEgress for VercelProvider {
     fn get_network_policy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Vec<PolicyRule>>> {
         Box::pin(async move {
             checked_name(id)?;
-            // Vercel's readback is sanitized, so only what this process
-            // applied is known.
-            self.policies
-                .lock()
-                .unwrap()
-                .get(id)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow!("vercel: no network policy applied by this process for {id}")
-                })
+            let observed = self
+                .api()
+                .network_policy(id)
+                .await?
+                .ok_or_else(|| anyhow!("vercel: sandbox {id} reports no network policy"))?;
+            let remembered = self.policies.lock().unwrap().get(id).cloned();
+            if let Some(rules) = remembered {
+                let domains = rules
+                    .iter()
+                    .filter(|rule| rule.action == "allow")
+                    .map(|rule| rule.domain.clone())
+                    .collect::<Vec<_>>();
+                let expected = observed_from_body(&api::network_policy_body(&domains))?;
+                if observed_matches(&observed, &expected) {
+                    return Ok(rules);
+                }
+                if matches!(
+                    (&observed, &expected),
+                    (
+                        api::ObservedPolicy::Custom {
+                            allowed_domains: None
+                        },
+                        api::ObservedPolicy::Custom { .. }
+                    )
+                ) {
+                    tracing::warn!(
+                        sandbox = %id,
+                        "vercel: network policy applied, not verified (the provider echoes only the mode)"
+                    );
+                    return Ok(rules);
+                }
+            }
+            match observed {
+                api::ObservedPolicy::DenyAll => Ok(vec![PolicyRule {
+                    domain: "*".into(),
+                    action: "deny".into(),
+                }]),
+                api::ObservedPolicy::AllowAll => {
+                    crate::provider::rules_from(&["*".into()], &[]).map_err(|e| anyhow!("{e}"))
+                }
+                api::ObservedPolicy::Custom {
+                    allowed_domains: Some(domains),
+                } => crate::provider::rules_from(&domains, &[]).map_err(|e| anyhow!("{e}")),
+                api::ObservedPolicy::Custom {
+                    allowed_domains: None,
+                } => Err(anyhow!(
+                    "vercel: the provider reports only the policy mode (custom) for {id}; its domain list cannot be read back"
+                )),
+            }
         })
+    }
+}
+
+fn observed_from_body(body: &serde_json::Value) -> Result<api::ObservedPolicy> {
+    api::parse_policy_value(body).map_err(|error| anyhow!("{error}"))
+}
+
+fn observed_matches(observed: &api::ObservedPolicy, expected: &api::ObservedPolicy) -> bool {
+    match (observed, expected) {
+        (
+            api::ObservedPolicy::Custom {
+                allowed_domains: Some(observed),
+            },
+            api::ObservedPolicy::Custom {
+                allowed_domains: Some(expected),
+            },
+        ) => {
+            fn canonical_domains(domains: &[String]) -> Option<Vec<String>> {
+                let rules = crate::provider::rules_from(domains, &[]).ok()?;
+                let mut domains = rules
+                    .into_iter()
+                    .filter(|rule| rule.action == "allow")
+                    .map(|rule| rule.domain)
+                    .collect::<Vec<_>>();
+                domains.sort();
+                Some(domains)
+            }
+            canonical_domains(observed) == canonical_domains(expected)
+        }
+        _ => observed == expected,
     }
 }
 

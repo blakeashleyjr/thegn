@@ -113,6 +113,8 @@ pub(super) struct FakeApi {
     refuse_attach: std::sync::atomic::AtomicBool,
     /// Frame senders of live view subscriptions.
     view_frames: Mutex<Vec<tokio::sync::mpsc::Sender<EventFrame>>>,
+    /// Answer `workers_call` with an empty reply instead of the trait's 501.
+    workers_ok: std::sync::atomic::AtomicBool,
     /// How long `worktree_create` takes (ms): lets a test drop the caller
     /// while the handler is still running.
     create_delay_ms: std::sync::atomic::AtomicU64,
@@ -226,6 +228,22 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn workers_call(
+        &self,
+        _verb: thegn_core::control::Verb,
+        _req: serde_json::Value,
+        _caller: Option<super::LeadCaller>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        let ok = self.workers_ok.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if ok {
+                Ok(serde_json::json!({}))
+            } else {
+                Err(super::ControlError::Unimplemented("workers"))
+            }
+        })
+    }
+
     fn approvals_list(
         &self,
         _req: serde_json::Value,
@@ -1632,6 +1650,36 @@ pub(super) struct Rig {
 
 pub(super) fn rig(local_admin: bool) -> Rig {
     rig_with(FakeApi::default(), local_admin)
+}
+
+#[tokio::test]
+async fn malformed_body_is_rejected_after_auth() {
+    let r = rig(false);
+    let unauthenticated = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .body(Body::from("[]"))
+        .unwrap();
+    let response = router(r.state.clone())
+        .oneshot(unauthenticated)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let read = token(&r, "read");
+    let malformed = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::from(r#"{"limit":"x"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(malformed).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "bad_request");
 }
 
 fn state_with(
@@ -3156,6 +3204,76 @@ async fn device_snapshot_outside_allowlist_is_403() {
         Some("device_policy")
     );
     assert_eq!(records[0].get("resource").map(String::as_str), Some("s2"));
+}
+
+#[tokio::test]
+async fn device_snapshot_in_workspace_worktree_created_after_pairing_is_ok() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/repo/wt-new"), false);
+
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s1", "snapshot"]);
+}
+
+#[tokio::test]
+async fn device_snapshot_in_other_workspace_is_403() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/other", "/other/wt", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/other/wt"), false);
+
+    let response =
+        device_call_response(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.starts_with("device-policy: "));
+}
+
+#[tokio::test]
+async fn device_sessions_list_includes_workspace_worktree() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    *r.api.sessions.lock().unwrap() = vec![device_session("s1", Some("/repo/wt-new"))];
+
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["sessions"][0]["id"], "s1");
 }
 
 #[tokio::test]
@@ -5781,6 +5899,7 @@ async fn device_me_includes_policy_summary() {
             .into_iter()
             .collect(),
         worktrees: vec!["/w/a/".into(), "/w/b".into()],
+        workspaces: Vec::new(),
         max_input_bytes: 1_500,
         input_agent_panes_only: false,
     };
@@ -5803,6 +5922,7 @@ async fn device_me_includes_policy_summary() {
         body["device"]["worktrees"],
         serde_json::json!(["/w/a/", "/w/b"])
     );
+    assert_eq!(body["device"]["workspaces"], serde_json::json!([]));
     assert_eq!(body["device"]["max_input_bytes"], policy.max_input_bytes);
     assert_eq!(
         body["device"]["input_agent_panes_only"],
@@ -5823,6 +5943,7 @@ async fn device_me_includes_policy_summary() {
             "kind",
             "max_input_bytes",
             "worktrees",
+            "workspaces",
         ]
     );
     assert!(body.get("expires_at").is_some());
@@ -5952,6 +6073,45 @@ async fn http_lead_request_reads_the_pairing_row_once() {
     );
 }
 
+/// The event stream's liveness-tick slide waits for a held control store on
+/// the blocking pool, so other tasks on the executor keep running, and the
+/// slide is written before it returns.
+#[tokio::test(flavor = "current_thread")]
+async fn event_stream_lead_slide_waits_for_store_without_blocking_executor() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let mut ctx =
+        auth::verify(&*r.db.lock().unwrap(), &minted.token, now).expect("lead token verifies");
+    ctx.lead_confined = true;
+
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        super::http::slide_lead_on_recheck(&r.state.store, &ctx, 3_600).await;
+    })
+    .await;
+
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        row.expires_at.unwrap() > now + 20_000,
+        "the slide is written by the time it returns"
+    );
+}
+
 /// A legacy device row (NULL `expires_at`) still resolves through
 /// `pairing_for_auth`; both stream liveness re-checks must apply the same
 /// hard cap request auth does.
@@ -5986,11 +6146,9 @@ async fn stream_liveness_checks_hold_legacy_devices_to_the_hard_cap() {
     let capped = mint_at(now - 90_000);
 
     assert!(super::http::pairing_is_live(&r.state, &fresh).await);
-    assert!(super::http::pairing_is_live_after_lag(&r.state, &fresh).await);
-    assert!(!super::http::pairing_is_live(&r.state, &capped).await);
     assert!(
-        !super::http::pairing_is_live_after_lag(&r.state, &capped).await,
-        "the lagged re-check must apply the hard cap too"
+        !super::http::pairing_is_live(&r.state, &capped).await,
+        "the one-shot re-check must apply the hard cap"
     );
     assert!(super::stream_guard::still_authorised(
         &r.state.store,
@@ -7351,6 +7509,74 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     assert_eq!(parked.device_policy, device_row.device_policy);
     assert!(parked.bound_peer.is_some());
     server.abort();
+}
+
+/// THE-4122: a flood of well-formed but unknown codes is refused with 429
+/// before it reaches the control store, and a valid code still redeems once
+/// the bucket has refilled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_flood_is_rate_limited_before_the_store() {
+    use thegn_core::store::ControlStore;
+
+    let (r, store) = counting_rig(false);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..50 {
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let app = router(r.state.clone());
+        set.spawn(async move {
+            let res = app.oneshot(pair_request(&code.token, "phone")).await.unwrap();
+            let retry_after = res.headers().contains_key("retry-after");
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, retry_after, body)
+        });
+    }
+    let mut limited = 0;
+    while let Some(joined) = set.join_next().await {
+        let (status, retry_after, body) = joined.unwrap();
+        match status {
+            StatusCode::UNAUTHORIZED => {}
+            StatusCode::TOO_MANY_REQUESTS => {
+                limited += 1;
+                assert!(retry_after, "a 429 carries Retry-After");
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["code"], "rate_limited");
+            }
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert!(limited >= 30, "at most the burst is admitted, got {limited} 429s");
+    assert!(
+        store.lock().unwrap().pairing_lookups() <= 20,
+        "refused attempts must not read the store"
+    );
+
+    // Real time: the limiter uses std::time::Instant.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let res = router(r.state.clone())
+        .oneshot(pair_request(&code.token, "phone"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("token").and_then(|t| t.as_str()).is_some());
 }
 
 #[tokio::test]
@@ -11085,6 +11311,137 @@ async fn lead_input_with_control_bytes_is_refused_audited_and_never_dispatched()
     }
 }
 
+/// THE-4058: a Lead `workers.spawn` leaves one log event with redacted
+/// arguments, read back as "opened worker <x>"; a call the daemon then fails is
+/// logged as failed with the reply's text, never as done.
+#[tokio::test]
+async fn a_lead_worker_spawn_is_logged_once_with_redacted_args() {
+    use super::lead_audit::captured;
+    let mut r = rig(false);
+    r.state.lead_listener = true;
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let body = serde_json::json!({
+        "env": "cloud", "worktree": "/w/feature", "prompt": "secret plan",
+    });
+    r.api
+        .workers_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = post_json(&r, "/v1/workers/spawn", &lead, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.label, LEAD_LABEL);
+    assert_eq!(event.outcome, "ok");
+    assert_eq!(event.refusal, None);
+    assert_eq!(
+        thegn_core::lead_events::describe(&event.capability, &event.resource, &event.outcome),
+        "opened worker feature"
+    );
+    let args = event.args.as_deref().unwrap();
+    assert!(
+        args.contains("sha256:") && !args.contains("secret plan"),
+        "{args}"
+    );
+
+    r.api
+        .workers_ok
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = post_json(&r, "/v1/workers/spawn", &lead, body).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].outcome, "error");
+    assert_eq!(events[0].refusal, Some(refusal_text(&reply)));
+}
+
+/// THE-4058: a refusal is logged with the text the Lead was given, and the
+/// reply still reaches it; successful reads and other callers leave no event.
+#[tokio::test]
+async fn lead_refusals_are_logged_with_their_text_and_other_callers_are_not() {
+    use super::lead_audit::captured;
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let raw = serde_json::json!({"argv": ["/bin/sh"], "rows": 24, "cols": 80});
+    let (status, reply) = post_json(&r, "/v1/sessions", &lead, raw.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].capability, "sessions.open");
+    assert_eq!(events[0].outcome, "lead_confined");
+    let refusal = events[0].refusal.as_deref().unwrap();
+    assert!(refusal.starts_with(thegn_core::lead_confine::REFUSAL_PREFIX));
+    assert_eq!(refusal, refusal_text(&reply));
+
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions", Some(&lead)).await,
+        StatusCode::OK
+    );
+    let write = token(&r, "read,write");
+    let (status, _) = post_json(&r, "/v1/sessions", &write, raw).await;
+    assert_eq!(status, StatusCode::OK);
+    let events = captured::take();
+    assert!(events.is_empty(), "{events:?}");
+}
+
+/// THE-4058: a keyed retry is answered from the store and adds no event, so
+/// the request path never becomes the resource ("opened agent in sessions").
+#[tokio::test]
+async fn a_keyed_lead_retry_is_logged_once_and_never_names_the_route() {
+    use super::lead_audit::captured;
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let key = "k".repeat(20);
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let (status, reply) =
+            post_input_keyed_path(&r, &lead, Some(&key), "/v1/sessions", agent_open_body()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        events.extend(captured::take());
+    }
+    assert_eq!(r.api.calls(), [format!("open_confined:{LEAD_LABEL}")]);
+    let described: Vec<_> = events
+        .iter()
+        .map(|event| {
+            thegn_core::lead_events::describe(&event.capability, &event.resource, &event.outcome)
+        })
+        .collect();
+    assert_eq!(described, ["opened agent in feature"]);
+}
+
+/// THE-4058: a keyed call refused for scope, before its handler runs, is
+/// logged with the reply's text and no resource.
+#[tokio::test]
+async fn a_keyed_lead_scope_refusal_is_logged_with_its_text() {
+    use super::lead_audit::captured;
+    let mut r = rig(false);
+    r.state.lead_listener = true;
+    let lead = token_with_label(&r, "read", LEAD_LABEL.to_string());
+    let key = "k".repeat(20);
+    for (path, body, capability) in [
+        ("/v1/sessions", agent_open_body(), "sessions.open"),
+        (
+            "/v1/actions/invoke",
+            serde_json::json!({"id": "mark-all-read"}),
+            "actions.invoke",
+        ),
+    ] {
+        let (status, reply) = post_input_keyed_path(&r, &lead, Some(&key), path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {reply}");
+        let events = captured::take();
+        assert_eq!(events.len(), 1, "{path}: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.capability, capability);
+        assert_eq!(event.outcome, "no_scope");
+        assert_eq!(event.resource, "");
+        assert!(!refusal_text(&reply).is_empty(), "{path}: {reply}");
+        assert_eq!(event.refusal, Some(refusal_text(&reply)));
+        let args = event.args.as_deref().unwrap();
+        assert!(!args.contains("review the diff"), "{args}");
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
 /// Regression guard: a normal Write token's input (control bytes included)
 /// takes the ordinary path, untouched by the Lead rules.
 #[tokio::test]
@@ -13262,6 +13619,35 @@ async fn revoking_a_token_closes_its_event_stream() {
     server.abort();
 }
 
+/// THE-4409: a busy control store is contention, not revocation. The store
+/// is held from about 850 ms to 1150 ms, across the old 1 s liveness tick and
+/// two periodic re-checks (`REAUTH_PERIOD` is 150 ms under test). The stream
+/// survives; revocation still closes it afterwards.
+#[tokio::test]
+async fn a_busy_store_does_not_close_a_healthy_event_stream() {
+    use futures_util::StreamExt as _;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut ws).await;
+    let db = r.db.clone();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(850));
+        let _guard = db.lock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(1300), ws.next()).await;
+    assert!(quiet.is_err(), "a busy store must not close the stream");
+    holder.join().unwrap();
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
+    server.abort();
+}
+
 /// H2: the same for the view stream.
 #[tokio::test]
 async fn revoking_a_token_closes_its_view_stream() {
@@ -13899,6 +14285,16 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
             .any(|feature| feature == "idempotency.v1")
     );
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
+    // The caps are advertised on the wire, and are the ones enforced.
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["limits"]["paste_bytes"], super::MAX_PASTE_BYTES);
+    assert_eq!(json["limits"]["feed_streams_per_pairing"], 4);
+    assert_eq!(json["limits"]["attach_streams_per_pairing"], 16);
+    assert_eq!(json["limits"]["request_body_bytes"], 2 * 1024 * 1024);
+    assert_eq!(json["limits"]["ws_tickets_per_pairing"], 16);
+    assert_eq!(json["limits"]["idempotency_ttl_secs"], 24 * 60 * 60);
+    assert_eq!(json["limits"]["input_idempotency_ttl_secs"], 600);
+    assert_eq!(*unary.limits, super::http::shipped_limits());
 
     // Identical to what the event stream greets with.
     let (base, server) = base_server(&r).await;

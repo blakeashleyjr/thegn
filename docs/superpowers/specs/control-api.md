@@ -215,7 +215,9 @@ in a deployment-specific CSP header or build; do not use a generic `https:` or
   `capability_ids` and `worktree_count` summarize the inherited policy;
   ordinary replies omit both device fields. A phone token is always parked
   (`approved: false`) until `thegn pair approve <id>` / an in-app approval;
-  ordinary tokens follow `[serve] require_approval`.
+  ordinary tokens follow `[serve] require_approval`. Redeems are
+  rate-limited (10/s, burst 20, 2 concurrent); excess requests get 429 with
+  `Retry-After`.
 - Device callers' snapshot, wait and input requests are limited to the policy's
   worktrees; input is limited to agent panes, and wait requires `timeout_ms`
   clamped to 0–30 seconds (negative values become 0).
@@ -469,7 +471,7 @@ and Surfaces are also test-checked against the capability catalog.
 | `GET /v1/zones` | `zones.list` | `read` | `stable` | `http cli plugin` | `ZoneListReq` | `ZoneListReply` | List configured workspace zones and an optional repository's current assignment |
 | `POST /v1/zones/assign` | `zones.assign` | `git` | `stable` | `http cli plugin` | `ZoneAssignReq` | `ZoneAssignReply` | Assign or clear a repository's workspace zone; widening policy requires confirmation |
 | `POST /v1/push/register` | `—` | `—` | `—` | — | — | — | **reserved** for push notifications; absent in v1 |
-| `POST /v1/approvals/answer`              | `approvals.answer`              | `write`     | `stable`  | `http cli`                 | `{notification_id, decision}`                                           | `{resolved, issue_id, stage}`                                                | Answer a pending approval from a paired device (device only; never MCP or plugin)                                                                  |
+| `POST /v1/approvals/answer` | `approvals.answer` | `write` | `stable` | `http cli` | `ApprovalAnswer` | `ApprovalAnswerReply` | Answer a pending approval from a paired device (device only; never MCP or plugin) |
 <!-- END GENERATED ROUTES -->
 
 ### Retrying sessions.input safely
@@ -536,6 +538,18 @@ your scopes), `PaneSnapshot` (ANSI repaint at `seq`), `PaneDelta` (raw PTY
 bytes, `seq`), `Activity` (JSON), `Lease` (opened/refreshed/released/reaped),
 `Pairing` (requested/approved/revoked), `Sessions` (re-list), `SessionExit`,
 and opt-in `Lagged { missed }`.
+
+`Hello.limits` advertises the caps this daemon enforces, so a client can respect
+them instead of being refused: `attach_streams_per_pairing`,
+`attach_streams_total`, `feed_streams_per_pairing`, `feed_streams_total`,
+`event_stream_connections`, `request_body_bytes`, `attach_input_bytes`,
+`paste_bytes`, `ws_tickets_per_pairing`, `ws_tickets_total`,
+`ws_ticket_ttl_secs`, `idempotency_ttl_secs`, `idempotency_keys` (per
+principal), `idempotency_key_min_bytes`, `idempotency_key_max_bytes`,
+`idempotency_replay_body_bytes`, `input_idempotency_ttl_secs` and
+`input_idempotency_keys` (the separate session input store). A missing field, or
+a missing `limits`, means the daemon did not advertise that cap, never that it is
+unlimited. gRPC does not carry `limits`.
 
 The generic event subscription parser accepts only the bounded `kinds`
 vocabulary (`activity`, `lease`, `pairing`, `sessions`, `exit`) and an optional
@@ -673,6 +687,7 @@ section assumes a browser or a GUI. Capability `views.subscribe` (WS
 
 The server's first frame is `Hello`; its `features` list contains `views.v1`,
 `sidebar.v1`, `review.v1`, `notifications.v1`, `calendar.v1`, `pipeline.v1`,
+`shares.v1`, `containers.v1` and `observer-readonly` (the same strings are advertised on the attach and event
 `shares.v1`, `plugins.v1` and `observer-readonly` (the same strings are advertised on the attach and event
 streams, so a client can check before opening `/v1/views`; attach-only
 `input-ack.v1` is negotiated separately through `caps`; `observer-readonly`
@@ -725,7 +740,9 @@ same per-listener stream cap as the event feed.
 | `notifications`      | `NotificationsView`      | newest 100 stored notifications and total unread count; user-level data                                                                                                                                                                                                                              |
 | `calendar:<yyyy-mm>` | `CalendarView`           | month grid settings, expanded events and their reminder offsets for visible grid dates, plus configured clock zones; user-level data                                                                                                                                                                 |
 | `pipeline`           | `PipelineView`           | bounded dispatch roster folded in the TUI pipeline board's configured stage order, with status, issue, worktree, agent and elapsed timing                                                                                                                                                            |
+| `containers`         | `ContainersView`         | containers running on the service host (name, image, status, engine, thegn-owned), owned first, at most 500 rows; workspace data                                                                                                                                                                     |
 | `shares`             | `SharesView`             | ingress shares and port forwards (stored rows plus what the service supervises), including their URLs, state and owning worktree; user-level data                                                                                                                                                    |
+| `lead`               | `LeadStatusView`         | Lead state, configuration/login/listener flags, approvals, budget lanes and spawns, live automation lanes, last action and kill switch; unfinished headless turns expire at the configured automation action timeout plus 60 seconds; user-level data |
 | `plugins`            | `PluginsView`            | the plugin runtime's published per-plugin counters and status-bar segments, read from the snapshot a running terminal UI publishes; user-level data                                                                                                                                                  |
 
 `notifications.items` are ordered newest first and each item carries
@@ -786,7 +803,16 @@ the snapshot directory and re-reads it on a 30 s timer so a runtime that died
 without clearing its snapshot is noticed. Segment text is whatever a plugin
 chose to show, so the topic is user-level.
 
-Both topics are **event-driven; neither has a timer**. Their bodies are pure
+`containers` is time-driven: each build runs the cheap container listing (no
+per-container stats) on the blocking pool and re-arms a 5 s refresh, only while
+the topic is held. A terminal UI subscribes to it only when attached to a
+remote service, and then draws the System tab's Sandbox section from it instead
+of from its own container ticker; its stop, restart and logs keys are refused
+until container control is served remotely. Every System-tab section declares
+whether a remote TUI draws it from a topic (`Section::system_locality`); the
+ones that still read the seat's own machine are labelled `seat`.
+
+`pipeline.rows` and `shares.items` are **event-driven; neither has a timer**. Their bodies are pure
 functions of database rows, so the only thing that makes one stale is a write.
 Writers inside the daemon poke the topic directly (`dispatches.put`,
 `dispatches.set_status`, session binding, the retry and reaper passes). Writers
@@ -899,6 +925,7 @@ Topics are rebuilt because something poked them, never on a clock:
 - `worktrees` rebuilds after `worktrees.create` through the daemon and on
   subscribe. A change made by another process directly in the state database is
   not observed until the next such trigger or resubscribe.
+- **Time-driven topics** (`weather`, `metrics`, `usage`, `calendar:<yyyy-mm>`, `containers`, `pipeline`, `shares`, `panel:<id>:review`: the registry's `time_driven`
 - **Time-driven topics** (`weather`, `metrics`, `usage`, `calendar:<yyyy-mm>`, `pipeline`, `shares`, `plugins`, `panel:<id>:review`: the registry's `time_driven`
   flag) change with time or with writes outside the daemon's event feed, so they have no feed
   trigger. After each build the builder may name a refresh delay
