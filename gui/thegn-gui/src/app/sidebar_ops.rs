@@ -13,6 +13,7 @@
 //! and they say whether they consumed the event.
 
 use thegn_term::input::Key;
+use thegn_ui_core::prefs::{MAX_KEY_LEN, MAX_KEYS};
 
 use super::dialog::{Dialog, Focus as DialogFocus, PickValue, Purpose, Step, branch_problem};
 use super::menu::{Menu, MenuAction, MenuItem, MenuStep};
@@ -189,6 +190,30 @@ impl App {
         self.urgent = true;
     }
 
+    /// Pin or unpin a worktree for this seat: saved with the client's
+    /// settings, never sent to the daemon.
+    fn toggle_seat_pin(&mut self, path: String, on: bool, fx: &mut Vec<Effect>) {
+        let pins = &mut self.surfaces.prefs.pinned_worktrees;
+        if !on {
+            pins.retain(|p| *p != path);
+        } else if !pins.contains(&path) {
+            // What the settings file would refuse to load is not added.
+            if path.len() > MAX_KEY_LEN {
+                return self.say("that worktree's path is too long to pin".into());
+            }
+            if pins.len() >= MAX_KEYS {
+                return self.say(format!("cannot pin more than {MAX_KEYS} worktrees"));
+            }
+            pins.push(path.clone());
+        }
+        fx.push(Effect::PersistConfig {
+            cfg: Box::new(self.surfaces.prefs.clone()),
+            edited: None,
+        });
+        self.rebuild_rows();
+        self.say(SidebarCmd::Pin { path, on }.done_label());
+    }
+
     // ---- targets -----------------------------------------------------------------
 
     fn selected_index(&self) -> Option<usize> {
@@ -203,11 +228,13 @@ impl App {
         }?;
         let w = self.worktrees.iter().find(|w| w.path == path)?;
         let d = self.sb.detail.as_ref().and_then(|d| d.get(&path));
+        let pinned = d.is_some_and(|d| d.pinned)
+            || self.surfaces.prefs.pinned_worktrees.contains(&path);
         Some(Target {
             branch: w.branch.clone(),
             repo_root: w.repo_root.clone(),
             folder: d.and_then(|d| d.folder.clone()),
-            pinned: d.is_some_and(|d| d.pinned),
+            pinned,
             dirty: d.map_or(0, |d| d.dirty),
             path,
         })
@@ -368,22 +395,19 @@ impl App {
                     None => self.say("select a worktree, folder or project to rename".into()),
                 }
             }
-            UiAction::TogglePin => {
-                if !v1 {
-                    return self.refuse("Pinning", "sidebar.pin");
-                }
-                match self.target_worktree() {
-                    Some(t) => self.send_op(
-                        SidebarCmd::Pin {
-                            path: t.path,
-                            on: !t.pinned,
-                        },
-                        false,
-                        fx,
-                    ),
-                    None => self.say("select a worktree to pin".into()),
-                }
-            }
+            UiAction::TogglePin => match self.target_worktree() {
+                // The demo's fake daemon keeps its seeded pins in its own detail.
+                Some(t) if self.demo => self.send_op(
+                    SidebarCmd::Pin {
+                        path: t.path,
+                        on: !t.pinned,
+                    },
+                    false,
+                    fx,
+                ),
+                Some(t) => self.toggle_seat_pin(t.path, !t.pinned, fx),
+                None => self.say("select a worktree to pin".into()),
+            },
             UiAction::SidebarFilter => self.start_filter(),
             UiAction::SidebarMenu => self.open_menu_at_selection(fx),
             UiAction::CopyWorktreePath => match self.target_worktree() {
@@ -1133,8 +1157,7 @@ impl App {
                 ui(
                     if badges.pinned { "Unpin" } else { "Pin to top" },
                     UiAction::TogglePin,
-                )
-                .unless(v1, "needs sidebar.pin"),
+                ),
                 ui("Move up", UiAction::MoveItemUp)
                     .unless(v1, "needs sidebar.reorder")
                     .gap(),

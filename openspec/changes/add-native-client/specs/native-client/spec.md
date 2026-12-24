@@ -247,6 +247,35 @@ method SHALL be delivered as committed text.
 - **THEN** the client sends one paste message and the daemon wraps the text in
   the bracketed-paste markers
 
+### Requirement: Held keys autorepeat except on confirmations
+
+The graphical client SHALL deliver a held key's autorepeats like any other
+press, so terminal panes and text fields receive every one. An autorepeat MUST
+NOT answer a question that a single press answers: the pairing question, a
+dialog's button, toggle or choice, a Connections access control, a pull request
+link, or the replacement confirmation.
+An autorepeat of Escape MUST NOT cancel a dialog, the pairing question, a pending
+access-control confirmation or the replacement confirmation.
+The question SHALL stay open, unchanged, until a fresh press answers it.
+
+#### Scenario: A key held over a terminal pane
+
+- **WHEN** the user holds Backspace while a terminal pane is focused
+- **THEN** the press and each autorepeat send input to the attached program
+
+#### Scenario: Enter held on a Connections access control
+
+- **WHEN** the user holds Enter on an access control
+- **THEN** the first press shows the confirmation and its autorepeats neither
+  apply nor withdraw it
+- **AND** a second, separate press of Enter applies it once
+
+#### Scenario: Escape held over a question
+
+- **WHEN** an autorepeat of Escape reaches a pending confirmation
+- **THEN** the confirmation stays open
+- **AND** a fresh press of Escape cancels it
+
 ### Requirement: The graphical client supports editor input modes
 
 The graphical client SHALL support Normal, Vim normal, Vim insert and Emacs
@@ -329,8 +358,9 @@ scope and a daemon of a different version as ordinary states. On reconnect it
 MUST resynchronize panes from a fresh snapshot and views from fresh topic
 snapshots. It MUST refuse a non-loopback plaintext origin and say why.
 The shared client MUST replay only sequenced typed input whose original age is
-within the input TTL, using the same sequence so the daemon applies it at most
-once. Paste and resize messages MUST remain transient across reconnects.
+within the input TTL measured by a clock that advances while the machine is
+suspended, using the same sequence so the daemon applies it at most once. Paste
+and resize messages MUST remain transient across reconnects.
 Expired typed input MUST be reported as discarded, and input whose application
 cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
 may be retried only when the daemon advertises `idempotency.v1`, using one key
@@ -358,6 +388,13 @@ for that logical operation; unkeyed mutations MUST NOT be retried.
 
 - **WHEN** typed input is older than the TTL before the connection returns
 - **THEN** the client discards it and tells the user that typed input was lost
+
+#### Scenario: Input expires while the client is suspended
+
+- **WHEN** the client resumes after typed input has been queued or sent without
+  acknowledgement for longer than the input TTL
+- **THEN** the client discards that input instead of replaying it and reports
+  that typed input was lost
 
 #### Scenario: Paste and resize cross a reconnect
 

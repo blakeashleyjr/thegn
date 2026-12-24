@@ -166,6 +166,7 @@ mod loop_policy;
 mod lsp;
 mod lsp_admission;
 mod machine0_bridge;
+mod maintenance_status;
 mod managed_ssh_rotation;
 mod managed_tool;
 mod mascot;
@@ -245,7 +246,7 @@ mod pr_authorship;
 mod pr_driver;
 mod pr_head_outcome;
 mod pr_view;
-mod predict;
+use thegn_ui_core::predict;
 mod preview;
 mod preview_fetch;
 mod preview_forward;
@@ -841,7 +842,7 @@ pub enum Command {
         full: bool,
         /// A doctor sub-verb (e.g. `bundle`). With none, print the report.
         #[command(subcommand)]
-        action: Option<DoctorAction>,
+        action: Option<cmd::doctor::Action>,
     },
     /// Inspect or tidy the state database and its recovery copies.
     Db {
@@ -1067,18 +1068,6 @@ pub enum Command {
         /// Command to run (empty ⇒ a login shell).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
-    },
-}
-
-/// Sub-verbs of `thegn doctor`. `bundle` lives here (not under a top-level
-/// `thegn debug`, which is the BugStalker debugger namespace).
-#[derive(Subcommand, Clone)]
-pub enum DoctorAction {
-    /// Write a redacted debug support bundle (doctor JSON, redacted config,
-    /// bounded log tails, crash reports) as one tar.gz, printing a manifest.
-    Bundle {
-        #[command(flatten)]
-        args: cmd::bundle::BundleArgs,
     },
 }
 
@@ -1331,6 +1320,12 @@ fn user_error_message(error: &anyhow::Error) -> String {
         return message;
     }
     if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
+        return refusal.to_string();
+    }
+    if let Some(refusal) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<PublicRefusal>())
+    {
         return refusal.to_string();
     }
     if crate::cmd::session::is_public_request_error(error) {
@@ -1738,10 +1733,19 @@ fn install_credential_audit_sink() {
         tracing::warn!(%error, "could not start credential audit writer");
     }
 }
-
 #[cfg(test)]
 mod user_error_tests {
     use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
+
+    #[test]
+    fn wt_rm_tty_refusal_reaches_the_user() {
+        let error = crate::cmd::wt::require_rm_confirmation_tty(false, "remove worktree /w?")
+            .expect_err("wt rm without --yes must refuse without a TTY");
+
+        let message = user_error_message(&error);
+        assert!(message.contains("pass --yes to confirm"));
+        assert_ne!(message, GENERIC_USER_ERROR);
+    }
 
     #[test]
     fn command_error_hides_internal_error_details() {
@@ -2287,6 +2291,55 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         return systemd_secret_exec::run(std::env::args_os().skip(2));
     }
     run::mark_process_start();
+    // Preflight both the active profile state and the saved default state
+    // before selector errors, completion, diagnostics, or background workers
+    // can write. The actual refusal waits until read-free help is dispatched.
+    let mut protected_roots = vec![thegn_core::util::xdg_state_home()];
+    if let Some(root) = std::env::var_os("THEGN_DEFAULT_STATE_HOME") {
+        protected_roots.push(std::path::PathBuf::from(root));
+    }
+    let mut profile_hint = std::env::var("THEGN_PROFILE").unwrap_or_default();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg.as_os_str() == std::ffi::OsStr::new("--") {
+            break;
+        } else if arg.as_os_str() == std::ffi::OsStr::new("--profile") {
+            if let Some(value) = args.next().and_then(|value| value.into_string().ok()) {
+                profile_hint = value;
+            }
+        } else if let Some(value) = arg.to_str().and_then(|text| text.strip_prefix("--profile=")) {
+            profile_hint = value.to_owned();
+        }
+    }
+    let profile_hint = thegn_core::profile::normalize_name(&profile_hint);
+    let profile_base = thegn_core::util::thegn_dir();
+    let profile_base = if std::env::var_os("THEGN_DEFAULT_STATE_HOME").is_some() {
+        profile_base
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(profile_base)
+    } else {
+        profile_base
+    };
+    if let Some(profile_root) = thegn_core::profile::profile_root(
+        &profile_base,
+        &profile_hint,
+    ) {
+        protected_roots.push(profile_root.join("state"));
+    }
+    let protected = thegn_core::instance::check_state_roots(
+        protected_roots.iter().map(std::path::PathBuf::as_path),
+        thegn_core::instance::RELEASE_STAMPED,
+    );
+    let mut protected_refusal = protected.err();
+    if protected_refusal.is_some() {
+        error_policy.record = false;
+        thegn_core::diagnostics::configure_crash(
+            false,
+            thegn_core::diagnostics::DEFAULT_CRASH_RETENTION,
+        );
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
         let args = std::env::args().skip(2).collect::<Vec<_>>();
@@ -2314,6 +2367,12 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // worktree add` leak `core.worktree` into the shared main `.git/config`.
     thegn_core::util::scrub_git_env();
 
+    if let Some(message) = protected_refusal.as_ref()
+        && std::env::var_os("COMPLETE").is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        return Err(anyhow::anyhow!(message.clone()));
+    }
+
     // Serve a shell `<TAB>` and exit, if that is what this process is. One
     // `env::var_os` otherwise. Position is load-bearing in both directions:
     // AFTER `scrub_git_env` because it reroots the profile via `set_var` and env
@@ -2323,14 +2382,6 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // `report_migration` (a `<TAB>` must never create or migrate state).
     // See `crate::complete`.
     crate::complete::maybe_complete();
-
-    // Install the panic hook unconditionally and as early as possible —
-    // independent of THEGN_LOG and of any tracing subscriber. It restores the
-    // terminal first (via a host-registered callback, set once the compositor
-    // owns the screen), writes a best-effort crash report, and prints a notice.
-    // See `thegn_core::log_trace::install_panic_hook`.
-    thegn_core::log_trace::install_panic_hook();
-    thegn_core::db::set_background_worker_hook(background_qos);
 
     // Parse through the grouped-help wrapper (cli_help) so top-level --help
     // renders commands under semantic headings; behavior is otherwise
@@ -2346,6 +2397,33 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         .unwrap_or_else(|e| e.exit());
     let mut cli =
         <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let selected_profile = cli
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .or_else(|| std::env::var("THEGN_PROFILE").ok())
+        .unwrap_or_default();
+    let profile_name = thegn_core::profile::normalize_name(&selected_profile);
+    if let Some(profile_root) = thegn_core::profile::profile_root(
+        &thegn_core::util::thegn_dir(),
+        &profile_name,
+    )
+        && let Err(message) = thegn_core::instance::check_state_root(
+            &profile_root.join("state"),
+            thegn_core::instance::RELEASE_STAMPED,
+        )
+    {
+        protected_refusal.get_or_insert(message);
+    }
+    if protected_refusal.is_some() {
+        error_policy.record = false;
+        thegn_core::diagnostics::configure_crash(
+            false,
+            thegn_core::diagnostics::DEFAULT_CRASH_RETENTION,
+        );
+    }
     if let Some(lvl) = cli.log_level.as_deref() {
         cli.overrides.push(format!("log.level={lvl}"));
     }
@@ -2357,6 +2435,14 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     {
         return command_intent::dispatch_static(intent, cli.config.as_deref());
     }
+    if let Some(message) = protected_refusal {
+        return Err(public_refusal(message));
+    }
+    // Install diagnostics only after inherited and selected-profile roots have
+    // passed the marked-root gate. The crash hook writes beneath state.
+    thegn_core::log_trace::install_panic_hook();
+    thegn_core::db::set_background_worker_hook(background_qos);
+    cmd::secret_audit::install_persistence_sink();
 
     // One-time superzej → thegn state migration (renames the old state/config/
     // app-home roots). MUST run before profile::reroot (profile roots live
@@ -2406,20 +2492,17 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
             cli.config.clone(),
         )
     });
-    let selected_profile = cli
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|profile| !profile.is_empty())
-        .map(str::to_owned)
-        .or_else(|| std::env::var("THEGN_PROFILE").ok())
-        .unwrap_or_default();
-    let profile_name = thegn_core::profile::normalize_name(&selected_profile);
     let read_only_state_command = match startup_mcp_config.as_ref() {
         Some(cfg) => command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name),
         None => command_intent::classify(cli.command.as_ref()),
     } == command_intent::CommandIntent::StateReadOnly;
     *error_policy = startup_error_policy(is_stdio_bridge, read_only_state_command);
+    if protected_refusal.is_some() {
+        error_policy.record = false;
+    }
+    // Establish ownership of the un-rerooted instance roots before the brand
+    // migration can rename or create anything in an ambient state directory.
+    check_instance_coherence(true)?;
     if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
@@ -2438,6 +2521,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
+    check_instance_coherence(read_only_state_command)?;
     // The credential-audit writer is the first thread the host starts. It opens the DB, so it
     // must follow every single-threaded env mutation (git scrub, completion reroot, seal-key
     // scrub, profile reroot) and the brand migration. Moving it earlier reintroduces
@@ -2450,6 +2534,10 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
             None => None,
         };
         cmd::instance::refuse_schema_mismatch(observed, thegn_core::db::SCHEMA_VERSION)?;
+    }
+
+    if !read_only_state_command {
+        cmd::creds::install_credential_audit_sink();
     }
 
     // Test-only: a deliberate panic to exercise the crash-report writer end to
@@ -2628,6 +2716,272 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     result
 }
 
+fn check_instance_coherence(
+    read_only: bool,
+) -> anyhow::Result<thegn_core::instance::InstanceMarker> {
+    let home = thegn_core::util::home();
+    let binary = std::env::current_exe()?;
+    let selected_env = match std::env::var_os("THEGN_INSTANCE") {
+        Some(value) => Some(value.into_string().map_err(|_| {
+            instance_refusal("THEGN_INSTANCE is not valid UTF-8; set it to stable or dev".into())
+        })?),
+        None => None,
+    };
+    let selected = thegn_core::instance::selected_instance(
+        None,
+        selected_env.as_deref(),
+        &binary,
+        &home,
+    )
+    .map_err(instance_refusal)?;
+    let state = thegn_core::util::xdg_state_home();
+    let config = thegn_core::util::thegn_config_dir();
+    let app_home = thegn_core::util::thegn_dir();
+    let roots = [state.as_path(), config.as_path(), app_home.as_path()];
+    let mut defaults = match selected {
+        thegn_core::instance::InstanceKind::Stable => [
+            thegn_core::util::xdg_state_home_for(
+                thegn_core::sandbox_backend::host_os(),
+                &|_| None,
+            ),
+            thegn_core::util::thegn_config_dir_for(
+                thegn_core::sandbox_backend::host_os(),
+                &|_| None,
+            ),
+            home.join(".thegn"),
+        ],
+        thegn_core::instance::InstanceKind::Dev => [
+            home.join(thegn_core::instance::layout_path("dev_state").ok_or_else(|| {
+                anyhow::anyhow!("missing dev_state in instance-layout.txt")
+            })?),
+            home.join(thegn_core::instance::layout_path("dev_config").ok_or_else(|| {
+                anyhow::anyhow!("missing dev_config in instance-layout.txt")
+            })?),
+            home.join(thegn_core::instance::layout_path("dev_home").ok_or_else(|| {
+                anyhow::anyhow!("missing dev_home in instance-layout.txt")
+            })?),
+        ],
+    };
+    let profile = thegn_core::profile::active();
+    if !profile.is_default() {
+        let profile_root = profile.root.clone();
+        defaults = [
+            profile_root.join("state"),
+            defaults[1].clone(),
+            profile_root.clone(),
+        ];
+        defaults[1] = config.clone();
+    }
+    let marker_paths = [
+        state.join("thegn/instance"),
+        config.join("instance"),
+        app_home.join("instance"),
+    ];
+    let mut marker_text: [Option<String>; 3] = [None, None, None];
+    let mut marker_io_error = [false; 3];
+    for (index, path) in marker_paths.iter().enumerate() {
+        marker_text[index] = match read_instance_marker(path) {
+            Ok(value) => value,
+            Err(_) => {
+                marker_io_error[index] = true;
+                Some(String::new())
+            }
+        };
+    }
+    if marker_io_error.iter().any(|failed| *failed) {
+        let summary = ["state", "config", "THEGN_DIR"]
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let state = if marker_io_error[index] {
+                    "unreadable"
+                } else if marker_text[index].is_some() {
+                    "present"
+                } else {
+                    "missing"
+                };
+                format!("{label} root {} marker {state}", roots[index].display())
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(instance_refusal(format!(
+            "instance roots disagree for selected {}: {summary}; repair marker permissions and retry with matching roots",
+            selected.as_str()
+        )));
+    }
+    let marker = thegn_core::instance::check_root_markers(
+        selected,
+        roots,
+        [&defaults[0], &defaults[1], &defaults[2]],
+        [
+            marker_text[0].as_deref(),
+            marker_text[1].as_deref(),
+            marker_text[2].as_deref(),
+        ],
+        socket_instance_for_state(std::env::var_os("THEGN_CONTROL_SOCKET"), &state, selected)
+            .as_deref(),
+    )
+    .map_err(instance_refusal)?;
+    let rendered = if marker.root_id.starts_with("legacy-") {
+        thegn_core::instance::InstanceMarker {
+            kind: selected,
+            root_id: thegn_core::instance::root_id(
+                selected,
+                [&defaults[0], &defaults[1], &defaults[2]],
+            ),
+        }
+        .render()
+    } else {
+        marker.render()
+    };
+    for path in marker_paths {
+        if read_only {
+            continue;
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid instance marker path"))?;
+        std::fs::create_dir_all(parent)?;
+        match read_instance_marker(&path) {
+            Ok(Some(current)) => {
+                let expected = thegn_core::instance::InstanceMarker::parse(&rendered)
+                    .map_err(instance_refusal)?;
+                if !matches!(
+                    thegn_core::instance::InstanceMarker::parse(&current),
+                    Ok(value) if value == expected
+                ) {
+                    return Err(instance_refusal(format!(
+                        "instance roots disagree: root {} has marker {}; expected {}. Fix the instance selection or restore matching roots",
+                        path.display(),
+                        current.trim(),
+                        rendered.trim()
+                    )));
+                }
+            }
+            Ok(None) => {
+                publish_instance_marker(&path, rendered.as_bytes())?;
+            }
+            Err(_) => {
+                return Err(instance_refusal(format!(
+                    "cannot safely read instance marker {}; verify it is a small regular file with owner access",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(marker)
+}
+
+pub(crate) fn instance_coherence_status() -> String {
+    match check_instance_coherence(true) {
+        Ok(marker) => format!("{} ({})", marker.kind.as_str(), marker.root_id),
+        Err(error) => format!("refused: {}", user_error_message(&error)),
+    }
+}
+
+fn instance_refusal(message: String) -> anyhow::Error {
+    anyhow::Error::new(cmd::Retryable(anyhow::Error::new(PublicRefusal(message))))
+}
+
+fn socket_instance_for_state(
+    socket: Option<std::ffi::OsString>,
+    state: &std::path::Path,
+    selected: thegn_core::instance::InstanceKind,
+) -> Option<String> {
+    let socket = socket?;
+    if socket.is_empty() {
+        return None;
+    }
+    let Ok(socket_text) = socket.into_string() else {
+        return Some("unknown (non-UTF-8 socket path)".to_owned());
+    };
+    let socket_path = std::path::Path::new(&socket_text);
+    let endpoint = thegn_core::config_daemon::state_endpoint_key(state);
+    let known = socket_path == state.join("run/daemon.sock")
+        || socket_text.contains(&endpoint);
+    if !known {
+        return Some("unknown (unverifiable socket path)".to_owned());
+    }
+    Some(selected.as_str().to_owned())
+}
+
+fn publish_instance_marker(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    static TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid instance marker path"))?;
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".instance-{}-{}-tmp",
+        std::process::id(),
+        TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    match std::fs::hard_link(&temp, path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error.into());
+        }
+    }
+    let _ = std::fs::remove_file(temp);
+    let observed = read_instance_marker(path)
+        .map_err(|_| {
+            instance_refusal(format!(
+                "cannot safely read instance marker {}",
+                path.display()
+            ))
+        })?
+        .ok_or_else(|| instance_refusal(format!("instance marker {} disappeared during publication", path.display())))?;
+    let expected = std::str::from_utf8(contents)
+        .map_err(|_| anyhow::anyhow!("instance marker contents are not UTF-8"))?;
+    if !matches!(
+        (thegn_core::instance::InstanceMarker::parse(&observed), thegn_core::instance::InstanceMarker::parse(expected)),
+        (Ok(observed), Ok(expected)) if observed == expected
+    ) {
+        return Err(instance_refusal(format!(
+            "instance roots disagree: root {} has a marker that does not match the selected instance; restore matching roots or set THEGN_INSTANCE to the owning instance",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_instance_marker(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_file() || metadata.len() > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "instance marker is not a bounded regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(257).read_to_end(&mut bytes)?;
+    if bytes.len() > 256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "instance marker exceeds its size limit",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "marker is not UTF-8"))
+}
+
 #[cfg(test)]
 mod startup_order_tests {
     #[test]
@@ -2714,9 +3068,12 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     use thegn_core::channel::Feature;
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
-        Command::Lead { .. } => ("lead", Feature::Lead),
         Command::Worker { .. } => ("worker", Feature::CloudWorkers),
         Command::Placement { .. } => ("placement", Feature::Placement),
+        // `thegn lead` is not channel-gated here: `login` is gated on the
+        // effective config (`thegn_core::channel::lead_enabled` via the clamp)
+        // and the kill switch (`pause`/`resume`/`status`) must work on every
+        // channel.
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
         // TCP/unix control API) are stable. Iroh commands keep their Remote
         // intent tag; relay mode has an additional dev-only channel check.
@@ -3033,22 +3390,24 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             "release channel neutralised configured experimental features");
     }
     let cfg = cfg;
-    // Best-effort `[[presets]]` warnings (duplicate names, unknown template
-    // refs) and `[[pipeline.stages]]` warnings (a stage no `next` reaches is
-    // usually a renamed edge) — soft, never blocking. THE-4024: they are
-    // static facts about the config, so a CLI verb does not repeat them on
-    // every invocation: `thegn config doctor` (alias of `config validate`)
-    // lists each with its file until fixed, and `THEGN_LOG=debug` logs them
-    // here. Hard errors surface in `config validate`.
-    for w in thegn_core::config_presets::preset_warnings(&cfg)
+    // Soft `[[presets]]` and `[[pipeline.stages]]` warnings never reach stderr
+    // from an ordinary verb (that corrupts `--json` consumers on every call).
+    // `config doctor` (alias of `config validate`) lists each with its file;
+    // config loading emits one summary, with individual details at debug level.
+    let soft_warnings: Vec<String> = thegn_core::config_presets::preset_warnings(&cfg)
         .into_iter()
         .chain(thegn_core::config_pipeline::pipeline_warnings(&cfg))
-    {
-        tracing::debug!(
-            target: "thegn::config",
-            warning = %w,
-            "config warning (`thegn config doctor` lists it)"
-        );
+        .collect();
+    if !soft_warnings.is_empty() {
+        tracing::warn!(count = soft_warnings.len(),
+            "config has soft warnings; run `thegn config validate` for the full list");
+        for warning in &soft_warnings {
+            tracing::debug!(
+                target: "thegn::config",
+                warning = %warning,
+                "config warning (`thegn config doctor` lists it)"
+            );
+        }
     }
     crate::forge_handle::install(&cfg);
     crate::provider_factory::install_managed_key_scope(cfg.credentials.ssh.managed_key_scope);
@@ -3179,19 +3538,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Api { action } => cmd::api::run(&cfg, action),
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
-        Command::Keys { action } => {
-            let repo_root = repo_context.as_deref().and_then(thegn_core::repo::toplevel);
-            let root = repo_root.as_deref();
-            let slug = root.and_then(|path| {
-                let db = thegn_core::db::Db::open_read_only_current()
-                    .ok()
-                    .flatten()?;
-                thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
-                    .ok()
-                    .flatten()
-            });
-            cmd::keys::run_with_context(&cfg, &action, root, slug.as_deref())
-        }
+        Command::Keys { action } => cmd::keys::run_cli(&cfg, &action, repo_context.as_deref()),
         Command::Db { action } => cmd::db::run(action),
         Command::Doctor {
             json,
@@ -3200,33 +3547,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             fix_terminal,
             full,
             action,
-        } => {
-            if (fix || fix_terminal) && action.is_some() {
-                anyhow::bail!("doctor fix options cannot be combined with a subcommand");
-            }
-            if fix && fix_terminal {
-                anyhow::bail!("--fix and --fix-terminal cannot be combined");
-            }
-            if fix_terminal && json {
-                anyhow::bail!("--fix-terminal cannot be combined with --json");
-            }
-            match action {
-                Some(DoctorAction::Bundle { args }) => {
-                    cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
-                }
-                None => cmd::doctor::run(
-                    &cfg,
-                    json,
-                    strict,
-                    fix,
-                    fix_terminal,
-                    full,
-                    config_path,
-                    repo_context,
-                    &cli.overrides,
-                ),
-            }
-        }
+        } => cmd::doctor::run_cli(
+            &cfg,
+            json,
+            strict,
+            fix,
+            fix_terminal,
+            full,
+            action,
+            config_path,
+            repo_context,
+            &cli.overrides,
+        ),
         // Dispatched before run_subcommand (it falls through to the TUI);
         // unreachable here, kept for match exhaustiveness.
         Command::Setup => Ok(()),
@@ -3275,12 +3607,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Views { action } => cmd::views::run(&cfg, action),
         Command::Attach { session } => cmd::attach::run(&cfg, session),
         Command::Pair { action } => cmd::pair::run(&cfg, action),
-        Command::Daemon { socket, action } => match action {
-            // `thegn daemon stop` (and any future daemon verb) drives the
-            // control socket; bare `thegn daemon [--socket]` runs the daemon.
-            Some(action) => cmd::daemon::run(&cfg, action),
-            None => daemon::run_blocking(&cfg, socket),
-        },
+        Command::Daemon { socket, action } => cmd::daemon::run_or_serve(&cfg, socket, action),
         Command::Bridge => {
             // The resident agent: framed protocol over stdio until EOF. stdout is
             // the protocol channel — nothing else may write to it.
@@ -3418,9 +3745,56 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod stable_refusal_tests {
-    #[cfg(feature = "iroh")]
     use super::command_channel_refusal;
     use super::stable_refusal_message;
+
+    fn parse(argv: &[String]) -> super::Cli {
+        use clap::Parser;
+        super::Cli::try_parse_from(argv).expect("lead arguments parse")
+    }
+
+    #[test]
+    fn stable_preview_lead_login_pane_is_not_refused() {
+        use thegn_core::channel::{Channel, lead_enabled};
+
+        let argv = crate::lead::setup::pane_argv_for("/bin/thegn", false, &Default::default(), &["lead", "login"]);
+        let cli = parse(&argv);
+        let command = cli.command.as_ref().expect("lead command");
+        assert!(command_channel_refusal(command, Channel::Stable).is_none());
+
+        let mut cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig {
+                preview: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(lead_enabled(&cfg, Channel::Stable));
+        let _dropped = cfg.clamp_to_channel(Channel::Stable);
+        assert!(cfg.lead.is_some());
+    }
+
+    #[test]
+    fn lead_kill_switch_is_never_channel_refused() {
+        use thegn_core::channel::Channel;
+
+        for verb in [
+            &["lead", "pause"][..],
+            &["lead", "pause", "--keep-sessions"],
+            &["lead", "resume"],
+            &["lead", "status"],
+            &["lead", "status", "--json"],
+        ] {
+            let mut argv = vec!["thegn".to_string()];
+            argv.extend(verb.iter().map(|s| (*s).to_string()));
+            let cli = parse(&argv);
+            let command = cli.command.as_ref().expect("lead command");
+            for channel in [Channel::Stable, Channel::Dev] {
+                assert!(command_channel_refusal(command, channel).is_none());
+            }
+            assert!(super::experimental_command(command).is_none());
+        }
+    }
 
     #[test]
     fn direct_iroh_refusal_names_the_stable_alternative() {

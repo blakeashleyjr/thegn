@@ -23,11 +23,14 @@
 //!   topics (`sessions`, `worktrees`, `panel:<worktree>`, `status`) folded into a
 //!   [`ViewCache`], with automatic resubscribe on reconnect and on a missed
 //!   delta. [`Client::view`] reads one topic once.
+//! - [`api`] builds typed requests for the other routes; [`Client::send`]
+//!   sends one, and [`Client::call_cap`] calls any routed capability untyped.
 //!
 //! No threads and no background tasks: everything runs inside the caller's
 //! `next()` future, so the native transport only needs a tokio runtime to be
 //! current when it is polled.
 
+pub mod api;
 mod backoff;
 mod client;
 mod dto;
@@ -55,7 +58,7 @@ pub use transport::{
 pub use views::{ViewEvent, ViewStream};
 
 pub use thegn_proto::attach_stream::{StreamError, StreamPhase};
-pub use thegn_proto::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION};
+pub use thegn_proto::control_wire::{EventFrame, FeedFilter, Hello, HelloLimits, PROTO_VERSION};
 pub use thegn_proto::view::{self as view_model, TopicId, ViewCache, ViewData, ViewReply};
 
 /// The platform's default transport for `endpoint`.
