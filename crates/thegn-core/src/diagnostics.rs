@@ -231,7 +231,7 @@ pub fn crash_retention() -> usize {
 /// Assemble and write a crash report for the current panic. Called by the panic
 /// hook. Captures a backtrace regardless of `RUST_BACKTRACE`, the ring tail, and
 /// the installation identity. Never panics; returns the report path or `None`.
-pub fn report_panic(panic_line: &str) -> Option<PathBuf> {
+pub fn report_panic(panic_line: &str, contained: bool) -> Option<PathBuf> {
     if !crash_enabled() {
         return None;
     }
@@ -247,6 +247,7 @@ pub fn report_panic(panic_line: &str) -> Option<PathBuf> {
         panic_line: panic_line.to_string(),
         backtrace: std::backtrace::Backtrace::force_capture().to_string(),
         ring_tail: ring_snapshot(),
+        contained,
     };
     write_crash_report(&report, crash_retention())
 }
@@ -263,6 +264,8 @@ pub struct CrashReport {
     pub panic_line: String,
     pub backtrace: String,
     pub ring_tail: Vec<String>,
+    /// The panic was caught by `log_trace::contain_panic` and the process carried on.
+    pub contained: bool,
 }
 
 impl CrashReport {
@@ -286,6 +289,9 @@ impl CrashReport {
         writeln!(s, "run:       {}", self.run_id).expect("writing to String cannot fail");
         let thread = crate::log_redact::redact_text_line(&self.thread);
         writeln!(s, "thread:    {thread}").expect("writing to String cannot fail");
+        if self.contained {
+            s.push_str("contained: true\n");
+        }
         s.push('\n');
         let panic_line = crate::log_redact::redact_text(&self.panic_line);
         s.push_str(&panic_line);
@@ -618,7 +624,16 @@ mod tests {
                 "2026-01-01T00:00:00  WARN  thegn::x  something odd".into(),
                 "2026-01-01T00:00:01  ERROR thegn::y  it broke".into(),
             ],
+            contained: false,
         }
+    }
+
+    #[test]
+    fn render_tags_contained_reports() {
+        let mut r = sample_report();
+        assert!(!r.render().contains("contained: true"));
+        r.contained = true;
+        assert!(r.render().contains("contained: true\n"));
     }
 
     #[test]

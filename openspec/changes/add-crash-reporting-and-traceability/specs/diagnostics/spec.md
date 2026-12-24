@@ -15,7 +15,9 @@ to restore the terminal. After restoring, the hook SHALL print a concise,
 sanitized crash notice naming the crash-report path to the original
 (pre-redirect) stderr, falling back to stderr when no host notice writer is
 registered. Worker-thread panics skip terminal restore and interactive terminal
-output but still report.
+output but still report. Panics contained by an explicit UI-thread recovery
+boundary (`log_trace::contain_panic`) also skip restore and the notice, but
+are still reported and tagged as contained.
 
 #### Scenario: Mid-frame panic leaves a usable terminal
 
@@ -31,6 +33,13 @@ output but still report.
   teardown subsequently runs, or vice versa
 - **THEN** the restore sequence executes at most once and the second caller
   is a no-op
+
+#### Scenario: Contained UI-thread panic leaves the session intact
+
+- **WHEN** a UI-thread panic is caught by a recovery boundary that keeps running
+- **THEN** the terminal is not restored, no crash notice is printed, the report
+  is tagged `contained: true`, and a later uncontained panic still restores
+  the terminal
 
 #### Scenario: Worker-thread panic does not touch the screen
 
