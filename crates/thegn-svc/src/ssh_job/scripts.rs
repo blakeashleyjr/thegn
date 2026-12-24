@@ -218,10 +218,14 @@ exit 0
     )
 }
 
-/// Stop the job's process group: TERM, ten seconds of grace, then KILL. The
-/// detached process group also has its own session id, which lets us recognize
-/// surviving children after the original leader exits. Exit 0: group is gone;
-/// 3: it survived KILL; 4: identity or liveness could not be established.
+/// Stop the job's process group: TERM, ten seconds of grace, then KILL.
+/// The job leader is started as a session leader, so its process group id
+/// equals its pid. That lets us recognize surviving children after the leader
+/// exits. Where `ps` reports session ids (Linux), a member must also match the
+/// session; BSD/macOS `ps` has no `sid` keyword, so there the match is on the
+/// group alone. Without a session id, identity relies on the process group and
+/// has a pid-reuse window. Exit 0: group is gone; 3: it survived KILL; 4:
+/// identity or liveness could not be established.
 /// Arguments: project, job id.
 pub fn kill() -> String {
     format!(
@@ -247,11 +251,12 @@ case $pid in
         ;;
 esac
 [ "$pid" -gt 1 ] || exit 4
+if [ -n "$(ps -o sid= -p $$ 2>/dev/null)" ]; then cols=pgid=,sid=; has_sid=1; else cols=pgid=; has_sid=0; fi
 members() {{
-    ps_output=$(ps -eo pid=,pgid=,sid= 2>/dev/null) || return 1
-    printf '%s\n' "$ps_output" | awk -v id="$pid" '$2 == id && $3 == id {{ print $1 }}'
+    ps_output=$(ps -eo "pid=,$cols" 2>/dev/null) || return 1
+    printf '%s\n' "$ps_output" | awk -v id="$pid" -v s="$has_sid" '$2 == id && (s == 0 || $3 == id) {{ print $1 }}'
 }}
-current=$(ps -o pgid=,sid= -p "$pid" 2>/dev/null | awk 'NF {{ print $1 " " $2 }}')
+current=$(ps -o "$cols" -p "$pid" 2>/dev/null | awk -v s="$has_sid" 'NF {{ print $1 " " (s == 1 ? $2 : $1) }}')
 if [ -n "$current" ]; then
     current_pgid=${{current%% *}}
     current_sid=${{current#* }}

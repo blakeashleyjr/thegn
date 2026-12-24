@@ -1092,6 +1092,9 @@ untracked Git repositories while preserving timestamps for unchanged tracked
 files. Thegn SHALL release an admitted queue slot only after the recipe exits or
 the remote process group is confirmed stopped. SSH recipes inherit the builder's
 login environment and home, and SSH jobs do not reattach after thegn restarts.
+When the builder's `ps` reports session IDs, stop confirmation SHALL match both
+the process group and session; when session IDs are unavailable, it SHALL match
+the process group alone.
 
 #### Scenario: A named SSH host conflicts with inline settings
 
