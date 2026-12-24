@@ -2063,18 +2063,21 @@ impl Db {
         // so a short CLI never leaves a second SQLite connection open at exit.
         // (A full init also prunes inline; the overlap on the first open after
         // a migration is an idempotent no-op.)
-        static PRUNE_ONCE: std::sync::Once = std::sync::Once::new();
+        // Every handle reports the process's count: a command's own handle is
+        // rarely the first, since loading the configuration opens one before.
+        static PRUNED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         if db.schema_mismatch.is_none() {
-            let mut pruned_notifications = 0;
-            PRUNE_ONCE.call_once(|| {
-                pruned_notifications = db.startup_prune();
+            let pruned_notifications = *PRUNED.get_or_init(|| {
+                let pruned = db.startup_pruned_notifications + db.startup_prune();
                 if SEMANTIC_SWEEP_PATH.set(path.clone()).is_err() {
                     tracing::debug!("semantic sweep database path was already recorded");
                 }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 maybe_start_semantic_sweep();
+                pruned
             });
-            db.startup_pruned_notifications += pruned_notifications;
+            db.startup_pruned_notifications =
+                db.startup_pruned_notifications.max(pruned_notifications);
         }
         Ok(db)
     }
@@ -3705,7 +3708,7 @@ impl Db {
         }
     }
 
-    /// Expired read notifications deleted by this handle's startup prune.
+    /// Expired read notifications deleted by this process's startup prune.
     pub fn startup_pruned_notifications(&self) -> usize {
         self.startup_pruned_notifications
     }
