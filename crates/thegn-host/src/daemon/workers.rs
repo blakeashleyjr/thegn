@@ -15,9 +15,9 @@
 //! calling Lead does not own. Ownership is in-memory, like a Lead-opened
 //! session's: after a daemon restart a Lead owns nothing (fail closed).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Value, json};
 use thegn_core::control::Verb;
@@ -31,6 +31,7 @@ use thegn_core::worker_api::{
     validate_id,
 };
 use thegn_svc::control::{ControlError, ControlResult, LeadCaller};
+use thegn_svc::worker::driver::{DriverConfig, reattach_all};
 use thegn_svc::worker::{WorkerLedger, WorkerOpError, WorkerRuntime};
 
 use super::service::DaemonService;
@@ -39,6 +40,8 @@ use super::service::DaemonService;
 #[derive(Default)]
 pub(crate) struct WorkerRegistry {
     runtimes: RwLock<BTreeMap<String, WorkerRuntime>>,
+    /// Envs whose startup recovery pass has not finished.
+    recovering: RwLock<BTreeSet<String>>,
     /// The ledger reads use (every runtime's ledger is the same database).
     reads: RwLock<Option<WorkerLedger>>,
     /// Worker id → the pairing label of the Lead that spawned it.
@@ -49,7 +52,8 @@ pub(crate) struct WorkerRegistry {
 }
 
 impl WorkerRegistry {
-    /// Register `env`'s runtime (startup, after its recovery pass).
+    /// Register `env`'s runtime at startup; its recovery pass may still be
+    /// running, see [`begin_recovery`](Self::begin_recovery).
     pub(crate) fn insert(&self, env: impl Into<String>, runtime: WorkerRuntime) {
         if let Ok(mut reads) = self.reads.write()
             && reads.is_none()
@@ -63,6 +67,47 @@ impl WorkerRegistry {
 
     fn runtime(&self, env: &str) -> Option<WorkerRuntime> {
         self.runtimes.read().ok()?.get(env).cloned()
+    }
+
+    /// Refuse verbs that act on `env`'s workers until
+    /// [`end_recovery`](Self::end_recovery).
+    pub(crate) fn begin_recovery(&self, env: &str) {
+        if let Ok(mut recovering) = self.recovering.write() {
+            recovering.insert(env.to_string());
+        }
+    }
+
+    pub(crate) fn end_recovery(&self, env: &str) {
+        if let Ok(mut recovering) = self.recovering.write() {
+            recovering.remove(env);
+        }
+    }
+
+    /// Whether any env's startup recovery pass is still running.
+    pub(crate) fn any_recovering(&self) -> bool {
+        self.recovering.read().is_ok_and(|envs| !envs.is_empty())
+    }
+
+    /// The distinct, sorted envs among `envs` still recovering.
+    fn recovering_among<'a>(&self, envs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let Ok(recovering) = self.recovering.read() else {
+            return Vec::new();
+        };
+        envs.into_iter()
+            .filter(|env| recovering.contains(*env))
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn refuse_while_recovering(&self, env: &str) -> ControlResult<()> {
+        if self.recovering.read().is_ok_and(|envs| envs.contains(env)) {
+            return Err(ControlError::Unavailable(format!(
+                "env {env} is still recovering its cloud workers after daemon start; retry shortly"
+            )));
+        }
+        Ok(())
     }
 
     fn reads(&self) -> Option<WorkerLedger> {
@@ -80,6 +125,32 @@ impl WorkerRegistry {
             .lock()
             .is_ok_and(|owners| owners.get(id).is_some_and(|owner| owner == label))
     }
+}
+
+/// Run `env`'s startup recovery pass off the boot path (THE-4112): a slow
+/// provider must not keep the daemon from serving. The drivers it starts stay
+/// detached.
+pub(crate) async fn recover_env(
+    svc: Arc<DaemonService>,
+    env: String,
+    runtime: WorkerRuntime,
+    config: DriverConfig,
+) {
+    if let Err(error) = reattach_all(&runtime, config).await {
+        tracing::warn!(target: "thegn::worker", environment = %env, %error, "worker recovery pass failed");
+    }
+    svc.workers.end_recovery(&env);
+}
+
+/// Mark a read reply whose ledger state may predate the startup recovery pass:
+/// `recovering` names the envs still recovering, and is absent otherwise.
+fn with_recovering(mut reply: Value, envs: Vec<String>) -> Value {
+    if !envs.is_empty()
+        && let Some(object) = reply.as_object_mut()
+    {
+        object.insert("recovering".into(), json!(envs));
+    }
+    reply
 }
 
 fn decode<T: serde::de::DeserializeOwned>(req: Value) -> ControlResult<T> {
@@ -142,7 +213,11 @@ impl DaemonService {
             Verb::WorkersStatus => {
                 let req: WorkerIdRequest = decode(req)?;
                 let row = self.worker_row(&req.id).await?;
-                encode(json!({ "worker": self.worker_view(&row).await? }))
+                let reply = encode(json!({ "worker": self.worker_view(&row).await? }))?;
+                Ok(with_recovering(
+                    reply,
+                    self.workers.recovering_among([row.env.as_str()]),
+                ))
             }
             Verb::WorkersTranscript => self.workers_transcript(decode(req)?).await,
             Verb::WorkersSend => {
@@ -269,6 +344,7 @@ impl DaemonService {
                 row.env
             ))
         })?;
+        self.workers.refuse_while_recovering(&row.env)?;
         Ok((row, runtime))
     }
 
@@ -295,6 +371,7 @@ impl DaemonService {
                  this channel)"
             ))
         })?;
+        self.workers.refuse_while_recovering(&env)?;
         let worktree = req.worktree.clone();
         if let Some(caller) = &caller {
             self.refuse_while_paused().await?;
@@ -423,7 +500,16 @@ impl DaemonService {
         for row in list_rows(rows, &req) {
             workers.push(self.worker_view(&row).await?);
         }
-        encode(WorkerListReply { workers })
+        let recovering = self.workers.recovering_among(
+            workers
+                .iter()
+                .map(|worker| worker.env.as_str())
+                .chain(req.env.as_deref()),
+        );
+        Ok(with_recovering(
+            encode(WorkerListReply { workers })?,
+            recovering,
+        ))
     }
 
     async fn workers_transcript(&self, req: WorkerTranscriptRequest) -> ControlResult<Value> {
@@ -436,11 +522,13 @@ impl DaemonService {
             .await
             .map_err(ledger_error)?;
         let next_after_seq = events.last().map_or(req.after_seq.max(0), |e| e.seq);
-        encode(WorkerTranscriptReply {
+        let recovering = self.workers.recovering_among([row.env.as_str()]);
+        let reply = encode(WorkerTranscriptReply {
             id: row.id,
             events: events.iter().map(WorkerEventView::from_row).collect(),
             next_after_seq,
-        })
+        })?;
+        Ok(with_recovering(reply, recovering))
     }
 
     async fn workers_collect(&self, id: &str, caller: Option<&LeadCaller>) -> ControlResult<Value> {

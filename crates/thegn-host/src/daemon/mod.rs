@@ -144,7 +144,7 @@ fn scope_key_for(state_dir: &std::path::Path) -> String {
 
 /// The unix-only `GET /daemon/scope` route: the daemon's state scope plus the
 /// release channel it runs on (so a dev CLI can spot a stable daemon that
-/// strips dev-only config at load).
+/// strips dev-only config at load) and the address of its Lead listener.
 fn scope_router(scope: String, channel: &str) -> axum::Router {
     let channel = channel.to_owned();
     axum::Router::new().route(
@@ -152,7 +152,16 @@ fn scope_router(scope: String, channel: &str) -> axum::Router {
         axum::routing::get(move || {
             let scope = scope.clone();
             let channel = channel.clone();
-            async move { axum::Json(serde_json::json!({ "scope": scope, "channel": channel })) }
+            async move {
+                // `lead_listener`: where THIS daemon's Lead listener is bound
+                // (null when it serves none), so a client can tell it from a
+                // stale published address that another service now answers.
+                axum::Json(serde_json::json!({
+                    "scope": scope,
+                    "channel": channel,
+                    "lead_listener": lead_caps::listener::bound_addr().map(|a| a.to_string()),
+                }))
+            }
         }),
     )
 }
@@ -1513,6 +1522,17 @@ impl IrohListen {
 }
 
 #[cfg(feature = "iroh")]
+impl From<thegn_core::config_daemon::ServeIrohListen> for IrohListen {
+    fn from(listen: thegn_core::config_daemon::ServeIrohListen) -> Self {
+        match listen {
+            thegn_core::config_daemon::ServeIrohListen::Off => Self::Off,
+            thegn_core::config_daemon::ServeIrohListen::Direct => Self::Direct,
+            thegn_core::config_daemon::ServeIrohListen::Relay => Self::Relay,
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
 fn relay_policy_from_config(
     config: &thegn_core::config_daemon::ServeIrohConfig,
 ) -> Result<thegn_svc::control::iroh::RelayPolicy> {
@@ -1642,26 +1662,12 @@ fn with_browser_bundle(app: axum::Router, bundle: Option<PathBuf>) -> axum::Rout
             app.fallback_service(tower::service_fn(move |request: axum::extract::Request| {
                 let dir = dir.clone();
                 async move {
-                    if request
-                        .headers()
-                        .get(axum::http::header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok())
-                        .is_some_and(|value| value.starts_with("application/grpc"))
-                    {
-                        let (parts, body) = tonic::Status::unimplemented("")
-                            .into_http::<axum::body::Body>()
-                            .into_parts();
-                        Ok::<_, std::convert::Infallible>(axum::response::Response::from_parts(
-                            parts, body,
-                        ))
-                    } else {
-                        use tower::ServiceExt as _;
+                    use tower::ServiceExt as _;
 
-                        tower_http::services::ServeDir::new(dir)
-                            .oneshot(request)
-                            .await
-                            .map(|response| response.map(axum::body::Body::new))
-                    }
+                    tower_http::services::ServeDir::new(dir)
+                        .oneshot(request)
+                        .await
+                        .map(|response| response.map(axum::body::Body::new))
                 }
             }))
         }
@@ -1709,7 +1715,7 @@ pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Re
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
-/// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
+/// listener (HTTP/WS, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
     let rt = daemon_runtime()?;
     let result = rt.block_on(run(cfg, None, Some(opts)));
@@ -1763,6 +1769,8 @@ async fn run(
     // fixing the old pinned-5MB×5 default. The WARN+ in-memory ring is always on
     // (zero I/O until a crash) so a headless daemon panic (`proc=daemon`) leaves
     // a crash report even though its stdio is nulled and `THEGN_LOG` is unset.
+    // `thegn serve` additionally mirrors to stderr when stderr is not a TTY
+    // (container logs).
     thegn_core::diagnostics::set_ring_capacity(cfg.diagnostics.ring_size);
     thegn_core::diagnostics::configure_crash(
         cfg.diagnostics.crash_reports,
@@ -1772,7 +1780,21 @@ async fn run(
     {
         let mut log = cfg.log.clone();
         log.file = cfg.log.file || std::env::var_os("THEGN_LOG").is_some();
-        thegn_core::log_trace::install(thegn_core::log_trace::Role::Daemon, &log);
+        let role = if serve.is_some() {
+            // Serve logs WARN+ unless `[log] level`, `THEGN_LOG_LEVEL` or
+            // `THEGN_LOG` says otherwise; plain daemon keeps `cfg.log` as is.
+            log = thegn_core::log_trace::serve_log_config(
+                &log,
+                thegn_core::config::LogConfig::level_configured(
+                    crate::config_source::path(),
+                    &crate::config_source::overrides(),
+                ),
+            );
+            thegn_core::log_trace::Role::Serve
+        } else {
+            thegn_core::log_trace::Role::Daemon
+        };
+        thegn_core::log_trace::install(role, &log);
     }
     let serve_transport = serve
         .as_ref()
@@ -2006,6 +2028,10 @@ async fn run(
         if let Err(error) = db.resolve_orphan_attention(|_| false) {
             tracing::warn!(target: "thegn::daemon", %error, "attention backlog sweep failed");
         }
+        // Same empty map: stamp the dispatch runs a previous daemon hosted, so
+        // the stage executor's start-up reconcile below does not read their
+        // dead workers as live (THE-4042).
+        pipeline_reaper::reconcile_epochs(&db, &daemon_id, &[]);
     }
 
     let (events, _) = broadcast::channel::<Arc<EventFrame>>(1024);
@@ -2053,9 +2079,11 @@ async fn run(
     svc.views
         .bind(Arc::new(views::ServiceBuilder(Arc::downgrade(&svc))));
 
-    // Restore cloud worker drivers from the durable ledger before the daemon
-    // begins accepting normal control traffic. Provider construction is gated
-    // by the resolved channel in provider_factory.
+    // Register cloud worker runtimes; only local work happens here. `body` runs
+    // each recovery pass in the background, since it waits on the provider's
+    // network API. Provider construction is gated by the resolved channel in
+    // provider_factory.
+    let mut pending_recovery = Vec::new();
     for (environment, env_config) in &cfg.env {
         if env_config.placement != thegn_core::config::PlacementMode::AgentOnly {
             continue;
@@ -2092,16 +2120,10 @@ async fn run(
             &cfg.workers,
             env_config.provider.max_active,
         ));
-        if let Err(error) = thegn_svc::worker::driver::reattach_all(
-            &runtime,
-            thegn_svc::worker::driver::DriverConfig::default(),
-        )
-        .await
-        {
-            tracing::warn!(target: "thegn::worker", environment, %error, "worker recovery pass failed");
-        }
         // THE-2878: the `workers.*` verbs act through this runtime.
-        svc.workers.insert(environment.clone(), runtime);
+        svc.workers.begin_recovery(environment);
+        svc.workers.insert(environment.clone(), runtime.clone());
+        pending_recovery.push((environment.clone(), runtime));
     }
 
     // The socket is bound: from here on every exit, including a startup error
@@ -2114,6 +2136,14 @@ async fn run(
         {
             let db = db.lock().expect("daemon db lock");
             db.put_daemon(&daemon_row)?;
+        }
+        for (env, runtime) in pending_recovery {
+            tokio::spawn(workers::recover_env(
+                svc.clone(),
+                env,
+                runtime,
+                Default::default(),
+            ));
         }
         // The resource ceiling has to be published *in this process*: the daemon is
         // spawned detached from `current_exe`, so `main.rs`/`run.rs` publishing it
@@ -2152,12 +2182,7 @@ async fn run(
         if let Some(window) = idle_exit_window(cfg.daemon.idle_exit_secs, serve.is_some()) {
             tokio::spawn(idle_exit_loop(svc.clone(), shutdown.clone(), window));
         }
-        tokio::spawn(server_maintenance(
-            cfg.clone(),
-            svc.clone(),
-            shutdown.clone(),
-            queue_workers::WorkerCtx::of(&svc),
-        ));
+        tokio::spawn(server_maintenance(svc.clone(), shutdown.clone()));
         if serve.is_some() {
             tokio::spawn(server_calendar_reminders(cfg.clone(), shutdown.clone()));
         }
@@ -2200,6 +2225,9 @@ async fn run(
         // `[daemon] headless_producers` is on AND a rule or queue needs one. A
         // server also drives an enabled PR queue (THE-3713): it has no UI to.
         crate::daemon::producers::install(svc.clone(), Arc::new(cfg.clone()), serve.is_some());
+        // The schedulers above read `view_config::current`; start the watcher so
+        // a file edit reaches them with no subscriber (THE-4109).
+        view_config::follow_schedulers(&svc);
         // Answered approvals fire their effects through this handle (b155).
         approval_effects::install(&svc);
         // Lead tool surface (THE-2172): hand the event sender to the opt-in Notice
@@ -2225,30 +2253,13 @@ async fn run(
             device_token_idle_secs: device_token_secs(cfg).0,
             device_token_max_secs: device_token_secs(cfg).1,
         };
-        let local_grpc = thegn_svc::control::grpc::GrpcControl {
-            api: svc.clone(),
-            store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-            shutdown: shutdown.clone(),
-            local_admin: cfg.serve.local_admin,
-            daemon_euid: thegn_svc::ipc::effective_uid(),
-            lead_listener: false,
-            lead_token_ttl_secs: lead_token_ttl_secs(cfg),
-            server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
-        };
-        let app = thegn_svc::control::http::router(state)
-            .merge(scope_router(
-                scope_key(),
-                crate::channel_state::current().as_str(),
-            ))
-            .merge(
-                tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(
-                    local_grpc,
-                ))
-                .into_axum_router(),
-            );
+        let app = thegn_svc::control::http::router(state).merge(scope_router(
+            scope_key(),
+            crate::channel_state::current().as_str(),
+        ));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
-        // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE + gRPC,
+        // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE,
         // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
         // is plaintext: direct mode is loopback-only; declared TLS termination and
         // tunnel modes also keep the backend loopback and advertise their actual
@@ -2310,20 +2321,7 @@ async fn run(
             };
             #[cfg(feature = "iroh")]
             let direct_state = tcp_state.clone();
-            let grpc = thegn_svc::control::grpc::GrpcControl {
-                api: svc.clone(),
-                store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-                shutdown: shutdown.clone(),
-                local_admin: false,
-                daemon_euid: None,
-                lead_listener: false,
-                lead_token_ttl_secs: lead_token_ttl_secs(cfg),
-                server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
-            };
-            let tcp_app = thegn_svc::control::http::router(tcp_state).merge(
-                tonic::service::Routes::new(thegn_svc::control::grpc::ControlServer::new(grpc))
-                    .into_axum_router(),
-            );
+            let tcp_app = thegn_svc::control::http::router(tcp_state);
             let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
             let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
@@ -2461,13 +2459,12 @@ async fn run(
 
             let advertised = transport.advertised_origin(actual.port());
             thegn_core::outln!(
-                "thegn control backend listening on {actual} (HTTP/WS + gRPC; scoped tokens required)"
+                "thegn control backend listening on {actual} (HTTP/WS; scoped tokens required)"
             );
             thegn_core::outln!(
-                "remote transport: {} · advertised {advertised} · WebSocket {} · gRPC {}",
+                "remote transport: {} · advertised {advertised} · WebSocket {}",
                 transport.exposure.as_str(),
                 transport.websocket_scheme(),
-                transport.grpc_scheme(),
             );
             if transport.exposure == thegn_core::config::ServeExposure::UnsafePlaintext {
                 thegn_core::outln!(
@@ -2756,7 +2753,7 @@ fn startup_registry_block_after_sweep(
     legacy_scope: Option<&str>,
     pid_alive: impl Fn(i64) -> bool,
 ) -> anyhow::Result<Option<&'static str>> {
-    purge_expired_scope_rows(store, scope, legacy_scope)?;
+    purge_expired_scope_rows(store, scope, legacy_scope, &pid_alive)?;
     let registry = scoped_registry_rows(store, scope, legacy_scope)?;
     if registry.legacy_truncated {
         for stale in boot_sweep_targets(&registry.rows, scope, legacy_scope, &pid_alive) {
@@ -2780,6 +2777,7 @@ fn purge_expired_scope_rows(
     store: &dyn ControlStore,
     scope: &str,
     legacy_scope: Option<&str>,
+    pid_alive: &dyn Fn(i64) -> bool,
 ) -> anyhow::Result<()> {
     let cutoff = now_ms().saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
     for candidate_scope in [Some(scope), legacy_scope.filter(|legacy| *legacy != scope)]
@@ -2788,7 +2786,7 @@ fn purge_expired_scope_rows(
     {
         let expired =
             store.expired_daemons_in_scope(candidate_scope, cutoff, MAX_SCOPE_REGISTRY_ROWS)?;
-        for row in expired {
+        for row in expired.into_iter().filter(|row| !pid_alive(row.pid)) {
             store.clear_daemon_leases(&row.daemon_id)?;
             store.del_daemon(&row.daemon_id)?;
         }
@@ -2830,12 +2828,14 @@ fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
 /// is no launch to trigger it, so the daemon collects landed worktrees whose
 /// grace period is up. It skips the tick that fires at startup, which a UI
 /// launching alongside covers with its own launch sweep.
+///
+/// Cadences need a restart; everything a pass reads follows a config reload
+/// (THE-4109): each pass reads `view_config::current`.
 async fn server_maintenance(
-    cfg: Config,
     svc: Arc<DaemonService>,
     shutdown: tokio_util::sync::CancellationToken,
-    queue_workers: queue_workers::WorkerCtx,
 ) {
+    let cfg = view_config::current(&svc);
     let mut tick = tokio::time::interval(cfg.lifecycle.reaper_interval());
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut startup_tick = true;
@@ -2851,8 +2851,9 @@ async fn server_maintenance(
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
-                let pass_cfg = cfg.clone();
-                let sweep = (!std::mem::take(&mut startup_tick)).then(|| queue_workers.clone());
+                let pass_cfg = view_config::current(&svc);
+                let sweep = (!std::mem::take(&mut startup_tick))
+                    .then(|| queue_workers::WorkerCtx::of(&svc));
                 let pass = tokio::task::spawn_blocking(move || {
                     crate::vps_reaper::tick(&pass_cfg);
                     crate::fly_reaper::tick(&pass_cfg);
@@ -2869,6 +2870,7 @@ async fn server_maintenance(
                 svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = disk_tick.tick() => {
+                let cfg = view_config::current(&svc);
                 crate::measure::disk::spawn_scan(
                     cfg.disk.clone(),
                     thegn_core::disk_reclaim::Policy {
@@ -2883,6 +2885,7 @@ async fn server_maintenance(
                 svc.views.poke(&thegn_core::view::TopicId::Status);
             }
             _ = loc_tick.tick() => {
+                let cfg = view_config::current(&svc);
                 crate::measure::loc::spawn_scan(
                     cfg.loc.clone(),
                     None,
@@ -3124,7 +3127,10 @@ async fn idle_exit_loop(
         let busy = opened_since_sample
             || daemon_busy(
                 svc.sessions.lock().await.len(),
-                schedule_or_producer_armed() || svc.shares.holds_daemon(),
+                schedule_or_producer_armed()
+                    || svc.shares.holds_daemon()
+                    // Startup worker recovery is work: exiting would abandon it.
+                    || svc.workers.any_recovering(),
             );
         if busy {
             idle_since = None;
@@ -3155,7 +3161,8 @@ async fn close_admission_if_idle(svc: &DaemonService, seen_opens: u64) -> bool {
     let still_idle = sessions.is_empty()
         && svc.session_opens.load(std::sync::atomic::Ordering::Acquire) == seen_opens
         && !schedule_or_producer_armed()
-        && !svc.shares.holds_daemon();
+        && !svc.shares.holds_daemon()
+        && !svc.workers.any_recovering();
     if still_idle {
         svc.accepting
             .store(false, std::sync::atomic::Ordering::Release);
@@ -3280,6 +3287,132 @@ mod tests {
         assert!(db.producer_leases().expect("producer leases").is_empty());
     }
 
+    /// THE-4112, through the production entry point: a provider whose
+    /// inventory takes 10 s must not delay the daemon's first answer, must not
+    /// let a 1 s idle-exit window abandon the recovery, and the recorded
+    /// worker is still reattached once the inventory answers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_worker_inventory_does_not_block_startup_or_idle_exit_and_still_reattaches() {
+        use std::time::Duration;
+        use thegn_core::config::{DaemonConfig, EnvConfig, EnvProviderConfig, PlacementMode};
+        use thegn_core::worker::{BillingClass, WorkerSpec};
+        use thegn_svc::control::client::{ControlAddr, ControlClient};
+        use thegn_svc::worker::fake::FakeWorkerProvider;
+        use thegn_svc::worker::{WorkerLedger, WorkerProvider, WorkerRuntime};
+
+        const PROVIDER: &str = "fake-worker-slow-inventory";
+        let _state = crate::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("daemon.sock");
+        let fake = FakeWorkerProvider::new();
+        let provider: std::sync::Arc<dyn WorkerProvider> = std::sync::Arc::new(fake.clone());
+        let _injected = crate::provider_factory::inject_worker_provider(PROVIDER, provider.clone());
+
+        // The previous daemon recorded a worker; its runtime (and drivers) die
+        // with this thread's runtime, as they would with the process.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("seed runtime");
+            runtime.block_on(async {
+                let ledger = WorkerLedger::new(Db::open().expect("worker ledger"));
+                let worker = WorkerRuntime::new_scoped(ledger, provider, "cloud", "default");
+                let spec = WorkerSpec {
+                    env: "cloud".into(),
+                    prompt: "go".into(),
+                    model: None,
+                    effort: None,
+                    budget_usd: None,
+                    max_turns: None,
+                    timeout_secs: None,
+                    bundle_ref: None,
+                    output_branch: None,
+                    billing: BillingClass::Included,
+                };
+                worker
+                    .spawn("cloud", spec, "wt/slow", "abc", "worker:slow")
+                    .await
+                    .expect("record a worker");
+            });
+        })
+        .join()
+        .expect("seed thread");
+        let polls_before = fake.status_calls();
+        fake.set_inventory_delay(Duration::from_secs(10));
+
+        let config = thegn_core::config::Config {
+            env: std::collections::BTreeMap::from([(
+                "cloud".to_string(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: PROVIDER.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )]),
+            daemon: DaemonConfig {
+                idle_exit_secs: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let daemon = std::thread::spawn({
+            let socket = socket.clone();
+            move || super::run_blocking(&config, Some(socket))
+        });
+
+        // A real control probe answers well inside the 3 s a spawning client
+        // waits, long before the 10 s inventory returns.
+        let client = ControlClient::new(ControlAddr::Unix(socket));
+        while client.health().await.is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the daemon must answer a probe while the provider inventory is slow"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            fake.status_calls(),
+            polls_before,
+            "no worker is driven before the inventory answers"
+        );
+
+        // Recovery outlasts the 1 s idle window (the idle loop would have
+        // exited by now): the daemon must stay up for it.
+        tokio::time::sleep(Duration::from_secs(5).saturating_sub(started.elapsed())).await;
+        assert!(!daemon.is_finished(), "idle exit abandoned the recovery");
+        assert!(client.health().await.is_ok());
+
+        // The recorded worker is reattached once the inventory answers.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while fake.status_calls() == polls_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the recorded worker was never reattached"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Normal idle exit resumes once the recovery pass is over.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !daemon.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the idle daemon never exited after recovery"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        daemon
+            .join()
+            .expect("daemon thread")
+            .expect("the daemon exits cleanly");
+    }
+
     #[test]
     fn browser_bundle_selection_prefers_config_and_honours_off() {
         let packaged = tempfile::tempdir().unwrap();
@@ -3320,7 +3453,7 @@ mod tests {
 
         let bundle = tempfile::tempdir().unwrap();
         std::fs::write(bundle.path().join("index.html"), "browser bundle").unwrap();
-        let app = axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
+        let app = axum::Router::new();
         let app = super::with_browser_bundle(app, Some(bundle.path().to_path_buf()));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
@@ -3336,7 +3469,6 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"browser bundle");
 
         let unknown = app
-            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/v1/not-a-route")
@@ -3351,25 +3483,84 @@ mod tests {
             .unwrap();
         let error: thegn_svc::control::ErrorBody = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(error.code, thegn_svc::control::ControlErrorCode::NotFound);
+    }
 
-        let grpc = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/unimplemented")
-                    .header("content-type", "application/grpc")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(grpc.status(), StatusCode::OK);
-        assert!(
-            grpc.headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.starts_with("application/grpc"))
-        );
+    /// Retirement regression for THE-3967: the control service no longer
+    /// answers `POST /thegn.control.v1.Control/Me` as gRPC. Over both the Unix
+    /// and TCP listeners, with and without the browser-bundle fallback, the
+    /// request gets an ordinary HTTP error, never a gRPC success or status.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_grpc_service_is_refused_on_unix_and_tcp_listeners() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const REQUEST: &[u8] = b"POST /thegn.control.v1.Control/Me HTTP/1.1\r\n\
+            Host: localhost\r\n\
+            Content-Type: application/grpc\r\n\
+            TE: trailers\r\n\
+            Content-Length: 5\r\n\
+            Connection: close\r\n\r\n\0\0\0\0\0";
+
+        fn assert_plain_http_refusal(label: &str, raw: &[u8]) {
+            let text = String::from_utf8_lossy(raw).to_ascii_lowercase();
+            let status_line = text.lines().next().unwrap_or_default().to_owned();
+            assert!(
+                status_line.starts_with("http/1.1 4"),
+                "{label}: expected an HTTP 4xx refusal, got {status_line:?}"
+            );
+            assert!(
+                !text.contains("grpc-status"),
+                "{label}: the retired service must not answer a gRPC status"
+            );
+            assert!(
+                !text.contains("content-type: application/grpc"),
+                "{label}: the retired service must not answer a gRPC frame"
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(bundle.join("index.html"), "browser bundle").unwrap();
+
+        for (name, bundle) in [("plain", None), ("browser bundle", Some(bundle))] {
+            let app = super::with_browser_bundle(axum::Router::new(), bundle);
+            let app = thegn_svc::control::http::normalize_assembled_router(app);
+
+            let socket = temp.path().join(format!("{}.sock", name.replace(' ', "-")));
+            let unix = thegn_svc::ipc::IpcListener::Unix(
+                tokio::net::UnixListener::bind(&socket).unwrap(),
+            );
+            let unix_app = app.clone();
+            let unix_server = tokio::spawn(async move {
+                axum::serve(
+                    unix,
+                    unix_app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+                )
+                .await
+                .unwrap();
+            });
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            stream.write_all(REQUEST).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            assert_plain_http_refusal(&format!("unix/{name}"), &raw);
+            unix_server.abort();
+            assert!(unix_server.await.unwrap_err().is_cancelled());
+
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let tcp_server = tokio::spawn(async move {
+                axum::serve(tcp, app).await.unwrap();
+            });
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(REQUEST).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            assert_plain_http_refusal(&format!("tcp/{name}"), &raw);
+            tcp_server.abort();
+            assert!(tcp_server.await.unwrap_err().is_cancelled());
+        }
     }
 
     #[test]
@@ -3507,6 +3698,7 @@ mod tests {
         let off = ServeIrohConfig {
             relay: ServeRelayMode::Off,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         let error = super::relay_policy_from_config(&off).expect_err("off relay is refused");
         assert!(error.to_string().contains("serve.iroh.relay"), "{error}");
@@ -3515,6 +3707,7 @@ mod tests {
         let custom = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: vec!["https://relay.example.test:3340".into()],
+            ..ServeIrohConfig::default()
         };
         let RelayPolicy::Custom(urls) =
             super::relay_policy_from_config(&custom).expect("custom relay maps")
@@ -3527,6 +3720,7 @@ mod tests {
         let credentialed = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: vec!["https://user:secret@relay.example.test".into()],
+            ..ServeIrohConfig::default()
         };
         let error = super::relay_policy_from_config(&credentialed)
             .expect_err("credentials in relay URLs are refused");
@@ -3536,6 +3730,7 @@ mod tests {
         let empty_custom = ServeIrohConfig {
             relay: ServeRelayMode::Custom,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         let error =
             super::relay_policy_from_config(&empty_custom).expect_err("custom relay requires URLs");
@@ -3544,6 +3739,7 @@ mod tests {
         let n0 = ServeIrohConfig {
             relay: ServeRelayMode::N0,
             relay_urls: Vec::new(),
+            ..ServeIrohConfig::default()
         };
         assert_eq!(
             super::relay_policy_from_config(&n0).expect("n0 maps"),
@@ -3553,6 +3749,7 @@ mod tests {
         let n0_with_url = ServeIrohConfig {
             relay: ServeRelayMode::N0,
             relay_urls: vec!["https://relay.example.test".into()],
+            ..ServeIrohConfig::default()
         };
         let error =
             super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");
@@ -3770,10 +3967,22 @@ mod tests {
             None => app,
         };
         if legacy {
-            app.merge(tonic::service::Routes::default().into_axum_router())
+            legacy_grpc_fallback(app)
         } else {
             app
         }
+    }
+
+    /// What a pre-route daemon (built with tonic's gRPC fallback) answers for an
+    /// unknown path: HTTP 200 with an empty, non-JSON body rather than a 404.
+    #[cfg(unix)]
+    fn legacy_grpc_fallback(app: axum::Router) -> axum::Router {
+        app.fallback(|| async {
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/grpc")],
+                "",
+            )
+        })
     }
 
     #[cfg(unix)]
@@ -3936,7 +4145,7 @@ mod tests {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
 
-        // The real Unix app merges the HTTP router with tonic's router. Its
+        // An older Unix app merged the HTTP router with tonic's router. Its
         // fallback returns HTTP 200 with an empty gRPC response for an
         // unknown path, so an older daemon reports a protocol parse error,
         // not an HTTP 404.
@@ -3944,8 +4153,7 @@ mod tests {
         let legacy_listener = thegn_svc::ipc::IpcListener::Unix(
             tokio::net::UnixListener::bind(&legacy_socket).unwrap(),
         );
-        let legacy_app =
-            axum::Router::new().merge(tonic::service::Routes::default().into_axum_router());
+        let legacy_app = legacy_grpc_fallback(axum::Router::new());
         let legacy_server = tokio::spawn(async move {
             axum::serve(
                 legacy_listener,
@@ -4642,7 +4850,7 @@ mod tests {
         )
         .unwrap();
 
-        purge_expired_scope_rows(&db, "v1-scope-a", Some("/state/a")).unwrap();
+        purge_expired_scope_rows(&db, "v1-scope-a", Some("/state/a"), &|_| false).unwrap();
 
         let legacy_rows = db.daemons_in_scope("/state/a").unwrap();
         assert_eq!(legacy_rows.len(), 3);
@@ -4677,13 +4885,27 @@ mod tests {
         }
 
         let block =
-            startup_registry_block_after_sweep(&db, "v1-state-a", Some("/state/a"), |_| true)
+            startup_registry_block_after_sweep(&db, "v1-state-a", Some("/state/a"), |_| false)
                 .unwrap();
 
         assert_eq!(block, None);
         assert!(db.daemons_in_scope("/state/a").unwrap().is_empty());
         assert_eq!(db.leases("expired-0").unwrap().len(), 0);
         assert_eq!(db.leases("expired-1").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn startup_keeps_expired_registry_evidence_for_a_live_daemon() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&DaemonRow {
+            heartbeat_at: 0,
+            ..row("stalled-owner", "v1-state-a", 22)
+        })
+        .unwrap();
+
+        purge_expired_scope_rows(&db, "v1-state-a", None, &|pid| pid == 22).unwrap();
+
+        assert_eq!(db.daemons_in_scope("v1-state-a").unwrap().len(), 1);
     }
 
     #[test]

@@ -17,10 +17,57 @@ const UNREADABLE_BINDING_CONTEXT: &str = concat!(
 pub(crate) fn worker_provider_for(
     name: &str,
 ) -> Option<std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>> {
+    #[cfg(test)]
+    if let Some(injected) = injected_worker_provider(name) {
+        return Some(injected);
+    }
     if !crate::channel_state::allows(thegn_core::channel::Feature::CloudWorkers) {
         return None;
     }
     thegn_svc::worker::provider_for(name, true)
+}
+
+/// Provider names a test routes to its own worker provider, so the production
+/// startup path can run against one (THE-4112).
+#[cfg(test)]
+static INJECTED_WORKER_PROVIDERS: std::sync::Mutex<
+    Vec<(String, std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn injected_worker_provider(
+    name: &str,
+) -> Option<std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>> {
+    let injected = INJECTED_WORKER_PROVIDERS.lock().ok()?;
+    injected
+        .iter()
+        .find(|(injected, _)| injected == name)
+        .map(|(_, provider)| provider.clone())
+}
+
+/// Serve `provider` for the env provider name `name` until the guard drops.
+/// Use a name no other test uses.
+#[cfg(test)]
+pub(crate) fn inject_worker_provider(
+    name: &str,
+    provider: std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>,
+) -> InjectedWorkerProvider {
+    if let Ok(mut injected) = INJECTED_WORKER_PROVIDERS.lock() {
+        injected.push((name.to_string(), provider));
+    }
+    InjectedWorkerProvider(name.to_string())
+}
+
+#[cfg(test)]
+pub(crate) struct InjectedWorkerProvider(String);
+
+#[cfg(test)]
+impl Drop for InjectedWorkerProvider {
+    fn drop(&mut self) {
+        if let Ok(mut injected) = INJECTED_WORKER_PROVIDERS.lock() {
+            injected.retain(|(name, _)| name != &self.0);
+        }
+    }
 }
 
 static MANAGED_KEY_SCOPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);

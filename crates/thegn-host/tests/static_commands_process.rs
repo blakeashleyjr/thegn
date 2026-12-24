@@ -80,7 +80,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 );
                 let surfaces: Vec<_> = Surface::ALL
                     .iter()
-                    .filter(|s| cap.surfaces.contains(**s))
+                    .filter(|s| cap.surfaces().contains(**s))
                     .map(|s| s.as_str())
                     .collect();
                 assert_eq!(
@@ -122,18 +122,17 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 "API coverage JSON must include a non-empty revision"
             );
             assert!(
-                value["schema_version"].is_number(),
-                "API coverage JSON schema_version must be numeric"
+                value["schema_version"].as_u64() == Some(2),
+                "API coverage JSON schema_version must be 2 once the gRPC row is retired"
             );
             let rows = value["surfaces"].as_array().unwrap();
             assert_eq!(
                 rows.len(),
-                5,
-                "API coverage JSON must report all five surfaces"
+                4,
+                "API coverage JSON must report all four surfaces"
             );
             for (row, surface) in rows.iter().zip([
                 Surface::Http,
-                Surface::Grpc,
                 Surface::Cli,
                 Surface::Mcp,
                 Surface::Plugin,
@@ -147,7 +146,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                     row["declared"].as_u64().unwrap(),
                     CATALOG
                         .iter()
-                        .filter(|c| c.surfaces.contains(surface))
+                        .filter(|c| c.surfaces().contains(surface))
                         .count() as u64,
                     "API coverage declared count must match the catalog for its surface"
                 );
@@ -177,7 +176,7 @@ fn check_output(args: &[&str], output: &Output, config: &Path, bin: &str) {
                 text.lines().any(|line| line.contains("implemented")),
                 "API coverage text must include implemented counts"
             );
-            for name in ["http", "grpc", "cli", "mcp", "plugin"] {
+            for name in ["http", "cli", "mcp", "plugin"] {
                 assert!(
                     text.lines()
                         .any(|line| line.split_whitespace().next() == Some(name)),
@@ -1223,6 +1222,39 @@ fn theme_set_writes_the_selected_config_file() {
         default_config.display()
     );
     fixture.close();
+}
+
+#[test]
+fn json_verb_stderr_is_empty_for_a_config_with_soft_warnings() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("soft-warnings.toml");
+    // An orphaned second stage is a soft warning (THE-4045).
+    fs::write(
+        &config,
+        r#"
+[[agents]]
+name = "worker"
+command = "worker --run"
+
+[[pipeline.stages]]
+name = "first"
+agent = "worker"
+prompt = "do {stage}"
+
+[[pipeline.stages]]
+name = "orphan"
+agent = "worker"
+prompt = "do {stage}"
+"#,
+    )
+    .unwrap();
+    let output = fixture.run(&["api", "list", "--json"], Some(&config), false);
+    success(&output);
+    assert!(
+        output.stderr.is_empty(),
+        "soft config warnings must not reach stderr: {}",
+        output.stderr
+    );
 }
 
 #[cfg(unix)]

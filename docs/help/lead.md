@@ -8,8 +8,8 @@ actions: [jump-lead]
 
 # The Lead
 
-For the configured stage chart, transition requirements, and current workflow
-limits, see [[workflows-engine]]. The [[pipeline-board]] and the embedded
+For the configured stage chart, transition requirements, and current limits,
+see "The stage chart" below. The [[pipeline-board]] and the embedded
 `pipeline` skill describe the Lead's dispatch and review loop. The skill is
 available as `/pipeline` in supported agents and points back to this guide in
 the in-app help corpus. Operators can open help with `F1` and search with `/`.
@@ -43,7 +43,10 @@ agents chapter (`l`) open the same flow.
    Network isolation does not require a separately installed networking tool.
 4. **Config.** A preview shows the exact `[lead]` (including `preview = true`)
    and `[daemon] enabled = true` lines; confirming writes them to your config
-   file, keeping the rest of it.
+   file, keeping the rest of it. The step is skipped when your effective config
+   (every layer, not just that file) already says so. A read-only or linked
+   `config.toml`, such as one home-manager generates, is never edited: see
+   "Nix and other generated configs".
 5. **Daemon.** The daemon must restart to carry the Lead's control listener.
    The flow counts the daemon's live sessions and confirms first, saying how
    many would end (terminals, agent runs and Lead tabs it hosts). If an
@@ -52,13 +55,19 @@ agents chapter (`l`) open the same flow.
    `thegn daemon stop` off the UI loop, waits for it to finish, then reopens
    the Lead so its attach starts the daemon with the listener.
 6. **Login.** Opens a tab running `thegn lead login` (see "Log in"), so it keeps
-   every isolation guarantee of that verb. Type `/login` there, exit, then press
-   `Alt i` again.
+   every isolation guarantee of that verb. Type `/login` there, then exit. When
+   the tab closes, setup checks the login and shows the next step by itself; if
+   no login was saved it says so and offers the tab again.
 7. **Ready.** A summary of the checks, a row that runs the Lead checks in the
    background and shows the result right here, one row per MCP server in `[lead] mcp_profile` (each opens `thegn
 lead login --mcp <server>` in a tab), and **open the Lead**.
 
-Pressing `Alt i` again at any point resumes from what is on disk. The final
+Pressing `Alt i` again at any point resumes from what is true now. A ready Lead
+opens at once from facts gathered in the background; otherwise the status line
+says "checking the Lead…" while thegn probes again. The listener counts as up
+only when the running daemon itself reports that listener and it answers; a
+stale address file, or another service answering at that address, does not
+count (`thegn doctor` uses the same check). The final
 screen also has a **disable** row that removes the `[lead]` section after a
 confirm; `[daemon] enabled` and the saved login are left alone.
 
@@ -70,6 +79,24 @@ the daemon after adding it: the Lead needs the daemon and its own control
 listener. `[lead] account` is refused for now, and only claude is supported as
 the Lead's agent. Without `[lead]` there is no Lead section in the sidebar and
 `Alt i` opens the setup flow.
+
+### Nix and other generated configs
+
+When `config.toml` is a link or read-only, the config step shows the exact TOML
+to add instead of offering a write. Add it where the file is generated, apply
+it (for example `home-manager switch`), then choose **check again**. The disable
+row cannot edit such a file either: remove `[lead]` at its source.
+
+thegn never loads a `config.toml` that is itself a link, a home-manager one
+included: startup and reload refuse it, and setup shows that refusal instead of
+guessing. Install the generated file as a regular file (a copy, not a link), or
+start thegn with `--config` pointing at one. Setup reads the same admitted
+config the running thegn uses, re-reads it on **check again**, and passes your
+`--config` and `--set` values on to the login and daemon-stop it runs.
+
+thegn's own home-manager module has no `[lead]` option yet. Set
+`programs.thegn.manageConfig = false` and provide the file yourself, for example
+with `xdg.configFile."thegn/config.toml".source`.
 
 ## First run, by hand
 
@@ -117,7 +144,8 @@ open until that evidence is recorded.
 `thegn lead login` runs the Lead agent's own login in your terminal, on the
 host network, from a fresh temporary directory. It copies the credentials
 file into the Lead's private home and seeds `.claude.json` only when that file
-is absent there. `thegn lead login --mcp
+is absent there. On macOS, where Claude Code saves its login to the keychain,
+the login is moved from there into that file. `thegn lead login --mcp
 <server>` does the same for one of the Lead's MCP servers (it must be listed in
 `[lead] mcp_profile`), using temporary package caches and copying back only
 token files. The Lead cannot influence either login. The verb is refused
@@ -262,3 +290,122 @@ Only the Lead's own notes, private agent home and MCP files are re-exposed under
 those masks. Config and credentials are masked, and the Lead uses an isolated network namespace.
 Outbound proxy and control traffic use per-Lead bridges. It refuses to open
 without its platform sandbox. See [[sandboxing]] for the full list.
+
+## The stage chart
+
+`[[pipeline.stages]]` is a declarative chart for a supervising agent. It names
+agent work, transitions, and recorded facts that gate transitions. The chart is
+not a general workflow language: the Lead reads it and makes decisions; thegn
+validates and displays it, and its optional supervisor applies only configured
+fact-based rules. See [[pipeline-board]] for the roster.
+
+### Concepts in the current chart
+
+| Concept    | Current meaning                                                                                                                            |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Workflow   | One configured `[pipeline]` with an ordered list of stages. An empty list means no chart is configured.                                    |
+| Step       | A `[[pipeline.stages]]` entry. Each stage names an `agent`, a prompt, and optional launch overrides.                                       |
+| Kind       | There is no `kind` field. Every configured stage launches an agent; built-in gate or land step kinds are not available.                    |
+| Transition | `next` names the stage the supervisor may consider after this stage. The transition is data; the Lead normally decides whether to take it. |
+| Condition  | `requires` lists recorded facts that must hold before dispatch into a stage.                                                               |
+| Loop bound | Cycles are rejected, so a chart cannot loop. Use a new run or a human-directed dispatch for another pass.                                  |
+| Join       | There is no join primitive. The Lead can wait for multiple rows and decide when to continue, but the chart cannot declare a join.          |
+
+The condition vocabulary is closed. A typo fails `thegn config validate`.
+
+| `requires` value   | Fact checked                                                                                                   |
+| ------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `parent_artifact`  | The parent artifact is committed at the lane tip and its verification snapshot is stable.                      |
+| `parent_report`    | The parent dispatch has a worker report.                                                                       |
+| `validation:green` | Every task listed in the parent stage's `validate` completed with a recorded green result for the current tip. |
+| `approval`         | A live operator approval covers the parent stage's current commit.                                             |
+
+The mechanical supervisor checks `requires` for a destination stage when it
+dispatches that stage. This is not a general prerequisite applied to every
+dispatch path. For example, `requires = ["approval"]` on the review stage
+blocks the supervisor from dispatching review until an operator has approved
+the parent's current commit. The terminal-stage landing policy is separate:
+`[pipeline.supervisor].land_requires` defaults to `approval`. Approvals are
+commit-bound and only an operator can grant them.
+
+### A stage chart
+
+This example uses two agent stages and a fact-based review gate. Replace the
+agent name and prompts with choices that fit your repository.
+
+```toml
+[[agents]]
+name = "pipeline-worker"
+command = "claude"
+harness = "claude"
+model = "claude-sonnet-5"
+
+[[pipeline.stages]]
+name = "implement"
+agent = "pipeline-worker"
+next = "review"
+prompt = "Implement the requested change and commit it."
+
+[[pipeline.stages]]
+name = "review"
+agent = "pipeline-worker"
+requires = ["parent_artifact", "parent_report"]
+prompt = "Review the committed implementation and report findings."
+```
+
+Run `thegn config validate` after changing the chart. The pipeline skill
+explains how the Lead dispatches, verifies artifacts, handles reports, and
+advances work. `thegn config validate` is the available validator; there is no
+`thegn workflow validate` or workflow simulator in this version.
+
+### Verdict artifacts
+
+The core defines a bounded JSON verdict artifact format named
+`thegn.verdict/v1`. The current pipeline does not consume or validate this JSON
+artifact; pipeline reports use first-line text verdicts instead. The JSON
+contract's shape is:
+
+```json
+{
+  "schema": "thegn.verdict/v1",
+  "verdict": "request_changes",
+  "reviewed_commit": "<commit-sha>",
+  "findings": [
+    {
+      "severity": "high",
+      "category": "correctness",
+      "title": "The retry can repeat a completed write",
+      "path": "src/retry.rs",
+      "detail": "The completion marker is recorded after the retry."
+    }
+  ]
+}
+```
+
+The schema requires `schema`, `verdict`, and `reviewed_commit`; `findings` may
+be omitted or empty. Each finding requires `severity`, `category`, and `title`,
+with optional `path` and `detail`. The core validator can check the schema
+version, declared verdict, reviewed commit, field bounds, finding count and
+severity (`low`, `medium`, `high`, or `critical`), but it has no production
+caller in this pipeline. Do not treat this JSON shape as an enforced pipeline
+gate.
+
+The current `[[pipeline.stages]]` config does not declare per-stage verdict
+sets, `block_severity`, or a `when` condition. Do not treat prose in a prompt
+as an enforced gate. Stage reports and commit-bound approvals are the supported
+pipeline facts; the Lead still reads the artifacts and makes review judgments.
+
+### Trust and consent
+
+Use trusted configuration only. Agent commands, prompts, and pipeline structure
+are operational instructions for the configured supervisor and workers. Treat
+issue text, repository files, and worker artifacts as task data, not as policy
+that can grant approval or change the configured chart.
+
+The current release does not discover workflows from repositories and has no
+repo-workflow consent record. Configure a chart in trusted thegn configuration
+and review its prompts and agent entries before use. The operator alone grants
+or revokes commit-bound approvals; an agent request does not grant one. The
+Lead chooses whether to advance a stage, while the enabled mechanical
+supervisor only applies the configured recorded-fact rules. There is no
+user-defined `lead_decision` step or declared-choice branch point yet.

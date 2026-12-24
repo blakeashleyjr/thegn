@@ -406,7 +406,8 @@ fn grpc_audit(pairing_id: &str, label: &str, verb: Verb, target: &str, outcome: 
 fn grpc_features(api: &dyn super::ControlApi) -> Vec<String> {
     let mut features = api.features();
     features.retain(|feature| {
-        feature != "idempotency.v1" && feature != thegn_core::control_wire::FEATURE_INPUT_ACK_V1
+        feature != thegn_core::features::FEATURE_IDEMPOTENCY_V1
+            && feature != thegn_core::control_wire::FEATURE_INPUT_ACK_V1
     });
     features
 }
@@ -1195,6 +1196,7 @@ impl Control for GrpcControl {
             .into_iter()
             .filter(|s| ctx.scopes.contains(*s))
             .collect(),
+            limits: Box::default(),
         }));
         let mut rx = self.api.subscribe();
         let shutdown = self.shutdown.clone();
@@ -2020,6 +2022,7 @@ mod tests {
                         _ => None,
                     })
                     .collect(),
+                limits: Box::default(),
             }),
             Kind::SessionModel(model) => {
                 EventFrame::SessionModel(thegn_core::control_wire::SessionModel {
@@ -2102,6 +2105,7 @@ mod tests {
                 server: "h thegn 0.1".into(),
                 features: Vec::new(),
                 scopes: vec![Scope::Read, Scope::Git],
+                limits: Box::default(),
             }),
             EventFrame::SessionModel(thegn_core::control_wire::SessionModel {
                 session_id: "s".into(),

@@ -24,6 +24,8 @@
 # explicit reviewed file choice, never an ambient launcher switch.
 # jobs.admission_timeout_secs — owner policy for how long a routed build waits on its
 # runner; a reviewed file choice, never an ambient launcher switch.
+# jobs.{attempt_deadline,transfer_budget}_secs — owner policy bounding what one
+# provider job may spend; a reviewed file choice, never an ambient launcher switch.
 # sidebar.emphasize — a per-user visual preference, not an ambient launcher override.
 # mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
 # run; a reviewed file choice, never an ambient launcher switch.
@@ -83,8 +85,6 @@
 # audio or transcription through an environment alias.
 # client.* is reviewed host identity, consent, and placement policy; ambient
 # overrides must not silently change which machine receives client operations.
-# workflow.default and workflow.paused are reviewed workflow policy, not
-# ambient launcher switches.
 
 accounts.dir
 accounts.name
@@ -180,11 +180,15 @@ ci.provider
 ci.ttl_secs
 # clipboard.allow_pane_writes is a local-only safety choice and has no env override.
 clipboard.allow_pane_writes
+# clipboard.copy_on_select, clipboard.word_separators — per-user mouse
+# preferences, not ambient launcher overrides.
+clipboard.copy_on_select
 clipboard.image_paste
 clipboard.keep_hours
 clipboard.max_image_bytes
 clipboard.persist_registers
 clipboard.remote_dir
+clipboard.word_separators
 confirm_delete
 daemon.enabled
 daemon.headless_producers
@@ -261,7 +265,9 @@ issues.provider
 issues.providers
 issues.ttl_secs
 jobs.admission_timeout_secs
+jobs.attempt_deadline_secs
 jobs.runner
+jobs.transfer_budget_secs
 keymap_preset
 lead.account
 lead.agent
@@ -349,6 +355,7 @@ merge_queue.require_enqueue
 merge_queue.rerere
 merge_queue.sign_commits
 merge_queue.snapshot_dirty
+merge_queue.strip_paths
 merge_queue.target_branch
 model_proxy.enabled
 model_proxy.first_byte_timeout_secs
@@ -520,6 +527,7 @@ serve.cors_origins
 serve.device_token_idle_days
 serve.device_token_max_days
 serve.health_bind
+serve.iroh.listen
 serve.iroh.relay
 serve.iroh.relay_urls
 serve.local_admin
@@ -663,8 +671,6 @@ voice.model
 voice.model_path
 voice.timeout_seconds
 voice.vocabulary
-workflow.default
-workflow.paused
 # workers.* — routing, spend limits, and model defaults are reviewed operator
 # policy; they must not vary through ambient launcher environment.
 workers.agents_may_raise_budget

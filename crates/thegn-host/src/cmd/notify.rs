@@ -43,14 +43,14 @@ pub enum Action {
         /// Notification id (from `notify list`).
         id: i64,
     },
-    /// Mark all notifications as read.
+    /// Mark all notifications as read (pending approval requests stay unread).
     ReadAll,
     /// Delete a notification.
     Dismiss {
         /// Notification id (from `notify list`).
         id: i64,
     },
-    /// Delete all notifications.
+    /// Delete all notifications (pending approval requests are kept).
     DismissAll,
 }
 
@@ -105,8 +105,9 @@ fn run_with(db: &thegn_core::db::Db, action: Action) -> anyhow::Result<()> {
             }
         }
         Action::DismissAll => {
-            // Delete all notifications (no confirmation — non-interactive
-            // context) in ONE statement: a row-by-row loop let concurrently
+            // Delete all notifications except unread pending approval
+            // requests, which only an approval decision retires (no
+            // confirmation — non-interactive context) in ONE statement: a row-by-row loop let concurrently
             // pushed rows survive and left a partial dismissal on error.
             db.delete_all_notifications()?;
         }
@@ -195,6 +196,36 @@ mod tests {
         run_with(&db, Action::DismissAll).unwrap();
         assert!(db.get_all_notifications(10).unwrap().is_empty());
         run_with(&db, Action::DismissAll).unwrap();
+    }
+
+    /// THE-4040: `read-all` and `dismiss-all` leave a pending approval request
+    /// in `approvals.list` and the Lead bar's approval count.
+    #[test]
+    fn read_all_and_dismiss_all_keep_a_pending_approval_listed() {
+        let db = Db::open_memory().unwrap();
+        let source =
+            thegn_core::approval_request::source_ref("linear:THE-1", "land", &"a".repeat(40));
+        db.put_notification("agent_attention", &source, "approve?", "/wt")
+            .unwrap();
+        push(&db, "linear:A-1");
+        let listed = |db: &Db| {
+            crate::daemon::lead_caps::approvals::pending_with_ttl(
+                db,
+                thegn_core::util::now_ms(),
+                0,
+                50,
+                None,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(listed(&db), 1);
+        run_with(&db, Action::ReadAll).unwrap();
+        assert_eq!(listed(&db), 1);
+        run_with(&db, Action::DismissAll).unwrap();
+        assert_eq!(listed(&db), 1);
+        // Only the unrelated row went.
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
     }
 
     #[test]

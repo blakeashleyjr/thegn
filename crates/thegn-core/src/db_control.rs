@@ -748,6 +748,20 @@ impl ControlStore for Db {
         )?;
         Ok(changed > 0)
     }
+
+    fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairings \
+               WHERE bound_peer = ?1 AND kind = 'token' AND revoked_at IS NULL \
+                 AND approved_at IS NOT NULL \
+                 AND (expires_at IS NULL OR expires_at > ?2) \
+                 AND NOT EXISTS (SELECT 1 FROM pairings parent \
+                   WHERE parent.pairing_id = pairings.parent_id \
+                     AND parent.kind = 'code' AND parent.revoked_at IS NOT NULL))",
+            params![peer, now_ms],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
 }
 
 /// Reply bodies one principal may keep for replay, in total.
@@ -1346,6 +1360,31 @@ mod tests {
             Some("peer-a")
         );
         assert!(!db.bind_pairing_peer("missing", "peer-a").unwrap());
+    }
+
+    #[test]
+    fn has_live_bound_peer_ignores_revoked_unapproved_and_expired_rows() {
+        let db = Db::open_memory().unwrap();
+        let mut live = pairing("live", "token", "h1", None);
+        live.bound_peer = Some("peer-live".into());
+        db.put_pairing(&live).unwrap();
+        let mut revoked = pairing("revoked", "token", "h2", None);
+        revoked.bound_peer = Some("peer-revoked".into());
+        db.put_pairing(&revoked).unwrap();
+        db.revoke_pairing("revoked", 2_000).unwrap();
+        let mut unapproved = pairing("unapproved", "token", "h3", None);
+        unapproved.bound_peer = Some("peer-unapproved".into());
+        unapproved.approved_at = None;
+        db.put_pairing(&unapproved).unwrap();
+        let mut expired = pairing("expired", "token", "h4", Some(5_000));
+        expired.bound_peer = Some("peer-expired".into());
+        db.put_pairing(&expired).unwrap();
+
+        assert!(db.has_live_bound_peer("peer-live", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-other", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-revoked", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-unapproved", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-expired", 10_000).unwrap());
     }
 
     #[test]

@@ -3,9 +3,11 @@
 # `serde_json::to_string(..)` + `outln!`/`println!`).
 #
 # The `--json` convention (cmd/mod.rs): exactly one compact JSON document on
-# stdout, shape treated as a stable API, via `emit_json`. Two grandfathered
-# exceptions are documented there (`notify list` NDJSON, `doctor` pretty
-# object); everything else pinned here is drift to route through `emit_json`
+# stdout, shape treated as a stable API, via `emit_json`. Three exceptions are
+# documented there (`notify list` NDJSON, `doctor` pretty object, and `wt prune
+# --json` NDJSON through `emit_json_record`, one whole line per worktree so a
+# run cut short leaves usable output); everything else pinned here is drift to
+# route through `emit_json`
 # (or, where pretty output is the point — `config schema`, `config show` —
 # through a deliberate `emit_json_pretty`).
 #

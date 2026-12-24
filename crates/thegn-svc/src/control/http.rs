@@ -1,5 +1,5 @@
 //! The control API's axum HTTP + WebSocket/SSE surface — a thin adapter over
-//! [`ControlApi`] (the same seam the gRPC surface and the CLI client use).
+//! [`ControlApi`] (the same seam the CLI client uses).
 //!
 //! Auth: every handler resolves the caller's [`AuthCtx`] and checks
 //! [`required_scope`] through one helper (`authed`) *before* touching the
@@ -30,12 +30,14 @@ use thegn_core::control::{
     Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
 };
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, bounded_target, is_audited};
-use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
+use thegn_core::control_wire::{
+    EventFrame, FeedFilter, Hello, HelloLimits, PROTO_VERSION, PairingState,
+};
 use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
 
 use super::auth::{self, AuthCtx};
-use super::stream_guard::{PairingWatch, still_authorised};
+use super::stream_guard::{PairingWatch, ReauthCache, still_authorised};
 use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
     ApplyLayoutRequest, AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest,
@@ -187,6 +189,8 @@ pub(super) struct RequestAuth {
     /// It is only the routed-verb cross-check: the caller stays the local
     /// owner. Never accepted from an external HTTP peer.
     pub(super) owner_capability: Option<String>,
+    /// Set by the Iroh listener; promoted once a request passes credential auth (THE-4101).
+    pub(super) iroh_promotion: Option<super::promotion::IrohPromotion>,
 }
 
 /// Capability admitted by the authenticated push-inbox envelope. It is an
@@ -221,6 +225,7 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
+            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
         })
     }
 }
@@ -294,10 +299,10 @@ pub fn router(state: ControlState) -> Router {
 
 /// Add HTTP rejection normalization around a fully assembled daemon router.
 ///
-/// The host adds Tonic routes and may add a browser bundle after `router`,
-/// which replaces the control router's fallback. Wrapping the assembled
-/// router keeps unknown HTTP paths in the control error envelope while
-/// leaving successful Tonic fallback responses and browser assets intact.
+/// The host may add a browser bundle after `router`, which replaces the
+/// control router's fallback. Wrapping the assembled router keeps unknown
+/// HTTP paths in the control error envelope while leaving browser assets
+/// intact.
 pub fn normalize_assembled_router(router: Router) -> Router {
     router.layer(axum::middleware::from_fn(normalize_http_rejection))
 }
@@ -306,24 +311,7 @@ pub fn normalize_assembled_router(router: Router) -> Router {
 /// handler errors. Axum's extractors and router fallback otherwise return
 /// plain text, which leaves HTTP clients without a machine-readable code.
 async fn normalize_http_rejection(request: Request, next: Next) -> Response {
-    let request_is_grpc = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
     let response = next.run(request).await;
-    let response_is_grpc = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("application/grpc"));
-    if response_is_grpc && !request_is_grpc {
-        return error_json(
-            StatusCode::NOT_FOUND,
-            ControlErrorCode::NotFound,
-            "unknown route",
-        );
-    }
     if response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -356,7 +344,7 @@ async fn normalize_http_rejection(request: Request, next: Next) -> Response {
     error_json(status, code, message)
 }
 
-/// Apply the required TCP Host policy after all HTTP and gRPC routes have been
+/// Apply the required TCP Host policy after all HTTP routes have been
 /// merged. Keeping this as an explicit outer wrapper prevents newly merged
 /// services from escaping the rebinding check.
 pub fn apply_host_policy(router: Router, policy: HostPolicy) -> Router {
@@ -1187,6 +1175,9 @@ pub(super) async fn authenticate(
             "admitted capability does not match the routed method",
         ));
     }
+    if let Some(promotion) = &headers.iroh_promotion {
+        promotion.promote();
+    }
     Ok(ctx)
 }
 
@@ -1441,6 +1432,10 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
             .extensions
             .get::<OwnerCapability>()
             .map(|cap| cap.0.clone()),
+        iroh_promotion: parts
+            .extensions
+            .get::<super::promotion::IrohPromotion>()
+            .cloned(),
     }
 }
 
@@ -1852,49 +1847,11 @@ async fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: Pairi
     state.api.publish_pairing(pairing_id, &label, &scope, ps);
 }
 
-/// A stream remains authorized only while its pairing still resolves as a
-/// live approved token. Local-admin peers have no pairing row to recheck.
+/// Admission-time check that a pairing still resolves as a live approved
+/// token. Local-admin peers have no pairing row to recheck. It waits up to
+/// 250 ms for the store and fails closed after that. Periodic re-verification
+/// of an open stream uses `ReauthCache`, which tolerates a busy store.
 pub(super) async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
-    if ctx.pairing_id == "local" {
-        return true;
-    }
-    let store = state.store.clone();
-    let pairing_id = ctx.pairing_id.clone();
-    let device_max_secs = state.device_token_max_secs;
-    let is_device = ctx.device.is_some();
-    tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        tokio::task::spawn_blocking(move || {
-            store
-                .try_lock()
-                .ok()
-                .and_then(|store| {
-                    let now = now_ms();
-                    store
-                        .pairing_for_auth(&pairing_id, now)
-                        .ok()
-                        .flatten()
-                        .map(|row| {
-                            auth::within_device_hard_cap(
-                                is_device,
-                                row.created_at,
-                                now,
-                                device_max_secs,
-                            )
-                        })
-                })
-                .unwrap_or(false)
-        }),
-    )
-    .await
-    .is_ok_and(|result| result.is_ok_and(|live| live))
-}
-
-/// [`pairing_is_live`] for a feed that lagged. One burst lags every slow
-/// subscriber at once, so their checks contend for the store; this waits
-/// for the lock (still bounded by the same deadline) instead of reading
-/// contention as revocation and closing healthy streams.
-pub(super) async fn pairing_is_live_after_lag(state: &ControlState, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
     }
@@ -2747,12 +2704,13 @@ async fn pump_layout(
         return;
     }
     let mut current_revision = model.revision;
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     loop {
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     return;
                 }
@@ -4737,13 +4695,48 @@ fn hello_body(state: &ControlState, ctx: &AuthCtx) -> Hello {
         server: state.server_label.clone(),
         features,
         scopes,
+        limits: Box::new(shipped_limits()),
+    }
+}
+
+/// The caps this daemon enforces, as every greeting advertises them.
+pub fn shipped_limits() -> HelloLimits {
+    use super::{idempotency, idempotency_http, stream_guard, ws_ticket};
+    use thegn_core::idempotency::{IDEMPOTENCY_ROWS_PER_PRINCIPAL, IDEMPOTENCY_TTL_MS};
+
+    let count = |n: usize| Some(u32::try_from(n).unwrap_or(u32::MAX));
+    let bytes = |n: usize| Some(n as u64);
+    HelloLimits {
+        attach_streams_per_pairing: count(stream_guard::MAX_ATTACH_STREAMS_PER_PAIRING),
+        attach_streams_total: count(stream_guard::MAX_REMOTE_ATTACH_STREAMS),
+        feed_streams_per_pairing: count(stream_guard::MAX_FEED_STREAMS_PER_PAIRING),
+        feed_streams_total: count(stream_guard::MAX_REMOTE_FEED_STREAMS),
+        event_stream_connections: count(EVENT_STREAM_CONNECTION_CAP),
+        request_body_bytes: bytes(idempotency_http::REQUEST_BODY_LIMIT),
+        attach_input_bytes: bytes(MAX_ATTACH_INPUT_BYTES),
+        paste_bytes: bytes(super::MAX_PASTE_BYTES),
+        ws_tickets_per_pairing: count(ws_ticket::MAX_TICKETS_PER_PAIRING),
+        ws_tickets_total: count(ws_ticket::MAX_LIVE_TICKETS),
+        ws_ticket_ttl_secs: Some((ws_ticket::DEFAULT_TICKET_TTL_MS as u64) / 1_000),
+        idempotency_ttl_secs: Some(IDEMPOTENCY_TTL_MS.unsigned_abs() / 1_000),
+        idempotency_keys: count(IDEMPOTENCY_ROWS_PER_PRINCIPAL),
+        idempotency_key_min_bytes: count(thegn_core::idempotency::KEY_MIN_LEN),
+        idempotency_key_max_bytes: count(thegn_core::idempotency::KEY_MAX_LEN),
+        idempotency_replay_body_bytes: bytes(thegn_core::idempotency::IDEMPOTENCY_BODY_MAX_BYTES),
+        input_idempotency_ttl_secs: Some(idempotency::INPUT_IDEMPOTENCY_TTL.as_secs()),
+        input_idempotency_keys: count(idempotency::INPUT_IDEMPOTENCY_CAP),
     }
 }
 
 pub(super) fn control_features(api: &dyn ControlApi) -> Vec<String> {
+    use thegn_core::features::FEATURE_IDEMPOTENCY_V1;
+
     let mut features = api.features();
-    if !features.iter().any(|feature| feature == "idempotency.v1") {
-        features.push("idempotency.v1".to_owned());
+    if !features
+        .iter()
+        .any(|feature| feature == FEATURE_IDEMPOTENCY_V1)
+    {
+        features.push(FEATURE_IDEMPOTENCY_V1.to_owned());
     }
     features
 }
@@ -5092,13 +5085,14 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
     // before the receiver exists. Hello still goes out first; any intervening
     // broadcast frames remain queued behind it.
     let mut rx = state.api.subscribe();
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::timer_only(&ctx);
+    let mut reauth = ReauthCache::default();
     // A token revoked between the upgrade and now must not get a stream.
     if !pairing_is_live(&state, &ctx).await {
         close_revoked_socket(&mut socket).await;
         return;
     }
+    reauth.record_success();
     let hello = hello_frame(&state, &ctx);
     let Some(hello) = wire_message(&hello) else {
         return;
@@ -5112,8 +5106,8 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
         .map(super::http_liveness::LivenessClock::heard_flag);
     loop {
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     return;
                 }
@@ -5178,7 +5172,12 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     // The frame that revoked this credential may be among the
                     // missed ones.
-                    if !pairing_is_live_after_lag(&state, &ctx).await {
+                    if !reauth.still_authorised(
+                        &state.store,
+                        &ctx,
+                        now_ms(),
+                        state.device_token_max_secs,
+                    ) {
                         close_revoked_socket(&mut socket).await;
                         return;
                     }
@@ -5257,20 +5256,21 @@ pub(super) async fn events_sse(
         )
     });
     let rx = state.api.subscribe();
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let watch = PairingWatch::timer_only(&ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     let shutdown = state.shutdown.clone();
     let local_peer = ctx.is_local();
     // The feed slot travels with the stream state, so it is released exactly
     // when the stream ends.
     let events = futures_util::stream::unfold(
-        (rx, filter, state, ctx, expiry_check, shutdown, slot),
-        |(mut rx, filter, state, ctx, mut expiry_check, shutdown, slot)| async move {
+        (rx, filter, state, ctx, watch, reauth, shutdown, slot),
+        |(mut rx, filter, state, ctx, mut watch, mut reauth, shutdown, slot)| async move {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => return None,
-                    _ = expiry_check.tick() => {
-                        if !pairing_is_live(&state, &ctx).await {
+                    () = watch.changed() => {
+                        if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                             return None;
                         }
                     }
@@ -5287,13 +5287,18 @@ pub(super) async fn events_sse(
                                 .data(frame_json(&frame).to_string());
                             return Some((
                                 Ok::<_, std::convert::Infallible>(ev),
-                                (rx, filter, state, ctx, expiry_check, shutdown, slot),
+                                (rx, filter, state, ctx, watch, reauth, shutdown, slot),
                             ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                             // The frame that revoked this credential may be
                             // among the missed ones.
-                            if !pairing_is_live_after_lag(&state, &ctx).await {
+                            if !reauth.still_authorised(
+                                &state.store,
+                                &ctx,
+                                now_ms(),
+                                state.device_token_max_secs,
+                            ) {
                                 return None;
                             }
                             if filter.signal_lag {
@@ -5303,7 +5308,7 @@ pub(super) async fn events_sse(
                                     .data(frame_json(&frame).to_string());
                                 return Some((
                                     Ok::<_, std::convert::Infallible>(ev),
-                                    (rx, filter, state, ctx, expiry_check, shutdown, slot),
+                                    (rx, filter, state, ctx, watch, reauth, shutdown, slot),
                                 ));
                             }
                         }
@@ -6076,13 +6081,14 @@ async fn pump_attach(
         .as_ref()
         .map(super::http_liveness::LivenessClock::heard_flag);
     let mut frames = reply.frames;
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     loop {
         let input_ack_deadline = gate.input_ack_deadline;
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     break;
                 }

@@ -57,16 +57,21 @@ pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const PULL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Run `argv` for its exit status with a hard deadline, stdio discarded.
-/// `None` on spawn failure or timeout (the child is killed and reaped) — for
-/// callers, indistinguishable from "this backend doesn't work", which is
-/// exactly the degradation the chain wants.
-pub(crate) fn status_with_timeout(argv: &[String], timeout: Duration) -> Option<bool> {
+/// A typed process error on spawn, timeout, cancellation, output limit, wait or
+/// read failure. Soft probe callers can treat any error as backend unavailability.
+pub(crate) fn status_with_timeout(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<bool, thegn_proc::ProcError> {
     output_with_timeout(argv, timeout).map(|(ok, _)| ok)
 }
 
-/// Like [`status_with_timeout`] but also captures stdout. Returns
-/// `(success, stdout)` or `None` on spawn failure or timeout.
-pub(crate) fn output_with_timeout(argv: &[String], timeout: Duration) -> Option<(bool, String)> {
+/// Like `status_with_timeout` but also captures stdout. Returns
+/// `(success, stdout)` or a typed process error.
+pub(crate) fn output_with_timeout(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(bool, String), thegn_proc::ProcError> {
     proc::run_bounded(
         argv,
         timeout,
@@ -80,17 +85,19 @@ pub(crate) fn output_with_timeout(argv: &[String], timeout: Duration) -> Option<
 
 /// Run `argv` and return its **stderr**, whether or not it succeeded.
 ///
-/// [`output_with_timeout`] pipes stdout and sends stderr to `/dev/null`, which is
+/// `output_with_timeout` pipes stdout and sends stderr to `/dev/null`, which is
 /// right for the control-plane probes it serves (they are parsed for their
 /// output, and a failure is just a `false`). Container *create* is the one call
 /// where the diagnosis lives entirely in stderr: `podman run` exits 125 with a
 /// single line naming the bind it refused, and discarding it is what left users
 /// with a bare `could not start podman container '<name>'`.
 ///
-/// Returns `None` only if the process could not be spawned or hit the deadline —
-/// the same three-state shape as its sibling, so a timeout is never mistaken for
-/// a clean run.
-pub(crate) fn stderr_with_timeout(argv: &[String], timeout: Duration) -> Option<(bool, String)> {
+/// Returns a typed error if the process could not be spawned, hit its deadline,
+/// exceeded the output cap or failed supervision or capture.
+pub(crate) fn stderr_with_timeout(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(bool, String), thegn_proc::ProcError> {
     proc::run_bounded(
         argv,
         timeout,
@@ -106,7 +113,7 @@ pub(crate) fn stderr_with_timeout(argv: &[String], timeout: Duration) -> Option<
 pub(crate) fn output_and_stderr_with_timeout(
     argv: &[String],
     timeout: Duration,
-) -> Option<(bool, String, String)> {
+) -> Result<(bool, String, String), thegn_proc::ProcError> {
     proc::run_bounded(
         argv,
         timeout,
@@ -125,7 +132,7 @@ fn stderr_with_timeout_stdin(
     argv: &[String],
     timeout: Duration,
     input: Vec<u8>,
-) -> Option<(bool, String)> {
+) -> Result<(bool, String), thegn_proc::ProcError> {
     let redactions: Vec<String> = String::from_utf8_lossy(&input)
         .lines()
         .filter_map(|line| line.split_once('=').map(|(_, value)| value.to_string()))
@@ -2397,7 +2404,8 @@ fn remote_ensure_real_dir(
             stderr: None,
         },
     )
-    .into_stdout()?;
+    .into_stdout()
+    .ok()?;
     if !success {
         return None;
     }
@@ -2411,27 +2419,119 @@ fn remote_ensure_real_dir(
 
 /// Read-only pins for the worktree files the host later executes (`.claude/`,
 /// `.mcp.json`, `.envrc`, `.vscode/tasks.json`), for profile `standard` and
-/// above. Only entries that exist at launch are pinned. Emit these AFTER the
-/// worktree bind so the sub-path override wins.
-fn host_exec_mounts(worktree: &std::path::Path, profile: SandboxProfile) -> Vec<Mount> {
+/// above. Entries that exist at launch are pinned, and a missing `.claude/`
+/// is created empty first so a sandbox cannot plant Claude hooks there. A
+/// symlinked entry whose target is inside the worktree has that target
+/// pinned; otherwise it is warned about. On `sealed` any symlinked entry makes
+/// the worktree bind itself read-only. The placeholder `.claude/` is never
+/// removed, so an empty one stays behind (git ignores empty directories). Emit
+/// these AFTER the worktree bind so the sub-path override wins.
+fn host_exec_mounts(
+    mounts: &mut Vec<Mount>,
+    worktree: &std::path::Path,
+    profile: SandboxProfile,
+) {
+    use crate::host_exec_paths::HostExecPathFacts;
     if profile == SandboxProfile::Open {
-        return Vec::new();
+        return;
     }
-    crate::host_exec_paths::existing_host_exec_pins(
-        worktree,
-        |path| match std::fs::symlink_metadata(path) {
-            Ok(meta) => crate::host_exec_paths::HostExecPathFacts {
-                exists: true,
-                directory: meta.file_type().is_dir(),
-                regular_file: meta.file_type().is_file(),
-                symlink: meta.file_type().is_symlink(),
-            },
-            Err(_) => crate::host_exec_paths::HostExecPathFacts::default(),
+    let fail_closed = matches!(
+        profile,
+        SandboxProfile::Sealed | SandboxProfile::SealedTunnel
+    );
+    let facts = |path: &std::path::Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) => HostExecPathFacts {
+            exists: true,
+            directory: meta.file_type().is_dir(),
+            regular_file: meta.file_type().is_file(),
+            symlink: meta.file_type().is_symlink(),
         },
-    )
-    .iter()
-    .map(|path| path_mount(path, true))
-    .collect()
+        Err(_) => HostExecPathFacts::default(),
+    };
+    let mut worktree_ro = false;
+    let claude = worktree.join(".claude");
+    let worktree_is_dir = std::fs::symlink_metadata(worktree)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    let claude_missing = matches!(
+        std::fs::symlink_metadata(&claude),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    if worktree_is_dir && claude_missing {
+        match std::fs::create_dir(&claude) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %claude.display(),
+                    %error,
+                    "could not create a read-only .claude placeholder; host-executed config is not pinned"
+                );
+                worktree_ro = fail_closed;
+            }
+        }
+    }
+    let symlinked = crate::host_exec_paths::symlinked_host_exec_entries(worktree, facts);
+    let mut target_pins = Vec::new();
+    for path in &symlinked {
+        // `standard` is an accident guard: pin the in-worktree target so writes
+        // through the link land on a read-only path. The link itself stays
+        // replaceable, which `sealed` closes by mounting the worktree read-only.
+        match symlink_target_pin(worktree, path) {
+            Some(target) if !fail_closed => target_pins.push(target),
+            _ => tracing::warn!(
+                target: "thegn::sandbox",
+                path = %path.display(),
+                "host-executed entry is a symlink and cannot be pinned"
+            ),
+        }
+    }
+    if !symlinked.is_empty() && fail_closed {
+        worktree_ro = true;
+    }
+    if worktree_ro {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %worktree.display(),
+            "worktree mounted read-only: a host-executed entry could not be pinned"
+        );
+        for m in mounts
+            .iter_mut()
+            .filter(|m| std::path::Path::new(&m.dest) == worktree)
+        {
+            m.ro = true;
+        }
+        return;
+    }
+    mounts.extend(
+        crate::host_exec_paths::existing_host_exec_pins(worktree, facts)
+            .iter()
+            .map(|path| path_mount(path, true)),
+    );
+    mounts.extend(target_pins.iter().map(|path| path_mount(path, true)));
+}
+
+/// The canonical target of a symlinked host-executed `entry` when it resolves
+/// strictly inside `worktree` and has the entry's type (directory for
+/// `.claude`, regular file otherwise); `None` when it cannot be pinned.
+fn symlink_target_pin(
+    worktree: &std::path::Path,
+    entry: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let root = std::fs::canonicalize(worktree).ok()?;
+    let target = std::fs::canonicalize(entry).ok()?;
+    if target == root || !target.starts_with(&root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&target).ok()?;
+    let wants_dir = entry.file_name().is_some_and(|name| name == ".claude");
+    let right_type = if wants_dir {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    right_type.then_some(target)
 }
 
 /// Empty directory kept inside each writable `refs/heads/<parent>/` and
@@ -2904,7 +3004,7 @@ fn resolve_placed_with(
         // THE-2147: files the host later executes from the worktree, pinned
         // after the worktree bind (local worktrees, profile standard and up).
         if !loc.is_remote() {
-            mounts.extend(host_exec_mounts(&worktree, profile));
+            host_exec_mounts(mounts, &worktree, profile);
         }
     };
     // Inject host toolchain paths (dotfiles, $HOME, /nix/store, etc.) so the
@@ -3762,7 +3862,7 @@ fn docker_resolves_to_podman() -> bool {
     let mut argv = backend_prefix(Backend::Docker);
     argv.push("--version".into());
     output_with_timeout(&argv, PROBE_TIMEOUT)
-        .is_some_and(|(ok, stdout)| ok && stdout.to_ascii_lowercase().contains("podman"))
+        .is_ok_and(|(ok, stdout)| ok && stdout.to_ascii_lowercase().contains("podman"))
 }
 
 fn running_containers_with(
@@ -4292,11 +4392,11 @@ fn container_inspect_presence(spec: &SandboxSpec) -> Option<bool> {
     }
     let full = spec.placement.control_argv(&inspect);
     match output_and_stderr_with_timeout(&full, PROBE_TIMEOUT) {
-        Some((true, _, _)) => Some(true),
-        Some((false, _, stderr)) if inspect_reports_missing_container(spec.backend, &stderr) => {
+        Ok((true, _, _)) => Some(true),
+        Ok((false, _, stderr)) if inspect_reports_missing_container(spec.backend, &stderr) => {
             Some(false)
         }
-        Some((false, _, _)) | None => None,
+        Ok((false, _, _)) | Err(_) => None,
     }
 }
 
@@ -4389,7 +4489,7 @@ fn container_owner(spec: &SandboxSpec) -> OwnerVerdict {
     }
     let argv = owner_label_probe_argv(spec);
     let probe = if spec.placement.is_local() {
-        output_with_timeout(&argv, PROBE_TIMEOUT)
+        output_with_timeout(&argv, PROBE_TIMEOUT).ok()
     } else {
         output_control_owned(spec, &argv, PROBE_TIMEOUT)
     };
@@ -4455,8 +4555,9 @@ fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool,
         // `parse_apple_inspect`. Ask it in its own dialect and parse the JSON.
         if spec.backend == Backend::Apple {
             argv.extend(["inspect".into(), spec.name.clone()]);
-            let Some((ok, stdout)) = output_with_timeout(&argv, PROBE_TIMEOUT) else {
-                return (false, false); // timed out
+            let (ok, stdout) = match output_with_timeout(&argv, PROBE_TIMEOUT) {
+                Ok(result) => result,
+                Err(_) => return (false, false),
             };
             if !ok && stdout.is_empty() {
                 return (false, false); // container doesn't exist
@@ -4484,8 +4585,8 @@ fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool,
             spec.name.clone(),
         ]);
         let (ok, stdout) = match output_with_timeout(&argv, PROBE_TIMEOUT) {
-            Some(r) => r,
-            None => return (false, false), // timed out
+            Ok(result) => result,
+            Err(_) => return (false, false),
         };
         if !ok && stdout.is_empty() {
             return (false, false); // container doesn't exist
@@ -4504,11 +4605,11 @@ fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool,
         }
         let image_argv = image_id_argv(spec);
         match output_with_timeout(&image_argv, PROBE_TIMEOUT) {
-            Some((true, expected_image)) => (
+            Ok((true, expected_image)) => (
                 true,
                 image_reusable(container_image.as_deref(), Some(expected_image.as_str())),
             ),
-            Some((false, _)) | None => (true, false),
+            Ok((false, _)) | Err(_) => (true, false),
         }
     } else {
         // Remote: run the same inspect command over SSH to verify mounts.
@@ -4741,7 +4842,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             } else {
                 REMOTE_PROBE_TIMEOUT
             };
-            output_and_stderr_with_timeout(&full, timeout)
+            output_and_stderr_with_timeout(&full, timeout).ok()
         };
         crate::sandbox_volume_owner::claim_volumes(spec, &util::xdg_state_home(), &mut runner)
             .map_err(anyhow::Error::new)?;
@@ -4763,14 +4864,17 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // Keep the create's stderr: it is the only place the runtime says WHY, and
     // for the commonest macOS failure (a bind the VM cannot resolve) it names the
     // exact path. `run_control_owned` would drop it.
-    let envfile_dir = util::xdg_state_home().join("thegn/sandbox-env");
+    let envfile_dir = util::xdg_state_home().join(SECRET_ENV_DIR_REL);
     let envfile = oci_env_file_arg(&argv);
     let create_result = match stdin {
         Some(input) => stderr_with_timeout_stdin(&argv, RUN_TIMEOUT, input),
         None => stderr_with_timeout(&argv, RUN_TIMEOUT),
     };
     cleanup_oci_env_file(&envfile_dir, envfile.as_deref());
-    let create_err = create_result.map(|(_, e)| e).unwrap_or_default();
+    let create_err = match create_result {
+        Ok((_, stderr)) => stderr,
+        Err(error) => format!("container create process failed: {error}"),
+    };
     // Don't trust the exit code of `podman run -d`: on NixOS with broken
     // --userns keep-id, crun exits 0 but leaves the container in "created"
     // state. Verify it is actually running before declaring success.
@@ -6317,13 +6421,13 @@ fn backend_enter_argv_guarded_with_env(
                 let state_home = util::xdg_state_home();
                 if let Some(envfile) = write_secret_env_file_as(
                     &state_home,
-                    std::path::Path::new("thegn/sandbox-env"),
+                    std::path::Path::new(SECRET_ENV_DIR_REL),
                     &spec.name,
                     &secret_env,
                     true,
                     EnvFileSyntax::Systemd,
                 ) {
-                    let dir = state_home.join("thegn/sandbox-env");
+                    let dir = state_home.join(SECRET_ENV_DIR_REL);
                     let guard = SecretEnvFile::adopt(dir, envfile);
                     let envfile_prop = systemd_unit_path(guard.path()).ok_or_else(|| {
                         refusal(
@@ -6534,7 +6638,7 @@ fn write_secret_env_file(
     let anchor = util::xdg_state_home();
     write_secret_env_file_in(
         &anchor,
-        std::path::Path::new("thegn/sandbox-env"),
+        std::path::Path::new(SECRET_ENV_DIR_REL),
         name,
         secret,
         generation,
@@ -6740,6 +6844,11 @@ fn systemd_env_cleanup_prop(rm: &str, path: &std::path::Path) -> Option<String> 
 /// Remove secret env-file residue older than this bound. A crash can therefore
 /// leave plaintext credentials for at most one hour before the next startup GC.
 const SECRET_ENV_FILE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// Secret env-files for systemd and OCI panes, below the daemon's protected
+/// `run/` dir so every backend masks them (THE-4096).
+const SECRET_ENV_DIR_REL: &str = "thegn/run/sandbox-env";
+/// Where releases before THE-4096 wrote them; swept by `run_gc_detailed` only.
+const LEGACY_SECRET_ENV_DIR_REL: &str = "thegn/sandbox-env";
 
 fn sweep_stale_env_files_in(
     anchor: &std::path::Path,
@@ -7002,7 +7111,7 @@ impl SecretEnvFile {
     /// it refuses paths outside the private sandbox-env directory and files
     /// that are not regular, owner-only files owned by this user.
     pub fn adopt_private_path(path: PathBuf) -> Option<Self> {
-        let dir = crate::util::xdg_state_home().join("thegn/sandbox-env");
+        let dir = crate::util::xdg_state_home().join(SECRET_ENV_DIR_REL);
         if path.parent() != Some(dir.as_path())
             || path.extension().and_then(std::ffi::OsStr::to_str) != Some("env")
         {
@@ -7061,7 +7170,7 @@ impl EnterArgv {
     pub fn omitted_secrets_warning(&self) -> Option<String> {
         (!self.omitted_secrets.is_empty()).then(|| {
             format!(
-                "these host-sourced secrets could not be delivered confidentially to sandbox {}, so they were left out of the pane: {}; the pane runs without them (a remote placement has no carrier for them, and a local pane needs $XDG_STATE_HOME/thegn/sandbox-env to be a private directory you own)",
+                "these host-sourced secrets could not be delivered confidentially to sandbox {}, so they were left out of the pane: {}; the pane runs without them (a remote placement has no carrier for them, and a local pane needs $XDG_STATE_HOME/thegn/run/sandbox-env to be a private directory you own)",
                 self.sandbox_name,
                 self.omitted_secrets.join(", ")
             )
@@ -7723,7 +7832,7 @@ pub(crate) fn run_local_output(prefix: &[String], args: &[&str]) -> Option<Strin
     // deadline).
     let mut argv: Vec<String> = prefix.to_vec();
     argv.extend(args.iter().map(|a| a.to_string()));
-    let (ok, stdout) = output_with_timeout(&argv, PROBE_TIMEOUT)?;
+    let (ok, stdout) = output_with_timeout(&argv, PROBE_TIMEOUT).ok()?;
     ok.then_some(stdout)
 }
 
@@ -7739,7 +7848,7 @@ pub(crate) fn run_control_owned(
 
 fn run_control_t_owned(placement: &Placement, argv: &[String], timeout: Duration) -> Option<bool> {
     let argv = placement.control_argv(argv);
-    status_with_timeout(&argv, timeout)
+    status_with_timeout(&argv, timeout).ok()
 }
 
 /// Like [`run_control_t_owned`] but also captures stdout. Wraps argv through the
@@ -7750,7 +7859,7 @@ fn output_control_owned(
     timeout: Duration,
 ) -> Option<(bool, String)> {
     let full: Vec<String> = spec.placement.control_argv(argv);
-    output_with_timeout(&full, timeout)
+    output_with_timeout(&full, timeout).ok()
 }
 
 /// Local uid/gid via `id` (no libc dep). None if `id` is unavailable.
@@ -8027,7 +8136,13 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     let state_home = util::xdg_state_home();
     sweep_stale_env_files_in(
         &state_home,
-        std::path::Path::new("thegn/sandbox-env"),
+        std::path::Path::new(SECRET_ENV_DIR_REL),
+        SystemTime::now(),
+        SECRET_ENV_FILE_MAX_AGE,
+    );
+    sweep_stale_env_files_in(
+        &state_home,
+        std::path::Path::new(LEGACY_SECRET_ENV_DIR_REL),
         SystemTime::now(),
         SECRET_ENV_FILE_MAX_AGE,
     );
@@ -8068,8 +8183,9 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         // spawn_blocking task, so a wedged runtime must not pin it forever.
         let mut ps = backend_prefix(backend);
         ps.extend(list.iter().map(|s| (*s).to_string()));
-        let Some((ok, stdout)) = output_with_timeout(&ps, PROBE_TIMEOUT) else {
-            continue;
+        let (ok, stdout) = match output_with_timeout(&ps, PROBE_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => continue,
         };
         if !ok {
             continue;
@@ -8082,14 +8198,14 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         let mine = crate::sandbox_manage::gc_owned_list_argv(backend, &identity).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT)
+            output_with_timeout(&command, PROBE_TIMEOUT).ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
         let labelled = crate::sandbox_manage::gc_labelled_list_argv(backend).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT)
+            output_with_timeout(&command, PROBE_TIMEOUT).ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
@@ -8107,7 +8223,7 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             crate::sandbox_manage::refine_gc_plan(plan, db_worktrees, &mut |name| {
                 let mut command = backend_prefix(backend);
                 command.extend(crate::sandbox_manage::gc_label_probe_argv(name));
-                output_with_timeout(&command, PROBE_TIMEOUT)
+                output_with_timeout(&command, PROBE_TIMEOUT).ok()
                     .filter(|(ok, _)| *ok)
                     .map(|(_, stdout)| {
                         let mut lines = stdout.lines();
@@ -8136,7 +8252,7 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         |backend, orphan| {
             let mut rm = backend_prefix(backend);
             rm.extend(["rm".into(), "-f".into(), orphan.to_string()]);
-            status_with_timeout(&rm, PROBE_TIMEOUT) == Some(true)
+            status_with_timeout(&rm, PROBE_TIMEOUT) == Ok(true)
         },
     );
     if swept_vpn_staging > 0 {
@@ -8277,7 +8393,7 @@ pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
         |backend, sub| {
             let mut a = backend_prefix(backend);
             a.extend(sub);
-            status_with_timeout(&a, PROBE_TIMEOUT) == Some(true)
+            status_with_timeout(&a, PROBE_TIMEOUT) == Ok(true)
         },
     )
 }
