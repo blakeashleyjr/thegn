@@ -629,6 +629,13 @@ fn lead_unconfigured(cfg: &Config, lead_rules: usize) -> bool {
         && !cfg.pipeline.supervisor.enabled
 }
 
+/// Whether the channel clamp removed `[lead]` from the inspected config.
+/// `recorded` is cumulative for the process, so a config that still has
+/// `[lead]` (the preview was enabled since) was not clamped.
+fn lead_clamped(cfg: &Config, recorded: bool) -> bool {
+    cfg.lead.is_none() && recorded
+}
+
 fn thegn_host_clamped() -> bool {
     crate::channel_state::clamped(thegn_core::channel::Feature::Lead)
 }
@@ -661,14 +668,15 @@ fn preview_origin() -> String {
     }
 }
 
-/// `explicit`: some layer names the key, so a `false` value was chosen rather
-/// than defaulted by a bare `[lead]` table.
+/// `explicit`: the config file names the key, or some layer sets it `true`, so
+/// a `false` value was chosen rather than defaulted by a bare `[lead]` table. A
+/// `false` that only the profile or `--set` names is not detected.
 fn describe_preview_origin(value: &serde_json::Value, explicit: bool, layer: &str) -> String {
     match value.as_bool() {
         Some(true) => format!("preview = true set by the {layer} layer"),
         _ if layer == "builtin" => "preview is not set in any layer".into(),
         Some(false) if explicit => format!("preview = false set by the {layer} layer"),
-        _ => format!("preview is not set; effective value from the {layer} layer"),
+        _ => format!("preview is false or unset; effective value from the {layer} layer"),
     }
 }
 
@@ -799,7 +807,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
     }
     let mut checks = Vec::new();
     let mut daemon_slot = None;
-    let clamped = thegn_host_clamped();
+    let clamped = lead_clamped(cfg, thegn_host_clamped());
     // Only a channel that gates the Lead makes `preview` decide anything.
     let gated = !thegn_core::channel::Feature::Lead.allowed_in(crate::channel_state::current());
     let origin = (gated && (clamped || cfg.lead.is_some())).then(preview_origin);
@@ -1126,6 +1134,27 @@ mod tests {
         assert!(c.fix.unwrap().contains("preview on stable"));
     }
 
+    /// Regression: enabling the preview from the "off on stable" footer and
+    /// then running the Lead checks failed the channel row, because the clamp
+    /// recorded at startup outlived the config it described.
+    #[test]
+    fn an_earlier_clamp_does_not_fail_a_config_that_kept_the_lead() {
+        let enabled = Config {
+            lead: Some(thegn_core::config_lead::LeadConfig {
+                preview: true,
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let origin = Some("preview = true set by the global layer");
+        let c = check_channel(lead_clamped(&enabled, true), origin);
+        assert_eq!(lv(&c), Level::Ok);
+
+        // The clamped config itself still fails; one without a clamp does not.
+        assert!(lead_clamped(&Config::default(), true));
+        assert!(!lead_clamped(&Config::default(), false));
+    }
+
     #[test]
     fn preview_origin_names_the_layer() {
         use serde_json::json;
@@ -1140,7 +1169,7 @@ mod tests {
         );
         assert_eq!(
             describe(&json!(false), false, "global"),
-            "preview is not set; effective value from the global layer"
+            "preview is false or unset; effective value from the global layer"
         );
         assert_eq!(
             describe(&json!(null), false, "builtin"),

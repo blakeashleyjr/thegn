@@ -202,7 +202,7 @@ fn disabled_lines(
             vec![seg(ghost, "[lead] needs preview = true")],
             vec![
                 seg(Tok::Slot(S::Dim), jump_chord),
-                seg(ghost, " enable preview"),
+                seg(ghost, " to enable preview"),
                 sp(1),
             ],
         ),
@@ -492,11 +492,11 @@ mod tests {
             }
             let all = foot.rows.iter().map(|r| text(&r.line)).collect::<String>();
             assert!(all.contains("off on stable"), "{all:?}");
+            let hinted = all.contains("Alt i to enable preview");
             if height > 1 {
-                assert!(all.contains("Alt i enable preview"), "{all:?}");
+                assert!(hinted, "{all:?}");
             } else {
                 assert!(all.contains("LEAD"), "{all:?}");
-                let hinted = all.contains("Alt i to enable preview");
                 assert_eq!(hinted, cols == 60, "{all:?}");
             }
             for absent in ["lanes", "spawns", "approval", "no Lead activity yet"] {

@@ -101,13 +101,47 @@ fn warn_clamped_into(
         return false;
     }
     let feats = feature_list(clamped);
+    let remedy = clamp_remedy(clamped);
     tracing::warn!(
         target: "thegn::startup",
         channel = channel.as_str(),
         clamped = %feats,
-        "release channel disabled configured experimental features ({feats}); set THEGN_CHANNEL=dev to enable"
+        "release channel disabled configured experimental features ({feats}); {remedy}"
     );
     true
+}
+
+/// How to get the clamped features back: the Lead also runs on stable as a
+/// preview, everything else needs the dev channel.
+fn clamp_remedy(clamped: &[Feature]) -> &'static str {
+    if clamped.contains(&Feature::Lead) {
+        "set THEGN_CHANNEL=dev to enable, or for the Lead [lead] preview = true (Alt i)"
+    } else {
+        "set THEGN_CHANNEL=dev to enable"
+    }
+}
+
+/// The runtime config of a generation the config watcher delivered: clamped
+/// like `runtime_config`, with the clamp WARN logged once for the generation.
+pub(crate) fn reloaded_config(
+    admitted: &thegn_core::config_admission::AdmittedConfig,
+    channel: Channel,
+) -> thegn_core::config::Config {
+    reloaded_into(&WARNED_GENERATION, admitted, channel).0
+}
+
+/// `reloaded_config` over an explicit cell; also returns whether it logged.
+fn reloaded_into(
+    warned: &AtomicU64,
+    admitted: &thegn_core::config_admission::AdmittedConfig,
+    channel: Channel,
+) -> (thegn_core::config::Config, bool) {
+    let mut cfg = admitted.config().clone();
+    let clamped = clamp_and_record(&mut cfg, channel);
+    // The delivered generation, not `display()`: that may already be newer.
+    let generation = admitted.revision().generation;
+    let logged = warn_clamped_into(warned, generation, channel, &clamped);
+    (cfg, logged)
 }
 
 fn feature_list(features: &[Feature]) -> String {
@@ -192,8 +226,9 @@ pub fn apply_startup_channel(cfg: &mut thegn_core::config::Config) -> Option<Str
     }
     warn_clamped_once(channel, &clamped);
     Some(format!(
-        "stable channel: disabled {} (set THEGN_CHANNEL=dev to enable)",
-        feature_list(&clamped)
+        "stable channel: disabled {} ({})",
+        feature_list(&clamped),
+        clamp_remedy(&clamped)
     ))
 }
 
@@ -311,24 +346,57 @@ mod tests {
         assert!(!warn_clamped_into(&warned, 7, Channel::Stable, &clamped));
     }
 
-    /// CLI verbs clamp with `clamp_and_record`, hydration with
-    /// `runtime_config`: the same layers must give the same config.
+    /// Regression: `[lead]` added to a running stable TUI was clamped on reload
+    /// without a WARN, because only process startup logged one.
     #[test]
-    fn cli_and_hydration_clamp_identically() {
-        for (preview, kept) in [("", false), ("preview = true\n", true)] {
-            let source: thegn_core::config::Config = toml::from_str(&format!(
-                "[lead]\nagent = \"claude\"\n{preview}[voice]\nenabled = true\n"
-            ))
-            .unwrap();
-            let mut cli = source.clone();
-            clamp_and_record(&mut cli, Channel::Stable);
-            let hydration = runtime_config(source, Channel::Stable);
-            assert_eq!(cli.lead.is_some(), kept);
-            assert_eq!(
-                serde_json::to_value(&cli).unwrap(),
-                serde_json::to_value(&hydration).unwrap()
-            );
+    fn a_reload_that_starts_clamping_warns_once_for_its_generation() {
+        use thegn_core::config::{Config, PathExpansionContext};
+        use thegn_core::config_admission::{AdmissionInputs, AdmittedConfig, SourceInput, admit};
+        use thegn_core::config_admission_store::AdmissionStore;
+        use thegn_core::host_definition_snapshot::HostDefinitionsSnapshot;
+
+        fn candidate(lead: &str) -> AdmittedConfig {
+            let body = format!("[[agents]]\nname = \"claude\"\ncommand = \"claude\"\n{lead}");
+            let hosts = HostDefinitionsSnapshot::empty(thegn_core::db::SCHEMA_VERSION);
+            let paths = PathExpansionContext::from_home("/home/test".into());
+            admit(AdmissionInputs {
+                defaults: Config::default(),
+                base: SourceInput::bytes("base", false, body.as_bytes()),
+                profile: None,
+                env: &Env(None),
+                overrides: &[],
+                hosts: &hosts,
+                paths: &paths,
+            })
+            .expect("valid candidate")
         }
+
+        const NO_PREVIEW: &str = "[lead]\nagent = \"claude\"\n";
+        const PREVIEW: &str = "[lead]\nagent = \"claude\"\npreview = true\n";
+        let store = AdmissionStore::new();
+        let warned = AtomicU64::new(u64::MAX);
+        for (generation, (lead, kept, logs)) in (0u64..).zip([
+            ("", false, false),
+            (NO_PREVIEW, false, true),
+            (NO_PREVIEW, false, true),
+            (PREVIEW, true, false),
+        ]) {
+            let admitted = store
+                .publish(candidate(lead), generation)
+                .expect("next generation");
+            let (cfg, logged) = reloaded_into(&warned, &admitted, Channel::Stable);
+            assert_eq!(cfg.lead.is_some(), kept, "generation {generation}");
+            assert_eq!(logged, logs, "generation {generation}");
+            // Delivering the same generation again stays quiet.
+            assert!(!reloaded_into(&warned, &admitted, Channel::Stable).1);
+        }
+    }
+
+    #[test]
+    fn clamp_remedy_offers_the_preview_only_for_the_lead() {
+        let both = clamp_remedy(&[Feature::Lead, Feature::CloudWorkers]);
+        assert!(both.contains("preview = true") && both.contains("THEGN_CHANNEL=dev"));
+        assert!(!clamp_remedy(&[Feature::CloudWorkers]).contains("preview"));
     }
 
     #[test]

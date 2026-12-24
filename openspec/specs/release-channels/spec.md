@@ -93,6 +93,8 @@ the `dev` channel the clamp MUST be a no-op.
   generation
 - **THEN** the diagnostics log carries one warning naming the disabled features
 - **AND** a config that clamps nothing logs no warning
+- **AND** a config reload in a running TUI that clamps a feature logs the
+  warning for its new generation
 
 #### Scenario: Explicit Lead preview remains available on stable
 

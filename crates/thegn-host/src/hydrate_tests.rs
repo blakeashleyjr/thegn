@@ -592,6 +592,78 @@ fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
 }
 
+/// The CLI loader and hydration must build the same clamped config from the
+/// same file and `--set` layers. `CONFIG_SOURCE` is first-set-wins, so each
+/// case runs in a re-executed child process with its own cell.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short-lived test child, never on the event loop"
+)]
+fn cli_and_hydration_load_the_same_clamped_config() {
+    for case in ["bare", "preview", "set"] {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "hydrate::tests::cli_and_hydration_load_the_same_clamped_config_child",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("THEGN_CONFIG_LOADERS_CASE", case)
+                .env("THEGN_CHANNEL", "stable")
+                .env_remove("THEGN_PROFILE")
+                .output()
+                .expect("start config loader child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // "1 passed" also catches a renamed child that matches no test.
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "case {case} failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_and_hydration_load_the_same_clamped_config_child() {
+    use thegn_core::config::{Config, ProcessEnv};
+
+    let Ok(case) = std::env::var("THEGN_CONFIG_LOADERS_CASE") else {
+        return;
+    };
+    let (preview, overrides, kept) = match case.as_str() {
+        "bare" => ("", vec![], false),
+        "preview" => ("preview = true\n", vec![], true),
+        "set" => ("", vec!["lead.preview=true".to_string()], true),
+        other => panic!("unknown case {other}"),
+    };
+    let state = crate::testenv::IsolatedState::new();
+    let path = state.root().join("loaders.toml");
+    let body = format!(
+        "[[agents]]\nname = \"loader-agent\"\ncommand = \"claude\"\n\
+         [lead]\nagent = \"loader-agent\"\n{preview}"
+    );
+    std::fs::write(&path, body).expect("write config file");
+    let channel = crate::channel_state::resolve_and_install();
+    assert_eq!(channel, thegn_core::channel::Channel::Stable);
+
+    let mut cli = Config::load_layered(&ProcessEnv, &overrides, Some(path.clone()));
+    thegn_core::host_config::merge_db_hosts(&mut cli);
+    crate::channel_state::clamp_and_record(&mut cli, channel);
+
+    super::set_config_source(overrides, Some(path));
+    let hydration = super::load_hydration_config();
+
+    assert_eq!(cli.lead.is_some(), kept, "case {case}");
+    // Proves the file was read: a failed load falls back to the defaults.
+    assert!(cli.agents.iter().any(|agent| agent.name == "loader-agent"));
+    assert_eq!(
+        serde_json::to_value(&cli).expect("serialize CLI config"),
+        serde_json::to_value(&hydration).expect("serialize hydration config")
+    );
+}
+
 #[test]
 fn diff_read_failure_marks_change_rows_unavailable() {
     let status = [thegn_svc::git::FileStatus {
