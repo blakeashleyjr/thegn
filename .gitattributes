@@ -1,0 +1,19 @@
+# Ratchet allowlists are one-entry-per-line sets: when two branches add
+# different lines at the same spot, the union is the right answer (THE-4384).
+# Duplicate lines are rejected by the loaders and by
+# crates/thegn-core/tests/ratchet_allowlist_lines.rs.
+test/*-ratchet.txt merge=union
+# Keyed rows (`<key> <count|reason>`): union would keep both values of a key.
+test/control-locality-ratchet.txt !merge
+test/dto-closed-enum-ratchet.txt !merge
+test/dup-crates-ratchet.txt !merge
+test/policy-const-ratchet.txt !merge
+test/sandbox-pin-ratchet.txt !merge
+test/session-structural-ratchet.txt !merge
+test/surface-gaps-ratchet.txt !merge
+test/view-invalidation-ratchet.txt !merge
+# Loaders require sorted order (help/ratchet_tests.rs); union output can be unsorted.
+test/help-ratchet.txt !merge
+test/help-context-ratchet.txt !merge
+test/help-panel-prose-ratchet.txt !merge
+test/help-section-keys-ratchet.txt !merge

@@ -744,6 +744,41 @@ fn a_second_key_releases_the_first_with_its_own_modifiers() {
 }
 
 #[test]
+fn a_held_key_repeats_through_the_gate() {
+    let mut g = ChordGate::default();
+    assert!(g.on_key_event(fact('j'), None, true, false).is_none());
+    // Each event releases the one before it, so the mark lags with the key.
+    let first = g.on_key_event(fact('j'), None, true, true).unwrap();
+    assert_eq!(first.text.as_deref(), Some("j"));
+    assert!(!g.released_repeat(), "the original press");
+    let second = g.on_key_event(fact('j'), None, true, true).unwrap();
+    assert_eq!(second.text.as_deref(), Some("j"));
+    assert!(g.released_repeat(), "the first autorepeat");
+    assert!(g.flush().is_some());
+    assert!(g.released_repeat());
+}
+
+#[test]
+fn a_fresh_press_clears_the_repeat_mark() {
+    let mut g = ChordGate::default();
+    g.on_key_event(fact('j'), None, true, true);
+    assert!(g.on_key_event(fact('k'), None, true, false).is_some());
+    assert!(g.released_repeat());
+    assert!(g.flush().is_some());
+    assert!(!g.released_repeat());
+}
+
+#[test]
+fn reset_forgets_a_pending_repeat() {
+    let mut g = ChordGate::default();
+    g.on_key_event(fact('j'), None, true, true);
+    g.reset();
+    assert!(g.on_key(fact('k'), None, true).is_none());
+    assert!(g.flush().is_some());
+    assert!(!g.released_repeat());
+}
+
+#[test]
 fn reset_forgets_held_keys_but_keeps_the_policy() {
     let mut g = ChordGate::with_policy(mac(true));
     g.on_key(

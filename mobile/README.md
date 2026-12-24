@@ -2,7 +2,10 @@
 
 `mobile/` is the home of the Android app and its M-* programme tooling.
 Prepare the Mac with `nix develop .#mobile`; no bootstrap script is needed.
-The shell provides the pinned SDK through nixpkgs `androidenv` in `flake.nix`.
+The shell provides the pinned SDK through nixpkgs `androidenv` in `flake.nix`,
+plus Gradle for building the debug APK with `just mobile-remote
+host=<ssh-host> step=apk-debug`. Fetch it with
+`THEGN_MOBILE_FETCH=src/gui/platform/android/app/build/outputs/apk/debug/app-debug.apk`.
 The owner accepted Google's Android SDK licence on 2026-12-12.
 
 | Component          | Version                |

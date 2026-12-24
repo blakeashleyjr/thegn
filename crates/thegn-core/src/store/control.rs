@@ -141,6 +141,12 @@ pub struct RouteCredentialRotation {
 /// pairing and deleted with it), so the one `Arc<Mutex<dyn ControlStore>>` the
 /// HTTP layer holds is all R1b needs.
 pub trait ControlStore: super::IdempotencyStore {
+    /// `(worktree, repo_root)` for registered worktrees with a non-empty root.
+    /// Device workspace fences resolve against this registry.
+    fn worktree_repo_roots(&self) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     // --- daemon registry ---
     /// Register (or replace, keyed by `daemon_id`) a running daemon.
     fn put_daemon(&self, row: &DaemonRow) -> Result<()>;
@@ -233,4 +239,7 @@ pub trait ControlStore: super::IdempotencyStore {
     /// `bound_peer` is still NULL. Returns `Ok(false)` for a missing, revoked,
     /// non-token or already-bound row; it never overwrites a bound peer.
     fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool>;
+    /// Whether a live token row (approved, unrevoked, unexpired at `now_ms`) is bound to
+    /// iroh endpoint `peer` (THE-4101).
+    fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> Result<bool>;
 }

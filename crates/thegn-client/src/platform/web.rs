@@ -31,6 +31,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
 use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use send_wrapper::SendWrapper;
+use thegn_proto::client_timeouts;
 use thegn_proto::control_wire::MAX_WIRE_FRAME;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -53,9 +54,9 @@ use crate::transport::{
 };
 
 /// Default bound on opening a WebSocket (ticket mint + handshake).
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = client_timeouts::CONNECT;
 /// Default bound on one whole HTTP exchange.
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = client_timeouts::REQUEST;
 /// Default cap on one HTTP response.
 pub const DEFAULT_MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
@@ -568,6 +569,12 @@ pub fn jitter_unit() -> f64 {
 /// clock step can shorten or lengthen one window, never corrupt state
 /// (differences saturate).
 pub fn monotonic_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+/// Milliseconds for input freshness. The wall clock counts time spent asleep.
+/// `Date.now()` matches `monotonic_ms()` here, including its wall-clock step behavior.
+pub fn input_clock_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 

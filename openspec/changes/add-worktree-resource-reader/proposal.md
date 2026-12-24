@@ -36,4 +36,7 @@ bounded text diagnostic and keeps that contract; it is not a byte server.
   integration lands with the access contract and must exercise both together
   before a live viewer is exposed.
 - Beneath-root resolution is Linux-only today (`openat2`); other platforms
-  fail closed with `Unsupported`.
+  fail closed with `Unsupported`. Where Linux cannot use `openat2` (before
+  kernel 5.6, or under a seccomp filter), it walks each component with a
+  no-follow `openat` instead. That walk detects a mount crossing by device
+  number, so it does not see a bind mount of the same filesystem.
