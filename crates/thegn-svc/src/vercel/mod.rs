@@ -572,6 +572,10 @@ pub struct VercelProvider {
 pub struct DeleteWithSnapshotsReport {
     /// Whether the sandbox was confirmed absent before snapshot cleanup.
     pub confirmed_absent: bool,
+    /// Whether this call issued a DELETE and confirmed the sandbox gone.
+    /// False when the first GET already answered 404, which after an
+    /// ambiguous create may only mean the create is not visible yet.
+    pub delete_confirmed: bool,
     /// Snapshot cleanup status, kept separate so callers can retire local
     /// sandbox state while still reporting cleanup failures.
     pub snapshot_cleanup: Result<()>,
@@ -1121,6 +1125,7 @@ impl VercelProvider {
     ) -> Result<(DeleteWithSnapshotsReport, Option<registry::VpsRecord>)> {
         checked_name(name)?;
         let record = self.checked_ledger_record(name).await?;
+        let mut delete_confirmed = false;
         match self.api().get(name, false).await? {
             Some(view) => {
                 let controller = self.controller().await?;
@@ -1131,6 +1136,7 @@ impl VercelProvider {
                 }
                 self.api().delete(name).await?;
                 self.confirm_gone(name).await?;
+                delete_confirmed = true;
             }
             None => {
                 // Already gone: only clear snapshots of a name our ledger holds.
@@ -1139,6 +1145,7 @@ impl VercelProvider {
                     return Ok((
                         DeleteWithSnapshotsReport {
                             confirmed_absent: true,
+                            delete_confirmed: false,
                             snapshot_cleanup: Ok(()),
                         },
                         None,
@@ -1185,6 +1192,7 @@ impl VercelProvider {
         Ok((
             DeleteWithSnapshotsReport {
                 confirmed_absent: true,
+                delete_confirmed,
                 snapshot_cleanup,
             },
             record,
@@ -1637,25 +1645,30 @@ impl VercelProvider {
     }
 
     /// After a create POST that may have taken effect: best-effort delete,
-    /// clearing the intent only when the delete landed. A failed delete keeps
-    /// the record so the reaper and `destroy` can reconcile the leak.
+    /// clearing the intent only when the delete landed. A first GET that
+    /// answers 404 is not proof the create failed (an accepted create may not
+    /// be visible yet), so the intent is kept and the reaper's stale-`creating`
+    /// pass reconciles it.
     async fn cleanup_after_failed_create(&self, name: &str) {
-        let result = match self.delete_with_snapshots_record(name).await {
-            Ok((report, record)) => match report.snapshot_cleanup {
-                Ok(()) => {
-                    self.retire_record(record.as_ref()).await;
-                    Ok(())
-                }
-                Err(error) => Err(error),
+        match self.delete_with_snapshots_record(name).await {
+            Ok((report, record)) if report.delete_confirmed => match report.snapshot_cleanup {
+                Ok(()) => self.retire_record(record.as_ref()).await,
+                Err(error) => tracing::warn!(
+                    sandbox = %name,
+                    "vercel: create failed and cleanup DELETE failed; intent record kept for \
+                     reconciliation: {error:#}"
+                ),
             },
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            tracing::warn!(
+            Ok(_) => tracing::warn!(
+                sandbox = %name,
+                "vercel: create failed and the sandbox is not visible yet; intent record kept \
+                 until the reaper confirms absence"
+            ),
+            Err(error) => tracing::warn!(
                 sandbox = %name,
                 "vercel: create failed and cleanup DELETE failed; intent record kept for \
                  reconciliation: {error:#}"
-            );
+            ),
         }
     }
 }
