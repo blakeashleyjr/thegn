@@ -61,7 +61,8 @@ accounts are left in place; an env defined only by a profile overlay has no
 global table, so removal fails and preserves its credential. If the keyring or
 secrets file refuses or times out, a toast says the token may remain and shows
 a quoted retry command such as `thegn secret rm -- 'team dev'`; backend
-details are in System ▸ Logs. The
+details are in System ▸ Logs. `thegn env rm <name>` follows the same rules and
+exits non-zero with that retry command when the token may remain. The
 selected env expands into labelled rows: placement and provider, health and
 last check, what it is used for (this worktree and its jobs), target, data
 mode, sandbox overlay, failover, and the token state in words (`present` or
@@ -635,7 +636,9 @@ inspect --probe` counts lifetime left the same way). It refuses a record
   stops the machine and prints `stopped <name> (it bills while started)`.
   `--keep-running` (needs `--wait`) skips the stop. Sprites and Vercel
   self-suspend and are untouched. A stop is skipped while another live session
-  is bound to the worktree. Pulls of one worktree are serialised across
+  is bound to the worktree. A `--timeout` that expires leaves the session
+  running; on Fly or machine0 the machine is then stopped once that session
+  exits. Pulls of one worktree are serialised across
   processes by a lock; a second caller waits up to 120 seconds, then reports
   `up to date` or "another pull of <worktree> is running".
 - **Land.** A worktree has a sandbox when its stored location is a provider

@@ -629,6 +629,24 @@ fn print_qr(block: &str) {
     }
 }
 
+/// Create the missing parent of an invitation `--out` path owner-only (0700).
+/// An existing directory keeps its mode: it may be the user's working directory.
+#[cfg(feature = "iroh")]
+fn ensure_invitation_parent(out: &std::path::Path) -> Result<()> {
+    let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if parent.exists() {
+        return Ok(());
+    }
+    thegn_core::fsperm::ensure_private_dir(parent).with_context(|| {
+        format!(
+            "create owner-only invitation directory {}",
+            parent.display()
+        )
+    })
+}
+
 #[cfg(feature = "iroh")]
 fn run_direct(action: DirectAction) -> Result<()> {
     use thegn_svc::control::client::{ControlAddr, ControlClient};
@@ -681,6 +699,10 @@ fn run_direct(action: DirectAction) -> Result<()> {
             } else {
                 None
             };
+            // Before the row is stored, so a failure leaves no undelivered code.
+            if let Some(out) = &out {
+                ensure_invitation_parent(out)?;
+            }
             Db::open()?.put_pairing(&minted.row)?;
             if let Some(out) = &out {
                 thegn_core::fsperm::write_owner_only_new(out, encoded.as_bytes()).with_context(
@@ -1177,6 +1199,39 @@ mod direct_tests {
             assert!(error.contains("invitation file refused"));
             assert!(!error.contains("tgc1_single-use-code"));
         }
+    }
+
+    #[test]
+    fn invitation_out_creates_an_owner_only_parent_and_file() {
+        use thegn_core::fsperm::mode_bits;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("nested").join("dir");
+        let out = dir.join("desktop.invite");
+        ensure_invitation_parent(&out).unwrap();
+        thegn_core::fsperm::write_owner_only_new(&out, INVITATION.as_bytes()).unwrap();
+        assert!(dir.is_dir());
+        // `None` on platforms without mode bits.
+        if let Some(mode) = mode_bits(&dir).unwrap() {
+            assert_eq!(mode, 0o700);
+        }
+        if let Some(mode) = mode_bits(&out).unwrap() {
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn invitation_out_leaves_an_existing_parent_alone() {
+        use thegn_core::fsperm::mode_bits;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        let before = mode_bits(&dir).unwrap();
+        ensure_invitation_parent(&dir.join("x.invite")).unwrap();
+        assert_eq!(mode_bits(&dir).unwrap(), before);
+
+        ensure_invitation_parent(std::path::Path::new("invite.json")).unwrap();
     }
 
     #[derive(clap::Parser)]

@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -50,8 +50,17 @@ const TICK_INTERVAL: Duration = Duration::from_secs(60);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Per-artifact download budget.
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
+/// `[lifecycle] hibernate_retry_secs` as of the last `tick`, in seconds; `0`
+/// until the first tick (then the config default applies).
+static RETRY_SECS: AtomicU64 = AtomicU64::new(0);
+
 /// After a failed cycle, leave the worktree alone this long before retrying.
-const FAILURE_BACKOFF: Duration = Duration::from_secs(30 * 60);
+fn failure_backoff() -> Duration {
+    match RETRY_SECS.load(Ordering::Relaxed) {
+        0 => thegn_core::config::LifecycleConfig::default().hibernate_retry(),
+        secs => Duration::from_secs(secs),
+    }
+}
 /// Age before a crashed-`capturing` row is discarded / a `destroying` row is
 /// re-driven by the healing sweep.
 const HEAL_AFTER_SECS: u64 = 10 * 60;
@@ -79,7 +88,7 @@ fn is_in_failure_backoff(worktree: &str) -> bool {
         .and_then(|failures| {
             failures
                 .get(worktree)
-                .map(|at| at.elapsed() < FAILURE_BACKOFF)
+                .map(|at| at.elapsed() < failure_backoff())
         })
         .unwrap_or(false)
 }
@@ -240,6 +249,7 @@ pub(crate) fn open_store(cfg: &SnapshotStoreConfig) -> anyhow::Result<Box<dyn Sn
 /// Throttled entry, called from the hydration thread next to the reapers.
 /// Cheap when nothing is eligible; the actual cycle runs on its own thread.
 pub fn tick(session: &crate::session::Session, cfg: &Config) {
+    RETRY_SECS.store(cfg.lifecycle.hibernate_retry().as_secs(), Ordering::Relaxed);
     let has_hibernate_enabled_env = cfg.env.values().any(|e| e.provider.hibernate_enabled());
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
@@ -1570,6 +1580,14 @@ mod tests {
         assert_eq!(refreshed, cached);
         assert_eq!(*hibernated_cache().lock().unwrap(), cached);
         *hibernated_cache().lock().unwrap() = original;
+    }
+
+    #[test]
+    fn failure_backoff_uses_configured_retry() {
+        assert_eq!(failure_backoff(), Duration::from_secs(30 * 60));
+        RETRY_SECS.store(120, Ordering::Relaxed);
+        assert_eq!(failure_backoff(), Duration::from_secs(120));
+        RETRY_SECS.store(0, Ordering::Relaxed);
     }
 
     #[test]
