@@ -46,6 +46,10 @@ pub fn build(cfg: &ModelProxyConfig) -> Result<ProxyConfig> {
         "invalid model-proxy config: {}",
         validation_errors.join("; ")
     );
+    // `validate` skips a disabled section, but what is built here is served.
+    if let Some(error) = cfg.listen_error() {
+        anyhow::bail!("invalid model-proxy config: {error}");
+    }
     let listen: SocketAddr = cfg
         .listen
         .parse()
@@ -125,7 +129,9 @@ fn build_route(
             // config time; here we fail safe by simply not routing to it).
             continue;
         };
-        if p.is_cost_bearing() {
+        if p.subscription {
+            price_table.add_subscription(&p.name);
+        } else if p.is_cost_bearing() {
             price_table.add_cost_bearing(&p.name);
             price_table.set_price(
                 format!("{}:{}", p.name, b.model),
@@ -358,6 +364,22 @@ mod tests {
     }
 
     #[test]
+    fn build_refuses_a_non_loopback_listen_even_when_disabled() {
+        let mut cfg = ModelProxyConfig {
+            listen: "0.0.0.0:8383".into(),
+            ..Default::default()
+        };
+        assert!(!cfg.enabled);
+        let Err(error) = build(&cfg) else {
+            panic!("a disabled section must not build an exposed listener");
+        };
+        assert!(error.to_string().contains("allow_non_loopback"), "{error}");
+
+        cfg.allow_non_loopback = true;
+        assert!(build(&cfg).is_ok());
+    }
+
+    #[test]
     fn builds_single_lane_openai_route() {
         // SAFETY: serialized within this test; no other test reads BUILD_K1.
         unsafe { std::env::set_var("BUILD_K1", "secret-value") };
@@ -389,6 +411,61 @@ mod tests {
         assert_eq!(pc.auto_tiers.len(), 1);
         // SAFETY: serialized within this test; no other test reads BUILD_K1.
         unsafe { std::env::remove_var("BUILD_K1") };
+    }
+
+    #[test]
+    fn build_records_subscription_and_unpriced_lanes() {
+        let mut cfg = base_cfg();
+        cfg.providers.push(ProviderEntry {
+            name: "codex".into(),
+            subscription: true,
+            ..Default::default()
+        });
+        cfg.providers.push(ProviderEntry {
+            name: "groq".into(),
+            ..Default::default()
+        });
+        cfg.routes.push(RouteEntry {
+            name: "standard".into(),
+            backends: vec![
+                RouteBackend {
+                    provider: "codex".into(),
+                    model: "gpt".into(),
+                },
+                RouteBackend {
+                    provider: "groq".into(),
+                    model: "llama".into(),
+                },
+            ],
+            ..Default::default()
+        });
+
+        let runtime = build(&cfg).unwrap();
+        let usage = thegn_core::proxy::cost::Usage {
+            prompt_tokens: 1000,
+            completion_tokens: 1000,
+            ..Default::default()
+        };
+        assert_eq!(
+            thegn_core::proxy::cost::cost_usd(
+                &runtime.price_table,
+                "codex",
+                "gpt",
+                usage,
+                None,
+            ),
+            (0.0, thegn_core::proxy::cost::CostSource::Subscription)
+        );
+        assert_eq!(
+            thegn_core::proxy::cost::cost_usd(
+                &runtime.price_table,
+                "groq",
+                "llama",
+                usage,
+                None,
+            ),
+            (0.0, thegn_core::proxy::cost::CostSource::Unknown)
+        );
     }
 
     #[test]

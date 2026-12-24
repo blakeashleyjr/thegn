@@ -138,7 +138,11 @@ cannot invoke actions, mint a WebSocket ticket or open a stream.
 ## Answering from the app (device policy)
 
 Create a phone pairing with `thegn pair phone --worktree /path/to/worktree
---approvals`. Repeat `--worktree` for each allowed worktree. The flag adds
+--approvals`. Repeat `--worktree` for each allowed worktree. You can also
+repeat `--workspace /path/to/repository` to allow every worktree registered
+under that exact repository root, including worktrees registered later. A
+workspace does not match a sibling or nested repository root. At least one
+`--worktree` or `--workspace` is required. The approvals flag adds
 `approvals.list` and `approvals.answer`; it never adds `approvals.redeem`.
 The app sees pending approval requests only when their worktree is in the
 pairing allowlist. Approval history is not returned to the device. Answers

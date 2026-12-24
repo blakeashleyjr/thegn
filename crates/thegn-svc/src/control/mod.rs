@@ -53,6 +53,7 @@ mod idempotency_http;
 pub mod iroh;
 #[cfg(feature = "iroh")]
 mod iroh_session;
+pub mod lead_audit;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
@@ -106,8 +107,9 @@ pub use thegn_core::control_dto::{
 /// Typed calendar-topic bodies are re-exported with the other control wire
 /// DTOs so HTTP, CLI and thin clients share one published schema.
 pub use thegn_core::view::{
-    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, PipelineRowView,
-    PipelineView, PluginCountersView, PluginSegmentView, PluginsView, ShareViewItem, SharesView,
+    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, ContainerViewItem,
+    ContainersView, PipelineRowView, PipelineView, PluginCountersView, PluginSegmentView,
+    PluginsView, ShareViewItem, SharesView,
 };
 
 /// Metadata-only description of one embedded or configured skill. The control

@@ -779,7 +779,9 @@ fn deprovision(
         if !yes {
             let prompt = destroy_all_prompt(ids.len());
             if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
+                return Err(crate::public_refusal(format!(
+                    "{prompt} refusing without a TTY — pass --yes to confirm"
+                )));
             }
             if !super::confirm(&prompt) {
                 outln!("aborted");
@@ -2725,10 +2727,14 @@ fn set_with_sinks(
         if affected > 0 && !yes {
             use std::io::IsTerminal;
             if !std::io::stdin().is_terminal() {
-                anyhow::bail!("{message}; refusing without a TTY — pass --yes to confirm");
+                return Err(crate::public_refusal(format!(
+                    "{message}; refusing without a TTY — pass --yes to confirm"
+                )));
             }
             if !super::confirm(&format!("{message}. Continue?")) {
-                anyhow::bail!("workspace environment selection cancelled");
+                return Err(crate::public_refusal(
+                    "workspace environment selection cancelled",
+                ));
             }
         }
         db.set_workspace_env(&repo_s, name)?;

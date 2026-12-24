@@ -2253,7 +2253,8 @@ pub struct NamedCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
     /// Resume this agent's most recent session on session resurrection, when its
-    /// harness supports resume, instead of launching it cold. Off by default; if
+    /// harness supports resume, instead of launching it cold. Off unless set; the
+    /// built-in `claude` entry and the agents the welcome tour writes turn it on. If
     /// no session can be discovered for the worktree, resurrection falls back to
     /// a cold launch. See [`crate::harness`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -7369,6 +7370,13 @@ impl Config {
             config_warn(diagnostic);
         }
         let mut cfg: Config = toml::from_str(&normalized.body).map_err(|e| format!("{e}"))?;
+        crate::instance::apply_resolved_channel_defaults_to_unset(
+            &mut cfg,
+            &crate::util::home(),
+            &crate::util::xdg_state_home(),
+            env.get("THEGN_CHANNEL").as_deref(),
+            &normalized.body,
+        );
         // The marker only ever lands on a parsed `[env.<name>]`, so a file
         // with none skips this second full parse of the body.
         if !cfg.env.is_empty() {
@@ -7494,6 +7502,12 @@ impl Config {
             Err(e) => {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
+                crate::instance::apply_resolved_channel_defaults(
+                    &mut cfg,
+                    &crate::util::home(),
+                    &crate::util::xdg_state_home(),
+                    env.get("THEGN_CHANNEL").as_deref(),
+                );
                 let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
                     let Some((key, val)) = ov.split_once('=') else {
@@ -7774,7 +7788,7 @@ impl Config {
                     hints: vec![],
                     provider: None,
                     harness: None,
-                    resume: false,
+                    resume: true,
                     route_via_proxy: false,
                     model: None,
                     env: Default::default(),

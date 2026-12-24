@@ -1747,13 +1747,12 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // because only this loop knows which candidate was the last one.
     // An explicit `none`/disabled sandbox is already an intentional host
     // decision. Calling the notice in that case would apply `on_missing` to a
-    // non-miss (including `OnMissing::Fail` → process exit) and probe runtimes
+    // non-miss (including the `OnMissing::Fail` refusal) and probe runtimes
     // that the user did not request. Keep the notice for genuine auto-chain
     // fallback, while preserving the isolation-floor admission above.
     if sb.enabled && sb.backend != thegn_core::config::SandboxBackend::None {
-        // `on_missing = "fail"` refuses THIS pane. The shared notice would
-        // `msg::die` — exiting the whole TUI from a (possibly automatic prewarm)
-        // worker thread with the terminal still in raw mode.
+        // `on_missing = "fail"` refuses THIS pane. The shared notice only
+        // warns, so the refusal has to happen here, before it.
         // An explicit "run on host" answer (the halt modal's choice) still wins.
         if sb.on_missing == thegn_core::config::OnMissing::Fail && !force_host_requested(worktree) {
             return Err(SandboxHalt {

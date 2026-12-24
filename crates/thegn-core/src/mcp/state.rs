@@ -2533,7 +2533,7 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
 
 /// A free-text value's audit stand-in: its length and a short SHA-256 prefix,
 /// never the text.
-fn text_digest(text: &str) -> String {
+pub(crate) fn text_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(text.as_bytes());
     let hex: String = hash.iter().take(6).map(|b| format!("{b:02x}")).collect();

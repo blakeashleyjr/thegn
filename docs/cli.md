@@ -266,6 +266,8 @@ thegn wt rm fix-parser --yes                      # teardown + git + DB
 `wt folder <worktree> (<name> | --clear)` assigns or clears a sidebar folder.
 `wt reopen <path>` clears a worktree's close record and adds it back to the
 sidebar without starting a pane.
+`wt claim [<path>...]` records this thegn instance as the owner of its unowned
+worktrees, or takes over the named ones, so other instances leave them alone.
 `wt new --program <name> [--repos <names>]` creates a feature across a
 program's member repositories. `wt clean [--worktree <path>] [--all] [--force]`
 cleans build artifacts for one or all known worktrees.
@@ -758,6 +760,13 @@ For a direct IP invitation, use:
 thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
+
+`--out` creates a missing parent directory owner-only (0700) and never
+overwrites an existing file. When `THEGN_ADMIN_WRAPPER` is set, as in the server
+image, the startup banner prints the command through that wrapper with
+`read,write,git,exec` scopes, a 10-minute code and
+`--out /data/tmp/desktop.invite`. Remove a used or expired invitation file
+before running it again.
 
 To pair a phone by scanning, add `--qr`. The command prints a one-line
 warning and then the invitation as a terminal QR code; `--out` becomes

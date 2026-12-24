@@ -50,6 +50,18 @@ const MAX_CANCELLABLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// also has a base64 copy. Five full results can exceed the 64 MiB frame cap;
 /// shed display stdout only when the complete serialized response needs it.
 const MAX_BATCH_CMDS: usize = 5;
+/// Worst-case JSON size of one shrunk exec result: base64 stdout, stderr whose
+/// every byte JSON-escapes to `\u00XX` (six bytes), and the fixed field envelope.
+const WORST_RESULT_WIRE_BYTES: usize = MAX_CAPTURE_BYTES.div_ceil(3) * 4
+    + 6 * MAX_CAPTURE_BYTES
+    + 256;
+/// Largest frame the host accepts from an env agent, derived from its output
+/// caps and the `exec.batch` reply after `shrink_batch_for_frame`.
+pub(crate) const HOST_MAX_FRAME_LEN: usize =
+    MAX_BATCH_CMDS * WORST_RESULT_WIRE_BYTES + 64 * 1024;
+/// Pending filesystem events per watch. Consumers need a wake, so full queues
+/// drop new events instead of growing.
+const FS_EVENT_DEPTH: usize = 16;
 /// Per-command limits keep OS argument/environment blocks comfortably below ARG_MAX.
 const MAX_ARGV_ITEMS: usize = 256;
 const MAX_ARGV_BYTES: usize = 256 * 1024;
@@ -647,8 +659,8 @@ struct TypedResponse<T> {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<std::result::Result<serde_json::Value, String>>>>>;
-/// Active `fs.watch` subscriptions: watch_id → the channel delivering its events.
-type Subs = Arc<Mutex<HashMap<u64, Sender<FsEvent>>>>;
+/// Active bounded `fs.watch` subscriptions: watch_id → the channel delivering events.
+type Subs = Arc<Mutex<HashMap<u64, SyncSender<FsEvent>>>>;
 /// Active streaming-process channels: chan → the channel delivering its events.
 type Procs = Arc<Mutex<HashMap<u64, SyncSender<ProcEvent>>>>;
 type DroppedWatches = Arc<(Mutex<Vec<u64>>, std::sync::Condvar)>;
@@ -1244,7 +1256,7 @@ impl BridgeClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.release_dropped_watches();
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(FS_EVENT_DEPTH);
         let watch_id = self.next_watch.fetch_add(1, Ordering::SeqCst);
         // Register before the request so an immediate event can't race the insert.
         self.subs.lock().unwrap().insert(watch_id, tx);
@@ -1718,7 +1730,7 @@ fn reader_loop(
     procs: Procs,
     closed: Arc<AtomicBool>,
 ) {
-    let mut reader = FramedReader::new(reader);
+    let mut reader = FramedReader::with_limit(reader, HOST_MAX_FRAME_LEN);
     loop {
         let body = match reader.read_message() {
             Ok(Some(body)) => body,
@@ -1755,8 +1767,9 @@ fn reader_loop(
                         .and_then(|p| serde_json::from_value::<FsEventNote>(p).ok())
                         && let Some(tx) = subs.lock().unwrap().get(&note.watch_id)
                     {
-                        let _ = tx.send(FsEvent {
-                            // best-effort: subscriber may be gone
+                        let _ = tx.try_send(FsEvent {
+                            // Best-effort and bounded: a full queue already has
+                            // a pending wake; a disconnected one was dropped.
                             paths: note.paths,
                             kind: note.kind,
                         });
@@ -2814,18 +2827,18 @@ where
     response
 }
 
-/// Keep an `exec.batch` reply under the frame cap. Each result carries stdout
-/// twice (display `stdout` plus byte-exact `stdout_b64`) and JSON escapes control
-/// bytes sixfold, so five full captures can exceed `MAX_FRAME_LEN` and make the
+/// Keep an `exec.batch` reply under the host reader's frame limit. Each result
+/// carries stdout twice (display `stdout` plus byte-exact `stdout_b64`) and JSON escapes control
+/// bytes sixfold, so five full captures can exceed the host limit and make the
 /// host drop the whole connection. Measure the complete response, including its
-/// envelope, through a bounded counter that stops once the frame cap is exceeded,
+/// envelope, through a bounded counter that stops once the host limit is exceeded,
 /// rather than allocating a throwaway copy of the whole reply. Batches that fit
 /// retain their display output; the client rebuilds `stdout` from `stdout_b64` if
 /// the display copy must be shed.
 fn shrink_batch_for_frame(response: &mut TypedResponse<Vec<ExecResult>>) {
     let mut counter = FrameSizeCounter { len: 0 };
     let exceeds_frame = serde_json::to_writer(&mut counter, response).is_err()
-        || counter.len > framing::MAX_FRAME_LEN;
+        || counter.len > HOST_MAX_FRAME_LEN;
     if exceeds_frame && let Some(results) = response.ok.as_mut() {
         for result in results {
             result.stdout.clear();
@@ -2834,7 +2847,7 @@ fn shrink_batch_for_frame(response: &mut TypedResponse<Vec<ExecResult>>) {
 }
 
 /// Counts serialized frame bytes without retaining them and aborts as soon as
-/// the response exceeds the shared frame limit.
+/// the response exceeds the host reader limit.
 struct FrameSizeCounter {
     len: usize,
 }
@@ -2842,7 +2855,7 @@ struct FrameSizeCounter {
 impl Write for FrameSizeCounter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.len = self.len.saturating_add(bytes.len());
-        if self.len > framing::MAX_FRAME_LEN {
+        if self.len > HOST_MAX_FRAME_LEN {
             return Err(std::io::Error::other("bridge frame exceeds limit"));
         }
         Ok(bytes.len())
@@ -3819,7 +3832,7 @@ mod tests {
     fn invalid_framing_closes_bridge_and_releases_all_subscribers() {
         let (request_tx, request_rx) = std::sync::mpsc::channel();
         let pending: Pending = Arc::new(Mutex::new(HashMap::from([(7, request_tx)])));
-        let (fs_tx, fs_rx) = std::sync::mpsc::channel();
+        let (fs_tx, fs_rx) = sync_channel(FS_EVENT_DEPTH);
         let subs: Subs = Arc::new(Mutex::new(HashMap::from([(1, fs_tx)])));
         let (proc_tx, proc_rx) = sync_channel(PROC_EVENT_DEPTH);
         let procs: Procs = Arc::new(Mutex::new(HashMap::from([(1, proc_tx)])));
@@ -3846,6 +3859,111 @@ mod tests {
         assert!(pending.lock().unwrap().is_empty());
         assert!(subs.lock().unwrap().is_empty());
         assert!(procs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_reader_closes_bridge_on_frame_above_host_limit() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(7, request_tx)])));
+        let (fs_tx, fs_rx) = sync_channel(FS_EVENT_DEPTH);
+        let subs: Subs = Arc::new(Mutex::new(HashMap::from([(1, fs_tx)])));
+        let (proc_tx, proc_rx) = sync_channel(PROC_EVENT_DEPTH);
+        let procs: Procs = Arc::new(Mutex::new(HashMap::from([(1, proc_tx)])));
+        let closed = Arc::new(AtomicBool::new(false));
+        let header = format!("Content-Length: {}\r\n\r\n", HOST_MAX_FRAME_LEN + 1);
+
+        reader_loop(
+            std::io::Cursor::new(header.into_bytes()),
+            pending.clone(),
+            subs.clone(),
+            procs.clone(),
+            closed.clone(),
+        );
+
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(matches!(request_rx.try_recv(), Ok(Err(_))));
+        assert!(matches!(
+            fs_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(proc_rx.try_recv(), Ok(ProcEvent::Exit { code: -1 })));
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(subs.lock().unwrap().is_empty());
+        assert!(procs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_reader_accepts_20_mib_frame() {
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(7, request_tx)])));
+        let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
+        let procs: Procs = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let body = format!(r#"{{"id":7,"ok":"{}"}}"#, "x".repeat(20 * 1024 * 1024));
+
+        reader_loop(
+            std::io::Cursor::new(framing::encode(&body)),
+            pending,
+            subs,
+            procs,
+            closed.clone(),
+        );
+
+        assert_eq!(
+            request_rx
+                .try_recv()
+                .unwrap()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .len(),
+            20 * 1024 * 1024
+        );
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn host_frame_limit_covers_worst_case_batch_reply() {
+        let nul = "\0".repeat(MAX_CAPTURE_BYTES);
+        let b64_len = MAX_CAPTURE_BYTES.div_ceil(3) * 4;
+        let b64 = "A".repeat(b64_len);
+        let results = (0..MAX_BATCH_CMDS)
+            .map(|_| ExecResult {
+                stdout: nul.clone(),
+                stdout_b64: Some(b64.clone()),
+                stderr: nul.clone(),
+                exit: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+            .collect::<Vec<_>>();
+        let mut response = typed_resp_ok(1, results);
+
+        shrink_batch_for_frame(&mut response);
+        let wire = serde_json::to_string(&response).unwrap();
+
+        assert!(wire.len() <= HOST_MAX_FRAME_LEN, "{} bytes", wire.len());
+    }
+
+    #[test]
+    fn fs_event_flood_is_bounded_and_never_blocks_reader() {
+        let (tx, rx) = sync_channel(FS_EVENT_DEPTH);
+        let subs: Subs = Arc::new(Mutex::new(HashMap::from([(1, tx)])));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let procs: Procs = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let event = framing::encode(
+            r#"{"method":"fs.event","params":{"watch_id":1,"paths":["a"],"kind":"modify"}}"#,
+        );
+        let mut wire = Vec::with_capacity(event.len() * 10_000);
+        for _ in 0..10_000 {
+            wire.extend_from_slice(&event);
+        }
+
+        reader_loop(std::io::Cursor::new(wire), pending, subs, procs, closed);
+
+        let queued = rx.try_iter().count();
+        assert!((1..=FS_EVENT_DEPTH).contains(&queued));
     }
 
     #[test]
@@ -5251,8 +5369,7 @@ mod tests {
 
     #[test]
     fn exec_batch_reply_preserves_display_stdout_when_the_full_frame_fits() {
-        // Three NUL-heavy results serialize to about 40 MiB: above the former
-        // 32 MiB cutoff, but still within the actual 64 MiB frame budget.
+        // Two NUL-heavy results stay below the host limit and retain display stdout.
         let cmd = vec![
             "sh".to_string(),
             "-c".into(),
@@ -5261,7 +5378,7 @@ mod tests {
         let req = Request {
             id: 1,
             method: "exec.batch".into(),
-            params: serde_json::json!({"cmds": vec![cmd; 3], "env": []}),
+            params: serde_json::json!({"cmds": vec![cmd; 2], "env": []}),
         };
         let response = exec_batch_response(
             &req,
@@ -5270,10 +5387,10 @@ mod tests {
         );
         assert!(response.err.is_none(), "{:?}", response.err);
         let wire = serde_json::to_string(&response).unwrap();
-        assert!(wire.len() > framing::MAX_FRAME_LEN / 2);
-        assert!(wire.len() < framing::MAX_FRAME_LEN, "{} bytes", wire.len());
+        assert!(wire.len() > 16 * 1024 * 1024);
+        assert!(wire.len() <= HOST_MAX_FRAME_LEN, "{} bytes", wire.len());
         let results = response.ok.unwrap();
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 2);
         for result in results {
             assert_eq!(result.stdout.len(), 1_048_576);
             assert!(result.stdout.chars().all(|byte| byte == '\0'));
@@ -6218,7 +6335,7 @@ mod tests {
         });
         let sock = TcpStream::connect(addr).unwrap();
         let c = BridgeClient::new(sock.try_clone().unwrap(), sock).unwrap();
-        let (tx, rx) = channel::<FsEvent>();
+        let (tx, rx) = sync_channel::<FsEvent>(FS_EVENT_DEPTH);
         c.subs.lock().unwrap().insert(3, tx);
         // recv must err (sender dropped by reader_loop close), not time out.
         match rx.recv_timeout(Duration::from_secs(10)) {

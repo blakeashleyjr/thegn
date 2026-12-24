@@ -48,8 +48,9 @@ use std::time::Duration;
 
 use thegn_core::config::Config;
 use thegn_core::view::{
-    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1, MetricHealthView, MetricsView, SessionsView, SidebarView,
-    TopicId, UsageView, ViewCache, ViewCommand, ViewOutcome, WeatherView,
+    ContainersView, FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1, MetricHealthView, MetricsView,
+    SessionsView, SidebarView, TopicId, UsageView, ViewCache, ViewCommand, ViewOutcome,
+    WeatherView,
 };
 use thegn_core::weather::WeatherSnapshot;
 use thegn_ui_core::Waker;
@@ -123,6 +124,28 @@ pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
     }
     if crate::lead::enabled(cfg) {
         wanted.push(TopicId::Lead);
+    }
+    wanted
+}
+
+/// Whether the TUI talks to a remote service: a `--connect` origin, else a
+/// non-blank `THEGN_CONNECT` (the same precedence `open_for_tui` uses). A
+/// remote TUI draws workspace facts from the service's topics; the System
+/// tab labels the sections that still show this seat's own data.
+pub(crate) fn is_remote_origin(connect_flag: Option<&str>, connect_env: Option<&str>) -> bool {
+    connect_flag
+        .into_iter()
+        .chain(connect_env)
+        .any(|origin| !origin.trim().is_empty())
+}
+
+/// The topics a feed subscribes: what the configuration draws, plus the
+/// workspace topics a remote TUI needs so the System tab does not show this
+/// machine's facts as the service host's. Locally the container ticker lists
+/// this machine, which *is* the service host, so no topic is needed.
+pub(crate) fn wanted_for(mut wanted: Vec<TopicId>, remote: bool) -> Vec<TopicId> {
+    if remote && !wanted.contains(&TopicId::Containers) {
+        wanted.push(TopicId::Containers);
     }
     wanted
 }
@@ -226,6 +249,8 @@ struct Live {
 pub(crate) struct ViewFeed {
     cfg: Arc<Config>,
     connect_flag: Option<String>,
+    /// [`is_remote_origin`] for this feed, fixed at construction.
+    remote: bool,
     waker: Arc<dyn Waker>,
     rt: tokio::runtime::Handle,
     link: Link,
@@ -252,9 +277,13 @@ impl ViewFeed {
         connect_flag: Option<String>,
     ) -> Self {
         let (tx, inbox) = std::sync::mpsc::channel();
+        // Unset or not UTF-8 is no origin, the same as blank.
+        let connect_env = std::env::var("THEGN_CONNECT").unwrap_or_default();
+        let remote = is_remote_origin(connect_flag.as_deref(), Some(&connect_env));
         let mut feed = Self {
             cfg: Arc::new(cfg.clone()),
             connect_flag,
+            remote,
             waker,
             rt,
             link: Link::Idle,
@@ -272,6 +301,11 @@ impl ViewFeed {
         feed
     }
 
+    /// Whether this feed talks to a remote service ([`is_remote_origin`]).
+    pub(crate) fn is_remote(&self) -> bool {
+        self.remote
+    }
+
     /// The cache the `apply_*` functions read.
     #[cfg(test)]
     pub(crate) fn cache(&self) -> &ViewCache {
@@ -282,6 +316,7 @@ impl ViewFeed {
     /// first topic is wanted, drops it when the last one goes, and otherwise
     /// subscribes or unsubscribes on the live stream at the next drain.
     pub(crate) fn set_wanted(&mut self, topics: Vec<TopicId>) {
+        let topics = wanted_for(topics, self.remote);
         if self.wanted == topics && !matches!(self.link, Link::GaveUp) {
             return;
         }
@@ -469,6 +504,10 @@ impl ViewFeed {
             }
             _ => {}
         }
+        if model.view_remote != self.remote {
+            model.view_remote = self.remote;
+            applied.raise(Channel::Chrome);
+        }
         for topic in updated {
             match topic {
                 TopicId::Weather => {
@@ -523,6 +562,13 @@ impl ViewFeed {
                                 channel(&topic)
                             });
                         }
+                    }
+                }
+                TopicId::Containers => {
+                    if let Some(view) = self.cache.containers()
+                        && apply_containers(model, view, &self.cfg.profile)
+                    {
+                        applied.raise(channel(&topic));
                     }
                 }
                 TopicId::Worktrees => {
@@ -859,6 +905,47 @@ fn restart_daemon_status(missing: &[String]) -> String {
 }
 
 // --- folding topics into the model ---------------------------------------------------
+
+/// Fold the cached `containers` topic into the Sandbox section's model: the
+/// service host's listing replaces the one the local ticker would have drawn.
+/// Ownership is stamped against the daemon-fed worktree registry exactly as
+/// the local listing is, and the active worktree's container health follows.
+/// `true` when anything drawn changed.
+pub(crate) fn apply_containers(
+    model: &mut crate::chrome::FrameModel,
+    view: &ContainersView,
+    profile: &str,
+) -> bool {
+    let mut containers: Vec<thegn_core::sandbox::ContainerInfo> = view
+        .items
+        .iter()
+        .map(|item| thegn_core::sandbox::ContainerInfo {
+            name: item.name.clone(),
+            image: item.image.clone(),
+            status: item.status.clone(),
+            ours: item.ours,
+            backend: item.backend.clone(),
+            cpu: String::new(),
+            mem: String::new(),
+            net: String::new(),
+            containment: "worktree+caches".into(),
+            mounts: String::new(),
+        })
+        .collect();
+    crate::handlers::sandbox_panel::stamp_ownership(
+        &mut containers,
+        &model.sidebar_db_worktrees,
+        profile,
+    );
+    let health = crate::run::container_health_for(&model.active_container_name, &containers);
+    let changed = !model.containers_listed
+        || model.containers != containers
+        || model.container_health != health;
+    model.containers_listed = true;
+    model.containers = containers;
+    model.container_health = health;
+    changed
+}
 
 /// Fold the cached `weather` topic into the model's reading. `true` when the
 /// reading changed.

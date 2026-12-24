@@ -75,6 +75,12 @@ least one non-empty member name; an empty filter is a public usage refusal.
 - **WHEN** `thegn wt rm <local> --yes --discard-sandbox` runs on a checkout with an untracked file
 - **THEN** removal is refused, the file survives, and the error names `--discard-changes`
 
+#### Scenario: Refuse dirty local removal before closing anything
+
+- **WHEN** `thegn wt rm <local>` runs without `--discard-changes` on a checkout with uncommitted changes
+- **THEN** removal is refused before session-end hooks, pre-destroy hooks, or runtime teardown run
+- **AND** the error names a dirty path and says to commit or stash first
+
 #### Scenario: Already missing sandbox
 
 - **WHEN** `thegn wt rm <path> --yes` finds that the provider sandbox is not found

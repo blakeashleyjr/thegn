@@ -166,6 +166,7 @@ mod loop_policy;
 mod lsp;
 mod lsp_admission;
 mod machine0_bridge;
+mod maintenance_status;
 mod managed_ssh_rotation;
 mod managed_tool;
 mod mascot;
@@ -245,7 +246,7 @@ mod pr_authorship;
 mod pr_driver;
 mod pr_head_outcome;
 mod pr_view;
-mod predict;
+use thegn_ui_core::predict;
 mod preview;
 mod preview_fetch;
 mod preview_forward;
@@ -841,7 +842,7 @@ pub enum Command {
         full: bool,
         /// A doctor sub-verb (e.g. `bundle`). With none, print the report.
         #[command(subcommand)]
-        action: Option<DoctorAction>,
+        action: Option<cmd::doctor::Action>,
     },
     /// Inspect or tidy the state database and its recovery copies.
     Db {
@@ -1067,18 +1068,6 @@ pub enum Command {
         /// Command to run (empty ⇒ a login shell).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
-    },
-}
-
-/// Sub-verbs of `thegn doctor`. `bundle` lives here (not under a top-level
-/// `thegn debug`, which is the BugStalker debugger namespace).
-#[derive(Subcommand, Clone)]
-pub enum DoctorAction {
-    /// Write a redacted debug support bundle (doctor JSON, redacted config,
-    /// bounded log tails, crash reports) as one tar.gz, printing a manifest.
-    Bundle {
-        #[command(flatten)]
-        args: cmd::bundle::BundleArgs,
     },
 }
 
@@ -1747,6 +1736,16 @@ fn install_credential_audit_sink() {
 #[cfg(test)]
 mod user_error_tests {
     use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
+
+    #[test]
+    fn wt_rm_tty_refusal_reaches_the_user() {
+        let error = crate::cmd::wt::require_rm_confirmation_tty(false, "remove worktree /w?")
+            .expect_err("wt rm without --yes must refuse without a TTY");
+
+        let message = user_error_message(&error);
+        assert!(message.contains("pass --yes to confirm"));
+        assert_ne!(message, GENERIC_USER_ERROR);
+    }
 
     #[test]
     fn command_error_hides_internal_error_details() {
@@ -3069,9 +3068,12 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     use thegn_core::channel::Feature;
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
-        Command::Lead { .. } => ("lead", Feature::Lead),
         Command::Worker { .. } => ("worker", Feature::CloudWorkers),
         Command::Placement { .. } => ("placement", Feature::Placement),
+        // `thegn lead` is not channel-gated here: `login` is gated on the
+        // effective config (`thegn_core::channel::lead_enabled` via the clamp)
+        // and the kill switch (`pause`/`resume`/`status`) must work on every
+        // channel.
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
         // TCP/unix control API) are stable. Iroh commands keep their Remote
         // intent tag; relay mode has an additional dev-only channel check.
@@ -3536,19 +3538,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Api { action } => cmd::api::run(&cfg, action),
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
-        Command::Keys { action } => {
-            let repo_root = repo_context.as_deref().and_then(thegn_core::repo::toplevel);
-            let root = repo_root.as_deref();
-            let slug = root.and_then(|path| {
-                let db = thegn_core::db::Db::open_read_only_current()
-                    .ok()
-                    .flatten()?;
-                thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
-                    .ok()
-                    .flatten()
-            });
-            cmd::keys::run_with_context(&cfg, &action, root, slug.as_deref())
-        }
+        Command::Keys { action } => cmd::keys::run_cli(&cfg, &action, repo_context.as_deref()),
         Command::Db { action } => cmd::db::run(action),
         Command::Doctor {
             json,
@@ -3557,33 +3547,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             fix_terminal,
             full,
             action,
-        } => {
-            if (fix || fix_terminal) && action.is_some() {
-                anyhow::bail!("doctor fix options cannot be combined with a subcommand");
-            }
-            if fix && fix_terminal {
-                anyhow::bail!("--fix and --fix-terminal cannot be combined");
-            }
-            if fix_terminal && json {
-                anyhow::bail!("--fix-terminal cannot be combined with --json");
-            }
-            match action {
-                Some(DoctorAction::Bundle { args }) => {
-                    cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
-                }
-                None => cmd::doctor::run(
-                    &cfg,
-                    json,
-                    strict,
-                    fix,
-                    fix_terminal,
-                    full,
-                    config_path,
-                    repo_context,
-                    &cli.overrides,
-                ),
-            }
-        }
+        } => cmd::doctor::run_cli(
+            &cfg,
+            json,
+            strict,
+            fix,
+            fix_terminal,
+            full,
+            action,
+            config_path,
+            repo_context,
+            &cli.overrides,
+        ),
         // Dispatched before run_subcommand (it falls through to the TUI);
         // unreachable here, kept for match exhaustiveness.
         Command::Setup => Ok(()),
@@ -3632,12 +3607,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Views { action } => cmd::views::run(&cfg, action),
         Command::Attach { session } => cmd::attach::run(&cfg, session),
         Command::Pair { action } => cmd::pair::run(&cfg, action),
-        Command::Daemon { socket, action } => match action {
-            // `thegn daemon stop` (and any future daemon verb) drives the
-            // control socket; bare `thegn daemon [--socket]` runs the daemon.
-            Some(action) => cmd::daemon::run(&cfg, action),
-            None => daemon::run_blocking(&cfg, socket),
-        },
+        Command::Daemon { socket, action } => cmd::daemon::run_or_serve(&cfg, socket, action),
         Command::Bridge => {
             // The resident agent: framed protocol over stdio until EOF. stdout is
             // the protocol channel — nothing else may write to it.
@@ -3775,9 +3745,56 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod stable_refusal_tests {
-    #[cfg(feature = "iroh")]
     use super::command_channel_refusal;
     use super::stable_refusal_message;
+
+    fn parse(argv: &[String]) -> super::Cli {
+        use clap::Parser;
+        super::Cli::try_parse_from(argv).expect("lead arguments parse")
+    }
+
+    #[test]
+    fn stable_preview_lead_login_pane_is_not_refused() {
+        use thegn_core::channel::{Channel, lead_enabled};
+
+        let argv = crate::lead::setup::pane_argv_for("/bin/thegn", false, &Default::default(), &["lead", "login"]);
+        let cli = parse(&argv);
+        let command = cli.command.as_ref().expect("lead command");
+        assert!(command_channel_refusal(command, Channel::Stable).is_none());
+
+        let mut cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig {
+                preview: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(lead_enabled(&cfg, Channel::Stable));
+        let _dropped = cfg.clamp_to_channel(Channel::Stable);
+        assert!(cfg.lead.is_some());
+    }
+
+    #[test]
+    fn lead_kill_switch_is_never_channel_refused() {
+        use thegn_core::channel::Channel;
+
+        for verb in [
+            &["lead", "pause"][..],
+            &["lead", "pause", "--keep-sessions"],
+            &["lead", "resume"],
+            &["lead", "status"],
+            &["lead", "status", "--json"],
+        ] {
+            let mut argv = vec!["thegn".to_string()];
+            argv.extend(verb.iter().map(|s| (*s).to_string()));
+            let cli = parse(&argv);
+            let command = cli.command.as_ref().expect("lead command");
+            for channel in [Channel::Stable, Channel::Dev] {
+                assert!(command_channel_refusal(command, channel).is_none());
+            }
+            assert!(super::experimental_command(command).is_none());
+        }
+    }
 
     #[test]
     fn direct_iroh_refusal_names_the_stable_alternative() {

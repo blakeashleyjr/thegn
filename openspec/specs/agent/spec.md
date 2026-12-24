@@ -394,6 +394,13 @@ from plain shell/tool panes.
 - **THEN** the worktree's remembered agent is restored from `worktrees.agent`
   and used for resurrection and attribution
 
+#### Scenario: Built-in resumable agents resume after a reboot
+
+- **WHEN** the user has no `[[agents]]` and a worktree's remembered agent is
+  the built-in `claude` with a session recorded for that worktree
+- **THEN** resurrection launches `claude --resume <id>`; an entry the user
+  wrote without `resume` still launches cold
+
 #### Scenario: Resume discovery matches the effective harness
 
 - **WHEN** a remembered agent resumes a worktree with transcripts from several

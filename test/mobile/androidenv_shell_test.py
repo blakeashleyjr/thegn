@@ -36,7 +36,7 @@ def mobile_block(flake: str) -> str | None:
     return None if start < 0 or end < 0 else flake[start:end]
 
 
-def test_mobile_shell_uses_androidenv(flake: str, _readme: str) -> list[str]:
+def test_mobile_shell_uses_androidenv(flake: str, _readme: str, _gradle: str) -> list[str]:
     problems: list[str] = []
     shell = mobile_block(flake)
     if shell is None:
@@ -52,7 +52,7 @@ def test_mobile_shell_uses_androidenv(flake: str, _readme: str) -> list[str]:
     return problems
 
 
-def test_ndk_is_r28_or_newer(flake: str, _readme: str) -> list[str]:
+def test_ndk_is_r28_or_newer(flake: str, _readme: str, _gradle: str) -> list[str]:
     match = re.search(r'\bandroidNdkVersion\s*=\s*"([^"]+)"\s*;', flake)
     if match is None:
         return ["flake.nix androidNdkVersion binding is missing"]
@@ -63,7 +63,7 @@ def test_ndk_is_r28_or_newer(flake: str, _readme: str) -> list[str]:
     return []
 
 
-def test_licence_scoped(flake: str, _readme: str) -> list[str]:
+def test_licence_scoped(flake: str, _readme: str, _gradle: str) -> list[str]:
     problems: list[str] = []
     android_import = block_after(flake, "androidPkgs = import nixpkgs")
     license_setting = "config.android_sdk.accept_license = true;"
@@ -105,7 +105,7 @@ def test_licence_scoped(flake: str, _readme: str) -> list[str]:
     return problems
 
 
-def test_default_shell_has_no_android(flake: str, _readme: str) -> list[str]:
+def test_default_shell_has_no_android(flake: str, _readme: str, _gradle: str) -> list[str]:
     problems: list[str] = []
     for shell_name in ("default", "ci"):
         shell = block_after(flake, f"devShells.{shell_name} = pkgs.mkShell")
@@ -116,7 +116,7 @@ def test_default_shell_has_no_android(flake: str, _readme: str) -> list[str]:
     return problems
 
 
-def test_mobile_shell_exports_paths(flake: str, _readme: str) -> list[str]:
+def test_mobile_shell_exports_paths(flake: str, _readme: str, _gradle: str) -> list[str]:
     shell = mobile_block(flake)
     if shell is None:
         return ["flake.nix devShells.mobile is missing"]
@@ -135,7 +135,7 @@ def test_mobile_shell_exports_paths(flake: str, _readme: str) -> list[str]:
     return problems
 
 
-def test_readme_versions_match_flake(flake: str, readme: str) -> list[str]:
+def test_readme_versions_match_flake(flake: str, readme: str, _gradle: str) -> list[str]:
     bindings = {
         "androidPlatformVersion": "36",
         "androidBuildToolsVersion": "36.0.0",
@@ -153,6 +153,39 @@ def test_readme_versions_match_flake(flake: str, readme: str) -> list[str]:
     return problems
 
 
+def test_gradle_sdk_matches_flake(flake: str, _readme: str, gradle: str) -> list[str]:
+    bindings = (
+        ("compileSdk", "androidPlatformVersion", r"compileSdk\s*=\s*(\d+)"),
+        ("targetSdk", "androidPlatformVersion", r"targetSdk\s*=\s*(\d+)"),
+        (
+            "buildToolsVersion",
+            "androidBuildToolsVersion",
+            r'buildToolsVersion\s*=\s*"([^"]+)"',
+        ),
+        ("ndkVersion", "androidNdkVersion", r'ndkVersion\s*=\s*"([^"]+)"'),
+    )
+    problems: list[str] = []
+    for key, binding, gradle_pattern in bindings:
+        expected = re.search(rf'\b{binding}\s*=\s*"([^"]+)"\s*;', flake)
+        actual = re.search(rf"\b{gradle_pattern}", gradle)
+        if actual is None:
+            problems.append(f"gradle {key} is missing")
+        elif expected is None:
+            problems.append(f"flake.nix {binding} is missing")
+        elif actual.group(1) != expected.group(1):
+            problems.append(
+                f"gradle {key} {actual.group(1)} does not match {binding} {expected.group(1)}"
+            )
+    return problems
+
+
+def test_mobile_shell_has_gradle(flake: str, _readme: str, _gradle: str) -> list[str]:
+    shell = mobile_block(flake)
+    if shell is None or not re.search(r"\bpkgs\.gradle(_\d+)?\b", shell):
+        return ["devShells.mobile does not provide gradle"]
+    return []
+
+
 CHECKS = (
     test_mobile_shell_uses_androidenv,
     test_ndk_is_r28_or_newer,
@@ -160,43 +193,66 @@ CHECKS = (
     test_default_shell_has_no_android,
     test_mobile_shell_exports_paths,
     test_readme_versions_match_flake,
+    test_gradle_sdk_matches_flake,
+    test_mobile_shell_has_gradle,
 )
 
 
-def problems_for(flake: str, readme: str) -> list[str]:
-    return [problem for check in CHECKS for problem in check(flake, readme)]
+def problems_for(flake: str, readme: str, gradle: str) -> list[str]:
+    return [problem for check in CHECKS for problem in check(flake, readme, gradle)]
 
 
 def selftest() -> list[str]:
     flake = (ROOT / "flake.nix").read_text(encoding="utf-8")
     readme = (ROOT / "mobile/README.md").read_text(encoding="utf-8")
+    gradle = (ROOT / "gui/platform/android/app/build.gradle.kts").read_text(encoding="utf-8")
     problems: list[str] = []
     old_ndk = flake.replace(
         'androidNdkVersion = "28.2.13676358";',
         'androidNdkVersion = "27.2.12479018";',
     )
-    if not any("older than r28" in item for item in problems_for(old_ndk, readme)):
+    if not any("older than r28" in item for item in problems_for(old_ndk, readme, gradle)):
         problems.append("selftest: an r27 NDK mutation was not rejected")
     broad_unfree = flake.replace(
         "config.android_sdk.accept_license = true;",
         "allowUnfree = true;\n        config.android_sdk.accept_license = true;",
     )
-    if not any("allowUnfree globally" in item for item in problems_for(broad_unfree, readme)):
+    if not any(
+        "allowUnfree globally" in item for item in problems_for(broad_unfree, readme, gradle)
+    ):
         problems.append("selftest: global allowUnfree was not rejected")
     broadened_android = flake.replace(
         '"cmake"\n      ];',
         '"cmake"\n        "steam"\n      ];',
     )
-    if not any("exactly match" in item for item in problems_for(broadened_android, readme)):
+    if not any("exactly match" in item for item in problems_for(broadened_android, readme, gradle)):
         problems.append("selftest: an unrelated unfree name was not rejected")
     drifting_ndk = flake.replace(
         "ndkVersions = [androidNdkVersion];",
         'ndkVersions = ["27.2.12479018"];',
     )
     if not any(
-        "must use androidNdkVersion" in item for item in problems_for(drifting_ndk, readme)
+        "must use androidNdkVersion" in item for item in problems_for(drifting_ndk, readme, gradle)
     ):
         problems.append("selftest: an NDK composition version drift was not rejected")
+    drifting_compile_sdk = gradle.replace("compileSdk = 36", "compileSdk = 35")
+    if not any(
+        "does not match androidPlatformVersion" in item
+        for item in problems_for(flake, readme, drifting_compile_sdk)
+    ):
+        problems.append("selftest: a compileSdk mismatch was not rejected")
+    missing_build_tools = gradle.replace('    buildToolsVersion = "36.0.0"\n', "")
+    if not any(
+        "buildToolsVersion is missing" in item
+        for item in problems_for(flake, readme, missing_build_tools)
+    ):
+        problems.append("selftest: a missing buildToolsVersion was not rejected")
+    missing_gradle = flake.replace("pkgs.gradle_8", "pkgs.gradle_removed")
+    if not any(
+        "does not provide gradle" in item
+        for item in problems_for(missing_gradle, readme, gradle)
+    ):
+        problems.append("selftest: a missing Gradle package was not rejected")
     return problems
 
 
@@ -213,7 +269,10 @@ def main() -> int:
     else:
         flake = (ROOT / "flake.nix").read_text(encoding="utf-8")
         readme = (ROOT / "mobile/README.md").read_text(encoding="utf-8")
-        problems = problems_for(flake, readme)
+        gradle = (ROOT / "gui/platform/android/app/build.gradle.kts").read_text(
+            encoding="utf-8"
+        )
+        problems = problems_for(flake, readme, gradle)
     for problem in problems:
         print(f"ERROR: {problem}", file=sys.stderr)
     return 1 if problems else 0
