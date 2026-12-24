@@ -2420,23 +2420,7 @@ async fn run(
                 });
             }
             if let Some(health_bind) = health_bind {
-                let db_probe = {
-                    let db = db.clone();
-                    health::probe(move || {
-                        let db = match db.lock() {
-                            Ok(db) => db,
-                            Err(_) => {
-                                return health::Check::failed("state database lock is poisoned");
-                            }
-                        };
-                        match db.data_version() {
-                            Ok(_) => health::Check::ready(),
-                            Err(error) => health::Check::failed(format!(
-                                "state database query failed: {error}"
-                            )),
-                        }
-                    })
-                };
+                let db_probe = health::db_probe(db.clone());
                 let daemon_probe = {
                     let svc = svc.clone();
                     let shutdown = shutdown.clone();

@@ -7,9 +7,10 @@
 //! or a pairing credential.
 //!
 //! Readiness is evaluated off the event loop because the database probe runs a
-//! real SQLite query. The daemon and relay probes read live state only.
+//! real SQLite query; it never waits on the shared DB mutex (a held lock reports
+//! `state database busy`). The daemon and relay probes read live state only.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, TryLockError};
 
 use axum::{
     Json, Router,
@@ -70,6 +71,27 @@ pub(crate) type Probe = Arc<dyn Fn() -> Check + Send + Sync>;
 
 pub(crate) fn probe(check: impl Fn() -> Check + Send + Sync + 'static) -> Probe {
     Arc::new(check)
+}
+
+/// Readiness probe for the shared state database.
+///
+/// Uses `try_lock` so a long-running `with_db` closure holding the mutex turns
+/// into an immediate "busy" 503 instead of a probe that parks a blocking-pool
+/// thread until the lock frees (THE-4199).
+pub(crate) fn db_probe(db: Arc<Mutex<thegn_core::db::Db>>) -> Probe {
+    probe(move || {
+        let db = match db.try_lock() {
+            Ok(db) => db,
+            Err(TryLockError::WouldBlock) => return Check::failed("state database busy"),
+            Err(TryLockError::Poisoned(_)) => {
+                return Check::failed("state database lock is poisoned");
+            }
+        };
+        match db.data_version() {
+            Ok(_) => Check::ready(),
+            Err(error) => Check::failed(format!("state database query failed: {error}")),
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -141,6 +163,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use serde_json::Value;
+    use std::time::Duration;
+    use thegn_core::db::Db;
     use tower::ServiceExt as _;
 
     fn fixed(check: Check) -> Probe {
@@ -177,6 +201,59 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap_or(Value::Null)
         };
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn db_probe_reports_busy_when_db_mutex_is_held() {
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _guard = db.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().ok();
+            }
+        });
+        locked_rx.recv().unwrap();
+        let app = router(HealthState::new(
+            db_probe(db.clone()),
+            fixed(Check::ready()),
+            fixed(Check::disabled()),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(3), get(&app, "/ready")).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let (status, body) = result.expect("/ready must not block on the DB mutex");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["checks"]["db"]["ready"], false);
+        assert_eq!(body["checks"]["db"]["reason"], "state database busy");
+        assert_eq!(get(&app, "/ready").await.0, StatusCode::OK);
+    }
+
+    #[test]
+    fn db_probe_is_ready_for_an_unlocked_database() {
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        assert_eq!((db_probe(db))(), Check::ready());
+    }
+
+    #[test]
+    fn db_probe_reports_poisoned_lock() {
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _guard = db.lock().unwrap();
+                panic!("poison");
+            }
+        })
+        .join()
+        .unwrap_err();
+        assert_eq!(
+            (db_probe(db))(),
+            Check::failed("state database lock is poisoned")
+        );
     }
 
     #[tokio::test]
