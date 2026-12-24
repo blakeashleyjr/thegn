@@ -564,6 +564,8 @@ self: {
     clipboard.keep_hours = cfg.clipboardKeepHours;
     clipboard.persist_registers = cfg.clipboardPersistRegisters;
     clipboard.allow_pane_writes = cfg.clipboardAllowPaneWrites;
+    clipboard.copy_on_select = cfg.clipboardCopyOnSelect;
+    clipboard.word_separators = cfg.clipboardWordSeparators;
     loc.enabled = cfg.locEnabled;
     loc.scan_interval_secs = cfg.locScanIntervalSecs;
     loc.max_scan_per_round = cfg.locMaxScanPerRound;
@@ -1337,6 +1339,18 @@ in {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
       description = "Allow pane OSC 52 sets to write the outer terminal clipboard (default off; reads remain disabled). Unset (null) = the binary's default.";
+    };
+
+    clipboardCopyOnSelect = lib.mkOption {
+      type = lib.types.nullOr (lib.types.bool);
+      default = null;
+      description = "Copy text as soon as a mouse selection ends; false only highlights it. Unset (null) = the binary's default.";
+    };
+
+    clipboardWordSeparators = lib.mkOption {
+      type = lib.types.nullOr (lib.types.str);
+      default = null;
+      description = "Characters that end a word when a double click selects one. Unset (null) = the binary's default.";
     };
 
     locEnabled = lib.mkOption {
@@ -2487,6 +2501,14 @@ in {
     # deploy and no permissions to pre-grant.
     xdg.configFile."thegn/config.toml" = lib.mkIf cfg.manageConfig {
       source = configFile;
+    };
+
+    # Mark the default state root as an installed instance's, so debug builds
+    # refuse it (`root_marker` in instance-layout.txt). `just update stable` may
+    # have written the same marker as a plain file, hence `force`.
+    xdg.stateFile."thegn.instance" = {
+      text = "stable\n";
+      force = true;
     };
   };
 }

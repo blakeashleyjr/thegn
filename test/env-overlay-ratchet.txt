@@ -180,11 +180,16 @@ ci.ttl_secs
 clipboard.allow_pane_writes
 # clipboard.copy_pane is a local copy preference and has no env override.
 clipboard.copy_pane
+# clipboard.copy_on_select and word_separators are per-user mouse preferences,
+# not ambient launcher overrides.
+clipboard.copy_on_select
+clipboard.word_separators
 clipboard.image_paste
 clipboard.keep_hours
 clipboard.max_image_bytes
 clipboard.persist_registers
 clipboard.remote_dir
+clipboard.word_separators
 confirm_delete
 daemon.enabled
 daemon.headless_producers
@@ -346,6 +351,7 @@ merge_queue.require_enqueue
 merge_queue.rerere
 merge_queue.sign_commits
 merge_queue.snapshot_dirty
+merge_queue.strip_paths
 merge_queue.target_branch
 model_proxy.enabled
 model_proxy.first_byte_timeout_secs

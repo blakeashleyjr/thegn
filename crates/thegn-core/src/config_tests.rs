@@ -809,6 +809,8 @@ fn clipboard_defaults_are_on_with_a_10mib_cap() {
         "copied text stays out of the DB by default"
     );
     assert!(!c.allow_pane_writes, "pane clipboard writes are opt-in");
+    assert!(c.copy_on_select, "a mouse selection copies by default");
+    assert!(c.word_separators.contains(' '));
 }
 
 #[test]
@@ -825,6 +827,10 @@ fn parses_clipboard_table() {
     let scrollback: Config =
         toml::from_str("[clipboard]\ncopy_pane = \"scrollback\"\n").unwrap();
     assert_eq!(scrollback.clipboard.copy_pane, CopyPaneMode::Scrollback);
+    let mouse: Config =
+        toml::from_str("[clipboard]\ncopy_on_select = false\nword_separators = \" /\"\n").unwrap();
+    assert!(!mouse.clipboard.copy_on_select);
+    assert_eq!(mouse.clipboard.word_separators, " /");
     let on: Config = toml::from_str("[clipboard]\npersist_registers = true\n").unwrap();
     assert!(on.clipboard.persist_registers);
 }
@@ -2749,6 +2755,55 @@ fn path_is_under_xdg_config() {
     let dev_str = dev.to_str().expect("temp dir is UTF-8");
     let _env = crate::testenv::EnvGuard::set(&[(util::THEGN_CONFIG_DIR_ENV, dev_str)]);
     assert_eq!(Config::path(), dev.join("config.toml"));
+}
+
+#[test]
+fn instance_overlay_layers_over_shared_config() {
+    struct NoEnv;
+    impl EnvSource for NoEnv {
+        fn get(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+    let root = tmpdir("instance-overlay");
+    let xdg = root.join("xdg");
+    let dev = root.join("dev");
+    std::fs::create_dir_all(xdg.join("thegn")).expect("shared dir");
+    std::fs::create_dir_all(&dev).expect("dev dir");
+    std::fs::write(
+        xdg.join("thegn").join("config.toml"),
+        "[serve]\nbind = \"127.0.0.1:5380\"\n[update]\ncheck = false\n",
+    )
+    .expect("shared config");
+    std::fs::write(dev.join("overlay.toml"), "[serve]\nbind = \"127.0.0.1:5381\"\n")
+        .expect("overlay");
+    let xdg_str = xdg.to_str().expect("UTF-8").to_string();
+    let dev_str = dev.to_str().expect("UTF-8").to_string();
+    let _env = crate::testenv::EnvGuard::set(&[
+        ("XDG_CONFIG_HOME", xdg_str.as_str()),
+        (util::THEGN_CONFIG_DIR_ENV, dev_str.as_str()),
+    ]);
+    let cfg = Config::try_load_layered(&NoEnv, &[], None).unwrap();
+    // The shared key reaches the instance without a copy; the overlay key wins.
+    assert_eq!(cfg.update.check, Some(false));
+    assert_eq!(cfg.serve.bind, "127.0.0.1:5381");
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn merge_instance_overlay_deep_merges_and_overlay_wins() {
+    let shared = b"branch_prefix = \"s/\"\n[serve]\nbind = \"127.0.0.1:5380\"\ntopology = \"direct\"\n";
+    let overlay = b"[serve]\nbind = \"127.0.0.1:5381\"\n[model_proxy]\nlisten = \"127.0.0.1:8384\"\n";
+    let merged = Config::merge_instance_overlay(Some(shared), overlay).unwrap();
+    let table: toml::Table = toml::from_str(std::str::from_utf8(&merged).unwrap()).unwrap();
+    assert_eq!(table["branch_prefix"].as_str(), Some("s/"));
+    assert_eq!(table["serve"]["bind"].as_str(), Some("127.0.0.1:5381"));
+    assert_eq!(table["serve"]["topology"].as_str(), Some("direct"));
+    assert_eq!(table["model_proxy"]["listen"].as_str(), Some("127.0.0.1:8384"));
+    // An absent shared file merges over an empty table; bad TOML is refused.
+    assert!(Config::merge_instance_overlay(None, overlay).is_ok());
+    assert!(Config::merge_instance_overlay(Some(shared), b"[serve\n").is_err());
 }
 
 #[test]
@@ -4878,6 +4933,22 @@ fn merge_queue_overlay_applies_present_fields_and_inherits_absent_ones() {
     assert_eq!(base.gate_command, "pnpm test", "present wins");
     assert_eq!(base.target_branch, "ba/rearch");
     assert!(base.auto_land, "absent inherits");
+}
+
+#[test]
+fn merge_queue_overlay_sets_strip_paths_and_inherits_the_default() {
+    let mut base = MergeQueueConfig::default();
+    let default_paths = base.strip_paths.clone();
+    let overlay: MergeQueueOverlay = toml::from_str("strip_paths = []").unwrap();
+    overlay.apply(&mut base);
+    assert!(
+        base.strip_paths.is_empty(),
+        "an explicit empty list disables stripping"
+    );
+
+    let mut inherited = MergeQueueConfig::default();
+    MergeQueueOverlay::default().apply(&mut inherited);
+    assert_eq!(inherited.strip_paths, default_paths, "absent inherits default");
 }
 
 /// `require_enqueue` decides whether a fold can land a branch nobody nominated,

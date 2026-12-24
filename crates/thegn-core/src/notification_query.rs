@@ -5,14 +5,15 @@
 //! Stub created by the b152 spine (lane 1); filled by b152 lane 4.
 
 use crate::notification::{Notification, NotificationKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
 
 /// Default and maximum `limit` for `notifications.list`.
 pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 500;
 
 /// `notifications.list` request.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Deserialize, Default, Clone, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct NotificationsListRequest {
     pub kind: Option<String>,
@@ -73,12 +74,25 @@ pub fn clip_message(s: &str) -> String {
 }
 
 /// `notifications.ack` request; exactly one selector.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, Deserialize, Default, Clone, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct NotificationsAckRequest {
     pub id: Option<i64>,
     pub all: Option<bool>,
     pub worktree: Option<String>,
+}
+
+/// Rows returned by `notifications.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NotificationsListReply {
+    pub notifications: Vec<Notification>,
+    pub unread_total: usize,
+}
+
+/// Result of `notifications.ack`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NotificationsAckReply {
+    pub acked: usize,
 }
 
 /// What an ack applies to.

@@ -243,6 +243,14 @@ pub trait PaneEmulator: Send {
     fn cell_abs(&self, _line: i32, _col: u16) -> Option<GridCell> {
         None
     }
+    /// Whether the row at absolute `line` soft-wraps into the next one, and
+    /// where its text ends: `Some(cols)` is the number of leading columns that
+    /// hold text (one short of the width when a wide glyph did not fit in the
+    /// last column and moved to the next row whole). `None` for a row with a
+    /// hard line end, or one outside the grid.
+    fn row_wrap(&self, _line: i32) -> Option<u16> {
+        None
+    }
     /// Borrowing view of the cell at `(row, col)` — the allocation-free path the
     /// compositor uses. Defaults to `None`; emulators that can expose the glyph
     /// as a borrow override it (the compositor falls back to [`Self::cell`] when
@@ -258,10 +266,17 @@ pub trait PaneEmulator: Send {
     fn grid_snapshot(&self) -> Option<Vec<Vec<GridCell>>> {
         None
     }
-    /// Visible cells and the viewport offset captured from the same grid state.
-    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, usize)> {
+    /// Visible cells, each visible row's [`Self::row_wrap`] and the viewport
+    /// offset, captured from the same grid state.
+    #[allow(clippy::type_complexity)]
+    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, Vec<Option<u16>>, usize)> {
         let offset = self.scrollback();
-        self.grid_snapshot().map(|grid| (grid, offset))
+        self.grid_snapshot().map(|grid| {
+            let wraps = (0..grid.len())
+                .map(|row| self.row_wrap(row as i32 - offset as i32))
+                .collect();
+            (grid, wraps, offset)
+        })
     }
     /// Zero-alloc variant of [`Self::grid_snapshot`]: refill the caller's
     /// reusable [`GridSnapshot`] buffer and return `true`, or return `false`
@@ -486,6 +501,22 @@ pub trait PaneEmulator: Send {
     fn selection_start(&mut self, _kind: SelectionKind, _row: i32, _col: u16, _side: CellSide) {}
     /// Move the selection's moving end to viewport `(row, col)`.
     fn selection_update(&mut self, _row: i32, _col: u16, _side: CellSide) {}
+    /// Replace the selection by a cell-to-cell one from `start` to `end`
+    /// (inclusive, ordered) and return the range it now covers. The two lines
+    /// count from the **current** selection's first line (`0`), not from the
+    /// screen: output that scrolled the grid since that selection was made
+    /// moved it along, so the caller's older coordinates still land on the
+    /// text they named. One lock. `None` when there is no selection left to
+    /// count from (its text was erased or scrolled out of history).
+    fn selection_replace_relative(
+        &mut self,
+        _start: AbsPoint,
+        _end: AbsPoint,
+    ) -> Option<SelectionRange> {
+        None
+    }
+    /// The characters that end a word for [`SelectionKind::Semantic`].
+    fn set_word_separators(&mut self, _separators: &str) {}
     /// Drop the selection.
     fn selection_clear(&mut self) {}
     /// The selection to paint, in absolute coordinates; `None` when there is
@@ -822,6 +853,23 @@ fn conv_cell(cell: &alacritty_terminal::term::cell::Cell) -> GridCell {
     }
 }
 
+/// See [`PaneEmulator::row_wrap`]; `line` must be inside the grid.
+fn wrapped_cols(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line: alacritty_terminal::index::Line,
+) -> Option<u16> {
+    use alacritty_terminal::term::cell::Flags;
+    let cols = grid.columns();
+    let last = &grid[line][alacritty_terminal::index::Column(cols.checked_sub(1)?)];
+    last.flags.contains(Flags::WRAPLINE).then(|| {
+        if last.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            cols as u16 - 1
+        } else {
+            cols as u16
+        }
+    })
+}
+
 fn conv_color(c: alacritty_terminal::vte::ansi::Color) -> CellColor {
     use alacritty_terminal::vte::ansi::Color;
     use alacritty_terminal::vte::ansi::NamedColor;
@@ -1102,6 +1150,17 @@ impl PaneEmulator for AlacrittyEmulator {
         Some(conv_cell(&grid[point]))
     }
 
+    fn row_wrap(&self, line: i32) -> Option<u16> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let history = grid.total_lines().saturating_sub(grid.screen_lines());
+        // Same guard as `cell_abs`: the ring storage does not bounds-check.
+        if line < -(history as i32) || line > grid.screen_lines() as i32 - 1 {
+            return None;
+        }
+        wrapped_cols(grid, alacritty_terminal::index::Line(line))
+    }
+
     fn grid_snapshot(&self) -> Option<Vec<Vec<GridCell>>> {
         let term = self.term.lock();
         let (rows, cols) = (term.screen_lines(), term.columns());
@@ -1135,7 +1194,7 @@ impl PaneEmulator for AlacrittyEmulator {
         Some(out)
     }
 
-    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, usize)> {
+    fn grid_snapshot_with_offset(&self) -> Option<(Vec<Vec<GridCell>>, Vec<Option<u16>>, usize)> {
         let term = self.term.lock();
         let (rows, cols) = (term.screen_lines(), term.columns());
         let display_offset = term.grid().display_offset();
@@ -1152,7 +1211,13 @@ impl PaneEmulator for AlacrittyEmulator {
             }
             out.push(line);
         }
-        Some((out, display_offset))
+        let wraps = (0..rows)
+            .map(|row| {
+                let line = row as i32 - display_offset as i32;
+                wrapped_cols(grid, alacritty_terminal::index::Line(line))
+            })
+            .collect();
+        Some((out, wraps, display_offset))
     }
 
     fn grid_snapshot_into(&self, out: &mut GridSnapshot) -> bool {
@@ -1607,6 +1672,21 @@ impl PaneEmulator for AlacrittyEmulator {
 
     fn selection_update(&mut self, row: i32, col: u16, side: CellSide) {
         self.sel_update(row, col, side);
+    }
+
+    fn selection_replace_relative(
+        &mut self,
+        start: AbsPoint,
+        end: AbsPoint,
+    ) -> Option<SelectionRange> {
+        self.sel_replace_relative(start, end)
+    }
+
+    fn set_word_separators(&mut self, separators: &str) {
+        if self.config.semantic_escape_chars != separators {
+            self.config.semantic_escape_chars = separators.to_owned();
+            self.term.lock().set_options(self.config.clone());
+        }
     }
 
     fn selection_clear(&mut self) {

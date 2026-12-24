@@ -1755,6 +1755,9 @@ command = "git diff"
 # persisted; a failure degrades to skipping the key):
 # [secrets]
 # key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
+#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
+# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
+# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key, or keychain:ACCOUNT (macOS login Keychain); seals the managed file store
 # [secrets.resolvers]
 # pass = "pass show {ref}"        # value "pass:work/anthropic" → runs `pass show work/anthropic`
 # op   = "op read {value}"        # {value} = the full "op://vault/item/field"
@@ -4997,6 +5000,8 @@ regenerate_paths = ["**/Cargo.lock", "**/pnpm-lock.yaml", "**/package-lock.json"
                               # Matched by exact repo-relative path; **/name matches that file in any
                               # directory. A bare name matches only the repo root.
 regenerate_command = ""        # e.g. "cargo update --workspace"; rebuilds regenerate_paths to auto-land them ("" defers instead)
+strip_paths = [".lane/**"]    # remove matching entries from every folded tree; [] disables stripping
+                              # exact paths and **/<name> work as above; <dir>/** matches below that dir
 conflict_handoff = "agent"    # agent | notify | manual — fate of a deferred branch
 #
 # Agent autopilot: with conflict_handoff = "agent" and agent_command set, the
@@ -5385,6 +5390,8 @@ remote_dir = "~/.cache/thegn/paste"  # confined remote drop dir (0700); leading 
 keep_hours = 24                # sweep drops older than this on the next paste (age-based; no reaper thread)
 persist_registers = false      # true ⇒ yanked text is kept in thegn.db across restarts; default keeps it in memory only
 allow_pane_writes = false      # true ⇒ pane OSC 52 sets may write the outer terminal clipboard; reads remain disabled
+copy_on_select = true          # false ⇒ a mouse selection only highlights; the copy key copies it
+word_separators = ",│`|:\"' ()[]{}<>\t"  # characters that end a word when a double click selects one
 
 # ── Media player control (optional) ────────────────────────────────────────
 # Drive your music/media player from thegn: play/pause, next/previous,
@@ -5672,6 +5679,10 @@ heartbeat_secs = 10
 #                                     #   the lane is never skipped on size)
 # # defaults = { temperature = 0.2 }  # request-body params merged in for keys the
 #                                     #   caller left unset (caller values always win)
+# # defaults = { max_tokens = 32768 } # output floor for upstreams with a tiny default
+#                                     #   limit (e.g. DeepSeek); applied only when the
+#                                     #   caller sent neither max_tokens nor
+#                                     #   max_completion_tokens
 # # subscription = true               # flat-rate lane: accounts every request at $0
 #
 # [[model_proxy.providers]]
