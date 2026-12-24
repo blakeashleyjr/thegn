@@ -1560,7 +1560,7 @@ fn report_inspect_progress(done: usize, total: usize) {
 /// Inspections wait on Git, not the CPU, so even one CPU gets two workers: a
 /// pool of one would let a single stalled worktree hold up every other result.
 fn workers_for(cpus: usize, worktrees: usize) -> usize {
-    cpus.max(2).min(MAX_INSPECT_WORKERS).min(worktrees)
+    cpus.clamp(2, MAX_INSPECT_WORKERS).min(worktrees)
 }
 
 /// How often the calling thread looks up from waiting for a result.

@@ -22,7 +22,7 @@ use thegn_job_spec::{Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, 
 use thegn_svc::provider::SpritesProvider;
 use thegn_svc::sprites::job::{
     AttemptOptions, AttemptRecord, AttemptState, AttemptStore, CancelToken, Cleanup,
-    DEFAULT_CHECKOUT_ROOT, DirSnapshot, KILL_SCRIPT, LAUNCH_FAILED_MARKER, LAUNCH_SCRIPT,
+    DEFAULT_CHECKOUT_ROOT, DEFAULT_TRANSFER_BUDGET, DirSnapshot, KILL_SCRIPT, LAUNCH_FAILED_MARKER, LAUNCH_SCRIPT,
     OwnerLease, ProjectBinding, ReconcileOutcome, Reconciled, ReserveRefusal, ReserveRequest,
     Resume, SNAPSHOT_MAX_FILE_BYTES, SnapshotContent, SnapshotSource, SpritesSelectedRunner,
 };
@@ -1366,6 +1366,7 @@ fn reserve_request(attempt: Option<u64>, source: &Digest) -> ReserveRequest<'_> 
         source,
         checkout_root: DEFAULT_CHECKOUT_ROOT,
         deadline_ms: 0,
+        transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
         spend_cap_micros: 600,
         spend_envelope_micros: 0,
     }

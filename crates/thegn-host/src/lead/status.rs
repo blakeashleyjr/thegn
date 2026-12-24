@@ -60,6 +60,7 @@ mod tests {
         TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
     }
 
+    #[allow(dead_code)]
     fn configured() -> thegn_core::config::Config {
         thegn_core::config::Config {
             lead: Some(thegn_core::config_lead::LeadConfig::default()),

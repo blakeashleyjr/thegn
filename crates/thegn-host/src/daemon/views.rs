@@ -58,6 +58,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use thegn_core::control_wire::EventFrame;
+use thegn_core::store::AutomationStore;
 use thegn_core::view::{
     CiRunView, CiView, FEATURE_CALENDAR_V1, FEATURE_VIEWS_V1, GitFileView, GitStatusView,
     MAX_TOPICS_PER_CONNECTION, PanelSection, PrView, Section, SessionsView, SidebarFolderView,

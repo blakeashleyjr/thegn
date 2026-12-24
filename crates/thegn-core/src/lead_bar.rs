@@ -201,12 +201,16 @@ fn result_value<T, E>(result: &Result<T, E>) -> Option<&T> {
 
 pub fn bar_from_view(view: Option<&crate::view::LeadStatusView>, local: &LeadLocal, now_secs: i64) -> LeadBar {
     let error = local.launch_error.as_ref().map(|e| crate::info_model::clean(e, ERROR_MAX_CHARS));
+    let started = local.started || view.is_some_and(|v| v.tab_sessions > 0);
     let state = if error.is_some() { LeadState::Error } else if view.and_then(|v| v.approvals).is_some_and(|n| n > 0) { LeadState::WaitingOnYou }
         else if view.is_none_or(|v| v.paused.is_none()) { LeadState::Unknown }
         else if view.is_some_and(|v| v.paused == Some(true)) { LeadState::Paused }
-        else if view.is_some_and(|v| v.headless_running || v.in_flight_until.is_some_and(|until| until > now_secs)) { LeadState::Working }
-        else if (local.started || view.is_some_and(|v| v.tab_sessions > 0)) && local.output_age_secs.is_some_and(|age| age >= 0.0 && age < local.quiet_grace_secs) { LeadState::Working }
-        else if local.started || view.is_some_and(|v| v.tab_sessions > 0) { LeadState::Idle }
+        else if view.is_some_and(|v| v.headless_running || v.in_flight_until.is_some_and(|until| until > now_secs))
+            || (started && local.output_age_secs.is_some_and(|age| age >= 0.0 && age < local.quiet_grace_secs))
+        {
+            LeadState::Working
+        }
+        else if started { LeadState::Idle }
         else { LeadState::NotStarted };
     let tabs = local.tabs.max(view.map_or(0, |v| v.tab_sessions as usize)).min(u32::MAX as usize) as u32;
     let meter = |v: Option<crate::view::LeadMeterView>| v.map(|m| Meter { used: m.used, limit: m.limit });
