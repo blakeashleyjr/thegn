@@ -7247,7 +7247,7 @@ impl ControlApi for DaemonService {
             }
             // Cheap, DB-free validation first, so a bad request never pays for
             // (or is slowed by) the git resolution below.
-            let action = req.action()?;
+            let action = FolderAction::of(&req)?;
             let folder = match action {
                 FolderAction::Assign(name) => {
                     Some(wt::validate_folder_name(name).map_err(map_folder_assign_error)?)
@@ -7733,23 +7733,25 @@ impl ControlApi for DaemonService {
     }
 
     fn features(&self) -> Vec<String> {
+        use thegn_core::features as feature;
+
         let mut features = super::views::features();
         // `paste` message on the attach upstream (bracketed + sanitised by the
         // daemon per the session's mode), and the typed `pending_approval`
         // error code for a token awaiting operator approval.
-        features.push("attach-paste".to_owned());
+        features.push(feature::FEATURE_ATTACH_PASTE.to_owned());
         // `resize=keep` on the attach query: a reconnect never resizes the
         // shared PTY, and a re-attach of a held subscription never does either.
-        features.push("attach-keep-size".to_owned());
-        features.push("error-pending-approval".to_owned());
+        features.push(feature::FEATURE_ATTACH_KEEP_SIZE.to_owned());
+        features.push(feature::FEATURE_ERROR_PENDING_APPROVAL.to_owned());
         // `OpenSpec.program = "tui"` and the `parent_session` marker.
-        features.push("session-program-tui".to_owned());
-        features.push("session-parent".to_owned());
-        features.push("git-index.v1".to_owned());
-        features.push("git-discard.v1".to_owned());
-        features.push("ci-control.v1".to_owned());
-        features.push("search.v1".to_owned());
-        features.push("launch.v1".to_owned());
+        features.push(feature::FEATURE_SESSION_PROGRAM_TUI.to_owned());
+        features.push(feature::FEATURE_SESSION_PARENT.to_owned());
+        features.push(feature::FEATURE_GIT_INDEX_V1.to_owned());
+        features.push(feature::FEATURE_GIT_DISCARD_V1.to_owned());
+        features.push(feature::FEATURE_CI_CONTROL_V1.to_owned());
+        features.push(feature::FEATURE_SEARCH_V1.to_owned());
+        features.push(feature::FEATURE_LAUNCH_V1.to_owned());
         features
     }
 
@@ -12132,7 +12134,7 @@ esac
         use std::os::unix::fs::PermissionsExt;
 
         let state = crate::testenv::IsolatedState::new();
-        let secret_dir = state.state_home().join("thegn/sandbox-env");
+        let secret_dir = state.state_home().join("thegn/run/sandbox-env");
         std::fs::create_dir_all(&secret_dir).expect("create secret directory");
         std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
             .expect("restrict secret directory");

@@ -1,273 +1,21 @@
 //! Request/response type per control capability: the data source for the
 //! route reference's Request/Response columns (THE-192).
 
-/// (capability id, request, response). A cell is a wire type name that
-/// exists in docs/api/control-v1.json (`types` or `definitions`), an
-/// inline JSON shape starting with `{` (ad-hoc replies, or a Rust type the
-/// wire snapshot does not pin), or `—` (none). For query-string routes the
-/// request cell names the query type.
-pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
-    (
-        "me",
-        "—",
-        "{pairing_id, label, scopes, expires_at?, hard_expires_at?, device?}",
-    ),
-    ("fleet.list", "—", "{generated_ms, view, cost, agents}"),
-    (
-        "env.status",
-        "WorktreeQuery",
-        "{generated_ms, worktree, env, provider, sandbox_id, state, cost, health}",
-    ),
-    ("hello", "—", "{proto, server, features, scopes}"),
-    ("actions.list", "—", "ActionsListReply"),
-    ("actions.invoke", "ActionInvokeReq", "ActionInvokeReply"),
-    ("auth.ws_ticket", "—", "{ticket, protocols, expires_at}"),
-    ("sessions.list", "—", "{sessions:[SessionInfo]}"),
-    (
-        "sessions.search",
-        "SessionSearchQuery",
-        "SessionSearchReply",
-    ),
-    ("sessions.open", "OpenSpec", "SessionInfo"),
-    ("launch.catalog", "—", "LaunchCatalogReply"),
-    ("launch.open", "LaunchOpenReq", "LaunchOpenReply"),
-    ("sessions.fork", "ForkSpec", "SessionInfo"),
-    (
-        "sessions.snapshot",
-        "—",
-        "{session, seq, cols, rows, ansi_b64}",
-    ),
-    ("sessions.layout", "—", "LayoutSnapshot"),
-    ("sessions.layout_update", "LayoutUpdate", "LayoutSnapshot"),
-    ("session.model", "—", "SessionModel"),
-    (
-        "session.apply_layout",
-        "ApplyLayoutRequest",
-        "LayoutApplyReply",
-    ),
-    ("session.subscribe_layout", "—", "{stream}"),
-    ("sessions.input", "InputBody", "{sent}"),
-    ("sessions.resize", "ResizeBody", "{resized}"),
-    ("sessions.wait", "WaitBody", "WaitOutcome"),
-    ("sessions.split", "SplitBody", "SessionInfo"),
-    ("sessions.record", "RecordSpec", "RecordStatus"),
-    ("sessions.detach", "DetachBody", "{detached}"),
-    ("sessions.attach", "AttachQuery", "{stream}"),
-    ("sessions.kill", "—", "{killed}"),
-    ("events.subscribe", "EventsQuery", "{stream}"),
-    ("views.subscribe", "ViewCommand", "{stream}"),
-    ("views.get", "—", "ViewReply"),
-    (
-        "leases.list",
-        "—",
-        "{leases:[{lease_id, session, kind, client, expires_at}]}",
-    ),
-    ("worktrees.list", "—", "{worktrees:[WorktreeInfo]}"),
-    ("worktrees.create", "WorktreeCreateReq", "WorktreeInfo"),
-    ("folders.assign", "FolderAssignReq", "{ok}"),
-    (
-        "worktrees.remove",
-        "WorktreeRemoveReq",
-        "WorktreeRemoveReply",
-    ),
-    ("worktrees.rename", "WorktreeRenameReq", "WorktreeInfo"),
-    ("sidebar.reorder", "SidebarReorderReq", "{ok}"),
-    ("workspaces.list", "—", "{workspaces:[WorkspaceInfo]}"),
-    ("workspaces.add", "WorkspaceAddReq", "WorkspaceInfo"),
-    (
-        "workspaces.remove",
-        "WorkspaceRemoveReq",
-        "WorkspaceRemoveReply",
-    ),
-    ("bindings.list", "BindingsQuery", "BindingsReply"),
-    ("bindings.set", "BindingSetReq", "BindingsReply"),
-    ("connections.act", "ConnectionActionReq", "BindingsReply"),
-    ("pool.target_adjust", "PoolTargetReq", "PoolTargetReply"),
-    ("notify.mark_read", "NotifyMarkReadReq", "{ok}"),
-    ("notify.mark_all_read", "NotifyMarkAllReadReq", "{ok}"),
-    ("git.sync", "GitSyncReq", "GitSyncReply"),
-    ("git.diff", "GitDiffQuery", "GitDiffReply"),
-    ("git.unstage", "GitUnstageReq", "GitUnstageReply"),
-    ("git.discard", "GitDiscardReq", "GitDiscardReply"),
-    ("git.stage_lines", "GitStageLinesReq", "GitStageLinesReply"),
-    ("search.query", "SearchQueryReq", "SearchQueryReply"),
-    ("search.replace", "SearchReplaceReq", "SearchReplaceReply"),
-    (
-        "worktrees.sandbox_profile",
-        "SandboxProfileQuery",
-        "SandboxProfileReply",
-    ),
-    (
-        "worktrees.sandbox_profile_set",
-        "SandboxProfileSetReq",
-        "SandboxProfileReply",
-    ),
-    ("zones.list", "ZoneListReq", "ZoneListReply"),
-    ("zones.assign", "ZoneAssignReq", "ZoneAssignReply"),
-    ("worktrees.open", "OpenWorktreeBody", "{opened}"),
-    ("skills.list", "—", "SkillsList"),
-    ("editor.open", "EditorOpenRequest", "{queued}"),
-    (
-        "issues.list",
-        "IssuesQuery",
-        "{issues, cursor, complete, incomplete}",
-    ),
-    ("issues.create", "{IssueDraft}", "{Issue}"),
-    ("issues.get", "IssueRepoQuery", "{IssueDetail}"),
-    ("issues.update", "{IssuePatch}", "{Issue}"),
-    ("issues.comment", "CommentBody", "{commented}"),
-    (
-        "dispatches.list",
-        "DispatchesQuery",
-        "{dispatches, truncated, next_before}",
-    ),
-    ("dispatches.put", "DispatchPutReq", "{AgentDispatch}"),
-    (
-        "dispatches.set_status",
-        "DispatchStatusBody",
-        "{id, status}",
-    ),
-    (
-        "dispatches.report",
-        "{text, token}",
-        "{id, bytes, pass_without_gate_evidence}",
-    ),
-    (
-        "dispatches.note",
-        "{text, token}",
-        "{id, note_id, created_at_ms}",
-    ),
-    ("preview.fetch", "PreviewFetchRequest", "PreviewFetchReply"),
-    ("git.status", "WorktreeQuery", "{files:[GitFileStatus]}"),
-    ("git.stage", "StageBody", "{staged}"),
-    ("git.commit", "CommitBody", "{commit}"),
-    ("merge.list", "WorktreeQuery", "{queue}"),
-    ("merge.add", "MergeBody", "{queued, message}"),
-    ("merge.clear", "MergeBody", "{cleared}"),
-    ("pr.status", "—", "{prs:[PrStatusRow]}"),
-    ("pr_queue.list", "PrQueueQuery", "PrQueueListReply"),
-    ("pr_queue.add", "PrQueueAddReq", "PrQueueAddReply"),
-    (
-        "pr_queue.refresh",
-        "PrQueueRefreshReq",
-        "PrQueueRefreshReply",
-    ),
-    ("shares.start", "ShareStartReq", "ShareStartReply"),
-    ("shares.stop", "ShareStopReq", "ShareStopReply"),
-    ("forwards.add", "ForwardAddReq", "ForwardAddReply"),
-    ("forwards.remove", "ForwardRemoveReq", "ForwardRemoveReply"),
-    ("info.get", "InfoQuery", "InfoReply"),
-    (
-        "placement.inspect",
-        "PlacementInspectQuery",
-        "PlacementInspectReply",
-    ),
-    ("ci.runs", "{worktree, limit}", "CiRunsReply"),
-    ("ci.logs", "{worktree, run, job, tail_lines}", "CiLogsReply"),
-    ("ci.rerun", "CiRerunReq", "CiRerunReply"),
-    ("ci.cancel", "CiCancelReq", "CiCancelReply"),
-    ("ci.trigger", "CiTriggerReq", "CiTriggerReply"),
-    (
-        "agent.sessions",
-        "AgentSessionsQuery",
-        "{sessions:[SessionRecord]}",
-    ),
-    ("notify.push", "PushedNote", "{id}"),
-    ("automations.list", "—", "{rules:[AutomationRuleInfo]}"),
-    (
-        "automations.test",
-        "AutomationTestRequest",
-        "AutomationTestReply",
-    ),
-    ("tools.run", "ToolRunRequest", "SessionInfo"),
-    // Lead tool surface (THE-2172). The typed DTOs live in thegn-core and are
-    // not pinned in the wire snapshot, so every cell is an inline shape.
-    ("overview.get", "{workspace, limit}", "{OverviewReply}"),
-    ("producers.status", "{}", "{ProducersStatusReply}"),
-    (
-        "notifications.list",
-        "{kind, unread, since, worktree, limit}",
-        "{notifications:[Notification], unread_total}",
-    ),
-    ("notifications.ack", "{id, all, worktree}", "{acked}"),
-    (
-        "automations.put",
-        "{rule: AutomationRuleConfig}",
-        "{id, created, inert_reason}",
-    ),
-    ("automations.rm", "{name}", "{removed}"),
-    ("automations.enable", "{name, enabled}", "{name, enabled}"),
-    (
-        "automations.runs",
-        "{rule, limit}",
-        "{runs:[AutomationRunRow]}",
-    ),
-    (
-        "approvals.list",
-        "{issue_id, limit}",
-        "{approvals:[ApprovalView], pending:[PendingApproval]}",
-    ),
-    (
-        "approvals.request",
-        "{issue_id, stage, commit_sha, worktree, reason}",
-        "{requested, notification_id}",
-    ),
-    ("approvals.resolve", "{ApprovalResolve}", "{resolved}"),
-    ("merge.drain", "{worktree}", "{started, repo, pid}"),
-    // Automation kill switch (THE-2197): no arguments.
-    ("automations.pause", "{}", "{paused}"),
-    ("automations.resume", "{}", "{paused}"),
-    // b155 Lead spine.
-    ("approvals.redeem", "{nonce, decision}", "{resolved}"),
-    ("approvals.answer", "ApprovalAnswer", "{resolved, issue_id, stage}"),
-    ("automations.halt", "{keep_sessions}", "{paused, killed}"),
-    // Agent-only cloud worker requests (THE-2878) are registered below;
-    // response DTOs still need schema-backed snapshot coverage.
-    (
-        "workers.spawn",
-        "{env, worktree, prompt, billing, model, effort, budget_usd, issue_id}",
-        "{worker: WorkerView}",
-    ),
-    ("workers.list", "{env, active}", "{workers:[WorkerView]}"),
-    ("workers.status", "{id}", "{worker: WorkerView}"),
-    (
-        "workers.transcript",
-        "{id, after_seq, limit}",
-        "{id, events:[WorkerEventView], next_after_seq}",
-    ),
-    ("workers.send", "{id, message}", "{sent}"),
-    ("workers.interrupt", "{id}", "{interrupted}"),
-    (
-        "workers.collect",
-        "{id}",
-        "{id, artifacts, bundle, landed, landed_note}",
-    ),
-    ("workers.cancel", "{id}", "{cancelled, worker: WorkerView}"),
-    ("workers.approve", "{id, request_id, allow}", "{approved}"),
-    ("mcp_proxy.profile_env", "{profile}", "{env}"),
-    (
-        "mcp_proxy.status",
-        "—",
-        "{enabled, daemon_owned, upstreams}",
-    ),
-    ("mcp_proxy.reload", "—", "{actions, tools_changed}"),
-    ("plugins.status", "—", "PluginsStatusReply"),
-    (
-        "calendar.events",
-        "CalendarQuery",
-        "{events, skipped_rows, incomplete}",
-    ),
-    ("calendar.clocks", "—", "{clocks}"),
-    ("pairings.list", "—", "{pairings}"),
-    (
-        "pairings.issue",
-        "IssueBody",
-        "{pairing_id, code, scopes, expires_at}",
-    ),
-    ("pairings.revoke", "—", "{revoked}"),
-    ("pairings.approve", "—", "{approved}"),
-    ("daemon.shutdown", "—", "{shutdown}"),
-];
+macro_rules! route_types {
+    ($($name:ident [$($param:ident)*] $method:ident $cap:literal $path:literal,
+        $req:ty => $req_cell:literal, $reply:ty => $reply_cell:literal;)*) => {
+        /// (capability id, request, response). A cell is a wire type name that
+        /// exists in docs/api/control-v1.json (`types` or `definitions`), an
+        /// inline JSON shape starting with `{` (ad-hoc replies, or a Rust type
+        /// the wire snapshot does not pin), or `—` (none). For query-string
+        /// routes the request cell names the query type. The cells are edited
+        /// in [`thegn_core::control_routes`], which `thegn-client` shares.
+        pub static ROUTE_TYPES: &[(&str, &str, &str)] =
+            &[$(($cap, $req_cell, $reply_cell)),*];
+    };
+}
+
+thegn_core::for_each_control_route!(route_types);
 
 /// Routes that sit outside the capability catalog (THE-3969): `(method, path,
 /// request, response)`. `/v1/events/sse` is a second path of the
@@ -400,7 +148,7 @@ mod tests {
     /// Shrink-only ratchet (THE-3969): replacing an inline shape with a named
     /// wire type lowers the count, so lower this pin in the same change. A new
     /// inline string raises the count and fails the test: add a DTO instead.
-    const INLINE_SHAPE_PIN: usize = 112;
+    const INLINE_SHAPE_PIN: usize = 56;
 
     #[test]
     fn inline_shape_count_is_pinned_and_shrink_only() {
@@ -412,7 +160,7 @@ mod tests {
         );
         assert_eq!(
             count, INLINE_SHAPE_PIN,
-            "inline shapes shrank to {count}: lower INLINE_SHAPE_PIN to match"
+            "inline shapes shrank to {count}: lower INLINE_SHAPE_PIN to match; never raise it"
         );
     }
 

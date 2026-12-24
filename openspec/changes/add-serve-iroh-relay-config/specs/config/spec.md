@@ -48,3 +48,27 @@ SHALL be ignored with a warning. Repository overlays MUST NOT be able to set `[s
 
 - **WHEN** a repository overlay contains `[serve.iroh]`
 - **THEN** overlay validation rejects the `serve` key
+
+### Requirement: Serve Iroh listener is selected from config
+
+The `[serve.iroh]` table SHALL accept `listen = "off" | "direct" | "relay"`,
+defaulting to `off`. `thegn serve` SHALL use this value when neither
+`--iroh-direct` nor `--iroh-relay` is passed; either explicit flag SHALL take
+precedence. Relay mode SHALL be refused outside the dev channel with the same
+message as `--iroh-relay`. A build without Iroh support SHALL refuse a
+non-`off` configured listener.
+
+#### Scenario: Config selects a listener
+
+- **WHEN** `listen` is `direct` or `relay` and no Iroh flag is passed
+- **THEN** `thegn serve` starts that listener mode
+
+#### Scenario: Explicit flag overrides configured listener
+
+- **WHEN** either Iroh flag is passed and `listen` names a different mode
+- **THEN** `thegn serve` uses the flag's mode
+
+#### Scenario: Stable channel refuses configured relay mode
+
+- **WHEN** `listen = "relay"` and the channel is stable
+- **THEN** `thegn serve` returns the same refusal message as `--iroh-relay`

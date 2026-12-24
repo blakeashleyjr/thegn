@@ -30,6 +30,10 @@ The resolver SHALL preserve hidden host paths as native paths without lossy
 text conversion. If a hidden path contains non-UTF-8 bytes that backend
 arguments cannot represent losslessly, the sandbox launch SHALL be refused
 rather than leave that path visible.
+The standard profile SHALL also hide existing `$XDG_STATE_HOME/thegn` and
+`$XDG_DATA_HOME/thegn` roots and their top-level entries. Entries under
+`accounts/<provider>/<account>` and `lead-harness/<id>` SHALL be hidden at the
+levels needed to preserve siblings when an explicit mount is honoured.
 
 #### Scenario: macOS Library credentials are hidden
 
@@ -68,6 +72,13 @@ rather than leave that path visible.
 
 - **WHEN** a bundle identity mounts `~/.config/gh` into a standard pane
 - **THEN** that directory is not masked
+
+#### Scenario: thegn state is hidden while a managed account mount stays visible
+
+- **WHEN** a standard pane explicitly mounts
+  `$XDG_STATE_HOME/thegn/accounts/claude/work`
+- **THEN** that account mount stays visible, its sibling account directories
+  remain hidden, and unrelated state such as `thegn.db` is hidden
 
 ### Requirement: Standard keeps agent settings read-only
 

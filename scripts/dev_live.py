@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shlex
 import shutil
 import stat
 import subprocess
@@ -29,6 +30,8 @@ PANE_VARS = ("THEGN_SESSION_ID", "THEGN_CONTROL_SOCKET", "THEGN_WORKTREE", "THEG
              "THEGN_REPO_ROOT", "THEGN_SANDBOX", "THEGN_SANDBOX_NETWORK", "THEGN_SANDBOX_ENABLED", "THEGN_FORKED_FROM",
              "THEGN_FORK_SCROLLBACK", "THEGN_ROUTE_TOKEN", "THEGN_ROUTE_ORIGIN", "THEGN_PROMPT", "THEGN_EVENT", "THEGN_BIN")  # devel-launch.sh:13 (b173)
 REMOVED_FLAGS = ("--relink-launchers", "--install-dir", "--yes", "--no-scope")
+LAUNCHER_TAG = "# thegn dev launcher, written by scripts/dev_live.py"
+ROUTING_XDG = ("XDG_STATE_HOME", "XDG_CONFIG_HOME")  # moved to the dev roots by dev_env
 MAX_RECORD = 64 * 1024
 INSTANCE_LAYOUT_FILE = Path(__file__).resolve().parent.parent / "instance-layout.txt"
 
@@ -63,6 +66,7 @@ def dev_paths(home: Path) -> dict:
         "lock": root / "bin" / ".build.lock",
         "config": home / instance_layout_path("dev_config"),
         "runfile": root / "run",
+        "home": home,
     }
 
 
@@ -165,7 +169,7 @@ def build(repo: Path, env: dict) -> Path:
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     build_env = dict(env, RUSTC_WRAPPER="", CARGO_TARGET_DIR=str(cache),
                      CARGO_BUILD_BUILD_DIR=str(cache / "intermediate"),
-                     CARGO_BUILD_JOBS=str(os.cpu_count() or 1))
+                     CARGO_BUILD_JOBS=str(os.cpu_count() or 1), THEGN_RELEASE_BUILD="1")
     subprocess.run(BUILD, cwd=repo, env=build_env, check=True)
     return cache / "release" / "thegn"
 
@@ -228,11 +232,45 @@ def install_binary(built: Path, paths: dict, record: dict) -> None:
     _atomic_json(record, paths["record"])
 
 
+def mark_root(state: Path, name: str) -> None:
+    """Mark a state root as instance `name`'s, so debug builds refuse it (thegn_core::instance).
+
+    An existing marker stays: Home Manager may own it as a link."""
+    marker = state / instance_layout_path("root_marker")
+    if os.path.lexists(marker):
+        return
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker.write_text(f"{name}\n", encoding="utf-8")
+
+
+def install_launchers(home: Path, paths: dict) -> None:
+    """Put the dev instance on PATH under its own names; `thegn` stays stable's."""
+    directory = home / ".local" / "bin"
+    script = f"#!/bin/sh\n{LAUNCHER_TAG}\nexec {shlex.quote(str(paths['bin']))} --instance dev \"$@\"\n"
+    for name in ("thegn-dev", "tg-dev"):
+        launcher = directory / name
+        if os.path.lexists(launcher):
+            if launcher.is_symlink() or not launcher.is_file() or LAUNCHER_TAG.encode() not in launcher.read_bytes()[:4096]:
+                print(f"kept {launcher}: it was not written by just live")
+                continue
+            if launcher.read_text(encoding="utf-8") == script:
+                continue
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="thegn-dev-") as source:
+            source.write(script)
+            source.flush()
+            _atomic_copy(Path(source.name), launcher, 0o755)
+        print(f"installed {launcher}")
+
+
 def dev_env(env: dict, paths: dict, level: str, size_mb: int, files: int) -> dict:
-    result = dict(env)
-    for name in PANE_VARS:
-        result.pop(name, None)
+    # Routing never comes from the caller: every THEGN_* variable (pane vars, THEGN_PROFILE, a
+    # stable THEGN_CONFIG_DIR, ...) and both XDG roots are dropped, and HOME is the account home,
+    # so a launch from a named-profile or redirected-HOME pane still finds the dev state it stops.
+    result = {k: v for k, v in env.items() if not k.startswith("THEGN_") and k not in ROUTING_XDG}
     result.update(
+        HOME=str(paths["home"]),
+        THEGN_INSTANCE="dev",  # the pane identity `just update` compares (scripts/update_instance.py in_own_pane)
         XDG_STATE_HOME=str(paths["state"]),
         THEGN_STATE_DIR=str(paths["state"]),
         THEGN_DIR=str(paths["thegn_dir"]),
@@ -382,6 +420,8 @@ def main(argv: list[str] | None = None, home: Path | None = None) -> int:
             }
             validate_config(built, denv)
             install_binary(built, paths, install_record)
+        mark_root(paths["state"], "dev")
+        install_launchers(selected_home, paths)
         fcntl.flock(lock, fcntl.LOCK_UN)
 
     if args.install_only:

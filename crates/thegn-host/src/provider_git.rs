@@ -2066,8 +2066,33 @@ pub(crate) fn bound_offline(cfg: &Config, worktree: &str) -> anyhow::Result<Offl
     let stored = thegn_core::db::Db::open()
         .and_then(|db| db.location_for(worktree))
         .with_context(|| format!("read the stored location of {worktree}"))?;
-    let stored = is_provider_location(worktree, stored.as_deref());
     let env = crate::cmd::env::resolve_for(cfg, Some(worktree.to_string()))?;
+    offline_binding(cfg, worktree, stored.as_deref(), &env)
+}
+
+/// [`bound_offline`] over a state handle the caller already holds, for bulk
+/// scans that must not reopen the database for every worktree. `worktree` is
+/// an absolute path.
+pub(crate) fn bound_offline_in(
+    cfg: &Config,
+    db: &thegn_core::db::Db,
+    worktree: &str,
+) -> anyhow::Result<OfflineBinding> {
+    use thegn_core::store::WorkspaceStore;
+    let stored = db
+        .location_for(worktree)
+        .with_context(|| format!("read the stored location of {worktree}"))?;
+    let env = crate::cmd::env::resolve_for_with_db(cfg, worktree, Some(db))?;
+    offline_binding(cfg, worktree, stored.as_deref(), &env)
+}
+
+fn offline_binding(
+    cfg: &Config,
+    worktree: &str,
+    stored: Option<&str>,
+    env: &thegn_core::env::Environment,
+) -> anyhow::Result<OfflineBinding> {
+    let stored = is_provider_location(worktree, stored);
     let name = env
         .placement
         .is_provider()

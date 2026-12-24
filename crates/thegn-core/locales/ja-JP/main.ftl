@@ -198,6 +198,7 @@ action-rollback = Rollback / discard changes…
 action-scroll-up = Scroll pane up
 action-scroll-down = Scroll pane down
 action-copy-pane = Copy pane contents
+action-copy-selection = Copy selection
 action-search-pane = Search pane history
 action-search-global = Search across all panes in the active worktree
 action-palette-files = Go to file — fuzzy-open a file by path

@@ -119,6 +119,68 @@ archive, and the dev target SHALL reject that option for source builds.
 - **THEN** the updater ignores it and obtains the release through the normal
   download path
 
+### Requirement: Instance update and launch tooling derives routing from the instance, never the caller
+
+`just update` and `just live` SHALL build the environment they hand to an
+instance's config validation, session query, daemon stop and relaunch from a
+scrubbed base, never from the calling pane's environment. The base keeps only
+`PATH`, display, session-bus and locale variables, with `HOME` set to the
+account home; every `THEGN_*` variable, `XDG_STATE_HOME` and `XDG_CONFIG_HOME`
+of the caller is dropped, including `THEGN_PROFILE`. The stable environment
+SHALL come from `thegn instance env stable --json` and the dev environment
+from `thegn instance env dev --json` plus the dev launcher's explicit logging,
+profiling and runtime-directory settings; `just live` builds the same dev
+roots from the shared layout file because no dev binary exists on a first
+install. The updater SHALL verify that the answer names the instance's own
+HOME, config, state and channel roots and carries none of the other instance's
+routing variables before it queries sessions, stops a daemon or relaunches. A
+target binary that cannot answer (for example a rollback to a build without
+`instance env`) is replaced by the other installed instance's binary as the
+resolver. If no resolver answers, or the answer names the wrong roots, the
+updater SHALL refuse the restart, say the daemon still runs the old binary,
+and print recovery commands that select the instance explicitly
+(`<binary> instance exec <instance> -- ...`). Status output and the install
+itself SHALL NOT need the resolver.
+
+The updater SHALL identify the pane it runs in by the `THEGN_INSTANCE` marker
+(`stable` or `dev`) that it and `just live` export on every instance they
+launch, not by the channel or the state root, which a pane can override. A
+pane whose marker is missing or unknown (started by an older launcher) is
+treated as a pane of the instance being restarted, so the stop and relaunch
+run from the detached helper. The `just` launchers `start`, `attach`,
+`start-mq`, `start-term` and `start-term-release` SHALL run with their own
+`HOME`, `THEGN_CONFIG_DIR`, `THEGN_DIR` and state root under `~/.thegn-<name>`,
+and no recipe SHALL set `THEGN_CHANNEL=dev` without a `THEGN_CONFIG_DIR`. The
+source-based stable install recipe is named `operator-install`.
+
+#### Scenario: Stable restart from a dev pane
+
+- **WHEN** `just update stable` restarts the stable daemon from a dev pane
+  whose environment holds dev `THEGN_CONFIG_DIR`, `THEGN_DIR`, `THEGN_CHANNEL`,
+  `XDG_STATE_HOME` and a redirected `HOME`
+- **THEN** the session query, stop and relaunch receive only the stable
+  resolver's HOME, config and state roots, and none of the dev values
+
+#### Scenario: Dev launch from a named-profile pane
+
+- **WHEN** `just live` runs in a pane that exports `THEGN_PROFILE`
+- **THEN** config validation, daemon stop and the launcher see the dev state
+  and config roots, with no profile variable and `THEGN_INSTANCE=dev`
+
+#### Scenario: Resolver cannot answer
+
+- **WHEN** neither installed binary answers `instance env` for the target
+- **THEN** nothing is stopped or launched, the daemon is reported as still
+  running the old binary, and explicit `instance exec` recovery commands are
+  printed
+
+#### Scenario: Pane identity ignores the channel
+
+- **WHEN** a pane marked `THEGN_INSTANCE=stable` runs with `THEGN_CHANNEL=dev`
+  and restarts the dev instance
+- **THEN** the dev daemon is stopped inline, and the same pane restarting
+  stable uses the detached helper
+
 ### Requirement: Release validation covers first-run startup
 
 Release validation SHALL launch the native release binary on Linux and macOS

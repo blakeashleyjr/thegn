@@ -185,6 +185,7 @@ mod tests {
             server: "t".into(),
             scopes: Vec::new(),
             features: Vec::new(),
+            limits: Box::default(),
         })
     }
 

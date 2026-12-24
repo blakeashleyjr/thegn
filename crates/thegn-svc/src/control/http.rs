@@ -30,18 +30,22 @@ use thegn_core::control::{
     Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
 };
 use thegn_core::control_audit::{AuditOutcome, AuditRecord, bounded_target, is_audited};
-use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
+use thegn_core::control_wire::{
+    EventFrame, FeedFilter, Hello, HelloLimits, PROTO_VERSION, PairingState,
+};
 use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
 
 use super::auth::{self, AuthCtx};
-use super::stream_guard::{PairingWatch, still_authorised};
+use super::stream_guard::{PairingWatch, ReauthCache, still_authorised};
 use super::ws_policy::{HostPolicy, origin_allowed};
 use super::{
     ApplyLayoutRequest, AttachKind, ControlApi, ControlError, ControlErrorCode, EditorOpenRequest,
     ForkSpec, LaunchOpenReq, LayoutDelta, LayoutUpdate, OpenSpec, PlacementInspectQuery,
     PreviewFetchRequest, RecordSpec, SessionModel, SplitDir, WaitCondition,
 };
+// Declared in `thegn-proto` so clients build the same requests; still named here.
+pub use super::{CommitBody, IssuesQuery, MergeBody, PrQueueQuery, StageBody, WorktreeQuery};
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
 fn audit_resource(target: &str) -> &str {
@@ -113,6 +117,66 @@ struct EventStreamCounts {
     active: AtomicUsize,
     rejected: AtomicUsize,
     host_policy: Option<HostPolicy>,
+    pair: PairLimiter,
+}
+
+/// Unauthenticated `/v1/pair` admission (THE-4122): refill rate, burst, and
+/// concurrent redeems that may hold the control store at once.
+const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
+const PAIR_REDEEM_BURST: f64 = 20.0;
+const PAIR_REDEEM_CONCURRENCY: usize = 2;
+
+struct PairBucket {
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+/// Token bucket plus a concurrency semaphore guarding the pairing redeem.
+struct PairLimiter {
+    bucket: Mutex<PairBucket>,
+    inflight: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PairLimiter {
+    fn default() -> Self {
+        Self {
+            bucket: Mutex::new(PairBucket {
+                tokens: PAIR_REDEEM_BURST,
+                last: std::time::Instant::now(),
+            }),
+            inflight: Arc::new(tokio::sync::Semaphore::new(PAIR_REDEEM_CONCURRENCY)),
+        }
+    }
+}
+
+impl PairLimiter {
+    /// Refill for the time since `last`, then take one token. Pure in `now`
+    /// so tests need not sleep.
+    fn take_token_at(&self, now: std::time::Instant) -> bool {
+        let mut b = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+        b.tokens = (b.tokens + elapsed * PAIR_REDEEMS_PER_SEC).min(PAIR_REDEEM_BURST);
+        if now > b.last {
+            b.last = now;
+        }
+        if b.tokens >= 1.0 {
+            b.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// One admission: a concurrency permit first, then a token. A refused
+    /// token releases the permit. Never blocks or awaits.
+    fn try_admit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = Arc::clone(&self.inflight).try_acquire_owned().ok()?;
+        self.take_token_at(std::time::Instant::now())
+            .then_some(permit)
+    }
 }
 
 impl EventStreamMetrics {
@@ -128,6 +192,12 @@ impl EventStreamMetrics {
     /// The Host policy this listener enforces, if any.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
         self.0.host_policy.as_ref()
+    }
+
+    /// Admission for one unauthenticated pairing redeem (THE-4122).
+    /// `None` means refuse with 429.
+    fn admit_pair_redeem(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.pair.try_admit()
     }
 
     pub fn active(&self) -> usize {
@@ -187,6 +257,8 @@ pub(super) struct RequestAuth {
     /// It is only the routed-verb cross-check: the caller stays the local
     /// owner. Never accepted from an external HTTP peer.
     pub(super) owner_capability: Option<String>,
+    /// Set by the Iroh listener; promoted once a request passes credential auth (THE-4101).
+    pub(super) iroh_promotion: Option<super::promotion::IrohPromotion>,
 }
 
 /// Capability admitted by the authenticated push-inbox envelope. It is an
@@ -221,6 +293,7 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
+            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
         })
     }
 }
@@ -1170,6 +1243,9 @@ pub(super) async fn authenticate(
             "admitted capability does not match the routed method",
         ));
     }
+    if let Some(promotion) = &headers.iroh_promotion {
+        promotion.promote();
+    }
     Ok(ctx)
 }
 
@@ -1424,6 +1500,10 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
             .extensions
             .get::<OwnerCapability>()
             .map(|cap| cap.0.clone()),
+        iroh_promotion: parts
+            .extensions
+            .get::<super::promotion::IrohPromotion>()
+            .cloned(),
     }
 }
 
@@ -1630,6 +1710,7 @@ fn validate_pair_label(label: &str) -> Result<(), &'static str> {
 
 /// Unauthenticated by design: possession of the single-use pairing code is the
 /// credential. A wrong code neither reveals nor consumes anything.
+/// Admission-limited per listener by `PairLimiter`.
 pub(super) async fn pair(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1639,6 +1720,11 @@ pub(super) async fn pair(
     if let Err(message) = validate_pair_label(&body.label) {
         return bad_request(message);
     }
+    // Unauthenticated and store-bound: admit before the blocking pool or the
+    // store mutex so a flood cannot starve bearer auth (THE-4122).
+    let Some(permit) = state.event_streams.admit_pair_redeem() else {
+        return rate_limited_response("too many pairing attempts; retry shortly");
+    };
     // Store I/O (lookup, consume, mint) runs on the blocking pool: this route
     // is unauthenticated and must not tie up an async worker on SQLite.
     let store = Arc::clone(&state.store);
@@ -1659,6 +1745,7 @@ pub(super) async fn pair(
             now_ms(),
         );
         drop(store);
+        drop(permit);
         if let Ok(Some(m)) = &minted {
             api.publish_pairing(
                 &m.row.pairing_id,
@@ -1835,49 +1922,11 @@ async fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: Pairi
     state.api.publish_pairing(pairing_id, &label, &scope, ps);
 }
 
-/// A stream remains authorized only while its pairing still resolves as a
-/// live approved token. Local-admin peers have no pairing row to recheck.
+/// Admission-time check that a pairing still resolves as a live approved
+/// token. Local-admin peers have no pairing row to recheck. It waits up to
+/// 250 ms for the store and fails closed after that. Periodic re-verification
+/// of an open stream uses `ReauthCache`, which tolerates a busy store.
 pub(super) async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
-    if ctx.pairing_id == "local" {
-        return true;
-    }
-    let store = state.store.clone();
-    let pairing_id = ctx.pairing_id.clone();
-    let device_max_secs = state.device_token_max_secs;
-    let is_device = ctx.device.is_some();
-    tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        tokio::task::spawn_blocking(move || {
-            store
-                .try_lock()
-                .ok()
-                .and_then(|store| {
-                    let now = now_ms();
-                    store
-                        .pairing_for_auth(&pairing_id, now)
-                        .ok()
-                        .flatten()
-                        .map(|row| {
-                            auth::within_device_hard_cap(
-                                is_device,
-                                row.created_at,
-                                now,
-                                device_max_secs,
-                            )
-                        })
-                })
-                .unwrap_or(false)
-        }),
-    )
-    .await
-    .is_ok_and(|result| result.is_ok_and(|live| live))
-}
-
-/// [`pairing_is_live`] for a feed that lagged. One burst lags every slow
-/// subscriber at once, so their checks contend for the store; this waits
-/// for the lock (still bounded by the same deadline) instead of reading
-/// contention as revocation and closing healthy streams.
-pub(super) async fn pairing_is_live_after_lag(state: &ControlState, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
     }
@@ -2327,20 +2376,7 @@ fn device_visible_sessions(
         .collect()
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SessionSearchQuery {
-    pub query: String,
-    #[serde(default = "default_search_scope")]
-    pub scope: String,
-    #[serde(default)]
-    pub regex: bool,
-    pub worktree: Option<String>,
-}
-
-fn default_search_scope() -> String {
-    "workspace".to_string()
-}
+pub use thegn_core::control_dto::SessionSearchQuery;
 
 pub(super) async fn search_sessions(
     State(state): State<ControlState>,
@@ -2730,12 +2766,13 @@ async fn pump_layout(
         return;
     }
     let mut current_revision = model.revision;
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     loop {
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     return;
                 }
@@ -3326,7 +3363,7 @@ pub(super) async fn assign_worktree_folder(
     if let Err(r) = authed_target(&state, &headers, Verb::FolderAssign, &body.0.worktree).await {
         return r;
     }
-    if let Err(e) = body.0.action() {
+    if let Err(e) = super::FolderAction::of(&body.0) {
         return e.into_response();
     }
     match state.api.folder_assign(body.0).await {
@@ -3722,41 +3759,6 @@ pub(super) async fn notify_mark_all_read(
 }
 
 // ── agent orchestration: issues (THE-57) ─────────────────────────────────────
-
-/// Query params for `issues.list` — a subset of `IssueFilter` a supervisor
-/// filters a batch by, plus optional repo context. Statuses is a
-/// comma-separated list of the snake_case status ids (`todo,in_progress`), or
-/// `open` for backlog, todo, and in-progress issues; `state` aliases `status`.
-/// Unknown query parameters and status names are rejected. `repo`, when
-/// present, applies that repository's `[issues]` overlay (a filesystem path on
-/// the daemon host).
-/// `team` selects a Linear team key or ID within the configured team pin;
-/// `label` accepts comma-separated Linear label names and matches any supplied
-/// name. Cursor continuation is currently unsupported by the daemon route.
-#[derive(Default, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct IssuesQuery {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    team: Option<String>,
-    #[serde(default)]
-    label: Option<String>,
-    /// Reserved continuation cursor; nonempty values are currently rejected.
-    #[serde(default)]
-    cursor: Option<String>,
-    /// Filesystem path on the daemon host used to apply a repo's `[issues]` overlay.
-    #[serde(default)]
-    repo: Option<String>,
-}
 
 /// Repo and account context, for `issues.get` / `update` / `comment` — they take no
 /// status/limit/project/query/cursor filters, so those must not even parse.
@@ -4209,11 +4211,6 @@ pub(super) async fn dispatch_note(
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct WorktreeQuery {
-    worktree: String,
-}
-
 pub(super) async fn git_status(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -4228,12 +4225,6 @@ pub(super) async fn git_status(
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct StageBody {
-    worktree: String,
-    paths: Vec<String>,
-}
-
 pub(super) async fn git_stage(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -4246,16 +4237,6 @@ pub(super) async fn git_stage(
         Ok(()) => axum::Json(json!({ "staged": body.paths.len() })).into_response(),
         Err(e) => e.into_response(),
     }
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct CommitBody {
-    worktree: String,
-    message: String,
-    /// Refuse (`failed_precondition`) unless the staged index is this tree, as
-    /// `panel:<wt>:git` reported it. Absent commits whatever is staged.
-    #[serde(default)]
-    expected_index_tree: Option<String>,
 }
 
 pub(super) async fn git_commit(
@@ -4281,12 +4262,6 @@ pub(super) async fn git_commit(
 }
 
 // ── merge queue ───────────────────────────────────────────────────────────────
-
-/// POST body for the merge add/clear verbs — scoped to one worktree's repo.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct MergeBody {
-    worktree: String,
-}
 
 pub(super) async fn merge_list(
     State(state): State<ControlState>,
@@ -4381,12 +4356,6 @@ pub(super) async fn pr_status(State(state): State<ControlState>, headers: Header
         Ok(rows) => axum::Json(json!({ "prs": rows })).into_response(),
         Err(e) => e.into_response(),
     }
-}
-
-/// `?repo=/absolute/repository/root` — read the persisted PR queue for one repo.
-#[derive(Deserialize, schemars::JsonSchema)]
-pub struct PrQueueQuery {
-    repo: String,
 }
 
 pub(super) async fn pr_queue_list(
@@ -4720,13 +4689,48 @@ fn hello_body(state: &ControlState, ctx: &AuthCtx) -> Hello {
         server: state.server_label.clone(),
         features,
         scopes,
+        limits: Box::new(shipped_limits()),
+    }
+}
+
+/// The caps this daemon enforces, as every greeting advertises them.
+pub fn shipped_limits() -> HelloLimits {
+    use super::{idempotency, idempotency_http, stream_guard, ws_ticket};
+    use thegn_core::idempotency::{IDEMPOTENCY_ROWS_PER_PRINCIPAL, IDEMPOTENCY_TTL_MS};
+
+    let count = |n: usize| Some(u32::try_from(n).unwrap_or(u32::MAX));
+    let bytes = |n: usize| Some(n as u64);
+    HelloLimits {
+        attach_streams_per_pairing: count(stream_guard::MAX_ATTACH_STREAMS_PER_PAIRING),
+        attach_streams_total: count(stream_guard::MAX_REMOTE_ATTACH_STREAMS),
+        feed_streams_per_pairing: count(stream_guard::MAX_FEED_STREAMS_PER_PAIRING),
+        feed_streams_total: count(stream_guard::MAX_REMOTE_FEED_STREAMS),
+        event_stream_connections: count(EVENT_STREAM_CONNECTION_CAP),
+        request_body_bytes: bytes(idempotency_http::REQUEST_BODY_LIMIT),
+        attach_input_bytes: bytes(MAX_ATTACH_INPUT_BYTES),
+        paste_bytes: bytes(super::MAX_PASTE_BYTES),
+        ws_tickets_per_pairing: count(ws_ticket::MAX_TICKETS_PER_PAIRING),
+        ws_tickets_total: count(ws_ticket::MAX_LIVE_TICKETS),
+        ws_ticket_ttl_secs: Some((ws_ticket::DEFAULT_TICKET_TTL_MS as u64) / 1_000),
+        idempotency_ttl_secs: Some(IDEMPOTENCY_TTL_MS.unsigned_abs() / 1_000),
+        idempotency_keys: count(IDEMPOTENCY_ROWS_PER_PRINCIPAL),
+        idempotency_key_min_bytes: count(thegn_core::idempotency::KEY_MIN_LEN),
+        idempotency_key_max_bytes: count(thegn_core::idempotency::KEY_MAX_LEN),
+        idempotency_replay_body_bytes: bytes(thegn_core::idempotency::IDEMPOTENCY_BODY_MAX_BYTES),
+        input_idempotency_ttl_secs: Some(idempotency::INPUT_IDEMPOTENCY_TTL.as_secs()),
+        input_idempotency_keys: count(idempotency::INPUT_IDEMPOTENCY_CAP),
     }
 }
 
 pub(super) fn control_features(api: &dyn ControlApi) -> Vec<String> {
+    use thegn_core::features::FEATURE_IDEMPOTENCY_V1;
+
     let mut features = api.features();
-    if !features.iter().any(|feature| feature == "idempotency.v1") {
-        features.push("idempotency.v1".to_owned());
+    if !features
+        .iter()
+        .any(|feature| feature == FEATURE_IDEMPOTENCY_V1)
+    {
+        features.push(FEATURE_IDEMPOTENCY_V1.to_owned());
     }
     features
 }
@@ -5075,13 +5079,14 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
     // before the receiver exists. Hello still goes out first; any intervening
     // broadcast frames remain queued behind it.
     let mut rx = state.api.subscribe();
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::timer_only(&ctx);
+    let mut reauth = ReauthCache::default();
     // A token revoked between the upgrade and now must not get a stream.
     if !pairing_is_live(&state, &ctx).await {
         close_revoked_socket(&mut socket).await;
         return;
     }
+    reauth.record_success();
     let hello = hello_frame(&state, &ctx);
     let Some(hello) = wire_message(&hello) else {
         return;
@@ -5095,8 +5100,8 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
         .map(super::http_liveness::LivenessClock::heard_flag);
     loop {
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     return;
                 }
@@ -5161,7 +5166,12 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     // The frame that revoked this credential may be among the
                     // missed ones.
-                    if !pairing_is_live_after_lag(&state, &ctx).await {
+                    if !reauth.still_authorised(
+                        &state.store,
+                        &ctx,
+                        now_ms(),
+                        state.device_token_max_secs,
+                    ) {
                         close_revoked_socket(&mut socket).await;
                         return;
                     }
@@ -5240,20 +5250,21 @@ pub(super) async fn events_sse(
         )
     });
     let rx = state.api.subscribe();
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let watch = PairingWatch::timer_only(&ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     let shutdown = state.shutdown.clone();
     let local_peer = ctx.is_local();
     // The feed slot travels with the stream state, so it is released exactly
     // when the stream ends.
     let events = futures_util::stream::unfold(
-        (rx, filter, state, ctx, expiry_check, shutdown, slot),
-        |(mut rx, filter, state, ctx, mut expiry_check, shutdown, slot)| async move {
+        (rx, filter, state, ctx, watch, reauth, shutdown, slot),
+        |(mut rx, filter, state, ctx, mut watch, mut reauth, shutdown, slot)| async move {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => return None,
-                    _ = expiry_check.tick() => {
-                        if !pairing_is_live(&state, &ctx).await {
+                    () = watch.changed() => {
+                        if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                             return None;
                         }
                     }
@@ -5270,13 +5281,18 @@ pub(super) async fn events_sse(
                                 .data(frame_json(&frame).to_string());
                             return Some((
                                 Ok::<_, std::convert::Infallible>(ev),
-                                (rx, filter, state, ctx, expiry_check, shutdown, slot),
+                                (rx, filter, state, ctx, watch, reauth, shutdown, slot),
                             ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                             // The frame that revoked this credential may be
                             // among the missed ones.
-                            if !pairing_is_live_after_lag(&state, &ctx).await {
+                            if !reauth.still_authorised(
+                                &state.store,
+                                &ctx,
+                                now_ms(),
+                                state.device_token_max_secs,
+                            ) {
                                 return None;
                             }
                             if filter.signal_lag {
@@ -5286,7 +5302,7 @@ pub(super) async fn events_sse(
                                     .data(frame_json(&frame).to_string());
                                 return Some((
                                     Ok::<_, std::convert::Infallible>(ev),
-                                    (rx, filter, state, ctx, expiry_check, shutdown, slot),
+                                    (rx, filter, state, ctx, watch, reauth, shutdown, slot),
                                 ));
                             }
                         }
@@ -6059,13 +6075,14 @@ async fn pump_attach(
         .as_ref()
         .map(super::http_liveness::LivenessClock::heard_flag);
     let mut frames = reply.frames;
-    let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
-    expiry_check.tick().await;
+    let mut watch = PairingWatch::new(&*state.api, &ctx);
+    let mut reauth = ReauthCache::default();
+    reauth.record_success();
     loop {
         let input_ack_deadline = gate.input_ack_deadline;
         tokio::select! {
-            _ = expiry_check.tick() => {
-                if !pairing_is_live(&state, &ctx).await {
+            () = watch.changed() => {
+                if !reauth.still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked_socket(&mut socket).await;
                     break;
                 }
@@ -6195,6 +6212,45 @@ mod tests {
         assert_eq!(metrics.rejected(), 1);
         drop(held);
         assert!(metrics.try_admit(&admitted).is_some());
+    }
+
+    #[test]
+    fn pair_limiter_allows_burst_then_refuses() {
+        let l = PairLimiter::default();
+        let t0 = l.bucket.lock().unwrap().last;
+        for _ in 0..20 {
+            assert!(l.take_token_at(t0));
+        }
+        assert!(!l.take_token_at(t0));
+    }
+
+    #[test]
+    fn pair_limiter_refills_at_rate() {
+        let l = PairLimiter::default();
+        let t0 = l.bucket.lock().unwrap().last;
+        for _ in 0..20 {
+            assert!(l.take_token_at(t0));
+        }
+        let t1 = t0 + std::time::Duration::from_millis(150);
+        assert!(l.take_token_at(t1));
+        assert!(!l.take_token_at(t1));
+        let t2 = t1 + std::time::Duration::from_secs(10);
+        let granted = (0..40).filter(|_| l.take_token_at(t2)).count();
+        assert_eq!(granted, 20, "refill is capped at the burst");
+    }
+
+    #[test]
+    fn pair_limiter_caps_concurrency() {
+        let l = PairLimiter::default();
+        let a = l.try_admit().expect("first permit");
+        let _b = l.try_admit().expect("second permit");
+        assert!(l.try_admit().is_none(), "third concurrent redeem refused");
+        assert!(
+            (l.bucket.lock().unwrap().tokens - 18.0).abs() < 0.5,
+            "a concurrency refusal must not spend a token"
+        );
+        drop(a);
+        assert!(l.try_admit().is_some());
     }
 
     #[test]
