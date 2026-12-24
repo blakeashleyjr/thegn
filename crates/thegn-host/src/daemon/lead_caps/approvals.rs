@@ -9,9 +9,9 @@
 
 use super::{JsonResult, decode, encode};
 use crate::daemon::service::DaemonService;
-use serde_json::json;
 use thegn_core::approval_request::{
-    self, ApprovalRequest, ApprovalResolve, ApprovalView, Decision, PendingApproval,
+    self, ApprovalRequest, ApprovalResolve, ApprovalView, ApprovalsListRequest, Decision,
+    PendingApproval,
 };
 use thegn_core::db::Db;
 use thegn_core::notification::{Notification, NotificationKind};
@@ -27,17 +27,6 @@ const KIND: &str = "agent_attention";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = approval_request::MAX_LIST_LIMIT;
 
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListRequest {
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    issue_id: Option<String>,
-    #[serde(default)]
-    worktrees: Option<Vec<String>>,
-}
-
 fn ttl_secs(svc: &DaemonService) -> u64 {
     svc.config.pipeline.supervisor.approval_ttl_secs
 }
@@ -45,8 +34,8 @@ fn ttl_secs(svc: &DaemonService) -> u64 {
 /// Answer `approvals.list`: recorded approvals (newest first, with their state)
 /// and the outstanding requests.
 pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonResult {
-    let request: ListRequest = if req.is_null() {
-        ListRequest::default()
+    let request: ApprovalsListRequest = if req.is_null() {
+        ApprovalsListRequest::default()
     } else {
         decode(req)?
     };
@@ -80,7 +69,7 @@ pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonRes
             Ok((approvals, pending))
         })
         .await?;
-    encode(&json!({ "approvals": approvals, "pending": pending }))
+    encode(&approval_request::ApprovalsListReply { approvals, pending })
 }
 
 /// Answer `approvals.request`: record (once) an `agent_attention` row asking a
@@ -101,7 +90,10 @@ pub(crate) async fn request(svc: &DaemonService, req: serde_json::Value) -> Json
         super::feed::notification(&svc.events, id);
     }
     after_request(svc, &request, requested).await;
-    encode(&json!({ "requested": requested, "notification_id": id }))
+    encode(&approval_request::ApprovalsRequestReply {
+        requested,
+        notification_id: id,
+    })
 }
 
 /// A full (SHA-1 or SHA-256) hex commit id, never an abbreviation.
@@ -315,7 +307,7 @@ pub(crate) async fn resolve(svc: &DaemonService, req: serde_json::Value) -> Json
     // b155: the decision is recorded; its effect (arm, start, kick) runs off
     // the request path.
     crate::daemon::approval_effects::spawn_on_resolved(request);
-    encode(&json!({ "resolved": true }))
+    encode(&approval_request::ApprovalResolvedReply { resolved: true })
 }
 
 /// Answer one pending approval by its notification id. The service adapter
@@ -343,11 +335,11 @@ pub(crate) async fn answer(
         "approval answered from device"
     );
     crate::daemon::approval_effects::spawn_on_resolved(request.clone());
-    encode(&json!({
-        "resolved": true,
-        "issue_id": request.issue_id,
-        "stage": request.stage
-    }))
+    encode(&approval_request::ApprovalAnswerReply {
+        resolved: true,
+        issue_id: request.issue_id,
+        stage: request.stage,
+    })
 }
 
 fn answer_in(

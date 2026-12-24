@@ -230,7 +230,10 @@ pub fn page(example: &str) -> String {
     let mut intro: Vec<String> = Vec::new();
     while let Some(&line) = lines.peek() {
         if line.trim_start().starts_with('#') {
-            intro.push(strip_hash(line).to_string());
+            // `#:schema …` is an editor directive, not prose.
+            if !line.starts_with("#:") {
+                intro.push(strip_hash(line).to_string());
+            }
             lines.next();
         } else {
             break;
@@ -605,6 +608,8 @@ name = \"worker\"
         let src = page(example);
         let (meta, body) = frontmatter::parse(&src).expect("real example must generate a page");
         assert_eq!(meta.id, PAGE_ID);
+        assert!(example.contains("#:schema "));
+        assert!(!body.contains(":schema "), "editor directive leaked");
         let blocks = markdown::parse(body);
         assert!(
             blocks

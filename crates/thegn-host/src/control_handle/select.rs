@@ -173,6 +173,9 @@ pub(crate) enum SelectError {
     PeerUnsupported(String),
     /// A command-line caller found no running service, and must not make one.
     NoService,
+    /// `THEGN_CONNECT_TOKEN_FILE` names a file that could not be read. Carries
+    /// the path and a value-free reason, never the file's contents.
+    TokenFile { path: String, reason: String },
 }
 
 impl std::fmt::Display for SelectError {
@@ -196,6 +199,10 @@ impl std::fmt::Display for SelectError {
             Self::PeerUnsupported(name) => write!(
                 f,
                 "cannot connect to peer {name:?}: this thegn was built without the Iroh transport (build with `--features iroh`)"
+            ),
+            Self::TokenFile { path, reason } => write!(
+                f,
+                "cannot read the remote token from THEGN_CONNECT_TOKEN_FILE ({path}): {reason}"
             ),
             Self::NoService => f.write_str(
                 "no thegn service is running to talk to — start the pane daemon with `thegn serve` \

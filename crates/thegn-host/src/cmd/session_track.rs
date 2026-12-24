@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use std::fmt;
-use thegn_core::db::Db;
+use thegn_core::db::{Db, PlainAdmission};
 use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
 use thegn_core::store::NotificationStore;
 
@@ -131,8 +131,10 @@ pub(crate) fn track_integration(
             &canonical_worktree,
             agent_name,
             &format!("{agent_name}-{}", std::process::id()),
+            false,
             start_plain_dispatch,
         )?
+        .id
     };
     let current = db
         .get_dispatch(row_id)?
@@ -169,7 +171,15 @@ fn integration_issue_id(label: &str) -> String {
 
 /// Fail closed when `issue_id` already has an active row, or when the active
 /// roster exceeds `limit` rows so a duplicate cannot be ruled out.
-fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
+fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize, supersede_live: bool) -> Result<()> {
+    // A row bound to a Lead lease is never superseded, exited or not.
+    if let Some((id, lease)) = db.lead_bound_active_dispatch(issue_id)? {
+        let message = format!(
+            "issue {issue_id} already has an active dispatch row {id} bound to Lead lease {lease}; a row bound to a Lead lease cannot be superseded, so release the lease or close it with `thegn dispatch set-status {id} abandoned --why '<reason>'`"
+        );
+        return Err(anyhow::Error::new(ActiveDispatchDuplicate(message.clone()))
+            .context(crate::PublicRefusal(message)));
+    }
     const ACTIVE: [AgentDispatchStatus; 5] = [
         AgentDispatchStatus::Queued,
         AgentDispatchStatus::Spawning,
@@ -178,13 +188,19 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
         AgentDispatchStatus::PrOpen,
     ];
     let (rows, truncated) = db.list_roster_dispatches_with_status(&ACTIVE, limit)?;
-    if let Some(row) = rows
-        .iter()
-        .find(|row| thegn_core::pipeline_identity::same_issue(&row.issue_id, issue_id))
-    {
+    // A `waiting_human` row whose worker was seen to exit never blocks, and
+    // `--supersede` skips every row; the database re-checks both rules (and the
+    // Lead-lease exception) inside the admission transaction.
+    if let Some(row) = rows.iter().find(|row| {
+        thegn_core::pipeline_identity::same_issue(&row.issue_id, issue_id)
+            && !(supersede_live
+                || (row.status == AgentDispatchStatus::WaitingHuman
+                    && (row.exit_code.is_some() || row.exited_at_ms.is_some())))
+    }) {
         let message = format!(
-            "issue {issue_id} already has an active dispatch row {}; finish, fail, or abandon it before tracking another plain session (if its worker session is gone, run `thegn dispatch reap --apply`; if reap leaves this row open, and you confirmed the session is gone, run `thegn dispatch set-status {} abandoned --why 'worker session is gone'`)",
-            row.id, row.id
+            "issue {issue_id} already has an active dispatch row {id} ({status}) whose worker has not been seen to exit; re-run with `thegn agent run --supersede` to abandon row {id} and start a new run, or close it with `thegn dispatch set-status {id} abandoned --why '<reason>'`",
+            id = row.id,
+            status = row.status.as_str(),
         );
         // Typed for `agent run --json` (`refused.reason = active_dispatch`)
         // and still a public refusal for the terminal.
@@ -199,8 +215,8 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn duplicate_track_refusal(db: &Db, issue_id: &str) -> anyhow::Error {
-    match refuse_active_issue(db, issue_id, Db::ROSTER_ACTIVE_LIMIT) {
+fn duplicate_track_refusal(db: &Db, issue_id: &str, supersede_live: bool) -> anyhow::Error {
+    match refuse_active_issue(db, issue_id, Db::ROSTER_ACTIVE_LIMIT, supersede_live) {
         Err(error) => error,
         Ok(()) => crate::public_refusal(format!(
             "issue {issue_id} already has an active dispatch row; finish, fail, or abandon it before tracking another plain session"
@@ -218,7 +234,7 @@ fn duplicate_track_refusal(db: &Db, issue_id: &str) -> anyhow::Error {
 #[cfg(test)]
 pub(crate) fn refuse_duplicate_track(db: &Db, issue_id: &str, worktree_path: &str) -> Result<()> {
     let (issue_id, _) = crate::cmd::dispatch::dispatch_identity(issue_id, worktree_path)?;
-    refuse_active_issue(db, &issue_id, Db::ROSTER_ACTIVE_LIMIT)
+    refuse_active_issue(db, &issue_id, Db::ROSTER_ACTIVE_LIMIT, false)
 }
 
 /// Atomically reserve a tracked issue before its daemon process is opened.
@@ -229,13 +245,15 @@ pub(crate) fn reserve_track(
     issue_id: &str,
     worktree_path: &str,
     agent_name: &str,
-) -> Result<i64> {
+    supersede: bool,
+) -> Result<PlainAdmission> {
     let (issue_id, worktree_path) =
         crate::cmd::dispatch::dispatch_identity(issue_id, worktree_path)?;
     let row = NewDispatch::new(&issue_id, &worktree_path, agent_name);
-    let id = db
-        .put_plain_dispatch_if_issue_inactive(row)?
-        .ok_or_else(|| duplicate_track_refusal(db, &issue_id))?;
+    let admission = db
+        .put_plain_dispatch_if_issue_inactive(row, supersede)?
+        .ok_or_else(|| duplicate_track_refusal(db, &issue_id, supersede))?;
+    let id = admission.id;
     if let Err(error) = db.set_dispatch_status_checked(
         id,
         AgentDispatchStatus::Queued,
@@ -254,7 +272,7 @@ pub(crate) fn reserve_track(
             ))),
         };
     }
-    Ok(id)
+    Ok(admission)
 }
 
 /// Bind the daemon-issued session id to a reservation and publish it running.
@@ -323,7 +341,32 @@ fn insert_and_start_with_status(
         &worktree_path,
         agent_name,
         session_id,
+        false,
         start,
+    )
+    .map(|admission| admission.id)
+}
+
+/// `insert_and_start` with `--supersede`: abandon any active row on the issue
+/// (even a live one) in the admission transaction.
+#[cfg(test)]
+pub(crate) fn insert_and_start_superseding(
+    db: &Db,
+    issue_id: &str,
+    worktree_path: &str,
+    agent_name: &str,
+    session_id: &str,
+) -> Result<PlainAdmission> {
+    let (issue_id, worktree_path) =
+        crate::cmd::dispatch::dispatch_identity(issue_id, worktree_path)?;
+    insert_and_start_canonical(
+        db,
+        &issue_id,
+        &worktree_path,
+        agent_name,
+        session_id,
+        true,
+        start_plain_dispatch,
     )
 }
 
@@ -336,16 +379,16 @@ fn insert_and_start_canonical(
     worktree_path: &str,
     agent_name: &str,
     session_id: &str,
+    supersede: bool,
     start: impl FnOnce(&Db, i64) -> Result<()>,
-) -> Result<i64> {
-    let row_id = db
-        .put_plain_dispatch_if_issue_inactive(track_row(
-            issue_id,
-            worktree_path,
-            agent_name,
-            session_id,
-        ))?
-        .ok_or_else(|| duplicate_track_refusal(db, issue_id))?;
+) -> Result<PlainAdmission> {
+    let admission = db
+        .put_plain_dispatch_if_issue_inactive(
+            track_row(issue_id, worktree_path, agent_name, session_id),
+            supersede,
+        )?
+        .ok_or_else(|| duplicate_track_refusal(db, issue_id, supersede))?;
+    let row_id = admission.id;
     // A headless agent can exit before this insert finishes. The daemon's
     // session-id exit lookup retries for only 500 ms, so that race may leave
     // the row unstamped; the failure cleanup below still makes it terminal.
@@ -365,7 +408,7 @@ fn insert_and_start_canonical(
             ))),
         };
     }
-    Ok(row_id)
+    Ok(admission)
 }
 
 #[cfg(test)]
@@ -546,7 +589,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let db = Db::open_at(&db_path).expect("open shared dispatch database");
                     gate.wait();
-                    super::reserve_track(&db, &issue, &worktree, "coder")
+                    super::reserve_track(&db, &issue, &worktree, "coder", false)
                 })
             })
             .collect::<Vec<_>>();
@@ -577,8 +620,10 @@ mod tests {
             "linear:THE-2532",
             worktree.to_str().expect("utf8 worktree"),
             "coder",
+            false,
         )
-        .expect("reserve issue before launch");
+        .expect("reserve issue before launch")
+        .id;
 
         super::publish_reserved(&db, row, "session-2532").expect("publish session id");
 
@@ -908,10 +953,10 @@ mod tests {
         let path = worktree.to_str().expect("utf8 worktree");
         insert_and_start(&db, "linear:CAP-1", path, "coder", "s1").expect("row 1");
         insert_and_start(&db, "linear:CAP-2", path, "coder", "s2").expect("row 2");
-        let error = super::refuse_active_issue(&db, "linear:CAP-3", 1)
+        let error = super::refuse_active_issue(&db, "linear:CAP-3", 1, false)
             .expect_err("truncated active roster must refuse");
         assert!(format!("{error:#}").contains("more than 1 active dispatch rows"));
-        super::refuse_active_issue(&db, "linear:CAP-3", 2).expect("complete roster, no dup");
+        super::refuse_active_issue(&db, "linear:CAP-3", 2, false).expect("complete roster, no dup");
     }
 
     #[test]
@@ -932,14 +977,117 @@ mod tests {
             shown.contains("issue linear:THE-1976 already has an active dispatch row"),
             "{shown}"
         );
-        assert!(shown.contains("thegn dispatch reap --apply"), "{shown}");
+        assert!(shown.contains("--supersede"), "{shown}");
         assert!(
-            shown.contains(&format!(
-                "thegn dispatch set-status {row_id} abandoned --why 'worker session is gone'"
-            )),
+            shown.contains(&format!("thegn dispatch set-status {row_id} abandoned")),
             "{shown}"
         );
         assert!(shown.contains(&format!("row {row_id}")), "{shown}");
+    }
+
+    #[test]
+    fn nonzero_exit_then_rerun_succeeds_and_supersedes() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let old = insert_and_start(&db, "linear:THE-4048", path, "coder", "session-1")
+            .expect("first tracked row");
+        db.stamp_dispatch_exit(
+            &db.dispatch_run_ref(old)
+                .expect("read run")
+                .expect("run exists"),
+            Some(1),
+        )
+        .expect("stamp exit");
+        db.set_dispatch_status_checked(
+            old,
+            AgentDispatchStatus::Running,
+            AgentDispatchStatus::WaitingHuman,
+            Some("worker exited 1"),
+        )
+        .expect("park row");
+        super::refuse_duplicate_track(&db, "linear:THE-4048", path)
+            .expect("an exited parked row must not block");
+        // No `--supersede`: the exited parked row alone must not block.
+        let new = insert_and_start(&db, "linear:THE-4048", path, "coder", "session-2")
+            .expect("rerun admitted without --supersede");
+        assert_ne!(new, old);
+        let old_row = db.get_dispatch(old).expect("read").expect("exists");
+        assert_eq!(old_row.status, AgentDispatchStatus::Abandoned);
+    }
+
+    #[test]
+    fn supersede_against_a_lead_bound_row_names_the_lease() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        db.acquire_pipeline_lease("lease-9", "lead-a", 300)
+            .expect("lease query")
+            .expect("lease acquired");
+        let old = db
+            .put_dispatch_with_parent_check_led(
+                thegn_core::issue::NewDispatch::new("linear:THE-4050", path, "coder"),
+                thegn_core::db::LeadProof::Lease {
+                    name: "lease-9",
+                    owner: "lead-a",
+                },
+            )
+            .expect("lease-bound row");
+        let error = super::insert_and_start_superseding(
+            &db,
+            "linear:THE-4050",
+            path,
+            "coder",
+            "session-2",
+        )
+        .expect_err("a lease-bound row cannot be superseded");
+        assert!(
+            error
+                .downcast_ref::<super::ActiveDispatchDuplicate>()
+                .is_some(),
+            "{error:#}"
+        );
+        let shown = crate::user_error_message(&error);
+        assert!(shown.contains("lease-9"), "{shown}");
+        assert!(shown.contains(&format!("row {old}")), "{shown}");
+        assert_eq!(
+            db.get_dispatch(old).expect("read").expect("exists").status,
+            AgentDispatchStatus::Queued
+        );
+    }
+
+    #[test]
+    fn supersede_flag_abandons_a_live_row_and_starts_the_new_one() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let old = insert_and_start(&db, "linear:THE-4049", path, "coder", "session-1")
+            .expect("live row");
+        insert_and_start(&db, "linear:THE-4049", path, "coder", "session-2")
+            .expect_err("a live row blocks without --supersede");
+        let admission = super::insert_and_start_superseding(
+            &db,
+            "linear:THE-4049",
+            path,
+            "coder",
+            "session-2",
+        )
+        .expect("supersede admitted");
+        assert_eq!(admission.superseded, vec![old]);
+        assert_eq!(
+            db.get_dispatch(admission.id)
+                .expect("read")
+                .expect("exists")
+                .status,
+            AgentDispatchStatus::Running
+        );
+        assert_eq!(
+            db.get_dispatch(old).expect("read").expect("exists").status,
+            AgentDispatchStatus::Abandoned
+        );
     }
 
     #[test]

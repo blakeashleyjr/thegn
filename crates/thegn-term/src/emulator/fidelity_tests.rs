@@ -989,3 +989,40 @@ fn trait_defaults_keep_minimal_emulators_compiling() {
     assert_eq!(m.kitty_flags(), KittyFlags::NONE);
     assert!(m.selection_text().is_none() && m.selection_range().is_none());
 }
+
+#[test]
+fn row_wrap_reports_soft_wraps_and_the_wide_glyph_pad() {
+    let mut e = emu(4, 5, 10);
+    e.advance("abcdefg\r\nabcd界".as_bytes());
+    assert_eq!(e.row_wrap(0), Some(5));
+    assert_eq!(e.row_wrap(1), None, "hard line end");
+    assert_eq!(e.row_wrap(2), Some(4), "the padded column is not text");
+    assert_eq!((e.row_wrap(-1), e.row_wrap(4)), (None, None));
+    // Rows keep the flag in history.
+    e.advance(b"\r\nx\r\ny");
+    assert_eq!(e.row_wrap(-2), Some(5));
+    let (_, wraps, offset) = e.grid_snapshot_with_offset().unwrap();
+    assert_eq!((wraps, offset), (vec![Some(4), None, None, None], 0));
+}
+
+#[test]
+fn a_relative_replacement_counts_from_where_the_selection_moved() {
+    let mut e = emu(3, 20, 10);
+    assert_eq!(
+        e.selection_replace_relative(AbsPoint::new(0, 0), AbsPoint::new(0, 1)),
+        None,
+        "nothing to count from"
+    );
+    e.advance(b"alpha\r\nbeta\r\ngamma");
+    e.selection_start(SelectionKind::Simple, 1, 0, CellSide::Left);
+    e.selection_update(1, 0, CellSide::Right);
+    e.advance(b"\r\ndelta\r\nomega");
+    let range = e
+        .selection_replace_relative(AbsPoint::new(-1, 2), AbsPoint::new(0, 3))
+        .unwrap();
+    assert_eq!(
+        (range.start, range.end),
+        (AbsPoint::new(-2, 2), AbsPoint::new(-1, 3))
+    );
+    assert_eq!(e.selection_text().as_deref(), Some("pha\nbeta"));
+}

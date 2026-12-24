@@ -49,7 +49,7 @@ pub const MIN_SHA_PREFIX: usize = 7;
 /// `stage` is the stage whose **output** was approved — the parent of whatever
 /// transition the approval unblocks. Approving `code` is what lets the
 /// supervisor dispatch the stage that consumes `code`'s artifact.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Approval {
     /// Tracker issue id (`"<provider>:<key>"`), the lane's identity.
     pub issue_id: String,
