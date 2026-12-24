@@ -1,11 +1,9 @@
 //! Per-token cost estimation.
 //!
 //! Port of the pricing/estimate logic from the pre-alpha proxy (`metrics.go` →
-//! `cost.rs`): only "cost-bearing" backends (paid per-token lanes) incur a
-//! charge; every other backend is covered by a flat subscription/OAuth login and
-//! logs as $0 with source `"subscription"`, so the cost graph reflects only
-//! marginal spend. Header-reported cost (extracted by the I/O layer) wins over
-//! the table estimate when present.
+//! `cost.rs`). Explicit subscription lanes log $0 marginal cost. Other lanes use
+//! an upstream cost header when present, then a table estimate when rates and
+//! usage are available; lanes without either record unknown cost.
 //!
 //! Pricing comes from the `[[model_proxy.providers]]` registry: each provider
 //! that sets `input_usd_per_mtok`/`output_usd_per_mtok` (and is not
@@ -58,7 +56,7 @@ pub enum CostSource {
     Header,
     /// Computed from the pricing table.
     Estimate,
-    /// Cost-bearing but no usage and no pricing entry.
+    /// No subscription, no header, and no usable price/usage.
     Unknown,
 }
 
@@ -73,11 +71,12 @@ impl CostSource {
     }
 }
 
-/// Pricing lookup: a set of cost-bearing provider names plus a per-key price
-/// table. Built by the proxy from the provider registry.
+/// Pricing lookup: provider classification plus a per-key price table. Built by
+/// the proxy from the provider registry.
 #[derive(Debug, Clone, Default)]
 pub struct PriceTable {
     cost_bearing: std::collections::HashSet<String>,
+    subscription: std::collections::HashSet<String>,
     prices: HashMap<String, PricePoint>,
 }
 
@@ -92,6 +91,11 @@ impl PriceTable {
         self.cost_bearing.insert(provider.into());
     }
 
+    /// Marks a provider base as a flat-rate subscription lane ($0 marginal).
+    pub fn add_subscription(&mut self, provider: impl Into<String>) {
+        self.subscription.insert(provider.into());
+    }
+
     /// Sets the price for a `"provider:model"` key (or a bare `"model"` key).
     pub fn set_price(&mut self, key: impl Into<String>, point: PricePoint) {
         self.prices.insert(key.into(), point);
@@ -99,6 +103,10 @@ impl PriceTable {
 
     fn is_cost_bearing(&self, backend: &str) -> bool {
         self.cost_bearing.contains(provider_base(backend))
+    }
+
+    fn is_subscription(&self, backend: &str) -> bool {
+        self.subscription.contains(provider_base(backend))
     }
 
     /// Looks up pricing for (backend, model), trying `"provider:model"` then the
@@ -114,9 +122,9 @@ impl PriceTable {
     }
 }
 
-/// Computes the cost to log for a served response. A non-cost-bearing lane is
-/// always `(0.0, Subscription)`. A cost-bearing lane prefers `header_cost` (when
-/// the I/O layer extracted one), else estimates from the table.
+/// Computes the cost to log for a served response. Explicit subscription lanes
+/// are always `(0.0, Subscription)`. Other lanes prefer `header_cost` (when the
+/// I/O layer extracted one), then estimate from the table, or return Unknown.
 pub fn cost_usd(
     table: &PriceTable,
     backend: &str,
@@ -124,13 +132,13 @@ pub fn cost_usd(
     usage: Usage,
     header_cost: Option<f64>,
 ) -> (f64, CostSource) {
-    if !table.is_cost_bearing(backend) {
+    if table.is_subscription(backend) {
         return (0.0, CostSource::Subscription);
     }
     if let Some(c) = header_cost {
         return (c, CostSource::Header);
     }
-    if usage.is_empty() {
+    if !table.is_cost_bearing(backend) || usage.is_empty() {
         return (0.0, CostSource::Unknown);
     }
     if let Some(pp) = table.pricing_for(backend, model) {
@@ -962,6 +970,7 @@ mod tests {
 
     fn table() -> PriceTable {
         let mut t = PriceTable::new();
+        t.add_subscription("codex");
         t.add_cost_bearing("openrouter");
         t.add_cost_bearing("kilo");
         t.set_price(
@@ -982,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn non_cost_bearing_is_subscription() {
+    fn subscription_lane_is_subscription() {
         let t = table();
         let (c, src) = cost_usd(
             &t,
@@ -997,6 +1006,47 @@ mod tests {
         );
         assert_eq!(c, 0.0);
         assert_eq!(src, CostSource::Subscription);
+
+        let (c, src) = cost_usd(&t, "codex", "gpt-5.5", Usage::default(), Some(0.5));
+        assert_eq!((c, src), (0.0, CostSource::Subscription));
+    }
+
+    #[test]
+    fn unpriced_non_subscription_lane_is_unknown() {
+        let (cost, source) = cost_usd(
+            &table(),
+            "groq",
+            "llama",
+            Usage {
+                prompt_tokens: 1000,
+                completion_tokens: 1000,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!((cost, source), (0.0, CostSource::Unknown));
+    }
+
+    #[test]
+    fn unpriced_non_subscription_lane_prefers_header_cost() {
+        let (cost, source) = cost_usd(&table(), "groq", "llama", Usage::default(), Some(0.07));
+        assert_eq!((cost, source), (0.07, CostSource::Header));
+    }
+
+    #[test]
+    fn unpriced_keyed_lane_is_unknown() {
+        let (cost, source) = cost_usd(
+            &table(),
+            "groq#1",
+            "llama",
+            Usage {
+                prompt_tokens: 1000,
+                completion_tokens: 1000,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!((cost, source), (0.0, CostSource::Unknown));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use thegn_core::config_model_proxy::RoutingStrategy;
 use thegn_core::proxy::classify::{FailKind, classify_response};
-use thegn_core::proxy::cost::{PriceTable, Usage, cost_usd};
+use thegn_core::proxy::cost::{CostSource, PriceTable, Usage, cost_usd};
 use thegn_core::proxy::creds::provider_base;
 use thegn_core::proxy::transform;
 use thegn_core::proxy::usage_order::usage_order;
@@ -195,7 +195,8 @@ fn ordered_priority(
         },
         RoutingStrategy::CostAware => {
             // Cheapest backend first (stable, so equal-cost ties keep natural
-            // order). Subscription/free lanes price to 0 → tried first.
+            // order). Subscription lanes price to 0 and go first. Unpriced
+            // lanes (Unknown) go last.
             order_by_cost(slots.len(), |s| slot_cost(prices, &lanes[slots[s][0]]))
         }
     };
@@ -224,7 +225,12 @@ fn slot_cost(prices: &PriceTable, lane: &Backend) -> f64 {
         completion_tokens: 1_000_000,
         ..Default::default()
     };
-    cost_usd(prices, &lane.name, &lane.model, nominal, None).0
+    let (cost, source) = cost_usd(prices, &lane.name, &lane.model, nominal, None);
+    if source == CostSource::Unknown {
+        f64::INFINITY
+    } else {
+        cost
+    }
 }
 
 /// A per-request seed for the `Random` lane strategy.
@@ -1723,6 +1729,7 @@ mod tests {
 
     fn prices() -> PriceTable {
         let mut t = PriceTable::new();
+        t.add_subscription("codex");
         t.add_cost_bearing("openrouter");
         t.set_price(
             "openrouter:pro",
@@ -1816,6 +1823,19 @@ mod tests {
             RoutingStrategy::CostAware,
         );
         assert_eq!(ordered_priority(&route, 0, &prices(), false), vec![1, 0]);
+    }
+
+    #[test]
+    fn cost_aware_orders_unpriced_lane_last() {
+        let route = route_with(
+            vec![
+                lane_model("groq", "x"),
+                lane_model("openrouter", "pro"),
+                lane_model("codex", "gpt"),
+            ],
+            RoutingStrategy::CostAware,
+        );
+        assert_eq!(ordered_priority(&route, 0, &prices(), false), vec![2, 1, 0]);
     }
 
     #[test]
