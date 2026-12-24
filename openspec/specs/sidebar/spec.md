@@ -23,6 +23,25 @@ parallel background reads and clear `git_pending` in a later frame.
 - **THEN** the first body arrives with `git_pending` set on those rows before
   their Git reads finish, and later bodies clear it as facts are cached
 
+### Requirement: The sidebar body stays compact and readable by older clients
+
+The sidebar body SHALL carry each workspace's display name and kind once, in a
+`workspaces` table that rows reference by index, and SHALL omit row fields that
+hold their default value. Every row SHALL still carry its id, path, tab name,
+repository root and workspace slug, so a client that predates the table can
+build the full tree.
+
+#### Scenario: A large fleet fits one frame
+
+- **WHEN** the daemon builds the sidebar for 2500 worktrees across ten
+  workspaces with typical managed paths and Git, PR and CI facts
+- **THEN** the body fits one wire frame with every row and is not truncated
+
+#### Scenario: A body from an older daemon keeps its labels
+
+- **WHEN** a client reads a body with no `workspaces` table
+- **THEN** it takes the workspace name and kind from the row itself
+
 ### Requirement: Worktree name emphasis explains unread agent state
 
 Worktree-name bolding SHALL default to unread agent turns that have finished

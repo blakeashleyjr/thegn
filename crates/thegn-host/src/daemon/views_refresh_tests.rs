@@ -687,6 +687,24 @@ async fn cold_glyph_reads_run_bounded_parallel() {
 }
 
 #[test]
+fn sidebar_rows_of_one_workspace_share_its_table_entry() {
+    let roots = std::collections::BTreeSet::from(["/example/b", "/example/a"].map(String::from));
+    let labels = std::collections::HashMap::from([(
+        "/example/b".to_string(),
+        ("Project B".to_string(), "dir".to_string()),
+    )]);
+    let table = super::sidebar_workspaces(&roots, &labels);
+    assert_eq!(table.len(), 2);
+    let index = super::workspace_index(&table, "/example/b").unwrap() as usize;
+    assert_eq!(table[index].name, "Project B");
+    assert_eq!(table[index].kind, "dir");
+    let index = super::workspace_index(&table, "/example/a").unwrap() as usize;
+    assert_eq!(table[index].name, "/example/a", "unregistered root");
+    assert_eq!(table[index].kind, "repo");
+    assert_eq!(super::workspace_index(&table, "/example/c"), None);
+}
+
+#[test]
 fn glyph_read_order_prioritizes_focused_workspace_then_sessions() {
     let rows = (0..12)
         .map(|n| {

@@ -204,9 +204,11 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
     row.visible = false;
     let mut rows = vec![row];
     let body = SidebarView {
+        workspaces: Vec::new(),
         worktrees: vec![SidebarWorktreeView {
             id: "wt_0000000000000000".into(),
             path: "/repo/feat".into(),
+            workspace: None,
             workspace_slug: "app".into(),
             workspace_name: "repo".into(),
             workspace_kind: "repo".into(),
@@ -413,6 +415,7 @@ fn sidebar_worktree(path: &str, branch: &str) -> SidebarWorktreeView {
     SidebarWorktreeView {
         id: path.into(),
         path: path.into(),
+        workspace: None,
         workspace_slug: "app".into(),
         workspace_name: "repo".into(),
         workspace_kind: "repo".into(),
