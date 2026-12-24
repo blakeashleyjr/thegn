@@ -558,6 +558,7 @@ self: {
     session.focus_on_create = cfg.sessionFocusOnCreate;
     session.resident_pool_limit = cfg.sessionResidentPoolLimit;
     clipboard.image_paste = cfg.clipboardImagePaste;
+    clipboard.copy_pane = cfg.clipboardCopyPane;
     clipboard.max_image_bytes = cfg.clipboardMaxImageBytes;
     clipboard.remote_dir = cfg.clipboardRemoteDir;
     clipboard.keep_hours = cfg.clipboardKeepHours;
@@ -1301,6 +1302,12 @@ in {
       type = lib.types.nullOr (lib.types.bool);
       default = null;
       description = "Master switch for clipboard image paste; text paste is unaffected. Unset (null) = the binary's default.";
+    };
+
+    clipboardCopyPane = lib.mkOption {
+      type = lib.types.nullOr (lib.types.enum [ "screen" "scrollback" ]);
+      default = null;
+      description = "Copy visible screen or full retained scrollback history with copy-pane. Unset (null) = screen.";
     };
 
     clipboardMaxImageBytes = lib.mkOption {

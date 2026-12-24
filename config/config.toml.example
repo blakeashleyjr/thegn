@@ -1,4 +1,5 @@
 # thegn config — copy to ~/.config/thegn/config.toml and edit.
+#:schema https://raw.githubusercontent.com/blakeashleyjr/thegn/main/docs/api/config-v1.json
 # All keys are optional (sane defaults apply). Home-manager users get this
 # generated automatically from programs.thegn.
 # Numeric duration maxima: polling cadences 31 days; other durations ten
@@ -2052,6 +2053,8 @@ command = "git diff"
 # name = "review"
 # agent = "reviewer"
 # failover_triggers = ["timeout"]
+# entry = false                  # true marks an extra entry stage (work starts here with no
+#                                #   `next` edge reaching it); the first stage is always one
 # prompt = """
 # Review stage {stage} for issue {issue_number}: correctness, tests, security.
 # Read {parent_artifact}; write your verdict to {artifact} and commit it.
@@ -4152,6 +4155,8 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # `thegn env reap --provider sprites`; it is enforced in the background only
 # # with lifetime_reap = true (below).
 # # max_lifetime_secs = 0    # lifetime ceiling in seconds (0 = none)
+# # job_attempt_deadline_secs = 0   # job runner only; 0 = inherit [jobs] attempt_deadline_secs
+# # job_transfer_budget_secs = 0    # job runner only; 0 = inherit [jobs] transfer_budget_secs
 # # lifetime_reap = false    # opt-in: destroy sprites thegn created (or adopted
 # #                          #   with `thegn env adopt`) once older than
 # #                          #   max_lifetime_secs, in the background while a
@@ -4469,8 +4474,10 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # max_lifetime_secs = 0                 # lifetime ceiling (0 ⇒ 24h for vercel, never
 # #                                       #   unbounded): the reaper STOPS the sandbox,
 # #                                       #   and deletes it 7 days later
+# # job_attempt_deadline_secs = 0         # job runner only; 0 = inherit [jobs] attempt_deadline_secs
+# # job_transfer_budget_secs = 0          # job runner only; 0 = inherit [jobs] transfer_budget_secs
 # # auto_provision = false                # create the sandbox on first open if missing
-# model_credentials = "none"   # none | upload (vercel: tmpfs login; sprites: forward creds; unset sprites = forward) | proxy, inject (refused)
+# model_credentials = "none"   # none | upload (vercel: tmpfs login; sprites: forward creds) | proxy, inject (refused); an explicit "none" withholds host model keys and agent logins on every provider; unset keeps the default (sprites: forward after consent; other kinds: forward)
 # interactive_host_suffixes = []   # empty = vercel.run, vercel.sh, vercel.com
 # egress = "deny"   # vercel sandbox network: deny (default) | registries (deny + crates.io, npm, PyPI, GitHub) | allow-all
 # egress_allow = []   # extra hosts for deny/registries, e.g. ["example.com", "*.cdn.example.org"]
@@ -5238,6 +5245,12 @@ failed_folder = "Needs attention"  # folder for a PR that needs a human ("" ⇒ 
 # runner = ""
 # admission_timeout_secs = 30   # a routed job waits this long for the runner to admit it,
 #                               # then fails closed (THEGN_JOB_LOCAL=1 runs it locally); 0 = no wait
+# attempt_deadline_secs = 1800  # longest one sprites/vercel attempt may run (floor 60); a ceiling
+#                               # on `--deadline`, whose own default is 1800
+# transfer_budget_secs = 900    # time to upload the snapshot, outside the deadline (floor 30).
+#                               # Vercel: deadline + transfer + 300 must fit 18000 (5 h) and the
+#                               # env's max_lifetime_secs. Per env: job_attempt_deadline_secs and
+#                               # job_transfer_budget_secs in [env.<name>.provider]
 #
 # Per-project binding: a trusted `[project.<slug>.jobs]` block overrides the
 # global runner for that project only (a repo's `.thegn.*` overlay cannot set
@@ -5383,6 +5396,7 @@ presence = "server"              # server | client
 # Needs a platform clipboard-image tool: wl-paste (Wayland), xclip (X11),
 # pngpaste (macOS). Missing tool ⇒ an honest status message, nothing sent.
 [clipboard]
+copy_pane = "screen"          # screen or scrollback; history copies are refused above the 1 MiB clipboard cap
 image_paste = true             # master switch; false ⇒ paste-image inert, no `"+` image fallback
 max_image_bytes = 10485760     # refuse clipboard images larger than this (10 MiB), before any byte leaves the machine
 remote_dir = "~/.cache/thegn/paste"  # confined remote drop dir (0700); leading ~ expands via the remote $HOME

@@ -272,6 +272,7 @@ struct PendingView {
 /// error instead of a value, so a partial answer never looks like "none".
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusView {
+    lead: Result<thegn_core::view::LeadStatusView, String>,
     paused: Result<bool, String>,
     limits: Budgets,
     usage: Result<BudgetUsage, String>,
@@ -289,6 +290,10 @@ fn status_json(v: &StatusView) -> serde_json::Value {
         }
     }
     serde_json::json!({
+        "lead": match &v.lead {
+            Ok(value) => serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
+            Err(error) => serde_json::json!({ "error": error }),
+        },
         "paused": part(&v.paused),
         "budget": {
             "max_concurrent_lanes": v.limits.max_concurrent_lanes,
@@ -309,6 +314,16 @@ fn status_json(v: &StatusView) -> serde_json::Value {
 /// The human `status` text.
 fn format_status(v: &StatusView) -> Vec<String> {
     let mut out = Vec::new();
+    out.push(match &v.lead {
+        Ok(lead) => {
+            let mut line = format!("lead: {}", thegn_core::lead_bar::LeadState::from_token(&lead.state).word());
+            if lead.tab_sessions > 0 { line.push_str(&format!(" ({} tabs)", lead.tab_sessions)); }
+            if lead.headless_running { line.push_str(" headless turn running"); }
+            if let Some(last) = &lead.last { line.push_str(&format!(", last: {}", plain_field(last))); }
+            line
+        }
+        Err(error) => format!("lead: unavailable ({})", single_line_field(error)),
+    });
     out.push(match &v.paused {
         Ok(true) => "automations: PAUSED (resume with `thegn lead resume`)".into(),
         Ok(false) => "automations: running".into(),
@@ -467,6 +482,7 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
         }
     }
     let view = StatusView {
+        lead: daemon_lead_view(cfg),
         paused,
         limits,
         usage,
@@ -480,6 +496,19 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
         thegn_core::outln!("{line}");
     }
     Ok(())
+}
+
+fn daemon_lead_view(cfg: &Config) -> Result<thegn_core::view::LeadStatusView, String> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+        .map_err(|error| error.to_string())?;
+    rt.block_on(async {
+        let handle = crate::control_handle::open_for_cli(cfg).await
+            .map_err(|_| "daemon not running".to_string())?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), handle.view_get(&thegn_core::view::TopicId::Lead))
+            .await.map_err(|_| "lead view timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(reply.body).map_err(|error| format!("invalid lead view: {error}"))
+    })
 }
 
 #[cfg(test)]
@@ -632,6 +661,7 @@ mod tests {
 
     fn view() -> StatusView {
         StatusView {
+            lead: Err("daemon not running".into()),
             paused: Ok(true),
             limits: Budgets {
                 max_concurrent_lanes: 2,
@@ -734,7 +764,8 @@ mod tests {
     #[test]
     fn status_formatting_shows_flag_budgets_approvals_and_lanes() {
         let lines = format_status(&view());
-        assert!(lines[0].contains("PAUSED"), "{lines:?}");
+        assert_eq!(lines[0], "lead: unavailable (daemon not running)");
+        assert!(lines[1].contains("PAUSED"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("1 of 2 active")));
         assert!(lines.iter().any(|l| l.contains("5 of 12 in the last 24 h")));
         assert!(lines.iter().any(|l| l == "pending approvals: 1"));
@@ -758,7 +789,8 @@ mod tests {
         v.pending_approvals = Err("daemon not running".into());
         v.lanes = Ok(vec![]);
         let lines = format_status(&v);
-        assert_eq!(lines[0], "automations: running");
+        assert_eq!(lines[0], "lead: unavailable (daemon not running)");
+        assert_eq!(lines[1], "automations: running");
         assert!(
             lines
                 .iter()
@@ -778,10 +810,37 @@ mod tests {
         v.pending_approvals = Err("down".into());
         let j = status_json(&v);
         assert_eq!(j["paused"], true);
+        assert_eq!(j["lead"]["error"], "daemon not running");
         assert_eq!(j["budget"]["max_concurrent_lanes"], 2);
         assert_eq!(j["budget"]["usage"]["spawns_24h"], 5);
         assert_eq!(j["pending_approvals"]["error"], "down");
         assert_eq!(j["lanes"][0]["rule"], "nightly");
+    }
+
+    #[test]
+    fn status_json_success_lead_has_the_dto_keys() {
+        let mut v = view();
+        v.lead = Ok(thegn_core::view::LeadStatusView::default());
+        let lead = status_json(&v)["lead"].as_object().unwrap().clone();
+        let dto = serde_json::to_value(thegn_core::view::LeadStatusView::default()).unwrap();
+        let dto_keys: std::collections::BTreeSet<_> = dto.as_object().unwrap().keys().collect();
+        let json_keys: std::collections::BTreeSet<_> = lead.keys().collect();
+        assert_eq!(json_keys, dto_keys);
+    }
+
+    #[test]
+    fn status_formatting_shows_the_lead_line() {
+        let mut v = view();
+        v.lead = Ok(thegn_core::view::LeadStatusView {
+            state: "working".into(),
+            tab_sessions: 2,
+            headless_running: true,
+            last: Some("nightly lead.wake running".into()),
+            ..Default::default()
+        });
+        assert_eq!(format_status(&v)[0], "lead: working (2 tabs) headless turn running, last: nightly lead.wake running");
+        v.lead = Err("daemon not running".into());
+        assert_eq!(format_status(&v)[0], "lead: unavailable (daemon not running)");
     }
 
     #[test]

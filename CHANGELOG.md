@@ -9,11 +9,17 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Changed
 
+- GUI: control requests are built from typed `thegn-client` routes.
+
+
+### Changed
+
 - `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
 
 ### Fixed
 
 - The PR queue no longer merges, enables auto-merge on, or deletes the branch of a queued PR you did not author while `own_prs_only` is on (the default). On forges that cannot prove who wrote a PR (anything other than GitHub and GitHub Enterprise), green PRs now stop at `ready`.
+- `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
 - A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 

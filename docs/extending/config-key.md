@@ -18,9 +18,12 @@
    `crates/thegn-core/tests/hm_module_drift.rs`. Secret-bearing values need
    secret references with activation-time materialization; executable-bearing
    values need a documented omission rationale.
-5. **Tests** for any logic (thegn-core is 95%-line gated).
+5. **Schema:** regenerate the published `docs/api/config-v1.json` with
+   `THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-core --test config_schema`.
+6. **Tests** for any logic (thegn-core is 95%-line gated).
 
-**Gates:** `config_example` (undocumented key), `env_overlay_coverage`
+**Gates:** `config_example` (undocumented key), `config_schema` (stale
+published schema), `just config-schema-lint` (example rejected by it), `env_overlay_coverage`
 (no knob and not pinned; knob not exercised), `hm_module_drift` (nix renders
 a key the schema lacks, or offers an enum value the binary rejects),
 `marked_definition_count_is_pinned` (a new `config_enum!` bumps the pin
