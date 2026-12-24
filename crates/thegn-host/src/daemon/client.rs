@@ -1446,10 +1446,21 @@ async fn forward_frame_while_servicing_control(
     }
 }
 
+/// Marker for failures while ensuring the local pane daemon is available.
+#[derive(Debug)]
+pub(crate) struct DaemonUnreachable;
+
+impl std::fmt::Display for DaemonUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pane daemon unreachable")
+    }
+}
+
 /// A lazily-connecting daemon source: `ensure_daemon` runs inside `open`/
 /// `attach` on the relay task, so pane spawn never blocks the event loop on
-/// daemon startup (a connect/spawn failure surfaces asynchronously as the
-/// pane's error husk, exactly like a provider exec failure).
+/// daemon startup. A local ensure failure on a fresh open is reported as
+/// `PaneEvent::DaemonOpenFailed` so the loop can respawn it in-process; other
+/// failures surface as the pane's error husk.
 pub(crate) struct LazyDaemonSource {
     pub cfg: DaemonConfig,
     /// Selected scoped peer; when present, bypass local discovery and startup.
@@ -1495,7 +1506,9 @@ impl LazyDaemonSource {
                     .context("selected control peer is unreachable")?;
                 client
             }
-            None => ensure_daemon(&self.cfg).await?,
+            None => ensure_daemon(&self.cfg)
+                .await
+                .map_err(|error| error.context(DaemonUnreachable))?,
         };
         *self
             .last_client
@@ -1557,7 +1570,8 @@ impl ExecSource for LazyDaemonSource {
                     )
                 },
             );
-            let result = self.source().await?.open_and_attach(spec).await;
+            let source = self.source().await?;
+            let result = source.open_and_attach(spec).await;
             phase.finish();
             result
         })

@@ -186,6 +186,9 @@ verifies the new commits. Otherwise they refuse with the reason; use
 - `thegn land` and `thegn integrate` can finish a land while an active drain
   claims the row, but they do not record the landed row and report that it was
   not recorded.
+- `thegn land` also lands a linked worktree that thegn does not track (a plain
+  `git worktree add` checkout). It prints that the worktree is not registered
+  and records no landed row; a path matching several registry rows is refused.
 - Deleting a worktree keeps its queue row while an active drain has claimed it.
 - Closing a tab or removing a workspace registration (including keep-files
   removal) removes unclaimed queue rows and their events. A row held by an

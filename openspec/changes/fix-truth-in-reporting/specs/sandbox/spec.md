@@ -262,7 +262,32 @@ an offline network. thegn MUST refuse the launch before creating the container, 
 
 thegn SHALL enable ssh connection multiplexing only where it can work. On Windows, and when the control
 socket path would exceed the Unix socket path budget of 84 bytes, thegn MUST pass `ControlMaster=no` and
-`ControlPath=none` instead of a multiplexing path, and SHALL warn once for the over-long path.
+`ControlPath=none` instead of a multiplexing path, and SHALL warn once for the over-long path. It MUST do
+the same through a jump host.
+
+The thegn-managed control socket path SHALL be a literal path derived from the host, port, ssh config path,
+identity path, jump host and extra ssh args, stable across processes. Master cleanup and `thegn doctor`
+MUST use the same derivation. Before asking a failed master to exit, and again before removing its socket,
+thegn SHALL confirm the socket entry is the one it checked. This narrows, and does not close, the window in
+which another process replaces it.
+
+When the extra ssh args name a control socket with `-S`, thegn MUST pass no multiplexing options and MUST
+NOT check, exit or remove that socket.
+
+#### Scenario: Different keys do not share a master
+
+- **WHEN** two targets differ only in their identity or ssh config path
+- **THEN** their control socket paths differ, and cleanup for one checks the path its own ssh call uses
+
+#### Scenario: A rebuilt socket survives cleanup
+
+- **WHEN** another process replaces the socket while a failed master is being checked
+- **THEN** thegn neither asks the new master to exit nor removes its socket
+
+#### Scenario: A user-managed socket is left alone
+
+- **WHEN** a target's extra ssh args include `-S`
+- **THEN** its calls carry no thegn `ControlMaster` or `ControlPath`, and cleanup skips it
 
 #### Scenario: Windows does not multiplex
 

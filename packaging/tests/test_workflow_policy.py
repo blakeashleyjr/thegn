@@ -633,6 +633,18 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertFalse(any(step.get("uses") == "./.github/actions/ci-setup" for step in job["steps"]))
         self.assertNotIn("NIX_GITHUB_TOKEN", yaml.safe_dump(job))
 
+    def test_no_workflow_or_setup_action_handles_the_nix_token(self) -> None:
+        workflows = ROOT / ".github" / "workflows"
+        for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("secrets.NIX_GITHUB_TOKEN", text)
+                self.assertNotIn("nix-token:", text)
+        action_path = ROOT / ".github" / "actions" / "ci-setup" / "action.yml"
+        action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+        self.assertNotIn("nix-token", action.get("inputs", {}))
+        self.assertNotIn("access-tokens", yaml.safe_dump(action))
+
     def test_committed_known_hosts_match_published_fingerprints(self) -> None:
         known_hosts = ROOT / ".github" / "known_hosts"
         fingerprints: dict[str, list[str]] = {}
@@ -3710,6 +3722,20 @@ class WorkflowPolicyTests(unittest.TestCase):
                         with self.subTest(job=job_name, step=step.get("name"), line=line):
                             self.assertIsNone(pattern.search(line), f"metadata interpreter: {line}")
 
+
+    def test_ci_concurrency_cancels_only_pull_request_runs(self) -> None:
+        # THE-4125: the nightly schedule must not cancel the extras=true
+        # workflow_dispatch candidate gate that release admission requires.
+        concurrency = read_workflow("ci.yml")["concurrency"]
+        self.assertEqual(
+            "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+            concurrency["group"],
+        )
+        self.assertEqual(
+            "${{ github.event_name == 'pull_request' }}",
+            concurrency["cancel-in-progress"],
+        )
+        self.assertIsNot(True, concurrency["cancel-in-progress"])
 
     def test_ci_validates_the_fly_server_recipe(self) -> None:
         steps = read_workflow("ci.yml")["jobs"]["lint"]["steps"]

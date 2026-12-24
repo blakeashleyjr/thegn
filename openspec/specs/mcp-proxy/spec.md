@@ -127,13 +127,17 @@ of the proxy runs on the compositor event loop.
 
 ### Requirement: Failing upstreams are circuit-broken, not fatal
 
-The proxy SHALL health-check upstreams on a configured interval and drive a
+The proxy SHALL probe upstreams lazily, on calls the breaker admits, and drive a
 per-upstream-instance circuit breaker (closed → open on consecutive
 failures/timeouts, open → half-open after a cooldown, half-open → closed on a
 successful probe). While a breaker is open, calls to that upstream's tools
 MUST fail fast with an error naming the upstream, other upstreams MUST be
 unaffected, and the advertised tool table MUST NOT churn. Breaker transitions
-MUST be a pure, clock-injected state machine in `thegn-core`.
+MUST be a pure, clock-injected state machine in `thegn-core`. When an admitted
+call finds the upstream's process has exited, the proxy MUST respawn it and
+repeat the handshake (`initialize`, `tools/list`) before forwarding; a failed
+respawn counts as a breaker failure, so respawn attempts are paced by the
+cooldown. A respawn MUST NOT change the advertised tool table.
 
 An upstream JSON-RPC error's valid 32-bit code, message, and optional `data`
 MUST be forwarded without alteration. A code outside the signed 32-bit range
@@ -154,6 +158,12 @@ but reader setup fails, the proxy MUST kill and reap the child before returning.
 
 - **WHEN** an open breaker's cooldown elapses and the half-open probe succeeds
 - **THEN** the breaker closes and calls flow to the upstream again
+
+#### Scenario: A crashed upstream is respawned on the probe
+
+- **WHEN** an upstream process exits and its breaker opens
+- **THEN** after the cooldown the next call respawns it, succeeds, and
+  `tools/list` is unchanged
 
 ### Requirement: Configuration changes hot-reload
 

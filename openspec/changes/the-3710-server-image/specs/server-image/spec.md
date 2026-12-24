@@ -9,9 +9,11 @@ The Nix flake SHALL expose a transferable Linux OCI archive as
 SHALL use a Linux builder and produce an archive that native Podman can load.
 The image SHALL contain the Iroh-enabled glibc `thegn`, the static
 `thegn-musl` worker discoverable as `/bin/thegn-musl`, git, gh, an SSH client,
-CA certificates, and tini. The image tag SHALL match the workspace version for
-the admitted release tag. The server process SHALL run as uid 1000 and use
-`/data` as its XDG state home.
+CA certificates, tini, mosh-server, ncurses terminfo including `xterm-ghostty`,
+procps, and the sqlite CLI. The image environment SHALL set `LANG=C.UTF-8`
+backed by an installed UTF-8 locale archive and SHALL set `TERMINFO_DIRS`. The
+image tag SHALL match the workspace version for the admitted release tag. The
+server process SHALL run as uid 1000 and use `/data` as its XDG state home.
 
 #### Scenario: Build the server image
 
@@ -19,6 +21,12 @@ the admitted release tag. The server process SHALL run as uid 1000 and use
   `.#thegn-server-image`
 - **THEN** the result is a loadable OCI archive tagged with the workspace
   version and includes the server, discoverable bridge, and runtime tools
+
+#### Scenario: Interactive terminal tooling
+
+- **WHEN** a shell runs in the image as uid 1000
+- **THEN** `mosh-server --version`, `infocmp xterm-ghostty`, and
+  `thegn --version` succeed under `LANG=C.UTF-8`
 
 ### Requirement: Release-train image artifact
 

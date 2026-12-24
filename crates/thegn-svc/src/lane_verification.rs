@@ -7,8 +7,12 @@
 use std::time::Duration;
 
 use crate::selected_job::{
-    ExactCommitSource, RunnerRefusal, SelectedCompletion, SelectedFailure, SelectedJobResult,
+    ExactCommitSource, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedFailure,
+    SelectedJobResult,
 };
+
+/// Default wall-clock budget for one verifier run; matches the previous fixed value.
+pub const DEFAULT_VERIFIER_DEADLINE: Duration = Duration::from_secs(60 * 60);
 
 /// Test selection configured for the lane verifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +30,7 @@ pub enum TestScope {
 pub struct VerifierConfig {
     pub command: String,
     pub tests: TestScope,
+    pub deadline: Duration,
 }
 
 /// A verifier request bound to the lane claim's exact commit object.
@@ -37,6 +42,8 @@ pub struct VerifierRequest {
     pub slice: VerifierSlice,
     pub command: String,
     pub tests: TestScope,
+    pub deadline: Duration,
+    pub cancel: SelectedCancel,
 }
 
 /// The only execution slice admitted by the lane verifier contract.
@@ -91,8 +98,8 @@ impl VerifierBuilder for crate::ssh_job::SshSelectedRunner {
             request.slice,
             &request.command,
             request.tests,
-            Duration::from_secs(60 * 60),
-            &crate::selected_job::SelectedCancel::new(),
+            request.deadline,
+            &request.cancel,
         )
         .map_err(SelectedFailure::Refused)
     }
@@ -100,14 +107,22 @@ impl VerifierBuilder for crate::ssh_job::SshSelectedRunner {
 
 /// Submit one claimed lane using only trusted verifier settings and its pinned
 /// source. This blocks while the builder runs, so callers must invoke it from a
-/// worker thread, never the host event loop.
+/// worker thread, never the host event loop. Cancelling `cancel` stops the
+/// remote job; a token already cancelled returns `Refused` without contacting
+/// the builder.
 pub fn admit(
     builder: &dyn VerifierBuilder,
     lane_id: i64,
     claimed_head_sha: &str,
     source: &ExactCommitSource,
     config: &VerifierConfig,
+    cancel: &SelectedCancel,
 ) -> VerifierResult {
+    if cancel.is_cancelled() {
+        return VerifierResult::Refused {
+            reason: "verifier cancelled before submission".into(),
+        };
+    }
     if source.commit() != claimed_head_sha {
         return VerifierResult::Indeterminate {
             attempt_id: None,
@@ -122,6 +137,8 @@ pub fn admit(
         slice: VerifierSlice::Lanes,
         command: config.command.clone(),
         tests: config.tests,
+        deadline: config.deadline,
+        cancel: cancel.clone(),
     };
     match builder.submit(&request) {
         Ok(receipt) => translate_receipt(receipt),
@@ -145,6 +162,11 @@ fn translate_receipt(receipt: SelectedJobResult) -> VerifierResult {
         SelectedCompletion::Exited(exit_code) => VerifierResult::Completed {
             attempt_id,
             exit_code,
+            output: receipt.log_tail,
+        },
+        SelectedCompletion::Cancelled => VerifierResult::Indeterminate {
+            attempt_id,
+            reason: "verifier run was cancelled".into(),
             output: receipt.log_tail,
         },
         completion => VerifierResult::Indeterminate {
@@ -212,9 +234,10 @@ mod tests {
             let config = VerifierConfig {
                 command: "cargo clippy --workspace --all-targets -- -D warnings".into(),
                 tests,
+                deadline: Duration::from_secs(90),
             };
 
-            let result = admit(&builder, 17, "abc123", &source, &config);
+            let result = admit(&builder, 17, "abc123", &source, &config, &SelectedCancel::new());
             let seen = builder.seen.lock().unwrap();
 
             assert_eq!(seen.len(), 1);
@@ -224,6 +247,7 @@ mod tests {
             assert_eq!(seen[0].slice, VerifierSlice::Lanes);
             assert_eq!(seen[0].command, config.command);
             assert_eq!(seen[0].tests, tests);
+            assert_eq!(seen[0].deadline, config.deadline);
             assert_eq!(
                 result,
                 VerifierResult::Completed {
@@ -251,7 +275,9 @@ mod tests {
             &VerifierConfig {
                 command: "cargo test".into(),
                 tests: TestScope::None,
+                deadline: DEFAULT_VERIFIER_DEADLINE,
             },
+            &SelectedCancel::new(),
         );
 
         assert!(!result.succeeded());
@@ -278,8 +304,10 @@ mod tests {
                 &source("789abc"),
                 &VerifierConfig {
                     command: "cargo clippy".into(),
-                    tests: TestScope::Affected
+                    tests: TestScope::Affected,
+                    deadline: DEFAULT_VERIFIER_DEADLINE,
                 },
+                &SelectedCancel::new(),
             ),
             VerifierResult::Unreachable {
                 reason: "ssh-build-host".into()
@@ -297,9 +325,106 @@ mod tests {
                 19,
                 "789abc",
                 &source("789abc"),
-                &VerifierConfig { command: "cargo clippy".into(), tests: TestScope::Affected },
+                &VerifierConfig {
+                    command: "cargo clippy".into(),
+                    tests: TestScope::Affected,
+                    deadline: DEFAULT_VERIFIER_DEADLINE,
+                },
+                &SelectedCancel::new(),
             ),
             VerifierResult::Indeterminate { attempt_id: Some(id), .. } if id == "job-maybe-running"
         ));
+    }
+
+    #[test]
+    fn caller_cancel_token_is_shared_with_the_builder() {
+        let builder = fake(Ok(receipt(
+            SelectedCompletion::Exited(0),
+            Some("job-50"),
+            "done",
+        )));
+        let cancel = SelectedCancel::new();
+
+        assert!(
+            admit(
+                &builder,
+                20,
+                "abc123",
+                &source("abc123"),
+                &VerifierConfig {
+                    command: "cargo test".into(),
+                    tests: TestScope::None,
+                    deadline: DEFAULT_VERIFIER_DEADLINE,
+                },
+                &cancel,
+            )
+            .succeeded()
+        );
+
+        let seen = builder.seen.lock().unwrap();
+        assert!(!seen[0].cancel.is_cancelled());
+        cancel.cancel();
+        assert!(seen[0].cancel.is_cancelled());
+    }
+
+    #[test]
+    fn pre_cancelled_admit_returns_without_submitting() {
+        let builder = fake(Ok(receipt(
+            SelectedCompletion::Exited(0),
+            Some("job-50"),
+            "done",
+        )));
+        let cancel = SelectedCancel::new();
+        cancel.cancel();
+
+        let result = admit(
+            &builder,
+            20,
+            "abc123",
+            &source("abc123"),
+            &VerifierConfig {
+                command: "cargo test".into(),
+                tests: TestScope::None,
+                deadline: DEFAULT_VERIFIER_DEADLINE,
+            },
+            &cancel,
+        );
+
+        assert_eq!(
+            result,
+            VerifierResult::Refused {
+                reason: "verifier cancelled before submission".into(),
+            }
+        );
+        assert!(builder.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelled_receipt_is_indeterminate_and_keeps_attempt_id() {
+        let builder = fake(Ok(receipt(
+            SelectedCompletion::Cancelled,
+            Some("job-51"),
+            "partial",
+        )));
+
+        assert_eq!(
+            admit(
+                &builder,
+                21,
+                "abc123",
+                &source("abc123"),
+                &VerifierConfig {
+                    command: "cargo test".into(),
+                    tests: TestScope::None,
+                    deadline: DEFAULT_VERIFIER_DEADLINE,
+                },
+                &SelectedCancel::new(),
+            ),
+            VerifierResult::Indeterminate {
+                attempt_id: Some("job-51".into()),
+                reason: "verifier run was cancelled".into(),
+                output: "partial".into(),
+            }
+        );
     }
 }

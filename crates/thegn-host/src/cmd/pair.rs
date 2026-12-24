@@ -45,11 +45,15 @@ pub enum PairAction {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Mint a phone pairing scoped to selected worktrees.
+    /// Mint a phone pairing scoped to selected worktrees and workspaces.
     Phone {
         /// Worktree paths this phone may access (repeatable).
-        #[arg(long = "worktree", required = true)]
+        #[arg(long = "worktree", required_unless_present = "workspace")]
         worktree: Vec<String>,
+        /// Workspace (repo root) paths whose registered worktrees are visible
+        /// now and later (repeatable).
+        #[arg(long = "workspace")]
+        workspace: Vec<String>,
         /// Also allow listing and answering approvals in these worktrees.
         #[arg(long)]
         approvals: bool,
@@ -246,7 +250,9 @@ fn route_through_service(cfg: &Config, id: &str, approve: bool) -> Result<bool> 
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let Ok(handle) = crate::control_handle::open_for_cli(cfg).await else {
+        // Pairings live in this machine's daemon: stay local even when
+        // `THEGN_CONNECT` is exported.
+        let Ok(handle) = crate::control_handle::open_for_cli_local(cfg).await else {
             return Ok(false);
         };
         let done = if approve {
@@ -347,12 +353,20 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
         }
         PairAction::Phone {
             worktree,
+            workspace,
             approvals,
             label,
             ttl_mins,
             host,
             port,
         } => {
+            if worktree
+                .iter()
+                .chain(&workspace)
+                .any(|path| path.trim().is_empty())
+            {
+                anyhow::bail!("--worktree and --workspace values must not be empty");
+            }
             let mut effective_serve = cfg.serve.clone();
             if let Some(host) = host {
                 effective_serve.advertise_host = host;
@@ -380,7 +394,8 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                 now,
             );
             minted.row.device_kind = Some("phone".into());
-            let policy = thegn_core::device_policy::DevicePolicy::phone_default(worktree);
+            let policy = thegn_core::device_policy::DevicePolicy::phone_default(worktree)
+                .with_workspaces(workspace);
             let policy = if approvals { policy.with_approvals() } else { policy };
             minted.row.device_policy = Some(policy.to_json()?);
             db.put_pairing(&minted.row)?;
@@ -393,6 +408,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             outln!("pairing id : {}", minted.row.pairing_id);
             outln!("scopes     : {}", minted.row.scope);
             outln!("worktrees  : {}", policy.worktrees.join(", "));
+            outln!("workspaces : {}", policy.workspaces.join(", "));
             outln!("approvals  : {}", approvals);
             outln!("expires    : in {} min", ttl_mins.max(1));
             print_pairing_link(&url);
@@ -629,6 +645,24 @@ fn print_qr(block: &str) {
     }
 }
 
+/// Create the missing parent of an invitation `--out` path owner-only (0700).
+/// An existing directory keeps its mode: it may be the user's working directory.
+#[cfg(feature = "iroh")]
+fn ensure_invitation_parent(out: &std::path::Path) -> Result<()> {
+    let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if parent.exists() {
+        return Ok(());
+    }
+    thegn_core::fsperm::ensure_private_dir(parent).with_context(|| {
+        format!(
+            "create owner-only invitation directory {}",
+            parent.display()
+        )
+    })
+}
+
 #[cfg(feature = "iroh")]
 fn run_direct(action: DirectAction) -> Result<()> {
     use thegn_svc::control::client::{ControlAddr, ControlClient};
@@ -681,6 +715,10 @@ fn run_direct(action: DirectAction) -> Result<()> {
             } else {
                 None
             };
+            // Before the row is stored, so a failure leaves no undelivered code.
+            if let Some(out) = &out {
+                ensure_invitation_parent(out)?;
+            }
             Db::open()?.put_pairing(&minted.row)?;
             if let Some(out) = &out {
                 thegn_core::fsperm::write_owner_only_new(out, encoded.as_bytes()).with_context(
@@ -1179,6 +1217,39 @@ mod direct_tests {
         }
     }
 
+    #[test]
+    fn invitation_out_creates_an_owner_only_parent_and_file() {
+        use thegn_core::fsperm::mode_bits;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("nested").join("dir");
+        let out = dir.join("desktop.invite");
+        ensure_invitation_parent(&out).unwrap();
+        thegn_core::fsperm::write_owner_only_new(&out, INVITATION.as_bytes()).unwrap();
+        assert!(dir.is_dir());
+        // `None` on platforms without mode bits.
+        if let Some(mode) = mode_bits(&dir).unwrap() {
+            assert_eq!(mode, 0o700);
+        }
+        if let Some(mode) = mode_bits(&out).unwrap() {
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn invitation_out_leaves_an_existing_parent_alone() {
+        use thegn_core::fsperm::mode_bits;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        let before = mode_bits(&dir).unwrap();
+        ensure_invitation_parent(&dir.join("x.invite")).unwrap();
+        assert_eq!(mode_bits(&dir).unwrap(), before);
+
+        ensure_invitation_parent(std::path::Path::new("invite.json")).unwrap();
+    }
+
     #[derive(clap::Parser)]
     struct DirectCli {
         #[command(subcommand)]
@@ -1456,6 +1527,33 @@ mod direct_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser as _;
+
+    #[derive(clap::Parser)]
+    struct PairCli {
+        #[command(subcommand)]
+        action: PairAction,
+    }
+
+    #[test]
+    fn phone_workspace_flag_does_not_require_worktree() {
+        let parsed = PairCli::try_parse_from(["thegn", "phone", "--workspace", "/r"])
+            .unwrap();
+        match parsed.action {
+            PairAction::Phone {
+                workspace, worktree, ..
+            } => {
+                assert_eq!(workspace, vec!["/r".to_owned()]);
+                assert!(worktree.is_empty());
+            }
+            _ => panic!("expected phone action"),
+        }
+    }
+
+    #[test]
+    fn phone_requires_worktree_or_workspace() {
+        assert!(PairCli::try_parse_from(["thegn", "phone"]).is_err());
+    }
 
     #[test]
     fn phone_approvals_flag_adds_answer_caps() {

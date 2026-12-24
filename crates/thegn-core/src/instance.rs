@@ -521,6 +521,124 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
     })
 }
 
+/// Default `branch_prefix` of the dev instance, so its branches never look like
+/// stable's `tg/` ones.
+pub const DEV_BRANCH_PREFIX: &str = "tgd/";
+
+/// Whether `state_home` belongs to the installed dev instance (its own state
+/// root, or a profile's below it).
+pub fn is_dev_state(home: &Path, state_home: &Path) -> bool {
+    layout_path("dev_root")
+        .is_some_and(|root| resolve(state_home).starts_with(resolve(&home.join(root))))
+}
+
+/// Apply the defaults that differ in the dev instance. `channel` is its
+/// `THEGN_CHANNEL`; call this on defaults, before any config layer.
+pub fn apply_channel_defaults(cfg: &mut crate::config::Config, channel: Option<&str>) {
+    if channel.and_then(crate::channel::Channel::parse) != Some(crate::channel::Channel::Dev) {
+        return;
+    }
+    cfg.branch_prefix = DEV_BRANCH_PREFIX.into();
+    cfg.sandbox
+        .git
+        .push_refs
+        .push(format!("refs/heads/{DEV_BRANCH_PREFIX}*"));
+}
+
+/// Apply channel defaults using the resolved instance route when no explicit
+/// channel override was captured.
+pub fn apply_resolved_channel_defaults(
+    cfg: &mut crate::config::Config,
+    home: &Path,
+    state_home: &Path,
+    channel: Option<&str>,
+) {
+    if channel.and_then(crate::channel::Channel::parse).is_some() {
+        apply_channel_defaults(cfg, channel);
+    } else if is_dev_state(home, state_home) {
+        apply_channel_defaults(cfg, Some("dev"));
+    }
+}
+
+/// [`apply_channel_defaults`] for a loader that deserializes a file straight
+/// into a config: only settings `body` leaves unset take the dev defaults.
+pub(crate) fn apply_channel_defaults_to_unset(
+    cfg: &mut crate::config::Config,
+    channel: Option<&str>,
+    body: &str,
+) {
+    if channel.and_then(crate::channel::Channel::parse) != Some(crate::channel::Channel::Dev) {
+        return;
+    }
+    let mut defaults = crate::config::Config::default();
+    apply_channel_defaults(&mut defaults, channel);
+    let table = body.parse::<toml::Table>().unwrap_or_default();
+    if !table.contains_key("branch_prefix") {
+        cfg.branch_prefix = defaults.branch_prefix;
+    }
+    let push_refs = table
+        .get("sandbox")
+        .and_then(|sandbox| sandbox.get("git")?.get("push_refs"));
+    if push_refs.is_none() {
+        cfg.sandbox.git.push_refs = defaults.sandbox.git.push_refs;
+    }
+}
+
+/// `apply_channel_defaults_to_unset` using the resolved installed-instance
+/// route as the fallback when `THEGN_CHANNEL` is absent or invalid.
+pub(crate) fn apply_resolved_channel_defaults_to_unset(
+    cfg: &mut crate::config::Config,
+    home: &Path,
+    state_home: &Path,
+    channel: Option<&str>,
+    body: &str,
+) {
+    if channel.and_then(crate::channel::Channel::parse).is_some() {
+        apply_channel_defaults_to_unset(cfg, channel, body);
+    } else if is_dev_state(home, state_home) {
+        apply_channel_defaults_to_unset(cfg, Some("dev"), body);
+    }
+}
+
+/// Refuse a `worktrees_dir` that is the other installed instance's store.
+///
+/// The dev instance compares with the store named by `stable_config` (the text
+/// of stable's `config.toml`, when it could be read), else stable's default.
+/// Any other instance compares with dev's default store only: a dev config
+/// that wrongly points at stable's store must stop dev, never stable.
+pub fn refuse_shared_store(
+    home: &Path,
+    state_home: &Path,
+    worktrees_dir: &str,
+    stable_config: Option<&str>,
+) -> Result<(), String> {
+    let (own, other, other_store) = if is_dev_state(home, state_home) {
+        let configured = stable_config
+            .and_then(|body| body.parse::<toml::Table>().ok())
+            .and_then(|table| table.get("worktrees_dir")?.as_str().map(str::to_owned))
+            .map(|dir| crate::util::expand_tilde_path_in(&dir, home));
+        let store = configured.unwrap_or_else(|| home.join(".thegn").join("worktrees"));
+        ("dev", "stable", store)
+    } else {
+        let Some(dev_home) = layout_path("dev_home") else {
+            return Ok(());
+        };
+        ("stable", "dev", home.join(dev_home).join("worktrees"))
+    };
+    if resolve(Path::new(worktrees_dir)) != resolve(&other_store) {
+        return Ok(());
+    }
+    Err(format!(
+        "worktrees_dir is the {other} instance's worktree store ({}); the {own} instance needs \
+         its own: remove `worktrees_dir` from its config to use the default (THEGN_DIR/worktrees)",
+        other_store.display()
+    ))
+}
+
+fn resolve(path: &Path) -> PathBuf {
+    crate::sandbox_runtime_escape::canonical_or_normalized(path)
+}
+
 /// Variable naming the instance a pane, agent or hook belongs to.
 pub const INSTANCE_NAME_VAR: &str = "THEGN_INSTANCE";
 
@@ -1256,5 +1374,79 @@ mod tests {
         assert!(error.contains("not an absolute path"), "{error}");
         installed.dev_binary = PathBuf::from("\\tools\\dev\\thegn.exe");
         assert!(resolve_instance("dev", &installed).is_err());
+    }
+
+    #[test]
+    fn dev_refuses_stables_worktree_store_however_it_is_spelled() {
+        let temp = crate::testenv::symlinked_tempdir();
+        let home = temp.path();
+        let dev = home.join(".thegn-devel/state");
+        let check = |state: &Path, dir: &Path, stable: Option<&str>| {
+            refuse_shared_store(home, state, &dir.to_string_lossy(), stable)
+        };
+        let own = home.join(".thegn-devel/home/worktrees");
+        let stable_default = home.join(".thegn/worktrees");
+        let custom = "worktrees_dir = \"~/shared/worktrees\"";
+
+        assert_eq!(check(&dev, &own, Some(custom)), Ok(()));
+        let error = check(&dev, &home.join("shared/worktrees"), Some(custom)).unwrap_err();
+        assert!(
+            error.contains("stable instance's worktree store"),
+            "{error}"
+        );
+        // No stable config, or one that does not set or cannot parse the key.
+        for stable in [None, Some("picker = \"auto\""), Some("= broken")] {
+            assert!(check(&dev, &stable_default, stable).is_err());
+        }
+        assert_eq!(check(&dev, &stable_default, Some(custom)), Ok(()));
+        std::fs::create_dir_all(home.join("shared")).unwrap();
+        assert!(check(
+            &dev,
+            &temp.real_path().join("shared/worktrees"),
+            Some(custom)
+        )
+        .is_err());
+
+        // Stable is refused dev's store, but never because dev points at its.
+        let stable = home.join(".local/state");
+        assert!(check(&stable, &own, None).is_err());
+        assert_eq!(check(&stable, &stable_default, None), Ok(()));
+    }
+
+    #[test]
+    fn dev_defaults_use_their_own_branch_prefix() {
+        let mut stable = crate::config::Config::default();
+        apply_channel_defaults(&mut stable, Some("stable"));
+        assert_eq!(stable.branch_prefix, "tg/");
+        let mut dev = crate::config::Config::default();
+        apply_channel_defaults(&mut dev, Some("dev"));
+        assert_eq!(dev.branch_prefix, "tgd/");
+        let pushable = &dev.sandbox.git.push_refs;
+        assert!(pushable.contains(&"refs/heads/tgd/*".to_owned()));
+
+        let mut configured: crate::config::Config =
+            toml::from_str("branch_prefix = \"mine/\"").unwrap();
+        apply_channel_defaults_to_unset(&mut configured, Some("dev"), "branch_prefix = \"mine/\"");
+        assert_eq!(configured.branch_prefix, "mine/");
+        assert_eq!(&configured.sandbox.git.push_refs, pushable);
+    }
+
+    #[test]
+    fn resolved_dev_route_defaults_without_channel_but_explicit_channel_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let state = home
+            .join(layout_path("dev_root").unwrap())
+            .join("state");
+        let mut dev = crate::config::Config::default();
+        apply_resolved_channel_defaults(&mut dev, home, &state, None);
+        assert_eq!(dev.branch_prefix, DEV_BRANCH_PREFIX);
+        let mut recovered = crate::config::Config::default();
+        apply_resolved_channel_defaults_to_unset(&mut recovered, home, &state, None, "");
+        assert_eq!(recovered.branch_prefix, DEV_BRANCH_PREFIX);
+
+        let mut stable_override = crate::config::Config::default();
+        apply_resolved_channel_defaults(&mut stable_override, home, &state, Some("stable"));
+        assert_eq!(stable_override.branch_prefix, "tg/");
     }
 }
