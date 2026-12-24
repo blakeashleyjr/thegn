@@ -35,7 +35,9 @@ host allowlist with every instance routing variable removed (including from
 the caller's overlay), then the daemon-owned launch context (session and socket
 identity, worktree and hook context), then the instance's exports (state and
 config roots, `PATH` led by the instance binary directory, `HOME`,
-`THEGN_BIN` as an absolute path, and `THEGN_INSTANCE`). A remote or confining
+`THEGN_BIN` as an absolute path, and `THEGN_INSTANCE`). A process that belongs
+to no installed instance SHALL export its own binary, roots and channel instead
+and SHALL NOT set `THEGN_INSTANCE`. A remote or confining
 launcher SHALL receive the scrubbed environment without instance exports. A
 local shell, including behind wrappers such as `systemd-run` or `env`, SHALL
 restore the exports and remove stale routing variables after its rc files run,

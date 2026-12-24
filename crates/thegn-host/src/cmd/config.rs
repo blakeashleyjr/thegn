@@ -282,13 +282,37 @@ fn explain_text(
     let refused = repo_root
         .as_ref()
         .and_then(|root| cfg.workspace_overlay_refusal(root));
+    // The per-repository layer goes by the name of its table, which is what the
+    // user has to edit, not by its deprecated `workspace` spelling.
+    use thegn_core::workspace_overlay::WorkspaceOverlay;
+    let table = repo_root
+        .as_ref()
+        .and_then(|root| match cfg.workspace_overlay(root) {
+            WorkspaceOverlay::Selected { key, .. } => Some(format!("[project.{key}]")),
+            _ => None,
+        });
+    let project = |layer: config_resolve::TrustLevel| {
+        (layer == config_resolve::TrustLevel::Workspace)
+            .then_some(table.as_deref())
+            .flatten()
+    };
+    let text_label = |layer: config_resolve::TrustLevel| match project(layer) {
+        Some(table) => {
+            let table = thegn_core::terminal_text::display_text(table);
+            format!("project `{table}`")
+        }
+        None => layer.as_str().to_owned(),
+    };
     if json {
         let mut cascade_value = cfg.value_at(key).unwrap_or(serde_json::Value::Null);
         thegn_core::redact::redact_config_value(key, &mut cascade_value);
         let mut obj = serde_json::json!({
             "key": origin.key,
             "value": origin.value,
-            "origin": origin.origin.as_str(),
+            "origin": match project(origin.origin) {
+                Some(table) => format!("project {table}"),
+                None => origin.origin.as_str().to_owned(),
+            },
             "cascade_value": cascade_value,
             "trace": origin.trace.iter().map(|(layer, value)| serde_json::json!({
                 "layer": layer.as_str(), "value": value
@@ -310,11 +334,11 @@ fn explain_text(
     let rendered = origin.value.to_string();
     let safe_value = json_terminal_safe(&rendered);
     output.push_str(&format!("{} = {}\n", origin.key, safe_value));
-    output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
+    output.push_str(&format!("  set by: {}\n", text_label(origin.origin)));
     for (layer, val) in &origin.trace {
         output.push_str(&format!(
             "    {}: {}\n",
-            layer.as_str(),
+            text_label(*layer),
             json_terminal_safe(&val.to_string())
         ));
     }
@@ -1173,7 +1197,7 @@ mod tests {
         let slug = thegn_core::config::workspace_slug(&repo);
         let mut cfg = Config::default();
         cfg.workspace.insert(
-            slug,
+            slug.clone(),
             WorkspaceConfig {
                 // A trusted overlay must bind its checkout by absolute path.
                 repo_path: Some(repo.to_string_lossy().into_owned()),
@@ -1199,7 +1223,12 @@ mod tests {
             shown.contains("merge_queue.gate_command = \"pnpm test\""),
             "{shown}"
         );
-        assert!(shown.contains("workspace:"), "{shown}");
+        let layer = format!("project `[project.{slug}]`");
+        assert!(shown.contains(&format!("set by: {layer}\n")), "{shown}");
+        assert!(
+            shown.contains(&format!("{layer}: \"pnpm test\"")),
+            "{shown}"
+        );
     }
 
     // ---- secret-leak regression tests (synthetic canaries only) -----------

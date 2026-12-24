@@ -2511,7 +2511,9 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
-    check_instance_coherence(read_only_state_command)?;
+    if check_instance_coherence(read_only_state_command)?.is_none() {
+        cmd::instance::mark_unmanaged();
+    }
 
     if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
