@@ -140,6 +140,10 @@ trait Api: Send + Sync {
         name: &'a str,
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>>;
+    fn network_policy<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>>;
     fn set_session_network_policy<'a>(
         &'a self,
         name: &'a str,
@@ -238,6 +242,12 @@ impl Api for client::VercelClient {
         body: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(client::VercelClient::set_network_policy(self, name, body))
+    }
+    fn network_policy<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>> {
+        Box::pin(client::VercelClient::network_policy(self, name))
     }
     fn set_session_network_policy<'a>(
         &'a self,
@@ -1661,7 +1671,10 @@ impl ProviderEgress for VercelProvider {
             checked_name(id)?;
             let (domains, rules) = vercel_policy_domains(allow, block)?;
             let body = api::network_policy_body(&domains);
-            self.api().set_network_policy(id, &body).await?;
+            if let Err(error) = self.api().set_network_policy(id, &body).await {
+                self.policies.lock().unwrap().remove(id);
+                return Err(error);
+            }
             self.policies.lock().unwrap().insert(id.to_string(), rules);
             Ok(())
         })
@@ -1670,17 +1683,86 @@ impl ProviderEgress for VercelProvider {
     fn get_network_policy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Vec<PolicyRule>>> {
         Box::pin(async move {
             checked_name(id)?;
-            // Vercel's readback is sanitized, so only what this process
-            // applied is known.
-            self.policies
-                .lock()
-                .unwrap()
-                .get(id)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow!("vercel: no network policy applied by this process for {id}")
-                })
+            let observed = self
+                .api()
+                .network_policy(id)
+                .await?
+                .ok_or_else(|| anyhow!("vercel: sandbox {id} reports no network policy"))?;
+            let remembered = self.policies.lock().unwrap().get(id).cloned();
+            if let Some(rules) = remembered {
+                let domains = rules
+                    .iter()
+                    .filter(|rule| rule.action == "allow")
+                    .map(|rule| rule.domain.clone())
+                    .collect::<Vec<_>>();
+                let expected = observed_from_body(&api::network_policy_body(&domains))?;
+                if observed_matches(&observed, &expected) {
+                    return Ok(rules);
+                }
+                if matches!(
+                    (&observed, &expected),
+                    (
+                        api::ObservedPolicy::Custom {
+                            allowed_domains: None
+                        },
+                        api::ObservedPolicy::Custom { .. }
+                    )
+                ) {
+                    tracing::warn!(
+                        sandbox = %id,
+                        "vercel: network policy applied, not verified (the provider echoes only the mode)"
+                    );
+                    return Ok(rules);
+                }
+            }
+            match observed {
+                api::ObservedPolicy::DenyAll => Ok(vec![PolicyRule {
+                    domain: "*".into(),
+                    action: "deny".into(),
+                }]),
+                api::ObservedPolicy::AllowAll => {
+                    crate::provider::rules_from(&["*".into()], &[]).map_err(|e| anyhow!("{e}"))
+                }
+                api::ObservedPolicy::Custom {
+                    allowed_domains: Some(domains),
+                } => crate::provider::rules_from(&domains, &[]).map_err(|e| anyhow!("{e}")),
+                api::ObservedPolicy::Custom {
+                    allowed_domains: None,
+                } => Err(anyhow!(
+                    "vercel: the provider reports only the policy mode (custom) for {id}; its domain list cannot be read back"
+                )),
+            }
         })
+    }
+}
+
+fn observed_from_body(body: &serde_json::Value) -> Result<api::ObservedPolicy> {
+    api::parse_policy_value(body).map_err(|error| anyhow!("{error}"))
+}
+
+fn observed_matches(observed: &api::ObservedPolicy, expected: &api::ObservedPolicy) -> bool {
+    match (observed, expected) {
+        (
+            api::ObservedPolicy::Custom {
+                allowed_domains: Some(observed),
+            },
+            api::ObservedPolicy::Custom {
+                allowed_domains: Some(expected),
+            },
+        ) => {
+            fn canonical_domains(domains: &[String]) -> Option<Vec<String>> {
+                let rules = crate::provider::rules_from(domains, &[]).ok()?;
+                let mut domains = rules
+                    .into_iter()
+                    .filter(|rule| rule.action == "allow")
+                    .map(|rule| rule.domain)
+                    .collect::<Vec<_>>();
+                domains.sort();
+                Some(domains)
+            }
+            canonical_domains(observed) == canonical_domains(expected)
+        }
+        _ => observed == expected,
     }
 }
 

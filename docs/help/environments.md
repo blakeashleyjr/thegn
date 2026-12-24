@@ -1294,6 +1294,9 @@ policy request; non-ASCII entries (use `xn--` punycode), IP literals, and
 malformed domain patterns are refused with the entry named in the error. Any
 allow entry keeps the final deny-everything-else rule, even when blocks shadow
 all allow entries.
+For Vercel, the read-back is the provider's reported policy; when Vercel
+reports only the policy mode, thegn compares the mode and logs that the policy
+was applied but not verified.
 A provider launch using `sealed-tunnel` with a VPN configured is refused before
 provisioning; if a refused launch created its provider sandbox, thegn destroys
 that sandbox.

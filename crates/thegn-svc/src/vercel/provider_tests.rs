@@ -48,6 +48,8 @@ pub(super) struct FakeApi {
     pub(super) bodies: Mutex<Vec<serde_json::Value>>,
     /// The last network policy body sent per sandbox name.
     pub(super) policies: Mutex<BTreeMap<String, serde_json::Value>>,
+    /// Explicit policy readback; outer `None` uses the last applied body.
+    pub(super) policy_readback: Mutex<Option<Option<api::ObservedPolicy>>>,
     /// Delay before a one-shot command answers.
     pub(super) run_delay: Mutex<Option<std::time::Duration>>,
     /// Fail keep-alive GETs after the initial session lookup.
@@ -257,6 +259,25 @@ impl Api for FakeApi {
                 .unwrap()
                 .insert(name.to_string(), body.clone());
             Ok(())
+        })
+    }
+
+    fn network_policy<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>> {
+        Box::pin(async move {
+            self.record(format!("policy-get {name}"));
+            if let Some(readback) = self.policy_readback.lock().unwrap().clone() {
+                return Ok(readback);
+            }
+            self.policies
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(api::parse_policy_value)
+                .transpose()
+                .map_err(|error| anyhow!("{error}"))
         })
     }
 
@@ -2042,6 +2063,88 @@ async fn block_only_egress_is_refused_and_allow_lists_are_cached() {
             .iter()
             .any(|r| r.domain == "github.com" && r.action == "allow")
     );
+}
+
+#[tokio::test]
+async fn vercel_readback_mismatch_uses_provider_view() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider(&fake, ledger.path(), 2);
+    p.set_network_policy(NAME, &["github.com".into()], &[])
+        .await
+        .unwrap();
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: Some(vec!["evil.example".into()]),
+    }));
+
+    let readback = p.get_network_policy(NAME).await.unwrap();
+    assert!(readback.iter().any(|rule| rule.domain == "evil.example"));
+    assert!(!readback.iter().any(|rule| rule.domain == "github.com"));
+    assert_ne!(
+        readback,
+        crate::provider::rules_from(&["github.com".into()], &[]).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn vercel_readback_after_restart_uses_provider_view() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: Some(vec!["github.com".into()]),
+    }));
+    let p = provider(&fake, ledger.path(), 2);
+
+    assert_eq!(
+        p.get_network_policy(NAME).await.unwrap(),
+        crate::provider::rules_from(&["github.com".into()], &[]).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn vercel_mode_only_readback_is_applied_not_verified() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider(&fake, ledger.path(), 2);
+    p.set_network_policy(NAME, &["github.com".into()], &[])
+        .await
+        .unwrap();
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: None,
+    }));
+    assert_eq!(
+        p.get_network_policy(NAME).await.unwrap(),
+        crate::provider::rules_from(&["github.com".into()], &[]).unwrap()
+    );
+
+    let fresh = provider(&fake, ledger.path(), 2);
+    let error = fresh.get_network_policy(NAME).await.unwrap_err();
+    assert!(error.to_string().contains("only the policy mode"));
+}
+
+#[tokio::test]
+async fn vercel_failed_policy_set_forgets_rules() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider(&fake, ledger.path(), 2);
+    p.set_network_policy(NAME, &["github.com".into()], &[])
+        .await
+        .unwrap();
+    *fake.policy_fails.lock().unwrap() = 1;
+    assert!(
+        p.set_network_policy(NAME, &["other.example".into()], &[])
+            .await
+            .is_err()
+    );
+    *fake.policy_readback.lock().unwrap() = Some(Some(api::ObservedPolicy::Custom {
+        allowed_domains: None,
+    }));
+    let error = p.get_network_policy(NAME).await.unwrap_err();
+    assert!(error.to_string().contains("only the policy mode"));
 }
 
 #[test]
