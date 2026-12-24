@@ -246,7 +246,7 @@ mod pr_authorship;
 mod pr_driver;
 mod pr_head_outcome;
 mod pr_view;
-mod predict;
+use thegn_ui_core::predict;
 mod preview;
 mod preview_fetch;
 mod preview_forward;

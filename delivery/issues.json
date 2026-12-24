@@ -2875,6 +2875,13 @@
       "changes": [
         "gui-gpu-device-loss"
       ]
+    },
+    {
+      "issue": "THE-4439",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-gui-predictive-echo"
+      ]
     }
   ]
 }

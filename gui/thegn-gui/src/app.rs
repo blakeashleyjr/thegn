@@ -3666,6 +3666,13 @@ impl App {
                     bytes: bytes.clone(),
                 }
             }));
+            if !paste
+                && let Some(p) = self.panes.get(&id)
+                && p.term.predict_input(&bytes)
+            {
+                self.damage.panes.insert(id);
+                self.urgent = true;
+            }
         }
         if sent_any {
             self.blink_restart();

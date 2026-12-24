@@ -1,5 +1,7 @@
 # Predictive local echo for high-latency remote panes
 
+The prediction model now lives in `thegn-ui-core::predict` and the graphical client consumes it.
+
 ## Why
 
 A sprite pane round-trips every keystroke to the provider before it echoes —
