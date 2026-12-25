@@ -570,11 +570,9 @@ mod tests {
 
     #[expect(clippy::disallowed_methods, reason = "fixture repository setup")]
     fn git(root: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let status = thegn_core::util::git_cmd(root)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(["-c", "commit.gpgsign=false"])
-            .arg("-C")
-            .arg(root)
             .args(args)
             .status()
             .unwrap();

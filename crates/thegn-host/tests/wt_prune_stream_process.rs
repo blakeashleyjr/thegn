@@ -5,6 +5,10 @@
     clippy::disallowed_methods,
     reason = "process integration tests invoke and reap isolated CLI children"
 )]
+#![expect(
+    clippy::disallowed_macros,
+    reason = "cleanup and pipe notices belong in the captured test output"
+)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};

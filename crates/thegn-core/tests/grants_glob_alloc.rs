@@ -6,19 +6,19 @@
 //! oracle and early-rejection tests still pass. Its own binary, so the
 //! allocator affects nothing else.
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use thegn_core::grants::glob_match;
 
 struct Counting;
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-/// The allocator counter is process-wide, so this test must run alone.
-static SERIAL: Mutex<()> = Mutex::new(());
+thread_local! {
+    /// Per thread: the test harness allocates on its own thread meanwhile.
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        ALLOCS.set(ALLOCS.get() + 1);
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -31,7 +31,6 @@ static GLOBAL: Counting = Counting;
 
 #[test]
 fn glob_match_allocations_stay_bounded_as_the_pattern_grows() {
-    let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     for segments in [4usize, 64, 256] {
         let value = "a".repeat(segments);
         // Wildcard at both ends, and literal ends with a wildcard middle.
@@ -40,9 +39,9 @@ fn glob_match_allocations_stay_bounded_as_the_pattern_grows() {
             format!("a{}", "*a".repeat(segments - 1)),
         ];
         for pattern in &patterns {
-            let before = ALLOCS.load(Ordering::SeqCst);
+            let before = ALLOCS.get();
             let matched = glob_match(pattern, &value);
-            let allocated = ALLOCS.load(Ordering::SeqCst) - before;
+            let allocated = ALLOCS.get() - before;
             assert!(matched, "{pattern:?} should match {value:?}");
             assert!(
                 allocated <= 3,
