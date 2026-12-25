@@ -355,10 +355,12 @@ mod tests {
         let task = r#"task with 'quotes', \slashes\ and $dollars"#;
         let expected_dispatch = ["-p", task, "--cloud", "--output-format", "json"];
         let fixture = fake_cli_fixture("2.1.0", config, &expected_dispatch);
+        let shell = fixture.login_shell();
         let opts = fixture_opts(&fixture, config);
         let outcome = dispatch_blocking_with_path(task, &opts, Some(&fixture.path)).unwrap();
         assert_eq!(outcome.session_id, "fixture-session");
         fs::remove_dir_all(&fixture.directory).unwrap();
+        drop(shell);
 
         let message = "follow-up with 'quotes' and \\";
         let expected_send = [
@@ -370,6 +372,7 @@ mod tests {
             "json",
         ];
         let fixture = fake_cli_fixture("2.1.0", config, &expected_send);
+        let _shell = fixture.login_shell();
         let opts = fixture_opts(&fixture, config);
         let outcome =
             send_blocking_with_path("session-existing", message, &opts, Some(&fixture.path))
@@ -384,6 +387,7 @@ mod tests {
             return;
         }
         let fixture = fake_cli_fixture("2.0.0", "/tmp/claude-profile", &[]);
+        let _shell = fixture.login_shell();
         let opts = fixture_opts(&fixture, "/tmp/claude-profile");
         assert!(
             dispatch_blocking_with_path("task", &opts, Some(&fixture.path))
@@ -396,6 +400,13 @@ mod tests {
     struct FakeCliFixture {
         directory: std::path::PathBuf,
         path: String,
+    }
+
+    impl FakeCliFixture {
+        fn login_shell(&self) -> thegn_core::testenv::EnvGuard {
+            let shell = self.directory.join("sh").display().to_string();
+            thegn_core::testenv::EnvGuard::mutate_pairs(&[("SHELL", Some(&shell))])
+        }
     }
 
     fn fixture_opts(fixture: &FakeCliFixture, config: &str) -> DispatchOpts {
@@ -433,9 +444,18 @@ mod tests {
             shell_literal(config)
         ));
         fs::write(&binary, script).unwrap();
+        // Stands in for the user's login shell without reading any profile: a
+        // real one may put an installed `claude` first and dispatch for real.
+        let shell = directory.join("sh");
+        fs::write(
+            &shell,
+            "#!/bin/sh\n[ \"$1\" = -l ] || exit 34\nshift\nexec /bin/sh \"$@\"\n",
+        )
+        .unwrap();
         let status = Command::new("chmod")
             .arg("700")
             .arg(&binary)
+            .arg(&shell)
             .status()
             .unwrap();
         assert!(status.success());

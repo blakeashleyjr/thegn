@@ -86,11 +86,13 @@ fn repo_with_origin(origin: &str) -> (tempfile::TempDir, GitLoc) {
     (repo, loc)
 }
 
-fn gitlab_cfg(token: &str) -> CiConfig {
+/// A configured token is only sent to the host it is configured for.
+fn gitlab_cfg(host: &str, token: &str) -> CiConfig {
     let mut cfg = CiConfig {
         provider: CiProviderKind::Gitlab,
         ..CiConfig::default()
     };
+    cfg.gitlab.host = host.into();
     cfg.gitlab.token = token.into();
     cfg
 }
@@ -247,11 +249,11 @@ fn transport_two_hosts_and_accounts_never_cross_in_either_order() {
     let Some(fake) = FakeGlab::new("printf '[]\\n'\n") else {
         return;
     };
-    let _env = fake.path_guard(&[("GITLAB_TOKEN", None)]);
+    let _env = fake.path_guard(&[("GITLAB_TOKEN", None), ("GH_TOKEN", None)]);
     let (_repo_a, loc_a) = repo_with_origin(&format!("https://{HOST_A}/group/repo.git"));
     let (_repo_b, loc_b) = repo_with_origin(&format!("https://{HOST_B}/group/repo.git"));
-    let (client_a, _) = provider_and_context_for(&loc_a, &gitlab_cfg(TOKEN_A)).unwrap();
-    let (client_b, _) = provider_and_context_for(&loc_b, &gitlab_cfg(TOKEN_B)).unwrap();
+    let (client_a, _) = provider_and_context_for(&loc_a, &gitlab_cfg(HOST_A, TOKEN_A)).unwrap();
+    let (client_b, _) = provider_and_context_for(&loc_b, &gitlab_cfg(HOST_B, TOKEN_B)).unwrap();
 
     for a_first in [true, false] {
         fake.reset_log();
@@ -329,7 +331,7 @@ fn transport_failing_cli_error_text_never_contains_the_token() {
     };
     let _env = fake.path_guard(&[("GITLAB_TOKEN", None)]);
     let (_repo, loc) = repo_with_origin(&format!("https://{HOST_A}/group/repo.git"));
-    let (client, _) = provider_and_context_for(&loc, &gitlab_cfg(TOKEN_A)).unwrap();
+    let (client, _) = provider_and_context_for(&loc, &gitlab_cfg(HOST_A, TOKEN_A)).unwrap();
     // The account probe at construction also ran the fake; count only `runs`.
     fake.reset_log();
     let error = client.runs(&loc, None, 10).expect_err("fake glab exits 1");
@@ -362,7 +364,7 @@ fn transport_unclassified_failure_redacts_the_configured_token() {
     };
     let _env = fake.path_guard(&[("GITLAB_TOKEN", None)]);
     let (_repo, loc) = repo_with_origin(&format!("https://{HOST_A}/group/repo.git"));
-    let (client, _) = provider_and_context_for(&loc, &gitlab_cfg(PLAIN_TOKEN)).unwrap();
+    let (client, _) = provider_and_context_for(&loc, &gitlab_cfg(HOST_A, PLAIN_TOKEN)).unwrap();
     let error = client.runs(&loc, None, 10).expect_err("fake glab exits 1");
     assert!(matches!(error, CiError::Other(_)), "{error:?}");
     let rendered = error.to_string();

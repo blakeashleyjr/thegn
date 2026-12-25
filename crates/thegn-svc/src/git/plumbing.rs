@@ -542,8 +542,7 @@ pub trait PlumbingOps: GitBackend {
     ) -> Result<CasOutcome> {
         let (name, new, old) = (qualified_ref(name)?, op::revision(new)?, op::revision(old)?);
         ensure_direct_ref(loc, name)?;
-        let (code, _out, stderr) =
-            run_status(loc, &["update-ref", "--no-deref", name, new, old])?;
+        let (code, _out, stderr) = run_status(loc, &["update-ref", "--no-deref", name, new, old])?;
         if code == 0 {
             return Ok(CasOutcome::Advanced);
         }
@@ -1870,7 +1869,9 @@ mod tests {
         let head_before = repo.head();
         let index_before = repo.out(&["ls-files", "--stage"]);
         assert!(index_before.contains("new.txt"), "{index_before}");
-        assert_eq!(repo.out(&["status", "--porcelain"]), " A new.txt");
+        // `out` trims, which would drop the empty index column.
+        let status = || String::from_utf8(repo.out_bytes(&["status", "--porcelain"])).unwrap();
+        assert_eq!(status(), " A new.txt\n");
 
         assert!(
             CliGit
@@ -1880,7 +1881,7 @@ mod tests {
 
         assert_eq!(repo.head(), head_before);
         assert_eq!(repo.out(&["ls-files", "--stage"]), index_before);
-        assert_eq!(repo.out(&["status", "--porcelain"]), " A new.txt");
+        assert_eq!(status(), " A new.txt\n");
     }
 
     #[test]

@@ -124,3 +124,8 @@ host/retry.rs
 # symlinked device and private-file leaves) for the tail follower; production opens
 # through thegn_core::fsperm and carries no platform cfg.
 log/tail.rs
+# TEST-ONLY cfg (fint folds): a FIFO sequencer marker made with libc::mkfifo, and
+# the Vercel verify script run by a real /bin/sh over Unix modes and symlinks.
+# Production code in both files is platform-free.
+git/rebase.rs
+vercel/job.rs

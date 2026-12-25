@@ -216,17 +216,16 @@ fn parse_verify_output(out: &str) -> Result<(usize, Vec<Observed>)> {
         let mode = fields.next().ok_or_else(malformed)?;
         let size = fields.next().ok_or_else(malformed)?;
         let rest = fields.next().ok_or_else(malformed)?;
-        if mode.is_empty()
-            || mode.len() > 4
-            || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
-        {
+        if mode.is_empty() || mode.len() > 4 || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
             return Err(malformed());
         }
         let mode = u32::from_str_radix(mode, 8).map_err(|_| malformed())?;
         let size = size.parse::<u64>().map_err(|_| malformed())?;
         let (hash, path) = rest.split_once("  ").ok_or_else(malformed)?;
         if hash.len() != 64
-            || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || path.is_empty()
             || path.starts_with('\\')
         {
@@ -1879,12 +1878,19 @@ impl VercelSelectedRunner {
             .provider
             .run_exec(name, &checkout_argv, None, &[], super::Wake::Allow)
             .await?;
-        ensure!(code == 0, "vercel: cannot create the checkout (exit {code})");
+        ensure!(
+            code == 0,
+            "vercel: cannot create the checkout (exit {code})"
+        );
 
         let mut tar_files = Vec::new();
         let mut other_files = Vec::new();
         for (path, bytes) in content.files() {
-            let mode = if content.is_executable(path) { 0o755 } else { 0o644 };
+            let mode = if content.is_executable(path) {
+                0o755
+            } else {
+                0o644
+            };
             if fits_tar(path) {
                 tar_files.push((path, bytes, mode));
             } else {
@@ -1928,7 +1934,10 @@ impl VercelSelectedRunner {
                 .provider
                 .run_exec(name, &argv, None, &[], super::Wake::Allow)
                 .await?;
-            ensure!(code == 0, "vercel: checkout verification failed (exit {code})");
+            ensure!(
+                code == 0,
+                "vercel: checkout verification failed (exit {code})"
+            );
             shards.push(parse_verify_output(&output)?);
         }
         let verified = check_verified(content, checkout, shards)?;
@@ -2463,7 +2472,11 @@ mod tests {
     }
 
     fn verify_line(path: &str, bytes: &[u8], mode: &str) -> String {
-        format!("{mode} {} {}  {path}", bytes.len(), Digest::of(bytes).hash())
+        format!(
+            "{mode} {} {}  {path}",
+            bytes.len(),
+            Digest::of(bytes).hash()
+        )
     }
 
     #[test]
@@ -2509,7 +2522,10 @@ mod tests {
             hash: Digest::of(b"source").hash().into(),
         }];
         let verified = check_verified(&content, "/co", vec![(1, good.clone())]).expect("good");
-        assert_eq!(root_digest(verified).expect("root"), content.digest().expect("digest"));
+        assert_eq!(
+            root_digest(verified).expect("root"),
+            content.digest().expect("digest")
+        );
 
         let mut tampered = good.clone();
         tampered[0].hash = Digest::of(b"tamper").hash().into();
@@ -2539,7 +2555,8 @@ mod tests {
             ("b", b"y".as_slice(), 0o644),
             ("big", large.as_slice(), 0o755),
         ];
-        let chunks = plan_chunks(&files, 1024 + 1024);
+        // The archive trailer (1024) and exactly the two one-block entries.
+        let chunks = plan_chunks(&files, 1024 + 2 * 1024);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), 2);
         assert_eq!(chunks[1].len(), 1);
@@ -2567,15 +2584,27 @@ mod tests {
                 .arg(count.to_string())
                 .output()
                 .expect("run verify script");
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             parse_verify_output(&String::from_utf8(out.stdout).expect("UTF-8 output"))
                 .expect("parse script output")
         };
         let (total, records) = run(0, 1);
         assert_eq!(total, 2);
         assert_eq!(records.len(), 2);
-        assert!(records.iter().any(|row| row.path == "space name" && row.mode == 0o644));
-        assert!(records.iter().any(|row| row.path == "run.sh" && row.mode == 0o755));
+        assert!(
+            records
+                .iter()
+                .any(|row| row.path == "space name" && row.mode == 0o644)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|row| row.path == "run.sh" && row.mode == 0o755)
+        );
         let left = run(0, 2);
         let right = run(1, 2);
         assert_eq!(left.0, 2);
