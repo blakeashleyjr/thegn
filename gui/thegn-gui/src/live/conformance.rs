@@ -413,12 +413,12 @@ impl Daemon {
             let state = self.0.lock().unwrap();
             (state.views, state.sidebar)
         };
-        let mut features = vec!["observer-readonly".to_string()];
+        let mut features = vec![thegn_proto::features::FEATURE_OBSERVER_READONLY.to_string()];
         if views {
-            features.push("views.v1".into());
+            features.push(thegn_proto::features::FEATURE_VIEWS_V1.into());
         }
         if sidebar {
-            features.push("sidebar.v1".into());
+            features.push(thegn_proto::features::FEATURE_SIDEBAR_V1.into());
         }
         let hello = EventFrame::Hello(Hello {
             proto: PROTO_VERSION,

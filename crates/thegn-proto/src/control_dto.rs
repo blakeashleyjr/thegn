@@ -205,15 +205,7 @@ pub struct CiRunsReply {
 
 /// Empty request body for routes that do not accept options.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    schemars::JsonSchema,
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct EmptyRequest {}
@@ -226,7 +218,9 @@ impl ProfileEnvReply {
         name: &str,
     ) -> std::result::Result<std::collections::BTreeMap<String, String>, String> {
         match self.servers.get(name) {
-            Some(ProfileServerEnv { error: Some(error), .. }) => Err(error.clone()),
+            Some(ProfileServerEnv {
+                error: Some(error), ..
+            }) => Err(error.clone()),
             Some(ProfileServerEnv { env, error: None }) => Ok(env.clone()),
             None => Err("the daemon returned no env for this server".to_string()),
         }

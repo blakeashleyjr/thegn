@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::approval_request::PendingApproval;
 use crate::attention::{self, AttentionInputs, AttentionScore};
@@ -22,7 +22,7 @@ pub const MAX_STRING_CHARS: usize = 200;
 
 /// The `overview.get` request.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OverviewRequest {
     /// Restrict to one workspace (its repo root path).
     pub workspace: Option<String>,
@@ -75,7 +75,9 @@ pub struct QueueView {
 }
 
 /// One failing CI run.
+// Renamed in the schema only: `CiView` is also a name frontends use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "OverviewCiView")]
 pub struct CiView {
     pub worktree: String,
     pub branch: String,
@@ -91,7 +93,9 @@ pub struct NotificationCounts {
 }
 
 /// One event of today's calendar.
+// Renamed in the schema only: `CalendarView` there is the calendar view topic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "OverviewCalendarView")]
 pub struct CalendarView {
     pub title: String,
     pub start: String,

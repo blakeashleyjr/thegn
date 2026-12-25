@@ -22,7 +22,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use thegn_proto::control_dto::*;
 use thegn_proto::control_routes::{api_call_for, build_call, encode_query, fill_path};
-use thegn_proto::control_wire::{ApplyLayoutRequest, LayoutApplyReply, SessionModel};
+use thegn_proto::control_wire::{
+    ApplyLayoutRequest, LayoutApplyReply, ProfileEnvRequest, SessionModel,
+};
 use thegn_proto::view::{ViewCommand, ViewReply};
 
 use crate::error::ClientError;
@@ -240,8 +242,57 @@ mod tests {
         "ZoneAssignReq",
     ];
 
+    /// The Lead, automation, approval and worker DTOs. The daemon used to
+    /// describe them inline; naming them (THE-3976) made this debt visible.
+    /// They live in `thegn-core`. Shrink only.
+    const UNSHARED_LEAD: &[&str] = &[
+        "ApprovalAnswerReply",
+        "ApprovalRedeem",
+        "ApprovalRequest",
+        "ApprovalResolve",
+        "ApprovalResolvedReply",
+        "ApprovalsListReply",
+        "ApprovalsListRequest",
+        "ApprovalsRequestReply",
+        "AutomationRunsQuery",
+        "AutomationRunsReply",
+        "AutomationsPauseReply",
+        "HaltReply",
+        "HaltRequest",
+        "LeadRuleEnable",
+        "LeadRuleEnableReply",
+        "LeadRulePut",
+        "LeadRulePutReply",
+        "LeadRuleRm",
+        "LeadRuleRmReply",
+        "MergeDrainReply",
+        "MergeDrainRequest",
+        "NotificationsAckReply",
+        "NotificationsAckRequest",
+        "NotificationsListReply",
+        "NotificationsListRequest",
+        "OverviewReply",
+        "OverviewRequest",
+        "ProducersStatusReply",
+        "WorkerApproveReply",
+        "WorkerApproveRequest",
+        "WorkerCancelReply",
+        "WorkerCollectReply",
+        "WorkerIdRequest",
+        "WorkerInterruptReply",
+        "WorkerListReply",
+        "WorkerListRequest",
+        "WorkerSendReply",
+        "WorkerSendRequest",
+        "WorkerSpawnReply",
+        "WorkerSpawnRequest",
+        "WorkerStatusReply",
+        "WorkerTranscriptReply",
+        "WorkerTranscriptRequest",
+    ];
+
     /// The daemon describes these requests inline, but `thegn-proto` has them.
-    const TYPED_INLINE: &[&str] = &["CiRunsQuery", "CiLogsQuery"];
+    const TYPED_INLINE: &[&str] = &["CiLogsQuery"];
 
     #[test]
     fn every_routed_capability_has_exactly_one_typed_builder() {
@@ -269,25 +320,29 @@ mod tests {
                 }
             }
         }
-        assert_eq!(unshared, UNSHARED.iter().copied().collect());
+        let expected = UNSHARED.iter().chain(UNSHARED_LEAD).copied().collect();
+        assert_eq!(unshared, expected);
     }
 
     // A name match cannot tell two types called alike apart, so the replies
     // that had a local stand-in are pinned by signature.
-    const _: fn(&OpenSpec) -> Result<ApiRequest<thegn_proto::control_dto::SessionInfo>, ClientError> =
-        sessions_open;
-    const _: fn(&ForkSpec) -> Result<ApiRequest<thegn_proto::control_dto::SessionInfo>, ClientError> =
-        sessions_fork;
-    const _: fn(&CiRunsQuery) -> Result<ApiRequest<thegn_proto::control_dto::CiRunsReply>, ClientError> =
-        ci_runs;
-    const _: fn(&CiLogsQuery) -> Result<ApiRequest<thegn_proto::control_dto::CiLogsReply>, ClientError> =
-        ci_logs;
+    const _: fn(
+        &OpenSpec,
+    ) -> Result<ApiRequest<thegn_proto::control_dto::SessionInfo>, ClientError> = sessions_open;
+    const _: fn(
+        &ForkSpec,
+    ) -> Result<ApiRequest<thegn_proto::control_dto::SessionInfo>, ClientError> = sessions_fork;
+    const _: fn(
+        &CiRunsQuery,
+    ) -> Result<ApiRequest<thegn_proto::control_dto::CiRunsReply>, ClientError> = ci_runs;
+    const _: fn(
+        &CiLogsQuery,
+    ) -> Result<ApiRequest<thegn_proto::control_dto::CiLogsReply>, ClientError> = ci_logs;
     const _: fn(
         &SessionSearchQuery,
-    ) -> Result<
-        ApiRequest<thegn_proto::control_dto::SessionSearchReply>,
-        ClientError,
-    > = sessions_search;
+    )
+        -> Result<ApiRequest<thegn_proto::control_dto::SessionSearchReply>, ClientError> =
+        sessions_search;
 
     /// The path before `?`, and the query's `key=value` pairs.
     fn split(path: &str) -> (&str, BTreeSet<&str>) {
@@ -410,10 +465,7 @@ mod tests {
         assert_eq!(req.method, "POST");
         assert_eq!(
             split(&req.path),
-            (
-                "/v1/issues",
-                BTreeSet::from(["account=work", "repo=%2Fr"])
-            )
+            ("/v1/issues", BTreeSet::from(["account=work", "repo=%2Fr"]))
         );
         assert_eq!(req.body, Some(serde_json::json!({"title": "x"})));
     }

@@ -251,7 +251,17 @@ impl ControlApi for FakeApi {
         self.record("approvals_list");
         let pending = self.approvals_pending.lock().unwrap().clone();
         Box::pin(async move {
-            Ok(serde_json::json!({ "approvals": [{"issue_id":"history"}], "pending": pending }))
+            Ok(serde_json::json!({
+                "approvals": [{
+                    "issue_id": "history",
+                    "stage": "code",
+                    "commit_sha": "0123456789abcdef",
+                    "approver": "reviewer",
+                    "granted_at_ms": 1,
+                    "state": "live",
+                }],
+                "pending": pending,
+            }))
         })
     }
 
@@ -261,7 +271,10 @@ impl ControlApi for FakeApi {
         approver: String,
         _allowed_worktrees: Vec<String>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        self.record(&format!("approvals_answer:{approver}:{}", req["notification_id"]));
+        self.record(&format!(
+            "approvals_answer:{approver}:{}",
+            req["notification_id"]
+        ));
         Box::pin(async { Ok(serde_json::json!({ "resolved": true })) })
     }
 
@@ -2461,41 +2474,26 @@ async fn pairing_store_routes_wait_for_store_without_blocking_executor() {
     }
 
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "GET", "/v1/pairings", None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "GET", "/v1/pairings", None).await, StatusCode::OK);
     })
     .await;
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "POST", "/v1/pairings", None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "POST", "/v1/pairings", None).await, StatusCode::OK);
     })
     .await;
     let approve_path = format!("/v1/pairings/{}/approve", pending.row.pairing_id);
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "POST", &approve_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "POST", &approve_path, None).await, StatusCode::OK);
     })
     .await;
     let revoke_path = format!("/v1/pairings/{}", pairing_id_of(&token_bearer));
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "DELETE", &revoke_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "DELETE", &revoke_path, None).await, StatusCode::OK);
     })
     .await;
     let local_path = format!("/_local/pairings/{}", code.row.pairing_id);
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "DELETE", &local_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "DELETE", &local_path, None).await, StatusCode::OK);
     })
     .await;
 }
@@ -2636,10 +2634,14 @@ async fn device_post_json(
     bearer: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let response = device_call_response(rig, "POST", path, Some(bearer), Some(&body.to_string())).await;
+    let response =
+        device_call_response(rig, "POST", path, Some(bearer), Some(&body.to_string())).await;
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
@@ -2967,7 +2969,7 @@ async fn device_overview_only_shows_allowed_worktrees() {
     let (status, reply) = device_post_overview(
         &r,
         &token,
-        serde_json::json!({ "workspace": ["ignored", "malformed"], "limit": 1 }),
+        serde_json::json!({ "workspace": "/other-repo", "limit": 1 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -3807,14 +3809,15 @@ async fn peer_mismatch_does_not_slide_device_expiry() {
             "GET",
             "/v1/me",
             Some(&minted.token),
-            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId(
+                "other-peer".into()
+            )),
         )
         .await,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        r.db
-            .lock()
+        r.db.lock()
             .unwrap()
             .pairing_by_id(&minted.row.pairing_id)
             .unwrap()
@@ -3828,15 +3831,14 @@ async fn peer_mismatch_does_not_slide_device_expiry() {
         device_call(&r, "GET", "/v1/me", Some(&minted.token)).await,
         StatusCode::OK
     );
-    let slid = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&minted.row.pairing_id)
-        .unwrap()
-        .unwrap()
-        .expires_at
-        .unwrap();
+    let slid =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .unwrap();
     assert!(slid > expires_at, "matching peer slides the idle expiry");
 }
 
@@ -3965,10 +3967,14 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
             "?query=x"
         } else if path.ends_with("/ci/logs") {
             "?run=1&job=1"
+        } else if path.ends_with("/v1/pr_queue") {
+            "?repo=/r"
         } else if path.ends_with("/calendar/events") {
             "?from=2026-01-01&to=2026-01-02"
         } else if path.ends_with("/env/status")
             || path.ends_with("/git/status")
+            || path.ends_with("/git/diff")
+            || path.ends_with("/v1/bindings")
             || path.ends_with("/merge/list")
             || path.ends_with("/sandbox-profile")
         {
@@ -3979,7 +3985,7 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
     }
 
     fn sweep_body(path: &str) -> &'static str {
-        if path.ends_with("/sessions/wait") {
+        if path.ends_with("/wait") {
             r#"{"condition":{"kind":"exited"},"timeout_ms":1000}"#
         } else if path.ends_with("/sessions/fork") {
             r#"{"session":"s1"}"#
@@ -4003,12 +4009,35 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
             r#"{"rule":"r","event":{}}"#
         } else if path.ends_with("/tools/run") {
             r#"{"name":"n"}"#
+        } else if path.ends_with("/placement/inspect") {
+            r#"{"worktree":"/w"}"#
+        } else if path.ends_with("/actions/invoke") {
+            r#"{"id":"a"}"#
+        } else if path.ends_with("/launch/open") {
+            r#"{"id":"l","worktree":"/w","rows":24,"cols":80}"#
+        } else if path.ends_with("/git/unstage") {
+            r#"{"worktree":"/w","paths":["f"]}"#
+        } else if path.ends_with("/git/discard") {
+            r#"{"worktree":"/w","files":[],"confirm":"c"}"#
+        } else if path.ends_with("/git/stage-lines") {
+            r#"{"worktree":"/w","path":"f","target":"unstaged","diff_id":"d","hunks":[]}"#
+        } else if path.ends_with("/search/query") {
+            r#"{"worktree":"/w","query":"q"}"#
+        } else if path.ends_with("/search/replace") {
+            r#"{"worktree":"/w","query":"q","replacement":"r"}"#
+        } else if path.ends_with("/ci/rerun") {
+            r#"{"worktree":"/w","run_id":"1","scope":"all"}"#
+        } else if path.ends_with("/ci/cancel") {
+            r#"{"worktree":"/w","run_id":"1"}"#
+        } else if path.ends_with("/ci/trigger") {
+            r#"{"worktree":"/w","workflow":"ci"}"#
         } else {
             default_body(path)
         }
     }
 
     let r = rig(false);
+    place(&r, "s1", Some("/work"), true);
     let policy = DevicePolicy::phone_default(["/work"]);
     let policy_json = policy.to_json().unwrap();
     let token = device_token_with_scopes(
@@ -4075,9 +4104,7 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
                             .body()
                             .as_deref()
                             .and_then(|b| serde_json::from_slice::<super::ErrorBody>(b).ok())
-                            .map_or((String::new(), None), |e| {
-                                (e.error, Some(e.code))
-                            });
+                            .map_or((String::new(), None), |e| (e.error, Some(e.code)));
                         (response.status().as_u16(), error)
                     }
                     Err(e) => panic!("{cap}: websocket handshake failed: {e}"),
@@ -4116,17 +4143,10 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
             if allowed {
                 let reached_handler = match *cap {
                     "overview.get" => {
-                        status == 501
-                            && error.1 == Some(super::ControlErrorCode::Unimplemented)
+                        status == 501 && error.1 == Some(super::ControlErrorCode::Unimplemented)
                     }
-                    "me"
-                    | "sessions.list"
-                    | "sessions.snapshot"
-                    | "sessions.wait"
-                    | "sessions.input" =>
-                    {
-                        (200..300).contains(&status)
-                    }
+                    "me" | "sessions.list" | "sessions.snapshot" | "sessions.wait"
+                    | "sessions.input" => (200..300).contains(&status),
                     _ => false,
                 };
                 if reached_handler {
@@ -4176,7 +4196,9 @@ fn workspace_fixture(path: &str) -> super::WorkspaceInfo {
 /// A syntactically valid body per POST route (contents don't matter — the
 /// scope check runs first and must reject before any parsing side effect).
 fn default_body(path: &str) -> &'static str {
-    if path.contains("/git/sync") {
+    if path.ends_with("/approvals/redeem") {
+        r#"{"nonce":"n","decision":"approve"}"#
+    } else if path.contains("/git/sync") {
         r#"{"worktree":"/w","op":"fetch"}"#
     } else if path.contains("/connections/act") {
         r#"{"worktree":"/w","provider":"linear","account":"work","client":"linear","owner_kind":"provider","owner":"issue-tracker","scope":"issue tracker","action":"reconnect"}"#
@@ -5942,8 +5964,8 @@ async fn device_me_includes_policy_summary() {
             "input_agent_panes_only",
             "kind",
             "max_input_bytes",
-            "worktrees",
             "workspaces",
+            "worktrees",
         ]
     );
     assert!(body.get("expires_at").is_some());
@@ -7516,6 +7538,7 @@ async fn pair_flood_is_rate_limited_before_the_store() {
     use thegn_core::store::ControlStore;
 
     let (r, store) = counting_rig(false);
+    let started = std::time::Instant::now();
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..50 {
         let code = auth::mint(
@@ -7528,7 +7551,10 @@ async fn pair_flood_is_rate_limited_before_the_store() {
         );
         let app = router(r.state.clone());
         set.spawn(async move {
-            let res = app.oneshot(pair_request(&code.token, "phone")).await.unwrap();
+            let res = app
+                .oneshot(pair_request(&code.token, "phone"))
+                .await
+                .unwrap();
             let retry_after = res.headers().contains_key("retry-after");
             let status = res.status();
             let body = res.into_body().collect().await.unwrap().to_bytes();
@@ -7549,9 +7575,15 @@ async fn pair_flood_is_rate_limited_before_the_store() {
             other => panic!("unexpected status {other}"),
         }
     }
-    assert!(limited >= 30, "at most the burst is admitted, got {limited} 429s");
+    // The bucket refills while the flood runs, so allow for the time it took.
+    let admitted = super::http::PAIR_REDEEM_BURST
+        + (started.elapsed().as_secs_f64() * super::http::PAIR_REDEEMS_PER_SEC).ceil();
     assert!(
-        store.lock().unwrap().pairing_lookups() <= 20,
+        f64::from(limited) >= 50.0 - admitted,
+        "at most the burst and the refill are admitted, got {limited} 429s"
+    );
+    assert!(
+        store.lock().unwrap().pairing_lookups() as f64 <= admitted,
         "refused attempts must not read the store"
     );
 
@@ -8988,7 +9020,16 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
         post("/v1/approvals/resolve", write.clone(), "{}").await,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(post("/v1/approvals/resolve", admin, "{}").await, authorized);
+    let resolve = r#"{"issue_id":"local:x","stage":"code","commit_sha":"0123456789abcdef","decision":"approve","approver":"operator"}"#;
+    assert_eq!(
+        post("/v1/approvals/resolve", admin.clone(), "{}").await,
+        StatusCode::BAD_REQUEST,
+        "an incomplete answer is a 400 once authorized"
+    );
+    assert_eq!(
+        post("/v1/approvals/resolve", admin, resolve).await,
+        authorized
+    );
     // A non-object body is a 400 once authorized.
     assert_eq!(
         post("/v1/approvals/list", read.clone(), "[]").await,
@@ -9055,6 +9096,23 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
     // The fake leaves `workers_call` at `Unimplemented`: authorized = 501.
     let authorized = StatusCode::NOT_IMPLEMENTED;
     let id = serde_json::json!({ "id": format!("wk-{}", "a".repeat(32)) });
+    // The smallest body each route's typed request accepts.
+    let body = |path: &str| {
+        let mut body = id.clone();
+        match path {
+            "/v1/workers/list" => body = serde_json::json!({}),
+            "/v1/workers/spawn" => {
+                body = serde_json::json!({ "env": "cloud", "worktree": "/w", "prompt": "p" });
+            }
+            "/v1/workers/send" => body["message"] = "m".into(),
+            "/v1/workers/approve" => {
+                body["request_id"] = "r1".into();
+                body["allow"] = true.into();
+            }
+            _ => {}
+        }
+        body
+    };
     for (path, under, enough) in [
         ("/v1/workers/list", None, &read),
         ("/v1/workers/status", None, &read),
@@ -9067,28 +9125,38 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
     ] {
         if let Some(under) = under {
             assert_eq!(
-                post_json(&r, path, under, id.clone()).await.0,
+                post_json(&r, path, under, body(path)).await.0,
                 StatusCode::FORBIDDEN,
                 "{path} under-scoped"
             );
         }
         assert_eq!(
-            post_json(&r, path, enough, id.clone()).await.0,
+            post_json(&r, path, enough, body(path)).await.0,
             authorized,
             "{path}"
         );
     }
     assert_eq!(
-        post_json(&r, "/v1/workers/approve", &write, id.clone())
-            .await
-            .0,
+        post_json(
+            &r,
+            "/v1/workers/approve",
+            &write,
+            body("/v1/workers/approve")
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN,
         "write scope cannot grant an approval"
     );
     assert_eq!(
-        post_json(&r, "/v1/workers/approve", &admin, id.clone())
-            .await
-            .0,
+        post_json(
+            &r,
+            "/v1/workers/approve",
+            &admin,
+            body("/v1/workers/approve")
+        )
+        .await
+        .0,
         authorized,
         "operator scope reaches the approval boundary"
     );
@@ -9107,7 +9175,7 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
         "/v1/workers/cancel",
     ] {
         assert_eq!(
-            post_json(&r, path, &lead, id.clone()).await.0,
+            post_json(&r, path, &lead, body(path)).await.0,
             authorized,
             "{path} for the Lead"
         );
@@ -9147,7 +9215,11 @@ async fn refused_worker_approval_is_audited_as_no_scope_never_ok() {
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let write = token(&r, "write");
-    let id = serde_json::json!({ "id": format!("wk-{}", "a".repeat(32)) });
+    let id = serde_json::json!({
+        "id": format!("wk-{}", "a".repeat(32)),
+        "request_id": "r1",
+        "allow": true,
+    });
     assert_eq!(
         post_json(&r, "/v1/workers/approve", &write, id.clone())
             .await
@@ -10695,26 +10767,41 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
     );
 }
 
+fn pending_approval(id: i64, worktree: &str, description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "issue_id": "local:fixture",
+        "stage": "code",
+        "commit_sha": "0123456789abcdef",
+        "worktree": worktree,
+        "requested_at": 1,
+        "notification_id": id,
+        "message": "approve?",
+        "description": description,
+    })
+}
+
 #[tokio::test]
 async fn device_approvals_list_is_filtered() {
     let r = rig(false);
     *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
-        {"notification_id":1,"worktree":"/work"},
-        {"notification_id":2,"worktree":"/other"},
-        {"notification_id":3,"worktree":""}
+        pending_approval(1, "/work", ""),
+        pending_approval(2, "/other", ""),
+        pending_approval(3, "", "")
     ]);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .with_approvals()
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, body) = device_post_json(&r, "/v1/approvals/list", &phone, serde_json::json!({})).await;
+    let (status, body) =
+        device_post_json(&r, "/v1/approvals/list", &phone, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["approvals"], serde_json::json!([]));
     assert_eq!(body["pending"].as_array().unwrap().len(), 1);
     assert_eq!(body["pending"][0]["notification_id"], 1);
     let ordinary = token(&r, "write");
-    let (status, body) = post_json(&r, "/v1/approvals/list", &ordinary, serde_json::json!({})).await;
+    let (status, body) =
+        post_json(&r, "/v1/approvals/list", &ordinary, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(body["pending"].as_array().unwrap().len(), 3);
@@ -10725,38 +10812,81 @@ async fn device_answer_outside_allowlist_is_403() {
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
-    *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
-        {"notification_id":2,"worktree":"/other"}
-    ]);
+    *r.api.approvals_pending.lock().unwrap() =
+        serde_json::json!([pending_approval(2, "/other", "Verified change summary")]);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .with_approvals()
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, body) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    let (status, body) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(refusal_text(&body).contains("not allowed for this device"), "{body}");
-    assert!(!r.api.calls.lock().unwrap().iter().any(|call| call.starts_with("approvals_answer:")));
-    assert!(captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("device_policy")));
-    assert!(!captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:2")));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":999,"decision":"approve"})).await;
+    assert!(
+        refusal_text(&body).contains("not allowed for this device"),
+        "{body}"
+    );
+    assert!(
+        !r.api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("approvals_answer:"))
+    );
+    assert!(
+        captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("device_policy")
+            )
+    );
+    assert!(
+        !captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("ok")
+                    && record.get("resource").map(String::as_str) == Some("notification:2")
+            )
+    );
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":999,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let ordinary = token(&r, "write");
-    let (status, _) = post_json(&r, "/v1/approvals/answer", &ordinary,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    let (status, _) = post_json(
+        &r,
+        "/v1/approvals/answer",
+        &ordinary,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
     let no_answer_policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-        .to_json().unwrap();
-    let no_answer = device_token_with_scopes(&r, "phone-readonly", "read,write", Some(&no_answer_policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &no_answer,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+        .to_json()
+        .unwrap();
+    let no_answer =
+        device_token_with_scopes(&r, "phone-readonly", "read,write", Some(&no_answer_policy));
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &no_answer,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -10785,31 +10915,60 @@ async fn device_answer_is_audited() {
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
-    *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
-        {"notification_id":9,"worktree":"/work","description":"Verified change summary"}
-    ]);
+    *r.api.approvals_pending.lock().unwrap() =
+        serde_json::json!([pending_approval(9, "/work", "Verified change summary")]);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .with_approvals()
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":9,"decision":"approve"})).await;
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":9,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(r.api.calls.lock().unwrap().iter().filter(|call| call.as_str() == format!("approvals_answer:device:{}:9", thegn_core::control::parse_token(&phone).unwrap().1.id)).count(), 1);
-    let successes = captured.records().into_iter().filter(|record|
+    assert_eq!(
+        r.api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.as_str()
+                == format!(
+                    "approvals_answer:device:{}:9",
+                    thegn_core::control::parse_token(&phone).unwrap().1.id
+                ))
+            .count(),
+        1
+    );
+    let successes = captured.records().into_iter().filter(|record| {
         record.get("capability").map(String::as_str) == Some("approvals.answer")
             && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:9"));
+            && record.get("resource").map(String::as_str) == Some("notification:9")
+    });
     assert_eq!(successes.count(), 1);
     let read_only = device_token_with_scopes(&r, "phone-read", "read", Some(&policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &read_only,
-        serde_json::json!({"notification_id":9,"decision":"approve"})).await;
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &read_only,
+        serde_json::json!({"notification_id":9,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:9")));
+    assert!(
+        captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("ok")
+                    && record.get("resource").map(String::as_str) == Some("notification:9")
+            )
+    );
 }
 
 /// b155 review: a non-Lead Write token on a token-authenticated listener
@@ -11388,7 +11547,7 @@ async fn a_keyed_lead_retry_is_logged_once_and_never_names_the_route() {
     use super::lead_audit::captured;
     let r = rig(false);
     let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
-    let key = "k".repeat(20);
+    let key = "k".repeat(thegn_core::idempotency::KEY_MIN_LEN);
     let mut events = Vec::new();
     for _ in 0..2 {
         let (status, reply) =
@@ -11414,7 +11573,7 @@ async fn a_keyed_lead_scope_refusal_is_logged_with_its_text() {
     let mut r = rig(false);
     r.state.lead_listener = true;
     let lead = token_with_label(&r, "read", LEAD_LABEL.to_string());
-    let key = "k".repeat(20);
+    let key = "k".repeat(thegn_core::idempotency::KEY_MIN_LEN);
     for (path, body, capability) in [
         ("/v1/sessions", agent_open_body(), "sessions.open"),
         (
@@ -13245,12 +13404,9 @@ async fn token_backed_ws_ticket_waits_for_store_without_blocking_executor() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         release_tx.send(()).unwrap();
     });
-    let (stream, _) = ws_with_protocols(
-        &format!("{base}/v1/events"),
-        &ticket_protocols(&ticket),
-    )
-    .await
-    .expect("ticket opens the feed once the store frees");
+    let (stream, _) = ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+        .await
+        .expect("ticket opens the feed once the store frees");
     drop(stream);
     release.await.unwrap();
     assert!(
@@ -13637,8 +13793,20 @@ async fn a_busy_store_does_not_close_a_healthy_event_stream() {
         let _guard = db.lock().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
     });
-    let quiet = tokio::time::timeout(std::time::Duration::from_millis(1300), ws.next()).await;
-    assert!(quiet.is_err(), "a busy store must not close the stream");
+    // Liveness pings keep arriving; anything else ends the stream's quiet.
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(1300), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {}
+                other => return format!("{other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        quiet.is_err(),
+        "a busy store must not close the stream: {quiet:?}"
+    );
     holder.join().unwrap();
     revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
     expect_closed(&mut ws).await;
@@ -15028,4 +15196,29 @@ async fn another_principal_cannot_detach_or_drive_an_attachment_over_http() {
     push_delta_to_attachment(&r, 0).await;
     assert!(matches!(next_message(&mut wa).await, Message::Binary(_)));
     server.abort();
+}
+
+/// A field this build does not know may be a precondition a newer client relies
+/// on, so a typed Lead request that carries one is refused, never run without it.
+#[test]
+fn lead_requests_refuse_fields_they_do_not_know() {
+    fn refuses<T: serde::de::DeserializeOwned>(body: serde_json::Value) {
+        assert!(serde_json::from_value::<T>(body.clone()).is_ok());
+        let mut extra = body;
+        extra["expected_head"] = "abc".into();
+        assert!(
+            serde_json::from_value::<T>(extra).is_err(),
+            "{} accepts an unknown field",
+            std::any::type_name::<T>()
+        );
+    }
+    use serde_json::json;
+    use thegn_core::automation_authoring as rules;
+    refuses::<rules::LeadRulePut>(json!({"rule": {}}));
+    refuses::<rules::LeadRuleRm>(json!({"name": "n"}));
+    refuses::<rules::LeadRuleEnable>(json!({"name": "n", "enabled": true}));
+    refuses::<rules::AutomationRunsQuery>(json!({}));
+    refuses::<thegn_core::notification_query::NotificationsListRequest>(json!({}));
+    refuses::<thegn_core::notification_query::NotificationsAckRequest>(json!({"id": 1}));
+    refuses::<thegn_core::overview::OverviewRequest>(json!({}));
 }
