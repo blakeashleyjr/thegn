@@ -1233,7 +1233,7 @@ mod tests {
         assert_eq!(UiAction::from_id("summon-pin-0"), None);
         assert_eq!(UiAction::from_id("summon-pin-10"), None);
         assert_eq!(UiAction::SummonWorktree(1).tui_id(), None);
-        assert_eq!(super::tui::implemented().len(), 136);
+        assert_eq!(super::tui::implemented().len(), 137);
     }
 
     #[test]

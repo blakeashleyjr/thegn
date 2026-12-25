@@ -755,6 +755,7 @@ fn the_template_picker_needs_configured_templates_and_leads_into_the_form() {
             ..Default::default()
         },
         false,
+        false,
     );
     a.update(UiEvent::Action(UiAction::NewWorktreeFromTemplate));
     assert_eq!(

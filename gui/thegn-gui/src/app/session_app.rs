@@ -1024,7 +1024,7 @@ impl App {
         else {
             return;
         };
-        self.dispatch(UiAction::GoProject(root), fx);
+        self.dispatch(super::UiAction::GoProject(root), fx);
     }
 
     /// Focus the pin at 1-based slot `n` in the shared pin strip; out of range is a no-op.

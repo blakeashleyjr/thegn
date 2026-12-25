@@ -585,10 +585,14 @@ fn poll_topic(ctx: &Rc<Ctx>, topic: Topic) {
             c.ci_runs(&worktree, 5),
         )
         .await;
-        let e = |r: Result<serde_json::Value, thegn_client::ClientError>| {
-            r.map_err(|e| PanelErr::from_client(&e))
-        };
-        let data = PanelData::from_json(&worktree, e(git), e(pr), e(ci));
+        fn json<T: serde::Serialize>(
+            reply: Result<T, thegn_client::ClientError>,
+        ) -> Result<serde_json::Value, PanelErr> {
+            reply
+                .map(|reply| serde_json::json!(reply))
+                .map_err(|e| PanelErr::from_client(&e))
+        }
+        let data = PanelData::from_json(&worktree, json(git), json(pr), json(ci));
         let ev = ctx.chrome.publish(
             Topic::panel(worktree),
             ViewBody::Panel(PanelPart::Whole(data)),
