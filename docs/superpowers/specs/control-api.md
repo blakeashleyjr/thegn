@@ -1174,7 +1174,7 @@ bound policy's kind, capabilities, worktree paths (verbatim, matchable against
 (`/v1/push/register`), not in v1.
 
 The scope-enforcement guarantees are pinned by
-`crates/thegn-svc/src/control/tests.rs` (router-level, with a recording
+`crates/thegn-svc/src/control/tests/` (router-level, with a recording
 fake proving rejected requests perform zero actions).
 
 ## Scope and lifetime decisions currently in effect
