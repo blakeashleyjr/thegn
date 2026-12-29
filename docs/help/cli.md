@@ -396,8 +396,11 @@ startup; the key file must be owner-only. On macOS, `keychain:ACCOUNT` reads the
 `thegn-seal` item for that account from the login Keychain through
 `/usr/bin/security`. If it cannot be read, the key source is unavailable and
 the message says whether the item is missing or the Keychain is locked or
-refused access. `thegn secret seal` encrypts existing managed file entries. Keep
-the key source available to resolve sealed entries after restart.
+refused access. `thegn secret seal` adopts managed file entries that predate
+identity sidecars when the filename proves the account, then encrypts existing
+managed file entries. Adoption does not require a key source; configure one to
+encrypt the entries. Keep the key source available to resolve sealed entries
+after restart.
 
 Three more sources suit servers. `systemd-creds:NAME` reads the service
 credential `NAME` that systemd decrypts into `$CREDENTIALS_DIRECTORY`
