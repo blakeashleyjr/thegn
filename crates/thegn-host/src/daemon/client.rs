@@ -1165,7 +1165,14 @@ impl DaemonSource {
     /// The session's PTY child pid from the daemon's listing. One extra local
     /// HTTP round-trip per (re)connect — attach/open are rare, and the pid is
     /// what makes `/proc`-based cwd/cmd capture work for daemon panes.
+    ///
+    /// `None` unless the daemon is reached over its local socket: a pid from a
+    /// network peer's roster names a process on that peer. Callers read it as a
+    /// local pid, and a worktree delete signals its process group.
     async fn lookup_pid(&self, session: &str) -> Option<u32> {
+        if !matches!(self.client.addr(), ControlAddr::Unix(_)) {
+            return None;
+        }
         let sessions = self.client.sessions().await.ok()?;
         sessions.iter().find(|s| s.id == session)?.pid
     }
@@ -3209,5 +3216,86 @@ mod tests {
         );
         assert_ne!(ids[0], ids[1], "two panes shared one attach client id");
         assert_eq!(ids[0], ids[2], "a pane's reconnect changed its client id");
+    }
+
+    fn pid_roster_app() -> axum::Router {
+        axum::Router::new().route(
+            "/v1/sessions",
+            axum::routing::get(|| async {
+                let row = SessionInfo {
+                    id: "live".into(),
+                    pid: Some(4242),
+                    ..Default::default()
+                };
+                axum::Json(serde_json::json!({ "sessions": [row] }))
+            }),
+        )
+    }
+
+    fn pinned_source(addr: ControlAddr) -> LazyDaemonSource {
+        LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: Some(addr.clone()),
+            worktree: None,
+            pane_request_id: None,
+            admission_root: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: std::sync::Mutex::new(Some(ControlClient::new(addr))),
+            client_id: pane_client_id(),
+        }
+    }
+
+    /// THE-4600: a network peer's roster pid names a process on that peer, so
+    /// it must never be handed out as a local pid.
+    #[tokio::test]
+    async fn session_pid_is_none_for_a_network_daemon() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, pid_roster_app()).await.unwrap() });
+        for addr in [
+            ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture".into(),
+            },
+            ControlAddr::HttpOrigin {
+                origin: format!("http://{address}"),
+                token: "fixture".into(),
+            },
+        ] {
+            let source = pinned_source(addr);
+            assert!(
+                !source.session_absent("live").await.unwrap(),
+                "the roster row is reachable"
+            );
+            assert_eq!(source.session_pid("live").await, None);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_pid_is_reported_for_a_local_socket_daemon() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("d.sock");
+        let endpoint = thegn_svc::ipc::IpcEndpoint::for_socket_path(&socket);
+        let listener = match thegn_svc::ipc::IpcListener::bind_exclusive(&endpoint)
+            .await
+            .unwrap()
+        {
+            thegn_svc::ipc::BindOutcome::Bound(listener) => listener,
+            thegn_svc::ipc::BindOutcome::AlreadyRunning => panic!("fresh socket must bind"),
+        };
+        let server =
+            tokio::spawn(async move { axum::serve(listener, pid_roster_app()).await.unwrap() });
+        let source = pinned_source(ControlAddr::Unix(socket));
+        assert_eq!(source.session_pid("live").await, Some(4242));
+        assert_eq!(source.session_pid("other").await, None);
+        server.abort();
     }
 }

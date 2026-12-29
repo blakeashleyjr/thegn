@@ -250,6 +250,13 @@ A client SHALL be able to warm-reattach to a daemon-owned session and MUST recei
 
 When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes. The relaunch overlay SHALL render the command with credential-shaped arguments redacted while preserving the recorded shell-ready command for Enter-to-relaunch.
 
+The compositor SHALL treat a session's child pid as a local pid only when it reached the daemon over the local control socket. A pane on a daemon reached over the network SHALL have no local pid, so its cwd and foreground command are not captured from local processes and no local process is signalled for it.
+
+#### Scenario: A network daemon's pid is never used locally
+
+- **WHEN** a pane's daemon is reached over the network, its roster reports a child pid, and the pane's worktree is deleted
+- **THEN** the pane reports no local pid and the delete signals no local process group for it
+
 #### Scenario: Reattach restores live screen
 
 - **WHEN** a client reattaches to a session whose agent has been running while detached
