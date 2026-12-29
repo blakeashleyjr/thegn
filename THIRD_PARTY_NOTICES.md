@@ -1047,6 +1047,7 @@ The crate list covers every crate in `Cargo.lock`, including build-time and test
 
 ## Vendored source
 
+- `vendor/alacritty_terminal` (alacritty_terminal 0.26.0 with a patch that puts the PTY modules behind a `pty` feature, see `vendor/alacritty_terminal/PATCH.md`): Apache-2.0, Copyright 2020 The Alacritty Project, from <https://github.com/alacritty/alacritty>. The licence is kept in `vendor/alacritty_terminal/LICENSE-APACHE`. Obligation: keep the licence and copyright notice, and state the changes made.
 - `vendor/termwiz` (termwiz 0.23.3 with a destructor-only patch, see `vendor/termwiz/PATCH.md`): MIT, Copyright (c) 2018 Wez Furlong, from <https://github.com/wezterm/wezterm>. The licence is kept in `vendor/termwiz/LICENSE.md`. Obligation: keep the copyright and permission notice.
 - `vendor/termwiz/data/emoji-data.txt` and `vendor/termwiz/data/emoji-variation-sequences.txt`: Unicode data files, Copyright Unicode, Inc., distributed under the Unicode Terms of Use (now the permissive Unicode licence). Obligation: keep the copyright header in the files.
 - `vendor/termwiz/data/wezterm.terminfo`, `vendor/termwiz/data/xterm-256color-italic.terminfo` and the compiled `wezterm` and `xterm-256color` entries: terminfo descriptions shipped with termwiz, covered by termwiz's MIT licence. The `xterm-256color` entry follows the ncurses and xterm terminfo database, which is MIT-style licensed.
