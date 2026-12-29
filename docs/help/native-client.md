@@ -153,6 +153,11 @@ The browser stores its token in tab-scoped session storage by default. Treat a
 pairing link as access to the sessions allowed by its scopes, and revoke a link
 that leaks with `thegn pair revoke ID`.
 
+On a touch device, a key row with Esc, Ctrl, Tab and the arrows appears while an
+interactive terminal has the focus. Tap **Ctrl**, then type a letter on the soft
+keyboard to send that Ctrl key: Ctrl then `c` sends Ctrl-C. Ctrl applies to the
+next input only; a whole word committed at once is sent as plain text.
+
 ## Use the TUI in the graphical window
 
 TUI mode runs the regular `thegn` terminal UI in a daemon session and gives it

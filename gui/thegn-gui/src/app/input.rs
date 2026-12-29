@@ -56,6 +56,13 @@ impl InputState {
     }
 }
 
+/// The character `text` consists of, when it is exactly one printable one.
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let c = chars.next().filter(|c| !c.is_control())?;
+    chars.next().is_none().then_some(c)
+}
+
 impl App {
     /// The current keyboard layer.
     pub fn input_mode(&self) -> InputMode {
@@ -299,6 +306,7 @@ impl App {
         }
         // TUI mode: the keymap is bypassed; the leader leaves, the rest is the TUI's.
         if self.tui_active() {
+            self.apply_touch_control(&mut k);
             self.tui_key(&k, fx);
             return;
         }
@@ -341,7 +349,10 @@ impl App {
         }
         match ctx {
             Ctx::Palette => self.palette_type(&k, fx),
-            Ctx::PaneInteractive => self.type_into_focused(&k, fx),
+            Ctx::PaneInteractive => {
+                self.apply_touch_control(&mut k);
+                self.type_into_focused(&k, fx);
+            }
             Ctx::TextInput => self.search_type(&k, fx),
             Ctx::Chrome | Ctx::Panel | Ctx::PaneObserver => {}
         }
@@ -398,6 +409,36 @@ impl App {
         let Some(p) = self.focused() else { return };
         if let Some(b) = pty_bytes(k, &Self::modes(p)) {
             self.send_to_focused(b, fx);
+        }
+    }
+
+    /// Use up the accessory row's Ctrl latch; `true` when it was set. A latch
+    /// the row is not showing is left alone: it must not alter a key unseen.
+    fn take_touch_control(&mut self) -> bool {
+        if !self.touch_control || !self.touch_accessory_visible() {
+            return false;
+        }
+        self.touch_control = false;
+        self.input_chrome();
+        true
+    }
+
+    /// Fold the accessory row's Ctrl latch into a key bound for the program.
+    /// In a native pane this runs after the keymap, like the row's own keys: a
+    /// latched letter is the program's, never a client shortcut.
+    fn apply_touch_control(&mut self, k: &mut KeyInput) {
+        // A dead key's own press types nothing: the latch waits for the letter.
+        if k.key.is_none() && k.text.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        if !self.take_touch_control() {
+            return;
+        }
+        if k.key.is_none() {
+            k.key = k.text.as_deref().and_then(single_char).map(Key::Char);
+        }
+        if k.key.is_some() {
+            k.mods |= Mods::CTRL;
         }
     }
 
@@ -463,6 +504,25 @@ impl App {
             let t: String = text.chars().filter(|c| !c.is_control()).collect();
             self.palette_edit(Edit::Insert(t), fx);
         } else if self.typing() {
+            // Any commit uses up the accessory row's Ctrl; only a single
+            // character has a Ctrl form, longer text is typed as it is.
+            if self.take_touch_control()
+                && let Some(c) = single_char(&text)
+            {
+                let k = KeyInput {
+                    // A soft keyboard capitalises by itself: this is Ctrl+C,
+                    // not Ctrl+Shift+C.
+                    key: Some(Key::Char(c.to_ascii_lowercase())),
+                    text: None,
+                    mods: Mods::CTRL,
+                };
+                if self.tui_active() {
+                    self.tui_key(&k, fx);
+                } else {
+                    self.type_into_focused(&k, fx);
+                }
+                return;
+            }
             self.send_to_focused(text.into_bytes(), fx);
         }
     }

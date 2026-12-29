@@ -1205,6 +1205,92 @@ fn ime_composition_swallows_keys_and_the_commit_is_text() {
     assert_eq!(a.preedit(), None);
 }
 
+fn press_touch_control(a: &mut App) {
+    use crate::surfaces::{SurfaceHit, TouchKey};
+    let mut fx = Vec::new();
+    assert!(a.surface_press(
+        Hit::Surface(SurfaceHit::TouchKey(TouchKey::Control)),
+        PointerButton::Left,
+        &mut fx,
+    ));
+    assert!(a.touch_control);
+}
+
+/// A touch device typing into a shell, with the accessory row's Ctrl pressed.
+fn app_with_touch_control() -> App {
+    let mut a = app();
+    a.update(UiEvent::TouchDevice(true));
+    a.update(UiEvent::Action(UiAction::NewSession));
+    assert!(a.touch_accessory_visible());
+    press_touch_control(&mut a);
+    a
+}
+
+fn pty_input(fx: &[Effect]) -> Vec<u8> {
+    nets(fx)
+        .into_iter()
+        .filter_map(|c| match c {
+            NetCmd::Input { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn touch_control_applies_to_the_next_ime_commit_only() {
+    // A soft keyboard may capitalise the first letter by itself.
+    for text in ["c", "C"] {
+        let mut a = app_with_touch_control();
+        let fx = a.update(UiEvent::Ime(text.into()));
+        assert_eq!(pty_input(&fx), [0x03], "{text}");
+        assert!(!a.touch_control);
+        let fx = a.update(UiEvent::Ime(text.into()));
+        assert_eq!(pty_input(&fx), text.as_bytes());
+    }
+}
+
+#[test]
+fn touch_control_applies_to_the_next_key_only() {
+    let mut a = app_with_touch_control();
+    let fx = a.update(key('c', Mods::NONE));
+    assert_eq!(pty_input(&fx), [0x03]);
+    assert!(!a.touch_control);
+    let fx = a.update(key('c', Mods::NONE));
+    assert_eq!(pty_input(&fx), b"c");
+
+    // A dead key types nothing, so the latch waits for the text after it.
+    press_touch_control(&mut a);
+    let keyless = |text: Option<&str>| {
+        UiEvent::Key(KeyInput {
+            key: None,
+            text: text.map(str::to_string),
+            mods: Mods::NONE,
+        })
+    };
+    assert!(pty_input(&a.update(keyless(None))).is_empty());
+    assert!(a.touch_control);
+    assert_eq!(pty_input(&a.update(keyless(Some("d")))), [0x04]);
+    assert!(!a.touch_control);
+}
+
+#[test]
+fn touch_control_leaves_a_multi_character_commit_as_text_and_clears() {
+    let mut a = app_with_touch_control();
+    let fx = a.update(UiEvent::Ime("cd".into()));
+    assert_eq!(pty_input(&fx), b"cd");
+    assert!(!a.touch_control);
+}
+
+#[test]
+fn a_touch_control_latch_that_is_not_shown_does_not_alter_keys() {
+    let mut a = app_with_touch_control();
+    a.update(UiEvent::TouchDevice(false));
+    assert!(!a.touch_accessory_visible());
+    let fx = a.update(key('c', Mods::NONE));
+    assert_eq!(pty_input(&fx), b"c");
+}
+
 #[test]
 fn ime_commit_goes_to_the_palette_when_it_is_open() {
     let mut a = app();
