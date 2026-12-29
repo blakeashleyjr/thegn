@@ -615,3 +615,9 @@ discover on the next restart; press `Alt-s` to grow the rail back
 first (`Ctrl-Alt-s` cycles on from the rail to hidden). On a window too
 narrow for the sidebar (under 76 columns) the tree auto-hides whatever
 width you set — the rail survives.
+
+On such a window, a phone for example, `Alt-s` opens the full tree
+temporarily at a fixed width, in place of the panel. It closes when you pick
+a worktree or terminal, press `q` or `Esc`, or move focus elsewhere. This
+never changes your saved sidebar mode, so your next wide terminal starts as
+you left it.

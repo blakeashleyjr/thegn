@@ -399,6 +399,25 @@ sample that moved), not on the press. `Esc` while a width drag is in flight
 MUST cancel it, restoring the pre-drag width and persisting nothing; Esc
 never half-applies.
 
+Below the sidebar's minimum window width (76 columns) the full tree
+auto-hides. There `focus-sidebar` SHALL open the full tree as a temporary
+overlay at a fixed readable width, with the panel stepping aside, whatever
+mode is saved. The overlay SHALL close when a row is activated, when focus
+leaves the sidebar, when the mode toggle is used, or when the window grows
+to the minimum. It MUST NOT change or persist the sidebar mode, and MUST
+refuse width adjustments.
+
+#### Scenario: A phone-width terminal shows worktree names
+
+- **WHEN** the user runs `focus-sidebar` on a 45x25 terminal
+- **THEN** the full tree is shown with readable worktree names
+- **AND** the saved sidebar mode is unchanged
+
+#### Scenario: Selecting a row closes the narrow overlay
+
+- **WHEN** the narrow overlay is open and the user activates a worktree row
+- **THEN** focus moves to the center and the overlay closes
+
 #### Scenario: Nudge, drag, and config agree on one width
 
 - **WHEN** the user drags the separator, then restarts

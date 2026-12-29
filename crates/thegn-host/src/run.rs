@@ -1904,7 +1904,14 @@ impl SidebarState {
     /// rail mode; otherwise `[ui] sidebar_wide_ratio` of the window when
     /// expanded (Wide), else the user's nudged/dragged width — or, failing
     /// that, the `[ui] sidebar_width` resting default.
+    ///
+    /// The narrow-screen overlay ignores all of those: half of a phone screen
+    /// is too slim for a worktree name, so it takes the resting default, never
+    /// less than the built-in one.
     pub(crate) fn effective_cols(&self, cols: usize) -> usize {
+        if self.overlay && cols < crate::layout::SIDEBAR_MIN_COLS {
+            return crate::layout::sidebar_default_cols().max(crate::layout::SIDEBAR_COLS);
+        }
         match self.mode {
             crate::layout::SidebarMode::Rail => crate::layout::RAIL_COLS,
             _ if self.expanded => ((cols as f32 * crate::layout::sidebar_wide_ratio()) as usize)
@@ -1914,6 +1921,42 @@ impl SidebarState {
                 .unwrap_or_else(crate::layout::sidebar_default_cols)
                 .min((cols / 2).max(crate::layout::SIDEBAR_MIN_WIDTH)),
         }
+    }
+
+    /// The mode on screen: the overlay shows the full tree whatever is saved.
+    fn shown_mode(&self) -> crate::layout::SidebarMode {
+        if self.overlay {
+            crate::layout::SidebarMode::Full
+        } else {
+            self.mode
+        }
+    }
+
+    /// Whether the chrome should make room for the sidebar at all.
+    pub(crate) fn wants_columns(&self) -> bool {
+        self.shown_mode() != crate::layout::SidebarMode::Hidden
+    }
+
+    /// `FocusSidebar`: bring up the full tree. A wide screen promotes (and
+    /// saves) the mode; a narrow one opens the temporary overlay and leaves the
+    /// saved mode alone. Returns whether the chrome must be recomputed.
+    pub(crate) fn reveal_full(&mut self, cols: usize) -> bool {
+        if cols < crate::layout::SIDEBAR_MIN_COLS {
+            return !std::mem::replace(&mut self.overlay, true);
+        }
+        let promote = self.mode != crate::layout::SidebarMode::Full;
+        if promote {
+            self.mode = crate::layout::SidebarMode::Full;
+            self.persist("sidebar_mode", self.mode.as_key());
+        }
+        std::mem::take(&mut self.overlay) || promote
+    }
+
+    /// Close the overlay once focus has left the sidebar or the screen has
+    /// grown wide enough for the saved mode. Returns whether it closed.
+    pub(crate) fn close_stale_overlay(&mut self, focused: bool, cols: usize) -> bool {
+        let keep = focused && cols < crate::layout::SIDEBAR_MIN_COLS;
+        !keep && std::mem::take(&mut self.overlay)
     }
 
     /// Rederive `model.sidebar_rows` from its data carriers + this view state,
@@ -2062,9 +2105,10 @@ impl SidebarState {
             .collect();
         model.sidebar_menu = self.menu.clone();
         model.sidebar_scroll = self.scroll;
-        model.sidebar_rail = self.mode == crate::layout::SidebarMode::Rail;
+        let mode = self.shown_mode();
+        model.sidebar_rail = mode == crate::layout::SidebarMode::Rail;
         // The masthead's hidden-sidebar chip reads the full mode (THE-2032).
-        model.sidebar_mode = self.mode;
+        model.sidebar_mode = mode;
         model.sidebar_display = self.view.display.clone();
         // The `i` runtime override wins over the `[ui]` config value the
         // display struct carries (see `SidebarState::focus_detail`).
@@ -2081,12 +2125,25 @@ impl SidebarState {
 /// controls. A mouse hit temporarily moves focus into the sidebar for its
 /// geometry; `focus_before_click` restores the zone that owned focus before
 /// that hit, except when hiding a focused sidebar as the keyboard path does.
+///
+/// With the narrow-screen overlay open, the toggle dismisses it instead: the
+/// saved mode is not what is on screen, so cycling it would change (and save)
+/// something the user cannot see.
 pub(crate) fn cycle_sidebar_mode(
     sb: &mut SidebarState,
     focus: &mut crate::focus::FocusState,
     focus_before_click: crate::focus::Zone,
     cols: usize,
 ) -> (bool, usize) {
+    if std::mem::take(&mut sb.overlay) {
+        focus.zone = if focus_before_click == crate::focus::Zone::Sidebar {
+            crate::focus::Zone::Center
+        } else {
+            focus_before_click
+        };
+        sb.focused = false;
+        return (sb.wants_columns(), sb.effective_cols(cols));
+    }
     sb.mode = sb.mode.cycle();
     let want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
     if !want_sidebar && focus_before_click == crate::focus::Zone::Sidebar {
@@ -9303,6 +9360,7 @@ async fn event_loop<T: Terminal>(
                 want_sidebar,
                 want_panel,
                 panel_forced,
+                sb.overlay,
                 panel_width,
                 sidebar_cols,
                 eff_zoom,
@@ -9325,6 +9383,7 @@ async fn event_loop<T: Terminal>(
                 want_sidebar,
                 want_panel,
                 panel_forced,
+                sb.overlay,
                 panel_width,
                 sidebar_cols,
                 zoom,
@@ -10477,6 +10536,10 @@ async fn event_loop<T: Terminal>(
                     switch_at = Some((std::time::Instant::now(), kind));
                     if activate_row!(target).0 {
                         kick_model_hydration!();
+                    }
+                    // The narrow-screen overlay closes on selection.
+                    if sb.overlay {
+                        focus.zone = crate::focus::Zone::Center;
                     }
                     dirty = true;
                     continue;
@@ -11637,6 +11700,18 @@ async fn event_loop<T: Terminal>(
             if let Some(summary) = keymap.repo_keybind_warning_summary() {
                 model.status = summary;
             }
+        }
+        // The narrow-screen sidebar overlay lasts as long as its focus. Central
+        // for the same reason as the panel reset below, and ahead of it so a
+        // panel that takes the focus is measured on chrome that includes it.
+        if sb.close_stale_overlay(focus.sidebar(), cols) {
+            want_sidebar = sb.wants_columns();
+            sidebar_cols = sb.effective_cols(cols);
+            chrome = recompute_chrome!();
+            sb.focused = focus.sidebar();
+            sb.sync(&mut model);
+            need_relayout = true;
+            dirty = true;
         }
         // Leaving the panel drops back to section mode (row walk + change
         // selection cleared — open section and cursor kept). Central, so
@@ -21347,12 +21422,14 @@ async fn event_loop<T: Terminal>(
                 // Rail — the rail's width is fixed and `effective_cols` would
                 // ignore the drag, so it would persist a width the user only
                 // meets after a restart (the same reason `<`/`>` refuse there).
+                // The narrow-screen overlay's width is fixed too.
                 // Wide is NOT refused: like a `<`/`>` nudge, a drag drops out
                 // of the expand — on the first sample that moves, not on the
                 // press, which arms the gesture and changes nothing.
                 if left
                     && !mouse_left_down
                     && !model.sidebar_rail
+                    && !sb.overlay
                     && crate::drag_hit::grabs_separator(
                         chrome.sep_left,
                         crate::drag_hit::SepSide::Sidebar,
@@ -22265,8 +22342,9 @@ async fn event_loop<T: Terminal>(
                                     // A switch from the sidebar keeps the user
                                     // in the center terminal if that's where they
                                     // were typing; a double-click always commits
-                                    // focus to the center.
-                                    if was_center || force_center {
+                                    // focus to the center. The narrow-screen
+                                    // overlay closes on selection.
+                                    if was_center || force_center || sb.overlay {
                                         focus.zone = crate::focus::Zone::Center;
                                     }
                                     if hydrate {
@@ -31678,7 +31756,10 @@ async fn event_loop<T: Terminal>(
                                 // there would persist a width the user never
                                 // sees — refuse with a pointer, as the row
                                 // keys do.
-                                if sb.mode == crate::layout::SidebarMode::Rail {
+                                if sb.overlay {
+                                    model.status =
+                                        crate::handlers::sidebar_keys::OVERLAY_WIDTH_FIXED.into();
+                                } else if sb.mode == crate::layout::SidebarMode::Rail {
                                     model.status =
                                         "Width applies to the full sidebar — Ctrl+Alt+s to expand"
                                             .into();
@@ -31735,6 +31816,11 @@ async fn event_loop<T: Terminal>(
                                 } else {
                                     want_panel = true;
                                     panel_forced = cols < layout::PANEL_MIN_COLS;
+                                    // The sidebar overlay hides the panel, so
+                                    // showing the panel dismisses the overlay.
+                                    if sb.overlay {
+                                        focus.zone = crate::focus::Zone::Center;
+                                    }
                                 }
                                 if panel_context_is_plain
                                     && let Some(context) = active_cwd(&session)
@@ -31751,19 +31837,11 @@ async fn event_loop<T: Terminal>(
                                 need_relayout = true;
                             }
                             Action::FocusSidebar => {
-                                // Explicitly focusing the sidebar promotes it out
-                                // of rail/hidden — to Full when the width
-                                // threshold allows, else to the rail (visible at
-                                // any width), so the promotion can never HIDE
-                                // the sidebar the user just asked to focus.
-                                let target = if cols >= crate::layout::SIDEBAR_MIN_COLS {
-                                    crate::layout::SidebarMode::Full
-                                } else {
-                                    crate::layout::SidebarMode::Rail
-                                };
-                                if sb.mode != target {
-                                    sb.mode = target;
-                                    sb.persist("sidebar_mode", sb.mode.as_key());
+                                // Explicitly focusing the sidebar brings up the
+                                // full tree: out of rail/hidden for good when
+                                // the width threshold allows, else as a
+                                // temporary overlay that is never saved.
+                                if sb.reveal_full(cols) {
                                     want_sidebar = true;
                                     sidebar_cols = sb.effective_cols(cols);
                                     chrome = recompute_chrome!();

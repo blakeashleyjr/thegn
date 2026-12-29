@@ -36,6 +36,8 @@ pub(crate) fn compute_chrome(
     want_sidebar: bool,
     want_panel: bool,
     panel_forced: bool,
+    // The narrow-screen sidebar overlay is open (`SidebarState::overlay`).
+    sidebar_forced: bool,
     panel_width: layout::PanelWidth,
     sidebar_cols: usize,
     zoom: Option<Zone>,
@@ -62,6 +64,7 @@ pub(crate) fn compute_chrome(
             false,
             false,
             false,
+            false,
             layout::PanelWidth::Normal,
             sidebar_cols,
             false,
@@ -74,18 +77,21 @@ pub(crate) fn compute_chrome(
         // Sidebar / panel zoom: the zone takes (nearly) the whole width; a
         // 1-col center keeps the pane math alive.
         Some(Zone::Sidebar) => {
-            let mut l = layout::compute_full(
+            let mut l = layout::compute_full_bars(
                 cols,
                 rows,
                 true,
                 false,
                 false,
+                sidebar_forced,
                 layout::PanelWidth::Normal,
                 sidebar_cols,
                 false,
                 0.0,
                 0,
                 false,
+                true,
+                true,
             );
             let w = cols.saturating_sub(2).max(1);
             if let Some(sb) = l.sidebar.as_mut() {
@@ -136,18 +142,21 @@ pub(crate) fn compute_chrome(
         | Some(Zone::Statusbar)
         | Some(Zone::Drawer)
         | Some(Zone::Corner)
-        | None => layout::compute_full(
+        | None => layout::compute_full_bars(
             cols,
             rows,
             want_sidebar,
             want_panel,
             panel_forced,
+            sidebar_forced,
             panel_width,
             sidebar_cols,
             strip,
             supervisor.strip_ratio(),
             drawer_rows,
             drawer_full_width,
+            true,
+            true,
         ),
     }
 }
@@ -332,6 +341,7 @@ mod tests {
                     0,
                     true,
                     true,
+                    false,
                     false,
                     layout::PanelWidth::Normal,
                     20,
@@ -578,6 +588,7 @@ mod tests {
         let fullscreen_chrome = crate::layout::compute_full_bars(
             80,
             60,
+            false,
             false,
             false,
             false,

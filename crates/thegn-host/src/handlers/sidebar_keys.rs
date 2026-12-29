@@ -19,6 +19,9 @@ use crate::handlers::sidebar_persist::SidebarState;
 use crate::sidebar_keytable::{SidebarKeyId as Id, chord_of};
 use crate::sidebar_view::{RowMenuEntry, menu_step};
 
+/// Refusal shown for a width change while the narrow-screen overlay is open.
+pub(crate) const OVERLAY_WIDTH_FIXED: &str = "Sidebar width is fixed on a screen this narrow";
+
 /// What the event loop should do after a sidebar key was handled.
 pub(crate) enum SidebarOutcome {
     /// Key wasn't for the sidebar; let normal dispatch handle it.
@@ -1080,6 +1083,13 @@ impl SidebarState {
                 // yourself set. Refuse with a pointer instead.
                 if model.sidebar_rail {
                     model.status = "Width applies to the full sidebar — Alt-s to expand".into();
+                    self.sync(model);
+                    return SidebarOutcome::Redraw;
+                }
+                // The narrow-screen overlay has a fixed width for the same
+                // reason: a nudge here would only resize the wide layout.
+                if self.overlay {
+                    model.status = OVERLAY_WIDTH_FIXED.into();
                     self.sync(model);
                     return SidebarOutcome::Redraw;
                 }
