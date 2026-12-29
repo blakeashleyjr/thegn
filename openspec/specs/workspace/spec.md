@@ -278,6 +278,36 @@ underlying OS or Git error in the status message and worker warning.
 - **THEN** the worktree remains registered and its files stay in place
 - **AND** the failure status and worker warning include the OS error text
 
+### Requirement: A remote connection never mutates this machine's worktrees
+
+While the terminal UI is connected to a remote service (`--connect`,
+`THEGN_CONNECT`, or the `THEGN_CONTROL_ADDR` alias), a confirmed worktree
+delete SHALL be sent to that service as `worktrees.remove`, and the UI MUST NOT
+remove a directory, run a destroy hook, or forget a worktree row on its own
+machine. Closing, renaming or creating a worktree and removing a project SHALL
+be refused with a status that says the action is not available on a remote
+connection.
+
+#### Scenario: The same path exists on both machines
+
+- **WHEN** the user confirms deleting a worktree on a remote connection and a
+  directory with the same path exists on the UI's machine
+- **THEN** the service receives the delete, and the local directory and its
+  registry row are unchanged
+
+#### Scenario: The service refuses the delete
+
+- **WHEN** the service refuses the delete, for example because the worktree
+  has uncommitted changes and the delete was not forced
+- **THEN** the worktree row returns and the status shows the service's reason
+
+#### Scenario: Close is refused on a remote connection
+
+- **WHEN** the user picks close or keep files for a worktree on a remote
+  connection
+- **THEN** the status says closing is not available on a remote connection and
+  no registry row changes
+
 ### Requirement: Forgetting a registered workspace by path is deliberate
 
 The offline `thegn repo forget` command SHALL resolve a nested path to a

@@ -825,6 +825,64 @@ pub fn spawn_worktree_destroy(
     release_destroy_claim_on_spawn_failure(&claimed_path, spawned.map(drop))
 }
 
+/// Why a worktree mutation that only works on this machine cannot run: the UI
+/// is connected to a remote service, whose rows name paths on that server. The
+/// same path may exist here and must not be touched. `None` when local.
+///
+/// Gates on the resolved selection, which also covers the
+/// `THEGN_CONTROL_ADDR` alias; `FrameModel::view_remote` does not.
+pub(crate) fn remote_connection_refusal(action: &str) -> Option<String> {
+    crate::cmd::session::selected_control_addr()
+        .is_some()
+        .then(|| format!("{action} is not available on a remote connection"))
+}
+
+/// Delete a worktree on the remote service this UI is connected to
+/// (`worktrees.remove`). Nothing on this machine is read or removed: the
+/// service owns the checkout, its hooks and its rows. The caller holds the
+/// destroy claim, and the result arrives as the same completion a local
+/// destroy reports.
+pub(crate) fn spawn_remote_worktree_destroy(
+    addr: thegn_svc::control::client::ControlAddr,
+    worktree: String,
+    group_name: String,
+    force: bool,
+    waker: Option<termwiz::terminal::TerminalWaker>,
+) -> std::io::Result<()> {
+    let claimed_path = PathBuf::from(&worktree);
+    let spawned = tokio::runtime::Handle::try_current()
+        .map_err(std::io::Error::other)
+        .map(|runtime| {
+            runtime.spawn(async move {
+                let control = crate::control_handle::ControlHandle::socket(
+                    thegn_svc::control::client::ControlClient::new(addr),
+                    Arc::new(crate::control_handle::NoWake),
+                );
+                let removed = control
+                    .worktree_remove(thegn_svc::control::WorktreeRemoveReq {
+                        worktree: worktree.clone(),
+                        delete_files: true,
+                        force,
+                    })
+                    .await;
+                let (success, message) = match removed {
+                    Ok(_) => (true, "deleted on the remote server".to_string()),
+                    Err(error) => (false, crate::merge_sweep::safe_display(&error.to_string())),
+                };
+                complete(
+                    LifecycleCompletion::WorktreeDelete {
+                        group_name,
+                        path: worktree,
+                        success,
+                        message,
+                    },
+                    waker,
+                );
+            });
+        });
+    release_destroy_claim_on_spawn_failure(&claimed_path, spawned)
+}
+
 /// Run each workspace path as an independent transaction. A failed path is
 /// reported without preventing its siblings from completing.
 pub fn spawn_workspace_destroy(

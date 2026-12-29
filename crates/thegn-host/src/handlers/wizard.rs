@@ -37,6 +37,12 @@ pub(crate) fn begin_worktree_wizard(
     wizard_ui: &mut Option<wizard::NewWorktreeWizard>,
     model: &mut FrameModel,
 ) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+    {
+        model.status = refusal;
+        return;
+    }
     // Only the modal wizard form is single-flight — a committed background
     // creation (its slow remote sandbox provisioning) no longer blocks opening
     // a new wizard, so worktree creation is concurrent.

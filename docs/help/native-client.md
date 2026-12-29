@@ -54,6 +54,13 @@ alias for a `host:port` origin). A malformed origin or a missing token stops
 thegn before the UI opens. A remote authentication or connection failure is
 shown in the status bar, and the UI does not start or attach to a local
 service as a fallback. Panes and the status bar both use the selected daemon.
+
+Deleting a worktree while connected deletes it on the server, never on the
+machine you are typing on. The server refuses to delete a worktree with
+uncommitted changes unless you pick **delete anyway**. Closing, renaming or
+creating a worktree and removing a project are not available on a remote
+connection yet; run them on the server.
+
 A blank `THEGN_CONNECT_TOKEN` is ignored, and an unreadable token file is reported with its path.
 Command-line verbs that talk to the running service (`thegn views tail`) honour the same `THEGN_CONNECT` and token variables.
 Pairing management (`thegn pair approve` and `revoke`) always acts on the local daemon.
