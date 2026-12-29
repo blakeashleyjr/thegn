@@ -50,6 +50,7 @@ const NAR_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a client may accept no NAR bytes before the dump is killed and its
 /// `NAR_SEM` permit freed. Well past the 30s `stalled-download-timeout` the
 /// sandbox nix.conf sets, so only a client that is already gone hits it.
+// mechanism: only frees resources held for a client that is already gone
 const NAR_CLIENT_STALL: std::time::Duration = std::time::Duration::from_secs(120);
 /// Bound concurrent `nix path-info` admission probes. The capability lane they
 /// run on refuses (never queues) past its eight process-wide slots, while Nix
