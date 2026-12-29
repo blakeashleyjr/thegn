@@ -276,6 +276,18 @@ pub trait Harness: Send + Sync {
     /// harness with no per-account home (`aider` keeps no login; Antigravity's
     /// token is at a fixed path).
     fn home(&self) -> Option<HomeSpec>;
+    /// Whether a headless run needs a model login or key inside the sandbox it
+    /// runs in. True unless a harness that works without one overrides it.
+    fn needs_login(&self) -> bool {
+        true
+    }
+    /// Whether env var `key` supplies a model credential this harness can use
+    /// in place of its login files. The default suits a multi-provider harness:
+    /// any provider's API key.
+    fn accepts_login_env(&self, key: &str) -> bool {
+        key.ends_with("_API_KEY")
+            || crate::provider_credentials::MODEL_CREDENTIAL_ENV.contains(&key)
+    }
     /// The headless (non-interactive) command template with a `{prompt}`
     /// placeholder (`"claude -p {prompt} --output-format stream-json --verbose ..."`), or
     /// `None` when the harness has no headless form thegn knows.
@@ -465,6 +477,9 @@ impl Harness for Codex {
             auth_marker: "auth.json",
             auth_files: &["auth.json"],
         })
+    }
+    fn accepts_login_env(&self, key: &str) -> bool {
+        matches!(key, "OPENAI_API_KEY" | "CODEX_API_KEY")
     }
     fn headless_template(&self) -> Option<&'static str> {
         Some("codex exec --json {prompt}")
@@ -699,6 +714,12 @@ impl Harness for Claude {
             auth_marker: ".credentials.json",
             auth_files: &[".credentials.json", ".claude.json"],
         })
+    }
+    fn accepts_login_env(&self, key: &str) -> bool {
+        matches!(
+            key,
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN"
+        )
     }
     fn headless_template(&self) -> Option<&'static str> {
         Some(
@@ -1575,6 +1596,29 @@ mod tests {
         // aider and antigravity have no relocatable home (not account-switchable).
         assert!(harness("aider").unwrap().home().is_none());
         assert!(harness("antigravity").unwrap().home().is_none());
+    }
+
+    #[test]
+    fn login_env_is_vendor_scoped_and_every_harness_needs_a_login() {
+        for h in HARNESSES {
+            assert!(h.needs_login(), "{}", h.id());
+            assert!(!h.accepts_login_env("GH_TOKEN"), "{}", h.id());
+        }
+        for (id, key, want) in [
+            ("claude", "ANTHROPIC_API_KEY", true),
+            ("claude", "CLAUDE_CODE_OAUTH_TOKEN", true),
+            ("claude", "OPENAI_API_KEY", false),
+            ("codex", "OPENAI_API_KEY", true),
+            ("codex", "ANTHROPIC_API_KEY", false),
+            ("pi", "ANTHROPIC_AUTH_TOKEN", true),
+            ("pi", "DEEPSEEK_API_KEY", true),
+        ] {
+            assert_eq!(
+                harness(id).unwrap().accepts_login_env(key),
+                want,
+                "{id} {key}"
+            );
+        }
     }
 
     #[test]

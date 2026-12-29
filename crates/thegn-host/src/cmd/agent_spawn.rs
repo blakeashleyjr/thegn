@@ -57,6 +57,9 @@ pub(crate) struct RunArgs {
 struct ModelCredentialsRequired {
     agent: String,
     env: String,
+    /// Whether `model_credentials = "upload"` would log this agent in on this
+    /// provider (Vercel uploads only claude and codex logins).
+    upload_supported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,16 +82,37 @@ impl std::error::Error for SshAgentExecutableMissing {}
 
 impl std::fmt::Display for ModelCredentialsRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { agent, env, .. } = self;
         write!(
             f,
-            concat!(
-                "agent run: {} credentials are not forwarded to remote env {}; the headless agent ",
-                "would start logged out. Set model_credentials = \"upload\" in ",
-                "[env.{}.provider] to forward them (security: agent login files and model API ",
-                "keys become available in the remote sandbox); set login_homes.{} = ",
-                "\"/path/to/dedicated/home\" alongside upload to use a dedicated account"
-            ),
-            self.agent, self.env, self.env, self.agent
+            "agent run: {agent} credentials are not forwarded to remote env {env}; the headless \
+             agent would start logged out. "
+        )?;
+        if self.upload_supported {
+            write!(
+                f,
+                "Set model_credentials = \"upload\" in [env.{env}.provider] to forward them \
+                 (security: agent login files and model API keys become available in the remote \
+                 sandbox)"
+            )?;
+            // `login_homes` takes claude and codex only.
+            if thegn_core::vercel::creds::login_files(agent).is_some() {
+                write!(
+                    f,
+                    "; set login_homes.{agent} = \"/path/to/dedicated/home\" alongside upload to \
+                     use a dedicated account"
+                )?;
+            }
+        } else {
+            f.write_str(
+                "This provider's model_credentials = \"upload\" carries only claude and codex \
+                 logins",
+            )?;
+        }
+        f.write_str(
+            ". Or supply a model API key through the env of an active [bundle.<name>] (security: \
+             the key becomes available in the remote sandbox), or set model_credentials = \
+             \"none\" explicitly to launch without credentials",
         )
     }
 }
@@ -104,29 +128,66 @@ impl ModelCredentialsRequired {
     }
 }
 
-/// Refuse a headless launch of `agent` (a harness id) into a Sprites env whose
-/// `model_credentials` is omitted, unless the project remembered "forward"
-/// (`consent`, from [`thegn_core::model_credential_consent::load`]): that
-/// answer uploads the credentials exactly like an explicit `"upload"`.
+/// The registered harness for a harness id or the `claude-code` alias.
+fn login_harness(agent: &str) -> Option<&'static dyn thegn_core::harness::Harness> {
+    thegn_core::harness::harness(match agent.trim() {
+        "claude-code" => "claude",
+        id => id,
+    })
+}
+
+/// Whether `harness` gets a login or model key from `provider`'s effective
+/// model grant. A remembered `Forward` answer counts for Sprites only: no other
+/// provider reads it.
+fn model_login_granted(
+    harness: &str,
+    provider: &thegn_core::config::EnvProviderConfig,
+    consent: Option<thegn_core::model_credential_consent::Consent>,
+) -> bool {
+    use thegn_core::config::ModelCredentials;
+    let kind = EnvProviderKind::of(&provider.provider);
+    let explicit = provider.model_credentials_is_explicit();
+    let mode = if kind == EnvProviderKind::Sprites
+        && !explicit
+        && consent == Some(thegn_core::model_credential_consent::Consent::Forward)
+    {
+        ModelCredentials::Upload
+    } else {
+        provider.model_credentials
+    };
+    if kind == EnvProviderKind::Vercel {
+        // `model_grant` is empty for Vercel: `vercel-exec` uploads the login
+        // itself when the session opens.
+        return mode == ModelCredentials::Upload
+            && thegn_core::vercel::creds::login_files(harness).is_some();
+    }
+    let grant = thegn_core::provider_credentials::model_grant(kind, mode, explicit);
+    grant.login_files || grant.env_keys
+}
+
+/// Refuse a headless launch of `agent` (a harness id) into a provider env whose
+/// effective model grant leaves it logged out. An explicit
+/// `model_credentials = "none"` is the user's choice and is never refused; an
+/// unregistered harness is not known to need a login. `consent` is the
+/// project's remembered answer
+/// ([`thegn_core::model_credential_consent::load`]).
 fn model_credentials_required(
     env: &str,
     agent: &str,
     provider: &thegn_core::config::EnvProviderConfig,
     consent: Option<thegn_core::model_credential_consent::Consent>,
 ) -> Option<ModelCredentialsRequired> {
-    let agent = match agent.trim() {
-        "claude" | "claude-code" => "claude",
-        "codex" => "codex",
-        _ => return None,
-    };
-    let kind = EnvProviderKind::of(&provider.provider);
-    (kind == EnvProviderKind::Sprites
-        && provider.model_credentials == thegn_core::config::ModelCredentials::None
-        && !provider.model_credentials_is_explicit()
-        && consent != Some(thegn_core::model_credential_consent::Consent::Forward))
-    .then(|| ModelCredentialsRequired {
-        agent: agent.to_string(),
+    let harness = login_harness(agent).filter(|harness| harness.needs_login())?;
+    let explicit_none = provider.model_credentials_is_explicit()
+        && provider.model_credentials == thegn_core::config::ModelCredentials::None;
+    if explicit_none || model_login_granted(harness.id(), provider, consent) {
+        return None;
+    }
+    Some(ModelCredentialsRequired {
+        agent: harness.id().to_string(),
         env: env.to_string(),
+        upload_supported: EnvProviderKind::of(&provider.provider) != EnvProviderKind::Vercel
+            || thegn_core::vercel::creds::login_files(harness.id()).is_some(),
     })
 }
 
@@ -203,9 +264,37 @@ fn remembered_consent(
     }
 }
 
-/// The Sprites credential refusal for launching `harness` into `wt`, after
-/// consulting the project's remembered answer. Blocking (DB reads): call off
-/// the async runtime.
+/// Whether an active env bundle hands `harness` a model key. Bundle env is
+/// exported inside a remote sandbox whatever `model_credentials` says, unlike
+/// `[[agents]].env` and the model proxy, which stay on the host. A
+/// `[secrets.resolvers]` value counts as supplied without running the resolver.
+fn bundle_supplies_login(cfg: &Config, db: &Db, wt: &str, harness: &str) -> bool {
+    let Some(harness) = login_harness(harness) else {
+        return false;
+    };
+    let slug = crate::agent::repo_slug(db, &repo_root_of(db, wt));
+    let composed = thegn_core::bundle::compose(cfg, db, wt, slug.as_deref(), None);
+    let resolver_backed = |value: &str| {
+        value
+            .trim()
+            .split_once(':')
+            .is_some_and(|(scheme, _)| cfg.secrets.resolvers.contains_key(scheme))
+    };
+    composed
+        .overrides
+        .iter()
+        .any(|(key, _)| harness.accepts_login_env(key))
+        || composed
+            .authorized
+            .iter()
+            .filter_map(|name| cfg.bundle.get(name))
+            .flat_map(|bundle| bundle.env.iter())
+            .any(|(key, value)| harness.accepts_login_env(key) && resolver_backed(value))
+}
+
+/// The logged-out refusal for launching `harness` into `wt`, after consulting
+/// the project's remembered answer and the active env bundles. Blocking (DB
+/// reads): call off the async runtime.
 fn credential_refusal_blocking(
     cfg: &Config,
     wt: &str,
@@ -217,22 +306,24 @@ fn credential_refusal_blocking(
     let Some(env_cfg) = cfg.env.get(&env_name) else {
         return Ok(None);
     };
-    if model_credentials_required(&env_name, harness, &env_cfg.provider, None).is_none() {
+    let provider = &env_cfg.provider;
+    let Some(refusal) = model_credentials_required(&env_name, harness, provider, None) else {
         return Ok(None);
-    }
-    let consent = match Db::open() {
-        Ok(db) => remembered_consent(&db, wt, &env_cfg.provider.provider),
+    };
+    let db = match Db::open() {
+        Ok(db) => db,
         Err(error) => {
             tracing::warn!(%error, "model credential consent read failed; refusing");
-            None
+            return Ok(Some(refusal));
         }
     };
-    Ok(model_credentials_required(
-        &env_name,
-        harness,
-        &env_cfg.provider,
-        consent,
-    ))
+    let consent = remembered_consent(&db, wt, &provider.provider);
+    if model_credentials_required(&env_name, harness, provider, consent).is_none()
+        || bundle_supplies_login(cfg, &db, wt, harness)
+    {
+        return Ok(None);
+    }
+    Ok(Some(refusal))
 }
 
 async fn credential_refusal(
@@ -1333,7 +1424,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .await
             .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
             // The retry may start a different harness (pi → claude): run the
-            // Sprites credential refusal for it, and skip the retry rather
+            // logged-out refusal for it, and skip the retry rather
             // than start it logged out.
             let next = match next {
                 Some(next_backend) => {
@@ -2873,7 +2964,105 @@ mod tests {
         assert!(model_credentials_required("remote", "claude", &provider, None).is_none());
         provider.provider = "sprites".into();
         provider.model_credentials_explicit = false;
-        assert!(model_credentials_required("remote", "pi", &provider, None).is_none());
+        assert!(model_credentials_required("remote", "pi", &provider, None).is_some());
+    }
+
+    // THE-4639: provider kind x harness x mode x consent. `Some(upload)` is a
+    // refusal, carrying whether the message may suggest `upload`.
+    #[test]
+    fn logged_out_refusal_table() {
+        use thegn_core::model_credential_consent::Consent;
+        const FORWARD: Option<Consent> = Some(Consent::Forward);
+        const NEVER: Option<Consent> = Some(Consent::Never);
+        // The mode column: `None` is an omitted key, the others are explicit.
+        const UPLOAD: Option<ModelCredentials> = Some(ModelCredentials::Upload);
+        const NONE: Option<ModelCredentials> = Some(ModelCredentials::None);
+        for (kind, harness, mode, consent, want) in [
+            ("vercel", "claude", None, None, Some(true)),
+            ("vercel", "claude-code", None, None, Some(true)),
+            ("vercel", "codex", None, None, Some(true)),
+            ("vercel", "pi", None, None, Some(false)),
+            // Vercel never reads the remembered answer, so it lifts nothing.
+            ("vercel", "claude", None, FORWARD, Some(true)),
+            ("vercel", "claude", NONE, None, None),
+            ("vercel", "pi", NONE, None, None),
+            ("vercel", "claude", UPLOAD, None, None),
+            ("vercel", "codex", UPLOAD, None, None),
+            // The Vercel upload carries only claude and codex logins.
+            ("vercel", "pi", UPLOAD, None, Some(false)),
+            ("sprites", "claude", None, None, Some(true)),
+            ("sprites", "pi", None, None, Some(true)),
+            ("sprites", "aider", None, None, Some(true)),
+            ("sprites", "pi", None, NEVER, Some(true)),
+            ("sprites", "pi", None, FORWARD, None),
+            ("sprites", "pi", NONE, None, None),
+            ("sprites", "pi", UPLOAD, None, None),
+            // An omitted key forwards logins on every other provider.
+            ("fly", "claude", None, None, None),
+            ("fly", "claude", NONE, None, None),
+            ("machine0", "pi", None, None, None),
+            ("custom", "codex", None, None, None),
+            // A harness thegn does not know is not known to need a login.
+            ("vercel", "my-script", None, None, None),
+        ] {
+            let mut provider = EnvProviderConfig {
+                provider: kind.into(),
+                ..EnvProviderConfig::default()
+            };
+            if let Some(mode) = mode {
+                provider.model_credentials = mode;
+                provider.mark_model_credentials_explicit();
+            }
+            let refusal = model_credentials_required("remote", harness, &provider, consent);
+            assert_eq!(
+                refusal.as_ref().map(|refusal| refusal.upload_supported),
+                want,
+                "{kind} {harness} {mode:?} {consent:?}"
+            );
+            let Some(refusal) = refusal else { continue };
+            let message = refusal.to_string();
+            assert_eq!(
+                message.contains("Set model_credentials = \"upload\""),
+                refusal.upload_supported,
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("login_homes"),
+                matches!(refusal.agent.as_str(), "claude" | "codex"),
+                "{message}"
+            );
+        }
+    }
+
+    // THE-4639: a model key from an active bundle reaches the sandbox, so it
+    // lifts the refusal, but only for a harness that can use that key.
+    #[test]
+    fn active_bundle_key_lifts_the_vercel_refusal() {
+        use thegn_core::bundle::{Bind, set_active};
+        let state = IsolatedState::new();
+        let (wt, _root) = worktree_fixture(&state);
+        let cfg: Config = toml::from_str(concat!(
+            "[env.vc]\nplacement = \"provider\"\n[env.vc.provider]\nprovider = \"vercel\"\n\n",
+            "[bundle.literal.env]\nANTHROPIC_API_KEY = \"synthetic-key\"\n\n",
+            "[bundle.resolved.env]\nOPENAI_API_KEY = \"vault:model/key\"\n\n",
+            "[secrets.resolvers]\nvault = \"exit 3\"\n",
+        ))
+        .expect("config parses");
+        let db = Db::open().expect("db");
+        db.set_worktree_env(&wt, "vc").expect("bind env");
+        let refused = |harness: &str| {
+            credential_refusal_blocking(&cfg, &wt, harness)
+                .expect("check")
+                .is_some()
+        };
+        assert!(refused("claude"), "no key route: refused");
+        set_active(&db, Bind::Worktree, &wt, None, "literal").expect("bind bundle");
+        assert!(!refused("claude"));
+        assert!(!refused("pi"), "pi can use any provider key");
+        assert!(refused("codex"), "an Anthropic key does not log codex in");
+        set_active(&db, Bind::Worktree, &wt, None, "resolved").expect("bind bundle");
+        assert!(!refused("codex"), "a resolver-backed key counts unresolved");
+        assert!(refused("claude"));
     }
 
     #[test]
@@ -3273,8 +3462,7 @@ mod tests {
     }
 
     // THE-3396: the quota retry opened its new backend without the Sprites
-    // refusal. The check keys on the backend's harness, so a retry from pi to
-    // claude is refused while the initial pi launch is not.
+    // refusal. The check keys on the backend's harness.
     #[tokio::test]
     async fn agent_run_retry_gate_refuses_next_harness_and_skips_check_errors() {
         let state = IsolatedState::new();
@@ -3295,7 +3483,8 @@ mod tests {
         assert!(
             credential_refusal_blocking(&cfg, &wt, &initial)
                 .expect("check")
-                .is_none()
+                .is_some_and(|refusal| refusal.agent == "pi"),
+            "pi needs a login too"
         );
         let retry = run_harness(&cfg, "coder", Some("claude-main"));
         let initial_status = WaitStatus::Exited(Some(17));
@@ -3653,7 +3842,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_run_credentials_refusal_covers_roles_backed_by_claude_or_codex() {
+    fn agent_run_credentials_refusal_uses_the_role_harness() {
         let cfg: Config = toml::from_str(
             r#"
                 [[agents]]
@@ -3699,7 +3888,8 @@ mod tests {
                 &provider,
                 None
             )
-            .is_none()
+            .is_some_and(|refusal| refusal.agent == "pi"),
+            "without a backend the role's own command decides"
         );
         assert_eq!(run_harness(&cfg, "claude", None), "claude");
     }
