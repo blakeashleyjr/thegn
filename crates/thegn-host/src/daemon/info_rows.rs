@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn a_registered_worktree_reports_in_full_and_a_remote_caller_gets_the_subset() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().display().to_string();
         let db = Db::open().unwrap();
@@ -342,7 +342,7 @@ mod tests {
     /// of the gate's four slots per request.
     #[test]
     fn a_report_is_built_on_the_connection_that_resolved_its_target() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().display().to_string();
         let db = Db::open().unwrap();
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn an_unregistered_target_is_not_found_and_no_selector_is_refused_upstream() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let error = build_reply(
             &Config::default(),
             None,

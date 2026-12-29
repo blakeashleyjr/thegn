@@ -561,12 +561,8 @@ pub(crate) fn draw_month_grid(
     // takes the slot ahead of the chip: "which month am I looking at, and is
     // it real" beats "what is today's date", and it is much shorter.
     let candidate_chip = g.status.as_deref().unwrap_or(&g.today_chip);
-    let chip_width = layout::header_chip_width(
-        w,
-        title_w,
-        seg::cells(candidate_chip),
-        g.status.is_some(),
-    );
+    let chip_width =
+        layout::header_chip_width(w, title_w, seg::cells(candidate_chip), g.status.is_some());
     let today_chip = if chip_width == 0 { "" } else { candidate_chip };
     let today_w = chip_width;
     let chip_tone = if g.status.is_some() {

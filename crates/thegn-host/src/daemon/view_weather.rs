@@ -134,12 +134,7 @@ fn read_cache_for_config(
             .chars()
             .filter(|c| !c.is_control())
             .collect();
-        let legacy_key = format!(
-            "{}|{}|{}",
-            cfg.provider.as_str(),
-            location,
-            units.as_str()
-        );
+        let legacy_key = format!("{}|{}|{}", cfg.provider.as_str(), location, units.as_str());
         (legacy_key != key)
             .then(|| read_cache(db, &legacy_key))
             .flatten()
@@ -185,11 +180,11 @@ pub(crate) async fn build(svc: &Arc<DaemonService>) -> Built {
         let db = svc_for_cache.db.lock().unwrap_or_else(|p| p.into_inner());
         read_cache_for_config(&db, &cache_cfg, &cache_key, units)
     })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::debug!(target: "thegn::weather", %error, "weather cache task failed");
-            None
-        });
+    .await
+    .unwrap_or_else(|error| {
+        tracing::debug!(target: "thegn::weather", %error, "weather cache task failed");
+        None
+    });
     let offline = thegn_core::connectivity::current() == Connectivity::Offline;
     if should_fetch(
         &cfg,

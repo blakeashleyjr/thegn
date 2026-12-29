@@ -1,0 +1,13 @@
+{
+  "change": "strengthen-hibernation-generation-identity",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-442",
+      "project": "Host Lifecycle & Reliability"
+    }
+  ],
+  "summary": "Use 128-bit random immutable hibernation generations; remaining THE-442 storage and restore guarantees stay open.",
+  "delivered_at": "2026-11-28"
+}

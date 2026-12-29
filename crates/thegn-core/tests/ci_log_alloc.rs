@@ -95,7 +95,8 @@ fn failure_line_scan_does_not_allocate_per_line() {
 
     assert_eq!(hits, 3_000);
     assert_eq!(
-        allocations, 0,
+        allocations,
+        0,
         "line_is_failure allocated {allocations} times for {} lines",
         1_000 * lines.len()
     );

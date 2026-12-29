@@ -313,16 +313,14 @@ pub fn anthropic_to_openai_completion(
     now_unix: i64,
 ) -> Result<Value, serde_json::Error> {
     let msg: Value = serde_json::from_slice(raw)?;
-    Ok(anthropic_to_openai_completion_from_value(&msg, model, now_unix))
+    Ok(anthropic_to_openai_completion_from_value(
+        &msg, model, now_unix,
+    ))
 }
 
 /// Translates an already-parsed Anthropic `messages` response into an OpenAI
 /// chat completion. `now_unix` populates the `created` field.
-pub fn anthropic_to_openai_completion_from_value(
-    msg: &Value,
-    model: &str,
-    now_unix: i64,
-) -> Value {
+pub fn anthropic_to_openai_completion_from_value(msg: &Value, model: &str, now_unix: i64) -> Value {
     let mut texts = Vec::new();
     let mut calls = Vec::new();
     if let Some(content) = msg.get("content").and_then(Value::as_array) {

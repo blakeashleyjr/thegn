@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2525",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "expose-repo-map-ui"
+  ]
+}

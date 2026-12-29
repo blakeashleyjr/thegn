@@ -23,27 +23,27 @@ No Apple-silicon macOS host or Windows VM was available in this worktree
 environment. WS06 owns the Windows capture run. All product rows without a
 usable product capture remain candidates and must not be auto-selected.
 
-| Product row | Capture path | Product version | `verified_preset` | Decision |
-| --- | --- | --- | --- | --- |
-| Podman rootless | — | — | no | candidate only (no capture) |
-| Podman rootful | — | — | no | candidate only (no capture) |
-| podman machine libkrun | — | — | no | candidate only (no capture) |
-| podman machine applehv | — | — | no | candidate only (no capture) |
-| podman machine wsl | — | — | no | candidate only (no capture) |
-| podman machine hyperv | — | — | no | candidate only (no capture) |
-| podman machine qemu | — | — | no | candidate only (no capture) |
-| Docker Engine rootful | — | — | no | candidate only (no capture) |
-| rootless Docker | — | — | no | candidate only (no capture) |
-| Docker Desktop macOS | — | — | no | candidate only (no capture) |
-| Docker Desktop Linux | — | — | no | candidate only (no capture) |
-| Docker Desktop Windows | — | — | no | candidate only (no capture) |
-| Colima | — | — | no | candidate only (no capture) |
-| OrbStack | — | — | no | candidate only (no capture) |
-| Rancher Desktop moby | — | — | no | candidate only (no capture) |
-| Rancher Desktop containerd | — | — | no | candidate only (no capture) |
-| Lima docker template | — | — | no | candidate only (no capture) |
-| Finch | — | — | no | candidate only (no capture) |
-| nerdctl | — | — | no | candidate only (no capture); `Verification::Unverified` |
+| Product row                | Capture path | Product version | `verified_preset` | Decision                                                |
+| -------------------------- | ------------ | --------------- | ----------------- | ------------------------------------------------------- |
+| Podman rootless            | —            | —               | no                | candidate only (no capture)                             |
+| Podman rootful             | —            | —               | no                | candidate only (no capture)                             |
+| podman machine libkrun     | —            | —               | no                | candidate only (no capture)                             |
+| podman machine applehv     | —            | —               | no                | candidate only (no capture)                             |
+| podman machine wsl         | —            | —               | no                | candidate only (no capture)                             |
+| podman machine hyperv      | —            | —               | no                | candidate only (no capture)                             |
+| podman machine qemu        | —            | —               | no                | candidate only (no capture)                             |
+| Docker Engine rootful      | —            | —               | no                | candidate only (no capture)                             |
+| rootless Docker            | —            | —               | no                | candidate only (no capture)                             |
+| Docker Desktop macOS       | —            | —               | no                | candidate only (no capture)                             |
+| Docker Desktop Linux       | —            | —               | no                | candidate only (no capture)                             |
+| Docker Desktop Windows     | —            | —               | no                | candidate only (no capture)                             |
+| Colima                     | —            | —               | no                | candidate only (no capture)                             |
+| OrbStack                   | —            | —               | no                | candidate only (no capture)                             |
+| Rancher Desktop moby       | —            | —               | no                | candidate only (no capture)                             |
+| Rancher Desktop containerd | —            | —               | no                | candidate only (no capture)                             |
+| Lima docker template       | —            | —               | no                | candidate only (no capture)                             |
+| Finch                      | —            | —               | no                | candidate only (no capture)                             |
+| nerdctl                    | —            | —               | no                | candidate only (no capture); `Verification::Unverified` |
 
 The Linux CLI diagnostics above are retained as host observations, but do not
 qualify Docker Engine or Podman presets because no corresponding runtime could

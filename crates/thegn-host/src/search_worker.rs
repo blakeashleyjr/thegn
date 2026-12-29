@@ -114,9 +114,14 @@ where
     F: FnMut(String, String) -> bool,
     C: Fn() -> bool,
 {
-    walk_with_open(root, filter, max_file_bytes, on_file, cancelled, |path: &Path| {
-        std::fs::File::open(path)
-    })
+    walk_with_open(
+        root,
+        filter,
+        max_file_bytes,
+        on_file,
+        cancelled,
+        |path: &Path| std::fs::File::open(path),
+    )
 }
 
 fn walk_with_open<F, C, O>(
@@ -745,11 +750,7 @@ mod tests {
             remaining: MAX_FILE_BYTES + 1024,
             consumed: 0,
         };
-        assert!(
-            read_bounded(&mut reader, MAX_FILE_BYTES)
-                .unwrap()
-                .is_none()
-        );
+        assert!(read_bounded(&mut reader, MAX_FILE_BYTES).unwrap().is_none());
         assert_eq!(reader.consumed, MAX_FILE_BYTES + 1);
     }
 

@@ -1,0 +1,12 @@
+{
+  "change": "add-sqlite-attempt-recovery",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-2332",
+      "project": "Thegn hosted execution — pools and recovery"
+    }
+  ],
+  "summary": "SQLite persists attempt history and acknowledged artifact references; managed pool failover and independent data recovery remain open."
+}

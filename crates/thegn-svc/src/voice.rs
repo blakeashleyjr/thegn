@@ -647,9 +647,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let bad_dir = dir
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"tmp-\xff"));
+        let bad_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"tmp-\xff"));
         std::fs::create_dir(&bad_dir).unwrap();
         let cfg = VoiceConfig {
             kind: VoiceKind::Hex,

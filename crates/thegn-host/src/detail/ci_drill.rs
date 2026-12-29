@@ -1021,9 +1021,8 @@ mod tests {
             log_entries: entries,
             fresh_log_jobs: Vec::new(),
         };
-        let (applied, counts) = crate::proc_workload_alloc::measure(|| {
-            apply_ci_detail(&mut slot, payload)
-        });
+        let (applied, counts) =
+            crate::proc_workload_alloc::measure(|| apply_ci_detail(&mut slot, payload));
         assert!(applied);
         let overlay = slot.as_ref().expect("overlay remains");
         let DetailContent::Sections(detail) = &overlay.content else {

@@ -1392,10 +1392,9 @@ fn overlay_selected_row(app: &App) -> Option<usize> {
         Overlay::Pipeline(state) => Some(state.selected),
         Overlay::Shares(state) => Some(state.selected),
         Overlay::Calendar(state) => Some(calendar_slot(app, state)),
-        Overlay::SetupWizard(_)
-        | Overlay::Media(_)
-        | Overlay::Replay(_)
-        | Overlay::Gallery(_) => None,
+        Overlay::SetupWizard(_) | Overlay::Media(_) | Overlay::Replay(_) | Overlay::Gallery(_) => {
+            None
+        }
         Overlay::PullRequest(_) | Overlay::Queues(_) | Overlay::Usage(_) | Overlay::Monitor(_) => {
             None
         }

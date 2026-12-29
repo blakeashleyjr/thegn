@@ -137,8 +137,16 @@ cannot invoke actions, mint a WebSocket ticket or open a stream.
 
 ## Answering from the app (device policy)
 
-Create a phone pairing with `thegn pair phone --worktree /path/to/worktree
---approvals`. Repeat `--worktree` for each allowed worktree. You can also
+Start the server with `thegn serve --iroh-direct`, then create a phone pairing
+with `thegn pair phone --worktree /path/to/worktree --approvals`. It prints an
+invitation as a terminal QR code for the app to scan, or writes it to an
+owner-only file with `--out <file>`. The peer ID, addresses and relay URLs come
+from the running server. Give `--address` or `--relay-url` to list only those
+paths, and add `--endpoint-id` when no server is running here. The phone
+redeems the invitation over Iroh, so there is no pairing link to open. Then
+find its token with `thegn pair list` and run `thegn pair approve <id>`.
+
+Repeat `--worktree` for each allowed worktree. You can also
 repeat `--workspace /path/to/repository` to allow every worktree registered
 under that exact repository root, including worktrees registered later. A
 workspace does not match a sibling or nested repository root. At least one

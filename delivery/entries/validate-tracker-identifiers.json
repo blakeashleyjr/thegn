@@ -1,0 +1,13 @@
+{
+  "change": "validate-tracker-identifiers",
+  "lifecycle": "archived",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-322",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Admit bounded tracker identities before provider paths, options, caches, and control transport. Reviewed and verified with 107 distinct native tests and a 24-case redirect supplement; source/artifact mapping and limitations are in the maintenance08 audit.",
+  "archive_path": "openspec/changes/archive/2026-09-30-validate-tracker-identifiers/"
+}

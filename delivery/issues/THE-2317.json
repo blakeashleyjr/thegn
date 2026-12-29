@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2317",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "capture-local-input-roots"
+  ]
+}

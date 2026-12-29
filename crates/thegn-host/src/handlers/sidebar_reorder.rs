@@ -120,8 +120,10 @@ fn off_loop(job: impl FnOnce() + Send + 'static) {
         !std::mem::replace(&mut q.draining, true)
     };
     if start
-        && let Err(error) =
-            thegn_core::thread_name::try_spawn_named("thegn-sb-order", drain_persist_queue)
+        && let Err(error) = thegn_core::thread_name::try_spawn_named("thegn-sb-order", || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            drain_persist_queue();
+        })
     {
         // No dedicated thread: drain on the blocking pool instead. Still one
         // drainer, so the order guarantee holds.

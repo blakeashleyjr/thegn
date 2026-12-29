@@ -1,0 +1,12 @@
+{
+  "change": "bound-daemon-fallback-probes",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2785",
+      "project": "Host Lifecycle & Reliability"
+    }
+  ],
+  "summary": "Bounded nonblocking fallback socket probes remove an unbounded allocator-lock wait; native macOS first-launch race verification remains open."
+}

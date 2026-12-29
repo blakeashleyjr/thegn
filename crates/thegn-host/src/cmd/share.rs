@@ -842,8 +842,7 @@ fn listed_shares<'a>(
             ListedShare {
                 row,
                 owner_state: owner.as_str(),
-                recovery: ShareState::parse(&row.state)
-                    .map(|state| state.recovery(owner).as_str()),
+                recovery: ShareState::parse(&row.state).map(|state| state.recovery(owner).as_str()),
                 teardown_pending: row_teardown_pending(row, || pending(&row.worktree)),
             }
         })
@@ -1300,17 +1299,15 @@ mod tests {
             Ok(vec![8443])
         });
         let frp_only = vec![pending_row("frp", Some("https://frp.test:8443"), 3001)];
-        let listed = listed_shares(
-            &frp_only,
-            |_: &ShareRow| ShareOwnerState::Alive,
-            &pending,
-        );
+        let listed = listed_shares(&frp_only, |_: &ShareRow| ShareOwnerState::Alive, &pending);
         assert_eq!(listed.len(), frp_only.len());
         assert_eq!(reads.get(), 0);
 
         let mut first = pending_row("tailscale", Some("https://demo.ts.net:8443"), 3000);
         first.worktree = "/worktree/first".into();
-        let mut second = pending_row("tailscale", Some("https://demo.ts.net:9443"), 3001);
+        // The reader reports 8443 for every worktree, so both rows record it:
+        // an unrecorded pending port gets its own line.
+        let mut second = pending_row("tailscale", Some("https://demo.ts.net:8443"), 3001);
         second.worktree = "/worktree/second".into();
         let rows = vec![first, second];
         let lines = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);

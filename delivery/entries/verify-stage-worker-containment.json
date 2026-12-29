@@ -1,0 +1,12 @@
+{
+  "change": "verify-stage-worker-containment",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2457",
+      "project": "Spec & Tracker Reconciliation"
+    }
+  ],
+  "summary": "Continuously prove staged workers can commit without escaping configured containment."
+}

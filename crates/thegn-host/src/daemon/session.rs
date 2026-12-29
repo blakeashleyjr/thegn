@@ -2718,9 +2718,10 @@ mod tests {
         let pid = built.actor.pty.pid.expect("test shell pid");
         built.actor.meta.pid = Some(pid);
         built.actor.pty.process.set_before_signal_hook(move || {
-            // SAFETY: pid is the still-owned PTY child in this test.
-            let result = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            assert_eq!(result, 0, "kill shell at the suspend signal boundary");
+            assert!(
+                crate::platform::kill_test_child(pid),
+                "kill shell at the suspend signal boundary"
+            );
         });
         let h = built.harness;
         tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));

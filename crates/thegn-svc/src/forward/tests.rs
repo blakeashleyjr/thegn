@@ -153,10 +153,8 @@ fn probe_runtimes_marks_a_refused_worker_unknown_and_keeps_other_workers_joined(
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let first_started = std::sync::Arc::new(AtomicBool::new(false));
-    let first_started_lock = std::sync::Arc::new((
-        std::sync::Mutex::new(false),
-        std::sync::Condvar::new(),
-    ));
+    let first_started_lock =
+        std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let first_started_worker = std::sync::Arc::clone(&first_started_lock);
     let first_started_spawner = std::sync::Arc::clone(&first_started_lock);
     let first_started_probe = std::sync::Arc::clone(&first_started);

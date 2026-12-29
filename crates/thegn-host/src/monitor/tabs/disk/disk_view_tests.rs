@@ -922,7 +922,10 @@ fn disk_io_plot_rows_skip_non_physical_devices() {
             row_has_plot(7),
             "second physical device uses the second plot row"
         );
-        assert!(!row_has_plot(10), "no third physical device plot is present");
+        assert!(
+            !row_has_plot(10),
+            "no third physical device plot is present"
+        );
     });
 }
 
@@ -1122,10 +1125,9 @@ fn compact_io_history_keeps_both_series_inside_the_panel_border() {
         for row in [4, 5] {
             assert!(
                 (40..cols - 1).any(|col| {
-                    grid.get(col, row)
-                        .is_some_and(|cell| {
-                            cell.ch != blank && ('\u{2800}'..='\u{28ff}').contains(&cell.ch)
-                        })
+                    grid.get(col, row).is_some_and(|cell| {
+                        cell.ch != blank && ('\u{2800}'..='\u{28ff}').contains(&cell.ch)
+                    })
                 }),
                 "aggregate history row {row} should contain its series"
             );
