@@ -9,22 +9,30 @@
 //! endpoint) for its whole life and opens a stream on it per request. The
 //! request framing and the WebSocket wrapper are `native.rs`'s own.
 //!
-//! The connection is dialled lazily on first use and dialled again when the
-//! host closed it (the host expires a connection with no open stream) or when
-//! a request on it failed underneath, so a restarted host is reached on the
-//! next call. Address lookup is never enabled: the endpoint id and its direct
-//! addresses (and, when allowed, the relay URL) come from the caller, normally
-//! from a pairing invitation. Every request carries the bearer token: the host
+//! The connection is dialled lazily on first use and dialled again once it is
+//! closed (the host expires a connection with no open stream). Open terminals
+//! share it, so an exchange that times out or fails resets only its own stream;
+//! the connection is closed only when a liveness probe on it then goes
+//! unanswered, so a restarted host is still reached soon after.
+//!
+//! Address lookup is never enabled: the endpoint id and its direct addresses
+//! (and, when allowed, the relay URL) come from the caller, normally from a
+//! pairing invitation. Every request carries the bearer token: the host
 //! never treats an Iroh peer as implicit admin.
 //!
 //! Requires a tokio runtime with the `net` and `time` drivers to be current
 //! when the futures are polled.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use iroh::TransportAddr;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::check_bearer_token;
 use super::native::{
@@ -40,6 +48,10 @@ pub const IROH_CONTROL_ALPN: &[u8] = b"thegn/control/v1";
 /// The `Host` header (and WebSocket URL authority) sent over Iroh. The peer is
 /// named by its endpoint id, not a host name, so this is a fixed label.
 const IROH_HOST: &str = "thegn-iroh";
+
+/// How long the host may take to answer a liveness probe before the shared
+/// connection, and every terminal on it, is given up.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether the transport may reach the host through a relay server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,6 +74,7 @@ pub struct IrohTransport {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_response: usize,
+    probe_timeout: Duration,
     session: tokio::sync::Mutex<Session>,
 }
 
@@ -70,6 +83,115 @@ pub struct IrohTransport {
 struct Session {
     endpoint: Option<iroh::Endpoint>,
     connection: Option<Connection>,
+}
+
+/// One bidirectional stream as a byte stream. While `reset_on_drop` is set,
+/// dropping it (an expired deadline drops the exchange that owns it) resets the
+/// stream in both directions, so the host stops working on it. The connection
+/// and its other streams are not touched.
+struct StreamIo {
+    send: SendStream,
+    recv: RecvStream,
+    reset_on_drop: Arc<AtomicBool>,
+}
+
+impl Drop for StreamIo {
+    fn drop(&mut self) {
+        if self.reset_on_drop.load(Ordering::Acquire) {
+            // The only error is a stream that is already closed: nothing to reset.
+            self.send.reset(0u32.into()).unwrap_or_default();
+            self.recv.stop(0u32.into()).unwrap_or_default();
+        }
+    }
+}
+
+impl AsyncRead for StreamIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf)
+    }
+}
+
+impl AsyncWrite for StreamIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+/// A stream opened by [`IrohTransport`], and the connection it is on.
+struct OpenedStream {
+    io: BoxIo,
+    connection: Connection,
+    /// Set until the stream outlives its exchange (an upgraded WebSocket).
+    reset_on_drop: Arc<AtomicBool>,
+}
+
+impl OpenedStream {
+    fn new(
+        (send, recv): (SendStream, RecvStream),
+        connection: Connection,
+        priority: i32,
+    ) -> Result<Self, ClientError> {
+        send.set_priority(priority).map_err(|_| {
+            ClientError::Connect("set Iroh stream priority on a closed stream".into())
+        })?;
+        let reset_on_drop = Arc::new(AtomicBool::new(true));
+        Ok(Self {
+            io: Box::new(StreamIo {
+                send,
+                recv,
+                reset_on_drop: reset_on_drop.clone(),
+            }),
+            connection,
+            reset_on_drop,
+        })
+    }
+}
+
+/// Whether the host still answers on `connection`: a small request on a stream
+/// of its own gets any outcome (even a refusal) within `timeout`. A probe that
+/// cannot get a stream says nothing about the host (every stream the host
+/// allows may be a healthy terminal), so it does not count as a failure.
+async fn answers(connection: &Connection, token: &str, timeout: Duration) -> bool {
+    let Ok(opened) = tokio::time::timeout(timeout, connection.open_bi()).await else {
+        return true;
+    };
+    let Ok(stream) = opened
+        .map_err(|e| ClientError::Connect(e.to_string()))
+        .and_then(|streams| OpenedStream::new(streams, connection.clone(), 10))
+    else {
+        return false;
+    };
+    let probe = HttpRequest {
+        method: "GET",
+        path: "/health".into(),
+        body: None,
+        timeout: None,
+        idempotency_key: None,
+    };
+    let exchange = exchange_over(
+        stream.io,
+        &probe,
+        IROH_HOST,
+        Some(token),
+        DEFAULT_MAX_RESPONSE,
+    );
+    tokio::time::timeout(timeout, exchange).await.is_ok() && connection.close_reason().is_none()
 }
 
 impl std::fmt::Debug for IrohTransport {
@@ -108,6 +230,7 @@ impl IrohTransport {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
+            probe_timeout: PROBE_TIMEOUT,
             session: tokio::sync::Mutex::new(Session::default()),
         })
     }
@@ -171,6 +294,24 @@ impl IrohTransport {
         Ok(connection)
     }
 
+    /// An exchange on `connection` timed out or failed. Its stream is already
+    /// reset; check in the background (the caller's deadline has passed) whether
+    /// the host still answers, and close the connection only when it does not.
+    /// The next call dials afresh once the connection is closed.
+    fn check_liveness(&self, connection: &Connection) {
+        if connection.close_reason().is_some() {
+            return;
+        }
+        let connection = connection.clone();
+        let token = self.token.clone();
+        let timeout = self.probe_timeout;
+        tokio::spawn(async move {
+            if !answers(&connection, &token, timeout).await {
+                connection.close(0u32.into(), b"liveness probe failed");
+            }
+        });
+    }
+
     /// Close `failed` and drop it from the cache if it is still the cached
     /// connection. A later call then dials afresh without waiting on a dial.
     fn forget(&self, failed: &Connection) {
@@ -194,30 +335,21 @@ impl IrohTransport {
         &self,
         priority: i32,
         used_connection: &mut Option<Connection>,
-    ) -> Result<(BoxIo, Connection), ClientError> {
+    ) -> Result<OpenedStream, ClientError> {
         let open = async {
             let connection = self.connection().await?;
             *used_connection = Some(connection.clone());
             match connection.open_bi().await {
-                Ok((send, recv)) => {
-                    send.set_priority(priority).map_err(|_| {
-                        ClientError::Connect("set Iroh stream priority on a closed stream".into())
-                    })?;
-                    return Ok((Box::new(tokio::io::join(recv, send)) as BoxIo, connection));
-                }
+                Ok(streams) => return OpenedStream::new(streams, connection, priority),
                 Err(_) => self.forget(&connection),
             }
             let connection = self.connection().await?;
             *used_connection = Some(connection.clone());
-            let (send, recv) = connection
+            let streams = connection
                 .open_bi()
                 .await
                 .map_err(|e| ClientError::Connect(format!("open Iroh control stream: {e}")))?;
-            send.set_priority(priority)
-                .map_err(|_| {
-                    ClientError::Connect("set Iroh stream priority on a closed stream".into())
-                })?;
-            Ok((Box::new(tokio::io::join(recv, send)) as BoxIo, connection))
+            OpenedStream::new(streams, connection, priority)
         };
         tokio::time::timeout(self.connect_timeout, open)
             .await
@@ -231,10 +363,17 @@ impl IrohTransport {
         req: HttpRequest,
         used_connection: &mut Option<Connection>,
     ) -> Result<HttpResponse, ClientError> {
-        let (io, connection) = self.open_stream(10, used_connection).await?;
-        let result = exchange_over(io, &req, IROH_HOST, Some(&self.token), self.max_response).await;
+        let stream = self.open_stream(10, used_connection).await?;
+        let result = exchange_over(
+            stream.io,
+            &req,
+            IROH_HOST,
+            Some(&self.token),
+            self.max_response,
+        )
+        .await;
         if matches!(result, Err(ClientError::Transport(_))) {
-            self.forget(&connection);
+            self.check_liveness(&stream.connection);
         }
         result
     }
@@ -244,10 +383,13 @@ impl IrohTransport {
         let priority = websocket_priority(&path);
         let mut used_connection = None;
         let handshake = async {
-            let (io, connection) = self.open_stream(priority, &mut used_connection).await?;
-            let result = ws_handshake(req, io).await;
-            if matches!(result, Err(ClientError::Connect(_))) {
-                self.forget(&connection);
+            let stream = self.open_stream(priority, &mut used_connection).await?;
+            let result = ws_handshake(req, stream.io).await;
+            match &result {
+                // An open WebSocket ends with its own close handshake.
+                Ok(_) => stream.reset_on_drop.store(false, Ordering::Release),
+                Err(ClientError::Connect(_)) => self.check_liveness(&stream.connection),
+                Err(_) => {}
             }
             result
         };
@@ -255,7 +397,7 @@ impl IrohTransport {
             Ok(result) => result?,
             Err(_) => {
                 if let Some(connection) = used_connection.as_ref() {
-                    self.forget(connection);
+                    self.check_liveness(connection);
                 }
                 return Err(ClientError::Connect(format!(
                     "timed out after {:?}",
@@ -279,7 +421,7 @@ impl Transport for IrohTransport {
                 Ok(result) => result,
                 Err(_) => {
                     if let Some(connection) = used_connection.as_ref() {
-                        self.forget(connection);
+                        self.check_liveness(connection);
                     }
                     Err(ClientError::RequestTimeout { timeout })
                 }
@@ -534,6 +676,35 @@ mod tests {
         }
     }
 
+    /// The request head on a host-side stream, or `None` if it ended first.
+    async fn read_head(recv: &mut RecvStream) -> Option<String> {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match recv.read(&mut buf).await {
+                Ok(Some(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
+                _ => return None,
+            }
+        }
+        Some(String::from_utf8_lossy(&head).into_owned())
+    }
+
+    /// The `101` answer to the WebSocket upgrade request `head`.
+    fn upgrade_response(head: &str) -> String {
+        let key = head
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Sec-WebSocket-Key: ")
+                    .or_else(|| line.strip_prefix("sec-websocket-key: "))
+            })
+            .unwrap_or("")
+            .trim();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+    }
+
     fn get() -> HttpRequest {
         HttpRequest {
             method: "GET",
@@ -623,8 +794,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_websocket_upgrade_redials_before_the_next_upgrade() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    async fn an_unanswered_liveness_probe_redials_after_a_timed_out_upgrade() {
+        use tokio::io::AsyncWriteExt as _;
 
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).unwrap();
@@ -642,33 +813,15 @@ mod tests {
                     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                         let count = count.clone();
                         tokio::spawn(async move {
-                            let mut head = Vec::new();
-                            let mut buf = [0u8; 1024];
-                            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                                match recv.read(&mut buf).await {
-                                    Ok(Some(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
-                                    _ => return,
-                                }
-                            }
-                            if count.load(std::sync::atomic::Ordering::SeqCst) == 1 {
-                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            let Some(head) = read_head(&mut recv).await else {
                                 return;
+                            };
+                            if count.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                                // The first connection never answers anything,
+                                // the liveness probe included.
+                                std::future::pending::<()>().await;
                             }
-                            let text = String::from_utf8_lossy(&head);
-                            let key = text
-                                .lines()
-                                .find_map(|line| {
-                                    line.strip_prefix("Sec-WebSocket-Key: ")
-                                        .or_else(|| line.strip_prefix("sec-websocket-key: "))
-                                })
-                                .unwrap_or("")
-                                .trim();
-                            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                                key.as_bytes(),
-                            );
-                            let response = format!(
-                                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                            );
+                            let response = upgrade_response(&head);
                             send.write_all(response.as_bytes()).await.unwrap();
                             send.shutdown().await.unwrap();
                         });
@@ -678,13 +831,118 @@ mod tests {
         });
         let addr = thegn_svc::control::iroh::direct_address(&endpoint).unwrap();
         let mut t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
-        t.connect_timeout = Duration::from_millis(150);
+        t.connect_timeout = Duration::from_millis(500);
+        t.probe_timeout = Duration::from_millis(200);
         assert!(matches!(
             t.websocket("/v1/views".into()).await,
             Err(ClientError::Connect(message)) if message.contains("timed out")
         ));
+        let dead = t.session.lock().await.connection.clone().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dead.closed())
+            .await
+            .expect("an unanswered probe closes the connection");
         assert!(t.websocket("/v1/views".into()).await.is_ok());
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        task.abort();
+        endpoint.close().await;
+    }
+
+    /// A stalled request and a stalled WebSocket upgrade each reset only their
+    /// own stream: the attach stream opened before them still delivers output,
+    /// on the one connection the host ever accepted.
+    #[tokio::test]
+    async fn a_timed_out_exchange_keeps_the_attach_stream_on_the_same_connection() {
+        use crate::transport::WsIncoming;
+        use tokio::io::AsyncWriteExt as _;
+
+        let wait = Duration::from_secs(5);
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let endpoint = thegn_svc::control::iroh::bind_direct(secret).await.unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // One permit lets the attach stream send one more frame.
+        let output = Arc::new(tokio::sync::Semaphore::new(0));
+        // Whether each stalled stream ended in a reset (not a clean finish).
+        let (reset_tx, mut resets) = tokio::sync::mpsc::unbounded_channel();
+        let (ep, accepted_count, attach_output) =
+            (endpoint.clone(), accepted.clone(), output.clone());
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                accepted_count.fetch_add(1, Ordering::SeqCst);
+                let (output, reset_tx) = (attach_output.clone(), reset_tx.clone());
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        let (output, reset_tx) = (output.clone(), reset_tx.clone());
+                        tokio::spawn(async move {
+                            let Some(head) = read_head(&mut recv).await else {
+                                return;
+                            };
+                            if head.starts_with("GET /v1/attach/stalled ")
+                                || head.starts_with("GET /v1/stalled ")
+                            {
+                                let mut buf = [0u8; 16];
+                                let ended = recv.read(&mut buf).await;
+                                reset_tx.send(ended.is_err()).unwrap();
+                            } else if head.starts_with("GET /v1/attach/") {
+                                let upgrade = upgrade_response(&head);
+                                send.write_all(upgrade.as_bytes()).await.unwrap();
+                                loop {
+                                    output.acquire().await.unwrap().forget();
+                                    // One unmasked text frame.
+                                    if send.write_all(b"\x81\x06output").await.is_err() {
+                                        return;
+                                    }
+                                }
+                            } else {
+                                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                send.write_all(reply).await.unwrap();
+                                send.shutdown().await.unwrap();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        let addr = thegn_svc::control::iroh::direct_address(&endpoint).unwrap();
+        let mut t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        let mut attach = t.websocket("/v1/attach/pane-1".into()).await.unwrap();
+        let connection = t.session.lock().await.connection.clone().unwrap();
+
+        let mut stalled = get();
+        stalled.path = "/v1/stalled".into();
+        stalled.timeout = Some(Duration::from_millis(500));
+        assert!(matches!(
+            t.request(stalled).await,
+            Err(ClientError::RequestTimeout { .. })
+        ));
+        t.connect_timeout = Duration::from_millis(500);
+        assert!(matches!(
+            t.websocket("/v1/attach/stalled".into()).await,
+            Err(ClientError::Connect(message)) if message.contains("timed out")
+        ));
+        for _ in 0..2 {
+            let reset = tokio::time::timeout(wait, resets.recv()).await.unwrap();
+            assert_eq!(reset, Some(true), "a timed-out exchange resets its stream");
+        }
+        assert!(
+            answers(&connection, "tgc1_secret", wait).await,
+            "the probe finds the host alive"
+        );
+
+        output.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(wait, attach.recv()).await.unwrap(),
+            WsIncoming::Text("output".into())
+        );
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert!(connection.close_reason().is_none());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        drop(attach);
+        drop(t);
         task.abort();
         endpoint.close().await;
     }
