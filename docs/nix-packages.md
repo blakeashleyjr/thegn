@@ -164,14 +164,16 @@ tracked agents can be recovered:
    server records each lost worker as exited, with the note
    `daemon restarted; worker lost`. About a minute later it closes finished rows
    and parks interrupted ones in `waiting_human`.
-2. Read the row's note. For a worker whose harness accepts a session id at
-   launch (today a headless `claude` run), the note ends in a
+2. Run `thegn dispatch status <row>` to read the row's notes in full; the list
+   shortens them. For a worker whose harness accepts a session id at launch
+   (today a headless `claude` run), the newest note ends in a
    `thegn session open … --resume <id>` command. If the note names an env, check
    that the worktree still uses it, because the conversation lives there.
 3. Run that command on the server. It continues the same conversation, with the
-   sandbox and credentials of a normal launch. The resumed session is not tied
-   to the old row, so close that row yourself when the work is done
-   (`thegn dispatch set-status`).
+   sandbox and credentials of a normal launch. The row does not record
+   per-launch grants, so add `--permissions` again if the original launch
+   narrowed them. The resumed session is not tied to the old row, so close that
+   row yourself when the work is done (`thegn dispatch set-status`).
 4. A row without a command has no recorded conversation. Check the worktree for
    uncommitted work, then dispatch it again. A pipeline row can use
    `thegn session open --resume-work <row>`.

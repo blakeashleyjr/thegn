@@ -220,6 +220,27 @@ fn reap_pass_with_stale_ms(
     );
 }
 
+/// The note for a row this daemon parks because of `why`. A park note replaces
+/// the row's restart note, so it carries the run's resume command too
+/// (THE-4640). Other code matches on the `reaped (daemon): ` prefix.
+fn park_note(
+    db: &thegn_core::db::Db,
+    run: &thegn_core::issue::DispatchRunRef,
+    why: &str,
+) -> String {
+    let resume = db.dispatch_resume_command(run).unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "thegn::pipeline", row = run.id, %error,
+            "resume command unavailable for the park note"
+        );
+        None
+    });
+    thegn_core::db_dispatch_epoch::note_with_resume(
+        &format!("reaped (daemon): {why}"),
+        resume.as_deref(),
+    )
+}
+
 /// THE-739: surface a `spawning` row abandoned by a daemon crash to a
 /// supervisor. `waiting_human` does not release its capacity slot. An
 /// in-process guard protects a slow relaunch in this daemon; after a crash the
@@ -262,12 +283,17 @@ fn reap_stale_spawning(
             Ok(db) => db,
             Err(_) => return,
         };
+        let note = park_note(
+            &db,
+            run,
+            "relaunch abandoned in spawning (no live session); parked for a supervisor",
+        );
         if matches!(
             db.compare_and_set_dispatch_status_run(
                 run,
                 AgentDispatchStatus::Spawning,
                 AgentDispatchStatus::WaitingHuman,
-                Some("reaped (daemon): relaunch abandoned in spawning (no live session); parked for a supervisor"),
+                Some(&note),
             ),
             Ok(true)
         ) {
@@ -377,19 +403,7 @@ fn reap_running(
             ReapVerdict::MarkFailed { why } => {
                 // Park, do not fail. Status and reason are one atomic,
                 // compare-and-set transition: a concurrent human decision wins.
-                // The park note replaces the restart note, so it carries the
-                // resume command too (THE-4640).
-                let resume = db.dispatch_resume_command(run).unwrap_or_else(|error| {
-                    tracing::warn!(
-                        target: "thegn::pipeline", row = r.id, %error,
-                        "resume command unavailable for the park note"
-                    );
-                    None
-                });
-                let note = thegn_core::db_dispatch_epoch::note_with_resume(
-                    &format!("reaped (daemon): {why}"),
-                    resume.as_deref(),
-                );
+                let note = park_note(&db, run, why);
                 if matches!(
                     db.compare_and_set_dispatch_status_run(
                         run,
@@ -1033,6 +1047,9 @@ mod tests {
         let id = row(&db, &wt, "a.md");
         db.update_dispatch_status(id, AgentDispatchStatus::Spawning)
             .unwrap();
+        // The dead daemon bound the session, but the CLI never published it.
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert!(db.set_dispatch_native_session(&run, "native-1").unwrap());
         let shared = Arc::new(Mutex::new(db));
         // "Now" is past the stale window of the row's status stamp.
         let later = thegn_core::util::now_ms() + 700_000;
@@ -1060,6 +1077,17 @@ mod tests {
             &|| Some(Vec::new()),
         );
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::WaitingHuman);
+        let parked = shared.lock().unwrap().get_dispatch(id).unwrap().unwrap();
+        let note = parked.note.unwrap();
+        assert!(
+            note.starts_with("reaped (daemon): relaunch abandoned in spawning "),
+            "{note}"
+        );
+        assert!(
+            note.contains("thegn session open --agent worker --stage code --worktree "),
+            "{note}"
+        );
+        assert!(note.contains(" --resume native-1 "), "{note}");
     }
 
     #[test]

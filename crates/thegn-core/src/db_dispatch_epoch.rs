@@ -59,8 +59,9 @@ impl Db {
     /// How to resume exactly the conversation of the run `run` identifies, as
     /// note text ending in a command, or `None` when its native session id was
     /// never recorded or the row moved to another run (THE-4640). The command
-    /// goes through `session open`, so the resumed worker gets the same
-    /// sandbox and credentials the launch did.
+    /// goes through `session open`, so the resumed worker gets the sandbox and
+    /// credentials of a normal launch: those of the worktree's current env and
+    /// the agent's current config, which may have changed since the lost run.
     pub fn dispatch_resume_command(&self, run: &DispatchRunRef) -> Result<Option<String>> {
         Self::resume_command_on(self.conn(), run)
     }

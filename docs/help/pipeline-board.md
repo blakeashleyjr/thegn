@@ -239,7 +239,8 @@ closes each one, parks it or leaves it for your decision, based on its
 committed handoff and report. For a headless `claude` worker the note also ends
 in a `thegn session open … --resume <id>` command that continues the same
 conversation, and names the env it ran in; the resumed session is not tied to
-the old row. Rows launched before upgrading to a version that
+the old row. `thegn dispatch list` shortens notes, so read the command with
+`thegn dispatch status <row>`. Rows launched before upgrading to a version that
 records the hosting daemon stay open for you to reconcile. A live daemon keeps
 its workers protected while its process is alive, even if its heartbeat is
 stale.

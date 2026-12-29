@@ -41,9 +41,9 @@
 //!
 //! - **Exact resume**: the row's CURRENT-generation `native_session_id`
 //!   (v72, recorded at launch by a CAS on row + session + `run_gen`, cleared
-//!   when another session is published) names the harness conversation that belonged to this
-//!   run. If the harness can resume by id, the retry resumes exactly it.
-//!   Today only claude can be told its id at launch (`--session-id`).
+//!   when another session is published) names the harness conversation that
+//!   belonged to this run. If the harness can resume by id, the retry resumes
+//!   exactly it. Today only claude can be told its id at launch (`--session-id`).
 //! - **Cold restart**: no recorded id (other harnesses, pre-v72 rows, a
 //!   replaced run, a refused id shape): the stage prompt is re-rendered plus a
 //!   fixed recovery note.
