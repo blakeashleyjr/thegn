@@ -2033,6 +2033,89 @@ impl Db {
         )? != 0)
     }
 
+    /// Reserve a `running` row for a replacement launch (a quota retry),
+    /// fenced on the exact run the caller observed. In one transaction the row
+    /// moves to `spawning`, forgets the dead run's session and exit evidence
+    /// and takes the next `run_gen`, so it reads like any reserved row whose
+    /// session is not yet published: waits and result lookups find no session
+    /// to follow, and an exit that races the publication is held back rather
+    /// than attributed to the dead run. Returns the reservation's own run
+    /// reference (empty session, the new generation) — the only fence
+    /// [`Self::publish_dispatch_reserved_run`] accepts. `None` when the row
+    /// moved (another run, a newer verdict, a cloud worker).
+    pub fn reserve_dispatch_run_for_retry(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        note: &str,
+    ) -> Result<Option<crate::issue::DispatchRunRef>> {
+        let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE agent_dispatches SET status=?1, session_id=NULL, run_gen=run_gen+1, \
+             exit_code=NULL, exited_at_ms=NULL, native_session_id=NULL, report_head_oid=NULL \
+             WHERE id=?2 AND status=?3 AND COALESCE(session_id,'')=?4 AND run_gen=?5 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
+            rusqlite::params![
+                AgentDispatchStatus::Spawning.as_str(),
+                run.id,
+                AgentDispatchStatus::Running.as_str(),
+                run.session_id,
+                run.run_gen
+            ],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+            rusqlite::params![run.id, util::now_ms(), note],
+        )?;
+        tx.commit()?;
+        Ok(Some(crate::issue::DispatchRunRef {
+            id: run.id,
+            issue_id: run.issue_id.clone(),
+            session_id: String::new(),
+            run_gen: run.run_gen + 1,
+        }))
+    }
+
+    /// Publish a launched replacement on the reservation
+    /// [`Self::reserve_dispatch_run_for_retry`] returned: `spawning` →
+    /// `running` with the new session id and the next `run_gen`, only while
+    /// the row still carries that reservation's generation and no session.
+    /// Every other column — notably `artifact_path` — is left as it was. A row
+    /// that was parked, republished or reserved again by someone else in the
+    /// meantime matches nothing (`None`); on success the exact published run
+    /// reference comes back, so the caller never re-reads a row another writer
+    /// may have moved.
+    pub fn publish_dispatch_reserved_run(
+        &self,
+        reserved: &crate::issue::DispatchRunRef,
+        session_id: &str,
+    ) -> Result<Option<crate::issue::DispatchRunRef>> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches SET status=?1, session_id=?2, run_gen=run_gen+1, \
+             exit_code=NULL, exited_at_ms=NULL, native_session_id=NULL, report_head_oid=NULL \
+             WHERE id=?3 AND status=?4 AND COALESCE(session_id,'')='' AND run_gen=?5 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
+            rusqlite::params![
+                AgentDispatchStatus::Running.as_str(),
+                session_id,
+                reserved.id,
+                AgentDispatchStatus::Spawning.as_str(),
+                reserved.run_gen
+            ],
+        )?;
+        Ok((changed != 0).then(|| crate::issue::DispatchRunRef {
+            id: reserved.id,
+            issue_id: reserved.issue_id.clone(),
+            session_id: session_id.to_string(),
+            run_gen: reserved.run_gen + 1,
+        }))
+    }
+
     /// Count one transport failure for this exact dispatch run generation.
     /// A duplicate observation, settled row, or moved run returns `None`
     /// without spending another attempt.

@@ -19,6 +19,8 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Fixed
 
+- `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
+
 - `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
 - The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
 - A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.

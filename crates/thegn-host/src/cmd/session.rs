@@ -1540,70 +1540,7 @@ pub(crate) async fn open_plain(
     client: &ControlClient,
     open: PlainOpen<'_>,
 ) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
-    use thegn_svc::control::{AgentLaunch, OpenSpec};
-    let PlainOpen {
-        agent,
-        backend,
-        stage,
-        worktree,
-        prompt: launch_prompt,
-        headless,
-        bind,
-        adopt,
-        track,
-        supersede,
-        permissions,
-        widen_permissions,
-    } = open;
-    let agent = resolve_open_agent(cfg, agent, stage.as_deref())?;
-    // Resolve the worktree to an absolute path (the agent launches
-    // here; the daemon resolves the sandbox/env from it).
-    let wt = crate::cmd::resolve_worktree(worktree)
-        .to_string_lossy()
-        .into_owned();
-    // The launch prompt is final here (a --brief-file brief is already
-    // read and rendered), so the private-/tmp warning sees what the
-    // agent will see (THE-1979).
-    crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
-    let mut spec = OpenSpec {
-        automation_origin: None,
-        secret_env_file_path: None,
-        program: None,
-        parent_session: None,
-        argv: Vec::new(),
-        cwd: None,
-        env: Vec::new(),
-        rows: 24,
-        cols: 80,
-        worktree: Some(wt.clone()),
-        agent: Some(AgentLaunch {
-            agent: agent.clone(),
-            backend,
-            prompt: launch_prompt,
-            // A plain `--headless` forces headless; absent leaves the
-            // default (headless exactly when a prompt was given).
-            headless: headless.then_some(true),
-            bind_worktree: bind,
-            // No `--resume` on this CLI path: launch cold.
-            resume: None,
-            // A fresh launch never continues a dead session.
-            continue_last: false,
-            // `--stage` without `--issue` layers the stage's
-            // model/env/permissions over the agent; None on a
-            // plain open.
-            stage,
-            permissions,
-            widen_permissions,
-            fork: false,
-            native_session_id: None,
-        }),
-        // Default false: a fan-out that spawns eight agents should not
-        // yank eight panes into the user's session unasked. `--adopt`
-        // is the opt-in the pipeline skill always passes.
-        adopt,
-        already_capped: false,
-        pane_request_id: None,
-    };
+    let (mut spec, wt, agent, track, supersede) = plain_open_spec(cfg, open)?;
     // Claim the issue before spawning. The database transaction makes a
     // concurrent same-issue launch observe this reservation and refuse. Keep
     // this connection through the open, publication and any compensation so a
@@ -1659,6 +1596,99 @@ pub(crate) async fn open_plain(
     // the durable dispatch row prevents a retry from opening duplicate work.
     confirm_opened(client, &info.id).await?;
     Ok((info, tracked.map(|(_, row_id)| row_id)))
+}
+
+/// Open a plain session with no dispatch tracking and return the daemon's
+/// identity for it *before* the roster confirmation ([`confirm_opened`]), so a
+/// caller that publishes the identity itself (`agent run`'s quota retry) can do
+/// so as soon as the daemon has it, and still owns the session if the
+/// confirmation then fails. `open.track` is ignored.
+pub(crate) async fn open_plain_unconfirmed(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (spec, ..) = plain_open_spec(cfg, open)?;
+    client.open(&spec).await
+}
+
+/// The daemon `OpenSpec` of a plain open, plus the resolved worktree path, the
+/// resolved agent and the `track` issue the caller may reserve.
+fn plain_open_spec<'a>(
+    cfg: &Config,
+    open: PlainOpen<'a>,
+) -> Result<(
+    thegn_svc::control::OpenSpec,
+    String,
+    String,
+    Option<&'a str>,
+    bool,
+)> {
+    use thegn_svc::control::{AgentLaunch, OpenSpec};
+    let PlainOpen {
+        agent,
+        backend,
+        stage,
+        worktree,
+        prompt: launch_prompt,
+        headless,
+        bind,
+        adopt,
+        track,
+        supersede,
+        permissions,
+        widen_permissions,
+    } = open;
+    let agent = resolve_open_agent(cfg, agent, stage.as_deref())?;
+    // Resolve the worktree to an absolute path (the agent launches
+    // here; the daemon resolves the sandbox/env from it).
+    let wt = crate::cmd::resolve_worktree(worktree)
+        .to_string_lossy()
+        .into_owned();
+    // The launch prompt is final here (a --brief-file brief is already
+    // read and rendered), so the private-/tmp warning sees what the
+    // agent will see (THE-1979).
+    crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
+    let spec = OpenSpec {
+        automation_origin: None,
+        secret_env_file_path: None,
+        program: None,
+        parent_session: None,
+        argv: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+        rows: 24,
+        cols: 80,
+        worktree: Some(wt.clone()),
+        agent: Some(AgentLaunch {
+            agent: agent.clone(),
+            backend,
+            prompt: launch_prompt,
+            // A plain `--headless` forces headless; absent leaves the
+            // default (headless exactly when a prompt was given).
+            headless: headless.then_some(true),
+            bind_worktree: bind,
+            // No `--resume` on this CLI path: launch cold.
+            resume: None,
+            // A fresh launch never continues a dead session.
+            continue_last: false,
+            // `--stage` without `--issue` layers the stage's
+            // model/env/permissions over the agent; None on a
+            // plain open.
+            stage,
+            permissions,
+            widen_permissions,
+            fork: false,
+            native_session_id: None,
+        }),
+        // Default false: a fan-out that spawns eight agents should not
+        // yank eight panes into the user's session unasked. `--adopt`
+        // is the opt-in the pipeline skill always passes.
+        adopt,
+        already_capped: false,
+        pane_request_id: None,
+    };
+    Ok((spec, wt, agent, track, supersede))
 }
 
 /// The `session open` refusals that are answerable before `connect` — both are
@@ -3431,7 +3461,7 @@ impl std::fmt::Display for SessionRequestError {
 impl std::error::Error for SessionRequestError {}
 
 /// Refuse an id the daemon does not list (live or tombstone).
-async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
+pub(crate) async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
     if client.sessions().await?.iter().any(|info| info.id == id) {
         return Ok(());
     }
