@@ -535,14 +535,12 @@ pub(crate) fn validate_with_paths(
     for (key, overlay) in table {
         // Group by the spelling the selector compares (captured HOME), so a
         // `~` binding and its expanded spelling are reported as one path.
-        let path = overlay
-            .repo_path_normalized
-            .clone()
-            .or_else(|| {
-                overlay.repo_path.as_deref().and_then(|raw| {
-                    normalize_path(Path::new(&paths.expand_tilde(raw.trim())))
-                })
-            });
+        let path = overlay.repo_path_normalized.clone().or_else(|| {
+            overlay
+                .repo_path
+                .as_deref()
+                .and_then(|raw| normalize_path(Path::new(&paths.expand_tilde(raw.trim()))))
+        });
         if let Some(path) = path {
             path_groups.entry(path).or_default().push(key);
         }
@@ -829,9 +827,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn invalid_utf8_checkout_identity_carries_symlink_bound_credentials() {
+        use crate::store::WorkspaceStore;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::symlink;
-        use crate::store::WorkspaceStore;
 
         let dir = tempfile::tempdir().unwrap();
         let repos = dir.path().join("repos");
@@ -859,7 +857,10 @@ mod tests {
             .refusal()
             .cloned()
             .expect("lossy registry path must be refused");
-        assert!(matches!(refusal, OverlayRefusal::LossyRepositoryPath { .. }));
+        assert!(matches!(
+            refusal,
+            OverlayRefusal::LossyRepositoryPath { .. }
+        ));
         assert!(refusal_carries_credentials(&cfg.workspace, &refusal));
     }
 

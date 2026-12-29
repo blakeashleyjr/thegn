@@ -101,8 +101,8 @@ pub struct ControlState {
     pub device_token_max_secs: u64,
 }
 
-/// Per-listener state shared by clones of one control listener: the event
-/// stream lifecycle counters (test-visible) and the listener's [`HostPolicy`].
+/// Per-listener state: the event stream lifecycle counters (test-visible) and
+/// pairing admission, shared by every clone, and the listener's [`HostPolicy`].
 ///
 /// The Host policy rides here rather than as a `ControlState` field because
 /// `ControlState` is built by struct literal in several external test rigs, so
@@ -110,20 +110,22 @@ pub struct ControlState {
 /// literal valid and means "no Host check", which is what the unix-socket
 /// listener wants.
 #[derive(Clone, Default)]
-pub struct EventStreamMetrics(Arc<EventStreamCounts>);
+pub struct EventStreamMetrics {
+    counts: Arc<EventStreamCounts>,
+    host_policy: Option<Arc<HostPolicy>>,
+}
 
 #[derive(Default)]
 struct EventStreamCounts {
     active: AtomicUsize,
     rejected: AtomicUsize,
-    host_policy: Option<HostPolicy>,
     pair: PairLimiter,
 }
 
 /// Unauthenticated `/v1/pair` admission (THE-4122): refill rate, burst, and
 /// concurrent redeems that may hold the control store at once.
-const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
-const PAIR_REDEEM_BURST: f64 = 20.0;
+pub(super) const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
+pub(super) const PAIR_REDEEM_BURST: f64 = 20.0;
 const PAIR_REDEEM_CONCURRENCY: usize = 2;
 
 struct PairBucket {
@@ -183,42 +185,57 @@ impl EventStreamMetrics {
     /// Counters for a listener that refuses requests whose `Host` is not
     /// allowed by `policy` (DNS-rebinding defence for the TCP listener).
     pub fn with_host_policy(policy: HostPolicy) -> Self {
-        Self(Arc::new(EventStreamCounts {
-            host_policy: Some(policy),
-            ..Default::default()
-        }))
+        Self {
+            counts: Arc::default(),
+            host_policy: Some(Arc::new(policy)),
+        }
+    }
+
+    /// The same listener state for a sibling listener that also answers to
+    /// `name`. Counters and pairing admission stay shared, because both
+    /// listeners guard one credential store; every other foreign Host is still
+    /// refused. Without a policy there is nothing to widen.
+    #[must_use]
+    pub fn admitting_host(&self, name: &str) -> Self {
+        Self {
+            counts: Arc::clone(&self.counts),
+            host_policy: self
+                .host_policy
+                .as_ref()
+                .map(|policy| Arc::new(policy.with_name(name))),
+        }
     }
 
     /// The Host policy this listener enforces, if any.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
-        self.0.host_policy.as_ref()
+        self.host_policy.as_deref()
     }
 
     /// Admission for one unauthenticated pairing redeem (THE-4122).
     /// `None` means refuse with 429.
     fn admit_pair_redeem(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.0.pair.try_admit()
+        self.counts.pair.try_admit()
     }
 
     pub fn active(&self) -> usize {
-        self.0.active.load(Ordering::Relaxed)
+        self.counts.active.load(Ordering::Relaxed)
     }
 
     pub fn rejected(&self) -> usize {
-        self.0.rejected.load(Ordering::Relaxed)
+        self.counts.rejected.load(Ordering::Relaxed)
     }
 
     fn try_admit(&self, ctx: &AuthCtx) -> Option<EventStreamGuard> {
         if ctx.is_local_owner() {
             return Some(EventStreamGuard(None));
         }
-        let mut active = self.0.active.load(Ordering::Relaxed);
+        let mut active = self.counts.active.load(Ordering::Relaxed);
         loop {
             if active >= EVENT_STREAM_CONNECTION_CAP {
-                self.0.rejected.fetch_add(1, Ordering::Relaxed);
+                self.counts.rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            match self.0.active.compare_exchange_weak(
+            match self.counts.active.compare_exchange_weak(
                 active,
                 active + 1,
                 Ordering::AcqRel,
@@ -240,7 +257,7 @@ struct EventStreamGuard(Option<EventStreamMetrics>);
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
         if let Some(metrics) = &self.0 {
-            metrics.0.active.fetch_sub(1, Ordering::AcqRel);
+            metrics.counts.active.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -310,7 +327,10 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
-            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
+            iroh_promotion: parts
+                .extensions
+                .get::<super::promotion::IrohPromotion>()
+                .cloned(),
         })
     }
 }
@@ -1369,7 +1389,10 @@ async fn authed_with(
 }
 
 fn device_target_verb(verb: Verb) -> bool {
-    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer)
+    matches!(
+        verb,
+        Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer
+    )
 }
 
 fn device_refusal(
@@ -1862,6 +1885,11 @@ pub(super) async fn pair(
             ControlErrorCode::Unauthorized,
             "invalid, expired, or already-redeemed pairing code",
         ),
+        Err(e) if e.is::<auth::IrohRedeemRequired>() => error_json(
+            StatusCode::UNAUTHORIZED,
+            ControlErrorCode::Unauthorized,
+            &e.to_string(),
+        ),
         Err(e) => ControlError::Internal(e).into_response(),
     }
 }
@@ -2092,25 +2120,28 @@ pub(super) async fn revoke_pairing(
         return r;
     }
     let pid = id.clone();
-    let res = match with_store(&state.store, move |store| -> anyhow::Result<Option<Vec<String>>> {
-        let rows = store.pairings()?;
-        let mut revoked = vec![pid.clone()];
-        if rows
-            .iter()
-            .any(|row| row.pairing_id == pid && row.kind == "code")
-        {
-            revoked.extend(
-                rows.iter()
-                    .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
-                    .map(|row| row.pairing_id.clone()),
-            );
-        }
-        // `Some(cascade)` when the row changed: the pairing and, for a code,
-        // the tokens redeemed from it, each announced on the feed.
-        store
-            .revoke_pairing(&pid, now_ms())
-            .map(|changed| changed.then_some(revoked))
-    })
+    let res = match with_store(
+        &state.store,
+        move |store| -> anyhow::Result<Option<Vec<String>>> {
+            let rows = store.pairings()?;
+            let mut revoked = vec![pid.clone()];
+            if rows
+                .iter()
+                .any(|row| row.pairing_id == pid && row.kind == "code")
+            {
+                revoked.extend(
+                    rows.iter()
+                        .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
+                        .map(|row| row.pairing_id.clone()),
+                );
+            }
+            // `Some(cascade)` when the row changed: the pairing and, for a code,
+            // the tokens redeemed from it, each announced on the feed.
+            store
+                .revoke_pairing(&pid, now_ms())
+                .map(|changed| changed.then_some(revoked))
+        },
+    )
     .await
     {
         Ok(res) => res,
@@ -4736,14 +4767,20 @@ pub(super) async fn plugins_status(
 
 /// `POST /v1/daemon/shutdown` — gracefully stop the daemon (admin scope). Local
 /// unix-socket peers reach it through implicit admin; TCP callers need an
-/// admin-scoped token. The response is sent before the graceful drain
-/// completes (the shutdown only notifies; axum finishes in-flight requests).
+/// admin-scoped token. The response is sent after the sessions have drained and
+/// the daemon has been told to exit. The drain runs in its own task: a caller
+/// that disconnects drops this handler, and an abandoned drain would leave a
+/// daemon that still answers `/health` but refuses every open.
 pub(super) async fn shutdown(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if let Err(r) = authed(&state, &headers, Verb::Shutdown).await {
         return r;
     }
-    state.api.shutdown().await;
-    axum::Json(json!({ "shutdown": true })).into_response()
+    let api = Arc::clone(&state.api);
+    match tokio::spawn(async move { api.shutdown().await }).await {
+        Ok(()) => axum::Json(json!({ "shutdown": true })).into_response(),
+        Err(join) => ControlError::Internal(anyhow::anyhow!("daemon shutdown task failed: {join}"))
+            .into_response(),
+    }
 }
 
 // ── streams ─────────────────────────────────────────────────────────────────
@@ -6311,6 +6348,40 @@ mod tests {
         assert_eq!(metrics.rejected(), 1);
         drop(held);
         assert!(metrics.try_admit(&admitted).is_some());
+    }
+
+    /// THE-4630: the Iroh listener's copy of the TCP state gains one Host name
+    /// and nothing else.
+    #[test]
+    fn a_sibling_listener_host_keeps_pairing_admission_and_origin_checks() {
+        const NATIVE: &str = "thegn-iroh";
+        let tcp = EventStreamMetrics::with_host_policy(HostPolicy::default());
+        let sibling = tcp.admitting_host(NATIVE);
+
+        // One credential store, one limiter: TCP redeems use up the sibling's.
+        let held: Vec<_> = (0..PAIR_REDEEM_CONCURRENCY)
+            .map(|_| tcp.admit_pair_redeem().expect("under the cap"))
+            .collect();
+        assert!(sibling.admit_pair_redeem().is_none(), "a second limiter");
+        drop(held);
+        assert!(sibling.admit_pair_redeem().is_some());
+
+        let policy = sibling.host_policy().expect("the policy is kept");
+        assert!(policy.allows(Some(NATIVE)));
+        assert!(!policy.allows(Some("evil.example")));
+        // A rebound page agrees with its own Host, so only the policy stops it.
+        let page = Some("http://evil.example");
+        for host in ["evil.example", NATIVE] {
+            assert!(
+                !origin_allowed(page, Some(host), &[], Some(policy)),
+                "{host}"
+            );
+        }
+
+        let original = tcp.host_policy().expect("the TCP policy");
+        assert!(!original.allows(Some(NATIVE)), "TCP does not gain the name");
+        let open = EventStreamMetrics::default().admitting_host(NATIVE);
+        assert!(open.host_policy().is_none(), "no policy stays no policy");
     }
 
     #[test]

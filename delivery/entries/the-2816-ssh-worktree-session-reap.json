@@ -1,0 +1,12 @@
+{
+  "change": "the-2816-ssh-worktree-session-reap",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2816",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "THE-2816 lane change."
+}

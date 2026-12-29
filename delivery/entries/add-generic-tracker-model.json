@@ -1,0 +1,12 @@
+{
+  "change": "add-generic-tracker-model",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-126",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "A capability-gated provider-neutral tracker model remains strategic greenfield work."
+}

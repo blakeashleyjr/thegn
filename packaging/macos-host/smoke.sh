@@ -20,13 +20,19 @@ ready_path="${THEGN_SMOKE_READY_PATH:-/ready}"
 restart_check=false
 for arg in "$@"; do
   case "$arg" in
-    --restart-check) restart_check=true ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
-    *) echo "smoke.sh: unknown option $arg" >&2; exit 2 ;;
+  --restart-check) restart_check=true ;;
+  -h | --help)
+    sed -n '2,15p' "$0"; exit 0
+    ;;
+  *)
+    echo "smoke.sh: unknown option $arg" >&2; exit 2
+    ;;
   esac
 done
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+  echo "FAIL: $*" >&2; exit 1
+}
 pass() { echo "ok: $*"; }
 
 [ "$(uname -s)" = Darwin ] || fail "run this on the Mac that hosts the agent"
@@ -92,8 +98,8 @@ while IFS= read -r listener; do
   address="${address#[}"
   address="${address%]}"
   case "$address" in
-    127.*|::1|localhost|100.*|fd7a:115c:a1e0:*) ;;
-    *) fail "pid $pid listens on $listener, outside loopback and the tailnet" ;;
+  127.* | ::1 | localhost | 100.* | fd7a:115c:a1e0:*) ;;
+  *) fail "pid $pid listens on $listener, outside loopback and the tailnet" ;;
   esac
   if [ "${address%%.*}" = 100 ]; then
     second="$(echo "$address" | cut -d. -f2)"
@@ -105,8 +111,8 @@ pass "every TCP listener is on loopback or the tailnet: $(echo "$listeners" | tr
 account="$(sed -n 's/^key_source = "keychain:\(.*\)"$/\1/p' "$config_dir/config.toml" | head -n 1)"
 [ -n "$account" ] || fail "$config_dir/config.toml does not set key_source = \"keychain:ACCOUNT\""
 security find-generic-password -s "$keychain_service" -a "$account" \
-  "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 \
-  || fail "the login Keychain has no $keychain_service / $account item"
+  "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 ||
+  fail "the login Keychain has no $keychain_service / $account item"
 # `secret seal` reads the key through the same keychain: source as the agent and
 # opens every existing sealed entry, so it fails if the Keychain key is
 # unavailable, denied or not the key the store was sealed with.

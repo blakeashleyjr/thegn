@@ -63,26 +63,26 @@ result to the lead and open a separate 0.8 `stream:fd` item; this lane does not 
 
 Throughput is MB round-tripped per second. Latency is microseconds for one echo.
 
-| Host | Child | Burst | Throughput (MB/s) | p50 (µs) | p99 (µs) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Linux | raw pipe | 1 B | not measured | not measured | not measured |
-| Linux | raw pipe | 1 KiB | not measured | not measured | not measured |
-| Linux | raw pipe | 32 KiB | not measured | not measured | not measured |
-| Linux | raw pipe | 1 MiB | not measured | not measured | not measured |
-| Linux | Rust NDJSON + base64 | 1 B | not measured | not measured | not measured |
-| Linux | Rust NDJSON + base64 | 1 KiB | not measured | not measured | not measured |
-| Linux | Rust NDJSON + base64 | 32 KiB | not measured | not measured | not measured |
-| Linux | Rust NDJSON + base64 | 1 MiB | not measured | not measured | not measured |
-| Linux | Python NDJSON + base64 | 1 B | not measured | not measured | not measured |
-| Linux | Python NDJSON + base64 | 1 KiB | not measured | not measured | not measured |
-| Linux | Python NDJSON + base64 | 32 KiB | not measured | not measured | not measured |
-| Linux | Python NDJSON + base64 | 1 MiB | not measured | not measured | not measured |
+| Host  | Child                  |  Burst | Throughput (MB/s) |     p50 (µs) |     p99 (µs) |
+| ----- | ---------------------- | -----: | ----------------: | -----------: | -----------: |
+| Linux | raw pipe               |    1 B |      not measured | not measured | not measured |
+| Linux | raw pipe               |  1 KiB |      not measured | not measured | not measured |
+| Linux | raw pipe               | 32 KiB |      not measured | not measured | not measured |
+| Linux | raw pipe               |  1 MiB |      not measured | not measured | not measured |
+| Linux | Rust NDJSON + base64   |    1 B |      not measured | not measured | not measured |
+| Linux | Rust NDJSON + base64   |  1 KiB |      not measured | not measured | not measured |
+| Linux | Rust NDJSON + base64   | 32 KiB |      not measured | not measured | not measured |
+| Linux | Rust NDJSON + base64   |  1 MiB |      not measured | not measured | not measured |
+| Linux | Python NDJSON + base64 |    1 B |      not measured | not measured | not measured |
+| Linux | Python NDJSON + base64 |  1 KiB |      not measured | not measured | not measured |
+| Linux | Python NDJSON + base64 | 32 KiB |      not measured | not measured | not measured |
+| Linux | Python NDJSON + base64 |  1 MiB |      not measured | not measured | not measured |
 
-| Host | Child | Cold start p50 (ms) |
-| --- | --- | ---: |
-| Linux | raw pipe | not measured |
-| Linux | Rust NDJSON + base64 | not measured |
-| Linux | Python NDJSON + base64 | not measured |
+| Host  | Child                  | Cold start p50 (ms) |
+| ----- | ---------------------- | ------------------: |
+| Linux | raw pipe               |        not measured |
+| Linux | Rust NDJSON + base64   |        not measured |
+| Linux | Python NDJSON + base64 |        not measured |
 
 Added 1-byte p99 (framed minus raw): Rust not measured; Python not measured. Target: 2000 µs or less.
 
@@ -91,15 +91,15 @@ Added 1-byte p99 (framed minus raw): Rust not measured; Python not measured. Tar
 The current worktree host details are recorded for context, but are not benchmark evidence because no
 run occurred here.
 
-| Detail | Value |
-| --- | --- |
-| Kernel | Linux 7.3.9, NixOS, x86_64 |
-| CPU model | AMD Ryzen AI 9 HX 370 w/ Radeon 890M |
-| Logical CPUs | 24 |
-| Governor | Not checked |
-| Rust version | Not checked (running `rustc` was prohibited) |
-| Python version | Python 3.12.14 |
-| Quiet machine | Not established |
+| Detail         | Value                                        |
+| -------------- | -------------------------------------------- |
+| Kernel         | Linux 7.3.9, NixOS, x86_64                   |
+| CPU model      | AMD Ryzen AI 9 HX 370 w/ Radeon 890M         |
+| Logical CPUs   | 24                                           |
+| Governor       | Not checked                                  |
+| Rust version   | Not checked (running `rustc` was prohibited) |
+| Python version | Python 3.12.14                               |
+| Quiet machine  | Not established                              |
 
 ## Decision
 

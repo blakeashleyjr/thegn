@@ -250,10 +250,7 @@ fn attempt_lanes<'a>(
     force_cost: bool,
 ) -> Vec<&'a Backend> {
     let order = ordered_priority(route, rand_start(), &state.config.price_table, force_cost);
-    let mut lanes: Vec<&'a Backend> = order
-        .into_iter()
-        .map(|i| &route.priority[i])
-        .collect();
+    let mut lanes: Vec<&'a Backend> = order.into_iter().map(|i| &route.priority[i]).collect();
 
     // Usage-aware ordering: deprioritize/skip lanes whose account is near its
     // window cap (never all — degrades to plain order when every lane is spent).
@@ -326,8 +323,7 @@ pub async fn route_nonstreaming(
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged");
             if let Some(r) = try_chain(
-                state, identity, protocol, route, &fallback, body, est_tokens, started,
-                &mut tried,
+                state, identity, protocol, route, &fallback, body, est_tokens, started, &mut tried,
             )
             .await
             {
@@ -429,11 +425,7 @@ async fn try_chain(
                 tracing::debug!(backend = %ident, "rate reservation lost to a concurrent acquire; proceeding as last lane");
             }
         }
-        let backend_body = Bytes::from(apply_transforms(
-            backend,
-            parse_request_body(body),
-            body,
-        ));
+        let backend_body = Bytes::from(apply_transforms(backend, parse_request_body(body), body));
         let attempt = tokio::time::timeout(
             state
                 .deadlines
@@ -643,11 +635,7 @@ async fn try_stream_chain(
             }
         }
 
-        let backend_body = Bytes::from(apply_transforms(
-            backend,
-            parse_request_body(body),
-            body,
-        ));
+        let backend_body = Bytes::from(apply_transforms(backend, parse_request_body(body), body));
 
         if backend.is_anthropic() {
             // Anthropic-surface backend in streaming mode: buffer then synthesize.

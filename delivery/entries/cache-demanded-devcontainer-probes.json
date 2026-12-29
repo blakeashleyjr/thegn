@@ -1,0 +1,13 @@
+{
+  "change": "cache-demanded-devcontainer-probes",
+  "lifecycle": "archived",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-633",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Reviewed demand-gated capability probes and bounded coherent cache landed locally at ea6c2635. Nineteen exact native selectors, qualified 1/8/32-worktree probe-count evidence, strict lint and source gates passed; platform and timing limits are recorded in the audit.",
+  "archive_path": "openspec/changes/archive/2026-09-30-cache-demanded-devcontainer-probes/"
+}

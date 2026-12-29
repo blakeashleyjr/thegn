@@ -1,0 +1,7 @@
+{
+  "issue": "THE-388",
+  "project": "Alpha Reliability & State Compatibility",
+  "changes": [
+    "undo-redo-worktree-provenance"
+  ]
+}

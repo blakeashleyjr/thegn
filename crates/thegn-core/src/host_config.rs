@@ -464,9 +464,7 @@ pub fn parse_host_target(
         // their spelling is never passed to dumbpipe (and a `file:` path may
         // legitimately contain spaces).
         let is_secret_ref = ticket.starts_with("env:") || ticket.starts_with("file:");
-        if !is_secret_ref
-            && let Some(problem) = target_component_problem(ticket)
-        {
+        if !is_secret_ref && let Some(problem) = target_component_problem(ticket) {
             return Err(format!("bad iroh ticket ({problem})"));
         }
         let user = iroh_user
@@ -634,9 +632,7 @@ impl Config {
                     return None;
                 }
                 if let Some(problem) = target_component_problem(ticket) {
-                    config_warn(&format!(
-                        "[host.{name}] bad iroh ticket ({problem})"
-                    ));
+                    config_warn(&format!("[host.{name}] bad iroh ticket ({problem})"));
                     return None;
                 }
                 let user = hc.iroh.user.trim();
@@ -1402,8 +1398,7 @@ mod tests {
             warnings.iter().all(|w| !w.contains("nodeabc123")),
             "ticket leaked in user error: {warnings:?}"
         );
-        let (binding, _, _) =
-            crate::config_diagnostics::capture_quiet(|| cfg.host_binding("good"));
+        let (binding, _, _) = crate::config_diagnostics::capture_quiet(|| cfg.host_binding("good"));
         let b = binding.expect("valid env ticket resolves");
         let Reach::Iroh(i) = &b.reach else { panic!() };
         assert_eq!(i.ticket, "nodeabc123");
@@ -1436,8 +1431,9 @@ mod tests {
         let path = dir.path().join("host ticket");
         std::fs::write(&path, "nodeabc123\n").unwrap();
         crate::fsperm::restrict_to_owner(&path).unwrap();
-        let (name, hc) = parse_host_target(&format!("dumbpipe:file:{}", path.display()), Some("me"))
-            .expect("file reference with a spaced path parses");
+        let (name, hc) =
+            parse_host_target(&format!("dumbpipe:file:{}", path.display()), Some("me"))
+                .expect("file reference with a spaced path parses");
         let mut cfg = Config::default();
         cfg.host.insert(name.clone(), hc);
         let b = cfg.host_binding(&name).expect("valid file reference binds");

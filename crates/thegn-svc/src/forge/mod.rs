@@ -234,6 +234,9 @@ impl Forge for Ladder<dyn Forge> {
         forward!(self, "issue_comment", |l| l
             .issue_comment(loc, number, body))
     }
+    fn mentions_ready(&self, loc: &GitLoc) -> bool {
+        self.layers.iter().any(|l| l.mentions_ready(loc))
+    }
     fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
         forward!(self, "mentions", |l| l.mentions(loc, repo))
     }

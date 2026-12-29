@@ -1179,7 +1179,10 @@ mod tests {
             EVENT_WIRE_BUILDS.with(|builds| builds.set(0));
             tile.send(AppEvent::Focus { focused: true });
             let builds = EVENT_WIRE_BUILDS.with(|builds| builds.get());
-            assert_eq!(builds, 1, "non-reliable event still builds one wire payload");
+            assert_eq!(
+                builds, 1,
+                "non-reliable event still builds one wire payload"
+            );
         });
     }
 

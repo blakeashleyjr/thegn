@@ -49,3 +49,10 @@ monitor/tabs/gpu/gpu_view_tests.rs
 # menu.rs (fint-5 lane): TEST-ONLY literals asserting a rendered caret glyph
 # survives wide-character clipping; production menu glyphs are unchanged.
 menu.rs
+
+# copymode.rs: the box-drawing bar is a word separator matched in pane text, not
+# drawn.
+copymode.rs
+# qr.rs: a QR code is drawn from half blocks and has no ASCII form; `pair` prints
+# the link beside it.
+qr.rs

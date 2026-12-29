@@ -213,9 +213,8 @@ mod tests {
 
     #[test]
     fn non_utf8_cwd_is_not_saved_as_a_lossy_hint() {
-        let cwd = std::path::PathBuf::from(
-            crate::platform::config_file_capture::invalid_native_string(),
-        );
+        let cwd =
+            std::path::PathBuf::from(crate::platform::config_file_capture::invalid_native_string());
         if cwd.to_str().is_some() {
             // Unsupported platforms use a UTF-8 fallback fixture.
             return;

@@ -827,7 +827,10 @@ fn resolve_repo_root(worktree: &Path) -> Result<PathBuf> {
 
 /// The target an enqueue writes into a row. Refuses rather than falling back to
 /// `HEAD` when the default-branch probe fails (THE-4178).
-pub(crate) fn write_target(mq: &thegn_core::config::MergeQueueConfig, root: &Path) -> Result<String> {
+pub(crate) fn write_target(
+    mq: &thegn_core::config::MergeQueueConfig,
+    root: &Path,
+) -> Result<String> {
     integrate::resolve_target_checked(mq, root)
         .map_err(|error| anyhow::anyhow!("merge target unavailable: {error}"))
 }
@@ -2014,7 +2017,11 @@ mod tests {
         // origin/HEAD pointing at a non-remote ref makes the probe fail.
         git(
             &repo,
-            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+            ],
         );
         let error = enqueue_worktree(&cfg, &db, &worktree).unwrap_err();
         assert!(
@@ -2031,7 +2038,11 @@ mod tests {
         let (_temp, repo, worktree, db, cfg) = local_candidate_fixture();
         git(
             &repo,
-            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+            ],
         );
         let error =
             enqueue_worktree_with_lead(&cfg, &db, &worktree, "linear:TEST", LeadProof::Unbound)
@@ -2275,6 +2286,7 @@ mod tests {
             "feat/remote"
         );
         let expected_query = util::sh_join(&[
+            "env".into(),
             "git".into(),
             "-C".into(),
             remote_repo.to_str().unwrap().into(),
@@ -2293,7 +2305,7 @@ mod tests {
                     "if [ \"$#\" -ne 7 ] || [ \"$5\" != /bin/sh ] || ",
                     "[ \"$6\" != -lc ] || [ \"$7\" != \"$4\" ]; then ",
                     "printf unexpected > \"$2\"; exit 96; fi; ",
-                    "printf 'lookup\\n' >> \"$3\"; printf 'feat/remote\\n'"
+                    "printf 'lookup\\n' >> \"$3\"; printf 'refs/heads/feat/remote\\n'"
                 )
                 .into(),
                 "private-provider-canary".into(),

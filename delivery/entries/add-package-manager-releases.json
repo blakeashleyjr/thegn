@@ -1,0 +1,12 @@
+{
+  "change": "add-package-manager-releases",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-52",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Produce reproducible release artifacts, metadata, attestations, and publication rehearsal."
+}

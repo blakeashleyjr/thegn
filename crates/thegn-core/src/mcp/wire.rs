@@ -1655,7 +1655,7 @@ mod tests {
             "[mcp_servers.git]\ncommand = \"git\"\n\
              # git is manual; leave x-thegn-managed off it\n\n{TOML_MARKER}\n\
              [mcp_servers.thegn]\ncommand = \"t\"\nargs = [\"mcp\", \"proxy\"]\n\n\
-             [other]\nk = 1\n"
+             [mcp_servers.other]\nk = 1\n"
         );
 
         let mut doc = toml_doc(&wired);
@@ -1677,7 +1677,7 @@ mod tests {
         assert_eq!(
             doc.to_string(),
             "[mcp_servers.git]\ncommand = \"git\"\n\
-             # git is manual; leave x-thegn-managed off it\n\n[other]\nk = 1\n"
+             # git is manual; leave x-thegn-managed off it\n\n[mcp_servers.other]\nk = 1\n"
         );
 
         // The preserved comment moved onto `[other]`; mentioning the tag must

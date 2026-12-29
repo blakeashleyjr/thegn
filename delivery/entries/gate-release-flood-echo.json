@@ -1,0 +1,12 @@
+{
+  "change": "gate-release-flood-echo",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-3017",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Gate individual quiet-pane echoes and failed frame writes under a release flood. Native macOS and repeated x86_64 Sprites runs remain open."
+}

@@ -3,7 +3,7 @@
 ## 1. Session-name template (thegn-core)
 
 - [x] 1.1 Add `worktree::issue_branch_name(template, provider, identifier,
-      title)` in thegn-core honoring `session_name_template` with tokens
+title)` in thegn-core honoring `session_name_template` with tokens
       `{identifier}`/`{slug}`/`{provider}` — **unit tests**: template expands
       from issue fields, missing fields defaulted, collisions avoided (the
       worker's `human_base` + `dedupe`), invalid chars sanitized. The host's

@@ -712,8 +712,7 @@ mod tests {
         let recent = sprites_usage_reading(1_000_000.0, 1.0);
         let recent_cpu_hours = 1_000_000.0 / 3600.0;
 
-        let (complete, recent_failed) =
-            sprites_usage_with_failed_read(None, &day, &month, &recent);
+        let (complete, recent_failed) = sprites_usage_with_failed_read(None, &day, &month, &recent);
         assert!(!recent_failed);
         assert!(!complete.partial);
         assert!((complete.today_cpu_hours - 1.0).abs() < 1e-9);
@@ -776,8 +775,7 @@ mod tests {
             assert!(err.contains("max_hourly $1.00/h"), "window {fail}: {err}");
         }
         // A failed recent read is incomplete for capped provisioning.
-        let (usage, recent_failed) =
-            sprites_usage_with_failed_read(Some(2), &day, &month, &recent);
+        let (usage, recent_failed) = sprites_usage_with_failed_read(Some(2), &day, &month, &recent);
         assert!(recent_failed);
         let err = admit_with(
             &cfg,

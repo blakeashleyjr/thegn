@@ -775,12 +775,20 @@ mod tests {
         let mut parser = QueryParser::default();
         let region = b"\x1b[5;20r\x1b[?6h";
         emu.advance(region);
-        assert!(parser.feed(region, emu.cursor(), emu.size(), COLORS).is_empty());
+        assert!(
+            parser
+                .feed(region, emu.cursor(), emu.size(), COLORS)
+                .is_empty()
+        );
 
         // Alacritty resets DECSTBM on a width-only resize but leaves DECOM on.
         emu.resize(24, 100);
         emu.advance(b"\x1b[7;10H");
-        assert!(parser.feed(b"", emu.cursor(), emu.size(), COLORS).is_empty());
+        assert!(
+            parser
+                .feed(b"", emu.cursor(), emu.size(), COLORS)
+                .is_empty()
+        );
         assert_eq!(emu.cursor(), (6, 9));
         assert_eq!(
             parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),
@@ -792,10 +800,18 @@ mod tests {
         let mut emu = crate::emulator::AlacrittyEmulator::new(24, 80, 0);
         let mut parser = QueryParser::default();
         emu.advance(region);
-        assert!(parser.feed(region, emu.cursor(), emu.size(), COLORS).is_empty());
+        assert!(
+            parser
+                .feed(region, emu.cursor(), emu.size(), COLORS)
+                .is_empty()
+        );
         let cup = b"\x1b[3;10H";
         emu.advance(cup);
-        assert!(parser.feed(cup, emu.cursor(), emu.size(), COLORS).is_empty());
+        assert!(
+            parser
+                .feed(cup, emu.cursor(), emu.size(), COLORS)
+                .is_empty()
+        );
         assert_eq!(emu.cursor(), (6, 9));
         emu.resize(30, 100);
         assert_eq!(
@@ -818,12 +834,24 @@ mod tests {
             let mut parser = QueryParser::default();
             let setup = b"\x1b[5;20r\x1b[?6h";
             emu.advance(setup);
-            assert!(parser.feed(setup, emu.cursor(), emu.size(), COLORS).is_empty());
+            assert!(
+                parser
+                    .feed(setup, emu.cursor(), emu.size(), COLORS)
+                    .is_empty()
+            );
             emu.advance(deccolm);
-            assert!(parser.feed(deccolm, emu.cursor(), emu.size(), COLORS).is_empty());
+            assert!(
+                parser
+                    .feed(deccolm, emu.cursor(), emu.size(), COLORS)
+                    .is_empty()
+            );
             let cup = b"\x1b[7;10H";
             emu.advance(cup);
-            assert!(parser.feed(cup, emu.cursor(), emu.size(), COLORS).is_empty());
+            assert!(
+                parser
+                    .feed(cup, emu.cursor(), emu.size(), COLORS)
+                    .is_empty()
+            );
             assert_eq!(emu.cursor(), (6, 9));
             assert_eq!(
                 parser.feed(b"\x1b[6n", emu.cursor(), emu.size(), COLORS),

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2147",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "harden-git-control-pins"
+  ]
+}

@@ -116,7 +116,10 @@ pub fn dispatch(
             notice(format!("{label}…"))
         }
         ContainerReqKind::Logs | ContainerReqKind::Shell => {
-            let focused = session.active_tab().map(|tab| tab.focused_pane).unwrap_or(0);
+            let focused = session
+                .active_tab()
+                .map(|tab| tab.focused_pane)
+                .unwrap_or(0);
             let (verb, argv) = pane_argv(req.kind, prefix, &owned);
             let label = format!("{verb}: {}", owned.name());
             // Structured argv straight to the PTY as defense in depth. The

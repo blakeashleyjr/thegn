@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2759",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "add-builder-status-snapshot"
+  ]
+}

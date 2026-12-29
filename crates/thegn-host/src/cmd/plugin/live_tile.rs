@@ -300,10 +300,7 @@ fn push_event(inbox: &mut Inbox, event: Incoming) {
         inbox.request_overflow = true;
         inbox.dropped = inbox.dropped.saturating_add(1);
         inbox.sequence = inbox.sequence.saturating_add(1);
-        inbox.transient_note = Some((
-            inbox.sequence,
-            format!("{} events dropped", inbox.dropped),
-        ));
+        inbox.transient_note = Some((inbox.sequence, format!("{} events dropped", inbox.dropped)));
         return;
     }
     let queued = match &event {
@@ -313,10 +310,7 @@ fn push_event(inbox: &mut Inbox, event: Incoming) {
     if queued >= MAX_PENDING_EVENTS {
         inbox.dropped = inbox.dropped.saturating_add(1);
         inbox.sequence = inbox.sequence.saturating_add(1);
-        inbox.transient_note = Some((
-            inbox.sequence,
-            format!("{} events dropped", inbox.dropped),
-        ));
+        inbox.transient_note = Some((inbox.sequence, format!("{} events dropped", inbox.dropped)));
         return;
     }
     match event {
@@ -408,14 +402,15 @@ impl AppTile for LiveTile {
             self.writer.close();
             self.pending_denials.clear();
             self.denial_retry_at = None;
-            self.status_note = Some(
-                "plugin preview host-call queue exhausted; session closed".into(),
-            );
+            self.status_note =
+                Some("plugin preview host-call queue exhausted; session closed".into());
             changed = true;
         } else {
             let has_pending_denials = !self.pending_denials.is_empty();
             let writer = &self.writer;
-            match admit_denials(&mut self.pending_denials, |response| writer.respond(response)) {
+            match admit_denials(&mut self.pending_denials, |response| {
+                writer.respond(response)
+            }) {
                 Ok(()) => self.denial_retry_at = None,
                 Err(thegn_svc::plugin::session::SessionFailure::Full) => {
                     self.denial_retry_at = Some(Instant::now() + Duration::from_millis(10));
@@ -787,7 +782,14 @@ raise SystemExit(3)
             );
         }
         assert_eq!(
-            inbox.lock().unwrap().latest_view.as_ref().unwrap().1.revision,
+            inbox
+                .lock()
+                .unwrap()
+                .latest_view
+                .as_ref()
+                .unwrap()
+                .1
+                .revision,
             2_000
         );
         if !python_available() {
@@ -1011,19 +1013,23 @@ raise SystemExit(3)
                 shift: false,
             },
         });
-        assert!(harness
-            .tile
-            .status_line()
-            .is_some_and(|status| status.contains("submission is still pending")));
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .is_some_and(|status| status.contains("submission is still pending"))
+        );
 
         harness.tile.handle_response(RpcResponse::err(
             id,
             RpcError::new(RpcErrorCode::Denied, ""),
         ));
-        assert!(harness
-            .tile
-            .status_line()
-            .is_some_and(|status| status.contains("Submission failed; outcome unknown")));
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .is_some_and(|status| status.contains("Submission failed; outcome unknown"))
+        );
         assert!(harness.tile.pending.is_empty());
         submit_once(&mut harness.tile);
         harness.close();
@@ -1056,10 +1062,12 @@ raise SystemExit(3)
             .tile
             .handle_response(RpcResponse::ok(id, serde_json::json!([])));
         assert!(harness.tile.pending.is_empty());
-        assert!(harness
-            .tile
-            .status_line()
-            .is_some_and(|status| status.contains("Malformed acknowledgment; outcome unknown")));
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .is_some_and(|status| status.contains("Malformed acknowledgment; outcome unknown"))
+        );
         assert_eq!(harness.tile.ui.dirty_records(), 1);
         submit_once(&mut harness.tile);
         harness.close();
@@ -1124,9 +1132,17 @@ raise SystemExit(3)
         }
         {
             let inbox = harness.tile.inbox.lock().unwrap();
-            assert_eq!(inbox.events.len(), MAX_PENDING_EVENTS, "junk burst reached the inbox");
+            assert_eq!(
+                inbox.events.len(),
+                MAX_PENDING_EVENTS,
+                "junk burst reached the inbox"
+            );
             assert_eq!(inbox.dropped, (300 - MAX_PENDING_EVENTS) as u64);
-            assert_eq!(inbox.requests.len(), 1, "host call arrived before the first pump");
+            assert_eq!(
+                inbox.requests.len(),
+                1,
+                "host call arrived before the first pump"
+            );
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && !shows_denied(&harness.tile) {
@@ -1161,11 +1177,13 @@ raise SystemExit(3)
         on_session_event(&inbox, "fixture.workspace", &hook, update_message(view(2)));
         harness.tile.pump();
         assert_eq!(harness.tile.ui.view().unwrap().revision, 2);
-        assert!(!harness
-            .tile
-            .status_line()
-            .unwrap_or_default()
-            .contains("invalid plugin view(s) rejected"));
+        assert!(
+            !harness
+                .tile
+                .status_line()
+                .unwrap_or_default()
+                .contains("invalid plugin view(s) rejected")
+        );
 
         harness.tile.pending.insert(
             99,
@@ -1191,11 +1209,13 @@ raise SystemExit(3)
             )),
         );
         harness.tile.pump();
-        assert!(harness
-            .tile
-            .status_line()
-            .unwrap()
-            .contains("later delivery failure"));
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .unwrap()
+                .contains("later delivery failure")
+        );
         harness.close();
     }
 
@@ -1302,11 +1322,13 @@ raise SystemExit(3)
         harness.tile.pump();
         assert!(harness.writer.is_closed());
         assert!(harness.tile.pending_denials.is_empty());
-        assert!(harness
-            .tile
-            .status_line()
-            .unwrap()
-            .contains("queue exhausted; session closed"));
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .unwrap()
+                .contains("queue exhausted; session closed")
+        );
         harness.close();
     }
 
@@ -1324,11 +1346,13 @@ raise SystemExit(3)
         }
         harness.tile.pump();
         assert!(harness.writer.is_closed());
-        assert!(harness
-            .tile
-            .status_line()
-            .unwrap()
-            .contains("queue exhausted; session closed"));
+        assert!(
+            harness
+                .tile
+                .status_line()
+                .unwrap()
+                .contains("queue exhausted; session closed")
+        );
         harness.close();
     }
 
@@ -1345,10 +1369,7 @@ raise SystemExit(3)
             accepted.push(response.id);
             Ok(())
         });
-        assert_eq!(
-            first,
-            Err(thegn_svc::plugin::session::SessionFailure::Full)
-        );
+        assert_eq!(first, Err(thegn_svc::plugin::session::SessionFailure::Full));
         assert_eq!(pending.len(), 70, "Full must not discard the first request");
 
         available = 32;
