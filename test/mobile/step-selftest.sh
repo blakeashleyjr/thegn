@@ -9,12 +9,6 @@ trap 'rm -rf "$tmp"' EXIT
 fakehome="$tmp/home"
 mkdir -p "$fakehome" "$tmp/bin" "$tmp/sdk/platforms/android-36" \
   "$tmp/sdk/build-tools/36.0.0" "$tmp/sdk/ndk/28.2.13676358"
-mkdir -p "$fakehome/gui/platform/android"
-cat >"$fakehome/gui/platform/android/build.sh" <<'SH'
-#!/usr/bin/env bash
-printf 'build.sh\n' >>"$LOG"
-SH
-chmod +x "$fakehome/gui/platform/android/build.sh"
 printf 'Pkg.Revision = 28.2.13676358\n' >"$tmp/sdk/ndk/28.2.13676358/source.properties"
 export LOG="$tmp/log"
 export SSH_DEST_LOG="$tmp/ssh-destinations"
@@ -82,6 +76,11 @@ SH
 cat >"$tmp/bin/gradle" <<'SH'
 #!/usr/bin/env bash
 printf 'gradle %s\n' "$*" >>"$LOG"
+# `gradle -p <project> assembleDebug`: the shipped build.sh checks for the APK.
+if [ "${1:-}" = -p ] && [ "${3:-}" = assembleDebug ]; then
+  mkdir -p "$2/app/build/outputs/apk/debug"
+  : >"$2/app/build/outputs/apk/debug/app-debug.apk"
+fi
 SH
 chmod +x "$tmp/bin/"*
 
@@ -198,7 +197,13 @@ set -e
 : >"$LOG"
 run apk-debug host=fake >"$tmp/apk-debug" 2>&1 ||
   fail "apk-debug failed: $(cat "$tmp/apk-debug")"
-grep -q '^build.sh$' "$LOG" || fail "apk-debug did not invoke build.sh"
+# The step runs the shipped tree's own build.sh, so check what that invoked.
+grep -q '^cargo ndk -t arm64-v8a -o .*/gui/platform/android/app/src/main/jniLibs rustc ' "$LOG" ||
+  fail "apk-debug did not build the native library"
+grep -q '^gradle -p .*/gui/platform/android assembleDebug$' "$LOG" ||
+  fail "apk-debug did not run gradle assembleDebug"
+grep -q 'build.sh: built .*/app-debug.apk$' "$tmp/apk-debug" ||
+  fail "apk-debug did not report the built APK"
 set +e
 run apk-debug host=fake extra >"$tmp/apk-debug-usage" 2>&1
 rc=$?
