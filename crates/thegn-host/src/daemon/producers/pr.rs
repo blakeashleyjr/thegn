@@ -182,17 +182,16 @@ pub(crate) fn tick_mentions(ctx: &TickCtx) -> TickOutcome {
 }
 
 /// Whether a poll of `root` would reach the forge now: a local checkout with
-/// a forge repo, outside the per-repo throttle.
+/// a forge repo the forge can ask about, outside the per-repo throttle.
 fn mention_probe_ready(db: &thegn_core::db::Db, root: &str) -> bool {
     let path = Path::new(root);
     if !path.is_dir() || !crate::hydrate::mention_root_due(db, root, thegn_core::util::now()) {
         return false;
     }
     let loc = thegn_core::remote::GitLoc::Local(path.to_path_buf());
-    crate::forge_handle::get()
-        .for_loc(&loc)
-        .repo_ref(&loc)
-        .is_some()
+    let forges = crate::forge_handle::get();
+    let forge = forges.for_loc(&loc);
+    forge.mentions_ready(&loc) && forge.repo_ref(&loc).is_some()
 }
 
 /// The mentions tick with its probe filter and forge poll injected.
@@ -474,5 +473,44 @@ mod tests {
         assert_eq!(connectivity::current(), Connectivity::Online);
         let (_, roots) = tick(&|_| false);
         assert_eq!(roots.len(), 3, "online ticks poll every root");
+    }
+
+    /// An origin the default forge refuses must not take the probe from a
+    /// checkout behind it, through the real readiness check.
+    #[test]
+    fn an_ineligible_checkout_does_not_take_the_mentions_probe() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::pr::tests::an_ineligible_checkout_does_not_take_the_mentions_probe",
+        ) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open().unwrap();
+        let checkout = |origin: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
+                let status = thegn_core::util::git_cmd(dir.path())
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            let root = dir.path().to_str().unwrap().to_owned();
+            db.touch_repo(&root, &root).unwrap();
+            (dir, root)
+        };
+        let (_viable_dir, viable) = checkout("https://github.com/acme/app.git");
+        // Registered last, so listed first.
+        let (_other_dir, _) = checkout("https://git.example.test/acme/app.git");
+
+        for _ in 0..3 {
+            thegn_core::connectivity::report_failure();
+        }
+        let polled = std::cell::RefCell::new(Vec::new());
+        tick_mentions_with(mention_probe_ready, |root| {
+            polled.borrow_mut().push(root.to_owned());
+            0
+        });
+        assert_eq!(polled.into_inner(), [viable]);
     }
 }

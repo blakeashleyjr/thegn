@@ -513,6 +513,8 @@ pub(crate) struct RefreshSummary {
     pub(crate) events: usize,
     /// The UI pass yielded to the daemon's live tracker lease: no fetch ran.
     pub(crate) yielded: bool,
+    /// This pass dispatched a request to a tracker.
+    pub(crate) dispatched: bool,
 }
 
 impl RefreshSummary {
@@ -522,6 +524,7 @@ impl RefreshSummary {
         accounts_failed: 0,
         events: 0,
         yielded: true,
+        dispatched: false,
     };
 }
 
@@ -822,6 +825,8 @@ fn refresh_repo_inner(
             (account, key)
         })
         .collect();
+    // Accounts whose tracker was actually sent a request by this pass.
+    let mut dispatched = std::collections::HashSet::new();
     let mut fetch_misses = |misses: Vec<thegn_core::config::IssueAccount>| {
         let mut scoped = cfg.clone();
         scoped.issue_accounts = misses;
@@ -833,10 +838,14 @@ fn refresh_repo_inner(
         if !router.is_configured() {
             return Some(Vec::new());
         }
-        let rows = thegn_svc::issue::block_on_tracker(router.list_per_provider(&filter)).ok()?;
+        let rows =
+            thegn_svc::issue::block_on_tracker(router.list_per_provider_observed(&filter)).ok()?;
         Some(
             rows.into_iter()
-                .map(|(account, provider, result)| {
+                .map(|(account, provider, result, sent)| {
+                    if sent {
+                        dispatched.insert(account.clone());
+                    }
                     (
                         account,
                         ProviderListResult {
@@ -862,6 +871,16 @@ fn refresh_repo_inner(
         }
         return summary;
     };
+    summary.dispatched = !dispatched.is_empty();
+    // Online evidence for the app-wide holder: a tracker that was asked (or a
+    // live plugin) answered. Reported before the cache opens, so a cache
+    // failure cannot lose it.
+    if per_provider.iter().any(|(account, row)| {
+        matches!(row.outcome, ListOutcome::Ok(_))
+            && (dispatched.contains(account) || plugin_accounts.contains(account))
+    }) {
+        thegn_core::connectivity::report_success();
+    }
     let mut failures = Vec::new();
     let mut any_success = false;
     let Ok(db) = thegn_core::db::Db::open() else {
@@ -892,8 +911,6 @@ fn refresh_repo_inner(
             ListOutcome::Ok(issues) => {
                 any_success = true;
                 summary.accounts_ok += 1;
-                // Reached the tracker — online evidence for the app-wide holder.
-                thegn_core::connectivity::report_success();
                 issues
             }
             ListOutcome::Partial { issues, reason } => {
@@ -1025,6 +1042,22 @@ fn refresh_repo_inner(
         send_refresh_report(report, &failures, None, any_success);
     }
     summary
+}
+
+/// Whether a daemon pass of `cwd` has a tracker account to list: a present
+/// checkout with accounts whose caches are not all fresh.
+pub(crate) fn daemon_refresh_due(
+    cwd: &std::path::Path,
+    app_cfg: &thegn_core::config::Config,
+) -> bool {
+    if !cwd.is_dir() {
+        return false;
+    }
+    let repo_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let cfg = app_cfg.repo_issues(Some(&repo_root));
+    let accounts = cfg.active_accounts();
+    !accounts.is_empty()
+        && !issue_caches_are_fresh(&repo_root, &accounts, cfg.ttl_secs, thegn_core::util::now())
 }
 
 fn issue_caches_are_fresh(

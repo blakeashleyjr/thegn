@@ -2494,6 +2494,9 @@ impl Forge for GithubCli {
             &["issue", "comment", &number.to_string(), "--body", body],
         )
     }
+    fn mentions_ready(&self, loc: &GitLoc) -> bool {
+        api_args(loc, &["notifications"], self.enterprise).is_ok()
+    }
     fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, GhError> {
         let json = fetch_gh_notifications_for(loc, self.enterprise)?;
         parse_mention_notifications(&json, &repo.nwo())

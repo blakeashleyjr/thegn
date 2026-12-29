@@ -22,10 +22,11 @@
 //!   `message`); it never becomes argv, env, a path or a rule.
 //! - Paused automation stops inbox polling too: the owner skips every
 //!   producer's tick while paused.
-//! - Offline (connectivity gate), a tick polls at most one due account, and
-//!   only when `connectivity::should_probe` allows it: the recovery probe of a
-//!   daemon with no UI (THE-4619). A successful fetch by a network backend is
-//!   online evidence; a `command` account's is not (its child may be local).
+//! - Offline (connectivity gate), a tick polls at most one due network
+//!   account, and only when `connectivity::should_probe` allows it: the
+//!   recovery probe of a daemon with no UI (THE-4619). A successful fetch by a
+//!   network backend is online evidence; a `command` account's is not (its
+//!   child may be local), so it never probes. A skipped tick writes nothing.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -97,10 +98,10 @@ pub(crate) fn tick_with(
         return TickOutcome::Skipped("database unavailable");
     };
     let accounts: Vec<&InboxAccount> = inbox.implemented_enabled().collect();
-    let keep: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
-    if let Err(error) = db.prune_inbox_states(&keep) {
-        tracing::warn!(target: "thegn::producers", %error, "inbox state prune failed");
-    }
+    let keep: Vec<&str> = inbox
+        .implemented_enabled()
+        .map(|a| a.name.as_str())
+        .collect();
     let mut due: Vec<(&InboxAccount, Option<InboxAccountState>)> = Vec::new();
     for account in accounts {
         let state = match db.inbox_state(&account.name) {
@@ -117,10 +118,18 @@ pub(crate) fn tick_with(
     }
     due.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     let names: Vec<&str> = due.iter().map(|(a, _)| a.name.as_str()).collect();
-    // Claim the shared probe last, so a tick with nothing due leaves it to
-    // the other producers.
-    if offline && (due.is_empty() || !thegn_core::connectivity::should_probe()) {
+    // Only a network account's success can end the offline state. Claim the
+    // shared probe last, so a tick with none due leaves it to the others.
+    if offline
+        && (!due.iter().any(|(a, _)| reaches_network(a.kind))
+            || !thegn_core::connectivity::should_probe())
+    {
         return TickOutcome::Skipped("offline");
+    }
+    // Never offline: a probe tick must not drop the cursor and seen-set of an
+    // account disabled for the outage.
+    if !offline && let Err(error) = db.prune_inbox_states(&keep) {
+        tracing::warn!(target: "thegn::producers", %error, "inbox state prune failed");
     }
     let mut start = {
         let cursor = CURSOR
@@ -129,7 +138,6 @@ pub(crate) fn tick_with(
         rotation_start(&names, cursor.as_deref())
     };
     let limit = if offline {
-        // Only a network account's success can end the offline state.
         start = (start..due.len())
             .chain(0..start)
             .find(|i| reaches_network(due[*i].0.kind))
@@ -1250,8 +1258,8 @@ esac
         assert_eq!(long.cursor, None);
     }
 
-    /// THE-4619: offline, one due account is polled per probe; a network
-    /// account's success ends the offline state, a command account's does not.
+    /// THE-4619: offline, one due network account is polled per probe and its
+    /// success ends the offline state; command accounts never take the probe.
     #[test]
     fn an_offline_daemon_recovers_through_one_inbox_probe() {
         if !crate::daemon::producers::in_own_process(
@@ -1291,26 +1299,38 @@ esac
         }
         assert_eq!(connectivity::current(), Connectivity::Offline);
 
-        // One command account is polled, which proves nothing about the
-        // network; the next probe is not due.
-        let (_, names) = tick(&command_only, 1_000_000);
-        assert_eq!(names, ["a"]);
-        assert_eq!(connectivity::current(), Connectivity::Offline);
+        // A command account proves nothing about the network: no poll, and
+        // the first probe stays available.
         assert_eq!(tick(&command_only, 1_000_000), skipped);
-
-        // The interval has passed, but a forced offline mode never asks.
-        connectivity::install_thresholds(3, 1);
-        std::thread::sleep(Duration::from_millis(5));
+        let mixed = Arc::new(mixed);
         connectivity::install_forced(Some(Connectivity::Offline));
-        assert_eq!(tick(&command_only, 1_000_000), skipped);
+        assert_eq!(tick(&mixed, 1_000_000), skipped);
         connectivity::install_forced(None);
 
-        // A due network account goes before the command account next in line.
-        let (_, names) = tick(&Arc::new(mixed.clone()), 1_000_000);
+        // One account only, the network one.
+        let (_, names) = tick(&mixed, 1_000_000);
         assert_eq!(names, ["c"]);
         assert_eq!(connectivity::current(), Connectivity::Online);
-        let (_, names) = tick(&Arc::new(mixed), 1_000_000);
-        assert_eq!(names, ["d", "b"], "every due account is polled again");
+        let (_, names) = tick(&mixed, 1_000_000);
+        assert_eq!(names, ["d", "a", "b"], "every due account is polled again");
+    }
+
+    #[test]
+    fn a_skipped_offline_tick_keeps_a_disabled_accounts_baseline() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::inbox::tests::a_skipped_offline_tick_keeps_a_disabled_accounts_baseline",
+        ) {
+            return;
+        }
+        use thegn_core::connectivity::{self, Connectivity};
+
+        let _state = crate::testenv::IsolatedState::new();
+        run(&cfg(&["a", "b"]), 1_000_000, Ok(page([0])));
+        connectivity::install_forced(Some(Connectivity::Offline));
+        let (outcome, _) = run(&cfg(&["a"]), 2_000_000, Ok(page([0])));
+        assert_eq!(outcome, TickOutcome::Skipped("offline"));
+        let state = Db::open().unwrap().inbox_state("b").unwrap();
+        assert!(state.is_some_and(|s| s.baselined));
     }
 
     #[test]
@@ -1321,7 +1341,9 @@ esac
             return;
         }
         let _state = crate::testenv::IsolatedState::new();
-        let cfg = cfg(&["work"]);
+        let mut network = (*cfg(&["work"])).clone();
+        network.inbox.accounts[0].kind = InboxKind::Todoist;
+        let cfg = Arc::new(network);
         run(&cfg, 1_000_000, Ok(page([0])));
         for _ in 0..3 {
             thegn_core::connectivity::report_failure();

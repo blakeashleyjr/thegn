@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use thegn_core::store::WorkspaceStore;
 
 use super::{TickCtx, TickOutcome};
-use crate::hydrate_tracker::{ListMemo, RefreshSite, refresh_repo_memo};
+use crate::hydrate_tracker::{ListMemo, RefreshSite, daemon_refresh_due, refresh_repo_memo};
 
 /// At most this many repos are refreshed per tick.
 pub(crate) const MAX_REPOS_PER_TICK: usize = 32;
@@ -67,12 +67,9 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
         }))
     };
     if offline {
-        // Only a repo with a tracker account can probe. Claim the shared
-        // probe last, so a tick with nothing to ask leaves it to the others.
-        roots.retain(|root| {
-            let path = Path::new(root);
-            path.is_dir() && !ctx.cfg.repo_issues(Some(path)).active_accounts().is_empty()
-        });
+        // Only a repo due for a fetch can probe. Claim the shared probe
+        // last, so a tick with nothing to ask leaves it to the others.
+        roots.retain(|root| daemon_refresh_due(Path::new(root), &ctx.cfg));
         if roots.is_empty() || !thegn_core::connectivity::should_probe() {
             return TickOutcome::Skipped("offline");
         }
@@ -100,8 +97,8 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
 /// Refresh the selected local roots through the route shared with the UI's
 /// tracker cache. The callback seam lets a no-TUI fixture prove the daemon
 /// route without constructing a live provider or reading credentials. A
-/// `probe` pass stops after the first repo that asked its tracker anything (a
-/// repo whose cache is still fresh asks nothing).
+/// `probe` pass stops after the first repo that sent its tracker a request (a
+/// fresh cache or a locally answered listing sends none).
 fn refresh_batch(
     cfg: &thegn_core::config::Config,
     batch: &[String],
@@ -139,7 +136,7 @@ fn refresh_batch(
         );
         advance_cursor(root);
         refreshed += 1;
-        if probe && summary.accounts_ok + summary.accounts_failed > 0 {
+        if probe && summary.dispatched {
             break;
         }
     }
@@ -297,13 +294,17 @@ mod tests {
 
     /// Answer every connection to `listener` with an empty Kaneo board,
     /// counting them.
-    fn serve_empty_board(listener: std::net::TcpListener) -> Arc<AtomicUsize> {
+    fn serve_empty_board(
+        listener: std::net::TcpListener,
+        on_request: impl Fn() + Send + 'static,
+    ) -> Arc<AtomicUsize> {
         let seen = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&seen);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
+                on_request();
                 let mut head = Vec::new();
                 let mut buf = [0; 1024];
                 while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -387,7 +388,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let up = runtime.block_on(async { down.listen(8).unwrap().into_std().unwrap() });
         up.set_nonblocking(false).unwrap();
-        let seen = serve_empty_board(up);
+        let seen = serve_empty_board(up, || {});
         let requests = || seen.load(Ordering::SeqCst);
         assert_eq!(tick(&ctx), TickOutcome::Skipped("offline"));
         assert_eq!(requests(), 0, "no request between probes");
@@ -422,9 +423,10 @@ mod tests {
             true,
             |_cfg, path, _site, _memo| {
                 asked.push(path.to_str().unwrap().to_owned());
-                // The first repo's cache is fresh: it asks nothing.
+                // The first repo answers locally: it sends nothing.
                 crate::hydrate_tracker::RefreshSummary {
-                    accounts_failed: usize::from(asked.len() > 1),
+                    accounts_ok: 1,
+                    dispatched: asked.len() > 1,
                     ..Default::default()
                 }
             },
@@ -432,5 +434,112 @@ mod tests {
         );
         assert_eq!(asked, roots[..2]);
         assert_eq!(advanced, roots[..2]);
+    }
+
+    /// A Kaneo tracker tick context over two registered repos, offline with
+    /// the first probe unclaimed.
+    fn offline_fixture(
+        repos: &Path,
+        origin: &str,
+        ttl_secs: u64,
+        project: &str,
+    ) -> (TickCtx, Vec<String>) {
+        use thegn_core::config::{IssueAccount, IssueProviderKind};
+
+        let db = thegn_core::db::Db::open().unwrap();
+        let roots = ["a", "b"].map(|name| {
+            let root = repos.join(name);
+            std::fs::create_dir(&root).unwrap();
+            let root = root.to_str().unwrap().to_owned();
+            db.put_worktree(name, &root, &root, "main", None, None)
+                .unwrap();
+            root
+        });
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.issues.ttl_secs = ttl_secs;
+        cfg.issues.filter_assignee_me = false;
+        cfg.issues.issue_accounts = vec![IssueAccount {
+            name: "work".into(),
+            provider: IssueProviderKind::Kaneo,
+            token: "fixture".into(),
+            base_url: origin.into(),
+            workspace_id: if project.is_empty() { "" } else { "ws" }.into(),
+            project_id: project.into(),
+            ..Default::default()
+        }];
+        thegn_core::connectivity::install_thresholds(3, 3_600_000);
+        for _ in 0..3 {
+            thegn_core::connectivity::report_failure();
+        }
+        let ctx = TickCtx {
+            cfg: Arc::new(cfg),
+            now_ms: 0,
+        };
+        (ctx, roots.to_vec())
+    }
+
+    #[test]
+    fn an_offline_tick_with_only_fresh_caches_leaves_the_probe_to_others() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::tracker::tests::an_offline_tick_with_only_fresh_caches_leaves_the_probe_to_others",
+        ) {
+            return;
+        }
+        use thegn_core::store::CacheStore;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let repos = tempfile::tempdir().unwrap();
+        let (ctx, roots) = offline_fixture(repos.path(), "http://127.0.0.1:9", 3_600, "proj");
+        let db = thegn_core::db::Db::open().unwrap();
+        for root in &roots {
+            db.put_issue_cache(root, "kaneo", "work", "[]").unwrap();
+        }
+        assert_eq!(tick(&ctx), TickOutcome::Skipped("offline"));
+        assert!(thegn_core::connectivity::should_probe(), "still unclaimed");
+    }
+
+    /// A Kaneo account with no project or workspace answers without a request.
+    #[test]
+    fn a_locally_answered_listing_is_not_online_evidence() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::tracker::tests::a_locally_answered_listing_is_not_online_evidence",
+        ) {
+            return;
+        }
+        use thegn_core::connectivity::{self, Connectivity};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let repos = tempfile::tempdir().unwrap();
+        let (ctx, _) = offline_fixture(repos.path(), "http://127.0.0.1:9", 0, "");
+        // Nothing was sent, so the pass goes on to the second repo.
+        assert_eq!(tick(&ctx), TickOutcome::Done { work: 2 });
+        assert_eq!(connectivity::current(), Connectivity::Offline);
+    }
+
+    #[test]
+    fn a_probe_counts_its_request_when_the_cache_then_fails_to_open() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::tracker::tests::a_probe_counts_its_request_when_the_cache_then_fails_to_open",
+        ) {
+            return;
+        }
+        use thegn_core::connectivity::{self, Connectivity};
+
+        let state = crate::testenv::IsolatedState::new();
+        let repos = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (ctx, _) = offline_fixture(repos.path(), &origin, 0, "proj");
+        // Replace the database with a directory while the request is in flight.
+        let db_path = state.state_home().join("thegn/thegn.db");
+        let broken = db_path.clone();
+        let seen = serve_empty_board(listener, move || {
+            std::fs::remove_file(&broken).ok();
+            std::fs::create_dir(&broken).ok();
+        });
+        assert_eq!(tick(&ctx), TickOutcome::Done { work: 1 });
+        assert!(db_path.is_dir(), "the cache could not be opened");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(connectivity::current(), Connectivity::Online);
     }
 }

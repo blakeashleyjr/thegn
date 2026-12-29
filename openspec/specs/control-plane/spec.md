@@ -639,8 +639,12 @@ inbox producers SHALL skip their normal pass. When the shared recovery probe
 interval has elapsed, a tick with something to ask SHALL instead run a reduced
 pass over one repository or one account, and a network success SHALL restore
 normal polling with no client attached. A tick with nothing to ask MUST NOT
-consume the probe. Success of a `command` inbox account is not network
-evidence. These producers MUST NOT probe under a forced offline mode.
+consume the probe: fresh tracker caches, a mentions origin or transport that
+would refuse the request, and `command` inbox accounts give it nothing to ask.
+Only an answer to a dispatched request is network evidence, and the tracker
+probe pass SHALL stop at its first dispatch. A skipped inbox tick MUST NOT
+prune account state. These producers MUST NOT probe under a forced offline
+mode.
 
 #### Scenario: The tracker alone recovers
 
