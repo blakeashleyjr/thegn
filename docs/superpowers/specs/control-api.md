@@ -646,8 +646,10 @@ client sends one `{"type":"resize"}` right after the greeting if its size
 differs from the last one the daemon is known to have received, and none
 otherwise. A successful socket write proves nothing, so a resize counts as
 received only when something later on that connection proves it: the pong of a
-ping sent after it, the `InputAck` of input sent after it, or a snapshot at that
-size.
+ping sent after it, or the `InputAck` of input sent after it. A snapshot at that
+size is no proof, because the daemon may have taken it before it read the
+resize. Repeating a size the daemon is already known to have received keeps it
+known.
 
 Attach clients may advertise wire capabilities in the `caps` query parameter.
 With `input-ack.v1`, send each raw input as JSON text

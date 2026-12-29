@@ -694,7 +694,16 @@ impl ResizeProof {
     }
 
     /// Called before the write: a failed one may still have been received.
+    /// Repeating the size already known, or already waiting for its proof,
+    /// leaves the daemon's last size from this client the same.
     fn writing(&mut self, size: (u16, u16)) {
+        if *self.server.lock().unwrap_or_else(|e| e.into_inner()) == Some(size) {
+            self.unproven = None;
+            return;
+        }
+        if self.unproven == Some(size) {
+            return;
+        }
         self.written += 1;
         self.unproven = Some(size);
         self.set(None);
@@ -716,6 +725,13 @@ impl ResizeProof {
             self.set(Some(size));
         }
     }
+}
+
+/// What one connection's pump sends upstream: the caller's queued controls and
+/// the tracking of the resizes among them.
+struct Upstream {
+    ctrl: tokio_mpsc::Receiver<AttachControl>,
+    proof: Option<ResizeProof>,
 }
 
 struct StreamGuard {
@@ -3040,7 +3056,8 @@ where
     let pump_frames = frames.clone();
     queue_hello_before_pump(&frames, hello, move || {
         tokio::spawn(async move {
-            let end = pump_attach_inner(ws, &pump_frames, ctrl, mode, liveness, proof).await;
+            let upstream = Upstream { ctrl, proof };
+            let end = pump_attach_inner(ws, &pump_frames, upstream, mode, liveness).await;
             Result::ok(end_tx.send(end));
         });
     })
@@ -3100,10 +3117,9 @@ async fn queue_hello_before_pump(
 async fn pump_attach_inner<S>(
     mut ws: Ws<S>,
     frames: &tokio_mpsc::Sender<EventFrame>,
-    mut ctrl: tokio_mpsc::Receiver<AttachControl>,
+    mut upstream: Upstream,
     mode: StreamMode,
     liveness: Option<Liveness>,
-    mut proof: Option<ResizeProof>,
 ) -> StreamEnd
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -3132,9 +3148,8 @@ where
                                 charge,
                                 &mut budget,
                                 &mut ws,
-                                &mut ctrl,
+                                &mut upstream,
                                 liveness,
-                                &mut proof,
                             )
                             .await
                             {
@@ -3154,7 +3169,7 @@ where
                 None => return StreamEnd::TransportLost("websocket ended without a close frame".into()),
                 Some(Ok(Message::Text(_))) => return StreamEnd::Protocol("text message on control stream".into()),
                 Some(Ok(message @ (Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
-                    if let (Message::Pong(payload), Some(proof)) = (&message, &mut proof) {
+                    if let (Message::Pong(payload), Some(proof)) = (&message, &mut upstream.proof) {
                         proof.pong(payload);
                     }
                     idle_deadline = liveness.map(|l| tokio::time::Instant::now() + l.read_idle);
@@ -3170,13 +3185,13 @@ where
                     };
                 }
             },
-            c = ctrl.recv() => {
+            c = upstream.ctrl.recv() => {
                 let sent = match idle_deadline {
-                    Some(deadline) => match tokio::time::timeout_at(deadline, send_attach_control(&mut ws, c, &mut proof)).await {
+                    Some(deadline) => match tokio::time::timeout_at(deadline, send_attach_control(&mut ws, c, &mut upstream.proof)).await {
                         Ok(sent) => sent,
                         Err(_) => return StreamEnd::LivenessTimeout,
                     },
-                    None => send_attach_control(&mut ws, c, &mut proof).await,
+                    None => send_attach_control(&mut ws, c, &mut upstream.proof).await,
                 };
                 if !sent {
                     return StreamEnd::ConsumerGone;
@@ -3185,7 +3200,7 @@ where
             _ = async { tokio::time::sleep_until(idle_deadline.expect("enabled with liveness")).await }, if liveness.is_some() => return StreamEnd::LivenessTimeout,
             _ = async { if let Some(interval) = &mut ping { interval.tick().await; } }, if liveness.is_some() => {
                 let send = ws.send(Message::Ping(
-                    proof.as_ref().map(ResizeProof::ping_payload).unwrap_or_default().into(),
+                    upstream.proof.as_ref().map(ResizeProof::ping_payload).unwrap_or_default().into(),
                 ));
                 let result = tokio::time::timeout_at(idle_deadline.expect("enabled with liveness"), send).await;
                 match result {
@@ -3201,16 +3216,14 @@ where
 /// Deliver an already-decoded frame without blocking the pump's ability to
 /// service local control. `reserve` leaves ownership of the frame here while
 /// Close (and other controls) remain selectable under downstream backpressure.
-#[allow(clippy::too_many_arguments)]
 async fn send_frame_while_servicing_control<S>(
     frames: &tokio_mpsc::Sender<EventFrame>,
     frame: EventFrame,
     charge: usize,
     budget: &mut ByteBudget,
     ws: &mut Ws<S>,
-    ctrl: &mut tokio_mpsc::Receiver<AttachControl>,
+    upstream: &mut Upstream,
     liveness: Option<Liveness>,
-    proof: &mut Option<ResizeProof>,
 ) -> Result<bool, StreamEnd>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -3224,16 +3237,16 @@ where
                 }
                 Err(_) => return Ok(false),
             },
-            control = ctrl.recv() => {
+            control = upstream.ctrl.recv() => {
                 let sent = match liveness {
                     Some(liveness) => {
                         let deadline = tokio::time::Instant::now() + liveness.read_idle;
-                        match tokio::time::timeout_at(deadline, send_attach_control(ws, control, proof)).await {
+                        match tokio::time::timeout_at(deadline, send_attach_control(ws, control, &mut upstream.proof)).await {
                             Ok(sent) => sent,
                             Err(_) => return Err(StreamEnd::LivenessTimeout),
                         }
                     }
-                    None => send_attach_control(ws, control, proof).await,
+                    None => send_attach_control(ws, control, &mut upstream.proof).await,
                 };
                 if !sent {
                     return Ok(false);
@@ -3267,11 +3280,11 @@ where
                 return false;
             }
             match proof {
-                Some(proof) => ws
+                Some(proof) if proof.unproven.is_some() => ws
                     .send(Message::Ping(proof.ping_payload().into()))
                     .await
                     .is_ok(),
-                None => true,
+                _ => true,
             }
         }
         Some(AttachControl::Command(text)) => ws.send(Message::Text(text.into())).await.is_ok(),
@@ -3885,11 +3898,13 @@ mod tests {
         let end = pump_attach_inner(
             ws,
             &frames,
-            ctrl_rx,
+            Upstream {
+                ctrl: ctrl_rx,
+                proof: None,
+            },
             StreamMode::Layout {
                 session: "s1".into(),
             },
-            None,
             None,
         )
         .await;
@@ -3924,11 +3939,13 @@ mod tests {
             let end = pump_attach_inner(
                 ws,
                 &frames,
-                ctrl_rx,
+                Upstream {
+                    ctrl: ctrl_rx,
+                    proof: None,
+                },
                 StreamMode::Events {
                     filter: FeedFilter::default(),
                 },
-                None,
                 None,
             )
             .await;
@@ -4027,7 +4044,7 @@ mod tests {
             .unwrap();
         let (frames, _receiver) = tokio_mpsc::channel(1);
         frames.send(EventFrame::Sessions).await.unwrap();
-        let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel(1);
+        let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
         ctrl_tx.send(AttachControl::Close).await.unwrap();
 
         let delivered = send_frame_while_servicing_control(
@@ -4036,9 +4053,11 @@ mod tests {
             0,
             &mut ByteBudget::new(STREAM_BYTE_BUDGET),
             &mut ws,
-            &mut ctrl_rx,
+            &mut Upstream {
+                ctrl: ctrl_rx,
+                proof: None,
+            },
             None,
-            &mut None,
         )
         .await;
 
@@ -4105,7 +4124,7 @@ mod tests {
             .await
             .unwrap()
             .send(EventFrame::Sessions);
-        let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel(1);
+        let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
         ctrl_tx.send(AttachControl::Close).await.unwrap();
 
         let delivered = send_frame_while_servicing_control(
@@ -4114,9 +4133,11 @@ mod tests {
             6,
             &mut budget,
             &mut ws,
-            &mut ctrl_rx,
+            &mut Upstream {
+                ctrl: ctrl_rx,
+                proof: None,
+            },
             None,
-            &mut None,
         )
         .await;
 
@@ -4168,11 +4189,13 @@ mod tests {
             pump_attach_inner(
                 ws,
                 &frames,
-                ctrl_rx,
+                Upstream {
+                    ctrl: ctrl_rx,
+                    proof: None,
+                },
                 StreamMode::Attach {
                     session: "s1".into(),
                 },
-                None,
                 None,
             )
             .await
@@ -6807,37 +6830,40 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_resends_only_a_resize_the_daemon_never_proved() {
-        for (first, resent) in [
+        for (first, written, latest, resent) in [
             // Even back at the size of the first attach: the daemon may hold
             // the size in between.
-            (SizeServer::DieAfterResize, vec![resize_json(24, 80)]),
-            (SizeServer::ProveResize, vec![]),
+            (
+                SizeServer::DieAfterResize,
+                (50, 132),
+                (24, 80),
+                vec![resize_json(24, 80)],
+            ),
+            (SizeServer::ProveResize, (50, 132), (50, 132), vec![]),
+            // An unproven repeat of the first attach's size changes nothing.
+            (SizeServer::DieAfterResize, (24, 80), (24, 80), vec![]),
         ] {
             let (client, server) = size_server(vec![first, SizeServer::UntilInput]).await;
             let stream = client.attach("s1", "c1", 24, 80, false).await.unwrap();
             stream
                 .control
                 .send(AttachControl::Resize {
-                    rows: 50,
-                    cols: 132,
+                    rows: written.0,
+                    cols: written.1,
                 })
                 .await
                 .unwrap();
             stream.end.await.unwrap();
-            let (rows, cols) = match first {
-                SizeServer::ProveResize => (50, 132),
-                _ => (24, 80),
-            };
             type_and_wait(
                 client
-                    .attach_opts("s1", "c1", rows, cols, false, false)
+                    .attach_opts("s1", "c1", latest.0, latest.1, false, false)
                     .await
                     .unwrap(),
             )
             .await;
             assert_eq!(
                 server.await.unwrap(),
-                vec![vec![resize_json(50, 132)], resent]
+                vec![vec![resize_json(written.0, written.1)], resent]
             );
         }
     }

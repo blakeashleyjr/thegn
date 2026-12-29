@@ -1003,20 +1003,77 @@ fn a_resize_the_daemon_is_known_to_have_is_not_sent_again() {
         |_| {},
     );
     assert_eq!(sent, vec![resize_msg(50, 132)]);
-    // So does a snapshot at that size.
-    let resized = EventFrame::PaneSnapshot {
-        session: "s1".into(),
-        seq: 2,
-        cols: 132,
-        rows: 50,
-        bytes: b"screen".to_vec(),
-    };
+}
+
+#[test]
+fn a_snapshot_already_in_flight_does_not_prove_a_resize() {
+    // The daemon took the 24x80 snapshot before it read either resize, and may
+    // have read only the first one before the connection died.
     let (sent, _) = sent_after_reconnect(
-        vec![bin(hello_with_ack()), bin(snap(1)), bin(resized)],
-        |tx| tx.resize(50, 132).unwrap(),
+        vec![bin(hello_with_ack()), bin(snap(1))],
+        |tx| {
+            tx.resize(50, 132).unwrap();
+            tx.resize(24, 80).unwrap();
+        },
+        |_| {},
+    );
+    assert_eq!(sent, vec![resize_msg(24, 80)]);
+}
+
+#[test]
+fn repeating_a_known_size_keeps_it_known() {
+    // No proof of the repeat arrives, and none is needed: a resend could undo
+    // another client's newer size.
+    let (sent, _) = sent_after_reconnect(
+        vec![bin(hello_with_ack()), bin(snap(1))],
+        |tx| tx.resize(24, 80).unwrap(),
         |_| {},
     );
     assert_eq!(sent, vec![]);
+}
+
+#[test]
+fn a_resize_racing_the_reconnect_is_sent_once() {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(vec![bin(hello_with_ack()), bin(snap(1))]),
+        Ok(vec![bin(hello_with_ack()), bin(snap(9))]),
+    ]);
+    block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+        let tx = s.sender();
+        tx.resize(40, 100).unwrap();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        crate::stream::MID_RESTAGE.set(Some(Box::new(move || {
+            let sender = std::thread::spawn(move || tx.resize(50, 132));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !sender.is_finished(),
+                "a resize must not land between the discard and the resend"
+            );
+            handle_tx.send(sender).unwrap();
+        })));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
+        handle_rx.recv().unwrap().join().unwrap().unwrap();
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+    });
+    assert_eq!(
+        log.lock().unwrap().sent,
+        vec![resize_msg(40, 100), resize_msg(50, 132)]
+    );
 }
 
 #[test]

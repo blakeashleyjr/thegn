@@ -348,7 +348,9 @@ pub struct LiveStream {
 
 /// What this client knows about the PTY size the daemon took from it. A resize
 /// has no acknowledgement of its own and a write to a dying socket succeeds, so
-/// a written resize counts as received only once something later proves it.
+/// a written resize counts as received only once the acknowledgement of later
+/// input proves it. A snapshot at the same size proves nothing: the daemon may
+/// have taken it before it read the resize.
 struct ServerSize {
     /// `None` while a written resize is unproven: it may or may not have
     /// reached the daemon.
@@ -366,6 +368,11 @@ struct SentResize {
 
 impl ServerSize {
     fn resize_written(&mut self, size: (u16, u16)) {
+        // Repeating the size already known, or already waiting for its proof,
+        // leaves the daemon's last size from this client the same.
+        if self.known == Some(size) || self.sent.as_ref().is_some_and(|sent| sent.size == size) {
+            return;
+        }
         self.known = None;
         self.sent = Some(SentResize {
             size,
@@ -387,14 +394,6 @@ impl ServerSize {
             self.sent = None;
         }
     }
-
-    /// A snapshot carries the PTY's size: one that matches needs no resend.
-    fn snapshot(&mut self, size: (u16, u16)) {
-        if self.sent.as_ref().is_some_and(|sent| sent.size == size) {
-            self.known = Some(size);
-            self.sent = None;
-        }
-    }
 }
 
 struct QueuedInput {
@@ -409,6 +408,14 @@ enum Event {
     In(WsIncoming),
     /// The caller's wake-up time passed while the stream sat idle.
     Deadline,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside this thread's next `restage_outgoing`, after the old
+    /// messages are discarded and before the latest size is staged.
+    pub(crate) static MID_RESTAGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// What `LiveStream::next_until` produced.
@@ -637,14 +644,13 @@ impl LiveStream {
                     Ok(hello) => {
                         self.counter.greeted(monotonic_ms());
                         self.apply_hello(&hello);
-                        self.drop_transient_outgoing();
                         let dropped = self.drop_stale_input();
                         let unacked_dropped = self.restore_unacked_input();
                         if dropped + unacked_dropped > 0 {
                             self.pending
                                 .push_back(input_dropped_notice(dropped + unacked_dropped));
                         }
-                        self.queue_missed_resize();
+                        self.restage_outgoing();
                         // The subscribe and the greeting's delivery are the top
                         // of the loop's job, driven by state: a caller that
                         // cancels this future after the greeting loses neither.
@@ -739,9 +745,6 @@ impl LiveStream {
                             self.server_size.input_acknowledged(*seq);
                             self.acknowledge_input(*seq);
                             continue;
-                        }
-                        if let EventFrame::PaneSnapshot { rows, cols, .. } = &frame {
-                            self.server_size.snapshot((*rows, *cols));
                         }
                         self.counter.frame(&frame);
                         return Ok(Waited::Item(StreamItem::Frame(frame)));
@@ -858,22 +861,6 @@ impl LiveStream {
             })
     }
 
-    fn drop_transient_outgoing(&mut self) {
-        let mut queue = self
-            .outgoing_queue
-            .lock()
-            .expect("outgoing queue lock poisoned");
-        let mut kept = VecDeque::with_capacity(queue.entries.len());
-        while let Some(entry) = queue.entries.pop_front() {
-            if matches!(&entry.message, Outgoing::Input { .. }) {
-                kept.push_back(entry);
-            } else {
-                queue.queued_bytes = queue.queued_bytes.saturating_sub(entry.queued_bytes);
-            }
-        }
-        queue.entries = kept;
-    }
-
     fn apply_latest_resize(&mut self) {
         let Some((rows, cols)) = *self
             .latest_resize
@@ -901,31 +888,48 @@ impl LiveStream {
         }
     }
 
-    /// After a reconnect's greeting: put one resize ahead of the replayed input
-    /// if the daemon is not known to have this client's latest size. The attach
-    /// itself asked to keep the shared PTY's size (`resize=keep`), and
-    /// [`Self::drop_transient_outgoing`] discarded any queued resize.
-    fn queue_missed_resize(&mut self) {
+    /// After a reconnect's greeting: discard what is never replayed, and put one
+    /// resize ahead of the replayed input if the daemon is not known to have this
+    /// client's latest size. The attach itself asked to keep the shared PTY's
+    /// size (`resize=keep`).
+    fn restage_outgoing(&mut self) {
         // Whatever the old connection carried can no longer be proven.
         self.server_size.sent = None;
-        self.apply_latest_resize();
-        let Some((rows, cols)) = self.wanted_size() else {
-            return;
-        };
-        if self.server_size.known == Some((rows, cols)) {
-            return;
-        }
+        // Held to the end, and taken before the queue as `StreamSender::resize`
+        // does: a concurrent resize is either discarded and restaged here, or
+        // queued after this, never both.
+        let latest = self
+            .latest_resize
+            .lock()
+            .expect("latest resize lock poisoned");
         let mut queue = self
             .outgoing_queue
             .lock()
             .expect("outgoing queue lock poisoned");
-        let queued_bytes = resize_text(rows, cols).len();
-        queue.queued_bytes += queued_bytes;
-        queue.entries.push_front(QueuedOutgoing {
-            message: Outgoing::Resize { rows, cols },
-            enqueued_at_ms: None,
-            queued_bytes,
-        });
+        let mut kept = VecDeque::with_capacity(queue.entries.len() + 1);
+        while let Some(entry) = queue.entries.pop_front() {
+            if matches!(&entry.message, Outgoing::Input { .. }) {
+                kept.push_back(entry);
+            } else {
+                queue.queued_bytes = queue.queued_bytes.saturating_sub(entry.queued_bytes);
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = MID_RESTAGE.take() {
+            hook();
+        }
+        if let Some((rows, cols)) = (*latest).or_else(|| self.wanted_size())
+            && self.server_size.known != Some((rows, cols))
+        {
+            let queued_bytes = resize_text(rows, cols).len();
+            queue.queued_bytes += queued_bytes;
+            kept.push_front(QueuedOutgoing {
+                message: Outgoing::Resize { rows, cols },
+                enqueued_at_ms: None,
+                queued_bytes,
+            });
+        }
+        queue.entries = kept;
     }
 
     fn drop_expired_unacked(&mut self) -> usize {

@@ -2129,6 +2129,11 @@ async fn relay_exec_owned(
                         {
                             crate::pane_recovery::Recovery::Attached(s) => {
                                 tracing::debug!(target: "thegn::sandbox", pane = id, "reattached exec session");
+                                // A resize the dead stream never took is
+                                // `current_size`, which the attach delivered.
+                                if matches!(pending_control, Some(ExecControl::Resize { .. })) {
+                                    pending_control = None;
+                                }
                                 let _ = tx.send(PaneEvent::Reattached(id)).await; // best-effort: pane may be gone
                                 wake();
                                 break Some(s);
@@ -2672,6 +2677,156 @@ mod tests {
         );
         next_frames.send(ExecFrame::Exit(0)).await.unwrap();
         task.await.unwrap();
+    }
+
+    /// The first stream dies before taking a resize: the attach sends that size
+    /// and the relay must not forward its retained copy as well.
+    #[tokio::test]
+    async fn a_resize_the_dead_stream_never_took_reaches_the_wire_once() {
+        use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+        use thegn_core::control_wire::{EventFrame, Hello, PROTO_VERSION};
+
+        /// Greet one attach and report each resize or input it sends.
+        async fn serve(mut ws: WebSocket, wire: tokio_mpsc::UnboundedSender<String>) {
+            let hello = EventFrame::Hello(Hello {
+                proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
+                server: "test".into(),
+                scopes: Vec::new(),
+                features: Vec::new(),
+                limits: Box::default(),
+            });
+            ws.send(Message::Binary(hello.encode().into()))
+                .await
+                .unwrap();
+            while let Some(Ok(message)) = ws.recv().await {
+                match message {
+                    Message::Text(text) => wire.send(text.to_string()).unwrap(),
+                    Message::Binary(_) => wire.send("input".into()).unwrap(),
+                    _ => {}
+                }
+            }
+        }
+
+        /// The daemon source, but the first stream's control side is already
+        /// closed when the relay gets it.
+        struct DyingFirst {
+            daemon: crate::daemon::client::LazyDaemonSource,
+            first_frames: Mutex<Option<tokio_mpsc::Receiver<ExecFrame>>>,
+        }
+        impl crate::pane_source::ExecSource for DyingFirst {
+            fn open<'a>(
+                &'a self,
+                spec: &'a thegn_svc::provider::ExecSpec,
+            ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+                Box::pin(async move {
+                    let first =
+                        crate::pane_source::ExecSource::attach(self, "same", spec.cols, spec.rows)
+                            .await?;
+                    let (control, _) = tokio_mpsc::channel(1);
+                    Ok(ExecSession {
+                        frames: self.first_frames.lock().unwrap().take().unwrap(),
+                        control,
+                        session_id: first.session_id,
+                    })
+                })
+            }
+            fn attach<'a>(
+                &'a self,
+                id: &'a str,
+                cols: u16,
+                rows: u16,
+            ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+                crate::pane_source::ExecSource::attach(&self.daemon, id, cols, rows)
+            }
+        }
+
+        let (wire_tx, mut wire) = tokio_mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = axum::Router::new().route(
+            "/v1/sessions/{id}/attach",
+            axum::routing::get(move |upgrade: WebSocketUpgrade| {
+                let wire = wire_tx.clone();
+                async move { upgrade.on_upgrade(move |ws| serve(ws, wire)) }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_first_frames_tx, first_frames) = tokio_mpsc::channel(1);
+        let source = Arc::new(DyingFirst {
+            daemon: crate::daemon::client::LazyDaemonSource {
+                cfg: thegn_core::config::Config::default().daemon,
+                control_addr: None,
+                worktree: None,
+                pane_request_id: None,
+                admission_root: None,
+                secret_env_file_path: None,
+                secret_env_file: None,
+                attached_once: Default::default(),
+                gap_streak: Default::default(),
+                last_client: Mutex::new(Some(thegn_svc::control::client::ControlClient::new(
+                    thegn_svc::control::client::ControlAddr::Tcp {
+                        addr,
+                        token: "fixture-token".into(),
+                    },
+                ))),
+                client_id: crate::daemon::client::pane_client_id(),
+            },
+            first_frames: Mutex::new(Some(first_frames)),
+        });
+        let (events, _events_rx) = tokio_mpsc::channel(8);
+        let (input, controls) = tokio_mpsc::channel(8);
+        let task = tokio::spawn(relay_exec(
+            1,
+            source,
+            "test".into(),
+            "local".into(),
+            ExecOpen::Open(thegn_svc::provider::ExecSpec {
+                argv: vec!["sh".into()],
+                tty: true,
+                cols: 80,
+                rows: 24,
+                env: vec![],
+                cwd: None,
+            }),
+            events,
+            None,
+            controls,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ));
+        input
+            .send(ExecControl::Resize {
+                cols: 120,
+                rows: 50,
+            })
+            .await
+            .unwrap();
+        // Forwarded after anything the relay retained, so it ends the count.
+        input
+            .send(ExecControl::Stdin(b"x".to_vec()))
+            .await
+            .unwrap();
+        let mut resizes = Vec::new();
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), wire.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if message == "input" {
+                break;
+            }
+            resizes.push(serde_json::from_str::<serde_json::Value>(&message).unwrap());
+        }
+        assert_eq!(
+            resizes,
+            vec![serde_json::json!({ "type": "resize", "rows": 50, "cols": 120 })]
+        );
+        drop(input);
+        task.await.unwrap();
+        server.abort();
     }
     use super::*;
     use std::time::Duration;
