@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2200",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-sandboxed-merge-gate"
+  ]
+}

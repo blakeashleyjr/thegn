@@ -1,0 +1,12 @@
+{
+  "change": "qualify-azure-openai-chat",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2291",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "THE-2291 lane change."
+}

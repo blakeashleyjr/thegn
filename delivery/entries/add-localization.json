@@ -1,0 +1,16 @@
+{
+  "change": "add-localization",
+  "lifecycle": "archived",
+  "disposition": "superseded-retire",
+  "owners": [
+    {
+      "issue": "THE-144",
+      "project": "Proposal Retirement & Cleanup"
+    }
+  ],
+  "summary": "Retired add-localization as superseded by openspec/changes/extend-localization-surfaces/.",
+  "successors": [
+    "openspec/changes/extend-localization-surfaces/"
+  ],
+  "archive_path": "openspec/changes/archive/2026-10-12-add-localization/"
+}

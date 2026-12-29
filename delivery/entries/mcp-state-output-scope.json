@@ -1,0 +1,13 @@
+{
+  "change": "mcp-state-output-scope",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2942",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Scope MCP state reads to the serving worktree, preserve output shape and redaction, and retain typed fetch errors.",
+  "delivered_at": "2026-12-07"
+}

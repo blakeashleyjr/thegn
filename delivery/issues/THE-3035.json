@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3035",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "group-harness-worktrees"
+  ]
+}

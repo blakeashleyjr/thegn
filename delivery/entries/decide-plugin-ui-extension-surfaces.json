@@ -1,0 +1,12 @@
+{
+  "change": "decide-plugin-ui-extension-surfaces",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-107",
+      "project": "Plugin UI Platform"
+    }
+  ],
+  "summary": "Bound sidebar, theme, and key-zone plugin contracts without claiming arbitrary rendering."
+}

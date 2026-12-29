@@ -1,0 +1,16 @@
+{
+  "change": "add-crash-reporting-and-traceability",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-119",
+      "project": "Runtime Security & Host Architecture"
+    },
+    {
+      "issue": "THE-3652",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Crash core shipped; fallback notification and end-to-end evidence remain."
+}

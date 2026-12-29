@@ -1,0 +1,13 @@
+{
+  "change": "add-workspace-zones",
+  "lifecycle": "archived",
+  "archive_path": "openspec/changes/archive/2026-11-17-add-workspace-zones/",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-139",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Zone policy and config shipped; sidebar, palette, and detail discoverability remain."
+}

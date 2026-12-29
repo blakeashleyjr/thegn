@@ -1,0 +1,13 @@
+{
+  "change": "monitor-framework",
+  "archive_path": "openspec/changes/archive/2026-11-03-monitor-framework/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-1362",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Framework layers shipped in batches 42-49; ledger ticked with evidence in batches 83 and 85 and archived in batch 85."
+}

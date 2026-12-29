@@ -45,6 +45,10 @@
     "docs/cli.md"
     "docs/api"
     "README.md"
+    "examples/plugins"
+    "test/fixtures/automation/autopilot_issue_matched.json"
+    "test/network-dependency-ratchet.txt"
+    "test/surface-gaps-ratchet.txt"
     "test/action-routes.tsv" # crates/thegn-proto/src/action_authz.rs include_str!
     "test/mutating-verbs.tsv" # crates/thegn-svc/src/control/routes.rs include_str!
     "test/api-bypass-ratchet.txt"

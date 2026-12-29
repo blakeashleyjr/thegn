@@ -1,0 +1,16 @@
+{
+  "change": "bound-idle-worktree-refresh",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2773",
+      "project": "Workspace Product & Observability"
+    },
+    {
+      "issue": "THE-3050",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Bound idle Git status and branch refresh for large worktree registries, using change signals and shared snapshots."
+}
