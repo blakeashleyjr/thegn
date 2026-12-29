@@ -142,9 +142,11 @@ Run these from a root shell in the container (`fly ssh console` or
    `[env.sprites.provider]`, `warn_hourly` and `max_hourly` under
    `[placement.fleet_budget.sprites]`, and a Fly org spend alert. The instance
    cap is not a dollar budget.
-6. Restart the container so the server reads its `[serve]` settings, wait for
-   `/health` and `/ready` on the private network, then mint client pairings with
-   `thegn-admin pair new --scope read,write`.
+6. Restart the container so the server reads its `[serve]` settings, then wait
+   until `thegn-admin session list --json` succeeds; it fails while no server is
+   running. If you set `serve.health_bind`, as on Fly, also wait for `/health` and
+   `/ready` on that address; without it neither endpoint exists. Then mint client
+   pairings with `thegn-admin pair new --scope read,write`.
 
 The secrets checklist is:
 
@@ -179,9 +181,9 @@ client:
 3. Replace the server image and restart it under supervision (on Fly, deploy
    the new versioned image tag). The always-restart supervisor brings the new
    server back with the existing `/data` state.
-4. Wait for `/health` and `/ready` to succeed on the private network and check
-   the startup log for the expected version and endpoints before connecting or
-   upgrading any client.
+4. Wait for `thegn-admin session list --json` to succeed, and for `/health` and
+   `/ready` when `serve.health_bind` is set. Check the startup log for the
+   expected version and endpoints before connecting or upgrading any client.
 5. Upgrade clients only after the new server is ready; server first is the
    supported compatibility order.
 6. Only then resume agents and pane work.
