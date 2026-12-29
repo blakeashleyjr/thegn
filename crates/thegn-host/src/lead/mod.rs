@@ -5,6 +5,8 @@
 //! Stub created by the b152 spine (lane 1); b152 lane 2 owns this file after it.
 
 pub(crate) mod group;
+#[cfg(test)]
+pub(crate) mod keychain;
 pub(crate) mod launch;
 pub(crate) mod login;
 pub(crate) mod mcp;

@@ -288,9 +288,8 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
 
     fn select_scopes(&mut self, scopes: &[ResolvedContainerScope]) {
         self.prioritized.clear();
-        self.prioritized.extend(
-            (0..scopes.len()).filter(|index| valid_scope_path(&scopes[*index].path)),
-        );
+        self.prioritized
+            .extend((0..scopes.len()).filter(|index| valid_scope_path(&scopes[*index].path)));
         self.prioritized.sort_unstable_by(|left, right| {
             let left_cpu = self
                 .previous
@@ -315,9 +314,11 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
         if remainder_count > 0 {
             let needed = MAX_CONTAINER_SCOPES_PER_TICK.saturating_sub(self.selected.len());
             self.prioritized.clear();
-            self.prioritized.extend((0..scopes.len()).filter(|index| {
-                valid_scope_path(&scopes[*index].path) && !self.priority[*index]
-            }));
+            self.prioritized.extend(
+                (0..scopes.len()).filter(|index| {
+                    valid_scope_path(&scopes[*index].path) && !self.priority[*index]
+                }),
+            );
             self.prioritized.sort_unstable_by(|left, right| {
                 let seen = |index: usize| {
                     let id = &scopes[index].id;

@@ -1,0 +1,12 @@
+{
+  "change": "isolate-ssh-projections-by-environment",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-508",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Separate SSH projection directories and ownership records by selected environment; worktree-scoped generation ownership remains open."
+}

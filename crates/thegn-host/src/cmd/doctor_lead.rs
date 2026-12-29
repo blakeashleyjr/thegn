@@ -84,7 +84,7 @@ pub(crate) fn check_channel(clamped: bool, preview_origin: Option<&str>) -> Chec
         &format!("release channel allows [lead]{origin}"),
         &format!("[lead] is configured but this release channel clamps it off{origin}"),
         Some(
-            "press Alt i to set the Lead up (it runs as a preview on stable), or use THEGN_CHANNEL=dev",
+            "press Alt i to set the Lead up (it runs as a preview on stable), or switch to the dev channel (`thegn help release-channels`)",
         ),
     )
 }
@@ -214,7 +214,7 @@ pub(crate) fn check_daemon(f: &DaemonFacts) -> Check {
             Level::Fail,
             format!("the daemon runs on the {c} channel, where [lead] is off"),
             Some(
-                "set the Lead up again from Alt i (it marks [lead] as a preview), or use THEGN_CHANNEL=dev",
+                "set the Lead up again from Alt i (it marks [lead] as a preview), or switch to the dev channel (`thegn help release-channels`)",
             ),
         );
     }

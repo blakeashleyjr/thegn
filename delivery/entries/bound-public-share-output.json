@@ -1,0 +1,13 @@
+{
+  "change": "bound-public-share-output",
+  "lifecycle": "archived",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-325",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Bounded public-share output and redacted diagnostics passed scoped strict lint and 35 isolated share tests. This subtask is delivered; full THE-325 credential isolation remains open.",
+  "archive_path": "openspec/changes/archive/2026-09-30-bound-public-share-output/"
+}

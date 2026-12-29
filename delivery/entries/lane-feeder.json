@@ -1,0 +1,12 @@
+{
+  "change": "lane-feeder",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2964",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Add pure candidate selection and safe tracker body handling for feeding the durable lane queue."
+}

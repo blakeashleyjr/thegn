@@ -1,0 +1,7 @@
+{
+  "issue": "THE-229",
+  "project": "Alpha Reliability & State Compatibility",
+  "changes": [
+    "fence-merge-queue-transitions"
+  ]
+}

@@ -1801,7 +1801,11 @@ fn deny_entries(homes: &[PathBuf]) -> Vec<PathBuf> {
         .iter()
         .flat_map(|h| SEALED_HOME_DENY.iter().map(move |d| h.join(d)))
         .chain(SEALED_ABS_DENY.iter().map(PathBuf::from))
-        .chain(protected_state_homes().into_iter().map(|dir| dir.join("thegn")))
+        .chain(
+            protected_state_homes()
+                .into_iter()
+                .map(|dir| dir.join("thegn")),
+        )
         .collect::<Vec<_>>();
     if let Some(home) = homes.first() {
         let env = |key: &str| std::env::var_os(key);
@@ -2793,7 +2797,11 @@ mod tests {
                 ro: true,
                 cache: false,
             };
-            assert!(sealed_denies_mount(&mount, &home), "{}", protected.display());
+            assert!(
+                sealed_denies_mount(&mount, &home),
+                "{}",
+                protected.display()
+            );
         }
 
         let worktree = tempfile::tempdir().unwrap();
@@ -3649,7 +3657,10 @@ mod tests {
         let snapshots = dir.path().join("shell_snapshots");
         let runtime = agent_runtime_state_paths("codex", "auth.json", dir.path());
         assert!(!runtime.contains(&snapshots), "{runtime:?}");
-        assert!(runtime.contains(&dir.path().join("sessions")), "{runtime:?}");
+        assert!(
+            runtime.contains(&dir.path().join("sessions")),
+            "{runtime:?}"
+        );
         let (pinned, _) = agent_exec_config_paths("codex", dir.path());
         assert!(pinned.contains(&snapshots), "{pinned:?}");
         let pins: Vec<Mount> = agent_exec_config_mounts("codex", dir.path())

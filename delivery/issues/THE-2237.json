@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2237",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "terminal-search-rendered-history"
+  ]
+}

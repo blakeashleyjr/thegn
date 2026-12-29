@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2173",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-lead-tab"
+  ]
+}

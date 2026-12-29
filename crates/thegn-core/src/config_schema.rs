@@ -118,14 +118,12 @@ mod tests {
 
     #[test]
     fn path_defaults_do_not_embed_the_environment() {
-        let _env = crate::testenv::EnvGuard::set(&[
-            ("HOME", "/schema-probe-home"),
-            ("THEGN_DIR", "/schema-probe-dir"),
-        ]);
+        let state = crate::testenv::IsolatedState::new();
         let schema = published();
         for (key, default) in PATH_DEFAULTS {
             assert_eq!(schema["properties"][*key]["default"], *default, "{key}");
         }
-        assert!(!schema.to_string().contains("schema-probe"));
+        let root = state.root().to_string_lossy().into_owned();
+        assert!(!schema.to_string().contains(&root), "{root}");
     }
 }

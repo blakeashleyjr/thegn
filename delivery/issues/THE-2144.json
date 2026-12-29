@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2144",
+  "project": "Sandbox & Remote 00: Shared contracts",
+  "changes": [
+    "gate-devcontainer-privileges"
+  ]
+}

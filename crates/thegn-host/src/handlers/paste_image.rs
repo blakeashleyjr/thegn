@@ -599,9 +599,7 @@ mod tests {
         assert!(remote_path_from_stdout(b"", "img-1-aa.png").is_err());
         assert!(remote_path_from_stdout(b" \n\n", "img-1-aa.png").is_err());
         // Unframed legacy/diagnostic output is refused.
-        assert!(
-            remote_path_from_stdout(b"/home/u/paste/img-1-aa.png\n", "img-1-aa.png").is_err()
-        );
+        assert!(remote_path_from_stdout(b"/home/u/paste/img-1-aa.png\n", "img-1-aa.png").is_err());
         // Truncated frames (missing either delimiter) are refused.
         assert!(remote_path_from_stdout(&clean[..clean.len() - 1], "img-1-aa.png").is_err());
         assert!(remote_path_from_stdout(&clean[1..], "img-1-aa.png").is_err());
@@ -610,11 +608,8 @@ mod tests {
             remote_path_from_stdout(&framed_record(b"/tmp/other.png"), "img-1-aa.png").is_err()
         );
         assert!(
-            remote_path_from_stdout(
-                &framed_record(b"relative/img-1-aa.png"),
-                "img-1-aa.png"
-            )
-            .is_err()
+            remote_path_from_stdout(&framed_record(b"relative/img-1-aa.png"), "img-1-aa.png")
+                .is_err()
         );
         let mut invalid_utf8 = framed_record(b"/tmp/");
         invalid_utf8.extend_from_slice(b"\xff/img-1-aa.png");
@@ -652,8 +647,8 @@ mod tests {
             "-c",
             r#"printf '/tmp/cache\n%20000s\n\000%s\000' '' /remote/paste/img-1-aa.png"#,
         ]);
-        let outcome = drive_child(cmd, &[], std::time::Duration::from_secs(20), 8)
-            .expect("child completes");
+        let outcome =
+            drive_child(cmd, &[], std::time::Duration::from_secs(20), 8).expect("child completes");
 
         assert!(outcome.success, "stderr: {}", outcome.stderr);
         assert!(outcome.stdout_truncated);

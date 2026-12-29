@@ -315,8 +315,7 @@ fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
     let verdict = trust_token(admitted);
     let mut native_line = format!(
         "  native: trusted_native={}; gated by [{}]; {verdict}",
-        plugin.spec.trusted_native,
-        gated_by
+        plugin.spec.trusted_native, gated_by
     );
     if plugin.trusted_native_ignored {
         native_line.push_str("; trusted_native in plugin.toml ignored");
@@ -911,7 +910,10 @@ mod tests {
         };
         let lines = status_lines(&reply);
         assert!(lines[1].starts_with("cookie  0"), "{lines:?}");
-        assert!(!lines[1].contains(thegn_core::log_redact::REDACTED), "{lines:?}");
+        assert!(
+            !lines[1].contains(thegn_core::log_redact::REDACTED),
+            "{lines:?}"
+        );
     }
 
     #[test]

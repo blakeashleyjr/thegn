@@ -34,3 +34,6 @@ search.rs
 # menu.rs (fint-5 lane): TEST-ONLY literals asserting a rendered caret/glyph
 # survives wide-character clipping; production menu glyphs are unchanged.
 menu.rs
+
+# Not a caret — the terminal QR code's dark/light modules.
+qr.rs

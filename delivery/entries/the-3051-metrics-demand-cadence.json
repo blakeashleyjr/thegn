@@ -1,0 +1,13 @@
+{
+  "change": "the-3051-metrics-demand-cadence",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3051",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Gate base metrics on visible or armed consumers, keep targeted process readings alive at consumer cadence, and reuse targeted PID and cgroup-slice read storage.",
+  "delivered_at": "2026-12-04"
+}

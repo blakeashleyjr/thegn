@@ -1,0 +1,13 @@
+{
+  "change": "select-before-snapshot",
+  "archive_path": "openspec/changes/archive/2026-10-19-select-before-snapshot/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-595",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Discover without mutation, then snapshot only selected confirmed local worktrees; prove native outcome and no-sweep behavior privately."
+}

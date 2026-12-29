@@ -5,8 +5,8 @@
 //! Stub created by the b152 spine (lane 1); filled by b152 lane 4.
 
 use crate::notification::{Notification, NotificationKind};
-use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// Default and maximum `limit` for `notifications.list`.
 pub const DEFAULT_LIMIT: usize = 50;
@@ -14,7 +14,7 @@ pub const MAX_LIMIT: usize = 500;
 
 /// `notifications.list` request.
 #[derive(Debug, Deserialize, Default, Clone, Serialize, JsonSchema)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NotificationsListRequest {
     pub kind: Option<String>,
     pub unread: Option<bool>,
@@ -75,7 +75,7 @@ pub fn clip_message(s: &str) -> String {
 
 /// `notifications.ack` request; exactly one selector.
 #[derive(Debug, Deserialize, Default, Clone, Serialize, JsonSchema)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NotificationsAckRequest {
     pub id: Option<i64>,
     pub all: Option<bool>,

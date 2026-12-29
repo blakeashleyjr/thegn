@@ -228,8 +228,8 @@ impl App {
         }?;
         let w = self.worktrees.iter().find(|w| w.path == path)?;
         let d = self.sb.detail.as_ref().and_then(|d| d.get(&path));
-        let pinned = d.is_some_and(|d| d.pinned)
-            || self.surfaces.prefs.pinned_worktrees.contains(&path);
+        let pinned =
+            d.is_some_and(|d| d.pinned) || self.surfaces.prefs.pinned_worktrees.contains(&path);
         Some(Target {
             branch: w.branch.clone(),
             repo_root: w.repo_root.clone(),

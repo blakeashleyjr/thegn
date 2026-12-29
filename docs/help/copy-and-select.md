@@ -22,11 +22,11 @@ Getting text out of a pane, and finding it in the first place.
 
 ## Copying
 
-| Key                            | Copies                                      |
-| ------------------------------ | ------------------------------------------- |
-| `Ctrl-Shift-c`                 | the current selection                      |
-| `Ctrl-Alt-Shift-c`             | the current selection (fallback)           |
-| `Ctrl-Alt-c`                   | the whole pane, ignoring any selection     |
+| Key                | Copies                                 |
+| ------------------ | -------------------------------------- |
+| `Ctrl-Shift-c`     | the current selection                  |
+| `Ctrl-Alt-Shift-c` | the current selection (fallback)       |
+| `Ctrl-Alt-c`       | the whole pane, ignoring any selection |
 
 Drag with the mouse to select; the drag itself copies on release. The text stays
 highlighted after you let go, and moves with its line as output scrolls it. The

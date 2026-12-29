@@ -209,7 +209,12 @@ fn run_structural_results(
         } else {
             for m in &matches {
                 let text = m.text.replace('\n', "⏎");
-                outln!("{}:{}: {}", display_text(&m.path), m.line, display_text(&text));
+                outln!(
+                    "{}:{}: {}",
+                    display_text(&m.path),
+                    m.line,
+                    display_text(&text)
+                );
             }
             outln!(
                 "{} match(es){}",

@@ -1,0 +1,13 @@
+{
+  "change": "add-pipeline-supervisor-policy",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-703",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "Give the pipeline a policy layer that classifies, approves and plans without hard-coding judgement.",
+  "archive_path": "openspec/changes/archive/2026-10-06-add-pipeline-supervisor-policy/"
+}
