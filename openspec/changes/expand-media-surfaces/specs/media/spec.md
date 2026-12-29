@@ -17,7 +17,6 @@ later snapshot arrives.
 - **THEN** the event loop repaints at the interval's trailing edge with the
   updated position
 
-
 ### Requirement: Media display metadata is decoded and filtered safely
 
 MPD display metadata (`Title`, `Artist`, `Album`, and `AlbumArtist`) MAY

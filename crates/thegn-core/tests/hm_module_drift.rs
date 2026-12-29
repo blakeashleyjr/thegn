@@ -32,13 +32,15 @@ const OMITTED: &[(&str, &str)] = &[
     ),
     ("window_margin", "terminal geometry is host-specific"),
     ("default_folder", "worktree filing policy is not exposed"),
+    (
+        "channel",
+        "the release channel is a per-instance opt-in, not exposed",
+    ),
     ("profile", "profile selection is host-specific"),
     ("keymap_preset", "keymap presets are host-specific"),
     ("accounts", "coding-agent accounts are not exposed"),
     ("pins", "workspace pin state is not exposed"),
     ("tasks", "task definitions are not exposed"),
-    ("workflow", "workflow selection and pause policy are run policy, not exposed"),
-    ("workflows", "workflow charts are not exposed in Home Manager"),
     ("worktree_templates", "worktree templates are not exposed"),
     ("presets", "launch presets are not exposed"),
     ("git_commands", "custom git commands are not exposed"),
@@ -137,11 +139,6 @@ const OMITTED: &[(&str, &str)] = &[
     ("autopilot", "autopilot policy is not exposed"),
     ("jobs", "selected job runner is not exposed"),
     ("pipeline", "pipeline definitions are not exposed"),
-    (
-        "workflow",
-        "workflow selection and pause policy are not exposed",
-    ),
-    ("workflows", "workflow chart definitions are not exposed"),
     ("skills", "skill configuration is not exposed"),
     ("media.mpd.password", "credentials are not exposed"),
     ("voice", "voice input is not exposed"),
@@ -2648,6 +2645,7 @@ fn every_nix_enum_matches_its_destination_enum() {
         ),
         ("weatherProvider", "weather.provider"),
         ("weatherUnits", "weather.units"),
+        ("clipboardCopyPane", "clipboard.copy_pane"),
     ];
     let enums = enum_lists(&module_src());
     let actual_names: BTreeSet<&str> = enums.iter().map(|(name, _)| name.as_str()).collect();

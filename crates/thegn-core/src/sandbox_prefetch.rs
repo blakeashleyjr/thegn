@@ -88,8 +88,8 @@ pub fn prefetch_image(spec: &SandboxSpec) -> anyhow::Result<()> {
     ]);
     progress::emit(SandboxPhase::ImageProbe { image: img.clone() });
     match status_with_timeout(&exists_argv, PROBE_TIMEOUT) {
-        Some(true) => progress::emit(SandboxPhase::PhaseDone),
-        Some(false) => {
+        Ok(true) => progress::emit(SandboxPhase::PhaseDone),
+        Ok(false) => {
             let mut pull_argv = oci_prefix(spec);
             pull_argv.extend(pull_verb(spec.backend).iter().map(|s| (*s).to_string()));
             pull_argv.push(img.clone());
@@ -104,7 +104,7 @@ pub fn prefetch_image(spec: &SandboxSpec) -> anyhow::Result<()> {
         // The probe itself wedged: the runtime is unhealthy (stuck machine,
         // broken storage) — fail the candidate so the backend chain falls
         // through instead of trusting a pull to behave.
-        None => {
+        Err(_) => {
             let err = format!("{rt} not responding (image probe timed out)");
             progress::emit(SandboxPhase::PhaseFailed { err: err.clone() });
             anyhow::bail!(err);
@@ -433,14 +433,16 @@ mod tests {
         let ready = dir.path().join("descendant-ready");
         let marker = dir.path().join("descendant-finished");
         let script = format!(
-            "sh -c 'touch \"{}\"; sleep 0.3; touch \"{}\"' & wait",
+            "sh -c 'touch \"{}\"; sleep 2.5; touch \"{}\"' & wait",
             ready.to_string_lossy(),
             marker.to_string_lossy()
         );
         let argv = vec!["sh".to_string(), "-c".to_string(), script];
-        assert!(!pull_streaming(&argv, Duration::from_millis(50)));
+        // Two nested shells must start before the deadline, so it leaves room
+        // for a loaded host. The descendant always outlives it.
+        assert!(!pull_streaming(&argv, Duration::from_secs(2)));
         assert!(ready.exists(), "the descendant started before cancellation");
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "a pull descendant survived the deadline");
     }
 

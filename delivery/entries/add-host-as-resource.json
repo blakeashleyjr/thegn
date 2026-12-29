@@ -1,0 +1,12 @@
+{
+  "change": "add-host-as-resource",
+  "lifecycle": "active",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-115",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Host substrate exists; readiness UI, warm volumes, and cloud lowering remain."
+}

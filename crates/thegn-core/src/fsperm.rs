@@ -378,7 +378,7 @@ fn rotate_log_if_over_checked(
 }
 
 /// Open a regular file while following a final-component symlink.
-pub(crate) fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
     open_regular_file(path, false)
 }
 
@@ -397,7 +397,8 @@ pub fn read_regular_text_bounded(path: &Path, max_bytes: u64) -> std::io::Result
         ));
     }
     let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -880,9 +881,7 @@ pub fn open_or_create_owner_only_lock(path: &Path) -> std::io::Result<std::fs::F
         )
         .map_err(nix_io_error)?;
         let stat = fstat(&fd).map_err(nix_io_error)?;
-        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG)
-            || stat.st_uid != geteuid().as_raw()
-        {
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG) || stat.st_uid != geteuid().as_raw() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "lock path is not an owned regular file",
@@ -932,14 +931,33 @@ pub fn open_or_create_owner_only_lock(path: &Path) -> std::io::Result<std::fs::F
 /// Tighten an existing regular file to owner-only without following a final
 /// symlink. Missing paths are ignored; a symlink or non-regular entry is
 /// refused rather than chmodded through.
+///
+/// On Unix the file is never opened. Closing any descriptor of a file drops
+/// every POSIX lock the process holds on it, and SQLite keeps such locks on the
+/// sidecars this is called for: losing them let another process truncate the
+/// shared-memory index while it was mapped here, which is a SIGBUS.
 pub fn restrict_existing_regular_to_owner(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        match open_regular_file(path, true) {
-            Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o600)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+        use nix::errno::Errno;
+        use nix::fcntl::AT_FDCWD;
+        use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, lstat};
+        let stat = match lstat(path) {
+            Ok(stat) => stat,
+            Err(Errno::ENOENT) => return Ok(()),
+            Err(error) => return Err(std::io::Error::from_raw_os_error(error as i32)),
+        };
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        let mode = Mode::from_bits_truncate(0o600);
+        // A symlink swapped in after the check is still not followed.
+        match fchmodat(AT_FDCWD, path, mode, FchmodatFlags::NoFollowSymlink) {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
         }
     }
     #[cfg(windows)]
@@ -2451,8 +2469,8 @@ impl PrivateDir {
                 unlink_if_same(&self.fd, temporary.as_str(), expected);
                 return Err(nix_io_error(error));
             }
-            let sync = inject_dir_sync()
-                .and_then(|()| nix::unistd::fsync(&self.fd).map_err(nix_io_error));
+            let sync =
+                inject_dir_sync().and_then(|()| nix::unistd::fsync(&self.fd).map_err(nix_io_error));
             if strict_directory_sync {
                 finish_strict_directory_sync(sync)?;
             } else {
@@ -3241,6 +3259,7 @@ impl RootedDir {
                 let staged = fchmod(&file, Mode::from_bits_truncate(0o600))
                     .map_err(nix_io_error)
                     .and_then(|()| file.write_all(bytes))
+                    .and_then(|()| inject_write())
                     .and_then(|()| file.sync_all());
                 let result = match staged {
                     Ok(()) => renameat(&self.fd, temporary.as_str(), &self.fd, name_path)
@@ -3989,8 +4008,8 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(&probe)?;
     // Keep setuid/setgid/sticky too (`mode & 0o7777`): under a setgid parent a
     // normal mkdir inherits S_ISGID, and later files need the shared group.
-    let mode_result = std::fs::metadata(&probe)
-        .map(|metadata| full_mode_bits_from_metadata(&metadata));
+    let mode_result =
+        std::fs::metadata(&probe).map(|metadata| full_mode_bits_from_metadata(&metadata));
     let remove_result = std::fs::remove_dir(&probe);
     remove_result?;
     let mode = mode_result?;
@@ -4107,6 +4126,35 @@ Set-Acl -LiteralPath $path -AclObject $acl"#
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// SQLite locks its sidecars with POSIX locks, which the process loses when
+    /// it closes any descriptor of the file. Opening one to tighten its mode
+    /// dropped the locks of every connection already using it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tightening_a_file_keeps_the_posix_locks_held_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db-shm");
+        let file = std::fs::File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // SAFETY: an all-zero `flock` is valid: a whole-file lock at offset 0.
+        let mut lock: nix::libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = nix::libc::F_WRLCK as _;
+        nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_SETLK(&lock)).unwrap();
+        let inode = format!(":{} ", file.metadata().unwrap().ino());
+        let locked = || {
+            std::fs::read_to_string("/proc/locks")
+                .unwrap()
+                .lines()
+                .any(|line| line.contains("POSIX") && line.contains(&inode))
+        };
+        assert!(locked());
+
+        restrict_existing_regular_to_owner(&path).unwrap();
+
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(locked(), "tightening the mode released the lock");
+    }
 
     #[test]
     fn private_write_temp_names_carry_no_pid_or_time() {
@@ -6058,13 +6106,8 @@ mod tests {
 
     #[test]
     fn bounded_read_reports_capacity_overflow_without_panicking() {
-        let error = read_bounded(
-            &b""[..],
-            usize::MAX as u64,
-            usize::MAX as u64,
-            "big",
-        )
-        .unwrap_err();
+        let error =
+            read_bounded(&b""[..], usize::MAX as u64, usize::MAX as u64, "big").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
     }
 

@@ -411,10 +411,7 @@ fn dormant_missing_checkout_membership_is_cached_until_prune_probe_refresh() {
 #[test]
 fn hydration_reads_activity_snapshot_once() {
     let dir = tempfile::tempdir().unwrap();
-    let _env = thegn_core::testenv::EnvGuard::set(&[(
-        "THEGN_DIR",
-        dir.path().to_str().unwrap(),
-    )]);
+    let _env = thegn_core::testenv::EnvGuard::set(&[("THEGN_DIR", dir.path().to_str().unwrap())]);
     let db = thegn_core::db::Db::open_memory().unwrap();
     db.put_worktree("app/home", "/tmp/repo", "/tmp/app", "main", None, None)
         .unwrap();
@@ -435,8 +432,8 @@ fn hydration_reads_activity_snapshot_once() {
     );
     assert_eq!(
         thegn_core::activity::snapshot_load_count() - before,
-        1,
-        "hydration must read activity.json once and share it with lifecycle and attention"
+        0,
+        "the poll returns the entries it saved; lifecycle and attention must share them, not re-read activity.json"
     );
 }
 

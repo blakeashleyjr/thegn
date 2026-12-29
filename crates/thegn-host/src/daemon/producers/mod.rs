@@ -65,13 +65,46 @@ pub(crate) enum TickOutcome {
     Skipped(&'static str),
 }
 
+/// Run `test` (its full path) alone in a child process, for tests that drive
+/// the process-wide connectivity holder. Returns `true` in the child, where
+/// the body runs, and `false` in the parent once the child has passed.
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test waits for its child"
+)]
+pub(crate) fn in_own_process(test: &str) -> bool {
+    const MARKER: &str = "THEGN_CONNECTIVITY_TEST_CHILD";
+    if std::env::var(MARKER).as_deref() == Ok(test) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(MARKER, test)
+        .env("NO_PROXY", "*")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 /// The handles `install` stores; absent unless `headless_producers` is on.
 struct Installed {
     svc: Arc<DaemonService>,
-    cfg: Arc<Config>,
     handle: Handle,
     /// This daemon is a server (`thegn serve`).
     serve: bool,
+}
+
+/// The configuration the producers read right now: the service's, which a
+/// reload replaces (THE-4109).
+fn config(inst: &Installed) -> Arc<Config> {
+    crate::daemon::view_config::current(&inst.svc)
 }
 
 /// One armed kind's task.
@@ -123,15 +156,7 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>, serve: bool) {
         tracing::warn!(target: "thegn::producers", "producers not installed: no tokio runtime");
         return;
     };
-    if INSTALLED
-        .set(Installed {
-            svc,
-            cfg,
-            handle,
-            serve,
-        })
-        .is_err()
-    {
+    if INSTALLED.set(Installed { svc, handle, serve }).is_err() {
         return;
     }
     INSTALLS.fetch_add(1, Ordering::SeqCst);
@@ -150,7 +175,7 @@ pub(crate) fn rearm() {
 
 async fn rearm_now(inst: &'static Installed) {
     let _serial = REARM.lock().await;
-    let cfg = inst.cfg.clone();
+    let cfg = config(inst);
     let serve = inst.serve;
     let wanted: BTreeSet<ProducerKind> = tokio::task::spawn_blocking(move || wanted_kinds(&cfg, serve))
         .await
@@ -175,7 +200,7 @@ async fn rearm_now(inst: &'static Installed) {
         let stop = inst.svc.shutdown.child_token();
         let task = inst
             .handle
-            .spawn(run_kind(kind, generation, inst.cfg.clone(), stop.clone()));
+            .spawn(run_kind(kind, generation, inst, stop.clone()));
         tasks.insert(
             kind,
             Armed {
@@ -365,7 +390,7 @@ pub(crate) fn status_reply() -> thegn_core::producer_status::ProducersStatusRepl
         .collect();
     ProducersStatusReply {
         installed: installed.is_some(),
-        headless: installed.is_some_and(|inst| inst.cfg.daemon.headless_producers),
+        headless: installed.is_some_and(|inst| config(inst).daemon.headless_producers),
         kinds,
         inbox,
     }
@@ -597,14 +622,20 @@ fn release_if_owner(kind: ProducerKind, generation: u64, pid: i64) {
 
 /// One armed kind's loop. Exits on disarm or daemon shutdown (both cancel
 /// `stop`) and then releases its lease.
-async fn run_kind(kind: ProducerKind, generation: u64, cfg: Arc<Config>, stop: CancellationToken) {
+async fn run_kind(
+    kind: ProducerKind,
+    generation: u64,
+    inst: &'static Installed,
+    stop: CancellationToken,
+) {
     let pid = i64::from(std::process::id());
-    let cadence_secs = cadence_secs(kind, &cfg);
-    let cadence = Duration::from_secs(cadence_secs);
     let mut warned_not_held = false;
     while !stop.is_cancelled() {
         let started = Instant::now();
-        let pass_cfg = cfg.clone();
+        // Read per pass so a running kind follows a config reload (THE-4109).
+        let pass_cfg = config(inst);
+        let cadence_secs = cadence_secs(kind, &pass_cfg);
+        let cadence = Duration::from_secs(cadence_secs);
         let pass_stop = stop.clone();
         let result = tokio::task::spawn_blocking(move || {
             pass(
@@ -666,7 +697,7 @@ mod tests {
 
     #[test]
     fn the_uninstalled_owner_arms_nothing() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         rearm();
         assert!(!armed_any());
         assert!(status().iter().all(|(_, armed)| !armed));
@@ -710,7 +741,7 @@ mod tests {
 
     #[test]
     fn status_reply_lists_every_kind_the_leases_and_inbox_accounts() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         rearm_debounced();
         assert_eq!(
             LAST_DEBOUNCED_REARM_MS.load(Ordering::SeqCst),
@@ -793,7 +824,7 @@ mod tests {
 
     #[test]
     fn take_over_needs_a_dead_or_implausible_holder() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = thegn_core::db::Db::open().unwrap();
         let now = now_ms();
         let me = 100;
@@ -826,7 +857,7 @@ mod tests {
 
     #[test]
     fn the_inbox_arms_only_with_an_enabled_implemented_account() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut cfg = Config::default();
         cfg.daemon.enabled = true;
         cfg.daemon.headless_producers = true;
@@ -866,7 +897,7 @@ mod tests {
 
     #[test]
     fn nothing_is_wanted_with_headless_producers_off() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut cfg = Config::default();
         cfg.pr_queue.enabled = true;
         cfg.daemon.enabled = true;
@@ -879,7 +910,7 @@ mod tests {
     /// that producer on `[pr_queue] enabled` alone; nothing else rides along.
     #[test]
     fn a_serving_daemon_drives_the_pr_queue_without_the_opt_in() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut cfg = Config::default();
         cfg.daemon.enabled = true;
         cfg.inbox.enabled = true;
@@ -911,7 +942,7 @@ mod tests {
 
     #[test]
     fn a_second_holder_skips_the_tick() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         // A live process that is not us (our parent: the test runner), so the
         // lease is credible and is not taken over.
@@ -963,7 +994,7 @@ mod tests {
 
     #[test]
     fn a_superseded_task_neither_acquires_nor_ticks() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         let pid = i64::from(std::process::id());
         let result = pass(
@@ -981,7 +1012,7 @@ mod tests {
 
     #[test]
     fn a_paused_runtime_renews_but_does_not_tick() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         let pid = i64::from(std::process::id());
         let db = thegn_core::db::Db::open().unwrap();
@@ -1000,7 +1031,7 @@ mod tests {
 
     #[test]
     fn shutdown_during_a_tick_prevents_its_final_lease_renewal() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = Arc::new(Config::default());
         let pid = i64::from(std::process::id());
         let stop = CancellationToken::new();
@@ -1053,7 +1084,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_disarmed_task_releases_its_lease_but_not_a_successors() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let pid = i64::from(std::process::id());
         let db = thegn_core::db::Db::open().unwrap();
         let acquire = || {

@@ -299,6 +299,7 @@ impl Accumulator {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     return Ok((false, false));
                 }
+                self.capture.read_error = true;
                 return Err(error);
             }
             let bytes = &buf[..count as usize];
@@ -496,6 +497,8 @@ const GLOBAL_SCAN_CACHE: Duration = Duration::from_millis(50);
 thread_local! {
     static PROC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GLOBAL_PROC_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Fault injection: fail the next `ProcStatReader::read` with this errno.
+    static PROC_STAT_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -599,6 +602,10 @@ impl ProcStatReader {
     fn read(&mut self, name: &std::ffi::OsStr) -> io::Result<&[u8]> {
         #[cfg(test)]
         PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
+        #[cfg(test)]
+        if let Some(errno) = PROC_STAT_ERRNO.with(std::cell::Cell::take) {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         self.path.push(name);
         self.path.push("stat");
         self.stat.clear();
@@ -608,6 +615,14 @@ impl ProcStatReader {
         self.path.pop();
         read.map(|_| self.stat.as_slice())
     }
+}
+
+/// Whether a `/proc/<pid>/stat` read failed because the process is gone. One
+/// that exits before the open gives ENOENT; one reaped between the open and the
+/// read gives ESRCH.
+#[cfg(target_os = "linux")]
+fn proc_entry_vanished(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 
 #[cfg(target_os = "linux")]
@@ -649,7 +664,7 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
         };
         let stat = match reader.read(&name) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if proc_entry_vanished(&error) => continue,
             Err(_) => return true,
         };
         let Some((state, pgrp)) = proc_stat_state_pgrp(stat) else {
@@ -673,15 +688,16 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
         let entry = entry.ok()?;
         let name = entry.file_name();
         if name
-            .to_str().is_none_or(|name| name.parse::<libc::pid_t>().is_err())
+            .to_str()
+            .is_none_or(|name| name.parse::<libc::pid_t>().is_err())
         {
             continue;
         }
         let stat = match reader.read(&name) {
             Ok(stat) => stat,
-            // A process can exit between readdir and stat. Treat ENOENT as a
-            // vanished member; any other failure makes the observation incomplete.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // A vanished process is not a member; any other failure makes the
+            // observation incomplete.
+            Err(error) if proc_entry_vanished(&error) => continue,
             Err(_) => return None,
         };
         let (state, pgrp) = proc_stat_state_pgrp(stat)?;
@@ -801,11 +817,7 @@ fn proc_stat_live_in_session_group(
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     Some(
-        state != b'Z'
-            && state != b'X'
-            && state != b'x'
-            && pgrp == pid
-            && member_session == session,
+        state != b'Z' && state != b'X' && state != b'x' && pgrp == pid && member_session == session,
     )
 }
 
@@ -1159,6 +1171,7 @@ fn drain(
             Ok(result) => result,
             // A failed stdout read must not skip this call's stderr read.
             Err(_error) => {
+                out.capture.read_error = true;
                 pipes.out_open = false;
                 (false, false)
             }
@@ -1176,6 +1189,7 @@ fn drain(
         let (_, overflow) = match err.read(pipe.as_raw_fd(), &mut *pipes.consume) {
             Ok(result) => result,
             Err(_error) => {
+                err.capture.read_error = true;
                 pipes.err_open = false;
                 return Ok(result);
             }
@@ -1950,6 +1964,24 @@ mod tests {
         assert!(global_group_scan(&missing, 1234));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_scans_skip_a_process_reaped_between_open_and_read() {
+        let root = tempfile::tempdir().unwrap();
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', 301), "");
+        for errno in [libc::ESRCH, libc::ENOENT] {
+            PROC_STAT_ERRNO.with(|next| next.set(Some(errno)));
+            assert_eq!(owner_group_scan(root.path(), 1234), Some(false));
+            PROC_STAT_ERRNO.with(|next| next.set(Some(errno)));
+            assert!(!global_group_scan(root.path(), 1234));
+        }
+        // Any other read failure still leaves the group unverified.
+        PROC_STAT_ERRNO.with(|next| next.set(Some(libc::EIO)));
+        assert_eq!(owner_group_scan(root.path(), 1234), None);
+        PROC_STAT_ERRNO.with(|next| next.set(Some(libc::EIO)));
+        assert!(global_group_scan(root.path(), 1234));
+    }
+
     #[test]
     fn owner_suppresses_signal_when_leader_identity_is_lost() {
         let guard = Guard {
@@ -2070,10 +2102,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let pid = fixture_group_pid();
         fake_proc_process(root.path(), pid, &fake_proc_stat(pid, 'Z', pid), "");
-        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        // A live member would end the scan early, at a point that depends on
+        // the directory order.
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'Z', pid), "");
         PROC_READS.with(|reads| reads.set(0));
         let mut scan = LivenessScan::default();
-        assert!(reaped_group_live(root.path(), pid, &mut scan));
+        assert!(!reaped_group_live(root.path(), pid, &mut scan));
         // One directory listing plus the two fixture stat reads; the reaped
         // leader is not probed separately before the group scan.
         PROC_READS.with(|reads| assert_eq!(reads.get(), 3));
@@ -4066,6 +4100,7 @@ mod tests {
         assert!(matches!(drain(&mut pipes, &mut out, &mut err), Ok(None)));
 
         assert!(!pipes.out_open);
+        assert!(out.capture.read_error);
         assert!(pipes.err_open);
         assert_eq!(err.capture.bytes, b"diagnostic");
     }

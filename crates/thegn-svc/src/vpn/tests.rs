@@ -1022,7 +1022,10 @@ fn legacy_relative_xdg_state_home_maps_to_the_previous_root() {
         legacy_state_root_path_from(Some(""), abs_home, &home_root),
         None
     );
-    assert_eq!(legacy_state_root_path_from(None, abs_home, &home_root), None);
+    assert_eq!(
+        legacy_state_root_path_from(None, abs_home, &home_root),
+        None
+    );
     let absolute_root = PathBuf::from("/var/state/thegn");
     assert_eq!(
         legacy_state_root_path_from(Some("/var/state"), abs_home, &absolute_root),
@@ -1695,6 +1698,7 @@ fn captured(bytes: &[u8], truncated: bool) -> thegn_proc::Capture {
         bytes: bytes.to_vec(),
         total: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         truncated,
+        read_error: false,
         eof: true,
     }
 }

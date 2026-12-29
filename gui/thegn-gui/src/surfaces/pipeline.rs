@@ -8,7 +8,7 @@
 
 use thegn_proto::view::{PipelineRowView, PipelineView};
 
-pub const FEATURE: &str = "pipeline.v1";
+pub const FEATURE: &str = thegn_proto::features::FEATURE_PIPELINE_V1;
 pub const STAGE_HEADER_H: f32 = 14.0;
 
 #[derive(Clone, Debug, Default)]

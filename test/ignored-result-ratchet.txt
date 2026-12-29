@@ -24,7 +24,7 @@
 # Each is pinned with its own reason, because a blanket pin is how a rule stops
 # meaning anything:
 #
-#   control/tests.rs     test scaffolding: a broadcast send with no receiver, the
+#   control/tests/       test scaffolding: a broadcast send with no receiver, the
 #                        server task's result at shutdown, and three socket closes
 #   test_support/ratchet.rs, thegn-media/ratchet.rs, thegn-metrics/ratchet.rs
 #                        NOT ignores at all — these hold `let _ = …spawn()` as TEST
@@ -322,9 +322,14 @@ crates/thegn-svc/src/bin/fake_lsp.rs
 crates/thegn-svc/src/bridge/mod.rs
 crates/thegn-svc/src/calendar/tests.rs
 crates/thegn-svc/src/control/client.rs
-crates/thegn-svc/src/control/grpc.rs
 crates/thegn-svc/src/control/http.rs
-crates/thegn-svc/src/control/tests.rs
+crates/thegn-svc/src/control/tests/device.rs
+crates/thegn-svc/src/control/tests/events.rs
+crates/thegn-svc/src/control/tests/fakes.rs
+crates/thegn-svc/src/control/tests/iroh_client.rs
+crates/thegn-svc/src/control/tests/mod.rs
+crates/thegn-svc/src/control/tests/pairing.rs
+crates/thegn-svc/src/control/tests/tickets.rs
 crates/thegn-svc/src/fly/mod.rs
 crates/thegn-svc/src/git/branch.rs
 crates/thegn-svc/src/git/mod.rs

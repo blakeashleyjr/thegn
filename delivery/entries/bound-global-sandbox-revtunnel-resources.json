@@ -1,0 +1,8 @@
+{
+  "change": "bound-global-sandbox-revtunnel-resources",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [],
+  "untracked_rationale": "THE-181 is listed as an independent root in the supplied THE-150 audit DAG, but is outside this checkout's reviewed delivery issue inventory and its current Linear state is unavailable.",
+  "summary": "Share the default reverse-tunnel connection ceiling across host and sandbox endpoints; Mac bridge verification and Linear ownership reconciliation remain open."
+}

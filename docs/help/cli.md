@@ -54,56 +54,56 @@ remote-transport setup.
 Noun-verb namespaces mirror the domain model (repo → worktree, with
 programs grouping repos):
 
-| Group         | Commands                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                                                                                                                     |
-| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree                                                                                                                                                                                                                                                        |
-| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                                                                                                                  |
+| Group         | Commands                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                                                                                                                             |
+| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree                                                                                                                                                                                                                                                                |
+| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                                                                                                                          |
 | Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|disown\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `browser setup` — Install the pinned native agent-browser CLI · `mcp` · `plugin` |
-| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                                                                                                                    |
-| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                           |
-| Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                                                                                                                         |
+| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                                                                                                                            |
+| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                                   |
+| Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                                                                                                                                 |
 
 ### Subcommand reference
 
 `thegn <group> --help` lists every verb. These are the ones the sections
 below do not cover in detail:
 
-| Command                                                                                                                                                                                                                                                                                    | What it does                                                                                             |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `pr status` · `pr diff [--json]` · `pr open`                                                                                                                                                                                                                                               | Show the PR, its checks and reviews; print its diff; open it in a browser                                |
-| `pr create` · `pr ready [--undo]` · `pr auto-merge [--disable]`                                                                                                                                                                                                                            | Create the PR; mark it ready or back to draft; toggle auto-merge                                         |
-| `pr approve` · `pr review` · `pr reviews` · `pr comment` · `pr rerun-checks`                                                                                                                                                                                                               | Review, comment on, and re-run failed checks for the PR                                                  |
-| `ci detect`                                                                                                                                                                                                                                                                                | Show which CI systems the worktree uses and the active provider                                          |
-| `kaneo login` · `logout` · `status`                                                                                                                                                                                                                                                        | Sign in to a Kaneo instance, forget the token, show what is resolved                                     |
-| `kaneo projects` · `board` · `create` · `comment` · `label` · `move`                                                                                                                                                                                                                       | Work with Kaneo projects and tasks                                                                       |
-| `env test <name>` · `env snapshots`                                                                                                                                                                                                                                                        | Check a provider env's token; list its checkpoints                                                       |
-| `env status [--watch [--interval SECS]] [--json]`                                                                                                                                                                                                                                          | Report live sandbox health; optionally refresh and print restart/OOM events                              |
-| `env forward <local:remote>` · `env image-bake`                                                                                                                                                                                                                                            | Forward a port from a k8s env; bake a reusable VPS base image                                            |
-| `env list` · `show` · `set` · `clear` · `up` · `down`                                                                                                                                                                                                                                      | List and resolve environments; inspect health; select or clear an env; bring it up or down               |
-| `env provision` · `deprovision <id> [--env NAME]` · `deprovision --all [--env NAME] [--yes]` · `snapshot` · `restore`                                                                                                                                                                      | Create or destroy managed sandboxes; create and restore checkpoints                                      |
-| `env create <name> --provider <kind>` · `rm <name>` · `pull` · `reap` · `adopt` · `disown <sprite>` · `sync-retry` · `pool-fill`                                                                                                                                                             | Configure envs, fetch sandbox commits, reconcile inventory, transfer a sprite to another controller, and retry/fill provider work |
-| `env clear [--workspace [--yes]]` · `env forward <port\|local:remote>` · `env up [--shell-ready\|--wait]` · `env down [--stop] [--force]`                                                                                                                                                  | Clear a selection, forward a port, start an env, or stop/destroy it                                      |
-| `host status` · `probe` · `provision` · `drain` · `rm-cache`                                                                                                                                                                                                                               | Inspect, re-probe, provision, drain or forget a `[host.<name>]` machine                                  |
-| `builder status [ENV] [--json]` · `list [--json]` · `admit <ENV> [--json]`                                                                                                                                                                                                                 | Probe SSH builder status or return an `admit`, `queue` or `refuse` decision                              |
-| `placement explain` · `events` · `budget`                                                                                                                                                                                                                                                  | Why the last spawn landed where it did; recent decisions; spend scopes and caps                          |
-| `zone list` · `rename` · `rm [--force]`                                                                                                                                                                                                                                                    | Manage zones                                                                                             |
-| `proxy start` · `status` · `stop`                                                                                                                                                                                                                                                          | Control the model proxy daemon                                                                           |
-| `mcp list` · `status` · `reload` · `emit` · `preset`                                                                                                                                                                                                                                       | Inspect declared MCP servers and the proxy hub; reload upstreams; print settings; curated presets        |
-| `notify push` · `read` · `read-all` · `dismiss` · `dismiss-all`                                                                                                                                                                                                                            | Manage tray notifications                                                                                |
-| `logs count`                                                                                                                                                                                                                                                                               | Count log lines, optionally filtered                                                                     |
-| `secret audit` · `secret rm`                                                                                                                                                                                                                                                               | List configured secret refs with their last outcome (never values); remove a stored secret               |
-| `creds list` · `creds show <name>` · `creds audit [--since 1d]`                                                                                                                                                                                                                             | Inventory configured credential refs and inspect value-free audit history                                  |
-| `session leases` · `session split` · `session search <query>`                                                                                                                                                                                                                              | Show relay leases, open a sibling pane, or search daemon terminal history                                |
-| `session move` · `list [--live]` · `open` · `fork` · `close` · `send --session SESSION [--enter]` · `snapshot (SESSION\|--session SESSION)` · `attach (SESSION\|--session SESSION)` · `wait (SESSION\|--session SESSION) [--json]` · `split <session> ...` · `record <session> [--status]` | Move session state; inspect, launch, control, record, or wait on daemon sessions                         |
-| `agent sessions`                                                                                                                                                                                                                                                                           | List discovered coding-agent sessions                                                                    |
-| `agent list` · `backends` · `sessions` · `run` · `result`                                                                                                                                                                                                                                  | Inspect configured agents, spawn a headless run, or inspect its result                                   |
-| `merge conflicts`                                                                                                                                                                                                                                                                          | Classify queue conflicts and print a reconcile draft                                                     |
-| `supervise validations`                                                                                                                                                                                                                                                                    | Show the validation runs recorded for a lane                                                             |
-| `config schema`                                                                                                                                                                                                                                                                            | Print the JSON schema for editor autocomplete                                                            |
-| `api list [--json]` · `coverage [--json]` · `schema` · `call <cap> [--params JSON]`                                                                                                                                                                                                        | List capabilities, print coverage/schema, or call a nonstreaming HTTP capability with JSON-object params |
-| `autopilot status [--repo PATH] [--json]` · `usage [--json] [--tokens]`                                                                                                                                                                                                                    | Inspect autopilot runs and local AI usage                                                                |
-| `wt folder <worktree> (<name>\|--clear)` · `wt reopen <path>` · `wt new --program <name> [--repos <names>]` · `wt clean [--worktree <path>] [--all] [--force]`                                                                                                                             | File/reopen worktrees, create across a program, or clean build output                                    |
+| Command                                                                                                                                                                                                                                                                                    | What it does                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `pr status` · `pr diff [--json]` · `pr open`                                                                                                                                                                                                                                               | Show the PR, its checks and reviews; print its diff; open it in a browser                                                         |
+| `pr create` · `pr ready [--undo]` · `pr auto-merge [--disable]`                                                                                                                                                                                                                            | Create the PR; mark it ready or back to draft; toggle auto-merge                                                                  |
+| `pr approve` · `pr review` · `pr reviews` · `pr comment` · `pr rerun-checks`                                                                                                                                                                                                               | Review, comment on, and re-run failed checks for the PR                                                                           |
+| `ci detect`                                                                                                                                                                                                                                                                                | Show which CI systems the worktree uses and the active provider                                                                   |
+| `kaneo login` · `logout` · `status`                                                                                                                                                                                                                                                        | Sign in to a Kaneo instance, forget the token, show what is resolved                                                              |
+| `kaneo projects` · `board` · `create` · `comment` · `label` · `move`                                                                                                                                                                                                                       | Work with Kaneo projects and tasks                                                                                                |
+| `env test <name>` · `env snapshots`                                                                                                                                                                                                                                                        | Check a provider env's token; list its checkpoints                                                                                |
+| `env status [--watch [--interval SECS]] [--json]`                                                                                                                                                                                                                                          | Report live sandbox health; optionally refresh and print restart/OOM events                                                       |
+| `env forward <local:remote>` · `env image-bake`                                                                                                                                                                                                                                            | Forward a port from a k8s env; bake a reusable VPS base image                                                                     |
+| `env list` · `show` · `set` · `clear` · `up` · `down`                                                                                                                                                                                                                                      | List and resolve environments; inspect health; select or clear an env; bring it up or down                                        |
+| `env provision` · `deprovision <id> [--env NAME]` · `deprovision --all [--env NAME] [--yes]` · `snapshot` · `restore`                                                                                                                                                                      | Create or destroy managed sandboxes; create and restore checkpoints                                                               |
+| `env create <name> --provider <kind>` · `rm <name>` · `pull` · `reap` · `adopt` · `disown <sprite>` · `sync-retry` · `pool-fill`                                                                                                                                                           | Configure envs, fetch sandbox commits, reconcile inventory, transfer a sprite to another controller, and retry/fill provider work |
+| `env clear [--workspace [--yes]]` · `env forward <port\|local:remote>` · `env up [--shell-ready\|--wait]` · `env down [--stop] [--force]`                                                                                                                                                  | Clear a selection, forward a port, start an env, or stop/destroy it                                                               |
+| `host status` · `probe` · `provision` · `drain` · `rm-cache`                                                                                                                                                                                                                               | Inspect, re-probe, provision, drain or forget a `[host.<name>]` machine                                                           |
+| `builder status [ENV] [--json]` · `list [--json]` · `admit <ENV> [--json]`                                                                                                                                                                                                                 | Probe SSH builder status or return an `admit`, `queue` or `refuse` decision                                                       |
+| `placement explain` · `events` · `budget`                                                                                                                                                                                                                                                  | Why the last spawn landed where it did; recent decisions; spend scopes and caps                                                   |
+| `zone list` · `rename` · `rm [--force]`                                                                                                                                                                                                                                                    | Manage zones                                                                                                                      |
+| `proxy start` · `status` · `stop`                                                                                                                                                                                                                                                          | Control the model proxy daemon                                                                                                    |
+| `mcp list` · `status` · `reload` · `emit` · `preset`                                                                                                                                                                                                                                       | Inspect declared MCP servers and the proxy hub; reload upstreams; print settings; curated presets                                 |
+| `notify push` · `read` · `read-all` · `dismiss` · `dismiss-all`                                                                                                                                                                                                                            | Manage tray notifications                                                                                                         |
+| `logs count`                                                                                                                                                                                                                                                                               | Count log lines, optionally filtered                                                                                              |
+| `secret audit` · `secret rm`                                                                                                                                                                                                                                                               | List configured secret refs with their last outcome (never values); remove a stored secret                                        |
+| `creds list` · `creds show <name>` · `creds audit [--since 1d]`                                                                                                                                                                                                                            | Inventory configured credential refs and inspect value-free audit history                                                         |
+| `session leases` · `session split` · `session search <query>`                                                                                                                                                                                                                              | Show relay leases, open a sibling pane, or search daemon terminal history                                                         |
+| `session move` · `list [--live]` · `open` · `fork` · `close` · `send --session SESSION [--enter]` · `snapshot (SESSION\|--session SESSION)` · `attach (SESSION\|--session SESSION)` · `wait (SESSION\|--session SESSION) [--json]` · `split <session> ...` · `record <session> [--status]` | Move session state; inspect, launch, control, record, or wait on daemon sessions                                                  |
+| `agent sessions`                                                                                                                                                                                                                                                                           | List discovered coding-agent sessions                                                                                             |
+| `agent list` · `backends` · `sessions` · `run` · `result`                                                                                                                                                                                                                                  | Inspect configured agents, spawn a headless run, or inspect its result                                                            |
+| `merge conflicts`                                                                                                                                                                                                                                                                          | Classify queue conflicts and print a reconcile draft                                                                              |
+| `supervise validations`                                                                                                                                                                                                                                                                    | Show the validation runs recorded for a lane                                                                                      |
+| `config schema`                                                                                                                                                                                                                                                                            | Print the JSON schema for editor autocomplete                                                                                     |
+| `api list [--json]` · `coverage [--json]` · `schema` · `call <cap> [--params JSON]`                                                                                                                                                                                                        | List capabilities, print coverage/schema, or call a nonstreaming HTTP capability with JSON-object params                          |
+| `autopilot status [--repo PATH] [--json]` · `usage [--json] [--tokens]`                                                                                                                                                                                                                    | Inspect autopilot runs and local AI usage                                                                                         |
+| `wt folder <worktree> (<name>\|--clear)` · `wt reopen <path>` · `wt claim [<path>...]` · `wt new --program <name> [--repos <names>]` · `wt clean [--worktree <path>] [--all] [--force]`                                                                                                    | File/reopen worktrees, create across a program, or clean build output                                                             |
 
 Global flags everywhere: `--config`, `--log-level`, `--set key=value`
 (repeatable), and `--profile <name>`.
@@ -191,7 +191,7 @@ For `issues.comment` and `issues.update`, include `account` and, when needed,
 the client sends both in the route's query string on the POST request.
 For example, `folders.assign` assigns or clears a worktree's repo-local sidebar
 folder (`folder` name, or `clear: true`) through `api call` (Git scope), HTTP,
-gRPC, MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
+MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
 `thegn mcp serve` also exposes two additive write tools: `merge_add`
 enqueues a worktree's branch on the merge queue (`worktree` optional,
 defaulting to the server's resolved worktree; needs `--scopes git`), and `notify_push` pushes a tray notification
@@ -293,7 +293,8 @@ The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the
 `<provider>:<key>` that `issue list --status --json` prints; `--account` is
 required). `update` takes `--status`, `--title`, `--priority` and
-`--assign-me`/`--unassign-me`; `comment` takes the body. Plugin issue providers
+`--assign-me`/`--unassign-me`; `comment` takes the body and works for Linear and
+Kaneo issues. Plugin issue providers
 are served only by the running UI. The forge verbs `issue view` and
 `issue comment <number>` are unchanged.
 
@@ -324,7 +325,8 @@ Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
 [--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
 array of issue drafts and can be paired with `--parent linear:KEY`, or with
-`--title` to create a parent first. `--body-file` is the body of the `--title`
+`--title` to create a parent first. A child that names no priority takes
+`--priority`. `--body-file` is the body of the `--title`
 issue and is refused without it. Batches are limited to 50 children. A dry
 run prints the selected account and prepared payloads without writing; `--json`
 emits machine-readable output. `thegn issue tracker close linear:KEY
@@ -387,11 +389,27 @@ accessible to other users or with extra hard links. Its message names the file
 and tells you to run `chmod 600` on it, or remove the extra link and store the
 secret again.
 
-Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
-managed file entries with authenticated encryption. The environment variable
-is removed from the host process during startup; the key file must be
-owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
-the key source available to resolve sealed entries after restart.
+Set `[secrets].key_source` to `env:THEGN_SEAL_KEY`, `file:PATH` or
+`keychain:ACCOUNT` to encrypt managed file entries with authenticated
+encryption. The environment variable is removed from the host process during
+startup; the key file must be owner-only. On macOS, `keychain:ACCOUNT` reads the
+`thegn-seal` item for that account from the login Keychain through
+`/usr/bin/security`. If it cannot be read, the key source is unavailable and
+the message says whether the item is missing or the Keychain is locked or
+refused access. `thegn secret seal` adopts managed file entries that predate
+identity sidecars when the filename proves the account, then encrypts existing
+managed file entries. Adoption does not require a key source; configure one to
+encrypt the entries. Keep the key source available to resolve sealed entries
+after restart.
+
+Three more sources suit servers. `systemd-creds:NAME` reads the service
+credential `NAME` that systemd decrypts into `$CREDENTIALS_DIRECTORY`
+(`LoadCredentialEncrypted=`). `aws-secretsmanager:SECRET_ID` reads a Secrets
+Manager secret by name or ARN. `aws-kms:PATH` decrypts the KMS ciphertext in
+`PATH` (raw, or the base64 text `aws kms encrypt --output text` prints). The
+AWS sources use the standard credentials (environment, ECS or EKS task role,
+or the EC2 instance role over IMDSv2) and `AWS_REGION`, falling back to the
+instance's region. They are read once at startup.
 
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
@@ -457,16 +475,21 @@ no-daemon error. There is no new config key.
 
 `thegn serve --iroh-direct --no-pair-url` opts into a separate Iroh control
 listener and prints only its stable peer ID and concrete direct IP addresses.
+Set `[serve.iroh] listen = "direct"` to select the same mode without the flag.
 Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address or relay URL. Transfer the file securely. Add `--qr`
+the printed direct address or relay URL. A missing `--out` parent directory is
+created with mode 0700. Transfer the file securely. Add `--qr`
 to print the invitation as a terminal QR code for a phone to scan
 (`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
 is then optional. The QR holds the one-time code: do not screenshot or share
-it. A QR wider than the terminal is refused and nothing is stored. On the
-receiving peer,
+it. A QR wider than the terminal is refused and nothing is stored.
+To pair the phone app, use `thegn pair phone --worktree <path>` instead: it
+issues a device-scoped invitation, takes the peer ID and paths from the running
+`serve`, and prints the QR unless `--out <file>` is given (see
+[[mobile-access]]). On the receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
 client rejects malformed, wrong-kind, or mismatched pairing tokens and scopes
@@ -497,10 +520,19 @@ connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
 relay URL. This mode cannot be combined with `--iroh-direct` and is available
 on the dev channel only. Supply at least one `--address` or `--relay-url`.
+Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
 may use only those relays, plus any direct IP addresses supplied in the
-invitation, and saves the relay URLs in the profile. Invitations are versioned
-JSON (v2), and older files without `v` still redeem.
+invitation. In relay mode, startup prints a `pair direct new` command that
+includes each relay URL. An invitation with `--relay-url` and no `--address`
+is relay-only: redeem and `me` reach the peer through its relays alone.
+Redeem saves the relay policy in the profile, either direct-only or exactly
+the invitation's relay URLs, and reports which. `me` dials under that saved
+policy, so it never uses a relay the invitation did not list. Relay URLs must
+be HTTPS without credentials, a query or a fragment. `pair direct new`,
+redeem and `me` all refuse any other URL, and their errors name only the
+URL's position. Profiles saved by older releases still load. Invitations are
+versioned JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?
 
@@ -543,9 +575,11 @@ remove`, `post_destroy`, and DB cleanup. `--yes` skips only the confirmation
 prompt. A failed Git or provider file pull still keeps the sandbox and row; use
 `--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
 changes. Without `--yes`, that option prompts with the sandbox name and what
-will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns
-on stderr. The combined flags retain the legacy hook-veto override and offline
-remote branch resolution. Repo hooks are still warn-only.
+will be lost. Local uncommitted and untracked files are kept; Git refuses
+removal unless `--discard-changes` is passed. Deprecated `--force` aliases
+`--yes --discard-sandbox --discard-changes` and warns on stderr. The combined
+flags retain the legacy hook-veto override and offline remote branch resolution.
+Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous. In ordinary mode, a local
@@ -576,7 +610,9 @@ registration survives, `--missing` leaves it and its branch in place. Branches
 are kept unless `--delete-branch` is passed. `--wip --stale-days N` commits old dirty
 worktrees to their own branch as `wip: preserved before prune` before removal;
 that WIP branch is kept even with `--delete-branch` so the commit stays reachable.
-See [[workspaces-and-worktrees]].
+`--json` writes NDJSON: one line per worktree as it is decided, then a summary
+line. SIGINT or SIGTERM stops the run between lines (exit status 130): every
+line written is whole and no summary follows. See [[workspaces-and-worktrees]].
 
 `thegn wt disk --lanes [--worktree PATH] [--json]` explains the build lane
 directories under one checkout's `target/lanes/`: apparent bytes, the
@@ -621,6 +657,11 @@ Close keeps a worktree's files and records that you closed it, so automatic
 discovery will not bring it back. Run `thegn wt reopen <path>` to clear that
 record and register it again without starting a pane. Worktrees closed before
 this release have no close record.
+
+`thegn wt claim` records this instance as the owner of every local worktree in
+its database that has no owner yet; with paths, it takes those worktrees over
+from another instance. Prune, removal and discovery leave another instance's
+worktrees and branches alone. See [[two-instances]].
 
 If thegn cannot record a close, a notice says “Close not recorded for N
 worktree(s); they stay registered and reappear on the next refresh: …”.
@@ -758,7 +799,8 @@ worktree/branch, PR, timestamps, and reason fields. It never starts, stops,
 retries, or exposes issue bodies, commands, secrets, or CI logs. With autopilot
 disabled it reports the disabled state and an empty/bounded journal view.
 (`notify list --json`
-is NDJSON and `doctor --json` is a single object — both historical.)
+is NDJSON and `doctor --json` is a single object — both historical.
+`wt prune --json` is NDJSON so that an interrupted run keeps its results.)
 
 `thegn ci logs <run-id> <job-id> --worktree <path>` prints a redacted,
 bounded window of the cached job log (newest lines, or a window around the
@@ -801,7 +843,7 @@ fetch when `[ci] log_cache_runs` is greater than zero: concurrent callers wait
 for the first request, then use its cached log instead of starting another
 provider call. With caching off, a waiting caller fetches after the first
 request finishes. A wait that reaches 120 seconds is refused as unavailable
-(HTTP 503 or gRPC `unavailable`) with a message asking you to retry shortly.
+(HTTP 503) with a message asking you to retry shortly.
 Different jobs do not wait on one another. The daemon also runs at most two
 provider log fetches at once; a cache-missing request waits up to 30 seconds
 for a slot and is then refused as busy (`unavailable`).
@@ -1165,11 +1207,15 @@ worktree's environment pin (the same pin changed by `env set`), and
 `--track <ISSUE>` to record the
 run in the dispatch roster under an issue id. `--account <name>` qualifies the
 tracked identity with a configured tracker account and requires `--track`.
+A `waiting_human` row whose worker has exited does not block a re-run; it is
+abandoned as `superseded by dispatch N`. `--supersede` (needs `--track`) does the
+same for a live row, but does not stop the old worker session.
 
 Add `--wait` to block for completion and print the output tail. The default
 wait limit is 3600 seconds; an explicit `--timeout <SECS>` requires `--wait`
 and changes it. A timeout leaves
-the agent session running. `--pull` fetches the agent's commits from a provider
+the agent session running; on Fly or machine0 the machine is stopped once that
+session exits (unless `--keep-running`). `--pull` fetches the agent's commits from a provider
 sandbox after exit, and `--keep-running` leaves Fly or machine0 running after
 the agent exits; both require `--wait`. `--json` emits the run/session result
 as JSON. If `--track` is refused because the issue already has an active row,
@@ -1226,7 +1272,10 @@ thegn worker approve <id> --request <request-id> [--deny]
 `--model`, `--effort`, `--budget-usd` and `--issue`. Metered billing needs
 `[workers] allow_metered = true`. `--wait` polls until the worker finishes
 (default limit 3600 seconds, changed with `--timeout`). Every verb takes
-`--json`.
+`--json`. Just after the daemon starts, verbs that act on a worker can answer
+that the env is still recovering its cloud workers; retry shortly. `list`,
+`status` and `transcript` keep working, and their JSON names the env in a
+`recovering` field while its state may still be stale.
 
 Text a worker produces — its transcript, status note and artifact labels — is
 untrusted data. JSON output wraps it as `{"untrusted": true, "text": ...}`;
@@ -1310,6 +1359,17 @@ that same requirement in its completion verdict and shows the attestation state.
 The worker's own `gate:` line is a claim, not evidence. `--force --why` remains
 the recorded override.
 
+A plain tracked row (no stage, no artifact) has no handoff to gate: once its
+worker has exited, `dispatch reap` closes it `done` on exit 0 and `failed` on any
+other code.
+When no exit code was observed (the hosting daemon restarted), it parks the row
+in `waiting_human` with a note, and later reaps leave it there until you set its
+status.
+The daemon's periodic reap also closes exit 0 as `done`, but parks every other
+outcome.
+An SSH pane that refused to start counts as exit 125, even when the transport
+reported 0.
+
 `dispatch reap` also offers to fail a daemon-parked plain `waiting_human` row when its session
 is absent from the verified roster of the daemon serving the local dispatch
 ledger. An unavailable or unverified roster leaves the row unchanged. Use
@@ -1348,17 +1408,17 @@ lease name; use it with `--lease` on Lead mutations. TTL is bounded to
 acquisition fails closed while any live legacy-key lease remains; old dispatch
 bindings stay attached to their legacy key.
 
-The `[pipeline.transport_retry]` budget is stored on each dispatch row and
-counted once per run. It survives daemon restarts without exceeding the
-configured budget; a human re-drive starts a fresh budget. If a stage launch
-cannot bind its session to its dispatch row, the worker is stopped and the
+The `[pipeline.transport_retry]` budget plumbing is stored on each dispatch
+row, but transport retry is inert and off by default until typed exit
+categories land (LD-38): every nonzero worker exit parks for a human. See
+`pipeline-board`. If a stage launch cannot bind its session to its dispatch row, the worker is stopped and the
 launch is refused.
 The daemon also trusts the dispatch row when deciding whether an unbound launch
 is a pipeline stage: it stops and refuses a stage row or a vanished row even if
 the client did not mark the launch as a stage. `dispatch set-status --force` on
 a missing row reports `missing_row`, including with `--json`.
 
-`session open --resume-work` and the daemon's transport retry carry the same
+`session open --resume-work` carries the same
 stage configuration digest as a fresh stage dispatch. If the stage or agent was
 edited after the prompt was rendered, the launch is refused as changed between
 claim and launch. A launch-id-bound pipeline stage launch without a digest is

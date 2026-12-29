@@ -75,6 +75,40 @@ pub enum WorkerLiveness {
     Unknown,
 }
 
+/// What a daemon may conclude from the epoch recorded on an active, unexited
+/// run (THE-4042).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochVerdict {
+    /// Live, hosted by this or another running daemon, or its host is unknown.
+    Keep,
+    /// The calling daemon holds the session and no epoch is recorded yet.
+    Claim,
+    /// The daemon that hosted the run is gone, and its sessions with it.
+    Orphaned,
+}
+
+/// Classify a run by the daemon epoch recorded on it.
+///
+/// A session present in the caller's live set is live whatever the epoch says.
+/// An absent session proves an exit only when the recorded epoch belongs to
+/// neither the caller nor another running daemon: a daemon's sessions cannot
+/// outlive its process. A run without an epoch (from before the column, or
+/// hosted by a UI process) stays unknown and is never treated as gone.
+pub fn classify_epoch(
+    epoch: Option<&str>,
+    own_epoch: &str,
+    live_epochs: &std::collections::HashSet<String>,
+    session_live: bool,
+) -> EpochVerdict {
+    match epoch {
+        None if session_live => EpochVerdict::Claim,
+        Some(epoch) if !session_live && epoch != own_epoch && !live_epochs.contains(epoch) => {
+            EpochVerdict::Orphaned
+        }
+        None | Some(_) => EpochVerdict::Keep,
+    }
+}
+
 /// What the row should become.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReapVerdict {
@@ -90,10 +124,20 @@ pub enum ReapVerdict {
     Closed,
     /// Worker gone, artifact committed, report filed, and the trusted gate
     /// attestation satisfies current HEAD. `set-status done` will pass unforced.
+    ///
+    /// Also a [plain run](is_plain_run) whose worker exited 0: it promised no
+    /// handoff, so its exit code is the whole result.
     CloseDone,
     /// Worker gone and the artifact was never committed. There is no handoff,
     /// so the stage did not complete. Safe to record as failed with a reason.
     MarkFailed {
+        /// Operator-facing reason, suitable for the row's note verbatim.
+        why: &'static str,
+    },
+    /// A [plain run](is_plain_run) whose worker is gone with no observed exit
+    /// code (typically a daemon restart). Nothing says whether it succeeded, so
+    /// it is parked in `waiting_human` with the reason rather than failed.
+    Park {
         /// Operator-facing reason, suitable for the row's note verbatim.
         why: &'static str,
     },
@@ -113,7 +157,10 @@ pub enum ReapVerdict {
 impl ReapVerdict {
     /// Whether this verdict asks the caller to change the row.
     pub fn is_actionable(&self) -> bool {
-        matches!(self, Self::CloseDone | Self::MarkFailed { .. })
+        matches!(
+            self,
+            Self::CloseDone | Self::MarkFailed { .. } | Self::Park { .. }
+        )
     }
 
     /// A short token for tables and `--json`.
@@ -124,6 +171,7 @@ impl ReapVerdict {
             Self::Closed => "closed",
             Self::CloseDone => "close-done",
             Self::MarkFailed { .. } => "mark-failed",
+            Self::Park { .. } => "park",
             Self::NeedsDecision { .. } => "needs-decision",
         }
     }
@@ -152,13 +200,23 @@ pub fn spawning_is_stale(changed_at_ms: i64, now_ms: i64, stale_ms: i64) -> bool
     now_ms.saturating_sub(changed_at_ms) > stale_ms
 }
 
+/// Whether a row with this stage and artifact path is a plain run
+/// (`agent run --track`, `session open --track`): it belongs to no pipeline
+/// stage and promised no artifact, so there is no handoff to verify. A
+/// stageless row that does name an artifact still owes that handoff.
+pub fn is_plain_run(stage: Option<&str>, artifact_path: Option<&str>) -> bool {
+    let blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
+    blank(stage) && blank(artifact_path)
+}
+
 /// Classify one row.
 ///
 /// Order matters: a terminal row is never reaped, a live or unknown worker is
 /// never touched, and only a positively exited worker reaches artifact
-/// classification. [`ReapVerdict::CloseDone`] additionally requires that the
-/// HEAD/artifact snapshot stayed stable. `artifact_exists` without `artifact_tracked` counts as *no
-/// handoff* only when the artifact-specific Git probes gave a definitive
+/// classification. For a row that owes a handoff, [`ReapVerdict::CloseDone`]
+/// additionally requires that the HEAD/artifact snapshot stayed stable; a
+/// [plain run](is_plain_run) is decided by its exit code alone.
+/// `artifact_exists` without `artifact_tracked` counts as *no handoff* only when the artifact-specific Git probes gave a definitive
 /// negative and the HEAD/artifact snapshot stayed stable. An uncommitted file
 /// is exactly the state a worker leaves behind when it dies mid-stage, and it
 /// is also what a worker leaves when its sandbox forbade the commit (THE-91),
@@ -194,6 +252,22 @@ pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
             };
         }
         WorkerLiveness::Exited => {}
+    }
+    // THE-4638: a running plain run has no artifact to look for, so its exit
+    // code decides it, on the same line `agent run --track --wait` draws. A
+    // spawning row is excluded: its stamp belongs to an earlier run.
+    if row.status == crate::issue::AgentDispatchStatus::Running
+        && is_plain_run(row.stage.as_deref(), row.artifact_path.as_deref())
+    {
+        return match row.exit_code {
+            Some(0) => ReapVerdict::CloseDone,
+            Some(_) => ReapVerdict::MarkFailed {
+                why: "plain worker exited with a non-zero code",
+            },
+            None => ReapVerdict::Park {
+                why: "plain worker is gone and its exit code was never observed (the daemon hosting it may have restarted)",
+            },
+        };
     }
     match (
         facts.artifact_tracked,
@@ -300,6 +374,7 @@ pub fn summarize(reaps: &[Reap]) -> ReapSummary {
             ReapVerdict::Closed => s.closed += 1,
             ReapVerdict::CloseDone => s.close_done += 1,
             ReapVerdict::MarkFailed { .. } => s.mark_failed += 1,
+            ReapVerdict::Park { .. } => s.park += 1,
             ReapVerdict::NeedsDecision { .. } => s.needs_decision += 1,
         }
     }
@@ -314,13 +389,14 @@ pub struct ReapSummary {
     pub closed: usize,
     pub close_done: usize,
     pub mark_failed: usize,
+    pub park: usize,
     pub needs_decision: usize,
 }
 
 impl ReapSummary {
     /// Rows a reap would change.
     pub fn actionable(&self) -> usize {
-        self.close_done + self.mark_failed
+        self.close_done + self.mark_failed + self.park
     }
 }
 
@@ -347,6 +423,26 @@ mod tests {
             !spawning_is_stale(now + 1, now, SPAWNING_STALE_MS),
             "future stamp"
         );
+    }
+
+    #[test]
+    fn a_foreign_epoch_is_an_exit_only_when_its_daemon_and_session_are_gone() {
+        let others = std::collections::HashSet::from(["sibling".to_string()]);
+        for (epoch, session_live, want) in [
+            (Some("old"), false, EpochVerdict::Orphaned),
+            (Some("old"), true, EpochVerdict::Keep),
+            (Some("sibling"), false, EpochVerdict::Keep),
+            (Some("own"), false, EpochVerdict::Keep),
+            (Some("own"), true, EpochVerdict::Keep),
+            (None, false, EpochVerdict::Keep),
+            (None, true, EpochVerdict::Claim),
+        ] {
+            assert_eq!(
+                classify_epoch(epoch, "own", &others, session_live),
+                want,
+                "{epoch:?} live={session_live}"
+            );
+        }
     }
 
     fn row(id: i64, status: S) -> AgentDispatch {
@@ -443,6 +539,67 @@ mod tests {
             ),
             ReapVerdict::Unknown { .. }
         ));
+    }
+
+    /// Nothing observed in git: what the host supplies for a plain run.
+    const GONE_NO_ARTIFACT: ReapFacts = ReapFacts {
+        artifact_exists: false,
+        artifact_tracked: false,
+        artifact_ok: false,
+        report_present: false,
+        report_verdict: crate::pipeline_report::Verdict::None,
+        report_gate_valid: false,
+        trusted_gate_ok: false,
+        ..GONE_COMMITTED_REPORTED
+    };
+
+    #[test]
+    fn exited_plain_running_row_is_decided_by_its_exit_code() {
+        for (exit_code, token, reason) in [
+            (Some(0), "close-done", ""),
+            (Some(1), "mark-failed", "non-zero"),
+            (None, "park", "restarted"),
+        ] {
+            let mut plain = row(1, S::Running);
+            plain.stage = None;
+            plain.artifact_path = None;
+            plain.exit_code = exit_code;
+            plain.exited_at_ms = Some(2);
+            let verdict = classify(&plain, &GONE_NO_ARTIFACT);
+            assert_eq!(verdict.token(), token, "{exit_code:?}");
+            assert!(verdict.is_actionable(), "{exit_code:?}");
+            if let ReapVerdict::MarkFailed { why } | ReapVerdict::Park { why } = verdict {
+                assert!(why.contains(reason), "{exit_code:?}: {why}");
+                assert!(!why.contains("artifact"), "{exit_code:?}: {why}");
+            }
+            // The exit code never outranks a live or unknown worker.
+            for (worker, token) in [
+                (WorkerLiveness::Live, "live"),
+                (WorkerLiveness::Unknown, "unknown"),
+            ] {
+                let facts = ReapFacts {
+                    worker,
+                    ..GONE_NO_ARTIFACT
+                };
+                assert_eq!(classify(&plain, &facts).token(), token, "{exit_code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_exit_does_not_close_a_row_that_owes_a_handoff() {
+        let mut staged = row(1, S::Running);
+        staged.exit_code = Some(0);
+        let mut stageless_with_artifact = staged.clone();
+        stageless_with_artifact.stage = None;
+        let mut spawning = staged.clone();
+        spawning.stage = None;
+        spawning.artifact_path = None;
+        spawning.status = S::Spawning;
+        for row in [staged, stageless_with_artifact, spawning] {
+            let verdict = classify(&row, &GONE_NO_ARTIFACT);
+            assert_eq!(verdict.token(), "mark-failed", "{row:?}");
+        }
     }
 
     #[test]

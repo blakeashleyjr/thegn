@@ -70,6 +70,10 @@ pub struct Required {
     pub sections: BTreeSet<String>,
     /// (section pattern, key name).
     pub keys: BTreeSet<(String, String)>,
+    /// Tables whose entries are `name = <scalar>` under dynamic names (a
+    /// keybind layer, an env map). They own no fixed key, but a user can still
+    /// write in them.
+    pub scalar_maps: BTreeSet<String>,
 }
 
 pub fn walk(
@@ -129,6 +133,8 @@ fn walk_inner(
             let mut sub = path.to_vec();
             sub.push("*".into());
             walk_inner(defs, r, &sub, out, active);
+        } else if !path.is_empty() {
+            out.scalar_maps.insert(path.join("."));
         }
     }
     // Arrays of tables (`Vec<T>` where T is a struct): `[[path]]` keeps the
@@ -199,9 +205,23 @@ pub fn section_matches(pattern: &str, concrete: &str) -> bool {
 }
 
 #[test]
-fn config_schema_walk_stops_condition_recursion_after_covering_its_keys() {
-    let schema = schemars::schema_for!(thegn_core::config::Config);
-    let root = serde_json::to_value(&schema).expect("schema to json");
+fn config_schema_walk_stops_recursion_after_covering_its_keys() {
+    // A self-referential table (`Node.children: Vec<Node>`), shaped like the
+    // schemars output for a recursive config type: the walk records the
+    // recursive edge as a key of its section instead of descending forever.
+    let root = serde_json::json!({
+        "type": "object",
+        "properties": { "tree": { "$ref": "#/$defs/Node" } },
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string" },
+                    "children": { "type": "array", "items": { "$ref": "#/$defs/Node" } },
+                },
+            },
+        },
+    });
     let defs = root
         .get("$defs")
         .and_then(Value::as_object)
@@ -210,13 +230,14 @@ fn config_schema_walk_stops_condition_recursion_after_covering_its_keys() {
     let mut required = Required::default();
     walk(&defs, &root, &[], &mut required);
 
-    assert!(required.sections.contains("workflows.*.steps.when"));
-    for key in ["all", "any", "not", "label", "path", "verdict"] {
+    assert!(required.sections.contains("tree"));
+    for key in ["label", "children"] {
         assert!(
             required
                 .keys
-                .contains(&("workflows.*.steps.when".to_string(), key.to_string())),
-            "condition key {key:?} was not visited"
+                .contains(&("tree".to_string(), key.to_string())),
+            "recursive node key {key:?} was not visited"
         );
     }
+    assert!(!required.sections.contains("tree.children"));
 }

@@ -3526,8 +3526,10 @@ pub(crate) fn build_model(
         .filter(|name| !app_cfg.zone.contains_key(name.as_str()))
         .cloned()
         .collect();
-    sidebar_status.lead =
-        crate::lead::status::gather(&app_cfg, db, session, thegn_core::util::now_ms());
+    sidebar_status.lead_local = crate::lead::status::gather_local(&app_cfg, session);
+    sidebar_status.lead = sidebar_status.lead_local.as_ref().map(|local| {
+        thegn_core::lead_bar::bar_from_view(None, local, thegn_core::util::now_ms() / 1000)
+    });
     let sidebar_us = sidebar_t0.map(|t| t.elapsed().as_micros() as u64);
     // Self-throttled housekeeping (network/DB on own threads): VPS leak reaper
     // + placement engine + hibernator (snapshot-then-destroy for idle VMs).
@@ -3884,7 +3886,8 @@ fn panel_diff_files(
                     let mut index = std::collections::HashMap::with_capacity(status.len());
                     for file in status {
                         #[cfg(test)]
-                        PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
+                        PANEL_DIFF_STATUS_ROWS_VISITED
+                            .with(|visited| visited.set(visited.get() + 1));
                         index.entry(file.path.as_str()).or_insert(file);
                     }
                     index
@@ -5467,6 +5470,9 @@ pub(crate) fn spawn_model_hydration(
                 w.wake();
             }
         }
+        // After the model landed, so it never delays the screen: the jump key
+        // reads these facts from memory instead of probing on the loop.
+        crate::lead::setup::refresh_on_hydration();
     });
 }
 
@@ -6674,6 +6680,16 @@ pub(crate) fn mention_poll_due(last: Option<i64>, now: i64) -> bool {
     last.is_none_or(|last| now.saturating_sub(last) >= MENTION_POLL_SECS)
 }
 
+/// [`mention_poll_due`] for `repo_root`'s stored stamp.
+pub(crate) fn mention_root_due(db: &thegn_core::db::Db, repo_root: &str, now: i64) -> bool {
+    let last = db
+        .get_ui_state("gh_mentions", repo_root)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok());
+    mention_poll_due(last, now)
+}
+
 /// Mentioned producer: poll GitHub's notifications API for @mentions in this
 /// repo (`reason == "mention"`). Throttled to one REST call per repo per 5
 /// minutes via a `gh_mentions` ui_state stamp shared by the UI and the daemon
@@ -6693,12 +6709,7 @@ fn mentions_poll(
     enabled: impl FnOnce() -> bool,
 ) -> usize {
     let now = thegn_core::util::now();
-    let last = db
-        .get_ui_state("gh_mentions", repo_root)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<i64>().ok());
-    if !mention_poll_due(last, now) {
+    if !mention_root_due(db, repo_root, now) {
         return 0;
     }
     if site == PrSite::Ui {
@@ -6724,6 +6735,8 @@ fn mentions_poll(
     let Ok(mentions) = forge.mentions(loc, &repo) else {
         return 0;
     };
+    // Reached the forge — online evidence for the app-wide holder.
+    thegn_core::connectivity::report_success();
     let n = mentions.len();
     for (source_ref, msg) in mentions {
         // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
@@ -7070,6 +7083,14 @@ pub(crate) fn config_source_path() -> Option<std::path::PathBuf> {
     CONFIG_SOURCE.get().and_then(|(_, path)| path.clone())
 }
 
+/// The `--set` overrides this process started with (empty before startup).
+pub(crate) fn config_source_overrides() -> Vec<String> {
+    CONFIG_SOURCE
+        .get()
+        .map(|(overrides, _)| overrides.clone())
+        .unwrap_or_default()
+}
+
 /// The one config every off-loop hydration path uses. In a process that ran
 /// startup admission this is the latest **admitted** generation — the exact
 /// snapshot the loop published (hosts included), with no reparse and no
@@ -7086,15 +7107,17 @@ pub(crate) fn load_hydration_config() -> thegn_core::config::Config {
             crate::channel_state::current(),
         );
     }
-    let (overrides, path) = CONFIG_SOURCE.get().cloned().unwrap_or_default();
-    let mut cfg = thegn_core::config::Config::try_load_layered(
-        &thegn_core::config::ProcessEnv,
-        &overrides,
-        path,
-    )
-    .unwrap_or_default();
+    let mut cfg = load_config_source().unwrap_or_default();
     thegn_core::host_config::merge_db_hosts(&mut cfg);
     crate::channel_state::runtime_config(cfg, crate::channel_state::current())
+}
+
+/// The effective config parsed from disk now (every layer, before the channel
+/// clamp), for a worker that just changed the file and cannot wait for the
+/// reload. Blocking.
+pub(crate) fn load_config_source() -> Result<thegn_core::config::Config, String> {
+    let (overrides, path) = CONFIG_SOURCE.get().cloned().unwrap_or_default();
+    thegn_core::config::Config::try_load_layered(&thegn_core::config::ProcessEnv, &overrides, path)
 }
 
 /// The set of worktree paths belonging to a repo (`repo_root`), from the DB
@@ -7814,6 +7837,10 @@ fn across_from_rows(
 #[cfg(test)]
 #[path = "hydrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hydrate_mentions_tests.rs"]
+mod mentions_tests;
 
 #[cfg(test)]
 mod prefetch_slot_tests {

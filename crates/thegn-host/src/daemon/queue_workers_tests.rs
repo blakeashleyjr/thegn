@@ -20,8 +20,8 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 /// A repository with `main`, plus a linked worktree on `feat` one commit
 /// ahead, registered and enqueued for `main`.
-fn queued_repo() -> (crate::testenv::IsolatedState, PathBuf, PathBuf) {
-    let state = crate::testenv::IsolatedState::new();
+fn queued_repo() -> (crate::daemon::support::IsolatedState, PathBuf, PathBuf) {
+    let state = crate::daemon::support::IsolatedState::new();
     let repo = state.root().join("repo");
     let feature = state.root().join("feature");
     std::fs::create_dir_all(&repo).unwrap();
@@ -114,10 +114,16 @@ fn the_merge_queue_driver_progresses_with_zero_subscribers() {
 
     // Enter through the production blocking-pool service entry, detach the
     // requester immediately, and wait only by observing durable queue state.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let in_runtime = runtime.enter();
     drop(start(ctx.clone(), Job::Drive, feature.clone()));
+    drop(in_runtime);
     let deadline = Instant::now() + Duration::from_secs(60);
     while queue_row(&feature).status != "landed" {
-        assert!(Instant::now() < deadline, "the detached service job stalled");
+        assert!(
+            Instant::now() < deadline,
+            "the detached service job stalled"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(queue_row(&feature).status, "landed");
@@ -200,14 +206,21 @@ fn the_sweep_runs_with_zero_subscribers_and_the_cadence_waits_for_the_grace_peri
         .unwrap();
     assert_eq!(sweep_due(&ctx), 1);
     assert!(!feature.exists(), "the merged worktree was collected");
-    assert!(!Db::open()
-        .unwrap()
-        .list_merge_queue()
-        .unwrap()
-        .iter()
-        .any(|row| row.worktree == feature.to_str().unwrap()));
+    // The sweep keeps the branch, so the row stays as a branch-retained hold
+    // and the next pass has nothing left to collect.
+    let held = queue_row(&feature);
+    assert_eq!(held.status, "landed");
+    assert_eq!(
+        thegn_core::merge_sweep::CleanupHold::from_detail(held.error_detail.as_deref()),
+        Some(thegn_core::merge_sweep::CleanupHold::BranchRetained)
+    );
+    assert_eq!(sweep_due(&ctx), 0);
     assert!(wait_idle(Duration::from_secs(5)));
-    assert!(notifications().iter().any(|n| n.kind == NotificationKind::QueueLanded));
+    assert!(
+        notifications()
+            .iter()
+            .any(|n| n.kind == NotificationKind::QueueLanded)
+    );
 }
 
 #[test]
@@ -363,4 +376,46 @@ fn sweep_candidates_are_local_registered_landed_rows_with_no_hold_or_pending_ret
     assert_eq!(worktrees("/r2"), ["/r2/c"]);
     assert_eq!(picked[Path::new("/r1")][0].landed_at, 100);
     assert!(sweep_candidates(&[], registry, now).is_empty());
+}
+
+/// THE-4109: a reload that stops `on_landed` expiring keeps the daemon's sweep
+/// from collecting a landed worktree, and switching back resumes it.
+#[test]
+fn a_reload_to_off_stops_the_sweep_collecting_a_landed_worktree() {
+    let (state, root, feature) = queued_repo();
+    let mut expire = queue_config();
+    // No container runtime in the fixture: collect a plain local worktree.
+    expire.sandbox.enabled = false;
+    expire.merge_queue.organize_folders = true;
+    expire.merge_queue.on_landed = OnLanded::Expire;
+    expire.merge_queue.merged_ttl_secs = 3600;
+    let mut keep = expire.clone();
+    keep.merge_queue.on_landed = OnLanded::Off;
+    let svc = DaemonService::new_in_process(crate::daemon::in_process::InProcessSeed {
+        config: Arc::new(expire.clone()),
+        db: Arc::new(Mutex::new(Db::open_memory().unwrap())),
+        socket: state.root().join("ctl").join("c.sock"),
+        profile_root: state.root().join("profile"),
+    });
+    assert!(matches!(
+        run(&WorkerCtx::of(&svc), Job::Fold, &root),
+        Finished::Fold { landed: 1, .. }
+    ));
+    let aged_at = thegn_core::util::now() - 3601;
+    Db::open()
+        .unwrap()
+        .conn_for_test()
+        .execute(
+            "UPDATE merge_queue SET updated_at = ?1 WHERE worktree = ?2",
+            rusqlite::params![aged_at, feature.to_str().unwrap()],
+        )
+        .unwrap();
+
+    crate::daemon::view_config::apply(&svc, Arc::new(keep));
+    assert_eq!(sweep_due(&WorkerCtx::of(&svc)), 0);
+    assert!(feature.exists(), "the worktree survives after a reload");
+
+    crate::daemon::view_config::apply(&svc, Arc::new(expire));
+    assert_eq!(sweep_due(&WorkerCtx::of(&svc)), 1);
+    assert!(!feature.exists(), "expire collects it again");
 }

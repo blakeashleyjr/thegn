@@ -62,7 +62,9 @@ pub const HEADLESS_TASK_KINDS: [TaskKind; 6] = [
 ];
 
 /// Stable machine-readable reason for a headless capability refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum HeadlessCapabilityCode {
     UnsupportedHeadlessPlatform,
@@ -2515,9 +2517,7 @@ mod tests {
 
     #[test]
     fn render_prompt_capped_matches_bound_text_for_every_cap() {
-        let vars = TaskVars::new()
-            .set("a", "界".repeat(40))
-            .set("b", "tail");
+        let vars = TaskVars::new().set("a", "界".repeat(40)).set("b", "tail");
         for template in ["{a}", "{a}{b}", "x{{a}}y{a}", "hello"] {
             let full = render_prompt(template, &vars).unwrap();
             for max in [0usize, 1, 4, 12, 32, 100, 1000] {

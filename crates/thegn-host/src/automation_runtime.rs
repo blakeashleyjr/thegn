@@ -25,8 +25,7 @@ static BUDGET_ADMISSION: Mutex<()> = Mutex::new(());
 fn audit_retention_slot() -> &'static AtomicUsize {
     AUDIT_RETENTION.get_or_init(|| {
         AtomicUsize::new(
-            thegn_core::config_automations::AutomationsConfig::default()
-                .audit_retention_per_rule,
+            thegn_core::config_automations::AutomationsConfig::default().audit_retention_per_rule,
         )
     })
 }
@@ -1109,13 +1108,69 @@ fn enrich_event(db: &thegn_core::db::Db, event: &mut AutomationEvent) {
 /// the event task). Single-flight per worktree. The summary goes to
 /// `thegn::git_audit`; a kept ref or a failure is also submitted as one
 /// automation fact.
-fn spawn_exit_pull_back(boot: &Arc<Config>, worktree: &str, other_live_sessions: usize) {
+fn spawn_exit_pull_back(
+    boot: &Arc<Config>,
+    worktree: &str,
+    session: &str,
+    other_live_sessions: usize,
+) {
     if other_live_sessions > 0 {
         return;
     }
     let boot = Arc::clone(boot);
     let worktree = worktree.to_string();
+    let session = session.to_string();
     tokio::task::spawn_blocking(move || {
+        let pulled = exit_pull_back_blocking(&boot, &worktree);
+        // THE-4128: a timed-out `agent run` may have asked for a stop.
+        let admitted = crate::config_startup::display();
+        let cfg = admitted.as_deref().map_or(boot.as_ref(), |a| a.config());
+        consume_stop_after_exit(cfg, &worktree, &session, pulled);
+    });
+}
+
+/// THE-4128: the timed-out `agent run` asked for a stop once its session
+/// exits. Claims the intent (compare-and-delete, so at most one consumer acts),
+/// then parks the sandbox; the safety pull runs unless `pulled`. Returns whether
+/// the intent was claimed. Blocking.
+fn consume_stop_after_exit(cfg: &Config, worktree: &str, session: &str, pulled: bool) -> bool {
+    let claimed = thegn_core::db::Db::open()
+        .and_then(|db| crate::cmd::agent_spawn::claim_stop_after_exit(&db, worktree, session))
+        .unwrap_or(false);
+    if !claimed {
+        return false;
+    }
+    let Some(target) = crate::cmd::agent_spawn::stop_target_blocking(cfg, worktree) else {
+        return true;
+    };
+    if !crate::cmd::agent_spawn::should_stop_after_run(target.kind, false, 0, true) {
+        return true;
+    }
+    match crate::cmd::agent_spawn::park_target_blocking(cfg, worktree, target, pulled) {
+        Ok(()) => {
+            tracing::info!(target: "thegn::git_audit", worktree = %worktree, "stopped sandbox after the timed-out run's session exited");
+        }
+        Err(error) => {
+            tracing::warn!(target: "thegn::git_audit", worktree = %worktree, error = %format!("{error:#}"), "stop after timed-out run failed");
+            crate::automation_events::submit_fact(
+                thegn_core::automation::AutomationEventKind::Notification,
+                format!("worktree:{worktree}:stop-after-exit"),
+                Some(worktree.to_string()),
+                Some(bounded(&format!(
+                    "stop after timed-out run failed: {error:#}"
+                ))),
+                crate::automation_events::EventFacts::default(),
+            );
+        }
+    }
+    true
+}
+
+/// The blocking body of the session-exit pull-back. `true` only when a
+/// provider pull-back completed.
+fn exit_pull_back_blocking(boot: &Arc<Config>, worktree: &str) -> bool {
+    let worktree = worktree.to_string();
+    {
         use thegn_core::store::WorkspaceStore;
         let flight = crate::provider_git::try_begin_pull(&worktree);
         let location_is_provider = thegn_core::db::Db::open()
@@ -1123,12 +1178,8 @@ fn spawn_exit_pull_back(boot: &Arc<Config>, worktree: &str, other_live_sessions:
             .is_ok_and(|stored| {
                 crate::provider_git::is_provider_location(&worktree, stored.as_deref())
             });
-        if !crate::provider_git::should_pull_on_exit(
-            location_is_provider,
-            other_live_sessions,
-            flight.is_none(),
-        ) {
-            return;
+        if !crate::provider_git::should_pull_on_exit(location_is_provider, 0, flight.is_none()) {
+            return false;
         }
         // The currently admitted config (hot reloads included), else boot.
         let admitted = crate::config_startup::display();
@@ -1139,11 +1190,16 @@ fn spawn_exit_pull_back(boot: &Arc<Config>, worktree: &str, other_live_sessions:
             .is_some_and(|p| !thegn_core::config::EnvProviderKind::of(&p).exit_pull_back_enabled())
         {
             tracing::debug!(target: "thegn::git_audit", worktree = %worktree, "session-exit pull-back skipped: provider is not resumed in the background; left to `thegn env pull`");
-            return;
+            return false;
         }
+        let mut pulled = false;
         let notice = match crate::provider_git::pull_back_if_provider(cfg, &worktree) {
-            Ok(None) => None,
+            Ok(None) => {
+                pulled = true;
+                None
+            }
             Ok(Some(report)) => {
+                pulled = true;
                 tracing::info!(target: "thegn::git_audit", worktree = %worktree, summary = %report.summary(), "session-exit pull-back");
                 match &report.outcome {
                     crate::provider_git::PullOutcome::Diverged { kept_ref, .. }
@@ -1168,7 +1224,8 @@ fn spawn_exit_pull_back(boot: &Arc<Config>, worktree: &str, other_live_sessions:
                 crate::automation_events::EventFacts::default(),
             );
         }
-    });
+        pulled
+    }
 }
 
 /// Lifecycle state used to reconcile a lagged event feed. Recent exits carry
@@ -1281,7 +1338,10 @@ fn resolve_orphans(
     reconciled: &ReconciledExits,
     sessions: &BTreeMap<String, SessionView>,
     origins: &std::collections::BTreeSet<String>,
-) -> (Vec<(String, SessionExitFacts)>, std::collections::BTreeSet<String>) {
+) -> (
+    Vec<(String, SessionExitFacts)>,
+    std::collections::BTreeSet<String>,
+) {
     let mut exited = Vec::new();
     let mut still_unresolved = std::collections::BTreeSet::new();
     for session in pending {
@@ -1320,7 +1380,7 @@ fn on_session_exit(
             .values()
             .filter(|(other, _, _)| other.as_deref() == Some(wt))
             .count();
-        spawn_exit_pull_back(boot, wt, others);
+        spawn_exit_pull_back(boot, wt, session, others);
     }
     let origin = take_session_origin(session);
     let order = session_exit_fact_order(code, &final_state, error_was_active);
@@ -1607,6 +1667,53 @@ mod tests {
             schedule: None,
             autonomy: thegn_core::automation_autonomy::Autonomy::Review,
         }
+    }
+
+    /// THE-4128 consumer half: a recorded intent is claimed once, by its own
+    /// session only. A non-remote worktree resolves no stop target, so no
+    /// provider call runs; there is no fake provider hook to assert a single
+    /// `suspend`, so this pins the claim-once / clear-intent contract.
+    #[test]
+    fn consume_stop_after_exit_claims_recorded_intent_once() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = thegn_core::db::Db::open().expect("open db");
+        db.set_ui_state(
+            crate::cmd::agent_spawn::STOP_AFTER_EXIT_SCOPE,
+            "/wt/a",
+            "s1",
+        )
+        .expect("record intent");
+        let cfg = Config::default();
+        assert!(
+            !consume_stop_after_exit(&cfg, "/wt/a", "s2", true),
+            "another session's exit must not claim the intent"
+        );
+        assert!(
+            db.get_ui_state(crate::cmd::agent_spawn::STOP_AFTER_EXIT_SCOPE, "/wt/a")
+                .expect("get")
+                .is_some()
+        );
+        assert!(consume_stop_after_exit(&cfg, "/wt/a", "s1", true));
+        assert!(
+            db.get_ui_state(crate::cmd::agent_spawn::STOP_AFTER_EXIT_SCOPE, "/wt/a")
+                .expect("get")
+                .is_none()
+        );
+        assert!(
+            !consume_stop_after_exit(&cfg, "/wt/a", "s1", true),
+            "the intent has a single consumer"
+        );
+    }
+
+    #[test]
+    fn consume_stop_after_exit_without_intent_is_inert() {
+        let _state = crate::testenv::IsolatedState::new();
+        assert!(!consume_stop_after_exit(
+            &Config::default(),
+            "/wt/none",
+            "s1",
+            false
+        ));
     }
 
     #[test]
@@ -1942,10 +2049,7 @@ mod tests {
         let queue_rows = db.automation_runs(Some("__queue__"), 10).unwrap();
         assert_eq!(queue_rows.len(), 2);
         assert_eq!(queue_rows[0].outcome, "dropped");
-        assert_eq!(
-            queue_rows[0].skip_reason.as_deref(),
-            Some(QUEUE_OVERFLOW)
-        );
+        assert_eq!(queue_rows[0].skip_reason.as_deref(), Some(QUEUE_OVERFLOW));
         let reload_rows = db.automation_runs(Some("__reload__"), 10).unwrap();
         assert_eq!(reload_rows.len(), 2);
         assert_eq!(reload_rows[0].outcome, "dropped");
@@ -2478,11 +2582,13 @@ mod tests {
         };
         let base = BudgetUsage {
             active_lanes: 0,
+            all_lanes: 0,
             spawns_24h: 10,
         };
         let admit = |kind: SpawnKind, pending: &BudgetUsage| {
             let usage = BudgetUsage {
                 active_lanes: base.active_lanes.saturating_add(pending.active_lanes),
+                all_lanes: base.all_lanes,
                 spawns_24h: base.spawns_24h.saturating_add(pending.spawns_24h),
             };
             check(&budgets, &usage, kind)
@@ -2656,10 +2762,7 @@ mod tests {
         let first = reconcile_lagged(&sessions, &origins, &first_lifecycle);
         assert!(first.exited.is_empty());
         assert_eq!(first.recheck_sessions, ids(&["twice-lagged"]));
-        let mut orphan_check = Some((
-            tokio::time::Instant::now(),
-            first.recheck_sessions,
-        ));
+        let mut orphan_check = Some((tokio::time::Instant::now(), first.recheck_sessions));
 
         let second_lifecycle = SessionLifecycle {
             live: Default::default(),

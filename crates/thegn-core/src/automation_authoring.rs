@@ -461,13 +461,14 @@ fn unknown_keys(
 }
 
 /// `automations.put` request.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LeadRulePut {
     pub rule: serde_json::Value,
 }
 
 /// `automations.put` reply.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct LeadRulePutReply {
     pub id: String,
     pub created: bool,
@@ -476,35 +477,37 @@ pub struct LeadRulePutReply {
 }
 
 /// `automations.rm` request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LeadRuleRm {
     pub name: String,
 }
 
 /// `automations.rm` reply.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct LeadRuleRmReply {
     pub id: String,
     pub removed: bool,
 }
 
 /// `automations.enable` request.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LeadRuleEnable {
     pub name: String,
     pub enabled: bool,
 }
 
 /// `automations.enable` reply.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct LeadRuleEnableReply {
     pub id: String,
     pub enabled: bool,
 }
 
 /// `automations.runs` request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutomationRunsQuery {
     pub rule: Option<String>,
     pub limit: Option<usize>,
@@ -533,7 +536,7 @@ impl AutomationRunsQuery {
 }
 
 /// `automations.runs` reply.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct AutomationRunsReply {
     pub runs: Vec<AutomationRunRow>,
 }

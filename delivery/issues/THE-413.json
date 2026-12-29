@@ -1,0 +1,8 @@
+{
+  "issue": "THE-413",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "harden-local-act-boundary",
+    "pin-ci-bootstrap-inputs"
+  ]
+}

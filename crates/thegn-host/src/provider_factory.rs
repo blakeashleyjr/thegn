@@ -17,10 +17,60 @@ const UNREADABLE_BINDING_CONTEXT: &str = concat!(
 pub(crate) fn worker_provider_for(
     name: &str,
 ) -> Option<std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>> {
+    #[cfg(test)]
+    if let Some(injected) = injected_worker_provider(name) {
+        return Some(injected);
+    }
     if !crate::channel_state::allows(thegn_core::channel::Feature::CloudWorkers) {
         return None;
     }
     thegn_svc::worker::provider_for(name, true)
+}
+
+/// Provider names a test routes to its own worker provider, so the production
+/// startup path can run against one (THE-4112).
+#[cfg(test)]
+static INJECTED_WORKER_PROVIDERS: std::sync::Mutex<
+    Vec<(
+        String,
+        std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn injected_worker_provider(
+    name: &str,
+) -> Option<std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>> {
+    let injected = INJECTED_WORKER_PROVIDERS.lock().ok()?;
+    injected
+        .iter()
+        .find(|(injected, _)| injected == name)
+        .map(|(_, provider)| provider.clone())
+}
+
+/// Serve `provider` for the env provider name `name` until the guard drops.
+/// Use a name no other test uses.
+#[cfg(test)]
+pub(crate) fn inject_worker_provider(
+    name: &str,
+    provider: std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>,
+) -> InjectedWorkerProvider {
+    if let Ok(mut injected) = INJECTED_WORKER_PROVIDERS.lock() {
+        injected.push((name.to_string(), provider));
+    }
+    InjectedWorkerProvider(name.to_string())
+}
+
+#[cfg(test)]
+pub(crate) struct InjectedWorkerProvider(String);
+
+#[cfg(test)]
+impl Drop for InjectedWorkerProvider {
+    fn drop(&mut self) {
+        if let Ok(mut injected) = INJECTED_WORKER_PROVIDERS.lock() {
+            injected.retain(|(name, _)| name != &self.0);
+        }
+    }
 }
 
 static MANAGED_KEY_SCOPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
@@ -361,9 +411,9 @@ pub(crate) fn provider_for_inventory(
             Ok(Provider::Fly(
                 FlyProvider::new(FlySpec {
                     api_base: pc.api_base.clone(),
-                    graphql_url: String::new(),
+                    graphql_url: pc.graphql_url.clone(),
                     token,
-                    org_slug: String::new(),
+                    org_slug: pc.org.clone(),
                     name: String::new(),
                     region: pc.region.clone(),
                     size: pc.size.clone(),
@@ -777,14 +827,14 @@ fn fly_provider_for_with_key(
             return None;
         }
     };
-    // org defaults to "personal"; template ⇒ image. A stopped Fly machine is
+    // org defaults to "personal" when unset; template ⇒ image. A stopped Fly machine is
     // near-free, so it's scale-to-zero.
     Some(
         FlyProvider::new(FlySpec {
             api_base: pc.api_base.clone(),
-            graphql_url: String::new(),
+            graphql_url: pc.graphql_url.clone(),
             token,
-            org_slug: String::new(),
+            org_slug: pc.org.clone(),
             name: name.to_string(),
             region: pc.region.clone(),
             size: pc.size.clone(),
@@ -1301,6 +1351,38 @@ mod tests {
         assert!(provider_for_inventory(&managed).is_err());
         assert!(provider_for_named(&managed, "build-host-1").is_none());
         assert_eq!(token_ref(&managed), None);
+    }
+
+    #[test]
+    fn fly_factory_threads_org_and_graphql_url() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("TG_TEST_FLY_ORG_TOKEN", "tok")]);
+        let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
+            provider: "fly".into(),
+            api_key_env: "TG_TEST_FLY_ORG_TOKEN".into(),
+            org: "acme".into(),
+            graphql_url: "https://gql.example.test/graphql".into(),
+            ..Default::default()
+        };
+
+        let Ok(Provider::Fly(inventory)) = provider_for_inventory(&pc) else {
+            panic!("a Fly inventory provider");
+        };
+        assert_eq!(inventory.spec().org_slug, "acme");
+        assert_eq!(
+            inventory.spec().graphql_url,
+            "https://gql.example.test/graphql"
+        );
+        assert_eq!(
+            thegn_svc::fly::machines::create_app_body("x", &inventory.spec().org_slug)["org_slug"],
+            "acme"
+        );
+
+        let Some(Provider::Fly(named)) = provider_for_named(&pc, "tg-fly-a") else {
+            panic!("a named Fly provider");
+        };
+        assert_eq!(named.spec().org_slug, "acme");
+        assert_eq!(named.spec().graphql_url, "https://gql.example.test/graphql");
     }
 
     #[test]

@@ -22,8 +22,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
 use thegn_core::seam::SeamError;
+use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
 use thegn_core::secret_store::{SecretBackendCaps, SecretBackendKind, SecretError, SecretStore};
 use thegn_core::secretref::{BareAs, SecretRef};
 
@@ -56,7 +56,23 @@ fn secrets_lock_wait() -> std::time::Duration {
 }
 
 /// The keyring "service" all thegn secrets live under.
-const KEYRING_SERVICE: &str = "thegn";
+///
+/// Keyed on the *instance*, not the channel: a second instance (one whose
+/// `THEGN_CONFIG_DIR` differs from the shared config dir, the same test that
+/// selects its `overlay.toml`) uses `thegn-dev`, so its secret writes never
+/// touch the stable instance's keyring entries. `THEGN_CHANNEL=dev` alone (how a
+/// stable user opens the stable instance in dev mode) keeps `thegn`.
+fn keyring_service() -> &'static str {
+    keyring_service_for(thegn_core::config::Config::instance_overlay_path().is_some())
+}
+
+fn keyring_service_for(second_instance: bool) -> &'static str {
+    if second_instance {
+        "thegn-dev"
+    } else {
+        "thegn"
+    }
+}
 
 /// Resolve a [`SecretRef`](self) string to a token value, with the historic
 /// bare-as-env-name semantics of the provider `api_key_env` family. `None` when
@@ -273,15 +289,20 @@ fn resolve_file_ref(
 
 /// Resolve a path inside the managed store through its authenticated reader.
 /// `None` means the reference is an ordinary external `file:` path.
-fn resolve_managed_file_ref(
-    path: &std::path::Path,
-) -> Option<Result<String, SecretError>> {
+fn resolve_managed_file_ref(path: &std::path::Path) -> Option<Result<String, SecretError>> {
     let managed_dir = secrets_dir_path().ok()?;
-    if path.parent()? != managed_dir.as_path() {
+    resolve_managed_file_ref_in(path, &managed_dir)
+}
+
+fn resolve_managed_file_ref_in(
+    path: &std::path::Path,
+    managed_dir: &std::path::Path,
+) -> Option<Result<String, SecretError>> {
+    if path.parent()? != managed_dir {
         return None;
     }
     let token_name = path.file_name()?.to_str()?;
-    let private = match open_secrets_in(&managed_dir) {
+    let private = match open_secrets_in(managed_dir) {
         Ok(private) => private,
         Err(error) => return Some(Err(SecretError::unavailable(error.to_string()))),
     };
@@ -292,9 +313,12 @@ fn resolve_managed_file_ref(
     let account = match read_account_sidecar_with(&private, &sidecar) {
         Ok(account) => account,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(Err(SecretError::denied(
-                "managed secret has no identity sidecar; run `thegn secret seal` to repair it",
-            )));
+            let hint = if sidecarless_token_account(token_name).is_some() {
+                "managed secret has no identity sidecar; run `thegn secret seal` to repair it"
+            } else {
+                "managed secret has no identity sidecar and its filename does not prove the account; re-store it with `thegn secret set <account>` (same account it was stored under; the path stays the same)"
+            };
+            return Some(Err(SecretError::denied(hint)));
         }
         Err(error) => return Some(Err(SecretError::denied(error.to_string()))),
     };
@@ -373,20 +397,18 @@ fn explain_file_ref(
                 match result {
                     Ok(_) => "managed entry resolves".to_string(),
                     Err(error) if error.class() == thegn_core::seam::ErrorClass::NotInstalled => {
-                        format!("unavailable: {}; configure [secrets].key_source", error.message())
+                        format!(
+                            "unavailable: {}; configure [secrets].key_source",
+                            error.message()
+                        )
                     }
                     Err(error) => format!("denied: {}", error.message()),
                 }
             } else {
-                match thegn_core::fsperm::read_owner_only_secret_file(
-                    candidate,
-                    MAX_SECRET_BYTES,
-                ) {
+                match thegn_core::fsperm::read_owner_only_secret_file(candidate, MAX_SECRET_BYTES) {
                     Ok(value) if value.is_empty() => "empty".to_string(),
                     Ok(_) => "readable".to_string(),
-                    Err(thegn_core::fsperm::SecretFileError::NotFound) => {
-                        "not found".to_string()
-                    }
+                    Err(thegn_core::fsperm::SecretFileError::NotFound) => "not found".to_string(),
                     Err(thegn_core::fsperm::SecretFileError::Refused(reason)) => {
                         format!("refused: {reason}")
                     }
@@ -698,8 +720,8 @@ fn store_file_in(dir: &std::path::Path, name: &str, token: &str) -> Result<Strin
     Ok(reference)
 }
 
-/// Remove a stored secret (best-effort, both backends) — used when an env is
-/// deleted. Never errors on a missing entry.
+/// Remove a stored secret (best-effort, both backends) — used to roll back a
+/// failed env create. Never errors on a missing entry.
 pub fn forget(name: &str) {
     let report = forget_with_report(name);
     match &report.keyring {
@@ -796,6 +818,14 @@ fn account_matches_token_file(account: &str, file: &str) -> bool {
         || legacy_token_name(account).ok().as_deref() == Some(file)
 }
 
+/// The account a sidecar-less managed token filename proves: its readable
+/// prefix, accepted only when that prefix hashes back to this exact v2 or
+/// legacy filename. Accounts the prefix sanitized or truncated are not provable.
+fn sidecarless_token_account(file: &str) -> Option<String> {
+    let (prefix, _) = file.strip_suffix(".token")?.rsplit_once('-')?;
+    account_matches_token_file(prefix, file).then(|| prefix.to_string())
+}
+
 /// The exact account named by a managed token filename, preferring the checked
 /// account sidecar because the readable filename prefix is truncated to 48
 /// characters. `Err(())` means a sidecar exists but is unreadable or names a
@@ -842,9 +872,7 @@ fn env_token_account_in(
     reference: &str,
 ) -> Option<String> {
     match SecretRef::parse(reference, BareAs::EnvName) {
-        SecretRef::Keyring { account } => {
-            owned_env_account(env_name, &account).then_some(account)
-        }
+        SecretRef::Keyring { account } => owned_env_account(env_name, &account).then_some(account),
         SecretRef::File { path } => {
             let path = std::path::Path::new(&path);
             let dir = dir?;
@@ -1066,8 +1094,10 @@ fn forget_in_uncached(
     // Do not derive and delete the pre-hash fallback filename. That historical
     // sanitizer was not injective (`a/b` and `a_b` both became `a_b.token`), so
     // automatic legacy cleanup could delete a different account's credential.
-    // Existing `file:` refs remain directly resolvable and can be removed by
-    // their explicit path during a user-directed migration.
+    // An existing `file:` ref to such a name resolves once its identity sidecar
+    // exists: `thegn secret seal` adopts names whose filename proves the account,
+    // and `thegn secret set <account>` adopts the rest. Remove it by its explicit
+    // path during a user-directed migration.
     let file = match open_secrets_in(dir) {
         Err(error) => ForgetFileOutcome::Failed(error.to_string()),
         Ok(private) => match file_entry_exists(&private, name) {
@@ -1185,7 +1215,7 @@ fn probe_keyring_bounded() -> bool {
 /// Always call it through `probe_keyring_bounded`.
 fn probe_keyring() -> bool {
     let probe = "__thegn_keyring_probe__";
-    match keyring::Entry::new(KEYRING_SERVICE, probe) {
+    match keyring::Entry::new(keyring_service(), probe) {
         Ok(e) => {
             let ok = e.set_password("1").is_ok();
             if ok {
@@ -1475,7 +1505,7 @@ fn keyring_get(account: &str) -> Result<Option<String>, KeyringReadError> {
     let account = account.to_string();
     match run_keyring_op_with_timeout("get", KEYRING_PROBE_TIMEOUT, move || {
         keyring_read_outcome(
-            keyring::Entry::new(KEYRING_SERVICE, &account).and_then(|entry| entry.get_password()),
+            keyring::Entry::new(keyring_service(), &account).and_then(|entry| entry.get_password()),
         )
     }) {
         KeyringOutcome::Completed(value) => value,
@@ -1537,7 +1567,7 @@ fn keyring_set(account: &str, token: &str, hold: Option<KeyringHold>) -> Keyring
         KEYRING_PROBE_TIMEOUT,
         hold,
         move || {
-            keyring::Entry::new(KEYRING_SERVICE, &account)
+            keyring::Entry::new(keyring_service(), &account)
                 .and_then(|entry| entry.set_password(&token))
                 .map_err(keyring_write_error)
         },
@@ -1552,7 +1582,7 @@ fn keyring_del(account: &str, hold: Option<KeyringHold>) -> KeyringMutation {
         "delete",
         KEYRING_PROBE_TIMEOUT,
         hold,
-        move || match keyring::Entry::new(KEYRING_SERVICE, &account)
+        move || match keyring::Entry::new(keyring_service(), &account)
             .and_then(|entry| entry.delete_credential())
         {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -2100,7 +2130,8 @@ fn file_list_at(dir: &std::path::Path) -> Result<Vec<String>, SecretError> {
 }
 
 fn file_list_with(private: &thegn_core::fsperm::PrivateDir) -> Result<Vec<String>, SecretError> {
-    // Legacy tokens without an exact-identity sidecar are deliberately omitted.
+    // Legacy tokens without an exact-identity sidecar are omitted;
+    // `adopt_sidecarless_file_entries` writes one when the filename proves the account.
     let entries = private
         .file_names()
         .map_err(|e| SecretError::unavailable(format!("read secret inventory: {e}")))?;
@@ -2155,6 +2186,48 @@ fn file_list_with(private: &thegn_core::fsperm::PrivateDir) -> Result<Vec<String
     }
     names.sort();
     Ok(names)
+}
+
+/// Write the identity sidecar for managed tokens that predate sidecars when
+/// the filename proves the account. Returns how many were adopted.
+pub(crate) fn adopt_sidecarless_file_entries() -> Result<usize> {
+    let dir = secrets_dir()?;
+    let _lock = lock_secrets_in(&dir).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let private = open_secrets_in(&dir)?;
+    adopt_sidecarless_entries_with(&private)
+}
+
+fn adopt_sidecarless_entries_with(private: &thegn_core::fsperm::PrivateDir) -> Result<usize> {
+    let mut adopted = 0;
+    for entry in private.file_names()? {
+        let Some(name) = entry.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".token") {
+            continue;
+        }
+        let sidecar = account_name(name)?;
+        if private.entry_exists_nofollow(&sidecar)? {
+            continue;
+        }
+        let Some(account) = sidecarless_token_account(name) else {
+            continue;
+        };
+        let file = match private.open_regular_nofollow(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !thegn_core::fsperm::owned_by_current_user(&file.metadata()?) {
+            continue;
+        }
+        write_account_sidecar_with(private, name, &account)?;
+        adopted += 1;
+    }
+    if adopted > 0 {
+        private.sync()?;
+    }
+    Ok(adopted)
 }
 
 /// Migrate managed file entries from plaintext to authenticated envelopes.
@@ -4445,6 +4518,93 @@ mod tests {
     }
 
     #[test]
+    fn seal_adoption_repairs_sidecarless_v2_file_ref() {
+        let temp = private_temp();
+        let path = token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "v2-value").unwrap();
+
+        let before = resolve_managed_file_ref_in(&path, temp.path())
+            .unwrap()
+            .unwrap_err();
+        assert!(before.message().contains("thegn secret seal"));
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
+
+        assert_eq!(std::fs::read(account_path(&path)).unwrap(), b"acct");
+        assert_eq!(
+            resolve_managed_file_ref_in(&path, temp.path())
+                .unwrap()
+                .unwrap(),
+            "v2-value"
+        );
+        assert_eq!(file_list_at(temp.path()).unwrap(), vec!["acct"]);
+    }
+
+    #[test]
+    fn seal_adoption_repairs_sidecarless_legacy_file_ref() {
+        let temp = private_temp();
+        let path = legacy_token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "legacy-value").unwrap();
+
+        let before = resolve_managed_file_ref_in(&path, temp.path())
+            .unwrap()
+            .unwrap_err();
+        assert!(before.message().contains("thegn secret seal"));
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
+
+        assert_eq!(std::fs::read(account_path(&path)).unwrap(), b"acct");
+        assert_eq!(
+            resolve_managed_file_ref_in(&path, temp.path())
+                .unwrap()
+                .unwrap(),
+            "legacy-value"
+        );
+        assert_eq!(file_list_at(temp.path()).unwrap(), vec!["acct"]);
+    }
+
+    #[test]
+    fn seal_adoption_is_idempotent() {
+        let temp = private_temp();
+        let path = token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "v2-value").unwrap();
+
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 1);
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 0);
+    }
+
+    #[test]
+    fn seal_adoption_skips_unprovable_names() {
+        let temp = private_temp();
+        let path = token_path_in(temp.path(), "a/b").unwrap();
+        write_private(&path, "unprovable-value").unwrap();
+
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 0);
+        assert!(!account_path(&path).exists());
+        let error = resolve_managed_file_ref_in(&path, temp.path())
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message().contains("thegn secret set"));
+    }
+
+    #[test]
+    fn seal_adoption_leaves_existing_sidecars_alone() {
+        let temp = private_temp();
+        let path = legacy_token_path_in(temp.path(), "acct").unwrap();
+        write_private(&path, "keep-me").unwrap();
+        std::fs::write(account_path(&path), "other").unwrap();
+
+        let private = open_secrets_in(temp.path()).unwrap();
+        assert_eq!(adopt_sidecarless_entries_with(&private).unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(account_path(&path)).unwrap(),
+            "other"
+        );
+    }
+
+    #[test]
     fn mismatched_legacy_sidecar_refuses_get_and_delete_without_removing_bytes() {
         let temp = private_temp();
         let legacy = legacy_token_path_in(temp.path(), "acct").unwrap();
@@ -5031,5 +5191,37 @@ mod tests {
         };
         assert!(error.message().contains("accessible to other users"));
         assert!(!error.message().contains(VALUE));
+    }
+
+    #[test]
+    fn second_instance_uses_its_own_keyring_service() {
+        assert_eq!(keyring_service_for(true), "thegn-dev");
+        assert_eq!(keyring_service_for(false), "thegn");
+    }
+
+    #[test]
+    fn stable_instance_in_dev_channel_keeps_the_stable_keyring_service() {
+        // THEGN_CHANNEL=dev opens the stable instance in dev mode; it must not
+        // fork the keyring. The instance test is the config dir, not the channel.
+        let root = std::env::temp_dir().join("thegn-keyring-service-instance");
+        let shared = root.join("thegn");
+        let shared_str = shared.to_str().expect("UTF-8").to_string();
+        let root_str = root.to_str().expect("UTF-8").to_string();
+        let env = thegn_core::testenv::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", root_str.as_str()),
+            ("THEGN_CONFIG_DIR", shared_str.as_str()),
+            ("THEGN_CHANNEL", "dev"),
+        ]);
+        assert_eq!(keyring_service(), "thegn");
+        // The guard holds a non-reentrant lock: release it before the second set.
+        drop(env);
+        let dev = root.join("thegn-dev");
+        let dev_str = dev.to_str().expect("UTF-8").to_string();
+        let _dev = thegn_core::testenv::EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", root_str.as_str()),
+            ("THEGN_CONFIG_DIR", dev_str.as_str()),
+            ("THEGN_CHANNEL", "dev"),
+        ]);
+        assert_eq!(keyring_service(), "thegn-dev");
     }
 }

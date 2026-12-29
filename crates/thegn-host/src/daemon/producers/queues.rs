@@ -215,7 +215,7 @@ pub(crate) fn run_pass(
     worktrees: &std::collections::HashMap<&str, &str>,
 ) {
     drive_blocking(cfg, root, DriveMode::Daemon, |msg| match msg {
-        PrqMsg::Failed(reason) => tracing::warn!(
+        PrqMsg::Failed(reason) | PrqMsg::ConfigRefused(reason) => tracing::warn!(
             target: "thegn::producers",
             repo = %root.display(),
             %reason,
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn pr_queue_tick_respects_automation_pause_fail_closed() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open().unwrap();
         assert!(!automation_paused());
         thegn_core::automation_control::set_paused(&db, true).unwrap();
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn pr_queue_tick_skips_while_paused() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         thegn_core::automation_control::set_paused(&Db::open().unwrap(), true).unwrap();
         let mut cfg = Config::default();
         cfg.pr_queue.enabled = true;
@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn pr_queue_tick_with_no_rows_does_nothing() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut cfg = Config::default();
         cfg.pr_queue.enabled = true;
         let ctx = TickCtx {

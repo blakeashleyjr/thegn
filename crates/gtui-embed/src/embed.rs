@@ -825,8 +825,7 @@ fn render_targets(
     let entry_count = entries.len();
     for (index, (label, frame, message, series_index)) in entries.into_iter().enumerate() {
         let y0 = rect.y + (u32::from(rect.height) * index as u32 / entry_count as u32) as u16;
-        let y1 =
-            rect.y + (u32::from(rect.height) * (index + 1) as u32 / entry_count as u32) as u16;
+        let y1 = rect.y + (u32::from(rect.height) * (index + 1) as u32 / entry_count as u32) as u16;
         let height = y1.saturating_sub(y0);
         if height == 0 {
             continue;

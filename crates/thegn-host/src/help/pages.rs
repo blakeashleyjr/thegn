@@ -1,6 +1,6 @@
 //! The embedded help content: every authored page under `docs/help/`,
-//! compiled into the binary, plus the two runtime-generated pages
-//! (keybindings, config reference). `build_registry` is the one place a
+//! compiled into the binary, plus the three runtime-generated pages
+//! (keybindings, config reference, environment reference). `build_registry` is the one place a
 //! help registry comes from — the overlay, the panel tab, and the ratchet
 //! test all see the same page set.
 
@@ -44,7 +44,6 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/cli.md"),
     include_str!("../../../../docs/help/theming.md"),
     include_str!("../../../../docs/help/workflows.md"),
-    include_str!("../../../../docs/help/workflows-engine.md"),
     include_str!("../../../../docs/help/lead.md"),
     include_str!("../../../../docs/help/inbox.md"),
     include_str!("../../../../docs/help/troubleshooting.md"),
@@ -97,6 +96,7 @@ pub fn build_registry(cfg: &thegn_core::config::Config) -> (HelpRegistry, Vec<Va
         .collect();
     sources.push(super::gen_pages::keybindings_page(cfg));
     sources.push(thegn_core::help::config_ref::page(EXAMPLE_CONFIG));
+    sources.push(thegn_core::help::env_ref::page());
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
     let vocab = super::context::vocabulary();
     let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
@@ -134,6 +134,10 @@ mod tests {
         );
         assert!(
             reg.page("config-reference").is_some(),
+            "generated page registered"
+        );
+        assert!(
+            reg.page("environment-variables").is_some(),
             "generated page registered"
         );
     }

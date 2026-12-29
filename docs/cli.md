@@ -25,16 +25,16 @@ passed; do not put the push command in the hook itself.
 
 Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 
-| Group         | Commands                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Channel |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| Workspace     | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `info` · `map` · `land` · `integrate` · `merge` · `stop --project <slug>\|--worktree <path> --dry-run` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped)                                                                                                      | stable  |
-| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in worktree text files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | stable  |
-| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status [--repo PATH] [--json]` — Read-only issue-to-PR supervisor audit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | stable  |
-| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|disown\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` inspect SSH builder headroom and job queue, or ask for an admission decision · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show\|status`) · `job` · `sandbox` · `debug` · `browser setup` — install the pinned native agent-browser CLI · `mcp` · `plugin`                                                                 | stable  |
+| Group         | Commands                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Channel |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| Workspace     | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `info` · `map` · `land` · `integrate` · `merge` · `stop --project <slug>\|--worktree <path> --dry-run` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped)                                                                                                                                                                 | stable  |
+| Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in worktree text files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | stable  |
+| Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status [--repo PATH] [--json]` — Read-only issue-to-PR supervisor audit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | stable  |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|disown\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` inspect SSH builder headroom and job queue, or ask for an admission decision · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show\|status`) · `job` · `sandbox` · `debug` · `browser setup` — install the pinned native agent-browser CLI · `mcp` · `plugin`                                                                                                                    | stable  |
 | Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) · `views` — Follow the daemon's view topics (`views tail`) | stable  |
-| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                                                                                                                                                                                                               | stable  |
-| Credentials   | `creds list [--json]` · `creds show <name> [--json]` · `creds audit [--since 1d] [--json]` — Show configured credential references, their consumers, and value-free audit history                                                                                                                                                                                                                                                                                                                                                                                                         | stable  |
-| Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage [--json] [--tokens]` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/seal/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|seal\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`, `tidy`) · `setup` · `completions`                                                                               | stable  |
+| Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | stable  |
+| Credentials   | `creds list [--json]` · `creds show <name> [--json]` · `creds audit [--since 1d] [--json]` — Show configured credential references, their consumers, and value-free audit history                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | stable  |
+| Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage [--json] [--tokens]` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/seal/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|seal\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`, `tidy`) · `setup` · `completions`                                                                                                                               | stable  |
 
 `thegn voice` is stable; native capture is available only in builds that include native voice support. See [voice help](help/voice.md) and [release verification](voice-verification.md).
 
@@ -42,17 +42,16 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 writable per-issue handoff directory. It matches the path from
 `just agent-context THE-123` and does not open the state database.
 
-The gRPC control service also exposes `AgentSessions`, `SessionsRecord` and
-`WorktreesCreate`; their capability ids and request/response details are in the
-[gRPC method reference](api/grpc.md). Launch presets stay CLI-only because
-their configuration and environment resolve in the local compositor.
+Launch presets stay CLI-only because their configuration and environment
+resolve in the local compositor.
 
 ### Channels
 
 Stable verbs are available in every build. Dev verbs are available in the dev
-channel (`.#dev` flake output or `THEGN_CHANNEL=dev`); a stable build refuses
+channel (`.#dev` flake output, the dev instance, or `channel = "dev"` in the
+instance's `config.toml`); a stable build refuses
 dev-only verbs with a message identifying each as a dev-channel feature and
-directing you to the dev build or `THEGN_CHANNEL=dev`. Remote offload
+directing you to the dev build or the setting that enables it. Remote offload
 (`host`, `placement`, `fleet`, `job`, Sprites and Vercel environments) is
 stable. Plugin app tabs are stable. The stable/dev matrix is shown by
 `thegn doctor` and [release channels](help/release-channels.md).
@@ -268,6 +267,8 @@ thegn wt rm fix-parser --yes                      # teardown + git + DB
 `wt folder <worktree> (<name> | --clear)` assigns or clears a sidebar folder.
 `wt reopen <path>` clears a worktree's close record and adds it back to the
 sidebar without starting a pane.
+`wt claim [<path>...]` records this thegn instance as the owner of its unowned
+worktrees, or takes over the named ones, so other instances leave them alone.
 `wt new --program <name> [--repos <names>]` creates a feature across a
 program's member repositories. `wt clean [--worktree <path>] [--all] [--force]`
 cleans build artifacts for one or all known worktrees.
@@ -287,8 +288,8 @@ Inspect it with `thegn sandbox profile show`; change it with
 confirmation prompt; a failed sandbox pull still refuses removal and keeps the
 sandbox and worktree row. `--discard-sandbox` permits losing unpulled or
 uncommitted sandbox work and prompts with the sandbox name unless paired with
-`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox` and warns on
-stderr. The combined flags keep the legacy forced-removal behavior for
+`--yes`. Deprecated `--force` aliases `--yes --discard-sandbox --discard-changes`
+and warns on stderr. The combined flags keep the legacy forced-removal behavior for
 blocking hooks and offline remote branch resolution. A provider-confirmed
 not-found sandbox is reported as already gone and does not block removal. Git
 removes the worktree before the command cleans every DB row, including tab
@@ -327,6 +328,19 @@ Queued or running fleet lanes, merge-queue rows, live sessions and dispatches
 keep their worktrees. Only `.thegn/` metadata dirt is disposable: apply removes that
 directory after checking its canonical path is inside the worktree, then removes
 the worktree without force.
+
+Worktrees are inspected in parallel, and progress goes to stderr. `--json` writes
+NDJSON as results arrive, in no particular path order. Each worktree gets one line:
+
+```json
+{"type":"worktree","path":"/w/a","action":"remove","class":"ancestor","reason":"merged","delete_branch":false,"branch_retained":null,"size_bytes":null}
+{"type":"worktree","path":"/w/b","action":"keep","class":"unique","reason":"not-merged","dirty_path":null}
+```
+
+`action` is `remove` (dry run), `removed`, `failed` or `keep`. The last line is
+`{"type":"summary","target":…,"applied":…,"removed":…,"kept":…,"skipped":…,"failed":…}`,
+where the last four are counts. If a run is interrupted, the lines already
+written stay valid and the summary line is missing.
 
 `wt new --batch FILE` creates one lane for each non-comment, non-blank line in
 the file. Each line is `<name>` or `<name> <base>`; a per-line base overrides
@@ -432,7 +446,11 @@ The environment command family also includes `env list [--json]`, `show`,
 seconds. Worktree-scoped verbs accept the shared `--worktree <path>` selector.
 
 `env test <name>` checks a provider environment token. `env rm <name>` removes
-an environment definition. `env create <name> --provider <kind>` creates or
+an environment definition and forgets only the token thegn stored for it; shared
+and foreign credentials stay. It fails when no global `[env.<name>]` table
+exists, or, with a retry command, when the stored token may remain after the
+definition is gone or when surviving config could not be read to verify that no
+other reference remains (the token is then kept). `env create <name> --provider <kind>` creates or
 updates one; additional provider settings are available as flags. `env forward
 <port|local:remote>` forwards a port to localhost. `env clear [--worktree <path>]`
 clears a worktree selection, while `env clear --workspace [--yes]` clears the
@@ -533,6 +551,7 @@ only with `--brief-file`. `--agent` selects a configured agent/tool or a bare
 harness id; `--backend <name>` pins a backend and `--env <name>` persists the
 worktree's environment pin, the same pin changed by `env set`. `--track <issue>` records the run in the dispatch roster;
 `--account <name>` qualifies that identity and requires `--track`.
+`--supersede` abandons the issue's active row, even a live one, and requires `--track`.
 `--wait` waits for completion (default timeout 3600 seconds); an explicit
 `--timeout <secs>` requires `--wait` and changes that limit. `--pull` fetches provider sandbox commits after exit, and
 `--keep-running` leaves supported machines running; both require `--wait`.
@@ -658,7 +677,8 @@ workers without trusted typed exit evidence are parked for human review), `agent
 model / env keys / permission count of every entry and pipeline stage), and
 `wt new --json` (`{branch, path, root, base}`). Treat the shapes as a stable
 API. (Two pre-existing surfaces keep their historical shapes: `notify list
---json` is NDJSON, `doctor --json` is one object.) A few list surfaces are
+--json` is NDJSON, `doctor --json` is one object. `wt prune --json` is NDJSON so
+that an interrupted run keeps its results.) A few list surfaces are
 text-only today — `zone list`, `mcp list`, and `theme list` have no `--json`.
 
 `merge list --json` rows add a `claim` object (`null` when unclaimed) and a
@@ -742,8 +762,25 @@ thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
 
-To pair a phone by scanning, add `--qr`. The command prints a one-line
-warning and then the invitation as a terminal QR code; `--out` becomes
+`--out` creates a missing parent directory owner-only (0700) and never
+overwrites an existing file. When `THEGN_ADMIN_WRAPPER` is set, as in the server
+image, the startup banner prints the command through that wrapper with
+`read,write,git,exec` scopes, a 10-minute code and
+`--out /data/tmp/desktop.invite`. Remove a used or expired invitation file
+before running it again.
+
+To pair the phone app, use `thegn pair phone`. It issues a code limited to the
+given worktrees, takes the peer ID, addresses and relay URLs from the running
+`thegn serve`, and prints the invitation as a QR code. `--out <file>` writes an
+owner-only file instead. `--endpoint-id`, `--address` and `--relay-url` override
+the running server. The code redeems only over Iroh, so no HTTP link is printed:
+
+```sh
+thegn pair phone --worktree /path/to/worktree
+```
+
+To show an ordinary direct invitation as a QR code, add `--qr`. The command
+prints a one-line warning and then the invitation as a terminal QR code; `--out` becomes
 optional. The QR holds the one-time code, so do not screenshot or share it. If
 the code is wider than the terminal (long labels, addresses or relay URLs grow
 it), the command says so and stores nothing:

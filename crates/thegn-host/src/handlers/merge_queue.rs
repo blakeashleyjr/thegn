@@ -60,6 +60,10 @@ pub(crate) enum DriveMsg {
     Note(String),
     /// The drive (or a pre-drive step) failed outright.
     Failed(String),
+    /// The drive was refused by a configuration diagnostic (a refused trusted
+    /// overlay). Terminal like [`DriveMsg::Failed`], but toasted at most once
+    /// per configuration (THE-4024).
+    ConfigRefused(String),
 }
 
 /// Ensures an off-loop land or drain releases the shared inflight flag even
@@ -78,7 +82,10 @@ impl<'a> DriveTerminalGuard<'a> {
     }
 
     fn send(&mut self, message: DriveMsg) {
-        if matches!(&message, DriveMsg::Done(_) | DriveMsg::Failed(_)) {
+        if matches!(
+            &message,
+            DriveMsg::Done(_) | DriveMsg::Failed(_) | DriveMsg::ConfigRefused(_)
+        ) {
             self.terminal_sent = true;
         }
         (self.send)(message);
@@ -197,38 +204,64 @@ pub(crate) struct DrivePlan {
     pub items: Vec<QueueItem>,
 }
 
+/// Why a drain was not planned. A refused trusted overlay is a configuration
+/// diagnostic: it is recomputed on every pass until the config changes, so the
+/// UI shows it once rather than toasting it on every pass (THE-4024).
+pub(crate) enum PlanRefusal {
+    Config(String),
+    Other(String),
+}
+
+impl From<String> for PlanRefusal {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<PlanRefusal> for String {
+    fn from(refusal: PlanRefusal) -> Self {
+        match refusal {
+            PlanRefusal::Config(message) | PlanRefusal::Other(message) => message,
+        }
+    }
+}
+
 /// The entry gates of a queue drain, shared by the UI's off-loop drain and the
 /// daemon's service worker: resolve the main checkout, apply the THE-515
 /// overlay refusal and the repo's own `enabled` switch, the remote-target
 /// guard, and collect the rows still to drain. `Err` is the refusal to report.
 /// **Blocking** (git and the database).
-pub(crate) fn plan_drive(cfg: &Config, any_path: &std::path::Path) -> Result<DrivePlan, String> {
+pub(crate) fn plan_drive(
+    cfg: &Config,
+    any_path: &std::path::Path,
+) -> Result<DrivePlan, PlanRefusal> {
     let Some(root) = integrate::main_checkout(any_path) else {
-        return Err("not inside a git repository".into());
+        return Err(PlanRefusal::Other("not inside a git repository".into()));
     };
     // THE-515: the dispatch is armed on the GLOBAL `enabled` flag; the
     // repo's resolved policy decides here. A refused (ambiguous) trusted
     // overlay, or a queue the repo's own overlay turned off, drains
     // nothing — no gates, no conflict agents.
     if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
-        return Err(format!("{}: {refusal}", root.display()));
+        return Err(PlanRefusal::Config(record_overlay_refusal(&root, &refusal)));
     }
+    clear_overlay_refusal(&root);
     // Repo-resolved, inside the blocking task: the loop must not pay for the
     // git call that derives the workspace slug.
     let mq = cfg.repo_merge_queue(&root);
     if !mq.enabled {
-        return Err(format!(
+        return Err(PlanRefusal::Other(format!(
             "Merge queue disabled for {} by its [project.*.merge_queue] block",
             root.display()
-        ));
+        )));
     }
     let db = Db::open().map_err(|e| format!("db: {e}"))?;
     // The fold runs in the target repo's object store; a remote target must
     // be drained on its own host (see the guidance).
     let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
     match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
-        Ok(Some(msg)) => return Err(msg),
-        Err(error) => return Err(format!("remote-target guard: {error}")),
+        Ok(Some(msg)) => return Err(msg.into()),
+        Err(error) => return Err(format!("remote-target guard: {error}").into()),
         Ok(None) => {}
     }
     let rows = merge_driver::rows_for_repo(&db, &root)
@@ -255,7 +288,11 @@ pub(crate) fn plan_drive(cfg: &Config, any_path: &std::path::Path) -> Result<Dri
 fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut(DriveMsg)) {
     let plan = match plan_drive(cfg, any_path) {
         Ok(plan) => plan,
-        Err(refusal) => {
+        Err(PlanRefusal::Config(refusal)) => {
+            send(DriveMsg::ConfigRefused(refusal));
+            return;
+        }
+        Err(PlanRefusal::Other(refusal)) => {
             send(DriveMsg::Failed(refusal));
             return;
         }
@@ -276,15 +313,94 @@ fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut
     send(DriveMsg::Done(out));
 }
 
+/// The inbox source key of a refused trusted overlay. One row per checkout,
+/// shared by the merge queue and the PR queue so enabling both never doubles
+/// the diagnostic.
+fn overlay_refusal_source(root: &Path) -> String {
+    format!("config-overlay:{}", root.display())
+}
+
+/// The one diagnostic text both queues report for a refused overlay. It names
+/// the checkout, the refusal, and where to see and fix it, and carries no
+/// surface prefix so the toast cache identifies it across queues.
+pub(crate) fn config_notice_text(diagnostic: &str) -> String {
+    format!(
+        "{diagnostic} (fix the [project.*] block in your config; `thegn config doctor` lists it)"
+    )
+}
+
+/// Keep a refused overlay in the inbox until it is fixed, and return the
+/// diagnostic text to report. Idempotent: an unread row with the same text is
+/// not duplicated, so repeated passes and worktree switches add nothing.
+/// **Blocking** (opens the database); best-effort.
+pub(crate) fn record_overlay_refusal(root: &Path, refusal: &impl std::fmt::Display) -> String {
+    use thegn_core::store::NotificationStore as _;
+    let text = config_notice_text(&format!("{}: {refusal}", root.display()));
+    match Db::open() {
+        Ok(db) => {
+            if let Err(error) = db.put_notification_if_unread_absent(
+                NotificationKind::QueueNeedsHuman.as_str(),
+                &overlay_refusal_source(root),
+                &text,
+                "",
+            ) {
+                tracing::debug!(target: "thegn::config", %error, "overlay refusal not recorded");
+            }
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::config", %error, "overlay refusal not recorded");
+        }
+    }
+    text
+}
+
+/// The overlay for `root` resolves cleanly: resolve its inbox row. A later
+/// reintroduction files a fresh unread row. **Blocking**; best-effort.
+pub(crate) fn clear_overlay_refusal(root: &Path) {
+    use thegn_core::store::NotificationStore as _;
+    // No database yet means no row to resolve: do not create one for that.
+    if !thegn_core::db::state_db_path().exists() {
+        return;
+    }
+    let Ok(db) = Db::open() else {
+        return;
+    };
+    if let Err(error) = db.mark_notification_read_by_source(
+        NotificationKind::QueueNeedsHuman.as_str(),
+        &overlay_refusal_source(root),
+        "",
+    ) {
+        tracing::debug!(target: "thegn::config", %error, "overlay refusal not resolved");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Action dispatch (the loop's Integrate / DrainMergeQueue arms)
 // ---------------------------------------------------------------------------
 
-/// Guards shared by both fold-actor dispatches: the master switch and the
-/// single inflight flag (batch fold and queue drain mutate the same target
-/// ref, so they are mutually exclusive by construction). Returns whether the
-/// caller may proceed (the flag is already set when it does).
+/// Toast why `action` cannot run on a remote connection, where the active path
+/// is the server's and must not be resolved on this machine. Returns whether it
+/// was refused.
+fn refuse_remote(toasts: &mut Toasts, action: &str) -> bool {
+    let Some(refusal) = crate::worktree_lifecycle::remote_connection_refusal(action) else {
+        return false;
+    };
+    toasts.info_ttl(
+        refusal,
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(6),
+    );
+    true
+}
+
+/// Guards shared by both fold-actor dispatches: a remote connection, the master
+/// switch and the single inflight flag (batch fold and queue drain mutate the
+/// same target ref, so they are mutually exclusive by construction). Returns
+/// whether the caller may proceed (the flag is already set when it does).
 fn arm_fold(enabled: bool, fold_inflight: &mut bool, toasts: &mut Toasts, verb: &str) -> bool {
+    if refuse_remote(toasts, verb) {
+        return false;
+    }
     let now = std::time::Instant::now();
     if !enabled {
         toasts.info_ttl(
@@ -318,6 +434,9 @@ pub(crate) fn dispatch_sweep_merged(
     any_path: PathBuf,
     notify: crate::merge_sweep::SweepNotify,
 ) {
+    if refuse_remote(toasts, "Sweeping merged worktrees") {
+        return;
+    }
     let now = std::time::Instant::now();
     if !enabled {
         toasts.info_ttl(
@@ -608,6 +727,15 @@ pub(crate) fn drain_drive_msgs(
                     now,
                     std::time::Duration::from_secs(6),
                 );
+            }
+            DriveMsg::ConfigRefused(e) => {
+                // THE-4024: the full text stays in the status line; the toast
+                // fires once per configuration, not on every drain.
+                *ctx.fold_inflight = false;
+                let text = e;
+                ctx.model.status = text.clone();
+                ctx.toasts
+                    .notice_once(text, now, std::time::Duration::from_secs(10));
             }
         }
         *ctx.dirty = true;
@@ -1072,6 +1200,13 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             return true;
         }
     };
+    // Every action below changes this machine's queue, registry or checkouts.
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Changing the merge queue")
+    {
+        ctx.model.status = refusal;
+        return true;
+    }
     if !ctx.cfg.merge_queue.enabled {
         ctx.model.status = "Merge queue disabled — set [merge_queue] enabled = true".into();
         return true;
@@ -1313,6 +1448,12 @@ pub enum SidebarMq {
 /// Every mutation runs on `spawn_blocking`, reports via [`NoteWire`] (toast +
 /// model refresh), and — for Land/Drain — respects the shared `fold_inflight`.
 pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Changing the merge queue")
+    {
+        ctx.model.status = refusal;
+        return;
+    }
     if !ctx.cfg.merge_queue.enabled {
         ctx.model.status = "Merge queue disabled — set [merge_queue] enabled = true".into();
         return;
@@ -1466,7 +1607,10 @@ fn add_worktree(cfg: &Config, wt: &Path) -> String {
             root.display()
         );
     }
-    let target = integrate::resolve_target(mq, &root);
+    let target = match integrate::resolve_target_checked(mq, &root) {
+        Ok(target) => target,
+        Err(error) => return format!("Add failed: merge target unavailable: {error}"),
+    };
     let branch = match crate::merge_ops::branch_of(wt) {
         Ok(Some(branch)) => branch,
         Ok(None) => return "Add failed: not on a branch (detached HEAD?)".into(),
@@ -1505,7 +1649,10 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
             root.display()
         );
     }
-    let target = integrate::resolve_target(mq, &root);
+    let target = match integrate::resolve_target_checked(mq, &root) {
+        Ok(target) => target,
+        Err(error) => return format!("Add failed: merge target unavailable: {error}"),
+    };
     let cands = match integrate::candidate_branches(mq, &root, &target) {
         Ok(c) => c,
         Err(e) => return format!("Add failed: {e}"),
@@ -1948,8 +2095,8 @@ fn clear_landed_by_repo_policy(
     selected: &[MergeQueueRow],
 ) -> (anyhow::Result<usize>, crate::merge_sweep::SweepReport) {
     let repo_mq = cfg.repo_merge_queue(repo_root);
-    let expire = repo_mq.on_landed == thegn_core::config::OnLanded::Expire
-        && repo_mq.merged_ttl_secs != 0;
+    let expire =
+        repo_mq.on_landed == thegn_core::config::OnLanded::Expire && repo_mq.merged_ttl_secs != 0;
     if expire {
         let swept = crate::merge_sweep::sweep(cfg, repo_root, true);
         // Only successful collector writes are ours to report; a concurrently
@@ -2527,7 +2674,7 @@ mod tests {
         drive_blocking(&cfg, &repo, |m| sent.borrow_mut().push(m));
         let sent = sent.into_inner();
         assert_eq!(sent.len(), 1);
-        assert!(matches!(&sent[0], DriveMsg::Failed(m) if m.contains("refused")));
+        assert!(matches!(&sent[0], DriveMsg::ConfigRefused(m) if m.contains("refused")));
     }
 
     #[test]
@@ -2656,8 +2803,16 @@ mod tests {
             exited_at_ms: None,
         }];
         model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
-        let keys: Vec<String> = model.dispatches.lanes.iter().map(|l| l.key.clone()).collect();
-        assert!(crate::panel::scope::set_pipeline_lane(Some("THE-ISO-1"), &keys));
+        let keys: Vec<String> = model
+            .dispatches
+            .lanes
+            .iter()
+            .map(|l| l.key.clone())
+            .collect();
+        assert!(crate::panel::scope::set_pipeline_lane(
+            Some("THE-ISO-1"),
+            &keys
+        ));
 
         let mut cfg = Config::default();
         cfg.merge_queue.enabled = true;
@@ -2688,6 +2843,140 @@ mod tests {
             model.status,
             "Merge queue: only a ready (gated green) branch can be landed"
         );
+    }
+
+    /// On a remote connection the paths are the server's. There is no tokio
+    /// runtime here, so any entry point that still spawned local work panics.
+    #[test]
+    fn remote_connection_refuses_every_queue_mutation_before_local_work() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+        ]);
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        let (refresh_tx, _refresh_rx) = tokio_mpsc::unbounded_channel();
+        let (drive_tx, _drive_rx) = tokio_mpsc::unbounded_channel();
+        let (fold_tx, _fold_rx) = tokio_mpsc::unbounded_channel();
+        let path = PathBuf::from("/wt/a");
+        let mut fold_inflight = false;
+
+        let mut toasts = Toasts::default();
+        dispatch_sweep_merged(
+            true,
+            &mut toasts,
+            cfg.clone(),
+            path.clone(),
+            crate::merge_sweep::SweepNotify {
+                refresh_tx: refresh_tx.clone(),
+                waker: waker.clone(),
+                report_empty: true,
+            },
+        );
+        dispatch_integrate(
+            true,
+            &mut fold_inflight,
+            &mut toasts,
+            &fold_tx,
+            &waker,
+            cfg.clone(),
+            path.clone(),
+        );
+        dispatch_drain(
+            true,
+            &mut fold_inflight,
+            &mut toasts,
+            &drive_tx,
+            &waker,
+            cfg.clone(),
+            path.clone(),
+        );
+        assert!(!fold_inflight);
+        let lines = toasts.lines();
+        assert_eq!(lines.len(), 3);
+        for (line, action) in lines.iter().zip([
+            "Sweeping merged worktrees",
+            "Integrating",
+            "Draining merge queue",
+        ]) {
+            let shown = format!("{line:?}");
+            let refusal = format!("{action} is not available on a remote connection");
+            assert!(shown.contains(&refusal), "{shown}");
+        }
+
+        let refusal = "Changing the merge queue is not available on a remote connection";
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.merge_queue = vec![row("/wt/a", "ready"), row("/wt/b", "gate_failed")];
+        let mut toasts = Toasts::default();
+        let mut guard = crate::panel::confirm::TwoPress::default();
+        for (key, cursor) in [
+            ('a', 0),
+            ('A', 0),
+            ('x', 0),
+            ('l', 0),
+            ('r', 1),
+            ('c', 0),
+            ('D', 0),
+        ] {
+            model.status.clear();
+            assert!(section_key(
+                key,
+                cursor,
+                MqKeyCtx {
+                    model: &mut model,
+                    cfg: &cfg,
+                    active_wt: path.clone(),
+                    refresh_tx: &refresh_tx,
+                    waker: &waker,
+                    drive_tx: &drive_tx,
+                    fold_inflight: &mut fold_inflight,
+                    toasts: &mut toasts,
+                    guard: &mut guard,
+                    now: Instant::now(),
+                },
+            ));
+            assert_eq!(model.status, refusal, "panel key {key}");
+        }
+        for action in [
+            SidebarMq::Add,
+            SidebarMq::Remove,
+            SidebarMq::Land,
+            SidebarMq::Retry,
+            SidebarMq::AddAll,
+            SidebarMq::Clear,
+            SidebarMq::Drain,
+        ] {
+            model.status.clear();
+            sidebar_action(
+                action,
+                MqKeyCtx {
+                    model: &mut model,
+                    cfg: &cfg,
+                    active_wt: path.clone(),
+                    refresh_tx: &refresh_tx,
+                    waker: &waker,
+                    drive_tx: &drive_tx,
+                    fold_inflight: &mut fold_inflight,
+                    toasts: &mut toasts,
+                    guard: &mut guard,
+                    now: Instant::now(),
+                },
+            );
+            assert_eq!(model.status, refusal, "sidebar {action:?}");
+        }
+        assert!(!fold_inflight);
+        assert!(toasts.is_empty());
+        let statuses: Vec<&str> = model
+            .panel
+            .merge_queue
+            .iter()
+            .map(|r| r.status.as_str())
+            .collect();
+        assert_eq!(statuses, ["ready", "gate_failed"]);
     }
 
     #[test]

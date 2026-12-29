@@ -24,7 +24,7 @@ struct Section {
 /// array-of-tables header doesn't parse as an internal help link. A mention
 /// already inside a code span is left alone (re-wrapping it would render
 /// stray backticks around the code).
-fn escape_wikilinks(line: &str) -> String {
+pub(crate) fn escape_wikilinks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     let mut offset = 0;
@@ -230,7 +230,10 @@ pub fn page(example: &str) -> String {
     let mut intro: Vec<String> = Vec::new();
     while let Some(&line) = lines.peek() {
         if line.trim_start().starts_with('#') {
-            intro.push(strip_hash(line).to_string());
+            // `#:schema …` is an editor directive, not prose.
+            if !line.starts_with("#:") {
+                intro.push(strip_hash(line).to_string());
+            }
             lines.next();
         } else {
             break;
@@ -605,6 +608,8 @@ name = \"worker\"
         let src = page(example);
         let (meta, body) = frontmatter::parse(&src).expect("real example must generate a page");
         assert_eq!(meta.id, PAGE_ID);
+        assert!(example.contains("#:schema "));
+        assert!(!body.contains(":schema "), "editor directive leaked");
         let blocks = markdown::parse(body);
         assert!(
             blocks
@@ -779,16 +784,30 @@ name = \"worker\"
     }
 
     #[test]
-    fn schema_leaf_walker_keeps_recursive_condition_keys_without_unbounded_descent() {
-        let schema = schemars::schema_for!(crate::config::Config);
-        let root = serde_json::to_value(&schema).expect("schema serializes");
+    fn schema_leaf_walker_keeps_recursive_keys_without_unbounded_descent() {
+        // A self-referential table (`Rule.all: Vec<Rule>`, `Rule.not: Rule`),
+        // shaped like schemars output for a recursive config type.
+        let root = serde_json::json!({
+            "type": "object",
+            "properties": { "when": { "$ref": "#/$defs/Rule" } },
+            "$defs": {
+                "Rule": {
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string" },
+                        "all": { "type": "array", "items": { "$ref": "#/$defs/Rule" } },
+                        "not": { "$ref": "#/$defs/Rule" },
+                    },
+                },
+            },
+        });
         let defs = root
             .get("$defs")
             .and_then(Value::as_object)
             .expect("schema definitions");
         let mut keys = BTreeSet::new();
         schema_leaf_names(defs, &root, &mut keys);
-        for key in ["when", "all", "any", "not"] {
+        for key in ["label", "all", "not"] {
             assert!(keys.contains(key), "recursive schema key {key:?} was lost");
         }
     }

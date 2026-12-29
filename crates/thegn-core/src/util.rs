@@ -88,6 +88,16 @@ pub fn xdg_config_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -
     }
 }
 
+/// The platform's data directory (`XDG_DATA_HOME` or its platform fallback).
+pub fn xdg_data_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
+    match os {
+        HostOs::Windows => env_nonempty(env, "LOCALAPPDATA")
+            .unwrap_or_else(|| home_for(os, env).join("AppData").join("Local")),
+        _ => env_xdg_dir(env, "XDG_DATA_HOME")
+            .unwrap_or_else(|| home_for(os, env).join(".local/share")),
+    }
+}
+
 /// Whether `path` is absolute under `os`'s spelling rules, independent of the
 /// platform the code is compiled for: a drive-qualified or UNC path on Windows,
 /// a leading `/` elsewhere (the cross-platform path contract).
@@ -110,8 +120,7 @@ pub const THEGN_STATE_DIR_ENV: &str = "THEGN_STATE_DIR";
 /// The state root: `THEGN_STATE_DIR` when it is a non-empty absolute path,
 /// otherwise the platform state home (`XDG_STATE_HOME` and its fallbacks).
 pub fn xdg_state_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
-    if let Some(dir) =
-        env_nonempty(env, THEGN_STATE_DIR_ENV).filter(|dir| is_absolute_for(os, dir))
+    if let Some(dir) = env_nonempty(env, THEGN_STATE_DIR_ENV).filter(|dir| is_absolute_for(os, dir))
     {
         return dir;
     }
@@ -280,7 +289,10 @@ mod expand_tilde_in_tests {
         // `home.join(rest)` with rest = "/casts" replaces the home prefix on
         // Unix, escaping to the filesystem root instead of `$HOME/casts`.
         let h = Path::new("/acct");
-        assert_eq!(expand_tilde_path_in("~//casts", h), Path::new("/acct/casts"));
+        assert_eq!(
+            expand_tilde_path_in("~//casts", h),
+            Path::new("/acct/casts")
+        );
         assert_eq!(expand_tilde_path_in("~///x/y", h), Path::new("/acct/x/y"));
         assert_eq!(expand_tilde_path_in("~/x/y", h), Path::new("/acct/x/y"));
     }
@@ -352,6 +364,22 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
                 .to_string_lossy()
                 .into_owned(),
         )
+    }
+}
+
+/// `(device, inode)` of the entry at `path` itself: unlike [`file_identity`],
+/// a symlink is not followed. `None` when nothing is there. Where std exposes no
+/// inode (non-Unix) this reports presence only.
+pub fn link_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path).ok().map(|_| (0, 0))
     }
 }
 
@@ -2600,7 +2628,11 @@ pub fn try_lock_git_mutations_in_common_dir_within_cancellable(
     wait: Duration,
     cancel: &AtomicBool,
 ) -> std::io::Result<GitLock> {
-    lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait, Some(cancel))
+    lock_git_mutations_key_within(
+        git_lock_key_from_common_dir(common_dir)?,
+        wait,
+        Some(cancel),
+    )
 }
 
 #[allow(deprecated)]

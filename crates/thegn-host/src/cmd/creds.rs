@@ -4,6 +4,43 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use thegn_core::{config::Config, db::Db, secret_scan, util};
 
+/// Start the best-effort writer for value-free credential audit rows.
+///
+/// The writer opens the database for its first row, not at startup: opening
+/// creates and prunes it, which a preview, a dry run or a command refused by
+/// its configuration must not do.
+pub(crate) fn install_credential_audit_sink() {
+    debug_assert!(
+        crate::secret_seal::installed(),
+        "credential audit writer must start after the seal key source is installed"
+    );
+    let (sender, receiver) = std::sync::mpsc::sync_channel(512);
+    if !thegn_core::secret_audit::install_persistence_sink(sender) {
+        return;
+    }
+    let result = thegn_core::thread_name::try_spawn_named("thegn-cred-aud", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let Ok(first) = receiver.recv() else {
+            return;
+        };
+        let db = match Db::open() {
+            Ok(db) => db,
+            Err(error) => {
+                tracing::debug!(%error, "credential audit DB unavailable");
+                return;
+            }
+        };
+        for row in std::iter::once(first).chain(receiver) {
+            if let Err(error) = db.record_credential_audit(&row) {
+                tracing::warn!(%error, "could not persist credential audit row");
+            }
+        }
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not start credential audit writer");
+    }
+}
+
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
     /// List configured credential references with location and consumer.
@@ -57,7 +94,11 @@ fn rows(cfg: &Config) -> Vec<CredentialRow> {
         rows.push(CredentialRow {
             name: format!("accounts[{}]", account.name),
             kind: format!("{} login", account.provider),
-            where_: account.dir.as_deref().unwrap_or("managed account home").to_string(),
+            where_: account
+                .dir
+                .as_deref()
+                .unwrap_or("managed account home")
+                .to_string(),
             used_by: format!("coding agent account {}", account.name),
             health: "unknown",
         });
@@ -160,9 +201,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 }
 
 fn terminal_safe(text: &str) -> String {
-    text.chars()
-        .flat_map(char::escape_debug)
-        .collect()
+    text.chars().flat_map(char::escape_debug).collect()
 }
 
 fn parse_since(value: Option<&str>) -> Result<i64> {
@@ -214,8 +253,7 @@ mod tests {
             row.name == "env.remote.provider.api_key_env" && row.health == "unknown"
         }));
         assert!(rows.iter().any(|row| {
-            row.name == "env.remote.provider.login_homes.claude"
-                && row.where_ == "/accounts/claude"
+            row.name == "env.remote.provider.login_homes.claude" && row.where_ == "/accounts/claude"
         }));
     }
 

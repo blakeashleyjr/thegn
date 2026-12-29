@@ -1,0 +1,12 @@
+{
+  "change": "capture-local-input-roots",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2317",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "THE-2317 lane change."
+}

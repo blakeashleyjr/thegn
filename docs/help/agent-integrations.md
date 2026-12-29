@@ -101,15 +101,15 @@ tables carry a `# x-thegn-managed` comment.
 
 ## Per agent
 
-| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`                     | Remote install |
-| ----------------------- | -------------------- | ----------------- | ------------------------------------ | -------------- |
-| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`                     | yes            |
-| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`               | yes            |
+| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`                                   | Remote install |
+| ----------------------- | -------------------- | ----------------- | -------------------------------------------------- | -------------- |
+| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`                                   | yes            |
+| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`                             | yes            |
 | pi                      | yes                  | `.pi/skills/`     | managed extension; `~/.pi/agent/mcp.json` (1.8.0+) | yes            |
-| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml`              | yes            |
-| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                                  | no             |
-| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                                  | no             |
-| Aider                   | yes                  | no                | no                                   | no             |
+| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml`                            | yes            |
+| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                                                | no             |
+| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                                                | no             |
+| Aider                   | yes                  | no                | no                                                 | no             |
 
 Every agent, named or not, gets the same activity tracking in the [[sidebar]]
 (working, waiting, finished), the automatic build route for a project with
@@ -216,4 +216,4 @@ The backend schema has no `allow_metered` flag. That option belongs to
 `[workers]` cloud-worker routing and does not authorize or meter an agent
 backend. Likewise, timeout is not a configured failover trigger, and there is
 no `after_cooldown` policy switch: cooldowns follow a known account reset.
-See [[workflows-engine]] for the stage chart's current behavior and limits.
+See [[lead]] for the stage chart's current behavior and limits.

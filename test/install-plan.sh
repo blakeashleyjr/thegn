@@ -521,9 +521,9 @@ PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HO
 [[ $(<"$tmp/bin/tg-tui") == *'THEGN_BATTERIES_CONTEXT=development'* &&
   $(<"$tmp/bin/tg-tui") == *"THEGN_BATTERIES_BINARY=$tmp/bin/thegn"* &&
   $(<"$tmp/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL="./install.sh"'* ]] || {
-  echo "source installer wrapper did not identify its development context and recovery command" >&2
-  exit 1
-}
+    echo "source installer wrapper did not identify its development context and recovery command" >&2
+    exit 1
+  }
 
 # Existing installation identity comes from its wrapper, not a possibly stale
 # staged release binary (which may differ after a build or target reclaim).
@@ -696,9 +696,9 @@ fi
 source_info="$($tmp/bin/tg-tui --batteries-info)"
 [[ $source_info == *'"context": "development"'* &&
   $source_info == *"$tmp/bin/thegn"* && $source_info == *'"release_metadata": null'* ]] || {
-  echo "source launcher discovery did not report the development install" >&2
-  exit 1
-}
+    echo "source launcher discovery did not report the development install" >&2
+    exit 1
+  }
 if PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/link-config" XDG_DATA_HOME="$tmp/link-data" \
   "$install_repo/install.sh" "$tmp/link-bin" >"$tmp/link-real.out" 2>&1; then
   echo "real install accepted a symlinked bindir" >&2
@@ -861,10 +861,10 @@ PY
     "$tmp/no-attestation/bin" >"$tmp/no-attestation.out" 2>&1 || absent_attestation_status=$?
   [[ $absent_attestation_status == 2 && $(<"$tmp/no-attestation.out") == *"requires --release-metadata"* &&
     ! -e $tmp/no-attestation/bin && ! -e $tmp/no-attestation-home/.local/share ]] || {
-    echo "verified-binary install accepted a missing attestation metadata handoff" >&2
-    cat "$tmp/no-attestation.out" >&2
-    exit 1
-  }
+      echo "verified-binary install accepted a missing attestation metadata handoff" >&2
+      cat "$tmp/no-attestation.out" >&2
+      exit 1
+    }
   cp "$tmp/release-metadata.json" "$tmp/tampered-release-metadata.json"
   sed -i 's/[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
     "$tmp/tampered-release-metadata.json"
@@ -875,10 +875,10 @@ PY
     >"$tmp/tampered-metadata.out" 2>&1 || tampered_metadata_status=$?
   [[ $tampered_metadata_status == 1 && $(<"$tmp/tampered-metadata.out") == *"mismatched metadata" &&
     ! -e $tmp/tampered/bin && ! -e $tmp/tampered-home/.local/share ]] || {
-    echo "verified-binary install did not refuse mismatched metadata before file replacement" >&2
-    cat "$tmp/tampered-metadata.out" >&2
-    exit 1
-  }
+      echo "verified-binary install did not refuse mismatched metadata before file replacement" >&2
+      cat "$tmp/tampered-metadata.out" >&2
+      exit 1
+    }
   python3 - "$tmp/release-metadata.json" "$tmp/wrong-context.json" <<'PY'
 import json
 import pathlib
@@ -894,9 +894,9 @@ PY
     >"$tmp/wrong-context.out" 2>&1 || wrong_context_status=$?
   [[ $wrong_context_status == 1 && $(<"$tmp/wrong-context.out") == *"mismatched metadata"* &&
     ! -e $tmp/wrong-context/bin ]] || {
-    echo "installer accepted an explicitly non-release record as release metadata" >&2
-    exit 1
-  }
+      echo "installer accepted an explicitly non-release record as release metadata" >&2
+      exit 1
+    }
   python3 - "$tmp/release-metadata.json" "$tmp/legacy-release-metadata.json" <<'PY'
 import json
 import pathlib
@@ -938,9 +938,9 @@ EOF
   }
   [[ -f $tmp/verified-data/thegn/release-metadata.json &&
     $(<"$tmp/verified-data/thegn/release-metadata.json") == *'"binary_sha256"'* ]] || {
-    echo "verified-binary install did not persist release metadata for doctor" >&2
-    exit 1
-  }
+      echo "verified-binary install did not persist release metadata for doctor" >&2
+      exit 1
+    }
   cmp -s "$tmp/release-metadata.json" "$tmp/verified-data/thegn/release-metadata.json" || {
     echo "installer did not persist the complete staged release record" >&2
     exit 1
@@ -957,29 +957,29 @@ PY
     $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_BINARY=$tmp/verified-install/bin/thegn"* &&
     $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_RELEASE_METADATA=$tmp/verified-data/thegn/release-metadata.json"* &&
     $(<"$tmp/verified-install/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL="nix run github:blakeashleyjr/thegn#batteries-release"'* ]] || {
-    echo "verified installer wrapper did not persist the runtime discovery contract" >&2
-    exit 1
-  }
+      echo "verified installer wrapper did not persist the runtime discovery contract" >&2
+      exit 1
+    }
   info="$($tmp/verified-install/bin/tg-tui --batteries-info)"
   [[ $info == *'"context": "release"'* && $info == *"$tmp/verified-install/bin/thegn"* &&
     $info == *"$tmp/verified-data/thegn/release-metadata.json"* && $info == *'batteries-release'* ]] || {
-    echo "launcher discovery did not report release metadata and recovery information" >&2
-    exit 1
-  }
+      echo "launcher discovery did not report release metadata and recovery information" >&2
+      exit 1
+    }
   rm "$tmp/verified-data/thegn/release-metadata.json"
   info="$($tmp/verified-install/bin/tg-tui --batteries-info)"
   [[ $info == *'"context": "release"'* && $info == *'"release_metadata":'* &&
     $info == *'batteries-release'* ]] || {
-    echo "installer wrapper lost recovery information when release metadata was removed" >&2
-    exit 1
-  }
+      echo "installer wrapper lost recovery information when release metadata was removed" >&2
+      exit 1
+    }
   rm "$tmp/verified-install/bin/thegn"
   info="$($tmp/verified-install/bin/tg-tui --batteries-info)"
   [[ $info == *'"context": "release"'* && $info == *"$tmp/verified-install/bin/thegn"* &&
     $info == *'batteries-release'* ]] || {
-    echo "installer wrapper lost executable discovery or recovery information after binary removal" >&2
-    exit 1
-  }
+      echo "installer wrapper lost executable discovery or recovery information after binary removal" >&2
+      exit 1
+    }
 
   # batteries: digest mismatch refuses and rolls back
   PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/mismatch-config" XDG_DATA_HOME="$tmp/mismatch-data" \
@@ -1084,10 +1084,10 @@ EOF
   cmp -s "$tmp/batteries-alacritty-config.before" "$tmp/config/thegn/alacritty.toml" && [[
     $(<"$tmp/bin/tg") == *"--config-file $tmp/config/thegn/alacritty.toml"* &&
     $(<"$tmp/data/thegn/batteries/marker") == *"alacritty_config=$tmp/config/thegn/alacritty.toml"* ]] || {
-    echo "batteries install replaced an existing user Alacritty config" >&2
-    cat "$tmp/batteries-kept.out" >&2
-    exit 1
-  }
+      echo "batteries install replaced an existing user Alacritty config" >&2
+      cat "$tmp/batteries-kept.out" >&2
+      exit 1
+    }
 
 # batteries: non-Linux refusal path is present
 fi

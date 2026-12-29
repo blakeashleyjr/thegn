@@ -59,6 +59,7 @@ fn every_config_key_has_a_reload_class() {
         .keys
         .iter()
         .map(|(section, key)| dotted(section, key))
+        .chain(req.scalar_maps.iter().cloned())
         .chain(roots.iter().cloned())
         .filter(|path| class_for(path).is_none())
         .collect();
@@ -82,6 +83,7 @@ fn no_reload_class_row_is_dead() {
         .iter()
         .map(|(section, key)| dotted(section, key))
         .chain(req.sections.iter().cloned())
+        .chain(req.scalar_maps.iter().cloned())
         .chain(roots)
         .collect();
     let dead: Vec<&str> = RELOAD_CLASSES
@@ -120,10 +122,6 @@ const LIVE_WITHOUT_HOOK: &[(&str, &str)] = &[
     (
         "monitor.processes",
         "read from `current_config` on every tick: run.rs `wants_process_scan` call sites",
-    ),
-    (
-        "workflow.paused",
-        "active workflow reads the unconditionally republished current_config snapshot",
     ),
 ];
 

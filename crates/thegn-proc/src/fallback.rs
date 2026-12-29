@@ -76,7 +76,7 @@ fn after_leader_exit_observed(tx: &SyncSender<Message>) {
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::{
-        IO::CancelSynchronousIo,
+        IO::CancelIoEx,
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -483,8 +483,8 @@ pub(super) fn spawn_streaming_tree(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    let (mut child, job) = spawn_owned_with_setup(cmd)
-        .map_err(|failure| (failure.error, failure.cleanup_complete))?;
+    let (mut child, job) =
+        spawn_owned_with_setup(cmd).map_err(|failure| (failure.error, failure.cleanup_complete))?;
     let pipes = OwnedPipes {
         stdin: child.stdin.take(),
         stdout: child.stdout.take(),
@@ -532,6 +532,15 @@ fn resume_suspended_process(process: std::os::windows::io::RawHandle) -> io::Res
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtResumeProcess(process_handle: std::os::windows::io::RawHandle) -> i32;
+}
+
+/// How long to wait for a cancelled stdin feeder to stop before cancelling it again.
+const FEED_CANCEL_RETRY: Duration = Duration::from_millis(1);
+
+/// Lock the feeder's "stdin is still open" flag, which no panic can leave half-written.
+fn lock_open(open: &Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
+    open.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Write `payload` to `out`, returning how many bytes were accepted even when the write fails.
@@ -760,8 +769,14 @@ fn handle(
         }
         Message::ReadError(which) => {
             match which {
-                Which::Stdout => completion.stdout_failed = true,
-                Which::Stderr => completion.stderr_failed = true,
+                Which::Stdout => {
+                    completion.stdout_failed = true;
+                    run.stdout.read_error = true;
+                }
+                Which::Stderr => {
+                    completion.stderr_failed = true;
+                    run.stderr.read_error = true;
+                }
             }
             None
         }
@@ -1061,324 +1076,342 @@ fn run_inner(
         std::panic::resume_unwind(payload);
     }
     thread::scope(|scope| {
-    let mut feed_error = None;
-    let mut completed_empty_feed = None;
-    let mut feed_worker = None;
-    let feed_rx = if let Some(input) = input {
-        let stdin = child.stdin.take();
-        let (feed_tx, feed_rx) = mpsc::sync_channel(1);
-        let written = Arc::new(AtomicU64::new(0));
-        match stdin {
-            Some(stdin) if input.is_empty() => {
-                drop(stdin);
-                completed_empty_feed = Some(InputFeed {
-                    written: 0,
-                    complete: true,
-                    error: None,
-                });
-            }
-            Some(mut stdin) => {
-                let worker_written = Arc::clone(&written);
-                let spawned = thread::Builder::new()
-                    .name("thegn-proc-feed".to_owned())
-                    .spawn_scoped(scope, move || {
-                        let mut stdin = stdin;
-                        let result = feed_stdin(&mut stdin, input, &worker_written);
-                        drop(stdin);
-                        if feed_tx.send(result).is_err() {
-                            // The run ended before it could observe the writer result.
-                        }
+        let mut feed_error = None;
+        let mut completed_empty_feed = None;
+        let mut feed_worker = None;
+        let feed_rx = if let Some(input) = input {
+            let stdin = child.stdin.take();
+            let (feed_tx, feed_rx) = mpsc::sync_channel(1);
+            let written = Arc::new(AtomicU64::new(0));
+            match stdin {
+                Some(stdin) if input.is_empty() => {
+                    drop(stdin);
+                    completed_empty_feed = Some(InputFeed {
+                        written: 0,
+                        complete: true,
+                        error: None,
                     });
-                match spawned {
-                    Ok(handle) => feed_worker = Some(handle),
-                    Err(_spawn_error) => feed_error = Some(io::ErrorKind::Other),
                 }
+                Some(stdin) => {
+                    let worker_written = Arc::clone(&written);
+                    let stdin_handle = stdin.as_raw_handle();
+                    let stdin_open = Arc::new(Mutex::new(true));
+                    let worker_open = Arc::clone(&stdin_open);
+                    let spawned = thread::Builder::new()
+                        .name("thegn-proc-feed".to_owned())
+                        .spawn_scoped(scope, move || {
+                            let mut stdin = stdin;
+                            let result = feed_stdin(&mut stdin, input, &worker_written);
+                            // Close under the lock, so a cancel never names a closed handle.
+                            let mut open = lock_open(&worker_open);
+                            *open = false;
+                            drop(stdin);
+                            drop(open);
+                            if feed_tx.send(result).is_err() {
+                                // The run ended before it could observe the writer result.
+                            }
+                        });
+                    match spawned {
+                        Ok(handle) => feed_worker = Some((handle, stdin_handle, stdin_open)),
+                        Err(_spawn_error) => feed_error = Some(io::ErrorKind::Other),
+                    }
+                }
+                None => feed_error = Some(io::ErrorKind::Other),
             }
-            None => feed_error = Some(io::ErrorKind::Other),
-        }
-        Some((feed_rx, written))
-    } else {
-        None
-    };
-    let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
-    let sink = Arc::new(AtomicBool::new(false));
-    let mut child = Some(child);
-    let mut completion = ReaderCompletion::default();
-    start_readers(
-        child.as_mut().and_then(|child| child.stdout.take()),
-        child.as_mut().and_then(|child| child.stderr.take()),
-        &tx,
-        &sink,
-        &mut completion,
-        &mut spawn_reader_thread,
-    );
-    let start = Instant::now();
-    let mut run = Run {
-        end: End::LeaderExited,
-        group: GroupState::Drained,
-        leader: Leader::NotSpawned,
-        leader_exited_first: false,
-        stdout: Capture::default(),
-        stderr: Capture::default(),
-        containment: active_containment(),
-        idle_expired: false,
-    };
-    let mut status = None;
-    let mut leader_exit_at: Option<Instant> = None;
-    let mut terminate_remaining = false;
-    // Idle-output clock: starts at spawn, reset by every chunk read before the leader exits.
-    let mut last_output = start;
-    loop {
-        let before = run.stdout.total.saturating_add(run.stderr.total);
-        let outcome = drain(&rx, &mut run, &mut completion, limits, consume);
-        if let Some(which) = outcome.limit {
-            run.end = End::OutputLimit(which);
-            break;
-        }
-        if run.stdout.total.saturating_add(run.stderr.total) > before {
-            last_output = Instant::now();
-        }
-        if status.is_some() {
-            run.leader_exited_first = true;
-            run.end = End::LeaderExited;
-            if limits.leader_exit == LeaderExit::Detach {
-                // Detach: the leader's exit ends the run; the reader grace below bounds the wait
-                // for stream completion and nothing is signalled.
-                let detached = group.detach();
-                run.group = if group.is_empty() {
-                    GroupState::Drained
-                } else if detached {
-                    GroupState::Detached
-                } else {
-                    GroupState::Terminated
-                };
+            Some((feed_rx, written))
+        } else {
+            None
+        };
+        let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
+        let sink = Arc::new(AtomicBool::new(false));
+        let mut child = Some(child);
+        let mut completion = ReaderCompletion::default();
+        start_readers(
+            child.as_mut().and_then(|child| child.stdout.take()),
+            child.as_mut().and_then(|child| child.stderr.take()),
+            &tx,
+            &sink,
+            &mut completion,
+            &mut spawn_reader_thread,
+        );
+        let start = Instant::now();
+        let mut run = Run {
+            end: End::LeaderExited,
+            group: GroupState::Drained,
+            leader: Leader::NotSpawned,
+            leader_exited_first: false,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            containment: active_containment(),
+            idle_expired: false,
+        };
+        let mut status = None;
+        let mut leader_exit_at: Option<Instant> = None;
+        let mut terminate_remaining = false;
+        // Idle-output clock: starts at spawn, reset by every chunk read before the leader exits.
+        let mut last_output = start;
+        loop {
+            let before = run.stdout.total.saturating_add(run.stderr.total);
+            let outcome = drain(&rx, &mut run, &mut completion, limits, consume);
+            if let Some(which) = outcome.limit {
+                run.end = End::OutputLimit(which);
                 break;
             }
-            if cancel.load(Ordering::Acquire) {
+            if run.stdout.total.saturating_add(run.stderr.total) > before {
+                last_output = Instant::now();
+            }
+            if status.is_some() {
+                run.leader_exited_first = true;
+                run.end = End::LeaderExited;
+                if limits.leader_exit == LeaderExit::Detach {
+                    // Detach: the leader's exit ends the run; the reader grace below bounds the wait
+                    // for stream completion and nothing is signalled.
+                    let detached = group.detach();
+                    run.group = if group.is_empty() {
+                        GroupState::Drained
+                    } else if detached {
+                        GroupState::Detached
+                    } else {
+                        GroupState::Terminated
+                    };
+                    break;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    run.end = End::Cancelled;
+                    break;
+                }
+                if start.elapsed() >= limits.timeout
+                    || limits.quiesce_after_leader.is_some_and(|quiesce| {
+                        leader_exit_at.is_some_and(|exited| exited.elapsed() >= quiesce)
+                    })
+                {
+                    if !group.is_empty() {
+                        if !limits.term_grace.is_zero() {
+                            let grace = Instant::now();
+                            while !group.is_empty() && grace.elapsed() < limits.term_grace {
+                                let remaining = limits.term_grace.saturating_sub(grace.elapsed());
+                                thread::sleep(POLL_INTERVAL.min(remaining));
+                            }
+                        }
+                        if group.is_empty() {
+                            run.group = GroupState::Drained;
+                        } else {
+                            terminate_remaining = true;
+                        }
+                    }
+                    break;
+                }
+                if streams_done(&run, &completion, limits) && group.is_empty() {
+                    break;
+                }
+            } else if cancel.load(Ordering::Acquire) {
                 run.end = End::Cancelled;
                 break;
-            }
-            if start.elapsed() >= limits.timeout
-                || limits.quiesce_after_leader.is_some_and(|quiesce| {
-                    leader_exit_at.is_some_and(|exited| exited.elapsed() >= quiesce)
-                })
-            {
-                if !group.is_empty() {
-                    if !limits.term_grace.is_zero() {
-                        let grace = Instant::now();
-                        while !group.is_empty() && grace.elapsed() < limits.term_grace {
-                            let remaining = limits.term_grace.saturating_sub(grace.elapsed());
-                            thread::sleep(POLL_INTERVAL.min(remaining));
-                        }
+            } else {
+                match child
+                    .as_mut()
+                    .expect("child retained until reap")
+                    .try_wait()
+                {
+                    Ok(Some(exit)) => {
+                        status = Some(exit);
+                        // Set here, not only in the quiesce branch: the drain at the top of the next
+                        // iteration can still end the run with OutputLimit before that branch runs.
+                        run.leader_exited_first = true;
+                        leader_exit_at = Some(Instant::now());
+                        #[cfg(test)]
+                        after_leader_exit_observed(&tx);
+                        continue;
                     }
-                    if group.is_empty() {
-                        run.group = GroupState::Drained;
-                    } else {
-                        terminate_remaining = true;
+                    Ok(None) => {}
+                    Err(error) => {
+                        run.end = End::Supervise(error);
+                        run.group = GroupState::Unknown;
+                        break;
                     }
                 }
-                break;
-            }
-            if streams_done(&run, &completion, limits) && group.is_empty() {
-                break;
-            }
-        } else if cancel.load(Ordering::Acquire) {
-            run.end = End::Cancelled;
-            break;
-        } else {
-            match child
-                .as_mut()
-                .expect("child retained until reap")
-                .try_wait()
-            {
-                Ok(Some(exit)) => {
-                    status = Some(exit);
-                    // Set here, not only in the quiesce branch: the drain at the top of the next
-                    // iteration can still end the run with OutputLimit before that branch runs.
-                    run.leader_exited_first = true;
-                    leader_exit_at = Some(Instant::now());
-                    #[cfg(test)]
-                    after_leader_exit_observed(&tx);
-                    continue;
+                if start.elapsed() >= limits.timeout {
+                    run.end = End::TimedOut;
+                    break;
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    run.end = End::Supervise(error);
-                    run.group = GroupState::Unknown;
+                if limits
+                    .idle_output
+                    .is_some_and(|idle| last_output.elapsed() >= idle)
+                {
+                    run.end = End::TimedOut;
+                    run.idle_expired = true;
                     break;
                 }
             }
-            if start.elapsed() >= limits.timeout {
-                run.end = End::TimedOut;
-                break;
-            }
-            if limits
-                .idle_output
-                .is_some_and(|idle| last_output.elapsed() >= idle)
-            {
-                run.end = End::TimedOut;
-                run.idle_expired = true;
-                break;
-            }
+            wait_after_drain(outcome, thread::sleep);
         }
-        wait_after_drain(outcome, thread::sleep);
-    }
 
-    if terminate_remaining
-        || matches!(
-            &run.end,
-            End::TimedOut | End::Cancelled | End::OutputLimit(_) | End::Supervise(_)
-        )
-    {
-        group.terminate();
-        let kill_result = child.as_mut().expect("child retained until reap").kill();
-        if let Err(error) = kill_result
-            && error.kind() != io::ErrorKind::InvalidInput
+        if terminate_remaining
+            || matches!(
+                &run.end,
+                End::TimedOut | End::Cancelled | End::OutputLimit(_) | End::Supervise(_)
+            )
         {
-            run.leader = Leader::ReapFailed(error);
-        }
-        let settle = Instant::now();
-        let mut leader_reaped = false;
-        loop {
-            // Keep reading while the tree dies so readers are not blocked on a full channel and
-            // an overflow that lands during the settle is still reported.
-            let drained = drain(&rx, &mut run, &mut completion, limits, consume);
-            if let Some(which) = drained.limit {
-                run.end = End::OutputLimit(which);
-            }
-            match child
-                .as_mut()
-                .expect("child retained until reap")
-                .try_wait()
+            group.terminate();
+            let kill_result = child.as_mut().expect("child retained until reap").kill();
+            if let Err(error) = kill_result
+                && error.kind() != io::ErrorKind::InvalidInput
             {
-                Ok(Some(exit)) => {
-                    status = Some(exit);
-                    leader_reaped = true;
+                run.leader = Leader::ReapFailed(error);
+            }
+            let settle = Instant::now();
+            let mut leader_reaped = false;
+            loop {
+                // Keep reading while the tree dies so readers are not blocked on a full channel and
+                // an overflow that lands during the settle is still reported.
+                let drained = drain(&rx, &mut run, &mut completion, limits, consume);
+                if let Some(which) = drained.limit {
+                    run.end = End::OutputLimit(which);
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    run.leader = Leader::ReapFailed(error);
+                match child
+                    .as_mut()
+                    .expect("child retained until reap")
+                    .try_wait()
+                {
+                    Ok(Some(exit)) => {
+                        status = Some(exit);
+                        leader_reaped = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        run.leader = Leader::ReapFailed(error);
+                        run.group = GroupState::Survivors;
+                        break;
+                    }
+                }
+                let group_empty = group.is_empty();
+                if leader_reaped && group_empty {
+                    run.group = GroupState::Terminated;
+                    break;
+                }
+                if settle.elapsed() >= limits.kill_settle {
                     run.group = GroupState::Survivors;
                     break;
                 }
-            }
-            let group_empty = group.is_empty();
-            if leader_reaped && group_empty {
-                run.group = GroupState::Terminated;
-                break;
-            }
-            if settle.elapsed() >= limits.kill_settle {
-                run.group = GroupState::Survivors;
-                break;
-            }
-            if !drained.busy {
-                thread::sleep(
-                    POLL_INTERVAL.min(limits.kill_settle.saturating_sub(settle.elapsed())),
-                );
-            }
-        }
-    }
-    if let Some(exit) = status {
-        // try_wait already reaped this direct child.
-        run.leader = Leader::Reaped(exit);
-    } else if let Some(child) = child.take() {
-        run.leader = if matches!(run.group, GroupState::Survivors) {
-            detach(child)
-        } else {
-            wait(child)
-        };
-    }
-    if !terminate_remaining
-        && !matches!(
-            run.group,
-            GroupState::Unknown | GroupState::Survivors | GroupState::Detached
-        )
-    {
-        run.group = if matches!(&run.end, End::LeaderExited) {
-            if matches!(run.group, GroupState::Terminated) {
-                GroupState::Terminated
-            } else if group.is_empty() {
-                GroupState::Drained
-            } else {
-                GroupState::Terminated
-            }
-        } else {
-            GroupState::Terminated
-        };
-    }
-    let survivors = !group.is_empty()
-        || matches!(
-            run.group,
-            GroupState::Unknown | GroupState::Survivors | GroupState::Detached
-        );
-    let wait_budget = final_wait_budget(survivors, limits);
-    final_drain(
-        &rx,
-        &mut run,
-        &mut completion,
-        limits,
-        consume,
-        wait_budget,
-        survivors,
-    );
-    if let Some(worker) = feed_worker {
-        // A surviving descendant can keep the pipe open forever. Cancel the worker's pending
-        // synchronous write and join it before releasing the borrowed payload or returning.
-        // SAFETY: the scoped worker remains alive until joined below.
-        unsafe { CancelSynchronousIo(worker.thread().as_raw_handle()) };
-        if let Err(_panic) = worker.join() {
-            feed_error = Some(io::ErrorKind::Other);
-        }
-    }
-    if limits.leader_exit == LeaderExit::Detach
-        && run.leader_exited_first
-        && matches!(run.group, GroupState::Drained)
-    {
-        run.group = detached_group(streams_done(&run, &completion, limits));
-    }
-    if matches!(run.group, GroupState::Detached) {
-        // Survivors may still hold open pipes: readers keep draining them into the void.
-        sink.store(true, Ordering::Release);
-    }
-    // A reader-grace OutputLimit overrides the end; the flag only ever accompanies TimedOut.
-    run.idle_expired = run.idle_expired && matches!(&run.end, End::TimedOut);
-    aggregate_fit(
-        &mut run.stdout,
-        &mut run.stderr,
-        limits.stdout,
-        limits.stderr,
-        limits.aggregate_tail_cap,
-    );
-    let feed = if let Some(feed) = completed_empty_feed {
-        feed
-    } else if let Some(kind) = feed_error {
-        InputFeed {
-            written: 0,
-            complete: false,
-            error: Some(kind),
-        }
-    } else {
-        match feed_rx.map(|(rx, progress)| (rx.try_recv(), progress.load(Ordering::Acquire))) {
-            Some((Ok((written, Ok(()))), _)) => InputFeed {
-                written,
-                complete: true,
-                error: None,
-            },
-            Some((Ok((written, Err(error))), _)) => InputFeed {
-                written,
-                complete: false,
-                error: Some(error.kind()),
-            },
-            Some((Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected), written)) => {
-                InputFeed {
-                    written,
-                    ..InputFeed::default()
+                if !drained.busy {
+                    thread::sleep(
+                        POLL_INTERVAL.min(limits.kill_settle.saturating_sub(settle.elapsed())),
+                    );
                 }
             }
-            None => InputFeed::default(),
         }
-    };
-    (run, feed)
+        if let Some(exit) = status {
+            // try_wait already reaped this direct child.
+            run.leader = Leader::Reaped(exit);
+        } else if let Some(child) = child.take() {
+            run.leader = if matches!(run.group, GroupState::Survivors) {
+                detach(child)
+            } else {
+                wait(child)
+            };
+        }
+        if !terminate_remaining
+            && !matches!(
+                run.group,
+                GroupState::Unknown | GroupState::Survivors | GroupState::Detached
+            )
+        {
+            run.group = if matches!(&run.end, End::LeaderExited) {
+                if matches!(run.group, GroupState::Terminated) {
+                    GroupState::Terminated
+                } else if group.is_empty() {
+                    GroupState::Drained
+                } else {
+                    GroupState::Terminated
+                }
+            } else {
+                GroupState::Terminated
+            };
+        }
+        let survivors = !group.is_empty()
+            || matches!(
+                run.group,
+                GroupState::Unknown | GroupState::Survivors | GroupState::Detached
+            );
+        let wait_budget = final_wait_budget(survivors, limits);
+        final_drain(
+            &rx,
+            &mut run,
+            &mut completion,
+            limits,
+            consume,
+            wait_budget,
+            survivors,
+        );
+        if let Some((worker, stdin_handle, stdin_open)) = feed_worker {
+            // A surviving descendant can keep the pipe open forever. Cancel the worker's pending
+            // write and join it before releasing the borrowed payload or returning. std writes child
+            // pipes with overlapped I/O, which `CancelSynchronousIo` does not reach. A cancel that
+            // lands between two writes is a no-op, so repeat until the worker has closed the pipe.
+            loop {
+                let open = lock_open(&stdin_open);
+                if !*open || worker.is_finished() {
+                    break;
+                }
+                // SAFETY: the worker closes the handle only under the lock held here.
+                unsafe { CancelIoEx(stdin_handle, std::ptr::null()) };
+                drop(open);
+                thread::sleep(FEED_CANCEL_RETRY);
+            }
+            if let Err(_panic) = worker.join() {
+                feed_error = Some(io::ErrorKind::Other);
+            }
+        }
+        if limits.leader_exit == LeaderExit::Detach
+            && run.leader_exited_first
+            && matches!(run.group, GroupState::Drained)
+        {
+            run.group = detached_group(streams_done(&run, &completion, limits));
+        }
+        if matches!(run.group, GroupState::Detached) {
+            // Survivors may still hold open pipes: readers keep draining them into the void.
+            sink.store(true, Ordering::Release);
+        }
+        // A reader-grace OutputLimit overrides the end; the flag only ever accompanies TimedOut.
+        run.idle_expired = run.idle_expired && matches!(&run.end, End::TimedOut);
+        aggregate_fit(
+            &mut run.stdout,
+            &mut run.stderr,
+            limits.stdout,
+            limits.stderr,
+            limits.aggregate_tail_cap,
+        );
+        let feed = if let Some(feed) = completed_empty_feed {
+            feed
+        } else if let Some(kind) = feed_error {
+            InputFeed {
+                written: 0,
+                complete: false,
+                error: Some(kind),
+            }
+        } else {
+            match feed_rx.map(|(rx, progress)| (rx.try_recv(), progress.load(Ordering::Acquire))) {
+                Some((Ok((written, Ok(()))), _)) => InputFeed {
+                    written,
+                    complete: true,
+                    error: None,
+                },
+                Some((Ok((written, Err(error))), _)) => InputFeed {
+                    written,
+                    complete: false,
+                    error: Some(error.kind()),
+                },
+                Some((
+                    Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected),
+                    written,
+                )) => InputFeed {
+                    written,
+                    ..InputFeed::default()
+                },
+                None => InputFeed::default(),
+            }
+        };
+        (run, feed)
     })
 }
 
@@ -1924,11 +1957,14 @@ mod tests {
         };
         let (run, feed) = run_with_input(&mut cmd, &limits, &[], &AtomicBool::new(false));
         assert!(matches!(run.end, End::LeaderExited));
-        assert_eq!(feed, InputFeed {
-            written: 0,
-            complete: true,
-            error: None,
-        });
+        assert_eq!(
+            feed,
+            InputFeed {
+                written: 0,
+                complete: true,
+                error: None,
+            }
+        );
     }
 
     #[cfg(windows)]
@@ -1954,6 +1990,32 @@ mod tests {
         assert!(feed.written < payload.len() as u64);
         assert!(!feed.complete);
         assert_eq!(feed.error, Some(io::ErrorKind::BrokenPipe));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_with_input_stops_the_feeder_when_a_survivor_holds_stdin_unread() {
+        // The leader exits at once; `ping` inherits stdin, never reads it, and lives ~5 s.
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "start /B ping.exe -n 6 127.0.0.1"]);
+        let limits = Limits {
+            leader_exit: LeaderExit::Detach,
+            reader_grace: Duration::from_millis(100),
+            stdout: Stream::Null,
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(20))
+        };
+        let payload = vec![b'x'; 8 * 1024 * 1024];
+        let started = Instant::now();
+        let (run, feed) = run_with_input(&mut cmd, &limits, &payload, &AtomicBool::new(false));
+        assert!(matches!(run.end, End::LeaderExited));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the blocked stdin write must be cancelled: {:?}",
+            started.elapsed()
+        );
+        assert!(!feed.complete);
+        assert!(feed.written < payload.len() as u64);
     }
 
     struct CountingReader {
@@ -2048,7 +2110,8 @@ mod tests {
         for ((bytes, expected), &address) in delivered.iter().zip(&expected).zip(addresses.iter()) {
             assert_eq!(bytes.as_slice(), expected.as_slice());
             assert_eq!(
-                bytes.as_ptr() as usize, address,
+                bytes.as_ptr() as usize,
+                address,
                 "delivered chunk must reuse the buffer the reader filled"
             );
         }
@@ -2531,10 +2594,16 @@ mod tests {
             stderr: Stream::Tail { cap: 8 },
             ..Limits::silent(Duration::from_secs(1))
         };
+        let status = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit", "0"]).status()
+        } else {
+            Command::new("true").status()
+        }
+        .unwrap();
         let mut run = Run {
             end: End::LeaderExited,
             group: GroupState::Drained,
-            leader: Leader::NotSpawned,
+            leader: Leader::Reaped(status),
             leader_exited_first: false,
             stdout: Capture::default(),
             stderr: Capture::default(),
@@ -2548,6 +2617,13 @@ mod tests {
         assert!(outcome.drained);
 
         assert_eq!(run.stdout.bytes, b"x");
+        assert!(run.stdout.read_error);
+        assert_eq!(
+            run.error(),
+            Some(crate::ProcError::Read {
+                which: Which::Stdout
+            })
+        );
         assert!(!run.stdout.eof);
         assert!(completion.stdout_failed);
         assert!(!streams_done(&run, &completion, &limits));

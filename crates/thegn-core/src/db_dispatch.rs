@@ -60,6 +60,14 @@ fn resolve_lane_attention(
     )
 }
 
+/// A plain dispatch admitted by `put_plain_dispatch_if_issue_inactive`, and the
+/// rows it abandoned in the same transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainAdmission {
+    pub id: i64,
+    pub superseded: Vec<i64>,
+}
+
 pub const MIN_LEASE_TTL_SECS: i64 = 5;
 pub const MAX_LEASE_TTL_SECS: i64 = 86_400;
 /// Maximum persisted lease rows, including expired rows awaiting bounded cleanup.
@@ -751,9 +759,7 @@ fn active_chunk_scopes(
         .map(|index| format!("?{index}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
-        "SELECT id, chunk_scope FROM agent_dispatches WHERE id IN ({placeholders})"
-    );
+    let sql = format!("SELECT id, chunk_scope FROM agent_dispatches WHERE id IN ({placeholders})");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().copied()), |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
@@ -933,35 +939,119 @@ impl Db {
         Ok(intent)
     }
 
-    /// Insert a plain dispatch only when no active row already owns the issue.
-    /// The issue check and insert share one write transaction so concurrent
-    /// tracked-session publishers cannot both claim the same issue.
+    /// The active row on `issue_id` bound to a Lead lease, as `(id, lease)`.
+    /// Such a row is never superseded, so refusals name it.
+    pub fn lead_bound_active_dispatch(&self, issue_id: &str) -> Result<Option<(i64, String)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, issue_id, lead_lease FROM agent_dispatches \
+             WHERE lead_lease IS NOT NULL AND status IN (?1, ?2, ?3, ?4, ?5) ORDER BY id",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![
+                AgentDispatchStatus::Queued.as_str(),
+                AgentDispatchStatus::Spawning.as_str(),
+                AgentDispatchStatus::Running.as_str(),
+                AgentDispatchStatus::WaitingHuman.as_str(),
+                AgentDispatchStatus::PrOpen.as_str(),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (id, issue, lease) = row?;
+            if crate::pipeline_identity::same_issue(&issue, issue_id) {
+                return Ok(Some((id, lease)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Insert a plain dispatch only when no active row blocks the issue.
+    /// The issue check, insert and supersede writes share one write transaction
+    /// so concurrent tracked-session publishers cannot both claim the same issue.
+    ///
+    /// A `waiting_human` row whose worker was positively seen to exit
+    /// (`exit_code` or `exited_at_ms` stamped) does not block: it is abandoned
+    /// in the same transaction with the note `superseded by dispatch <new id>`.
+    /// With `supersede_live` every other active row is abandoned the same way.
+    /// A row bound to a Lead lease is never superseded; it refuses the insert.
     pub fn put_plain_dispatch_if_issue_inactive(
         &self,
         new: crate::issue::NewDispatch<'_>,
-    ) -> Result<Option<i64>> {
+        supersede_live: bool,
+    ) -> Result<Option<PlainAdmission>> {
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<Option<i64>> {
-            let mut stmt = conn.prepare(
-                "SELECT issue_id FROM agent_dispatches WHERE status IN (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            let rows = stmt.query_map(
-                rusqlite::params![
-                    AgentDispatchStatus::Queued.as_str(),
-                    AgentDispatchStatus::Spawning.as_str(),
-                    AgentDispatchStatus::Running.as_str(),
-                    AgentDispatchStatus::WaitingHuman.as_str(),
-                    AgentDispatchStatus::PrOpen.as_str(),
-                ],
-                |row| row.get::<_, String>(0),
-            )?;
-            for issue in rows {
-                if crate::pipeline_identity::same_issue(&issue?, new.issue_id) {
-                    return Ok(None);
+        let result = (|| -> Result<Option<PlainAdmission>> {
+            let mut superseded: Vec<(i64, AgentDispatchStatus)> = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT id, issue_id, status, lead_lease IS NOT NULL, \
+                     (exit_code IS NOT NULL OR exited_at_ms IS NOT NULL) \
+                     FROM agent_dispatches WHERE status IN (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                let rows = stmt.query_map(
+                    rusqlite::params![
+                        AgentDispatchStatus::Queued.as_str(),
+                        AgentDispatchStatus::Spawning.as_str(),
+                        AgentDispatchStatus::Running.as_str(),
+                        AgentDispatchStatus::WaitingHuman.as_str(),
+                        AgentDispatchStatus::PrOpen.as_str(),
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, bool>(3)?,
+                            row.get::<_, bool>(4)?,
+                        ))
+                    },
+                )?;
+                for row in rows {
+                    let (id, issue, status, lead_bound, exited) = row?;
+                    if !crate::pipeline_identity::same_issue(&issue, new.issue_id) {
+                        continue;
+                    }
+                    let status = AgentDispatchStatus::parse(&status);
+                    if lead_bound {
+                        return Ok(None);
+                    }
+                    if (status == AgentDispatchStatus::WaitingHuman && exited) || supersede_live {
+                        superseded.push((id, status));
+                    } else {
+                        return Ok(None);
+                    }
                 }
             }
-            self.put_agent_dispatch(new).map(Some)
+            let new_id = self.put_agent_dispatch(new)?;
+            for (old, status) in &superseded {
+                let changed = conn.execute(
+                    "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3",
+                    rusqlite::params![
+                        AgentDispatchStatus::Abandoned.as_str(),
+                        old,
+                        status.as_str()
+                    ],
+                )?;
+                if changed == 0 {
+                    anyhow::bail!("dispatch {old} changed while being superseded");
+                }
+                conn.execute(
+                    "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![old, util::now_ms(), format!("superseded by dispatch {new_id}")],
+                )?;
+                resolve_lane_attention(conn, *old, AgentDispatchStatus::Abandoned)?;
+            }
+            Ok(Some(PlainAdmission {
+                id: new_id,
+                superseded: superseded.into_iter().map(|(id, _)| id).collect(),
+            }))
         })();
         let commit = result.is_ok();
         end_immediate(conn, result, commit)
@@ -1483,6 +1573,17 @@ impl Db {
     /// previous run's exit stamp like every other run publication. Returns
     /// whether a row was bound.
     pub fn bind_dispatch_session(&self, id: i64, session_id: &str) -> Result<bool> {
+        self.bind_dispatch_session_in_epoch(id, session_id, None)
+    }
+
+    /// [`Self::bind_dispatch_session`] by the daemon that hosts the session,
+    /// recording its epoch in the same write (THE-4042).
+    pub fn bind_dispatch_session_in_epoch(
+        &self,
+        id: i64,
+        session_id: &str,
+        daemon_epoch: Option<&str>,
+    ) -> Result<bool> {
         if session_id.is_empty() {
             return Ok(false);
         }
@@ -1503,9 +1604,9 @@ impl Db {
         }
         let changed = self.conn().execute(
             "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL, \
-             exit_code=NULL, exited_at_ms=NULL \
+             exit_code=NULL, exited_at_ms=NULL, daemon_epoch=?4 \
              WHERE id=?2 AND status=?3 AND COALESCE(session_id,'')=''",
-            rusqlite::params![session_id, id, status],
+            rusqlite::params![session_id, id, status, daemon_epoch],
         )?;
         Ok(changed != 0)
     }
@@ -1515,6 +1616,10 @@ impl Db {
     /// admissible: a concurrent terminal or parked verdict wins and is never
     /// resurrected. Every refusal is returned as a typed outcome so the caller
     /// can tear down the process it already opened.
+    ///
+    /// The caller is usually the CLI, not the daemon hosting the session, so an
+    /// epoch the daemon already recorded for this same session is kept and any
+    /// other is cleared.
     pub fn publish_dispatch_run(
         &self,
         id: i64,
@@ -1526,7 +1631,8 @@ impl Db {
         let changed = tx.execute(
             "UPDATE agent_dispatches SET session_id=?1, artifact_path=?2, status=?3, \
              run_gen=run_gen+1, exit_code=NULL, exited_at_ms=NULL, native_session_id=NULL, report_head_oid=NULL, \
-             retry_attempt=0, retry_counted_gen=NULL, retry_last_class=NULL \
+             retry_attempt=0, retry_counted_gen=NULL, retry_last_class=NULL, \
+             daemon_epoch=CASE WHEN session_id=?1 THEN daemon_epoch END \
              WHERE id=?4 AND status IN (?5, ?6)",
             rusqlite::params![
                 session_id,
@@ -1885,6 +1991,25 @@ impl Db {
         session_id: &str,
         artifact_path: &str,
     ) -> Result<bool> {
+        self.compare_and_set_dispatch_retry_run_in_epoch(
+            id,
+            expected,
+            session_id,
+            artifact_path,
+            None,
+        )
+    }
+
+    /// [`Self::compare_and_set_dispatch_retry_run`] by the daemon that hosts
+    /// the relaunched session, recording its epoch in the same write (THE-4042).
+    pub fn compare_and_set_dispatch_retry_run_in_epoch(
+        &self,
+        id: i64,
+        expected: AgentDispatchStatus,
+        session_id: &str,
+        artifact_path: &str,
+        daemon_epoch: Option<&str>,
+    ) -> Result<bool> {
         if expected != AgentDispatchStatus::Spawning {
             return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
                 id,
@@ -1894,16 +2019,101 @@ impl Db {
         }
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, session_id=?2, artifact_path=?3, \
-             exit_code=NULL, exited_at_ms=NULL, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL \
+             exit_code=NULL, exited_at_ms=NULL, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL, \
+             daemon_epoch=?6 \
              WHERE id=?4 AND status=?5",
             rusqlite::params![
                 AgentDispatchStatus::Running.as_str(),
                 session_id,
                 artifact_path,
                 id,
-                expected.as_str()
+                expected.as_str(),
+                daemon_epoch
             ],
         )? != 0)
+    }
+
+    /// Reserve a `running` row for a replacement launch (a quota retry),
+    /// fenced on the exact run the caller observed. In one transaction the row
+    /// moves to `spawning`, forgets the dead run's session and exit evidence
+    /// and takes the next `run_gen`, so it reads like any reserved row whose
+    /// session is not yet published: waits and result lookups find no session
+    /// to follow, and an exit that races the publication is held back rather
+    /// than attributed to the dead run. Returns the reservation's own run
+    /// reference (empty session, the new generation) — the only fence
+    /// [`Self::publish_dispatch_reserved_run`] accepts. `None` when the row
+    /// moved (another run, a newer verdict, a cloud worker).
+    pub fn reserve_dispatch_run_for_retry(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        note: &str,
+    ) -> Result<Option<crate::issue::DispatchRunRef>> {
+        let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE agent_dispatches SET status=?1, session_id=NULL, run_gen=run_gen+1, \
+             exit_code=NULL, exited_at_ms=NULL, native_session_id=NULL, report_head_oid=NULL \
+             WHERE id=?2 AND status=?3 AND COALESCE(session_id,'')=?4 AND run_gen=?5 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
+            rusqlite::params![
+                AgentDispatchStatus::Spawning.as_str(),
+                run.id,
+                AgentDispatchStatus::Running.as_str(),
+                run.session_id,
+                run.run_gen
+            ],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+            rusqlite::params![run.id, util::now_ms(), note],
+        )?;
+        tx.commit()?;
+        Ok(Some(crate::issue::DispatchRunRef {
+            id: run.id,
+            issue_id: run.issue_id.clone(),
+            session_id: String::new(),
+            run_gen: run.run_gen + 1,
+        }))
+    }
+
+    /// Publish a launched replacement on the reservation
+    /// [`Self::reserve_dispatch_run_for_retry`] returned: `spawning` →
+    /// `running` with the new session id and the next `run_gen`, only while
+    /// the row still carries that reservation's generation and no session.
+    /// Every other column — notably `artifact_path` — is left as it was. A row
+    /// that was parked, republished or reserved again by someone else in the
+    /// meantime matches nothing (`None`); on success the exact published run
+    /// reference comes back, so the caller never re-reads a row another writer
+    /// may have moved.
+    pub fn publish_dispatch_reserved_run(
+        &self,
+        reserved: &crate::issue::DispatchRunRef,
+        session_id: &str,
+    ) -> Result<Option<crate::issue::DispatchRunRef>> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches SET status=?1, session_id=?2, run_gen=run_gen+1, \
+             exit_code=NULL, exited_at_ms=NULL, native_session_id=NULL, report_head_oid=NULL \
+             WHERE id=?3 AND status=?4 AND COALESCE(session_id,'')='' AND run_gen=?5 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
+            rusqlite::params![
+                AgentDispatchStatus::Running.as_str(),
+                session_id,
+                reserved.id,
+                AgentDispatchStatus::Spawning.as_str(),
+                reserved.run_gen
+            ],
+        )?;
+        Ok((changed != 0).then(|| crate::issue::DispatchRunRef {
+            id: reserved.id,
+            issue_id: reserved.issue_id.clone(),
+            session_id: session_id.to_string(),
+            run_gen: reserved.run_gen + 1,
+        }))
     }
 
     /// Count one transport failure for this exact dispatch run generation.
@@ -3044,9 +3254,8 @@ impl Db {
     /// whitespace-padded active statuses keep their worktree exempt.
     pub fn worktrees_with_active_dispatch(&self) -> Result<Vec<String>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT worktree_path, status FROM agent_dispatches",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT worktree_path, status FROM agent_dispatches")?;
         let mut rows = stmt.query([])?;
         let mut out: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -3413,10 +3622,7 @@ mod tests {
         (result, ops.load(Ordering::Relaxed))
     }
 
-    fn dispatch_columns_read<R>(
-        db: &mut Db,
-        run: impl FnOnce(&Db) -> R,
-    ) -> (R, Vec<String>) {
+    fn dispatch_columns_read<R>(db: &mut Db, run: impl FnOnce(&Db) -> R) -> (R, Vec<String>) {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::{Arc, Mutex};
         let reads = Arc::new(Mutex::new(Vec::new()));
@@ -10316,9 +10522,8 @@ mod tests {
         db.update_dispatch_status(baseline_id, AgentDispatchStatus::Done)
             .unwrap();
         seed_terminal_history(&db, "SCAN-HISTORY", 300);
-        let (spellings, scan_ops) = counted_db_ops(&mut db, |db| {
-            db.pipeline_issue_spellings().unwrap()
-        });
+        let (spellings, scan_ops) =
+            counted_db_ops(&mut db, |db| db.pipeline_issue_spellings().unwrap());
         assert!(spellings.len() > 300);
         let (history_id, history_ops) = counted_db_ops(&mut db, |db| {
             db.claim_dispatch_admitted(
@@ -10344,8 +10549,7 @@ mod tests {
         let mut db = Db::open_memory().unwrap();
         let worktree = "/wt/scope-plain";
         let prepared = admitted_chunk("existing.md", vec!["src/existing.rs".into()], vec![]);
-        let mut existing =
-            crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
+        let mut existing = crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
         existing.chunk_path = Some("existing.md");
         assert!(
             db.claim_dispatch_admitted(existing, 10, None, Some(&prepared), None)
@@ -10379,7 +10583,10 @@ mod tests {
             db.admission_rows("linear:SCOPE-OTHER", "/wt/scope-other")
                 .unwrap()
         });
-        assert_eq!(admitted.len(), 1);
+        // Every active row is an admission candidate; only the malformed
+        // snapshot must not matter.
+        assert_eq!(admitted.len(), 3);
+        assert!(admitted.iter().any(|row| row.id == unrelated));
         assert!(
             !admission_reads
                 .iter()
@@ -10387,8 +10594,7 @@ mod tests {
             "admission rows read chunk_scope: {admission_reads:?}"
         );
         let prepared = admitted_chunk("second.md", vec!["docs/second.md".into()], vec![]);
-        let mut second =
-            crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
+        let mut second = crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
         second.chunk_path = Some("second.md");
         assert!(
             db.claim_dispatch_admitted(second, 10, None, Some(&prepared), None)
@@ -10487,6 +10693,104 @@ mod tests {
                 .iter()
                 .any(|column| column == "report" || column == "note"),
             "stale status read reads: {stale_reads:?}"
+        );
+    }
+
+    fn plain_row_with_status(db: &Db, issue: &str, status: AgentDispatchStatus) -> i64 {
+        let id = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(issue, "/wt/plain", "coder"))
+            .unwrap();
+        db.update_dispatch_status(id, status).unwrap();
+        id
+    }
+
+    fn latest_note(db: &Db, id: i64) -> String {
+        db.dispatch_notes(id, None, 0)
+            .unwrap()
+            .last()
+            .map(|note| note.text.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn plain_admission_supersedes_an_exited_waiting_human_row() {
+        let (db, _dir) = temp_db();
+        let old = plain_row_with_status(&db, "linear:X-4048", AgentDispatchStatus::Running);
+        let run = db.dispatch_run_ref(old).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(1)).unwrap();
+        db.update_dispatch_status(old, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        let new = crate::issue::NewDispatch::new("linear:X-4048", "/wt/plain", "coder");
+        let admission = db
+            .put_plain_dispatch_if_issue_inactive(new, false)
+            .unwrap()
+            .expect("an exited parked row must not block");
+        assert_eq!(admission.superseded, vec![old]);
+        assert_eq!(
+            db.get_dispatch(old).unwrap().unwrap().status,
+            AgentDispatchStatus::Abandoned
+        );
+        assert_eq!(
+            latest_note(&db, old),
+            format!("superseded by dispatch {}", admission.id)
+        );
+    }
+
+    #[test]
+    fn plain_admission_still_refuses_a_live_row_without_supersede() {
+        let (db, _dir) = temp_db();
+        let old = plain_row_with_status(&db, "linear:X-4048", AgentDispatchStatus::Running);
+        let new = crate::issue::NewDispatch::new("linear:X-4048", "/wt/plain", "coder");
+        assert!(
+            db.put_plain_dispatch_if_issue_inactive(new, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.get_dispatch(old).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+    }
+
+    #[test]
+    fn plain_admission_supersede_live_abandons_a_running_row() {
+        let (db, _dir) = temp_db();
+        let old = plain_row_with_status(&db, "linear:X-4048", AgentDispatchStatus::Running);
+        let new = crate::issue::NewDispatch::new("linear:X-4048", "/wt/plain", "coder");
+        let admission = db
+            .put_plain_dispatch_if_issue_inactive(new, true)
+            .unwrap()
+            .expect("supersede admits over a live row");
+        assert_eq!(admission.superseded, vec![old]);
+        assert_eq!(
+            db.get_dispatch(old).unwrap().unwrap().status,
+            AgentDispatchStatus::Abandoned
+        );
+        assert_eq!(
+            latest_note(&db, old),
+            format!("superseded by dispatch {}", admission.id)
+        );
+    }
+
+    #[test]
+    fn plain_admission_never_supersedes_a_lead_bound_row() {
+        let (db, _dir) = temp_db();
+        let old = plain_row_with_status(&db, "linear:X-4048", AgentDispatchStatus::Running);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET lead_lease='lease-1' WHERE id=?1",
+                [old],
+            )
+            .unwrap();
+        let new = crate::issue::NewDispatch::new("linear:X-4048", "/wt/plain", "coder");
+        assert!(
+            db.put_plain_dispatch_if_issue_inactive(new, true)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.get_dispatch(old).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
         );
     }
 }

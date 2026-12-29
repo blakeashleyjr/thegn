@@ -1,9 +1,8 @@
 //! MVP exit test step 5, automated (THE-3153): a phone device paired over
 //! Iroh holds a bearer that is bound to the Iroh endpoint that redeemed it.
 //! Replaying that bearer from anywhere else must be refused: HTTP over the
-//! TCP listener, gRPC over the TCP listener, and HTTP from a second Iroh
-//! endpoint with a different key. The bound endpoint must keep working
-//! afterwards.
+//! TCP listener, and HTTP from a second Iroh endpoint with a different key.
+//! The bound endpoint must keep working afterwards.
 //!
 //! The file keeps the `serve_iroh_relay_process` name the issue asks for, but
 //! runs `serve --iroh-direct`: relay mode needs a reachable relay server, and
@@ -20,7 +19,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use thegn_core::control::{ScopeSet, TokenKind};
+use thegn_core::control_invite::Invitation;
 use thegn_core::store::ControlStore as _;
 
 const KEY_A: [u8; 32] = [0xA1; 32];
@@ -221,15 +220,9 @@ impl Paired {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
-/// Start `serve --iroh-direct`, seed a phone pairing code, redeem it over Iroh
-/// from [`KEY_A`], approve it with the CLI, and check the bound endpoint works.
+/// Start `serve --iroh-direct`, mint an invitation with `pair phone`, redeem it
+/// over Iroh from [`KEY_A`], check the token is parked and bound, approve it
+/// with the CLI, and check the bound endpoint works.
 #[allow(
     clippy::disallowed_methods,
     reason = "integration test runs and reaps the real binary"
@@ -300,27 +293,28 @@ async fn paired_device() -> Paired {
         direct_addrs.into_iter().map(iroh::TransportAddr::Ip),
     );
 
-    // No product path issues a phone code yet, so seed one in the live
-    // daemon's store (WAL: safe while serve holds it open).
-    let code = {
-        let db = thegn_core::db::Db::open_at(&fixture.db_path()).unwrap();
-        let mut minted = thegn_svc::control::auth::mint(
-            TokenKind::PairingCode,
-            ScopeSet::parse("read,write"),
-            "",
-            None,
-            None,
-            now_ms(),
-        );
-        minted.row.device_kind = Some("phone".into());
-        minted.row.device_policy = Some(
-            thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-                .to_json()
-                .unwrap(),
-        );
-        db.put_pairing(&minted.row).unwrap();
-        minted.token
-    };
+    // The endpoint details come from the running server, not from flags.
+    let out = fixture.path.join("phone.invite");
+    let minted = fixture
+        .base()
+        .args(["pair", "phone", "--worktree", "/work", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        minted.status.success(),
+        "pair phone: {}\n{}",
+        String::from_utf8_lossy(&minted.stdout),
+        String::from_utf8_lossy(&minted.stderr)
+    );
+    let invitation = Invitation::parse(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(invitation.endpoint_id, iroh.id.to_string());
+    let mut invited = invitation.addresses;
+    let mut served: Vec<String> = iroh.ip_addrs().map(ToString::to_string).collect();
+    invited.sort();
+    served.sort();
+    assert_eq!(invited, served, "the invitation carries the served paths");
+    let code = invitation.code;
 
     let body = serde_json::json!({"code": code, "label": "phone"}).to_string();
     let (status, reply) = iroh_http(KEY_A, &iroh, "POST", "/v1/pair", None, Some(&body)).await;
@@ -330,6 +324,14 @@ async fn paired_device() -> Paired {
     assert_eq!(reply["device_kind"], "phone", "{reply}");
     let token = reply["token"].as_str().expect("token").to_owned();
     let pairing_id = reply["pairing_id"].as_str().expect("pairing id").to_owned();
+    {
+        let db = thegn_core::db::Db::open_at(&fixture.db_path()).unwrap();
+        let parked = db.pairing_by_id(&pairing_id).unwrap().expect("token row");
+        assert_eq!(parked.approved_at, None, "a phone token waits for approval");
+        assert_eq!(parked.device_kind.as_deref(), Some("phone"));
+        let peer = iroh::SecretKey::from_bytes(&KEY_A).public().to_string();
+        assert_eq!(parked.bound_peer.as_deref(), Some(peer.as_str()));
+    }
 
     let output = fixture
         .base()
@@ -485,34 +487,6 @@ async fn tcp_http_status(tcp: SocketAddr, path: &str, token: &str) -> u16 {
         .as_u16()
 }
 
-async fn grpc_me(tcp: SocketAddr, token: &str) -> Result<(), tonic::Status> {
-    use thegn_svc::control::grpc::proto;
-
-    let channel = tonic::transport::Endpoint::from_shared(format!("http://{tcp}"))
-        .expect("gRPC endpoint URI")
-        .connect()
-        .await
-        .expect("gRPC channel over the TCP listener");
-    let mut client = proto::control_client::ControlClient::new(channel);
-    let mut request = tonic::Request::new(proto::MeRequest {});
-    request.set_timeout(Duration::from_secs(5));
-    request
-        .metadata_mut()
-        .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    client.me(request).await.map(drop)
-}
-
-async fn assert_grpc_refused(tcp: SocketAddr, token: &str, what: &str) {
-    let status = grpc_me(tcp, token)
-        .await
-        .expect_err("gRPC must refuse a device bearer");
-    assert_eq!(status.code(), tonic::Code::Unauthenticated, "{what}: {status:?}");
-    assert!(
-        status.message().contains("device credentials"),
-        "{what}: {status:?}"
-    );
-}
-
 fn assert_refused(status: u16, what: &str) {
     assert!(
         matches!(status, 401 | 403),
@@ -528,13 +502,6 @@ async fn stolen_device_bearer_is_refused_on_tcp_http() {
         let status = tcp_http_status(paired.tcp, path, &paired.token).await;
         assert_refused(status, &format!("TCP HTTP GET {path}"));
     }
-    paired.finish();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn stolen_device_bearer_is_refused_on_grpc() {
-    let paired = paired_device().await;
-    assert_grpc_refused(paired.tcp, &paired.token, "standalone replay").await;
     paired.finish();
 }
 
@@ -566,7 +533,6 @@ async fn bound_peer_still_works_after_replay_attempts() {
         let status = tcp_http_status(paired.tcp, path, &paired.token).await;
         assert_refused(status, &format!("TCP HTTP GET {path}"));
     }
-    assert_grpc_refused(paired.tcp, &paired.token, "gRPC replay").await;
     let (second_peer_replay, _) = iroh_http(
         KEY_B,
         &paired.iroh,
@@ -578,7 +544,7 @@ async fn bound_peer_still_works_after_replay_attempts() {
     .await;
     assert_refused(
         second_peer_replay,
-        "second Iroh peer GET /v1/me after TCP and gRPC replays",
+        "second Iroh peer GET /v1/me after TCP replays",
     );
 
     let (status, body) = iroh_http(
@@ -627,9 +593,67 @@ async fn bound_peer_still_works_after_replay_attempts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn bound_peer_remains_usable_after_grpc_replay_refusal() {
+async fn pair_phone_invitation_redeems_over_iroh_to_a_parked_bound_token() {
+    // `paired_device` checks the parked row before it approves the token.
+    paired_device().await.finish();
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+fn pair_phone_prints_a_qr_code_and_no_http_link() {
+    let fixture = Fixture::new();
+    let peer = iroh::SecretKey::from_bytes(&KEY_A).public().to_string();
+    let output = fixture
+        .base()
+        .env("COLUMNS", "200")
+        .args(["pair", "phone", "--worktree", "/work"])
+        .args(["--endpoint-id", &peer])
+        .args(["--address", "192.0.2.7:4567"])
+        .args(["--relay-url", "https://relay.example.com/"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    for text in [&stdout, &stderr] {
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("tgp1_"),
+            "the code is only in the QR: {text}"
+        );
+    }
+    assert!(stdout.contains("one-time pairing code"), "{stdout}");
+    assert!(stdout.contains('█'), "{stdout}");
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+fn pair_phone_without_a_server_or_endpoint_mints_nothing() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .base()
+        .args(["pair", "phone", "--worktree", "/work"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--endpoint-id"), "{stderr}");
+    let db = thegn_core::db::Db::open_at(&fixture.db_path()).unwrap();
+    assert!(db.pairings().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_peer_remains_usable_over_iroh_http() {
     let paired = paired_device().await;
-    assert_grpc_refused(paired.tcp, &paired.token, "gRPC replay").await;
 
     let (status, body) = iroh_http(
         KEY_A,
@@ -640,7 +664,7 @@ async fn bound_peer_remains_usable_after_grpc_replay_refusal() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "bound peer GET /v1/me after gRPC replay: {body}");
+    assert_eq!(status, 200, "bound peer GET /v1/me over Iroh HTTP: {body}");
 
     let (status, body) = iroh_http(
         KEY_A,
@@ -653,7 +677,7 @@ async fn bound_peer_remains_usable_after_grpc_replay_refusal() {
     .await;
     assert_eq!(
         status, 200,
-        "bound peer GET /v1/sessions after gRPC replay: {body}"
+        "bound peer GET /v1/sessions over Iroh HTTP: {body}"
     );
     paired.finish();
 }

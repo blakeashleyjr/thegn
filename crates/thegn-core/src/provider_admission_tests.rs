@@ -791,6 +791,78 @@ fn config_validation_uses_the_same_grammar() {
 }
 
 #[test]
+fn fly_config_validate_checks_graphql_url_and_org() {
+    let config_for = |graphql_url: &str, org: &str| {
+        let mut cfg = crate::config::Config::default();
+        let mut env = crate::config::EnvConfig::default();
+        env.provider.provider = "fly".into();
+        env.provider.graphql_url = graphql_url.into();
+        env.provider.org = org.into();
+        cfg.env.insert("f".into(), env);
+        validate_config(&cfg)
+    };
+
+    let errors = config_for("http://example.com", "acme");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.starts_with("env.f.provider.graphql_url:")),
+        "{errors:?}"
+    );
+
+    for graphql_url in ["", "http://127.0.0.1:8080/graphql"] {
+        let errors = config_for(graphql_url, "acme");
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.starts_with("env.f.provider.graphql_url:")),
+            "{graphql_url:?}: {errors:?}"
+        );
+    }
+
+    let errors = config_for("", "Acme?");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.starts_with("env.f.provider.org:")),
+        "{errors:?}"
+    );
+    let errors = config_for("", "acme");
+    assert!(
+        !errors
+            .iter()
+            .any(|error| error.starts_with("env.f.provider.org:")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn fly_custom_api_base_without_graphql_url_warns() {
+    let mut cfg = crate::config::Config::default();
+    let mut env = crate::config::EnvConfig::default();
+    env.provider.provider = "fly".into();
+    env.provider.api_base = "https://api.example.test".into();
+    cfg.env.insert("f".into(), env);
+
+    let warnings = provider_table_warnings(&cfg);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("env.f.provider.graphql_url:")),
+        "{warnings:?}"
+    );
+
+    cfg.env.get_mut("f").unwrap().provider.graphql_url = "https://gql.example.test/graphql".into();
+    let warnings = provider_table_warnings(&cfg);
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("env.f.provider.graphql_url:")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
 fn configured_provider_ids_must_be_lowercase_for_managed_kinds() {
     for provider in [
         "sprites",
@@ -1192,6 +1264,26 @@ fn lifetime_reap_warnings_name_their_field() {
             hits[0].contains("only to provider = \"sprites\""),
             "{hits:?}"
         );
+    }
+}
+
+#[test]
+fn job_budget_warnings_name_the_kinds_that_ignore_them() {
+    use crate::config::PlacementMode::Provider;
+    let warn = |provider: &str| {
+        provider_table_warnings(&sprites_cfg(Provider, |p| {
+            p.provider = provider.into();
+            p.job_attempt_deadline_secs = 600;
+            p.job_transfer_budget_secs = 60;
+        }))
+    };
+    for key in ["job_attempt_deadline_secs", "job_transfer_budget_secs"] {
+        let label = format!("env.s.provider.{key}:");
+        assert_eq!(labelled(&warn("fly"), &label).len(), 1, "{key}");
+        for provider in ["sprites", "vercel"] {
+            let w = warn(provider);
+            assert!(labelled(&w, &label).is_empty(), "{provider}: {w:?}");
+        }
     }
 }
 

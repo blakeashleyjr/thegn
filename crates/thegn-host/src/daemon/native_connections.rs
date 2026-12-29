@@ -416,8 +416,13 @@ impl ActionOwnerAdapter for AgentAccountOwner<'_> {
             .ok_or(ActionError::TargetNotFound)?;
         let db = self.db.lock().map_err(|_| unavailable())?;
         thegn_core::account::remove_login_checked(
-            self.cfg, &db, provider.id, &confirmation.identity.account,
-        ).map(|_| ()).map_err(|_| {
+            self.cfg,
+            &db,
+            provider.id,
+            &confirmation.identity.account,
+        )
+        .map(|_| ())
+        .map_err(|_| {
             tracing::warn!(
                 target: "thegn::connections",
                 provider = provider.id,
@@ -456,11 +461,10 @@ impl ActionOwnerAdapter for BindingPolicyOwner<'_> {
         }
         match confirmation.action {
             ActionKind::Grant => {
-                let provider_info = thegn_core::account::provider(provider)
-                    .ok_or(ActionError::TargetNotFound)?;
-                let accounts =
-                    thegn_core::account::list_checked(self.cfg, &db, provider_info.id)
-                        .map_err(|_| unavailable())?;
+                let provider_info =
+                    thegn_core::account::provider(provider).ok_or(ActionError::TargetNotFound)?;
+                let accounts = thegn_core::account::list_checked(self.cfg, &db, provider_info.id)
+                    .map_err(|_| unavailable())?;
                 let target = accounts
                     .iter()
                     .find(|item| item.name == account)
@@ -474,8 +478,13 @@ impl ActionOwnerAdapter for BindingPolicyOwner<'_> {
                     return Err(ActionError::Denied);
                 }
                 let active = thegn_core::account::active_source_checked(
-                    self.cfg, &db, self.worktree, slug.as_deref(), provider,
-                ).map_err(|_| unavailable())?;
+                    self.cfg,
+                    &db,
+                    self.worktree,
+                    slug.as_deref(),
+                    provider,
+                )
+                .map_err(|_| unavailable())?;
                 if active.as_ref().is_some_and(|(name, _)| name == account) {
                     return Err(ActionError::TargetChanged);
                 }
@@ -491,16 +500,28 @@ impl ActionOwnerAdapter for BindingPolicyOwner<'_> {
                     slug.as_deref(),
                     provider,
                     account,
-                ).map_err(|_| unavailable())
-            },
+                )
+                .map_err(|_| unavailable())
+            }
             ActionKind::Revoke => {
                 let current = thegn_core::account::active_source_checked(
-                    self.cfg, &db, self.worktree, slug.as_deref(), provider,
-                ).map_err(|_| unavailable())?;
+                    self.cfg,
+                    &db,
+                    self.worktree,
+                    slug.as_deref(),
+                    provider,
+                )
+                .map_err(|_| unavailable())?;
                 if matches!(current, Some((_, ActiveSource::Workspace)))
                     && thegn_core::account::active_source_checked(
-                        self.cfg, &db, self.worktree, None, provider,
-                    ).map_err(|_| unavailable())?.is_some_and(|(name, _)| name == account)
+                        self.cfg,
+                        &db,
+                        self.worktree,
+                        None,
+                        provider,
+                    )
+                    .map_err(|_| unavailable())?
+                    .is_some_and(|(name, _)| name == account)
                 {
                     return Err(ActionError::Denied);
                 }

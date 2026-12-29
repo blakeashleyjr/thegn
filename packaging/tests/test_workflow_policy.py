@@ -336,6 +336,30 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual("${{ needs.admit.outputs.sha }}", steps[source_index]["with"]["ref"])
                 self.assertIn("gh-retry.sh", steps[stage_index]["run"])
 
+    def test_server_image_smoke_gates_artifact_retention(self) -> None:
+        steps = read_workflow("release.yml")["jobs"]["server-image"]["steps"]
+        build_index = next(
+            index for index, step in enumerate(steps) if step.get("name") == "Build versioned OCI archive"
+        )
+        smoke_indexes = [
+            index
+            for index, step in enumerate(steps)
+            if step.get("run", "").strip() == "bash test/server-image-smoke.sh"
+        ]
+        upload_indexes = [
+            index
+            for index, step in enumerate(steps)
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        self.assertEqual(1, len(smoke_indexes))
+        self.assertEqual(1, len(upload_indexes))
+        self.assertLess(build_index, smoke_indexes[0])
+        self.assertLess(smoke_indexes[0], upload_indexes[0])
+        # A failing smoke stops the upload only while neither step opts out.
+        for index in (smoke_indexes[0], upload_indexes[0]):
+            self.assertNotIn("continue-on-error", steps[index])
+            self.assertNotIn("if", steps[index])
+
     def test_external_publication_uses_trusted_workflow_checkout(self) -> None:
         workflow = read_workflow("release.yml")
         for job_name in ("publish-homebrew", "publish-aur", "aur-srcinfo"):
@@ -632,6 +656,18 @@ class WorkflowPolicyTests(unittest.TestCase):
         job = read_workflow("release.yml")["jobs"]["publish-homebrew"]
         self.assertFalse(any(step.get("uses") == "./.github/actions/ci-setup" for step in job["steps"]))
         self.assertNotIn("NIX_GITHUB_TOKEN", yaml.safe_dump(job))
+
+    def test_no_workflow_or_setup_action_handles_the_nix_token(self) -> None:
+        workflows = ROOT / ".github" / "workflows"
+        for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("secrets.NIX_GITHUB_TOKEN", text)
+                self.assertNotIn("nix-token:", text)
+        action_path = ROOT / ".github" / "actions" / "ci-setup" / "action.yml"
+        action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+        self.assertNotIn("nix-token", action.get("inputs", {}))
+        self.assertNotIn("access-tokens", yaml.safe_dump(action))
 
     def test_committed_known_hosts_match_published_fingerprints(self) -> None:
         known_hosts = ROOT / ".github" / "known_hosts"
@@ -3710,6 +3746,20 @@ class WorkflowPolicyTests(unittest.TestCase):
                         with self.subTest(job=job_name, step=step.get("name"), line=line):
                             self.assertIsNone(pattern.search(line), f"metadata interpreter: {line}")
 
+
+    def test_ci_concurrency_cancels_only_pull_request_runs(self) -> None:
+        # THE-4125: the nightly schedule must not cancel the extras=true
+        # workflow_dispatch candidate gate that release admission requires.
+        concurrency = read_workflow("ci.yml")["concurrency"]
+        self.assertEqual(
+            "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+            concurrency["group"],
+        )
+        self.assertEqual(
+            "${{ github.event_name == 'pull_request' }}",
+            concurrency["cancel-in-progress"],
+        )
+        self.assertIsNot(True, concurrency["cancel-in-progress"])
 
     def test_ci_validates_the_fly_server_recipe(self) -> None:
         steps = read_workflow("ci.yml")["jobs"]["lint"]["steps"]

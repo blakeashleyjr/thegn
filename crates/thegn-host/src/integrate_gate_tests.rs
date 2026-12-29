@@ -15,7 +15,10 @@ fn post_leader_cancellation_keeps_the_gate_held_and_classified_as_cancelled() {
         true,
         false,
     );
-    assert!(keep, "unresolved descendants must keep the workspace quarantined");
+    assert!(
+        keep,
+        "unresolved descendants must keep the workspace quarantined"
+    );
     assert!(matches!(
         verdict,
         GateVerdict::Error {
@@ -2502,10 +2505,18 @@ fn gate_checkout_never_runs_repository_hooks() {
         "reusable gate checkout should exist after initial preparation"
     );
     assert_eq!(git(&wt, &["rev-parse", "HEAD"]), f.first);
-    assert!(gate_tip(&f.repo, &relative_oid, &reusable).unwrap().passed());
+    assert!(
+        gate_tip(&f.repo, &relative_oid, &reusable)
+            .unwrap()
+            .passed()
+    );
     assert_eq!(git(&wt, &["rev-parse", "HEAD"]), relative_oid);
 
     reusable.gate_reuse_worktree = false;
-    assert!(gate_tip(&f.repo, &relative_oid, &reusable).unwrap().passed());
+    assert!(
+        gate_tip(&f.repo, &relative_oid, &reusable)
+            .unwrap()
+            .passed()
+    );
     assert!(!marker.exists(), "gate checkout fired a repository hook");
 }

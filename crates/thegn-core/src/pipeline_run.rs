@@ -706,7 +706,9 @@ pub fn row_liveness(row: &crate::issue::AgentDispatch, now_ms: i64) -> RowLivene
     }
     // An exit stamp is the only positive evidence that the worker is gone. Its
     // ABSENCE means "unknown", never "exited" — a row from before v63, or one
-    // whose daemon died before it could stamp, must not be reported as finished.
+    // whose host is unknown, must not be reported as finished. A run whose
+    // daemon died gets its stamp from the next daemon
+    // (`Db::reconcile_dispatch_epochs`).
     match (row.exit_code, row.exited_at_ms) {
         (None, None) => RowLiveness::Live,
         (exit_code, exited_at_ms) => RowLiveness::ExitedUnverified {
@@ -826,6 +828,10 @@ pub fn wait_all_candidates(
     use crate::issue::AgentDispatchStatus as S;
     if ids.is_empty() {
         return Err(WaitSelectError::NoneActive);
+    }
+    // A mistyped id is reported first, whatever state the other rows are in.
+    if let Some(&id) = ids.iter().find(|id| rows.iter().all(|r| r.id != **id)) {
+        return Err(WaitSelectError::NoSuchRow(id));
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -1577,7 +1583,10 @@ mod tests {
             "an unobservable probe must not be reported as an uncommitted artifact: {report:?}"
         );
         assert!(
-            !report.reasons.iter().any(|reason| reason.contains("commit it")),
+            !report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("commit it")),
             "{report:?}"
         );
 
@@ -1916,7 +1925,13 @@ mod tests {
         let rows = vec![
             row(1, "linear:A-1", Some("review"), S::Running, Some("s1")),
             row(2, "linear:A-1", Some("review"), S::Running, Some("s2")),
+            row(3, "linear:A-1", Some("review"), S::Queued, None),
         ];
+        // It is named even after a row that cannot be waited on either.
+        assert_eq!(
+            wait_all_candidates(&rows, &[3, 99]),
+            Err(WaitSelectError::NoSuchRow(99))
+        );
         // One unknown id poisons the whole selection, wherever it is listed.
         assert_eq!(
             wait_all_candidates(&rows, &[1, 99, 2]),

@@ -909,11 +909,7 @@ fn codex_probe_session(
             Err(QueryFailed)
         };
     }
-    reply
-        .get("result")
-        .cloned()
-        .map(Some)
-        .ok_or(QueryFailed)
+    reply.get("result").cloned().map(Some).ok_or(QueryFailed)
 }
 
 fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, CodexProbeError> {
@@ -1750,7 +1746,10 @@ mod tests {
         );
         assert_eq!(unavailable.note.as_deref(), Some("app-server unavailable"));
         for (error, expected) in [
-            (CodexProbeError::UnsupportedAccount, "unsupported Codex account"),
+            (
+                CodexProbeError::UnsupportedAccount,
+                "unsupported Codex account",
+            ),
             (CodexProbeError::QueryFailed, "usage query failed"),
         ] {
             let row = codex_usage_with(&cfg, &home, 1000, |_| Err(error));
@@ -1875,16 +1874,17 @@ mod tests {
         replies: &[serde_json::Value],
     ) -> Result<Option<serde_json::Value>, CodexProbeError> {
         let wire: String = replies.iter().map(|reply| format!("{reply}\n")).collect();
-        codex_probe_session(Vec::<u8>::new(), &mut std::io::Cursor::new(wire.into_bytes()))
+        codex_probe_session(
+            Vec::<u8>::new(),
+            &mut std::io::Cursor::new(wire.into_bytes()),
+        )
     }
 
     #[test]
     fn codex_probe_classifies_replies_without_blaming_the_app_server() {
         let handshake = serde_json::json!({"id": 1, "result": {}});
         let chatgpt = serde_json::json!({"id": 2, "result": {"account": {"type": "chatgpt"}}});
-        let auth_error = |id: u64| {
-            serde_json::json!({"id": id, "error": {"code": -32600, "message": "authentication required"}})
-        };
+        let auth_error = |id: u64| serde_json::json!({"id": id, "error": {"code": -32600, "message": "authentication required"}});
         let other_error =
             |id: u64| serde_json::json!({"id": id, "error": {"code": -32603, "message": "boom"}});
 
@@ -2050,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_config_skips_usage_and_credential_discovery() {
+    fn disabled_config_skips_usage_and_credential_discovery() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".credentials.json"),
@@ -2058,6 +2058,7 @@ mod tests {
         )
         .unwrap();
         let cfg = UsageConfig {
+            enabled: false,
             accounts: vec![thegn_core::usage::UsageAccount {
                 name: "fixture".into(),
                 provider: "claude".into(),

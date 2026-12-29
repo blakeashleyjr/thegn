@@ -107,7 +107,7 @@ fn sandbox_agents(cfg: &Config, env: &thegn_core::config::EnvConfig) -> Vec<Stri
 
 fn channel_warning(clamped: bool, rows_empty: bool) -> Option<String> {
     (clamped && rows_empty).then(|| {
-        "dev-only provider envs (not Sprites or Vercel) are configured but this instance runs on the stable channel, which ignores them; use the dev instance (THEGN_CHANNEL=dev)".to_string()
+        "dev-only provider envs (not Sprites or Vercel) are configured but this instance runs on the stable channel, which ignores them; use the dev instance (`thegn --instance dev`)".to_string()
     })
 }
 
@@ -422,6 +422,7 @@ fn rows_with(
             let grant = thegn_core::provider_credentials::model_grant(
                 kind,
                 mode,
+                pc.model_credentials_is_explicit(),
             );
             let forwarded: Vec<String> = if credential_free {
                 Vec::new()
@@ -939,7 +940,7 @@ mod tests {
         assert_eq!(channel_warning(true, false), None);
         assert_eq!(
             channel_warning(true, true),
-            Some("dev-only provider envs (not Sprites or Vercel) are configured but this instance runs on the stable channel, which ignores them; use the dev instance (THEGN_CHANNEL=dev)".into())
+            Some("dev-only provider envs (not Sprites or Vercel) are configured but this instance runs on the stable channel, which ignores them; use the dev instance (`thegn --instance dev`)".into())
         );
     }
 

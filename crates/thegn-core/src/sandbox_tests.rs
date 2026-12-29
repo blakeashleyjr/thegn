@@ -331,8 +331,13 @@ fn output_with_timeout_flood_is_bounded() {
     let argv = vec!["sh".into(), "-c".into(), "head -c 4000000 /dev/zero".into()];
     let started = std::time::Instant::now();
     assert!(
-        output_with_timeout(&argv, Duration::from_secs(2)).is_none(),
-        "output beyond the capture cap must not be reported as complete"
+        matches!(
+            output_with_timeout(&argv, Duration::from_secs(2)),
+            Err(thegn_proc::ProcError::OutputLimit(
+                thegn_proc::Which::Stdout
+            ))
+        ),
+        "output beyond the capture cap must retain its output-limit class"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -382,8 +387,13 @@ fn stderr_with_timeout_flood_is_bounded() {
     ];
     let started = std::time::Instant::now();
     assert!(
-        stderr_with_timeout(&argv, Duration::from_secs(2)).is_none(),
-        "stderr beyond the capture cap must not be reported as complete"
+        matches!(
+            stderr_with_timeout(&argv, Duration::from_secs(2)),
+            Err(thegn_proc::ProcError::OutputLimit(
+                thegn_proc::Which::Stderr
+            ))
+        ),
+        "stderr beyond the capture cap must retain its output-limit class"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -3451,19 +3461,8 @@ fn sandbox_backend_forced_none() -> bool {
 
 #[test]
 fn integration_test_sandbox_net_and_file() {
-    if sandbox_backend_forced_none() {
-        return;
-    }
-    // Only run if podman is installed.
-    if !crate::util::have("podman") {
-        return;
-    }
-
-    // Always skip in CI to prevent flakiness unless explicitly forced.
-    if std::env::var("CI").is_ok()
-        || std::env::var("SKIP_PODMAN_E2E").is_ok()
-        || std::env::var("PODMAN_E2E_FORCE").is_err()
-    {
+    // Skips (printing UNSUPPORTED) unless PODMAN_E2E_FORCE is set; fails when forced but unrunnable.
+    if !crate::testenv::podman_e2e_enabled("sandbox_tests::integration_test_sandbox_net_and_file") {
         return;
     }
 
@@ -3523,20 +3522,8 @@ fn integration_test_sandbox_net_and_file() {
 
 #[test]
 fn integration_test_sandbox_lifecycle() {
-    if sandbox_backend_forced_none() {
-        return;
-    }
-    // Only run if podman is installed.
-    if !crate::util::have("podman") {
-        return;
-    }
-
-    // We skip this test in CI/automated environments to prevent rate limits
-    // from Docker Hub/ECR blocking test success. The logic is verified manually.
-    if std::env::var("CI").is_ok()
-        || std::env::var("SKIP_PODMAN_E2E").is_ok()
-        || std::env::var("PODMAN_E2E_FORCE").is_err()
-    {
+    // Skips (printing UNSUPPORTED) unless PODMAN_E2E_FORCE is set; fails when forced but unrunnable.
+    if !crate::testenv::podman_e2e_enabled("sandbox_tests::integration_test_sandbox_lifecycle") {
         return;
     }
 
@@ -3710,7 +3697,7 @@ fn cfg_mounts_covered_by_parent_are_skipped() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
-    if let Some(spec) = resolve(&cfg, &loc, "test") {
+    if let Some(spec) = resolve(&cfg, &loc, "test").expect("resolve") {
         // The premise is "$HOME is already bind-mounted". Assert that premise
         // rather than assuming it: bwrap is Linux-only, so on another host this
         // resolves to whatever the chain finds (an OCI backend when a runtime is
@@ -3745,7 +3732,7 @@ fn resolve_mounts_keeps_existing_and_skips_missing_sources() {
         on_missing: crate::config::OnMissing::Warn,
         ..Default::default()
     };
-    let Some(resolved) = resolve(&cfg, &loc, "test") else {
+    let Some(resolved) = resolve(&cfg, &loc, "test").expect("resolve") else {
         return;
     };
     assert!(
@@ -3757,7 +3744,7 @@ fn resolve_mounts_keeps_existing_and_skips_missing_sources() {
         mounts: vec![missing.clone()],
         ..cfg
     };
-    let Some(resolved_missing) = resolve(&missing_cfg, &loc, "test") else {
+    let Some(resolved_missing) = resolve(&missing_cfg, &loc, "test").expect("resolve") else {
         return;
     };
     assert!(
@@ -3788,7 +3775,7 @@ fn host_toolchain_mounts_injected_for_oci_not_bwrap() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
-    if let Some(spec) = resolve(&cfg, &loc, "test") {
+    if let Some(spec) = resolve(&cfg, &loc, "test").expect("resolve") {
         // host_toolchain_mounts() entries are ro by definition — filter to
         // ro, non-cache mounts outside the fake worktree and $HOME. The rw
         // carve-outs (language caches, ~/tmp, the agent config dir a
@@ -4861,7 +4848,7 @@ fn systemd_environment_file_path_with_spaces_is_quoted() {
         "path with whitespace must be quoted: {property}"
     );
     let path = std::path::PathBuf::from(property.trim_matches('"'));
-    let env_dir = spaced.join("thegn/sandbox-env");
+    let env_dir = spaced.join("thegn/run/sandbox-env");
     assert_eq!(path.parent(), Some(env_dir.as_path()));
     assert!(path.is_file(), "env file at {}", path.display());
     let rm = crate::util::which_path("rm").expect("rm on PATH");
@@ -4888,8 +4875,9 @@ fn systemd_env_file_failure_reports_omitted_secret_keys() {
     ]);
     let thegn_dir = state_home.path().join("thegn");
     std::fs::create_dir(&thegn_dir).unwrap();
+    std::fs::create_dir(thegn_dir.join("run")).unwrap();
     let target = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(target.path(), thegn_dir.join("sandbox-env")).unwrap();
+    std::os::unix::fs::symlink(target.path(), thegn_dir.join("run/sandbox-env")).unwrap();
 
     let mut sandbox = spec(Backend::Systemd);
     sandbox.image = None;
@@ -4959,8 +4947,9 @@ fn omitted_secrets_warning_names_keys_never_values() {
     ]);
     let thegn_dir = state_home.path().join("thegn");
     std::fs::create_dir(&thegn_dir).unwrap();
+    std::fs::create_dir(thegn_dir.join("run")).unwrap();
     let target = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(target.path(), thegn_dir.join("sandbox-env")).unwrap();
+    std::os::unix::fs::symlink(target.path(), thegn_dir.join("run/sandbox-env")).unwrap();
 
     let mut sandbox = spec(Backend::Systemd);
     sandbox.image = None;
@@ -4992,11 +4981,11 @@ fn omitted_secrets_warning_names_keys_never_values() {
 
 #[test]
 fn systemd_cleanup_property_rejects_systemd_expansion_and_quoting_chars() {
-    let path = std::path::Path::new("/state/thegn/sandbox-env/name-1.env");
+    let path = std::path::Path::new("/state/thegn/run/sandbox-env/name-1.env");
     assert_eq!(
         systemd_env_cleanup_prop("/nix/store/coreutils/bin/rm", path).as_deref(),
         Some(
-            "ExecStopPost=-+/nix/store/coreutils/bin/rm -f -- /state/thegn/sandbox-env/name-1.env"
+            "ExecStopPost=-+/nix/store/coreutils/bin/rm -f -- /state/thegn/run/sandbox-env/name-1.env"
         )
     );
     for unsafe_value in [
@@ -5073,7 +5062,7 @@ fn systemd_cleanup_refusal_removes_env_file() {
         backend_enter_argv(&s, "exec true"),
         Err(EnterError::Refused(r)) if r.class == RefusalClass::SystemdMountPath
     ));
-    let env_dir = state.join("thegn/sandbox-env");
+    let env_dir = state.join("thegn/run/sandbox-env");
     let entries = std::fs::read_dir(env_dir)
         .unwrap()
         .collect::<std::io::Result<Vec<_>>>()
@@ -5341,6 +5330,35 @@ fn stale_env_file_sweep_does_not_traverse_symlinked_directory() {
 }
 
 #[test]
+fn stale_env_file_sweep_cleans_legacy_and_new_secret_dirs() {
+    use std::time::{Duration, SystemTime};
+    let parent = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    for rel in [SECRET_ENV_DIR_REL, LEGACY_SECRET_ENV_DIR_REL] {
+        let path = parent.path().join(rel).join("old.env");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"old secret").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(120))
+            .unwrap();
+        assert_eq!(
+            sweep_stale_env_files_in(
+                parent.path(),
+                std::path::Path::new(rel),
+                now,
+                Duration::from_secs(60)
+            ),
+            1,
+            "{rel}"
+        );
+        assert!(!path.exists(), "stale file remained in {rel}");
+    }
+}
+
+#[test]
 fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
     let state = tempfile::tempdir().unwrap();
     let state_home = state.path().to_string_lossy().into_owned();
@@ -5385,7 +5403,7 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
     );
     let input = String::from_utf8(input.expect("SSH host secret stdin")).unwrap();
     assert_eq!(input, "GH_TOKEN=ghp_secret\n");
-    let env_dir = state.path().join("thegn/sandbox-env");
+    let env_dir = state.path().join("thegn/run/sandbox-env");
     if env_dir.exists() {
         assert!(
             std::fs::read_dir(env_dir).unwrap().all(|entry| !entry
@@ -5438,7 +5456,7 @@ fn local_oci_sends_host_secrets_on_stdin_without_creating_an_env_file() {
         "GH_TOKEN=local-fd-canary\n"
     );
     assert!(
-        !state.path().join("thegn/sandbox-env").exists(),
+        !state.path().join("thegn/run/sandbox-env").exists(),
         "local OCI stdin delivery must not leave a path-addressed env-file"
     );
 }
@@ -5472,11 +5490,11 @@ fn local_oci_stdin_secret_has_no_file_after_spawn_failure_or_child_exit() {
 
     let missing = vec!["/no/such/thegn-runtime".into()];
     assert!(
-        stderr_with_timeout_stdin(&missing, Duration::from_secs(2), payload).is_none(),
+        stderr_with_timeout_stdin(&missing, Duration::from_secs(2), payload).is_err(),
         "failed process creation must be reported"
     );
     assert!(
-        !state.path().join("thegn/sandbox-env").exists(),
+        !state.path().join("thegn/run/sandbox-env").exists(),
         "neither successful exit nor failed spawn leaves a secret env-file"
     );
 }
@@ -5574,7 +5592,7 @@ fn provider_oci_omits_host_secrets_without_stdin() {
         "synthetic env inline: {joined}"
     );
     assert!(input.is_none(), "provider must not receive a stdin payload");
-    let env_dir = state.path().join("thegn/sandbox-env");
+    let env_dir = state.path().join("thegn/run/sandbox-env");
     assert!(
         !env_dir.exists(),
         "a remote provider must not create a local env-file"
@@ -5628,7 +5646,7 @@ fn remote_systemd_omits_host_secret_without_argv_or_local_file() {
         !warning.contains("sk_secret"),
         "warning leaked value: {warning}"
     );
-    let env_dir = state.path().join("thegn/sandbox-env");
+    let env_dir = state.path().join("thegn/run/sandbox-env");
     assert!(
         !env_dir.exists(),
         "a remote systemd pane must not create a local env-file"
@@ -5796,9 +5814,11 @@ fn stderr_with_timeout_stdin_keeps_stderr_when_feeder_hits_epipe() {
 fn stderr_with_timeout_stdin_kills_and_reaps_on_timeout() {
     let argv = vec!["sh".into(), "-c".into(), "sleep 5".into()];
     assert!(
-        stderr_with_timeout_stdin(&argv, Duration::from_millis(100), b"K=canary\n".to_vec())
-            .is_none(),
-        "a command exceeding its deadline returns None"
+        matches!(
+            stderr_with_timeout_stdin(&argv, Duration::from_millis(100), b"K=canary\n".to_vec()),
+            Err(thegn_proc::ProcError::TimedOut)
+        ),
+        "a command exceeding its deadline keeps the timeout outcome"
     );
 }
 
@@ -6154,6 +6174,30 @@ fn secret_env_file_rejects_a_symlinked_intermediate_component() {
         .is_none()
     );
     assert!(!target.join("sandbox-env").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_env_file_rejects_a_symlinked_run_directory() {
+    use std::os::unix::fs::symlink;
+    let parent = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    std::fs::create_dir(parent.path().join("thegn")).unwrap();
+    symlink(target.path(), parent.path().join("thegn/run")).unwrap();
+    let key = String::from("GH_TOKEN");
+    let value = String::from("canary-secret");
+
+    assert!(
+        write_secret_env_file_in(
+            parent.path(),
+            std::path::Path::new(SECRET_ENV_DIR_REL),
+            "launch",
+            &[(&key, &value)],
+            false,
+        )
+        .is_none()
+    );
+    assert!(!target.path().join("sandbox-env").exists());
 }
 
 #[cfg(unix)]
@@ -7011,9 +7055,86 @@ fn universal_block_lowers_to_network_none() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/x", None);
-    if let Some(resolved) = resolve(&cfg, &loc, "test") {
+    if let Some(resolved) = resolve(&cfg, &loc, "test").expect("resolve") {
         assert_eq!(resolved.network, Network::None);
     }
+}
+
+/// `on_missing = "fail"` with nothing usable is an error the caller handles, not
+/// a process exit. Run in a child test process, so a regression to exiting fails
+/// this test instead of killing the runner.
+#[test]
+fn resolve_placed_fail_with_empty_chain_errs() {
+    // `module_path!` carries the crate name; libtest's filter does not.
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::resolve_placed_fail_child"),
+            "--nocapture",
+        ])
+        .env("THEGN_SANDBOX_FAIL_CHILD_TEST", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The marker proves the child ran the case: a filter that matches nothing
+    // also exits successfully.
+    assert!(
+        output.status.success() && stdout.contains("sandbox-fail-child-refused"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The child half of [`resolve_placed_fail_with_empty_chain_errs`]. An empty
+/// chain never probes, so this is host-independent.
+#[test]
+fn resolve_placed_fail_child() {
+    if std::env::var_os("THEGN_SANDBOX_FAIL_CHILD_TEST").is_none() {
+        return;
+    }
+    let cfg = crate::config::SandboxConfig {
+        enabled: true,
+        backend: crate::config::SandboxBackend::Auto,
+        backend_chain: vec![],
+        on_missing: crate::config::OnMissing::Fail,
+        ..Default::default()
+    };
+    let loc = crate::remote::GitLoc::from_db("/wt/x", None);
+    let error = resolve_placed(
+        &cfg,
+        &loc,
+        "test",
+        SandboxProfile::Hardened,
+        Placement::Local,
+    )
+    .expect_err("an exhausted chain under `fail` must be refused");
+    assert!(
+        error.to_string().contains("on_missing = \"fail\""),
+        "{error}"
+    );
+    crate::outln!("sandbox-fail-child-refused");
+}
+
+/// The exact resolver leaves the `fail` decision to its caller: "not usable".
+#[test]
+fn resolve_placed_exact_fail_with_empty_chain_is_none() {
+    let cfg = crate::config::SandboxConfig {
+        enabled: true,
+        backend: crate::config::SandboxBackend::Auto,
+        backend_chain: vec![],
+        on_missing: crate::config::OnMissing::Fail,
+        ..Default::default()
+    };
+    let loc = crate::remote::GitLoc::from_db("/wt/x", None);
+    let spec = resolve_placed_exact(
+        &cfg,
+        &loc,
+        "test",
+        SandboxProfile::Hardened,
+        Placement::Local,
+    );
+    assert!(spec.is_none());
 }
 
 #[test]
@@ -9431,6 +9552,28 @@ fn hidden_paths_fixture(backend: Backend) -> (tempfile::TempDir, PathBuf, Sandbo
     (temp, home, sandbox)
 }
 
+fn hidden_paths_fixture_with_thegn_state(
+    backend: Backend,
+) -> (tempfile::TempDir, PathBuf, SandboxSpec) {
+    let (temp, home, mut sandbox) = hidden_paths_fixture(backend);
+    let state = home.join(".local/state/thegn");
+    std::fs::create_dir_all(state.join("accounts/claude/work")).unwrap();
+    std::fs::create_dir_all(state.join("accounts/claude/other")).unwrap();
+    std::fs::create_dir_all(home.join(".local/share/thegn/voice")).unwrap();
+    std::fs::write(state.join("thegn.db"), b"credential").unwrap();
+    let env = |_: &str| -> Option<std::ffi::OsString> { None };
+    sandbox.hidden_paths = crate::sandbox_hidden::standard_hidden_paths_with_env(
+        &home,
+        crate::sandbox_backend::HostOs::Linux,
+        std::path::Path::new("/wt"),
+        None,
+        None,
+        None,
+        &env,
+    );
+    (temp, home, sandbox)
+}
+
 #[cfg(unix)]
 #[test]
 fn hidden_path_with_non_utf8_name_refuses_lossy_backend_arguments() {
@@ -9484,7 +9627,9 @@ fn resolver_reads_non_utf8_home_from_os_environment() {
         ..Default::default()
     };
     let loc = crate::remote::GitLoc::from_db("/wt/non-utf8-home", None);
-    let spec = resolve(&cfg, &loc, "non-utf8-home").expect("fake Podman resolves");
+    let spec = resolve(&cfg, &loc, "non-utf8-home")
+        .expect("resolve")
+        .expect("fake Podman resolves");
     assert!(
         spec.hidden_paths.contains(&home.join(".aws")),
         "resolver lost HOME's native bytes: {:?}",
@@ -9521,6 +9666,59 @@ fn hidden_paths_bwrap_masks_credentials_and_siblings_after_the_home_bind() {
     for mask in [aws_mask, other_mask, netrc_mask] {
         assert!(bind < mask && mask < command, "{argv:?}");
     }
+}
+
+#[test]
+fn hidden_paths_bwrap_mask_thegn_state_root() {
+    let (_temp, home, sandbox) = hidden_paths_fixture_with_thegn_state(Backend::Bwrap);
+    let argv = backend_enter_argv_with_env(&sandbox, "true", SandboxArgvEnv::default()).unwrap();
+    let state_path = home.join(".local/state/thegn");
+    let state = state_path.display().to_string();
+    let data = home.join(".local/share/thegn");
+    assert!(sandbox.hidden_paths.contains(&state_path));
+    assert!(sandbox.hidden_paths.contains(&data));
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--tmpfs", state.as_str()]),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn hidden_paths_bwrap_keep_account_mount_but_mask_its_siblings() {
+    let (_temp, home, mut sandbox) = hidden_paths_fixture_with_thegn_state(Backend::Bwrap);
+    let state = home.join(".local/state/thegn");
+    let account = state.join("accounts/claude/work");
+    let account_s = account.display().to_string();
+    sandbox.mounts.push(Mount {
+        host: account_s.clone(),
+        dest: account_s,
+        ro: false,
+        cache: false,
+    });
+    let argv = backend_enter_argv_with_env(&sandbox, "true", SandboxArgvEnv::default()).unwrap();
+    let state_s = state.display().to_string();
+    let accounts = state.join("accounts").display().to_string();
+    let other = state.join("accounts/claude/other").display().to_string();
+    let db = state.join("thegn.db").display().to_string();
+    for path in [&state_s, &accounts] {
+        assert!(
+            !argv
+                .windows(2)
+                .any(|pair| pair == ["--tmpfs", path.as_str()]),
+            "unexpected ancestor mask for {path}: {argv:?}"
+        );
+    }
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["--tmpfs", other.as_str()]),
+        "account sibling was not masked: {argv:?}"
+    );
+    assert!(
+        argv.windows(3)
+            .any(|triple| triple == ["--ro-bind", "/dev/null", db.as_str()]),
+        "database file was not masked: {argv:?}"
+    );
 }
 
 #[test]
@@ -9599,6 +9797,19 @@ fn hidden_paths_systemd_are_inaccessible_unless_they_hold_the_worktree() {
     );
     assert!(
         !argv.iter().any(|arg| arg == "InaccessiblePaths=-/wt"),
+        "{argv:?}"
+    );
+}
+
+#[test]
+fn hidden_paths_systemd_thegn_state_inaccessible() {
+    let (_temp, home, mut sandbox) = hidden_paths_fixture_with_thegn_state(Backend::Systemd);
+    sandbox.read_only_root = true;
+    let argv = backend_enter_argv_with_env(&sandbox, "true", SandboxArgvEnv::default()).unwrap();
+    let property = format!("InaccessiblePaths=-{}/.local/state/thegn", home.display());
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair == ["-p", property.as_str()]),
         "{argv:?}"
     );
 }
@@ -9784,7 +9995,7 @@ fn host_exec_fixture_mounts(fx: &GitFixture, profile: SandboxProfile) -> Vec<Mou
     std::fs::write(fx.wt.join(".envrc"), "").unwrap();
     std::fs::write(fx.wt.join(".mcp.json"), "{}").unwrap();
     let mut mounts = vec![path_mount(&fx.wt, false)];
-    mounts.extend(host_exec_mounts(&fx.wt, profile));
+    host_exec_mounts(&mut mounts, &fx.wt, profile);
     mounts
 }
 
@@ -9814,7 +10025,8 @@ fn open_profile_does_not_pin_host_exec_files() {
     let argv = argv_for(Backend::Bwrap, &fx, mounts);
     assert!(triple_at(&argv, "--ro-bind", &fx.wt.join(".envrc")).is_none());
     // Sealed is above standard: pinned too.
-    let sealed = host_exec_mounts(&fx.wt, SandboxProfile::Sealed);
+    let mut sealed = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut sealed, &fx.wt, SandboxProfile::Sealed);
     assert!(
         sealed.iter().any(|m| m.ro && m.dest.ends_with("/.envrc")),
         "{sealed:?}"
@@ -9835,6 +10047,83 @@ fn claude_dir_pinned_as_directory() {
 }
 
 #[test]
+fn missing_claude_dir_is_created_and_ro_pinned() {
+    // THE-4117: a sandbox must not be able to create `.claude/settings.json`
+    // hooks in a worktree that had none. The in-sandbox EROFS check needs a
+    // live bwrap, so the argv assertion is the test.
+    let fx = git_fixture();
+    let claude = fx.wt.join(".claude");
+    assert!(!claude.exists());
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
+    assert!(claude.is_dir());
+    assert_eq!(std::fs::read_dir(&claude).unwrap().count(), 0);
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    let wt = triple_at(&argv, "--bind", &fx.wt).expect("worktree");
+    let at = triple_at(&argv, "--ro-bind", &claude).expect(".claude ro-bind");
+    assert!(wt < at, "{argv:?}");
+}
+
+#[test]
+fn open_profile_creates_no_claude_placeholder() {
+    let fx = git_fixture();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Open);
+    assert!(!fx.wt.join(".claude").exists());
+    assert_eq!(mounts.len(), 1, "{mounts:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_envrc_warns_but_keeps_worktree_writable_on_standard() {
+    let fx = git_fixture();
+    std::os::unix::fs::symlink("target", fx.wt.join(".envrc")).unwrap();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
+    let wt = fx.wt.display().to_string();
+    assert!(mounts.iter().any(|m| m.dest == wt && !m.ro), "{mounts:?}");
+    assert!(
+        !mounts.iter().any(|m| m.dest.ends_with("/.envrc")),
+        "{mounts:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_claude_target_inside_worktree_is_ro_pinned_on_standard() {
+    let fx = git_fixture();
+    std::fs::create_dir_all(fx.wt.join("tools/claude")).unwrap();
+    std::os::unix::fs::symlink("tools/claude", fx.wt.join(".claude")).unwrap();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
+    let wt = fx.wt.display().to_string();
+    assert!(mounts.iter().any(|m| m.dest == wt && !m.ro), "{mounts:?}");
+    let target = std::fs::canonicalize(fx.wt.join("tools/claude")).unwrap();
+    let argv = argv_for(Backend::Bwrap, &fx, mounts);
+    let wt_at = triple_at(&argv, "--bind", &fx.wt).expect("worktree");
+    let at = triple_at(&argv, "--ro-bind", &target).expect("target ro-bind");
+    assert!(wt_at < at, "{argv:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_claude_makes_worktree_ro_on_sealed() {
+    let fx = git_fixture();
+    std::fs::create_dir(fx.wt.join("tools")).unwrap();
+    std::os::unix::fs::symlink("tools", fx.wt.join(".claude")).unwrap();
+    let mut mounts = vec![path_mount(&fx.wt, false)];
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Sealed);
+    let wt = fx.wt.display().to_string();
+    let worktree_mounts: Vec<_> = mounts.iter().filter(|m| m.dest == wt).collect();
+    assert_eq!(worktree_mounts.len(), 1, "{mounts:?}");
+    assert!(worktree_mounts[0].ro, "{mounts:?}");
+    assert!(
+        !mounts.iter().any(|m| m.dest.ends_with("/.claude")),
+        "{mounts:?}"
+    );
+}
+
+#[test]
 fn systemd_emits_readonlypaths_for_every_ro_pin() {
     use crate::config::SandboxGitMode;
     let fx = git_fixture();
@@ -9846,7 +10135,7 @@ fn systemd_emits_readonlypaths_for_every_ro_pin() {
         &fx.wt,
         &git_probe(&fx, "tg/lane", Some("main")),
     );
-    mounts.extend(host_exec_mounts(&fx.wt, SandboxProfile::Hardened));
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
     let mut s = spec(Backend::Systemd);
     s.worktree = fx.wt.clone();
     s.mounts = mounts;
@@ -9869,7 +10158,7 @@ fn oci_pins_are_ro_volumes() {
     pin_fixture_files(&fx);
     let mut mounts = legacy_git_mounts(&fx.wt, Some(&fx.common), Some(&fx.admin), true);
     std::fs::write(fx.wt.join(".envrc"), "").unwrap();
-    mounts.extend(host_exec_mounts(&fx.wt, SandboxProfile::Hardened));
+    host_exec_mounts(&mut mounts, &fx.wt, SandboxProfile::Hardened);
     let mut s = spec(Backend::Podman);
     s.worktree = fx.wt.clone();
     s.mounts = mounts;
@@ -10205,7 +10494,7 @@ fn remote_fence_probe_timeout_disables_every_writable_mount() {
         },
     );
     assert!(matches!(&outcome, super::proc::ProcOutcome::Timeout(_)));
-    assert!(outcome.into_stdout().is_none());
+    assert!(outcome.into_stdout().is_err());
 
     let should_drop_fence = protect_remote_fence_failure(&mut mounts, common, Some(&admin), None);
 

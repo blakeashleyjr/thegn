@@ -674,6 +674,7 @@ pub const CATALOG: &[Slot] = &[
         "expected_provider",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot("wt claim", "paths", SourceKind::Structural),
     slot("wt clean", "worktree", SourceKind::Worktree),
     slot("wt diff", "worktree", SourceKind::Worktree),
     slot("wt disk", "worktree", SourceKind::Worktree),
@@ -1044,6 +1045,7 @@ pub const CATALOG: &[Slot] = &[
     slot("mcp install", "name", SourceKind::McpServer),
     // `thegn lead login --mcp <server>`: a `[mcp_servers.<name>]` entry.
     slot("lead login", "mcp", SourceKind::McpServer),
+    slot("lead log", "limit", SourceKind::Structural),
     // --- inbox (`[[inbox.accounts]] name`, b163) ----------------------------
     slot("inbox list", "account", SourceKind::InboxAccount),
     slot("inbox test", "account", SourceKind::InboxAccount),
@@ -1062,8 +1064,16 @@ pub const CATALOG: &[Slot] = &[
     slot("config set", "key", SourceKind::ConfigKey),
     // --- capability --------------------------------------------------------
     slot("api call", "cap", SourceKind::Capability),
-    slot("creds show", "name", SourceKind::Reserved(Reserved::Freeform)),
-    slot("creds audit", "since", SourceKind::Reserved(Reserved::Freeform)),
+    slot(
+        "creds show",
+        "name",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "creds audit",
+        "since",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     // --- embedded skill ---------------------------------------------------
     slot("skills show", "name", SourceKind::Skill),
     // Keep aligned with `thegn_svc::voice_models::MODELS`; core cannot depend
@@ -1095,6 +1105,28 @@ pub const CATALOG: &[Slot] = &[
     // like `views tail --topic` there is no shell-side source for them yet.
     slot("pair new", "allow_topics", SourceKind::Structural),
     slot("pair new", "preset", SourceKind::Structural),
+    slot("pair phone", "worktree", SourceKind::Worktree),
+    slot("pair phone", "workspace", SourceKind::Repo),
+    slot(
+        "pair phone",
+        "label",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "pair phone",
+        "ttl_mins",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "pair phone",
+        "host",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "pair phone",
+        "port",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),

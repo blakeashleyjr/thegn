@@ -689,6 +689,17 @@ fn the_leader_key_leaves_and_every_other_key_reaches_the_tui_under_its_modes() {
     assert!(!a.panes.contains_key(&pane));
 }
 
+#[test]
+fn the_touch_control_latch_reaches_the_tui_as_its_ctrl_chord() {
+    let (mut a, _pane, _term) = in_tui("tui-1");
+    a.update(UiEvent::TouchDevice(true));
+    for ev in [typed('k'), UiEvent::Ime("k".into())] {
+        a.touch_control = true;
+        assert_eq!(input_bytes(&a.update(ev)), b"\x1b[27;5;107~");
+        assert!(!a.touch_control);
+    }
+}
+
 /// The TUI's chords at `modifyOtherKeys` level 2 (what the TUI turns on):
 /// what the client sends for each. Rows are `(key, mods, expected bytes)`.
 #[test]

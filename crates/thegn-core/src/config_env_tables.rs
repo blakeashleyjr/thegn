@@ -442,6 +442,14 @@ pub struct EnvProviderConfig {
     /// no ceiling.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub max_lifetime_secs: u64,
+    /// Sprites and Vercel job runners: this env's override of `[jobs]
+    /// attempt_deadline_secs` (floor 60). `0` ⇒ inherit.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub job_attempt_deadline_secs: u64,
+    /// Sprites and Vercel job runners: this env's override of `[jobs]
+    /// transfer_budget_secs` (floor 30). `0` ⇒ inherit.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub job_transfer_budget_secs: u64,
     /// Hibernation (snapshot-then-destroy on idle) for this env's claimed
     /// sandboxes: `auto` (default — on for commodity VPS, off for
     /// scale-to-zero providers), `on`, or `off`. See `[lifecycle]`
@@ -455,9 +463,17 @@ pub struct EnvProviderConfig {
     pub team_id: String,
     /// Vercel only: the project id (`prj_…`). Not secrets.
     pub project_id: String,
+    /// Fly only: the organization slug apps are created in. Empty ⇒ `personal`.
+    pub org: String,
+    /// Fly only: the GraphQL endpoint used for IP allocation. Empty ⇒
+    /// `https://api.fly.io/graphql`. Receives the Fly API token, so it must use
+    /// https (plain http only for a loopback host).
+    pub graphql_url: String,
     /// Vercel and Sprites: which model credential reaches the sandbox; default
     /// none. `upload` copies the claude/codex login into the sandbox's tmpfs;
-    /// `proxy`/`inject` are refused. Only the user's own config table may set it.
+    /// `proxy`/`inject` are refused. Other providers accept only `none`, which
+    /// withholds model API keys and agent logins when set explicitly. Only the
+    /// user's own config table may set it.
     #[serde(default)]
     pub model_credentials: ModelCredentials,
     /// Whether the user supplied `model_credentials`; an omitted Sprites setting
@@ -552,10 +568,14 @@ impl EnvProviderConfig {
             && self.max_instances == 0
             && self.max_active == 0
             && self.max_lifetime_secs == 0
+            && self.job_attempt_deadline_secs == 0
+            && self.job_transfer_budget_secs == 0
             && self.hibernate == HibernateMode::Auto
             && self.hibernate_idle_secs == 0
             && self.team_id.is_empty()
             && self.project_id.is_empty()
+            && self.org.is_empty()
+            && self.graphql_url.is_empty()
             && self.model_credentials == ModelCredentials::None
             && !self.model_credentials_explicit
             && self.interactive_host_suffixes.is_empty()
@@ -1123,6 +1143,46 @@ pub struct LifecycleConfig {
     pub hibernate_after_secs: u64,
     /// `[lifecycle.snapshot]` — where hibernation snapshots live.
     pub snapshot: SnapshotStoreConfig,
+    /// Seconds between provider reaper passes (worker, VPS, Vercel, Sprites,
+    /// Fly) and the daemon maintenance tick. Values under 60 are raised to 60.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub reaper_interval_secs: u64,
+    /// Seconds a `creating` record may stay unfinished before the reapers judge
+    /// the create crashed and reap it (one key for every provider). Values
+    /// under 600 are raised to 600.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub stale_create_secs: u64,
+    /// Seconds to wait before retrying a failed hibernate for the same
+    /// worktree. Values under 60 are raised to 60.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub hibernate_retry_secs: u64,
+}
+
+// floor: a faster reaper tick hammers provider list APIs and the cross-process lease
+pub const REAPER_INTERVAL_FLOOR_SECS: u64 = 60;
+// floor: below this a VPS create still in flight is judged crashed and its record or machine reaped
+pub const STALE_CREATE_FLOOR_SECS: u64 = 600;
+// floor: retrying a failed hibernate faster than this re-runs a 10-minute capture back to back
+pub const HIBERNATE_RETRY_FLOOR_SECS: u64 = 60;
+
+impl LifecycleConfig {
+    /// Reaper tick interval with the floor applied. Callers use this, never the raw field.
+    #[must_use]
+    pub fn reaper_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.reaper_interval_secs.max(REAPER_INTERVAL_FLOOR_SECS))
+    }
+
+    /// Stale-create threshold in seconds with the floor applied.
+    #[must_use]
+    pub fn stale_create_secs(&self) -> u64 {
+        self.stale_create_secs.max(STALE_CREATE_FLOOR_SECS)
+    }
+
+    /// Failed-hibernate retry delay with the floor applied.
+    #[must_use]
+    pub fn hibernate_retry(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.hibernate_retry_secs.max(HIBERNATE_RETRY_FLOOR_SECS))
+    }
 }
 
 impl Default for LifecycleConfig {
@@ -1140,6 +1200,9 @@ impl Default for LifecycleConfig {
             pool: PoolConfig::default(),
             hibernate_after_secs: 3600,
             snapshot: SnapshotStoreConfig::default(),
+            reaper_interval_secs: 300,
+            stale_create_secs: 3600,
+            hibernate_retry_secs: 1800,
         }
     }
 }
@@ -1531,6 +1594,21 @@ mod tests {
     }
 
     #[test]
+    fn fly_fields_participate_in_is_default() {
+        let e = EnvProviderConfig {
+            org: "acme".into(),
+            ..Default::default()
+        };
+        assert!(!e.is_default(), "org must not be default");
+
+        let e = EnvProviderConfig {
+            graphql_url: "https://gql.example.test/graphql".into(),
+            ..Default::default()
+        };
+        assert!(!e.is_default(), "graphql_url must not be default");
+    }
+
+    #[test]
     fn machine0_classification_and_provision_flake() {
         // machine0 is scale-to-zero (vm_suspend) but is NOT a commodity VPS kind
         // (no ssh-key/ledger/reaper path) and NOT WSS-native (pane rides ssh).
@@ -1571,7 +1649,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            uppercase.control_command_template().get(1).map(String::as_str),
+            uppercase
+                .control_command_template()
+                .get(1)
+                .map(String::as_str),
             Some("machine0-ssh")
         );
         // The NixOS provision_flake + a non-mosh transport participate in is_default().
@@ -1715,6 +1796,20 @@ mod tests {
         let l = LifecycleConfig::default();
         assert_eq!(l.hibernate_after_secs, 3600);
         assert_eq!(l.snapshot.backend, SnapshotBackend::Local);
+    }
+
+    #[test]
+    fn lifecycle_maintenance_keys_default_and_floor() {
+        let mut l = LifecycleConfig::default();
+        assert_eq!(l.reaper_interval().as_secs(), 300);
+        assert_eq!(l.stale_create_secs(), 3600);
+        assert_eq!(l.hibernate_retry().as_secs(), 1800);
+        l.reaper_interval_secs = 10;
+        l.stale_create_secs = 5;
+        l.hibernate_retry_secs = 1;
+        assert_eq!(l.reaper_interval().as_secs(), 60);
+        assert_eq!(l.stale_create_secs(), 600);
+        assert_eq!(l.hibernate_retry().as_secs(), 60);
     }
 
     #[test]

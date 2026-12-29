@@ -18,7 +18,8 @@ the queue holds the branch; `thegn land --trust-gate` can skip the run only when
 a trusted attestation matches both the branch commit and current target tip.
 Set `gate_command` to run a check on each folded tip before it lands. For this
 repository, use `gate_command = "just release-gate"` to build and check a fresh
-release candidate from the folded checkout.
+release candidate from the folded checkout. It also typechecks the macOS and
+Windows code, and fails if it cannot check one of them.
 
 ## Queueing
 
@@ -91,7 +92,7 @@ supported runner.
   its branch or worktree identity changed since it was queued. A landed row
   whose cleanup was refused carries `cleanup_class`, the same stable class id
   as `merge sweep --json` `kept[].class`, and `null` otherwise. Re-enqueue with
-  `thegn merge add` to adopt the new identity. `merge.list` (HTTP, gRPC and
+  `thegn merge add` to adopt the new identity. `merge.list` (HTTP and
   MCP) also reports `cleanup_retry` (attempts, next retry time, refusal class)
   and `cleanup_hold` for landed rows whose cleanup was refused or held.
 - The Merge queue panel shows the same claim: a held row is marked `claimed`,
@@ -186,6 +187,9 @@ verifies the new commits. Otherwise they refuse with the reason; use
 - `thegn land` and `thegn integrate` can finish a land while an active drain
   claims the row, but they do not record the landed row and report that it was
   not recorded.
+- `thegn land` also lands a linked worktree that thegn does not track (a plain
+  `git worktree add` checkout). It prints that the worktree is not registered
+  and records no landed row; a path matching several registry rows is refused.
 - Deleting a worktree keeps its queue row while an active drain has claimed it.
 - Closing a tab or removing a workspace registration (including keep-files
   removal) removes unclaimed queue rows and their events. A row held by an

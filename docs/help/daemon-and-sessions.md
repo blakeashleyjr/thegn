@@ -129,7 +129,7 @@ confirms; run status again. A finish taking over 2 seconds reports truncated
 with `recording finalization timed out; writer may still be flushing`. If the
 writer completes late while the session lives, status is updated with the real
 result. With neither flag the command reports status. The control verb is
-`sessions.record` (HTTP/gRPC/CLI only — never MCP or plugins, so an agent
+`sessions.record` (HTTP/CLI only — never MCP or plugins, so an agent
 can't silently bug another session), and it needs a **write**-scoped token.
 
 Recordings are terminal output and can contain whatever secrets a tool printed,
@@ -384,6 +384,12 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   `dispatch list` and the sidebar see the run. It is optional: ad-hoc runs
   have no issue, and an issue that already has an active dispatch row is
   refused before the session is opened.
+- When `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` point at another host's
+  daemon (including through a local tunnel), `--track`, `--env` and `--pull` are
+  refused: they act on this host's thegn state, which that daemon does not use.
+  Run the command on the daemon's host instead. A run without them still opens
+  there, but this host does not provision the sandbox or stop its machine.
+  `session open --track` is refused the same way.
 - Without `--wait`, the command prints the session id (and
   `dispatch <row> tracked`) and returns. `--json` includes `session`, `row`,
   `dispatch_run` and `env`; `dispatch_run` identifies the issue, session, row
@@ -421,7 +427,11 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
 ### Reading a run you did not wait for
 
 Without `--wait`, `agent run` returns the session id and (with `--track`) the
-dispatch row. Two commands finish the job later:
+dispatch row. After the agent exits, the daemon's periodic reap (every five
+minutes) closes that row `done` on exit 0. Any other exit, or one whose code was
+lost to a daemon restart, parks it in `waiting_human` for you to decide;
+`thegn dispatch reap --apply` closes an exit-0 row without the wait. Two
+commands finish the job later:
 
 - `thegn dispatch wait --row <row>` **blocks** until the run exits.
 - `thegn agent result --row <row>` (or `--session <id>`) **reports now**: it
@@ -454,7 +464,7 @@ thegn events tail --session "$SESSION" --signal-lag --json
 vocabulary: `activity`, `lease`, `pairing`, `sessions`, and `exit`.
 Pane `snapshot` and `delta` frames belong only to an authenticated session
 attach and are rejected as observer filters. `hello` is the mandatory first
-frame on WebSocket, SSE, gRPC, and CLI subscriptions rather than a filter;
+frame on WebSocket, SSE, and CLI subscriptions rather than a filter;
 `lagged` is controlled by `--signal-lag`. That flag makes
 dropped frames visible as a `lagged` frame with a count; without it, legacy
 consumers retain silent skip behavior. JSON output is NDJSON, one canonical
@@ -501,7 +511,7 @@ on a private interface.
 an ordinary token) and its state; `--json` also reports the device policy and
 the peer a device token is bound to. `thegn pair revoke
 <id>` revokes one, closes WebSocket event and attach streams with a policy
-close within five seconds, terminates SSE and gRPC event/attach streams, and
+close within five seconds, terminates SSE event streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
 What a paired phone can and cannot do is in [[device-pairing-security]].
@@ -543,7 +553,7 @@ and sanitises for the session's current mode; see the control API spec.
 > CLI flag) is deliberately supplied.
 
 TLS termination owns the public certificate and must proxy HTTP, WebSocket,
-SSE, and gRPC to the same loopback backend. Tunnel mode advertises the endpoint
+and SSE to the same loopback backend. Tunnel mode advertises the endpoint
 the client sees at its end of the encrypted tunnel. `thegn doctor` reports the
 resolved state and advertised schemes. Encryption never replaces scoped bearer
 authorization.
@@ -597,6 +607,12 @@ reap** — a detached session lives until you close its pane, kill it, or
 the machine restarts. That is what makes "come back tomorrow" work. A
 non-zero value reaps on expiry instead for a local pane daemon. `thegn serve`
 always keeps detached sessions indefinitely, regardless of this setting.
+
+**After a reboot** the PTYs are gone, so thegn reopens each worktree's
+remembered agent in a new pane. If that `[[agents]]` entry has `resume = true`
+(the built-in `claude` entry does), the agent resumes its newest session for
+that worktree rather than starting cold. See `resume` under Agents in
+configuration.
 
 `[daemon] stream_gap_window_secs` (default 600) ends a pane after sustained
 attach-stream sequence gaps that keep forcing reconnects and fresh snapshots.

@@ -118,7 +118,7 @@ ship only `thegn` (build `tgproxy` from source; see
 `docs/help/ai-usage.md`).
 The host supervises it off the UI loop (`model_proxy_daemon.rs`, `core::backoff`
 restarts) and projects control through four CLI-only capability rows (local
-`thegn proxy …`; no control-API, gRPC, MCP or plugin door)
+`thegn proxy …`; no control-API, MCP or plugin door)
 (`model_proxy.status/stats/start/stop`). The pure routing logic lives in
 `thegn_core::proxy` (95%-gated); the resurrection boundary is firm —
 ACP/bouncer/tool-interception, token compression, remote-sandbox tunnels, and
@@ -245,13 +245,15 @@ shape, reserved reporting, account-factory coverage, determinism),
 
 ## 6. External doors: one capability catalog
 
-The control API (HTTP/WS/SSE + gRPC), the `thegn` CLI control verbs, the MCP
+The control API (HTTP/WS/SSE), the `thegn` CLI control verbs, the MCP
 server and plugin `host.call`s are projections of
 `thegn_core::capability::CATALOG` — one row per control `Verb`, each with a
 stable id, the scope `required_scope(verb)` demands, and the surfaces it is
 exposed on. HTTP routes are _built_ from `thegn-svc/src/control/routes.rs`,
-and its `API_CALLS` table (`cap`, method, path — pinned against `ROUTES`)
-is the generic-client spine: `thegn api list|schema|call` performs any
+and the shared route table (`thegn_proto::for_each_control_route!`), whose
+`API_CALLS` projection (`cap`, method, path — pinned against `ROUTES`)
+is the generic-client spine and whose rows also generate `ROUTE_TYPES` and
+`thegn_client::api`'s typed builders: `thegn api list|schema|call` performs any
 routed capability with **no per-verb client code**, `cli_control_caps()`
 derives the CLI surface from it, and the control wire types are pinned by
 `docs/api/control-v1.json`. `thegn mcp serve --scopes` adds state tools
@@ -262,7 +264,7 @@ shrinks — pinned shrink-only by `test/surface-gaps-ratchet.txt`
 grows a line, and the terminal state (empty table) is pinned empty. A surface a
 capability is _deliberately never_ exposed on (pairing management + shutdown are
 HTTP + CLI only) is expressed by narrowing the row's surface set, never by an
-excuse. Each surface's implemented set is one table (`API_CALLS`, `GRPC_CAPS`,
+excuse. Each surface's implemented set is one table (`API_CALLS`,
 `cli_control_caps()`, `MCP_STATE_CAPS`, `plugin_host_call_caps()` — derived from
 the catalog) that `coverage_problems` arbitrates; `thegn api coverage` prints
 the per-surface ledger (implemented / **stub** / excused / declared — a
@@ -311,7 +313,7 @@ loop. Receipts separate leader reaping and pipe settlement from the currently
 unproven guarantee of complete descendant containment (THE-154 remains open).
 
 **Gate:** catalog tests (`every_verb_has_exactly_one_row`, admin never on
-MCP/plugin), per-surface `coverage_problems` tests (HTTP, gRPC, CLI, MCP,
+MCP/plugin), per-surface `coverage_problems` tests (HTTP, CLI, MCP,
 plugin), `api_calls_mirror_routes`, `tests/plugin_api_wire.rs` +
 `tests/control_schema.rs` snapshots, the `examples/plugins/hello.sh` golden
 test, and `thegn plugin check` / `thegn plugin list` in `test/smoke.sh`.
@@ -417,7 +419,7 @@ zone reads: `openspec/changes/add-native-client/api-bypass-inventory.md`.
 | `shared-frontend-io`                                             | Shared crates stay free of tokio, rusqlite, `std::process` and `std::fs`, except the native client module, Unix socket permission checks and test fixtures/snapshots.                                                                                  |
 | `gui-direct-io`                                                  | GUI source outside `shell/`, `web.rs` and `live/` does no filesystem, process, socket, HTTP-client or browser fetch/WebSocket I/O.                                                                                                                     |
 | `gui-purity`                                                     | App, view, surfaces and UI code do not read clocks, environment or randomness directly.                                                                                                                                                                |
-| `gui-route-literal`                                              | `/v1/` URL literals stay inside `gui/thegn-gui/src/net/`; UI actions use typed client commands and catalog routes.                                                                                                                                     |
+| `gui-route-literal`                                              | `/v1/` URL literals live in `thegn_client::api`; GUI drivers build typed requests there. Production `net/` is scanned; only test files and the conformance fake daemon are not.                                                                        |
 | `frontend-db`                                                    | Host frontend code outside daemon/database/CLI maintenance boundaries does not open the state database. This typed gate supersedes the DB matches in `api-bypass`.                                                                                     |
 | `frontend-git`                                                   | Host frontend code routes git and provider work through control verbs. This typed gate supersedes git/provider matches in `api-bypass`.                                                                                                                |
 | `daemon-import`                                                  | Existing gate: no frontend `crate::daemon::` or `super::daemon::` imports outside the service and ControlHandle. It already covers the requested import pattern.                                                                                       |
@@ -428,7 +430,7 @@ The shell ratchets are seeded with today's baseline (RG5, on the gate box):
 state database and runs git itself: the migration debt, mostly top-level
 `crates/thegn-host/src` files and `cmd/`), `gui-purity` 23, `cli-direct-connect`
 8, `gui-direct-io` 3, `shared-frontend-io` 3, `daemon-view-timer` 2,
-`gui-route-literal` 1. Test files are excluded by path where the scan is
+`gui-route-literal` 0. Test files are excluded by path where the scan is
 file-level. A baseline is file-granular: a pinned file can gain more violations
 unnoticed, so burn the list down rather than treating a pinned file as clean.
 Do not run `just ratchet-update` blind: it rewrites every baseline and drops the
@@ -464,8 +466,9 @@ the reference documents the example's values rather than promising code-default
 parity. Trusted configuration is TOML-only: built-in defaults →
 `$XDG_CONFIG_HOME/thegn/config.toml` (or `--config`, which changes the path but
 not the parser) → the active external profile's
-`profiles/<name>/config.toml` → `THEGN_<SECTION>_<KEY>` value overlays →
-`--set` values/fragments.
+`profiles/<name>/config.toml` → frozen `THEGN_<SECTION>_<KEY>` value overlays →
+the generic `THEGN__SECTION__KEY` layer (`env_contract.rs`) → `--set`
+values/fragments.
 
 A repo-local overlay is the deliberate untrusted exception and may be
 `.thegn.toml`, `.thegn.yaml`, `.thegn.yml`, or `.thegn.json`, in that precedence
@@ -528,8 +531,9 @@ Windows paths are compiled-only from Linux CI.
 
 **Gate:** `tests/config_example.rs` (every key documented; example parses and
 validates clean, and the generated reference retains the documented key set),
-`tests/env_overlay_coverage.rs` (every shallow key has an env knob or is
-pinned in `test/env-overlay-ratchet.txt`; every knob is exercised),
+`tests/env_overlay_coverage.rs` (every key is settable through the generic env
+layer or on its deny list; the hand-written overlay is frozen and exercised),
+`tests/env_contract_coverage.rs` (every `THEGN_*` name is registered),
 `tests/hm_module_drift.rs` (the home-manager module renders only real keys and
 offers only accepted enum values), the `config_enum` pinned count, and the
 format-specific repo-overlay unit tests. No JSON/YAML reader is added to the

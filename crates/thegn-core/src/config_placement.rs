@@ -810,9 +810,8 @@ mod tests {
         assert!(errors[0].contains("finite non-negative"), "{errors:?}");
         assert!(errors[0].contains("(line 2,"), "{errors:?}");
 
-        let errors = crate::config_validate::validate_str(
-            "[placement.price]\n\"hetzner:cx32\" = -0.5\n",
-        );
+        let errors =
+            crate::config_validate::validate_str("[placement.price]\n\"hetzner:cx32\" = -0.5\n");
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
             errors[0].starts_with("placement.price.\"hetzner:cx32\": "),
@@ -1270,8 +1269,14 @@ mod tests {
                     && d.message.contains(location)
             })
         };
-        assert!(located("placement.max_monthly_spend: must", "(line 2"), "{diags:?}");
-        assert!(located("placement.price.hetzner: must", "(line 4"), "{diags:?}");
+        assert!(
+            located("placement.max_monthly_spend: must", "(line 2"),
+            "{diags:?}"
+        );
+        assert!(
+            located("placement.price.hetzner: must", "(line 4"),
+            "{diags:?}"
+        );
         assert!(
             located("placement.price.\"hetzner:cx32\": must", "(line 5"),
             "{diags:?}"
@@ -1321,8 +1326,7 @@ mod tests {
         assert_eq!(warnings.len(), 4, "{warnings:?}");
         assert!(warnings[0].contains("managed[0].provider") && warnings[0].contains("\"fly\""));
         assert!(
-            warnings[1].contains("managed[1].size")
-                && warnings[1].contains("never create a host"),
+            warnings[1].contains("managed[1].size") && warnings[1].contains("never create a host"),
             "{warnings:?}"
         );
         assert!(warnings[2].contains("managed[2]") && warnings[2].contains("cpu + memory"));

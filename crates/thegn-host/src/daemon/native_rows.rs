@@ -496,9 +496,9 @@ fn bindings_reply(
             names: cfg.identities.keys().cloned().collect(),
         },
         verification: None,
-        connections: super::native_connections::rows(
-            &super::native_connections::entries(cfg, db, worktree, &repo_root)?,
-        ),
+        connections: super::native_connections::rows(&super::native_connections::entries(
+            cfg, db, worktree, &repo_root,
+        )?),
     })
 }
 
@@ -1430,7 +1430,7 @@ pub(super) fn diff_blocking(query: GitDiffQuery) -> ControlResult<GitDiffReply> 
             tree_state,
             raw
         )
-        .as_bytes()
+        .as_bytes(),
     ));
     let diff = parse_unified_diff(&raw);
     let mut reply = GitDiffReply {
@@ -1853,14 +1853,14 @@ mod tests {
 
     /// A committed repository with one registered feature worktree.
     struct Rig {
-        _state: crate::testenv::IsolatedState,
+        _state: crate::daemon::support::IsolatedState,
         _dir: tempfile::TempDir,
         repo: PathBuf,
         svc: DaemonService,
     }
 
     async fn rig() -> Rig {
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().canonicalize().unwrap().join("app");
         std::fs::create_dir_all(&repo).unwrap();
@@ -2378,6 +2378,57 @@ mod tests {
             .notify_mark_all_read(NotifyMarkAllReadReq::default())
             .await
             .unwrap();
+    }
+
+    /// THE-4040: neither form of `notify.mark_all_read` retires a pending
+    /// approval request, so `approvals.list` still reports it.
+    #[tokio::test]
+    async fn notify_mark_all_read_leaves_a_pending_approval_listed() {
+        use thegn_core::store::NotificationStore;
+        let r = rig().await;
+        let root = r.root();
+        let source =
+            thegn_core::approval_request::source_ref("linear:THE-1", "land", &"a".repeat(40));
+        let seed_root = root.clone();
+        r.svc
+            .with_db(move |db| {
+                db.put_notification("agent_attention", &source, "approve?", &seed_root)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let pending = |svc: &DaemonService| {
+            let db = svc.db.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let db = db.lock().unwrap();
+                    crate::daemon::lead_caps::approvals::pending_with_ttl(
+                        &db,
+                        thegn_core::util::now_ms(),
+                        0,
+                        50,
+                        None,
+                    )
+                    .unwrap()
+                    .len()
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(pending(&r.svc).await, 1);
+        r.svc
+            .notify_mark_all_read(NotifyMarkAllReadReq {
+                worktree: Some(root),
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending(&r.svc).await, 1, "scoped clear");
+        r.svc
+            .notify_mark_all_read(NotifyMarkAllReadReq::default())
+            .await
+            .unwrap();
+        assert_eq!(pending(&r.svc).await, 1, "unscoped clear");
     }
 
     #[tokio::test]

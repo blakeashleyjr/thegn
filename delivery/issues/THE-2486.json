@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2486",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "pair-directly-over-iroh"
+  ]
+}

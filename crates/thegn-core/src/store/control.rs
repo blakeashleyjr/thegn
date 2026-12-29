@@ -33,6 +33,18 @@ pub struct DaemonRow {
     pub heartbeat_at: i64,
 }
 
+impl DaemonRow {
+    /// Whether the process behind **another** daemon's row (its `pid`) is
+    /// still running, as seen by the process `own_pid`. A reused pid is not
+    /// proof of life: after a hard stop a restarted container can hand the new
+    /// daemon its predecessor's pid, and the new daemon owns the control
+    /// socket, so a different daemon registered under `own_pid` is gone
+    /// (THE-4631). Do not ask this about the caller's own row.
+    pub fn other_process_alive(pid: i64, own_pid: u32, pid_alive: impl Fn(i64) -> bool) -> bool {
+        pid != i64::from(own_pid) && pid_alive(pid)
+    }
+}
+
 /// A session lease: `kind = "attached"` while a client holds the session
 /// (`expires_at` is `NULL` — it lives until detach), `kind = "relay"` for the
 /// grace period keeping a detached session's PTY warm (`expires_at` set).
@@ -141,6 +153,12 @@ pub struct RouteCredentialRotation {
 /// pairing and deleted with it), so the one `Arc<Mutex<dyn ControlStore>>` the
 /// HTTP layer holds is all R1b needs.
 pub trait ControlStore: super::IdempotencyStore {
+    /// `(worktree, repo_root)` for registered worktrees with a non-empty root.
+    /// Device workspace fences resolve against this registry.
+    fn worktree_repo_roots(&self) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     // --- daemon registry ---
     /// Register (or replace, keyed by `daemon_id`) a running daemon.
     fn put_daemon(&self, row: &DaemonRow) -> Result<()>;
@@ -233,4 +251,7 @@ pub trait ControlStore: super::IdempotencyStore {
     /// `bound_peer` is still NULL. Returns `Ok(false)` for a missing, revoked,
     /// non-token or already-bound row; it never overwrites a bound peer.
     fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool>;
+    /// Whether a live token row (approved, unrevoked, unexpired at `now_ms`) is bound to
+    /// iroh endpoint `peer` (THE-4101).
+    fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> Result<bool>;
 }

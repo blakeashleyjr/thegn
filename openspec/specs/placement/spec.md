@@ -40,6 +40,11 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+Successful lifecycle exits remain successful when diagnostic stderr exceeds
+its capture cap, because stderr is diagnostic and does not change the completed
+side effect. Actual supervision and pipe-read failures SHALL remain distinct
+from diagnostic truncation.
+
 ### Requirement: Kubernetes pod targets are safe resource operands
 
 A `k8s` placement SHALL accept the configured pod target as a bare pod name or
@@ -916,6 +921,7 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
   naming `placement.max_monthly_spend` or the quoted
   `placement.price."<key>"` path, while a finite positive or explicit zero
   value is accepted
+
 #### Scenario: Relative placement target resolves to its Git worktree root
 
 - **WHEN** `placement plan` or `placement explain` receives an explicit relative
@@ -1087,6 +1093,9 @@ untracked Git repositories while preserving timestamps for unchanged tracked
 files. Thegn SHALL release an admitted queue slot only after the recipe exits or
 the remote process group is confirmed stopped. SSH recipes inherit the builder's
 login environment and home, and SSH jobs do not reattach after thegn restarts.
+When the builder's `ps` reports session IDs, stop confirmation SHALL match both
+the process group and session; when session IDs are unavailable, it SHALL match
+the process group alone.
 
 #### Scenario: A named SSH host conflicts with inline settings
 

@@ -106,27 +106,27 @@ ready to land.
 
 ## A day with thegn
 
-| Task | Plain Git and terminal tools | In thegn |
-| --- | --- | --- |
-| Create a branch workspace and start a program | `git worktree add -b feature ../feature`; start a shell or agent in a terminal | `Alt-w`, then choose a shell, configured agent, or tool |
-| See your open worktrees | Track terminal windows and directories yourself | Projects and worktrees appear in the sidebar; `Alt-1..9` jumps to a worktree |
-| Read the branch diff and PR state | `git diff`; open your forge separately | `Alt-.` opens the diff and PR panel |
-| Keep a process running while detached | In tmux, press `Ctrl-b d` | Open the command palette and choose `detach`; the pane daemon keeps processes available to reattach |
-| Isolate an interactive pane | Start it with `bwrap ...` or `podman run ...` | Set `[sandbox] profile = "standard"` for the default accident guard |
-| Land a finished branch | Run `git merge --no-ff feature` and your configured gate | Configure a `gate_command`, then run `thegn merge add` and `thegn merge drain` ([gate requirements](docs/help/merge-queue.md#the-gate)) |
+| Task                                          | Plain Git and terminal tools                                                   | In thegn                                                                                                                                |
+| --------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Create a branch workspace and start a program | `git worktree add -b feature ../feature`; start a shell or agent in a terminal | `Alt-w`, then choose a shell, configured agent, or tool                                                                                 |
+| See your open worktrees                       | Track terminal windows and directories yourself                                | Projects and worktrees appear in the sidebar; `Alt-1..9` jumps to a worktree                                                            |
+| Read the branch diff and PR state             | `git diff`; open your forge separately                                         | `Alt-.` opens the diff and PR panel                                                                                                     |
+| Keep a process running while detached         | In tmux, press `Ctrl-b d`                                                      | Open the command palette and choose `detach`; the pane daemon keeps processes available to reattach                                     |
+| Isolate an interactive pane                   | Start it with `bwrap ...` or `podman run ...`                                  | Set `[sandbox] profile = "standard"` for the default accident guard                                                                     |
+| Land a finished branch                        | Run `git merge --no-ff feature` and your configured gate                       | Configure a `gate_command`, then run `thegn merge add` and `thegn merge drain` ([gate requirements](docs/help/merge-queue.md#the-gate)) |
 
 The demo uses `Alt-p` for a smart split, `Alt-n` to split down, and `Alt-x` to close the focused
 pane or tab. `Alt-X` removes the worktree while keeping its branch.
 
 ## Features
 
-| | |
-| --- | --- |
-| **Worktrees and panes** — a project sidebar, worktree tabs, and split terminals in one session. | ![Parallel worktrees](docs/assets/demo/02-worktrees.png) |
-| **Review in context** — the focused branch's diff, pull request, and CI state. | ![Diff and pull request review](docs/assets/demo/04-review.png) |
-| **Sandboxed panes** — interactive processes run under a selected sandbox profile. | ![Sandbox admission and policy](docs/assets/demo/07-sandbox.png) |
-| **Local merge queue** — fold branches one at a time and advance the target only after the configured gate passes. | ![Merge queue](docs/assets/demo/05-merge-queue.png) |
-| **Search terminal output** — search across panes in the active worktree and jump to a match. | ![Cross-pane search](docs/assets/demo/08-search.png) |
+|                                                                                                                   |                                                                  |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Worktrees and panes** — a project sidebar, worktree tabs, and split terminals in one session.                   | ![Parallel worktrees](docs/assets/demo/02-worktrees.png)         |
+| **Review in context** — the focused branch's diff, pull request, and CI state.                                    | ![Diff and pull request review](docs/assets/demo/04-review.png)  |
+| **Sandboxed panes** — interactive processes run under a selected sandbox profile.                                 | ![Sandbox admission and policy](docs/assets/demo/07-sandbox.png) |
+| **Local merge queue** — fold branches one at a time and advance the target only after the configured gate passes. | ![Merge queue](docs/assets/demo/05-merge-queue.png)              |
+| **Search terminal output** — search across panes in the active worktree and jump to a match.                      | ![Cross-pane search](docs/assets/demo/08-search.png)             |
 
 ## Sandbox: what it does and does not stop
 
@@ -414,7 +414,8 @@ VS Code may fit better.
 ## Privacy and network use
 
 The source has no analytics or crash-upload client. Stable builds check for releases daily by
-default; AI usage gathering and its network requests are off by default. Background Git fetches
+default; AI usage gathering is local by default, while live provider fetches require separate
+consent. Background Git fetches
 and forge PR/CI refreshes can occur by default when their corresponding local setup exists:
 configured remotes for Git, and the local CLI and provider setup for forge refreshes. Cover art
 can be fetched by default when media is enabled and a player supplies an artwork URL. See
@@ -652,7 +653,7 @@ you run `thegn voice setup` or set `[voice] enabled = true`. Native dictation is
 available in the Nix package and macOS Apple silicon release, but not in the
 Linux/musl tarballs.
 
-Enable them with `THEGN_CHANNEL=dev`, or install the dev build
+Enable them with `channel = "dev"` in `config.toml`, or install the dev build
 (`nix run github:blakeashleyjr/thegn#dev` / `nix profile install
 github:blakeashleyjr/thegn#dev`, which lands as `thegn-dev` alongside a stable
 install). `thegn doctor` prints which channel you are on and what is clamped. On

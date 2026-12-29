@@ -98,6 +98,7 @@ pub(crate) use skew::{
 pub(crate) use startup::{
     ambient_connect_inputs, install_connect_selection, installed_connect_selection, open_for_cli,
     open_for_tui, open_for_tui_with_inputs, resolve_ambient_connect,
+    open_for_cli_local,
 };
 pub(crate) use stream::{
     ControlStream, Next, Refused, Role, StreamCommand, StreamControl, StreamEnded,

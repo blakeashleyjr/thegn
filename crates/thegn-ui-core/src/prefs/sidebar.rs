@@ -292,17 +292,11 @@ mod tests {
     #[test]
     fn replace_pins_keeps_order_bounds_and_drops_duplicates() {
         let mut s = SidebarPrefs::default();
-        s.replace_pins(
-            ["b", "a", "b", "", "c"]
-                .into_iter()
-                .map(str::to_string),
-        );
+        s.replace_pins(["b", "a", "b", "", "c"].into_iter().map(str::to_string));
         assert_eq!(s.pins, ["b", "a", "c"]);
 
         let long = "x".repeat(MAX_KEY_LEN + 1);
-        s.replace_pins(
-            std::iter::once(long).chain((0..MAX_KEYS + 5).map(|i| format!("p{i}"))),
-        );
+        s.replace_pins(std::iter::once(long).chain((0..MAX_KEYS + 5).map(|i| format!("p{i}"))));
         assert_eq!(s.pins.len(), MAX_KEYS);
         assert_eq!(s.pins[0], "p0");
     }

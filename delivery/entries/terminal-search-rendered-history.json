@@ -1,0 +1,12 @@
+{
+  "change": "terminal-search-rendered-history",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2237",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
+}

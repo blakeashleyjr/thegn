@@ -29,10 +29,13 @@ confirmation prompt. A provider sandbox whose Git pull or provider file-sync
 pull fails, or that has uncommitted changes, MUST remain with its row unless
 `--discard-sandbox` is supplied;
 without `--yes`, that flag MUST require an interactive confirmation naming the
-sandbox and possible loss. Deprecated `--force` MUST warn and behave as
-`--yes --discard-sandbox`. The combined flags MUST retain forced removal's
-hook-veto override and offline remote branch resolution for this compatibility
-period. `--discard-sandbox` MUST NOT override uncertain sandbox identity,
+sandbox and possible loss. `wt rm` MUST keep local uncommitted and untracked
+files, and let Git refuse the removal, unless `--discard-changes` or deprecated
+`--force` is supplied; `--yes --discard-sandbox` MUST NOT discard local checkout
+changes. Deprecated `--force` MUST warn and behave as `--yes --discard-sandbox
+--discard-changes`. The combined flags MUST retain forced removal's hook-veto
+override and offline remote branch resolution for this compatibility period.
+`--discard-sandbox` MUST NOT override uncertain sandbox identity,
 ownership, or provider presence. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
 MUST be reported as already gone. A `wt rm` short-name target that matches a
 local worktree's `{branch_prefix}{target}` branch MUST resolve without live
@@ -67,6 +70,17 @@ least one non-empty member name; an empty filter is a public usage refusal.
   from a proven-present sandbox, or finds uncommitted changes
 - **THEN** the sandbox is destroyed and the warning says that unpulled work is lost
 
+#### Scenario: Keep local untracked files when discarding a sandbox
+
+- **WHEN** `thegn wt rm <local> --yes --discard-sandbox` runs on a checkout with an untracked file
+- **THEN** removal is refused, the file survives, and the error names `--discard-changes`
+
+#### Scenario: Refuse dirty local removal before closing anything
+
+- **WHEN** `thegn wt rm <local>` runs without `--discard-changes` on a checkout with uncommitted changes
+- **THEN** removal is refused before session-end hooks, pre-destroy hooks, or runtime teardown run
+- **AND** the error names a dirty path and says to commit or stash first
+
 #### Scenario: Already missing sandbox
 
 - **WHEN** `thegn wt rm <path> --yes` finds that the provider sandbox is not found
@@ -75,7 +89,7 @@ least one non-empty member name; an empty filter is a public usage refusal.
 #### Scenario: Legacy force alias
 
 - **WHEN** `thegn wt rm <path> --force` runs
-- **THEN** it warns on stderr and behaves as `--yes --discard-sandbox`
+- **THEN** it warns on stderr and behaves as `--yes --discard-sandbox --discard-changes`
 
 #### Scenario: Missing local folders remain visible in reconciliation output
 
@@ -264,6 +278,39 @@ bearer is never printed; legitimate metadata keeps its parsed value.
 
 - **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
 - **THEN** the process exits with code 3
+
+### Requirement: Lead kill-switch verbs act on the selected server
+
+`thegn lead pause`, `thegn lead resume` and `thegn lead status` SHALL act on the
+remote server selected by `THEGN_CONNECT`, or by `THEGN_CONTROL_ADDR` with
+`THEGN_CONTROL_TOKEN`, and on the local machine only when neither selects one.
+They SHALL name the server they addressed. With a remote server selected they
+SHALL NOT read or write the local pause flag, budgets or lanes, and SHALL exit
+non-zero when the selection cannot be resolved or the server cannot be reached.
+Remote `status` SHALL need the pairing's `lead` topic grant
+(`thegn pair new --allow-topic lead`), which no scope implies. When the server
+refuses the topic, the error SHALL name that grant.
+
+#### Scenario: Pause reaches the selected server only
+
+- **WHEN** `THEGN_CONNECT` names a reachable server, with an admin token for it,
+  and the user runs `thegn lead pause`
+- **THEN** the pause flag is set on that server
+- **AND** the local pause flag is unchanged
+
+#### Scenario: An unreachable server is not reported as paused
+
+- **WHEN** `THEGN_CONNECT` names a server that cannot be reached and the user runs
+  `thegn lead pause`
+- **THEN** the command exits non-zero and names the server
+- **AND** the local pause flag is unchanged
+
+#### Scenario: Status without the topic grant explains the fix
+
+- **WHEN** the token for the selected server has the admin scope but no `lead`
+  topic grant and the user runs `thegn lead status`
+- **THEN** the command exits non-zero and says to pair again with
+  `--allow-topic lead`
 
 ### Requirement: Human CLI output neutralizes repository and container text
 
@@ -575,11 +622,24 @@ include raw provider text in the diagnostic.
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
 <issue>` names an issue that already has an active dispatch row
 - **THEN** the command refuses before the session is opened, names the active
-  dispatch row id, names `thegn dispatch reap --apply` for a vanished worker,
-  and launches no worker
-- **AND** when reap cannot safely close that row, it names the row-specific
-  `thegn dispatch set-status <id> abandoned --why 'worker session is gone'`
-  recovery command for an operator who has confirmed the session is gone
+  dispatch row id, names `--supersede`, and launches no worker
+- **AND** it also names the row-specific
+  `thegn dispatch set-status <id> abandoned --why '<reason>'` recovery command
+
+#### Scenario: An exited parked row does not block a re-run
+
+- **WHEN** the issue's only active row is `waiting_human` and its worker has an
+  exit stamp
+- **THEN** the new tracked run is admitted
+- **AND** the old row is abandoned in the same transaction with the note
+  `superseded by dispatch <new id>`
+
+#### Scenario: Supersede replaces a live row
+
+- **WHEN** `thegn agent run --track <issue> --supersede` names an issue whose
+  active row is live and not bound to a Lead lease
+- **THEN** the old row is abandoned with the same note and the new run starts
+- **AND** the old worker session is not stopped
 
 #### Scenario: A tracked publication refusal reports cleanup outcome
 
@@ -599,6 +659,21 @@ include raw provider text in the diagnostic.
 - **THEN** the row the run opened is closed `done` on exit 0 and `failed`
   otherwise, fenced on the run that opened it so a republished session or a
   supervisor verdict is never overwritten, and a timeout leaves the row running
+
+#### Scenario: A remote daemon never receives this host's dispatch state
+
+- **WHEN** `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` name an address other
+  than the Lead listener this host's own daemon published, and `thegn agent run`
+  is given `--track`, `--env` or `--pull`, or a plain `thegn session open` is
+  given `--track`
+- **THEN** the command refuses before opening a session, names the flags and the
+  address, changes no dispatch row or env selection, and `agent run --json`
+  emits `status: "refused"` with `refused.reason` of `remote_daemon`
+- **AND** an `agent run` without those flags opens the session with no dispatch
+  row id, and does not pin an env, provision a sandbox or stop a machine from
+  this host
+- **AND** if the address does not answer, the error names the address instead of
+  the Lead listener
 
 #### Scenario: A pane that refused to start is a failed run
 
@@ -750,6 +825,21 @@ it; a missing trusted attestation SHALL name that requirement.
 - **WHEN** a row carries no artifact
 - **THEN** `set-status done` is not gated and behaves exactly as it did before
   this change
+
+#### Scenario: Reap closes a plain tracked run by its exit code
+
+- **WHEN** `dispatch reap --apply` or the daemon's periodic reaper plans a
+  `running` row that has no stage and no artifact path, and whose worker has a
+  durable exit stamp
+- **THEN** exit code 0 closes the row `done` without an artifact, report or gate
+  attestation, fenced on the observed run and status
+- **AND** a non-zero exit code is closed `failed` by the CLI and parked in
+  `waiting_human` by the daemon, with a note that says so
+- **AND** an unobserved exit code is parked in `waiting_human` by both, with a
+  note that names a possible daemon restart, and a later reap does not fail it
+- **AND** a session that reported 0 but whose retained output ends in the SSH
+  pane refusal is stamped with the refusal exit code before any reap reads it
+- **AND** a row that names an artifact path keeps the handoff classification
 
 #### Scenario: Reap does not auto-close a row the done gate would refuse
 
@@ -1203,7 +1293,17 @@ command arguments without shell parsing.
 `thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
 environment and redact credential-like values. `thegn instance exec
 stable|dev -- <command...>` SHALL run the command with that clean environment
-and preserve its exit status.
+and preserve its exit status. The selected `PATH` SHALL lead with the stable
+binary's directory for stable and SHALL omit the dev binary's directory for dev,
+so `thegn` on `PATH` never names the dev binary.
+
+#### Scenario: One name per instance
+
+- **WHEN** the dev binary is installed by `just live` or `just update dev`
+- **THEN** `~/.local/bin/thegn-dev` and `tg-dev` run it with `--instance dev`,
+  and an existing file of either name that the installer did not write is kept
+- **AND** neither the dev launcher nor the repository's dev shells put a
+  directory holding a dev or debug `thegn` on `PATH`
 
 #### Scenario: Stable command from a dev shell
 
@@ -1215,7 +1315,7 @@ and preserve its exit status.
 #### Scenario: Global options may precede the selector
 
 - **WHEN** a caller runs `thegn --connect <origin> --config <path> --instance dev
-  api call issues.list`
+api call issues.list`
 - **THEN** the selector is accepted after the global options, no option value
   is treated as the command, and the global options and command are forwarded
   unchanged
@@ -1250,6 +1350,46 @@ and preserve its exit status.
 - **THEN** discovery ignores that entry, falling back to the managed stable
   binary when no absolute PATH installation exists, and selects an absolute
   PATH installation when one is present
+
+### Requirement: Debug builds refuse installed state roots
+
+The instance installers SHALL mark an instance's state root with a
+`thegn.instance` entry beside its `thegn` directory. A build without the
+approved release stamp, or with test helpers enabled, MUST refuse a marked
+root: it SHALL exit non-zero
+naming the root and the marker, before any migration, database open or crash
+report, and MUST write nothing there. Writable database opens at any explicit
+path under a marked root, including filesystem aliases and compatibility lease
+creation, SHALL be refused the same way. Help, version and
+embedded-output commands open no state and SHALL still run.
+
+#### Scenario: Debug build in a stable shell
+
+- **WHEN** a debug build runs a state-opening command, or no command, and the
+  state root is marked
+- **THEN** it exits non-zero with a message naming `thegn`, `thegn-dev` and
+  `thegn-debug`, and the root is unchanged
+
+#### Scenario: Unmarked root
+
+- **WHEN** a debug build runs with a state root that has no marker
+- **THEN** it starts as before
+
+#### Scenario: Unstamped optimized build
+
+- **WHEN** an optimized build without the approved release stamp opens a
+  marked root
+- **THEN** it refuses before writing there
+
+#### Scenario: Test helpers veto the release stamp
+
+- **WHEN** a build has the approved release stamp and `test-utils` is enabled
+- **THEN** it still refuses a marked root
+
+#### Scenario: Authorized release build
+
+- **WHEN** an approved release build opens its marked instance root
+- **THEN** it may open that root
 
 ### Requirement: Worktree listing uses the configured Git read backend
 

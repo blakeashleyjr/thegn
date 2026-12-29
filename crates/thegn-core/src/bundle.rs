@@ -425,7 +425,7 @@ fn run_resolver(scheme: &str, template: &str, value: &str, rest: &str) -> Option
     // indefinitely; cap it so the worst case is a bounded stall + graceful skip.
     let argv = ["sh".to_string(), "-c".to_string(), cmd];
     let (ok, stdout) =
-        crate::sandbox::output_with_timeout(&argv, std::time::Duration::from_secs(8))?;
+        crate::sandbox::output_with_timeout(&argv, std::time::Duration::from_secs(8)).ok()?;
     if !ok {
         crate::msg::warn(&format!(
             "bundle: secret resolver {scheme:?} failed or timed out; skipping"
@@ -1821,7 +1821,7 @@ mod tests {
         // one returns its stdout.
         use std::time::Duration;
         let hung = ["sh".to_string(), "-c".to_string(), "sleep 5".to_string()];
-        assert!(crate::sandbox::output_with_timeout(&hung, Duration::from_millis(150)).is_none());
+        assert!(crate::sandbox::output_with_timeout(&hung, Duration::from_millis(150)).is_err());
         let fast = ["sh".to_string(), "-c".to_string(), "printf hi".to_string()];
         let (ok, out) = crate::sandbox::output_with_timeout(&fast, Duration::from_secs(5)).unwrap();
         assert!(ok);
@@ -3621,12 +3621,7 @@ mod tests {
 
         let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
         foreign.dotenv = true;
-        let (db, cfg) = zoned_setup(
-            &[("foreign", foreign)],
-            "/repo",
-            &wt_s,
-            Some("clientB"),
-        );
+        let (db, cfg) = zoned_setup(&[("foreign", foreign)], "/repo", &wt_s, Some("clientB"));
         set_active(&db, Bind::Worktree, &wt_s, Some("repo"), "foreign").unwrap();
         let content = std::fs::read_to_string(wt.join(".env")).unwrap();
         allow_dotenv(&db, &wt.join(".env").to_string_lossy(), &content).unwrap();
@@ -3642,12 +3637,7 @@ mod tests {
         // The same allow-listed .env folds once an authorized bundle opts in.
         let mut visible = bundle_with_env(&[]);
         visible.dotenv = true;
-        let (db, cfg) = zoned_setup(
-            &[("visible", visible)],
-            "/repo",
-            &wt_s,
-            Some("clientB"),
-        );
+        let (db, cfg) = zoned_setup(&[("visible", visible)], "/repo", &wt_s, Some("clientB"));
         set_active(&db, Bind::Worktree, &wt_s, Some("repo"), "visible").unwrap();
         allow_dotenv(&db, &wt.join(".env").to_string_lossy(), &content).unwrap();
         let resolved = compose(&cfg, &db, &wt_s, Some("repo"), None);

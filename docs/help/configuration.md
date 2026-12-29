@@ -19,6 +19,20 @@ are accepted individually. If multiple candidates exist, thegn refuses to load
 any of them and names the conflicting paths. Repo overlays are limited to
 4 MiB; an oversized candidate is reported unreadable and is not loaded.
 
+For completion and validation in a TOML editor (Taplo, Even Better TOML), put
+this in the comment block at the top of your config file; the starter and
+example files already have it:
+
+```toml
+#:schema https://raw.githubusercontent.com/blakeashleyjr/thegn/main/docs/api/config-v1.json
+```
+
+It describes the current development version. For the schema of the build you
+run, save `thegn config schema` to a file and name that file's path instead.
+The editor compares choice values exactly, so write them as listed: thegn also
+accepts other letter case and surrounding spaces (`" OFF "`), which the editor
+marks as an error. `thegn config validate` has the final say.
+
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
 Kubernetes and provider environments plus the configured host pool. When Iroh
@@ -80,11 +94,13 @@ every non-UTF-8 path. A registered repository path containing the Unicode
 replacement character is also refused because it may be a lossy rendering of
 different filesystem bytes.
 
-`[env.<n>.provider] model_credentials` applies to Vercel and Sprites
-(`none` or `upload`; `proxy` and `inject` are refused). On Vercel it defaults
-to `none`. On Sprites, leaving it unset asks once per project whether to
-forward; set `none` to withhold without asking or `upload` to forward without
-asking. See [[environments]] and [[vercel-sandbox]].
+`[env.<n>.provider] model_credentials` takes `none` or `upload` on Vercel and
+Sprites; `proxy` and `inject` are refused on every provider. On Vercel it
+defaults to `none`. On Sprites, leaving it unset asks once per project whether
+to forward; set `none` to withhold without asking or `upload` to forward without
+asking. Every other provider accepts only `none`: setting it withholds host
+model API keys and agent login uploads, even when `[sandbox.home] agents` lists
+agents. Leaving it unset there still allows both. See [[environments]] and [[vercel-sandbox]].
 
 The canonical root for repositories is `projects_dir`; the former
 `workspaces_dir` spelling remains accepted for three stable releases. The
@@ -97,6 +113,11 @@ wins and validation reports both exact keys. Legacy values are accepted and
 warned about, but canonical writes and generated references emit only the
 project spellings. Tracker-owned `workspace_id`, `workspace_slug`, and
 `project_id` keys are unrelated and remain unchanged.
+
+The former `[workflow]` and `[workflows.<name>]` tables were removed: nothing
+ran them. A config that still has them loads with one warning and both tables
+ignored; delete them, and use `[[pipeline.stages]]` (see [[lead]]) for the
+agent-stage chart.
 
 The file is watched, and every key has a reload class. Most display
 settings apply live: the sidebar, theme, bars, weather, calendar, panel,
@@ -299,6 +320,17 @@ The SSH runner uses the builder's shared queue with `max_heavy = 1`.
 routed job waits for an unavailable runner to admit it; after that it fails
 closed and names `THEGN_JOB_LOCAL=1` as the explicit local escape.
 
+`[jobs] attempt_deadline_secs` (default 1800, floor 60) is the longest one
+Sprites or Vercel job attempt may run, and `[jobs] transfer_budget_secs`
+(default 900, floor 30) is the separate time allowed to upload its snapshot.
+`job_attempt_deadline_secs` and `job_transfer_budget_secs` in
+`[env.<name>.provider]` override them for one env (`0` inherits). The deadline
+is a ceiling on `thegn job run --deadline`, whose own default stays 1800
+seconds, so a longer job needs both. On Vercel the deadline, the transfer budget
+and 300 seconds of teardown must fit the 5-hour session limit and the env's
+`max_lifetime_secs`; `thegn config validate` refuses a job runner env where they
+do not.
+
 A project can bind its own runner in your own config:
 `[project.<slug>.jobs] runner = "<env name>"` (the legacy `[workspace.<slug>.jobs]`
 spelling works too). It wins over `[jobs] runner` for that project only, so two
@@ -368,14 +400,25 @@ These keys are accepted only from trusted user/profile config (or the
 `THEGN_DATABASE_MIGRATION_EXECUTABLE` launcher overrides), never from a repo
 overlay, so code in a worktree cannot grant itself authority.
 
-## Iroh relays: `[serve.iroh]`
+## Iroh listener and relays: `[serve.iroh]`
 
-`[serve.iroh]` chooses which relay the Iroh listener for `thegn serve` may
-use. A relay helps two endpoints connect when they cannot reach each other
-directly.
+`[serve.iroh] listen` selects the Iroh control listener that `thegn serve`
+starts when neither Iroh flag is passed. The flags take precedence. `off`
+(default) starts no Iroh listener, `direct` starts direct only without relays
+or lookup, and `relay` starts the listener using the relay policy below. Relay
+mode is refused on the stable channel just like `--iroh-relay`.
 
 ```toml
 [serve.iroh]
+listen = "direct"
+```
+
+The relay policy chooses which relay the listener may use. A relay helps two
+endpoints connect when they cannot reach each other directly.
+
+```toml
+[serve.iroh]
+listen = "relay"
 relay = "custom"
 relay_urls = ["https://relay.example.com"]
 ```
@@ -398,9 +441,8 @@ metadata: which endpoints connect, their IP addresses, and the timing and
 volume of traffic. They do not see content, which stays end-to-end encrypted.
 Use `custom` with your own relay if that metadata must stay on your servers.
 
-These keys are validated today, but `thegn serve` does not use them yet. Like
-the rest of `[serve]`, they are accepted only from your user config, never
-from a repo overlay, and a change needs a restart.
+Like the rest of `[serve]`, these keys are accepted only from your user config,
+never from a repo overlay, and a change needs a restart.
 
 ## Quit confirmation: `[ui] confirm_quit`
 
@@ -570,6 +612,7 @@ harness = "claude"            # the launch shape: claude | codex | pi | aider
 model = "claude-opus-5"       # → `claude --model claude-opus-5` on every launch
 env = { CLAUDE_CONFIG_DIR = "file:~/.thegn/accounts/review" }   # pin an account
 permissions = ["Read", "Edit", "Bash", "Grep", "Glob"]        # headless allow-list
+resume = true                 # reopen the newest session after a restart
 
 # Optional ordered alternatives for this role. Existing entries with no
 # `backends` continue to use the single harness/account above.
@@ -604,6 +647,15 @@ continue to use the stage's configured single-backend fields.
 - **`model`** is appended through the harness's own flag (`--model`, `-m`).
   A model on a harness thegn has no flag for fails `thegn config validate` —
   it is never silently dropped.
+- **`resume`** — when a worktree's agent comes back after a daemon restart or
+  reboot, resume the newest session the harness recorded for that worktree
+  (`claude --resume <id>`, `codex resume <id>`) instead of starting a new
+  conversation. The built-in `claude` entry and agents written by the welcome
+  tour turn it on. An entry you write yourself is off unless you set
+  `resume = true`. It applies only to harnesses that can resume a session by
+  id (claude, codex); pi, aider and other commands always start fresh. If no
+  session for the worktree is found, or the stored id looks unsafe, the agent
+  starts fresh.
 - **`env`** is applied last, so it wins over the composed identity env. Values
   expand `env:VAR` and `file:PATH`; never write a raw secret here. A `file:`
   reference follows symlinks and checks the resolved target: it must be a
@@ -712,6 +764,7 @@ thegn config show        # the effective merged config
 thegn config get ui.language          # any dotted key; --json for real types
 thegn config set merge_queue.regenerate_paths '["**/Cargo.lock", "pnpm-lock.yaml"]'
                           # **/<name>: that file in any directory; a bare name: the repo root only
+thegn config set merge_queue.strip_paths '[".lane/**"]' # removed from folded trees; [] disables it
 thegn config explain merge_queue.gate_command   # value + which layer set it
 thegn config validate    # strict validation; reserved provider kinds are
                           # reported by name, malformed repo-overlay sandbox
@@ -721,6 +774,16 @@ thegn keys list          # every binding, grouped by zone (--json, --zone)
 thegn keys validate      # chord conflicts; exits non-zero, so it fits a hook
 thegn keys hints --zone sidebar   # what that zone's hint strip renders
 ```
+
+Static config warnings (an unreachable pipeline stage, a duplicate preset, a
+retired `[observe]` or `[llm_proxy]` section) do not print on every command;
+`THEGN_LOG=debug` shows them. `thegn config doctor` (the same check as
+`thegn config validate`) lists each one with the file that raised it until it
+is fixed. In the app, a refused trusted `[project.<key>]` block that stops the
+PR or merge queue is toasted once per session (one toast even with both queues
+on), and stays in the notification inbox, with the checkout and the fix, until
+the block is fixed. `config doctor` also lists every checkout the queues
+recorded as refused, from any directory.
 
 Custom Git command hotkeys in `[[git_commands]]` should avoid `j`, `k` and `q`,
 in either case: those keys move through or cancel the custom-command menu.
@@ -782,8 +845,9 @@ lists them as unavailable with the reason.
 ## Layers, env vars, unknown keys
 
 Settings resolve in a fixed order: built-in defaults → your `config.toml` →
-the active profile overlay → `THEGN_<SECTION>_<KEY>` environment variables →
-`--set key=value` on the command line. A repo's selected `.thegn.*` overlays
+the active profile overlay → older `THEGN_<SECTION>_<KEY>` environment
+variables → `THEGN__SECTION__KEY` environment variables → `--set key=value` on
+the command line. A repo's selected `.thegn.*` overlays
 `[sandbox]`, `[keybinds]`, `[notifications]`, `[issues]`, the `env` selector,
 and trust-gated `[hooks]`; a metrics table is recognized for the existing
 refusal diagnostic.
@@ -863,12 +927,31 @@ never blocks the launch. Bundle names and inheritance references
 are validated before secret resolvers or HOME preparation; aliases, cycles,
 unknown parents, and cross-zone inheritance are rejected.
 
-Env overrides exist for the knobs a CI job or launcher would flip —
-`THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND`, `THEGN_THEME_COLOR`,
-`THEGN_LOG_LEVEL`, … (`thegn config explain <key>` shows whether an env var
-set it). Not every key has one; the full list is the `env_overlay` table in
-the source, and a new key either gets a knob or is deliberately recorded as
-not having one.
+Any ordinary config key can be set from the environment as
+`THEGN__SECTION__KEY`. Two underscores separate the parts of the key, so
+`THEGN__THEME__ACCENT=cyan` sets `theme.accent` and
+`THEGN__STATS__ALERTS__ENABLED=false` sets `stats.alerts.enabled`. The value
+has the same form as with `--set`; write a list as `["a", "b"]`. An empty
+variable counts as unset. A value that does not fit the key stops the launch,
+and the message names the variable but not its value.
+
+Keys that decide trust, isolation or spending, or that hold credentials, cannot
+be set this way, because a repository's shell could set them without you seeing
+it. thegn ignores a `THEGN__…` variable for one of these: use the config file or
+`--set`. They are `[client]`, `[credentials]`, `[hooks]`, `[inbox]`, `[lead]`,
+`[merge_queue]`, `[model_proxy]`, `[pipeline]`, `[placement]`, `[pr_queue]`,
+`[privacy]`, `[sandbox]`, `[secrets]`, `[serve]`, `[share]`, `[voice]`,
+`[workers]`, `[workflow]`, `[autopilot]`, `[automations]`, the lists of agents,
+tools, accounts, actions, commands, forges, pins, plugins, presets, tasks and
+worktree templates, and single keys such as `jobs.runner`. Entries you name
+yourself, such as `[env.<name>]`, also need the file or `--set`.
+
+About 90 older names, such as `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND` and
+`THEGN_LOG_LEVEL`, keep working. If both forms set the same key, the generic
+`THEGN__SECTION__KEY` form wins, except for `update.check`: the legacy
+`THEGN_UPDATE_CHECK` value remains authoritative when supplied. `thegn config
+explain <key>` shows whether the environment set a key, and
+[[environment-variables]] lists every variable thegn reads or sets.
 
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
@@ -885,7 +968,7 @@ silently not applied: `[accounts]`, `[actions]`, `[[agents]]`, `[apps]`,
 `[pr_queue]`, `[presets]`, `[profiles]`, `[project.<slug>]`, `[remote]`,
 `[sandbox]` (including nested tables), `[secrets]`, `[serve]`, `[share]`, `[skills]`,
 `[stats]`, `[tasks]`, `[[tools]]`, `[toolchain]`, `[usage]`, `[voice]`, `[watch]`,
-`[weather]`, `[workers]`, `[workflow]`, `[workflows.<name>]`,
+`[weather]`, `[workers]`,
 `[workspace.<slug>]` (the legacy spelling),
 `[worktree_templates]`, and `[zone.*]`. The per-project overlay
 `[project.<slug>]` (also written `[workspace.<slug>]`, which is normalized to
@@ -931,8 +1014,9 @@ exposes `confirmDelete` and the scalar theme options
 It also exposes `sessionScrollbackLines`, `sessionRestoreGraceSecs`,
 `sessionFocusOnCreate` and `sessionResidentPoolLimit` for `[session]`, and
 `clipboardImagePaste`, `clipboardMaxImageBytes`, `clipboardRemoteDir` and
-`clipboardKeepHours`, `clipboardPersistRegisters` and
-`clipboardAllowPaneWrites` for `[clipboard]`.
+`clipboardKeepHours`, `clipboardPersistRegisters`,
+`clipboardAllowPaneWrites`, `clipboardCopyOnSelect` and
+`clipboardWordSeparators` for `[clipboard]`.
 It also exposes `locEnabled`, `locScanIntervalSecs`, `locMaxScanPerRound` and
 `locWatchInvalidateSecs` for `[loc]`, and `replayEnabled`,
 `replayMaxBytesPerPane`, `replayMaxDurationSecs`, `replayKeyframeIntervalMs`,
@@ -1124,10 +1208,14 @@ refused except for a loopback host (`localhost`, `127.0.0.0/8`, or `[::1]`),
 since the endpoint receives the provider API token. An empty endpoint selects
 the provider default and is accepted. Only those four providers run this
 check.
+Fly also accepts `org` (organization slug, default `personal`) and
+`graphql_url` (the GraphQL endpoint for IP allocation, default
+`https://api.fly.io/graphql`).
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep
-it from drifting from the shipped example.
+it from drifting from the shipped example. The `THEGN_*` variables are listed in
+[[environment-variables]].
 
 ## Built-in floors
 
@@ -1138,6 +1226,8 @@ build you are running.
 
 <!-- policy-floors:begin (generated by test/policy-floors.sh; do not edit) -->
 
-- None yet: no constant carries a `// floor:` tag.
+- `HIBERNATE_RETRY_FLOOR_SECS` = `60` (`crates/thegn-core/src/config_env_tables.rs`): retrying a failed hibernate faster than this re-runs a 10-minute capture back to back
+- `REAPER_INTERVAL_FLOOR_SECS` = `60` (`crates/thegn-core/src/config_env_tables.rs`): a faster reaper tick hammers provider list APIs and the cross-process lease
+- `STALE_CREATE_FLOOR_SECS` = `600` (`crates/thegn-core/src/config_env_tables.rs`): below this a VPS create still in flight is judged crashed and its record or machine reaped
 
 <!-- policy-floors:end -->

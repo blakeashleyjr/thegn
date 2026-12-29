@@ -59,8 +59,6 @@ pub struct IrohTransport {
     secret_key: iroh::SecretKey,
     token: String,
     relay: IrohRelay,
-    #[cfg(feature = "iroh-test-relay")]
-    trust_test_relay: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_response: usize,
@@ -107,21 +105,11 @@ impl IrohTransport {
             secret_key,
             token,
             relay,
-            #[cfg(feature = "iroh-test-relay")]
-            trust_test_relay: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
             session: tokio::sync::Mutex::new(Session::default()),
         })
-    }
-
-    /// Test only: accept the self-signed certificate of an in-process relay.
-    #[cfg(feature = "iroh-test-relay")]
-    #[must_use]
-    pub fn trust_test_relay(mut self) -> Self {
-        self.trust_test_relay = true;
-        self
     }
 
     /// The host's endpoint id.
@@ -145,17 +133,10 @@ impl IrohTransport {
         use iroh::endpoint::presets::Minimal;
 
         // `Minimal`, not the n0 preset: that would turn on n0 DNS lookup.
-        let builder = iroh::Endpoint::builder(Minimal)
+        iroh::Endpoint::builder(Minimal)
             .secret_key(self.secret_key.clone())
             .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-            .relay_mode(self.relay_mode());
-        #[cfg(feature = "iroh-test-relay")]
-        let builder = if self.trust_test_relay {
-            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
-        } else {
-            builder
-        };
-        builder
+            .relay_mode(self.relay_mode())
             .clear_address_lookup()
             .bind()
             .await
@@ -232,10 +213,9 @@ impl IrohTransport {
                 .open_bi()
                 .await
                 .map_err(|e| ClientError::Connect(format!("open Iroh control stream: {e}")))?;
-            send.set_priority(priority)
-                .map_err(|_| {
-                    ClientError::Connect("set Iroh stream priority on a closed stream".into())
-                })?;
+            send.set_priority(priority).map_err(|_| {
+                ClientError::Connect("set Iroh stream priority on a closed stream".into())
+            })?;
             Ok((Box::new(tokio::io::join(recv, send)) as BoxIo, connection))
         };
         tokio::time::timeout(self.connect_timeout, open)
@@ -339,7 +319,9 @@ pub fn iroh_transport(
     relay: IrohRelay,
     secret_key: iroh::SecretKey,
 ) -> Result<Arc<dyn Transport>, ClientError> {
-    Ok(Arc::new(IrohTransport::new(addr, token, relay, secret_key)?))
+    Ok(Arc::new(IrohTransport::new(
+        addr, token, relay, secret_key,
+    )?))
 }
 
 /// Refuse an address the transport could not, or must not, dial: an
@@ -600,11 +582,17 @@ mod tests {
     async fn deadline_expiring_while_waiting_for_session_keeps_the_live_connection() {
         let host = host().await;
         let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
-        let t = Arc::new(
-            IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap(),
-        );
+        let t =
+            Arc::new(IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap());
         assert_eq!(t.request(get()).await.unwrap().status, 200);
-        let old_id = t.session.lock().await.connection.as_ref().unwrap().stable_id();
+        let old_id = t
+            .session
+            .lock()
+            .await
+            .connection
+            .as_ref()
+            .unwrap()
+            .stable_id();
         let guard = t.session.lock().await;
         let mut req = get();
         req.timeout = Some(Duration::from_millis(20));
@@ -614,7 +602,13 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(100));
         drop(guard);
         assert_eq!(
-            t.session.lock().await.connection.as_ref().unwrap().stable_id(),
+            t.session
+                .lock()
+                .await
+                .connection
+                .as_ref()
+                .unwrap()
+                .stable_id(),
             old_id,
             "a request that never acquired the session must not clear its connection"
         );
@@ -631,10 +625,23 @@ mod tests {
         let old = t.session.lock().await.connection.as_ref().unwrap().clone();
         t.session.lock().await.connection = None;
         assert_eq!(t.request(get()).await.unwrap().status, 200);
-        let replacement_id = t.session.lock().await.connection.as_ref().unwrap().stable_id();
+        let replacement_id = t
+            .session
+            .lock()
+            .await
+            .connection
+            .as_ref()
+            .unwrap()
+            .stable_id();
         t.forget(&old);
         assert_eq!(
-            t.session.lock().await.connection.as_ref().unwrap().stable_id(),
+            t.session
+                .lock()
+                .await
+                .connection
+                .as_ref()
+                .unwrap()
+                .stable_id(),
             replacement_id
         );
         host.task.abort();
@@ -643,7 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_websocket_upgrade_redials_before_the_next_upgrade() {
-        use tokio::io::AsyncWriteExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).unwrap();
@@ -682,9 +689,10 @@ mod tests {
                                 })
                                 .unwrap_or("")
                                 .trim();
-                            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                                key.as_bytes(),
-                            );
+                            let accept =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                    key.as_bytes(),
+                                );
                             let response = format!(
                                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                             );

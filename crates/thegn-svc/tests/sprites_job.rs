@@ -15,16 +15,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use thegn_cas::{Digest, Entry, encode_directory};
 use sha2::{Digest as _, Sha256};
+use thegn_cas::{Digest, Entry, encode_directory};
 use thegn_core::sprite_hold::{HOLD_SCRIPT, hold_name};
 use thegn_job_spec::{Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedRunner};
 use thegn_svc::provider::SpritesProvider;
 use thegn_svc::sprites::job::{
     AttemptOptions, AttemptRecord, AttemptState, AttemptStore, CancelToken, Cleanup,
-    DEFAULT_CHECKOUT_ROOT, DirSnapshot, KILL_SCRIPT, LAUNCH_FAILED_MARKER, LAUNCH_SCRIPT,
-    OwnerLease, ProjectBinding, ReconcileOutcome, Reconciled, ReserveRefusal, ReserveRequest,
-    Resume, SNAPSHOT_MAX_FILE_BYTES, SnapshotContent, SnapshotSource, SpritesSelectedRunner,
+    DEFAULT_CHECKOUT_ROOT, DEFAULT_TRANSFER_BUDGET, DirSnapshot, KILL_SCRIPT, LAUNCH_FAILED_MARKER,
+    LAUNCH_SCRIPT, OwnerLease, ProjectBinding, ReconcileOutcome, Reconciled, ReserveRefusal,
+    ReserveRequest, Resume, SNAPSHOT_MAX_FILE_BYTES, SnapshotContent, SnapshotSource,
+    SpritesSelectedRunner,
 };
 
 // ---------------------------------------------------------------- the fixture
@@ -1366,6 +1367,7 @@ fn reserve_request(attempt: Option<u64>, source: &Digest) -> ReserveRequest<'_> 
         source,
         checkout_root: DEFAULT_CHECKOUT_ROOT,
         deadline_ms: 0,
+        transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
         spend_cap_micros: 600,
         spend_envelope_micros: 0,
     }

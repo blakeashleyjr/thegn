@@ -350,11 +350,9 @@ release-to-copy until the drag ends. PTY output SHALL continue into the live
 emulator while the snapshot is displayed. This SHALL work for normal-screen,
 already-scrolled, and alternate-screen panes. Dragging beyond the snapshot's
 top or bottom edge SHALL end the freeze and continue with live autoscroll.
-After release, the pane SHALL show live content again, and CopyPane SHALL
-retain the copied drag text as the last selection.
-
-On release, the pane SHALL immediately return to live rendering. The released
-selection remains available to CopyPane until the user clears or replaces it.
+After release, the pane SHALL show live content again. The released selection
+text remains available to CopySelection until the user clears or replaces it.
+CopyPane SHALL ignore that selection and copy the whole configured pane scope.
 `PageDown` and `Shift-PageDown` scroll toward the live tail.
 
 For an alternate-screen pane, a host-side drag SHALL use the same visible-grid
@@ -398,6 +396,26 @@ apart. A multi-touch gesture SHALL never also produce a tap or long press.
 
 - **WHEN** two contacts change separation
 - **THEN** the reducer emits the frame-to-frame separation ratio and center
+
+### Requirement: The touch Ctrl key applies to the next typed input
+
+While the touch accessory row is shown, its latched Ctrl key SHALL apply to the
+next key press or single-character text commit sent to the focused program,
+encoded as that key with Ctrl held, and SHALL then clear. A commit of several
+characters SHALL be sent as plain text and SHALL also clear the latch.
+
+#### Scenario: Ctrl then a soft-keyboard letter
+
+- **WHEN** the user taps Ctrl in the accessory row and the soft keyboard commits
+  `c`
+- **THEN** the focused program receives the byte 0x03 and Ctrl is no longer
+  latched
+
+#### Scenario: Ctrl then a whole word
+
+- **WHEN** the user taps Ctrl in the accessory row and the soft keyboard commits
+  several characters at once
+- **THEN** the program receives them unchanged and Ctrl is no longer latched
 
 ### Requirement: A starting pane shows what it is waiting on
 
@@ -486,6 +504,43 @@ leader waitable until after the final process-group signal.
   exits during the termination grace
 - **THEN** the host detects the exit during that grace and reports it without
   waiting for the full grace interval
+
+### Requirement: A lost transport never discards a running session's pane
+
+When a pane is attached to a session on a selected remote control peer, the host
+SHALL retry transport failures with capped, jittered backoff until the session
+attaches, an authoritative roster proves it absent, the peer reports a permanent
+protocol mismatch, or the user closes the pane. A pane restored while the peer is
+unreachable SHALL say that it is retrying. Other sources SHALL keep a bounded
+reconnect budget.
+
+When a pane's transport ends without an exit code, the host SHALL keep the
+pane's leaf and its session record, whether or not the pane shares its tab with
+others, so that the pane can reattach in place.
+
+#### Scenario: A remote peer is unreachable for ten minutes
+
+- **WHEN** the connection to a selected remote peer is lost for ten minutes
+  while the session keeps running there
+- **THEN** the pane reports no exit and reattaches the same session
+
+#### Scenario: A split pane loses its transport
+
+- **WHEN** a pane that shares its tab with others ends without an exit code
+- **THEN** its leaf and session record stay in the tab
+
+#### Scenario: A remote peer returns with another protocol version
+
+- **WHEN** a pane attaches to a session on a selected remote peer and the peer
+  reports a permanent protocol mismatch
+- **THEN** the pane shows the error and ends without an exit code, and no fresh
+  shell is opened
+
+#### Scenario: A split pane's process exits
+
+- **WHEN** a pane that shares its tab with others reports an exit code and was
+  not lost to an out-of-memory kill
+- **THEN** its leaf is removed from the tab
 
 ### Requirement: Tabs reorder and panes move between tabs
 

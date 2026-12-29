@@ -73,7 +73,7 @@ Every `just` recipe, which ones are heavy, and `just update stable|dev` are cata
 
 ## Dev loop
 
-Develop thegn in the dev instance (`just live` for a release build, `just devel` for a debug build), not in the stable instance you use for other projects. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
+Develop thegn in the dev instance (`just live`, then `thegn-dev`), not in the stable instance you use for other projects. A debug build refuses both instances' state; run it with `thegn-debug` (throwaway state) or `just devel`. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
 allow` to auto-enter per-cd). The dev shell exposes the generated prek config
@@ -126,6 +126,11 @@ The heavy gates are full-workspace compiles — don't run them per-edit:
 - **While iterating:** `just quick [crate]` — clippy on lib/bin code only,
   seconds not minutes; run a touched test with
   `cargo nextest run -p <crate> <filter>`.
+- **After a merge or autofix round:** `just gate-0` (no compile: ratchets,
+  OpenSpec, treefmt, lockfile), then `just gate-fast [base]` (one
+  `--all-targets` clippy plus the tests of crates changed since `base`, default
+  `origin/main`, and of their dependents; any change outside `crates/` runs
+  every test).
 - **Before pushing:** `just test` and `just smoke` (pre-push hooks run these).
 - **Once, before opening a PR:** `just ci` — fmt-check + lint + build + test +
   coverage + smoke + nix-build. This is the merge gate; save it for the end.
@@ -259,11 +264,11 @@ which also holds the hardware and accounts checklist. THE-791 (owner decision
   ```text
   config-reference / help ratchet
   config_example test
-  test/env-overlay-ratchet.txt  (pin with a reason or a knob; secrets pinned OUT of the overlay)
+  env_contract GENERIC_DENY     (only for a trust, credential, isolation or spending key; give the reason)
   hm_module_drift disposition   (rendered or OMITTED)
   marked_definition_count_is_pinned  (each new config_enum!)
   capability::CATALOG row + required_scope + cli_control_caps()  (every control/daemon op)
-  real Surface values: Http | Grpc | Cli | Mcp | Plugin
+  real Surface values: Http | Cli | Mcp | Plugin
   help claim and prose in the same lane as a new ACTION_SPECS id
   ```
 
@@ -287,18 +292,21 @@ fails the run.
   Linux-only. With no usable backend a sandboxed launch is refused (the
   default isolation floor refuses the host fallback); opt out with
   `[sandbox] enabled = false`, `backend = "none"`, or `isolation_floor = "off"`.
-- **Cross-checks are partial — mind the gap.** `just check-cross` type-checks
-  every crate that builds without a darwin cross C toolchain
-  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`) against
-  `aarch64-apple-darwin`. It stops at `thegn-core`, `thegn-svc` and
-  `thegn-host`, whose build scripts (`ring`,
-  bundled sqlite) compile C for the target — those **cannot** be
-  checked from Linux, so a darwin break in the host crate is invisible to the
-  routine gate. Cover it with the on-device checklist below, or the full macOS
+- **`thegn-host` is typechecked for macOS and Windows in `just release-gate`**,
+  through `just check-host-cross`: natively for `aarch64-apple-darwin` on a Mac,
+  and for `x86_64-pc-windows-gnu` with the dev shell's mingw cc. A target it
+  cannot check fails the gate. `thegn-core`, `thegn-svc` and `thegn-host`
+  **cannot** be checked for darwin from Linux, because their build scripts
+  (`ring`, bundled sqlite) compile C for the target, so run the gate on a Mac.
+  A caller that checks a target in another job names it in
+  `THEGN_CROSS_COVERED_ELSEWHERE` (space-separated triples). `just check-cross`
+  still checks only the C-free crates for darwin; `THEGN_CROSS_STRICT=1` makes
+  its skipped macOS and Windows legs fail. A typecheck runs nothing: use the
+  on-device checklist below, or the full macOS
   build+test job (`macos-15`), which is opt-in because GitHub bills those
   minutes at 10x. It runs only on a manual dispatch with `extras`:
   `gh workflow run ci.yml --ref <branch> -f extras=true`. (There is **no**
-  `[ci-macos]` commit-message trigger — nor `[ci-windows]` or `[ci-e2e]`; the
+  `[ci-macos]` commit-message trigger — nor `[ci-windows]`; the
   extras jobs are gated on `if: ${{ inputs.extras }}`. Pull requests run the
   lean CI set; pushes do not trigger remote CI.)
 - **State paths** follow XDG conventions (`~/.config/thegn`,
@@ -319,12 +327,12 @@ fails the run.
   `pbcopy` / `fc-list` / `mediaremote-adapter` are actually present. Each of
   those degrades silently at runtime, so check it before reporting a
   "missing feature".
-- **`just ci` does NOT pass on a Mac yet.** Two legs self-skip cleanly and say
-  so — the `check-cross` windows-gnu leg (the mingw cross-cc is gated to Linux)
-  and the podman-backed `sandbox-e2e-*` tiers — but `e2e` does not: all 45
-  committed muse baselines are `__linux`, and `--ci` makes a missing baseline a
-  hard failure. Until darwin baselines are recorded (`just e2e-update` on a
-  Mac), run the other gates individually rather than the `ci` aggregate.
+- **`just ci` has platform gaps on a Mac.** The `check-cross` windows-gnu leg
+  (the mingw cross-cc is gated to Linux) and podman-backed `sandbox-e2e-*` tiers
+  self-skip cleanly. Muse E2E snapshot diffs also skip because all 45 committed
+  baselines are `__linux`; the semantic assertions and log guard still run.
+  Until darwin baselines are recorded (`just e2e-update` on a Mac), run the
+  other gates individually when you need snapshot-diff coverage.
 
 ### On-device checklist
 
@@ -408,7 +416,7 @@ don't apply:
   kill-on-close Job Objects), the SIGUSR2 flamegraph profiler, and the
   merge-queue headless agent (POSIX quoting).
 - **CI:** `just check-cross` includes the Linux-side
-  `x86_64-pc-windows-gnu` workspace check. Pull requests run the lean CI set
+  `x86_64-pc-windows-gnu` workspace check. Pull requests and pushes to `main` run the lean CI set
   (fmt, clippy, nextest and smoke); heavy jobs run nightly or on dispatch. The
   full `windows-latest` MSVC job (check + IPC/Job-Object kernel tests, release
   build, and downloaded-artifact smoke) runs only when `ci.yml` is dispatched
@@ -465,8 +473,8 @@ not establish Windows behavior. Scope a run with
 
 ## Testing on other platforms
 
-Linux is the only platform the local gates run on. `just check-cross` proves
-that macOS and Windows code compiles; only running it there proves it works.
+`just check-host-cross` proves that the macOS and Windows code in `thegn-host`
+compiles; only running it there proves it works.
 Use the platform ladder that matches the evidence needed: Wine for compatible
 Windows process behavior, CI for the hosted Windows gate, the local KVM VM for
 repeatable Windows checks, and a physical device for console and hardware

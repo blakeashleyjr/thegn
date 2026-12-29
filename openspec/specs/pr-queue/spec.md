@@ -201,7 +201,7 @@ the failure is transient.
 thegn SHALL record once-keyed notification audit for task creation/revision,
 successful resolution, and needs-human outcomes. This feature SHALL NOT add a
 CLI verb or completion slot, control schema/route, capability-catalog entry,
-gRPC/MCP operation, or plugin call.
+MCP operation, or plugin call.
 
 #### Scenario: Unsupported resolution remains human work
 

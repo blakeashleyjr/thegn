@@ -31,7 +31,10 @@ pub enum Action {
     /// file, preserving comments/formatting. The write counterpart to `get`.
     Set { key: String, value: String },
     /// Strictly validate the config file and active overlays; non-zero exit on
-    /// any problem.
+    /// any problem. `config doctor` is the same check: it lists every
+    /// outstanding warning (retired sections, pipeline/preset edges, refused
+    /// repo overlays) with the file that raised it.
+    #[command(visible_alias = "doctor")]
     Validate {
         /// Validate the repo-local overlay for this repository instead of the
         /// repository containing the current directory.
@@ -207,9 +210,7 @@ pub(crate) fn print_path(path: &Path) {
 
 /// Generate the schema from the type, without constructing effective configuration.
 pub(crate) fn print_schema() {
-    let schema = schemars::generate::SchemaSettings::draft07()
-        .into_generator()
-        .into_root_schema_for::<Config>();
+    let schema = thegn_core::config_schema::published();
     outln!("{}", serde_json::to_string_pretty(&schema).unwrap());
 }
 
@@ -281,13 +282,37 @@ fn explain_text(
     let refused = repo_root
         .as_ref()
         .and_then(|root| cfg.workspace_overlay_refusal(root));
+    // The per-repository layer goes by the name of its table, which is what the
+    // user has to edit, not by its deprecated `workspace` spelling.
+    use thegn_core::workspace_overlay::WorkspaceOverlay;
+    let table = repo_root
+        .as_ref()
+        .and_then(|root| match cfg.workspace_overlay(root) {
+            WorkspaceOverlay::Selected { key, .. } => Some(format!("[project.{key}]")),
+            _ => None,
+        });
+    let project = |layer: config_resolve::TrustLevel| {
+        (layer == config_resolve::TrustLevel::Workspace)
+            .then_some(table.as_deref())
+            .flatten()
+    };
+    let text_label = |layer: config_resolve::TrustLevel| match project(layer) {
+        Some(table) => {
+            let table = thegn_core::terminal_text::display_text(table);
+            format!("project `{table}`")
+        }
+        None => layer.as_str().to_owned(),
+    };
     if json {
         let mut cascade_value = cfg.value_at(key).unwrap_or(serde_json::Value::Null);
         thegn_core::redact::redact_config_value(key, &mut cascade_value);
         let mut obj = serde_json::json!({
             "key": origin.key,
             "value": origin.value,
-            "origin": origin.origin.as_str(),
+            "origin": match project(origin.origin) {
+                Some(table) => format!("project {table}"),
+                None => origin.origin.as_str().to_owned(),
+            },
             "cascade_value": cascade_value,
             "trace": origin.trace.iter().map(|(layer, value)| serde_json::json!({
                 "layer": layer.as_str(), "value": value
@@ -309,9 +334,13 @@ fn explain_text(
     let rendered = origin.value.to_string();
     let safe_value = json_terminal_safe(&rendered);
     output.push_str(&format!("{} = {}\n", origin.key, safe_value));
-    output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
+    output.push_str(&format!("  set by: {}\n", text_label(origin.origin)));
     for (layer, val) in &origin.trace {
-        output.push_str(&format!("    {}: {}\n", layer.as_str(), json_terminal_safe(&val.to_string())));
+        output.push_str(&format!(
+            "    {}: {}\n",
+            text_label(*layer),
+            json_terminal_safe(&val.to_string())
+        ));
     }
     if let Some(refusal) = &refused {
         output.push_str(&format!("  REFUSED {refusal}\n"));
@@ -568,8 +597,9 @@ fn clamp_notice(key: &str, clamped: &[thegn_core::channel::Feature]) -> Option<S
     };
     clamped.contains(&feature).then(|| {
         format!(
-            "configuration for [{}] was disabled by the stable channel; set THEGN_CHANNEL=dev to enable {}",
+            "configuration for [{}] was disabled by the stable channel; {} to enable {}",
             root,
+            crate::channel_state::enable_hint(),
             feature.id()
         )
     })
@@ -1001,6 +1031,7 @@ mod tests {
             "merge_queue.gate_command",
             "merge_queue.auto_land",
             "merge_queue.regenerate_paths",
+            "merge_queue.strip_paths",
             "ui.language",
         ] {
             assert!(
@@ -1167,7 +1198,7 @@ mod tests {
         let slug = thegn_core::config::workspace_slug(&repo);
         let mut cfg = Config::default();
         cfg.workspace.insert(
-            slug,
+            slug.clone(),
             WorkspaceConfig {
                 // A trusted overlay must bind its checkout by absolute path.
                 repo_path: Some(repo.to_string_lossy().into_owned()),
@@ -1193,8 +1224,10 @@ mod tests {
             shown.contains("merge_queue.gate_command = \"pnpm test\""),
             "{shown}"
         );
+        let layer = format!("project `[project.{slug}]`");
+        assert!(shown.contains(&format!("set by: {layer}\n")), "{shown}");
         assert!(
-            shown.contains("workspace:"),
+            shown.contains(&format!("{layer}: \"pnpm test\"")),
             "{shown}"
         );
     }
@@ -1392,15 +1425,14 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
             "issues",
             "model_proxy.providers.0.api_keys.0",
         ] {
-            let mut origin =
-                thegn_core::config_resolve::explain(
-                    &ProcessEnv,
-                    &[],
-                    Some(path.clone()),
-                    key,
-                    None,
-                )
-                .expect("explain");
+            let mut origin = thegn_core::config_resolve::explain(
+                &ProcessEnv,
+                &[],
+                Some(path.clone()),
+                key,
+                None,
+            )
+            .expect("explain");
             // Precondition: the raw origin does carry the canary (so the test
             // would fail if redaction were removed).
             let raw = format!("{} {:?}", origin.value, origin.trace);
@@ -1578,15 +1610,14 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
             "calendar.accounts",
             "calendar",
         ] {
-            let mut origin =
-                thegn_core::config_resolve::explain(
-                    &ProcessEnv,
-                    &[],
-                    Some(path.clone()),
-                    key,
-                    None,
-                )
-                .expect("explain");
+            let mut origin = thegn_core::config_resolve::explain(
+                &ProcessEnv,
+                &[],
+                Some(path.clone()),
+                key,
+                None,
+            )
+            .expect("explain");
             let raw = format!("{} {:?}", origin.value, origin.trace);
             assert!(
                 raw.contains(CALENDAR_SENTINELS[0]) || raw.contains(CALENDAR_SENTINELS[2]),
@@ -1620,9 +1651,11 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
         )
         .expect("explain");
         assert!(shown.contains("/srv/data:/data"), "{shown}");
+        // The report itself is multi-line; no line may carry a control.
         assert!(
             !shown
-                .chars()
+                .lines()
+                .flat_map(str::chars)
                 .any(thegn_core::terminal_text::is_terminal_sensitive),
             "{shown:?}"
         );
@@ -1637,7 +1670,8 @@ env = { KHAL_AUTH = "cal-env-sentinel-5e8" }
             .expect("json explain");
         assert!(
             !json
-                .chars()
+                .lines()
+                .flat_map(str::chars)
                 .any(thegn_core::terminal_text::is_terminal_sensitive),
             "raw terminal-sensitive scalar in JSON: {json:?}"
         );

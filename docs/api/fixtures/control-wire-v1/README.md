@@ -28,25 +28,30 @@ Every frame is
 message carries exactly one frame; over a raw byte stream, frames are simply
 concatenated.
 
-| tag | kind       | payload                                                              |
-| --- | ---------- | -------------------------------------------------------------------- |
-| 0   | `hello`    | JSON `{"proto"[,"proto_min","proto_max"],"server","scopes"[,"features"]}` |
-| 1   | `snapshot` | pane payload; header `{"session","seq","cols","rows"}`               |
-| 2   | `delta`    | pane payload; header `{"session","seq"}`                             |
-| 3   | `activity` | UTF-8 JSON text, opaque to the wire                                  |
-| 4   | `lease`    | JSON `{"session","kind"[,"expires_at"]}`; kind is lowercase          |
-| 5   | `pairing`  | JSON `{"pairing_id","label","scope","state"}`; state is lowercase    |
-| 6   | `sessions` | empty                                                                |
-| 7   | `exit`     | JSON `{"session"[,"code"]}`                                          |
-| 8   | `lagged`   | JSON `{"missed"}`                                                    |
-| 9   | `notice`   | opt-in Lead feed; `[kind: u8 (0 notification, 1 dispatch, 2 automation_run)][opaque JSON text]`; only to subscribers naming its kind |
-| 10  | `session_model` | layout session model JSON (layout stream)                         |
-| 11  | `layout_delta`  | layout delta JSON (layout stream)                                 |
-| 12  | `focus_changed` | focus change JSON (layout stream)                                 |
-| 13  | `view_snapshot` | view payload; header `{"topic","epoch","incarnation","rev","schema"[,"stale"[,"stale_since_ms"]]}` |
-| 14  | `view_delta`    | view payload; header `{"topic","epoch","incarnation","base_rev","rev"}` |
-| 15  | `view_gone`     | JSON `{"topic","epoch","incarnation"}`                          |
-| 16  | `input_ack`     | JSON `{"seq"}`; attach only for clients advertising `input-ack.v1`     |
+| tag | kind            | payload                                                                                                                              |
+| --- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 0   | `hello`         | JSON `{"proto"[,"proto_min","proto_max"],"server","scopes"[,"features"][,"limits"]}`                                                 |
+| 1   | `snapshot`      | pane payload; header `{"session","seq","cols","rows"}`                                                                               |
+| 2   | `delta`         | pane payload; header `{"session","seq"}`                                                                                             |
+| 3   | `activity`      | UTF-8 JSON text, opaque to the wire                                                                                                  |
+| 4   | `lease`         | JSON `{"session","kind"[,"expires_at"]}`; kind is lowercase                                                                          |
+| 5   | `pairing`       | JSON `{"pairing_id","label","scope","state"}`; state is lowercase                                                                    |
+| 6   | `sessions`      | empty                                                                                                                                |
+| 7   | `exit`          | JSON `{"session"[,"code"]}`                                                                                                          |
+| 8   | `lagged`        | JSON `{"missed"}`                                                                                                                    |
+| 9   | `notice`        | opt-in Lead feed; `[kind: u8 (0 notification, 1 dispatch, 2 automation_run)][opaque JSON text]`; only to subscribers naming its kind |
+| 10  | `session_model` | layout session model JSON (layout stream)                                                                                            |
+| 11  | `layout_delta`  | layout delta JSON (layout stream)                                                                                                    |
+| 12  | `focus_changed` | focus change JSON (layout stream)                                                                                                    |
+| 13  | `view_snapshot` | view payload; header `{"topic","epoch","incarnation","rev","schema"[,"stale"[,"stale_since_ms"]]}`                                   |
+| 14  | `view_delta`    | view payload; header `{"topic","epoch","incarnation","base_rev","rev"}`                                                              |
+| 15  | `view_gone`     | JSON `{"topic","epoch","incarnation"}`                                                                                               |
+| 16  | `input_ack`     | JSON `{"seq"}`; attach only for clients advertising `input-ack.v1`                                                                   |
+
+`limits` in `hello` is an optional object of the caps the daemon enforces
+(`paste_bytes`, `attach_streams_per_pairing`, ...). It is omitted when empty, a
+missing field means "not advertised" (never "unlimited"), and a reader ignores
+unknown fields and values of the wrong type.
 
 A **pane payload** is
 

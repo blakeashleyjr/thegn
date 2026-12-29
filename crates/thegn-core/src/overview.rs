@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::approval_request::PendingApproval;
@@ -20,8 +21,8 @@ pub const MAX_LIMIT: usize = 500;
 pub const MAX_STRING_CHARS: usize = 200;
 
 /// The `overview.get` request.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct OverviewRequest {
     /// Restrict to one workspace (its repo root path).
     pub workspace: Option<String>,
@@ -37,7 +38,7 @@ impl OverviewRequest {
 }
 
 /// One worktree with its resolved attention.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WorktreeView {
     pub worktree: String,
     pub workspace: String,
@@ -50,7 +51,7 @@ pub struct WorktreeView {
 }
 
 /// One active roster (dispatch) row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct RosterView {
     pub issue_id: String,
     pub worktree: String,
@@ -61,7 +62,7 @@ pub struct RosterView {
 }
 
 /// One merge-queue or PR-queue entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct QueueView {
     /// The queue row's identity: worktree path (merge queue) or PR key.
     pub id: String,
@@ -74,7 +75,9 @@ pub struct QueueView {
 }
 
 /// One failing CI run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+// Renamed in the schema only: `CiView` is also a name frontends use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "OverviewCiView")]
 pub struct CiView {
     pub worktree: String,
     pub branch: String,
@@ -83,14 +86,16 @@ pub struct CiView {
 }
 
 /// Unread notification totals.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct NotificationCounts {
     pub unread: usize,
     pub by_kind: BTreeMap<String, usize>,
 }
 
 /// One event of today's calendar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+// Renamed in the schema only: `CalendarView` there is the calendar view topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(rename = "OverviewCalendarView")]
 pub struct CalendarView {
     pub title: String,
     pub start: String,
@@ -99,7 +104,7 @@ pub struct CalendarView {
 }
 
 /// The `overview.get` reply.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct OverviewReply {
     pub generated_at: i64,
     pub worktrees: Vec<WorktreeView>,

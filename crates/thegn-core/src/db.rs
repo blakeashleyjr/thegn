@@ -284,7 +284,9 @@ mod db_open_memo;
 /// v146: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
 /// v147: index remote_events.at_ms so the global age trim is an indexed range delete
 /// instead of a full journal scan on every append (HUNT2-perf-core-38).
-pub const SCHEMA_VERSION: i64 = 147;
+/// v148: agent_dispatches.daemon_epoch, the boot epoch of the daemon hosting a run (THE-4042).
+/// v149: lead_events, the Lead control-call log behind `thegn lead log` (THE-4058).
+pub const SCHEMA_VERSION: i64 = 149;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -918,7 +920,9 @@ fn validate_schema_operation(
 /// version before the new DB handle can escape. An error simply drops/unlocks
 /// the guard; no partially initialized `Db` is returned.
 struct MigrationGuard {
-    slot: MutexGuard<'static, Option<MigrationLease>>,
+    /// `None` in a process that installed no migration policy: it takes the
+    /// lease only to create the schema and keeps nothing afterwards.
+    slot: Option<MutexGuard<'static, Option<MigrationLease>>>,
     database: PathBuf,
     file: Option<std::fs::File>,
 }
@@ -945,10 +949,12 @@ impl MigrationGuard {
             }
             .into());
         }
-        *self.slot = Some(MigrationLease {
-            database: self.database.clone(),
-            file,
-        });
+        if let Some(slot) = self.slot.as_mut() {
+            **slot = Some(MigrationLease {
+                database: self.database.clone(),
+                file,
+            });
+        }
         Ok(())
     }
 }
@@ -967,6 +973,34 @@ struct SchemaAccess {
     _migration: Option<MigrationGuard>,
 }
 
+/// Create the shared schema from a process that installed no migration policy.
+///
+/// Creation spans many statements and `user_version` is stamped last, so two
+/// first openers that both read version 0 must not run it together: the loser
+/// would find the winner's tables under version 0 and refuse the database as
+/// unstamped. The same bootstrap lease the policy path uses orders them.
+fn bootstrap_without_policy(conn: &Connection, database: &Path) -> Result<SchemaAccess> {
+    let file = open_schema_lock(database)?;
+    if let BootstrapLease::Joined(version) =
+        wait_for_bootstrap_lease(&file, conn, database, SCHEMA_BOOTSTRAP_WAIT)?
+    {
+        return Ok(SchemaAccess {
+            version,
+            _migration: None,
+        });
+    }
+    // Another opener may have finished between our first read and the lease.
+    let version = query_user_version(conn)?;
+    Ok(SchemaAccess {
+        version,
+        _migration: (version == 0).then(|| MigrationGuard {
+            slot: None,
+            database: database.to_path_buf(),
+            file: Some(file),
+        }),
+    })
+}
+
 /// Join the process-lifetime shared schema lease, or (only when authorized)
 /// take its exclusive side for a pending migration. Re-read `user_version`
 /// after the lock is held to close the check/lock race.
@@ -983,6 +1017,9 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
                 required: SCHEMA_VERSION,
             }
             .into());
+        }
+        if initial == 0 {
+            return bootstrap_without_policy(conn, database);
         }
         return Ok(SchemaAccess {
             version: initial,
@@ -1084,7 +1121,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
     Ok(SchemaAccess {
         version: observed,
         _migration: Some(MigrationGuard {
-            slot,
+            slot: Some(slot),
             database: database.to_path_buf(),
             file: Some(file),
         }),
@@ -1192,12 +1229,12 @@ fn maybe_start_semantic_sweep() {
 }
 
 /// A no-migration handle for one cataloged operation on an already-existing
-/// schema. The held shared lease prevents an authorized controller from
+/// schema. When present, the shared lease prevents an authorized controller from
 /// migrating the file while this operation is using the older shape.
 pub struct CompatibleDb {
     db: Db,
     operation: SchemaOperation,
-    _schema_lease: std::fs::File,
+    _schema_lease: Option<std::fs::File>,
 }
 
 impl CompatibleDb {
@@ -1317,8 +1354,7 @@ impl Db {
                 } else {
                     Self::open_read_only_wal_at(&path)?
                 };
-                return peer
-                    .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
+                return peer.ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
             }
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
@@ -1331,7 +1367,7 @@ impl Db {
     #[track_caller]
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
         crate::db_open_stats::note_attempt(std::panic::Location::caller());
-        refuse_real_state_write(path);
+        refuse_real_state_write(path)?;
         // Only a missing file is absence. A directory, a dangling link or a
         // path that cannot be inspected is an error, not an empty store.
         if !Self::read_only_file_exists(path)? {
@@ -1725,6 +1761,7 @@ impl serde::Serialize for PrQueueRow {
 // Share/forward resurrection rows live in `models` (size-capped file); the
 // `crate::db::{ShareRow, ForwardRow}` paths stay valid via this re-export.
 pub use crate::db_dispatch::DispatchAdmissionDecision;
+pub use crate::db_dispatch::PlainAdmission;
 pub use crate::db_dispatch::ResumeDispatchConflict;
 pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};
@@ -1774,19 +1811,52 @@ pub(crate) fn db_path() -> PathBuf {
 
 /// Prevent test builds from writing through an opener to the user's live
 /// XDG state database. `test-utils` is enabled for dependent host and svc test
-/// binaries, including host integration tests; ordinary builds compile this
-/// into an inline no-op.
+/// binaries, including host integration tests.
+///
+/// Every build without a release stamp is also refused, as an error, a database
+/// under a state root marked as an installed instance's (THE-4035). `main`
+/// refuses the ambient root earlier; this covers explicit paths.
 #[inline]
-fn refuse_real_state_write(_path: &Path) {
+fn refuse_real_state_write(path: &Path) -> Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for component in suffix.iter().rev() {
+        resolved.push(component);
+    }
+    for candidate in [absolute.as_path(), resolved.as_path()] {
+        for ancestor in candidate.ancestors() {
+            if crate::instance::root_marker(ancestor).is_some() {
+                crate::instance::check_state_root(ancestor, crate::instance::RELEASE_STAMPED)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+    }
     #[cfg(any(test, feature = "test-utils"))]
     {
         let ambient = crate::testenv::ambient_state_roots();
         assert!(
-            !crate::testenv::is_real_state_path(_path, &util::home(), ambient),
+            !crate::testenv::is_real_state_path(path, &util::home(), ambient),
             "THE-744: refusing test write to real state path {}",
-            _path.display()
+            path.display()
         );
     }
+    Ok(())
 }
 
 /// Return the normalized shared path when `candidate` names, or might name,
@@ -1966,7 +2036,7 @@ impl Db {
 
     fn open_timed() -> Result<Db> {
         let path = db_path();
-        refuse_real_state_write(&path);
+        refuse_real_state_write(&path)?;
         // NOT memoized. Skipping this after the first open would save about four
         // syscalls and cost correctness twice over: one process opens many state
         // dirs (every test that isolates `XDG_STATE_HOME`), and a state dir
@@ -1997,18 +2067,21 @@ impl Db {
         // so a short CLI never leaves a second SQLite connection open at exit.
         // (A full init also prunes inline; the overlap on the first open after
         // a migration is an idempotent no-op.)
-        static PRUNE_ONCE: std::sync::Once = std::sync::Once::new();
+        // Every handle reports the process's count: a command's own handle is
+        // rarely the first, since loading the configuration opens one before.
+        static PRUNED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         if db.schema_mismatch.is_none() {
-            let mut pruned_notifications = 0;
-            PRUNE_ONCE.call_once(|| {
-                pruned_notifications = db.startup_prune();
+            let pruned_notifications = *PRUNED.get_or_init(|| {
+                let pruned = db.startup_pruned_notifications + db.startup_prune();
                 if SEMANTIC_SWEEP_PATH.set(path.clone()).is_err() {
                     tracing::debug!("semantic sweep database path was already recorded");
                 }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 maybe_start_semantic_sweep();
+                pruned
             });
-            db.startup_pruned_notifications += pruned_notifications;
+            db.startup_pruned_notifications =
+                db.startup_pruned_notifications.max(pruned_notifications);
         }
         Ok(db)
     }
@@ -2046,7 +2119,7 @@ impl Db {
         busy_timeout: std::time::Duration,
     ) -> Result<Db> {
         crate::db_open_stats::note_attempt(std::panic::Location::caller());
-        refuse_real_state_write(path);
+        refuse_real_state_write(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir);
@@ -2108,7 +2181,7 @@ impl Db {
     ) -> Result<Option<CompatibleDb>> {
         crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if operation.access() == SchemaRequirementAccess::ReadWrite {
-            refuse_real_state_write(path);
+            refuse_real_state_write(path)?;
         }
         // `None` is reserved for a missing file: callers bootstrap on it.
         if !Self::read_only_file_exists(path)? {
@@ -2121,8 +2194,28 @@ impl Db {
         // real user state.
         let database = canonical_shared_database(path)
             .unwrap_or_else(|| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-        let lease = open_schema_lock(&database)?;
-        try_shared_lock(&lease, &database)?;
+        let lease_path = schema_lock_path(&database);
+        let lease = if operation.access() == SchemaRequirementAccess::Read {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lease_path)
+            {
+                Ok(lease) => Some(lease),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "open existing schema lease {}: {error}",
+                        lease_path.display()
+                    ));
+                }
+            }
+        } else {
+            Some(open_schema_lock(&database)?)
+        };
+        if let Some(lease) = lease.as_ref() {
+            try_shared_lock(lease, &database)?;
+        }
 
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             restrict_database_files_to_owner(path);
@@ -2358,7 +2451,7 @@ impl Db {
     /// [`ALLOW_OLD_BUILD_ENV`] escape hatch, so the tolerant branch is
     /// reachable (and testable) without mutating process-global environment.
     pub fn open_at_allowing_older_build(path: &std::path::Path) -> Result<Db> {
-        refuse_real_state_write(path);
+        refuse_real_state_write(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
@@ -2428,7 +2521,8 @@ impl Db {
             && ver == SCHEMA_VERSION
             && shared_path.is_some()
         {
-            let schema_cookie: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            let schema_cookie: i64 =
+                conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
             shared_path.and_then(|path| {
                 db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
             })
@@ -2619,6 +2713,8 @@ impl Db {
                     crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
                     crate::db_control::verify_control_idempotency_schema(&conn)?;
                     crate::db_migrate::verify_v147_schema(&conn)?;
+                    crate::db_migrate::verify_v148_schema(&conn)?;
+                    crate::db_lead_events::verify_v149_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3400,6 +3496,8 @@ impl Db {
         crate::db_control::migrate_pairing_allow_topics(&conn)?;
         crate::db_control::migrate_control_idempotency(&conn)?;
         crate::db_migrate::migrate_v147(&conn)?;
+        crate::db_migrate::migrate_v148(&conn)?;
+        crate::db_lead_events::migrate_v149(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3540,6 +3638,8 @@ impl Db {
             crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
             crate::db_control::verify_control_idempotency_schema(&conn)?;
             crate::db_migrate::verify_v147_schema(&conn)?;
+            crate::db_migrate::verify_v148_schema(&conn)?;
+            crate::db_lead_events::verify_v149_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3623,7 +3723,7 @@ impl Db {
         }
     }
 
-    /// Expired read notifications deleted by this handle's startup prune.
+    /// Expired read notifications deleted by this process's startup prune.
     pub fn startup_pruned_notifications(&self) -> usize {
         self.startup_pruned_notifications
     }

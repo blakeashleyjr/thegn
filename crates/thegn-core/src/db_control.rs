@@ -335,6 +335,15 @@ const ROUTE_CREDENTIAL_ROTATION_COLS: &str = "operation_id, owner, worktree, gen
     predecessor_pairing_id, successor_pairing_id, state, updated_at";
 
 impl ControlStore for Db {
+    fn worktree_repo_roots(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT worktree, repo_path FROM worktrees \
+             WHERE repo_path IS NOT NULL AND repo_path != ''",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     fn put_daemon(&self, row: &DaemonRow) -> Result<()> {
         self.conn().execute(
             "INSERT OR REPLACE INTO daemons \
@@ -748,6 +757,20 @@ impl ControlStore for Db {
         )?;
         Ok(changed > 0)
     }
+
+    fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairings \
+               WHERE bound_peer = ?1 AND kind = 'token' AND revoked_at IS NULL \
+                 AND approved_at IS NOT NULL \
+                 AND (expires_at IS NULL OR expires_at > ?2) \
+                 AND NOT EXISTS (SELECT 1 FROM pairings parent \
+                   WHERE parent.pairing_id = pairings.parent_id \
+                     AND parent.kind = 'code' AND parent.revoked_at IS NOT NULL))",
+            params![peer, now_ms],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
 }
 
 /// Reply bodies one principal may keep for replay, in total.
@@ -987,6 +1010,27 @@ impl IdempotencyStore for Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::WorkspaceStore;
+
+    #[test]
+    fn worktree_repo_roots_lists_registered_roots() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/r", "/r/wt", "main", None, None)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE worktrees SET repo_path = NULL WHERE worktree = '/r/wt'",
+                [],
+            )
+            .unwrap();
+        db.put_worktree("tab", "/r", "/r/wt-2", "main", None, None)
+            .unwrap();
+
+        assert_eq!(
+            db.worktree_repo_roots().unwrap(),
+            [("/r/wt-2".into(), "/r".into())]
+        );
+    }
 
     fn idem_record(key: &str, state: IdempotencyState) -> IdempotencyRecord {
         IdempotencyRecord {
@@ -1349,6 +1393,31 @@ mod tests {
     }
 
     #[test]
+    fn has_live_bound_peer_ignores_revoked_unapproved_and_expired_rows() {
+        let db = Db::open_memory().unwrap();
+        let mut live = pairing("live", "token", "h1", None);
+        live.bound_peer = Some("peer-live".into());
+        db.put_pairing(&live).unwrap();
+        let mut revoked = pairing("revoked", "token", "h2", None);
+        revoked.bound_peer = Some("peer-revoked".into());
+        db.put_pairing(&revoked).unwrap();
+        db.revoke_pairing("revoked", 2_000).unwrap();
+        let mut unapproved = pairing("unapproved", "token", "h3", None);
+        unapproved.bound_peer = Some("peer-unapproved".into());
+        unapproved.approved_at = None;
+        db.put_pairing(&unapproved).unwrap();
+        let mut expired = pairing("expired", "token", "h4", Some(5_000));
+        expired.bound_peer = Some("peer-expired".into());
+        db.put_pairing(&expired).unwrap();
+
+        assert!(db.has_live_bound_peer("peer-live", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-other", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-revoked", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-unapproved", 10_000).unwrap());
+        assert!(!db.has_live_bound_peer("peer-expired", 10_000).unwrap());
+    }
+
+    #[test]
     fn bind_pairing_peer_skips_revoked_and_code_rows() {
         let db = Db::open_memory().unwrap();
         db.put_pairing(&pairing("gone", "token", "h1", None))
@@ -1457,10 +1526,16 @@ mod tests {
 
         let mut rewritten_successor = pending.clone();
         rewritten_successor.successor_pairing_id = Some("other-public-id".into());
-        assert!(db.put_route_credential_rotation(&rewritten_successor).is_err());
+        assert!(
+            db.put_route_credential_rotation(&rewritten_successor)
+                .is_err()
+        );
         let mut rewritten_predecessor = pending.clone();
         rewritten_predecessor.predecessor_pairing_id = None;
-        assert!(db.put_route_credential_rotation(&rewritten_predecessor).is_err());
+        assert!(
+            db.put_route_credential_rotation(&rewritten_predecessor)
+                .is_err()
+        );
         assert_eq!(db.route_credential_rotations().unwrap(), vec![pending]);
     }
 
@@ -1682,7 +1757,11 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let code = pairing("code-race", "code", "hash-code", Some(9_000));
         db.put_pairing(&code).unwrap();
-        assert!(db.redeem_pairing_code("code-race", 2_000).unwrap().is_some());
+        assert!(
+            db.redeem_pairing_code("code-race", 2_000)
+                .unwrap()
+                .is_some()
+        );
         assert!(db.revoke_pairing("code-race", 2_100).unwrap());
 
         // A redeem racing a revoke can mint after the cascade already ran;

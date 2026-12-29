@@ -32,7 +32,7 @@ push the requested status, project, and text query filters to Linear. When no
 status is specified, listings SHALL include backlog, todo, and in-progress
 issues and exclude done and canceled issues. The `open` status alias SHALL
 mean those same three active statuses. Unknown status names SHALL return an
-invalid argument error on the HTTP and gRPC control surfaces.
+invalid argument error on the HTTP control surface.
 Linear issue searches SHALL apply the configured team pin to every provider
 page.
 
@@ -90,7 +90,7 @@ has at least one of the requested label names.
 
 #### Scenario: An unknown control API status is rejected
 
-- **WHEN** an HTTP or gRPC caller supplies a status name the control surface
+- **WHEN** an HTTP caller supplies a status name the control surface
   does not recognize
 - **THEN** the request returns an invalid argument error without listing
   issues
@@ -315,6 +315,24 @@ SHALL be resolved to the provider's issue id before the create mutation.
 - **WHEN** a caller requests a label that does not exist in the configured
   Linear account
 - **THEN** creation returns an error before sending the create mutation
+
+### Requirement: Linear issues accept comments
+
+The Linear provider SHALL post comments on an issue named by its identifier and
+SHALL report the comment capability. The issue identifier and comment body SHALL
+be sent as GraphQL variables. The provider SHALL return an error when Linear
+does not confirm that the comment was created.
+
+#### Scenario: Comment on a Linear issue
+
+- **WHEN** a caller posts a comment on `linear:ABC-123`
+- **THEN** the provider creates the comment on issue `ABC-123` with the body
+  unchanged
+
+#### Scenario: Linear does not confirm the comment
+
+- **WHEN** Linear answers the comment mutation with an error or without success
+- **THEN** the caller receives an error instead of a posted confirmation
 
 ### Requirement: Router reads validate tracker identity per row and per request
 

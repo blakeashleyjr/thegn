@@ -25,8 +25,8 @@ show in the overlay or help search. -->
   later request.
 - A phone token expires after 30 days idle, and always after 90 days from
   creation.
-- ⚠ No `thegn pair` verb issues a phone pairing code yet. See Known limits
-  below.
+- `thegn pair phone` issues the invitation as a QR code or an owner-only file,
+  never as an HTTP link.
 - If you lose a phone, run `thegn pair revoke <id>`.
 
 <!-- proof: default six: thegn_core::device_policy::tests::phone_default_allows_exactly_six_capabilities;
@@ -37,7 +37,7 @@ Iroh-only redeem: thegn_svc::control::auth::tests::redeem_device_code_without_ir
 peer binding at redeem: thegn_svc::control::auth::tests::redeem_device_code_copies_policy_and_binds_peer;
 peer check per request: thegn_svc::control::tests::device_token_from_bound_peer_is_ok;
 expiry defaults: thegn_core::config_daemon::tests::device_token_days_default_30_and_90;
-no phone issuance: source inspection of crates/thegn-host/src/cmd/pair.rs (no phone verb), source, not a test;
+phone issuance: thegn-host tests/serve_iroh_relay_process.rs pair_phone_prints_a_qr_code_and_no_http_link;
 lost phone revoke: thegn_svc::control::tests::missing_revoked_and_expired_tokens_are_401 (revoked token is 401) -->
 
 ## Pairing
@@ -51,10 +51,13 @@ hash only: source, not a test: crates/thegn-svc/src/control/auth.rs mint stores 
 TTL: source, not a test: crates/thegn-host/src/cmd/pair.rs New computes expires from ttl_mins -->
 
 A phone code redeems only over an Iroh connection. Over Unix or plain TCP the
-redeem is refused, and the code stays unused. thegn records the Iroh endpoint
-id of the connection that redeemed it.
+redeem is refused, and the code stays unused. A caller that holds the live
+code's secret is told to use Iroh. A wrong secret or a dead code gets the same
+refusal as an unknown code. thegn records the Iroh endpoint id of the
+connection that redeemed it.
 
-<!-- proof: thegn_svc::control::auth::tests::redeem_device_code_without_iroh_peer_is_refused_and_not_consumed (non-Iroh peers are refused and the code stays redeemed_at = None; a wrong secret does not consume);
+<!-- proof: thegn_svc::control::tests::device_code_over_tcp_is_401_and_still_redeemable_over_iroh (the refusal names Iroh);
+thegn_svc::control::auth::tests::redeem_device_code_without_iroh_peer_is_refused_and_not_consumed (non-Iroh peers are refused and the code stays redeemed_at = None; a wrong secret does not consume);
 thegn_svc::control::auth::tests::redeem_device_code_copies_policy_and_binds_peer (bound_peer set) -->
 
 Every later request with that phone token must come from the same Iroh
@@ -104,13 +107,12 @@ thegn_core::control_invite::tests::debug_redacts_invitation_code (Debug hides th
 thegn_core::control_invite::tests::generated_invitation_and_qr_text_respect_the_input_limit;
 thegn_core::control_invite::tests::v2_round_trips_relay_urls -->
 
-No `thegn pair` verb issues a phone pairing QR code yet. The invitation format
-above is defined, and `thegn pair direct new` writes an invitation file that
-`thegn pair direct redeem` reads back. A phone-specific issuance command is
-not available in this build.
+`thegn pair phone` prints this QR code for a phone code, or writes the same
+invitation to an owner-only file with `--out`. `thegn pair direct new` does the
+same for a desktop client, and `thegn pair direct redeem` reads its file back.
 
-<!-- proof: no phone issuance: source inspection of crates/thegn-host/src/cmd/pair.rs (PairAction has New, List, Revoke, Approve and Direct only), source, not a test;
-direct invitation file: source, not a test: crates/thegn-host/src/cmd/pair.rs run_direct writes Invitation::encode to --out and read_invitation parses JSON or QR text -->
+<!-- proof: phone invitation: thegn-host tests/serve_iroh_relay_process.rs pair_phone_invitation_redeems_over_iroh_to_a_parked_bound_token;
+invitation file: source, not a test: crates/thegn-host/src/cmd/pair.rs PreparedInvitation writes Invitation::encode to --out and read_invitation parses JSON or QR text -->
 
 ## What a phone can do
 
@@ -149,10 +151,12 @@ as one byte. The daemon enforces the stored policy's `max_input_bytes`.
 <!-- proof: thegn_core::device_policy::tests::input_over_cap_is_refused and input_at_cap_is_allowed (the 4096 default);
 thegn_svc::control::tests::device_token_input_over_cap_is_403 (uses a stored 512-byte limit, counts Enter, and reports the stored limit) -->
 
-A phone token cannot use gRPC, even over the local Unix socket.
+A phone token is refused over the TCP listener and over the local Unix socket,
+even when local admin is off; it works only from the Iroh peer that redeemed it.
 
-<!-- proof: thegn_svc::control::tests::grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer;
-thegn_svc::control::tests::device_token_is_refused_on_every_grpc_method -->
+<!-- proof: thegn_svc::control::tests::device_token_from_tcp_is_401;
+thegn_svc::control::tests::device_token_from_unix_socket_is_401_even_with_local_admin_off;
+thegn_svc::control::tests::device_token_from_other_iroh_peer_is_401 -->
 
 Device-policy refusals are written to the audit log with the outcome
 `device_policy`. A call refused for insufficient scope is audited as
@@ -239,7 +243,7 @@ thegn-host cmd::pair::tests::pair_list_device_cell_dashes_when_absent -->
 A revoked token is refused with 401 on its next call. Revoking closes ordinary
 established event and attach streams with a policy close frame within five
 seconds and rejects attach input as soon as revocation is observed; see
-[THE-3124](https://linear.app/blakeashley/issue/THE-3124/revoking-a-pairing-does-not-close-its-live-event-or-attach-streams).
+THE-3124.
 Under the default phone policy a device token cannot open those streams today,
 so the closure behavior is tested with an ordinary token.
 
@@ -251,20 +255,16 @@ ordinary-token test: thegn_core::device_policy::tests::every_verb_has_an_explici
 
 ## Known limits
 
-- **No `thegn pair` verb issues a phone pairing code yet.** A phone code has to
-  be minted outside the CLI. The invitation QR format above is defined, but the
-  phone-specific issuance command has not landed.
 - **Under the default phone policy, device tokens open no event or attach
   streams today.** `events` and `sessions.attach` are not among the six
   capabilities, so a phone polls with `sessions.snapshot` and `sessions.wait`.
-- **The n0 relay sees endpoint metadata, not content.** Phones do not use an
-  Iroh relay today; the only relayed path is the opt-in call-home listener. On
-  that path n0 can see endpoint ids, registration and connection timing,
+- **The n0 relay sees endpoint metadata, not content.** A phone uses a relay
+  only when its invitation lists one, which needs `thegn serve --iroh-relay` or
+  `--relay-url`. On a path through n0's relays, n0 can see endpoint ids, registration and connection timing,
   connection source IPs and byte volume. It forwards encrypted QUIC packets and
   cannot read their content. See `docs/dev/iroh-relay-hosting.md`.
 
-<!-- proof: no phone issuance: source inspection of crates/thegn-host/src/cmd/pair.rs (PairAction has no phone verb), source, not a test;
-no streams: thegn_core::device_policy::tests::every_verb_has_an_explicit_decision (Events and Attach refused under the default policy);
+<!-- proof: no streams: thegn_core::device_policy::tests::every_verb_has_an_explicit_decision (Events and Attach refused under the default policy);
 thegn_svc::control::tests::a_device_token_cannot_mint_a_ws_ticket_even_when_its_policy_allows_it;
 source, not a test: crates/thegn-core/src/device_policy.rs check_worktree_fence refuses Events and Views for devices even if a policy names them;
-relay: source-based exception, no test: docs/dev/iroh-relay-hosting.md "What thegn uses today, by transport" and "What n0 can see" (phones are bearer-token HTTP; only the opt-in call-home path uses n0, whose relay sees endpoint ids, registration and connection timing, connection source IPs and byte volume, never QUIC content). -->
+relay: source-based exception, no test: crates/thegn-host/src/cmd/pair.rs phone_endpoint (the invitation lists only given or served relays) and docs/dev/iroh-relay-hosting.md "What n0 can see" (the relay sees endpoint ids, registration and connection timing, connection source IPs and byte volume, never QUIC content). -->

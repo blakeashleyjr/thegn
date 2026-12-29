@@ -226,8 +226,8 @@ pub fn implicit_local_admin(
 /// Strip the `Bearer` auth scheme from an `Authorization` value and return the
 /// trimmed credential. The scheme is matched case-insensitively (RFC 9110
 /// §11.1: auth schemes are case-insensitive), so `bearer <t>` and
-/// `BEARER <t>` are accepted like `Bearer <t>`. Shared by the HTTP and gRPC
-/// adapters so both transports parse the header identically.
+/// `BEARER <t>` are accepted like `Bearer <t>`. Shared by the HTTP adapters
+/// so every route parses the header identically.
 pub fn strip_bearer_scheme(value: &str) -> Option<&str> {
     const SCHEME: &str = "bearer";
     let scheme = value.get(..SCHEME.len())?;
@@ -700,11 +700,27 @@ fn is_reserved_label(label: &str) -> bool {
         || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
 }
 
+/// A live phone code was presented with its correct secret over a transport
+/// that carries no Iroh endpoint identity. The code is not consumed. Only a
+/// caller that already holds the secret sees this, so it reveals nothing about
+/// which codes exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrohRedeemRequired;
+
+impl std::fmt::Display for IrohRedeemRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this phone pairing code must be redeemed over Iroh")
+    }
+}
+
+impl std::error::Error for IrohRedeemRequired {}
+
 /// Redeem a pairing code for a fresh control token (the unauthenticated
 /// `/v1/pair` flow). Verifies the code's secret hash, consumes it atomically,
 /// and mints a `kind = "token"` row inheriting the code's scope. The returned
 /// [`Minted`] row is already persisted. With `require_approval` the token is
-/// parked (`approved_at` NULL) — unusable until `approve_pairing`.
+/// parked (`approved_at` NULL) — unusable until `approve_pairing`. A live phone
+/// code presented without an Iroh `peer` fails with [`IrohRedeemRequired`].
 pub fn redeem(
     store: &dyn ControlStore,
     code: &str,
@@ -737,7 +753,17 @@ pub fn redeem(
     let phone_peer = if row.device_kind.as_deref() == Some("phone") {
         match peer {
             Some(PeerIdentity::IrohEndpointId(endpoint)) => Some(endpoint.clone()),
-            _ => return Ok(None),
+            _ => {
+                // A dead code keeps the generic refusal: Iroh would not help.
+                let dead = row.redeemed_at.is_some()
+                    || row.revoked_at.is_some()
+                    || row.expires_at.is_some_and(|expires| expires <= now_ms);
+                return if dead {
+                    Ok(None)
+                } else {
+                    Err(IrohRedeemRequired.into())
+                };
+            }
         }
     } else {
         None
@@ -948,7 +974,11 @@ pub(super) mod tests {
     /// A [`Db`]-backed store whose full-table `pairings()` scan panics, so a
     /// redeem that still scans every row fails the test (THE-3333). It also
     /// counts `pairing_for_auth` reads, for the one-read-per-request tests.
-    pub(crate) struct NoScanStore(Db, std::sync::atomic::AtomicUsize);
+    pub(crate) struct NoScanStore(
+        Db,
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    );
 
     impl NoScanStore {
         pub(crate) fn new() -> Self {
@@ -956,11 +986,19 @@ pub(super) mod tests {
         }
 
         pub(crate) fn from_db(db: Db) -> Self {
-            Self(db, std::sync::atomic::AtomicUsize::new(0))
+            Self(
+                db,
+                std::sync::atomic::AtomicUsize::new(0),
+                std::sync::atomic::AtomicUsize::new(0),
+            )
         }
 
         pub(crate) fn auth_reads(&self) -> usize {
             self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        pub(crate) fn pairing_lookups(&self) -> usize {
+            self.2.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -1070,6 +1108,7 @@ pub(super) mod tests {
             panic!("redeem must look the code up by id, not scan every pairing row")
         }
         fn pairing_by_id(&self, pairing_id: &str) -> anyhow::Result<Option<PairingRow>> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.0.pairing_by_id(pairing_id)
         }
         fn pairing_for_auth(
@@ -1098,6 +1137,9 @@ pub(super) mod tests {
         }
         fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> anyhow::Result<bool> {
             self.0.bind_pairing_peer(pairing_id, peer)
+        }
+        fn has_live_bound_peer(&self, peer: &str, now_ms: i64) -> anyhow::Result<bool> {
+            self.0.has_live_bound_peer(peer, now_ms)
         }
         fn pending_pairing(
             &self,
@@ -1395,17 +1437,25 @@ pub(super) mod tests {
             Some(PeerIdentity::TrustedInternal),
         ];
         for peer in peers {
-            assert!(
-                redeem(&db, &code.token, "phone", false, 0, peer.as_ref(), 2_000)
-                    .unwrap()
-                    .is_none()
-            );
+            let error = redeem(&db, &code.token, "phone", false, 0, peer.as_ref(), 2_000)
+                .err()
+                .expect("a phone code needs an Iroh peer");
+            assert!(error.is::<IrohRedeemRequired>(), "{error:#}");
             let stored = db.pairing_by_id(&code.row.pairing_id).unwrap().unwrap();
             assert_eq!(stored.redeemed_at, None);
         }
 
         let (kind, parts) = parse_token(&code.token).unwrap();
         let wrong_secret = format_token(kind, &parts.id, &"0".repeat(TOKEN_SECRET_HEX));
+        // Neither a wrong secret nor an expired code learns that it is a phone
+        // code.
+        for (token, now) in [(&wrong_secret, 2_000), (&code.token, 60_000)] {
+            assert!(
+                redeem(&db, token, "phone", false, 0, None, now)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let iroh_peer = PeerIdentity::IrohEndpointId("authenticated-endpoint".into());
         assert!(
             redeem(

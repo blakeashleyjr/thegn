@@ -713,6 +713,7 @@ fn recorded_ssh_scripts(log: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn fake_ssh_recorder(scratch: &Path) -> (String, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = scratch.join("bin");
@@ -996,7 +997,7 @@ fn prepare_sandbox_env_refuses_unrepresentable_hidden_paths_before_host_fallback
         .expect_err("unrepresentable hidden paths must refuse before host fallback");
     let halt = error
         .downcast_ref::<crate::agent::SandboxHalt>()
-        .expect("hidden-path policy must surface as a pane halt");
+        .unwrap_or_else(|| panic!("hidden-path policy must surface as a pane halt: {error:#}"));
     assert!(
         halt.reason.contains("hidden-path-unrepresentable"),
         "{}",
@@ -2219,8 +2220,7 @@ fn env_halt_reason_overlay_parse_keeps_canonical_agent_only_placement_label() {
             "env = \"worker\"\n[[[not toml\n",
         )
         .unwrap();
-        let cfg: Config =
-            toml::from_str("[env.worker]\nplacement = \"agent-only\"\n").unwrap();
+        let cfg: Config = toml::from_str("[env.worker]\nplacement = \"agent-only\"\n").unwrap();
         let wt = std::env::temp_dir()
             .join(format!("tg-halt-overlay-worker-{}", std::process::id()))
             .to_string_lossy()
@@ -3659,6 +3659,7 @@ fn launch_creates_a_bundle_credential_home_owner_only() {
 
 #[test]
 fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() {
+    let _state = crate::testenv::IsolatedState::new();
     let mut cfg = Config::default();
     // Host-semantics fixture: a `sealed` profile refuses a host landing.
     cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
@@ -3847,6 +3848,7 @@ fn bare_remote_ssh_honors_fail_closed_floor() {
 
 #[test]
 fn prepare_remote_ssh_carries_exact_target_for_route_credential() {
+    let _state = crate::testenv::IsolatedState::new();
     let mut cfg = Config::default();
     // Host-semantics fixture: a `sealed` profile refuses a host landing.
     cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
@@ -6508,6 +6510,7 @@ fn unset_sprites_headless_withholds_and_names_the_config_key() {
     let grant = thegn_core::provider_credentials::model_grant(
         EnvProviderKind::Sprites,
         ModelCredentials::None,
+        false,
     );
     assert!(!grant.env_keys && !grant.login_files);
     let notice = sprites_withheld_notice(
@@ -6565,7 +6568,8 @@ fn compose_spec_resolved_reuses_the_callers_expanded_agent_env() {
     let dir = tempfile::tempdir().expect("secret dir");
     let secret = dir.path().join("token");
     let write_secret = |value: &str| {
-        thegn_core::fsperm::write_owner_only_atomic(&secret, value.as_bytes())
+        thegn_core::fsperm::open_rooted_dir(dir.path())
+            .and_then(|root| root.publish_owner_only_file("token".as_ref(), value.as_bytes()))
             .expect("owner-only secret");
     };
     write_secret("first-read");
@@ -6606,6 +6610,13 @@ fn compose_spec_resolved_reuses_the_callers_expanded_agent_env() {
             .env
             .contains(&("API_TOKEN".into(), "second-read".into()))
     );
+
+    let contract: Vec<_> = spec
+        .env
+        .iter()
+        .filter(|(key, _)| key == "THEGN_CONTRACT")
+        .collect();
+    assert_eq!(contract, [&("THEGN_CONTRACT".into(), "1".into())]);
 
     // The public entry point still resolves the env itself for callers that
     // have not (the wizard, tests).
@@ -6692,7 +6703,10 @@ fn compose_spec_skips_agent_env_expansion_when_the_command_is_refused() {
         )
     });
     let error = result.expect_err("permission policy hold refuses the launch");
-    assert!(format!("{error:#}").contains("permission policy hold"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("permission policy hold"),
+        "{error:#}"
+    );
     assert!(
         !log.contains("file secret refused"),
         "a refused command must not expand agent env secrets: {log}"
