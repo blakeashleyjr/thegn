@@ -2,9 +2,10 @@
 //!
 //! One private directory per project holds one JSON record per attempt. This
 //! module owns everything about that store that does not depend on the
-//! provider: opening the directory, reading and publishing records, and the one
-//! lock that serializes a reservation, an owner's writes and a recovery's
-//! compare-and-swap. What a record contains, what a ledger is pinned to and how
+//! provider: opening the directory, reading and publishing the attempt records
+//! and the binding, and the one lock that serializes a reservation, an owner's
+//! writes and a recovery's compare-and-swap. What a record or a binding
+//! contains, what a changed binding means (a refusal, or a new epoch) and how
 //! an attempt is reserved stay with each executor (`crate::sprites::job`,
 //! `crate::vercel::job`), as inherent methods on its own [`AttemptStore`]
 //! instantiation.
@@ -24,7 +25,7 @@ use thegn_cas::Digest;
 use thegn_core::fsperm::{PrivateDir, ensure_private_dir, open_private_dir, owned_by_current_user};
 use thegn_job_spec::Recipe;
 
-use crate::sprites::job::{
+use super::attempt::{
     AttemptState, Cleanup, OwnerLease, attempt_file, attempt_from_file, state_name,
 };
 
@@ -32,7 +33,7 @@ use crate::sprites::job::{
 pub(crate) const RECORD_LIMIT: u64 = 256 * 1024;
 
 /// The record naming what a ledger directory is pinned to.
-pub(crate) const BINDING_FILE: &str = "binding.json";
+const BINDING_FILE: &str = "binding.json";
 
 const RESERVE_LOCK: &str = ".reserve.lock";
 
@@ -51,6 +52,8 @@ pub trait LedgerRecord: Serialize + DeserializeOwned + Clone + PartialEq {
     /// The directory under `<state home>/thegn/` holding this provider's
     /// per-project ledgers.
     const LEDGER_DIR: &'static str;
+    /// What a ledger directory is pinned to.
+    type Binding: Serialize + DeserializeOwned;
 
     fn attempt(&self) -> u64;
     /// The running owner's lease, when a run holds one.
@@ -233,9 +236,30 @@ impl<R: LedgerRecord> AttemptStore<R> {
         Ok(Some(record))
     }
 
-    /// Every attempt record in `root`, in directory order.
-    fn read_all(&self, root: &PrivateDir) -> Result<Vec<R>> {
-        let mut records = Vec::new();
+    /// The binding this ledger directory is pinned to.
+    pub fn binding(&self) -> Result<Option<R::Binding>> {
+        let Some(root) = self.open(false)? else {
+            return Ok(None);
+        };
+        self.read_binding(&root)
+    }
+
+    pub(crate) fn read_binding(&self, root: &PrivateDir) -> Result<Option<R::Binding>> {
+        self.read_record(root, BINDING_FILE)
+    }
+
+    /// Pin the ledger to `binding`, atomically. The caller holds the ledger lock.
+    pub(crate) fn write_binding(&self, root: &PrivateDir, binding: &R::Binding) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(binding)
+            .with_context(|| format!("{} job ledger: encode", R::PROVIDER))?;
+        root.write_owner_only_atomic(BINDING_FILE, &bytes)
+            .with_context(|| format!("{} job ledger: cannot publish the binding", R::PROVIDER))?;
+        Ok(())
+    }
+
+    /// Visit every attempt record in `root`, in directory order, one at a time:
+    /// the history is unbounded, so a scan must not hold all of it.
+    fn for_each_record(&self, root: &PrivateDir, mut visit: impl FnMut(R)) -> Result<()> {
         for name in root
             .file_names()
             .with_context(|| format!("{} job ledger: cannot list", R::PROVIDER))?
@@ -247,10 +271,10 @@ impl<R: LedgerRecord> AttemptStore<R> {
                 continue;
             }
             if let Some(record) = self.read_record(root, name)? {
-                records.push(record);
+                visit(record);
             }
         }
-        Ok(records)
+        Ok(())
     }
 
     /// Every attempt record, oldest first. A record that cannot be read is an
@@ -259,7 +283,8 @@ impl<R: LedgerRecord> AttemptStore<R> {
         let Some(root) = self.open(false)? else {
             return Ok(Vec::new());
         };
-        let mut records = self.read_all(&root)?;
+        let mut records = Vec::new();
+        self.for_each_record(&root, |record| records.push(record))?;
         records.sort_by_key(R::attempt);
         Ok(records)
     }
@@ -380,18 +405,23 @@ impl<R: LedgerRecord> AttemptStore<R> {
 
     /// Spend already committed by this project's attempts.
     pub(crate) fn committed_micros(&self, root: &PrivateDir) -> Result<u64> {
-        Ok(self
-            .read_all(root)?
-            .iter()
-            .map(R::committed_micros)
-            .fold(0, u64::saturating_add))
+        let mut committed = 0u64;
+        self.for_each_record(root, |record| {
+            committed = committed.saturating_add(record.committed_micros());
+        })?;
+        Ok(committed)
     }
 }
 
 /// Take the ledger lock, retrying a held one with a short backoff for at most
-/// `LEDGER_LOCK_WAIT`.
+/// `LEDGER_LOCK_WAIT`. Past that bound the lock is refused even if its holder
+/// has just let go, so an operation that waited too long never writes late.
 pub(crate) fn lock_ledger(root: &PrivateDir, provider: &str) -> Result<std::fs::File> {
-    lock_ledger_with_wait(root, provider, LEDGER_LOCK_WAIT, std::thread::sleep)
+    lock_ledger_with_wait(root, provider, LEDGER_LOCK_WAIT, |duration| {
+        #[cfg(test)]
+        contention::report();
+        std::thread::sleep(duration);
+    })
 }
 
 fn lock_ledger_with_wait(
@@ -409,15 +439,16 @@ fn lock_ledger_with_wait(
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => {
-                let waited = started.elapsed();
-                if waited >= max_wait {
+                wait(backoff.min(max_wait.saturating_sub(started.elapsed())));
+                // Checked after the wait, so a sleep that overran the budget
+                // never leads to another attempt.
+                if started.elapsed() >= max_wait {
                     bail!(
                         "{provider} job ledger: the ledger lock stayed busy for {}ms; \
                          another attempt is reserving; retry",
                         max_wait.as_millis()
                     );
                 }
-                wait(backoff.min(max_wait - waited));
                 backoff = (backoff * 2).min(Duration::from_millis(100));
             }
             Err(std::fs::TryLockError::Error(error)) => {
@@ -429,10 +460,50 @@ fn lock_ledger_with_wait(
     }
 }
 
+/// Lets a test act once an operation is really waiting for the ledger lock,
+/// instead of guessing from elapsed time.
+#[cfg(test)]
+pub(crate) mod contention {
+    use std::cell::RefCell;
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::JoinHandle;
+
+    thread_local! {
+        static OBSERVER: RefCell<Option<Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    /// Called by `lock_ledger` each time it finds the lock held.
+    pub(super) fn report() {
+        if let Some(observer) = OBSERVER.take() {
+            observer.send(()).expect("the test awaits the contention");
+        }
+    }
+
+    /// Run `op` on its own thread and return once it has found the ledger lock,
+    /// which the caller holds, busy. Panics when `op` ends without waiting for
+    /// the lock: its unused sender is dropped, which ends the `recv`.
+    pub(crate) fn spawn_contending<T: Send + 'static>(
+        op: impl FnOnce() -> T + Send + 'static,
+    ) -> JoinHandle<T> {
+        let (observer, contended) = channel();
+        let worker = std::thread::spawn(move || {
+            OBSERVER.set(Some(observer));
+            let result = op();
+            OBSERVER.set(None);
+            result
+        });
+        contended
+            .recv()
+            .expect("the operation must wait for the held ledger lock");
+        worker
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
 
+    use super::contention::spawn_contending;
     use super::*;
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -447,6 +518,7 @@ mod tests {
     impl LedgerRecord for TestRow {
         const PROVIDER: &'static str = "test";
         const LEDGER_DIR: &'static str = "test-jobs";
+        type Binding = String;
 
         fn attempt(&self) -> u64 {
             self.attempt
@@ -526,23 +598,49 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_released_after_the_budget_is_still_refused() {
+        let (_dir, store) = store();
+        let root = store.open(true).unwrap().unwrap();
+        let mut held = Some(lock_ledger(&root, "test").unwrap());
+        let max_wait = Duration::from_millis(20);
+        // The one sleep overruns the budget, and the holder lets go during it.
+        let error = lock_ledger_with_wait(&root, "test", max_wait, |_| {
+            std::thread::sleep(max_wait);
+            drop(held.take());
+        })
+        .expect_err("the budget is spent, so the free lock is not taken");
+        assert!(
+            format!("{error:#}").contains("stayed busy for 20ms"),
+            "{error:#}"
+        );
+        assert!(held.is_none(), "the holder had let go");
+        lock_ledger(&root, "test").expect("a retry succeeds");
+    }
+
+    #[test]
+    fn the_binding_round_trips_and_is_replaced() {
+        let (_dir, store) = store();
+        assert_eq!(store.binding().unwrap(), None);
+        let root = store.open(true).unwrap().unwrap();
+        assert_eq!(store.read_binding(&root).unwrap(), None);
+        for pin in ["one", "two"] {
+            store.write_binding(&root, &pin.to_owned()).unwrap();
+            assert_eq!(store.binding().unwrap().as_deref(), Some(pin));
+        }
+    }
+
+    #[test]
     fn mark_waits_for_a_held_lock_then_lands() {
         let (_dir, store) = store();
         let root = store.open(true).unwrap().unwrap();
         let lock = lock_ledger(&root, "test").unwrap();
-        let (result_tx, result_rx) = std::sync::mpsc::channel();
         let writer = {
             let store = store.clone();
-            std::thread::spawn(move || result_tx.send(store.mark(&row(1))).unwrap())
+            spawn_contending(move || store.mark(&row(1)))
         };
-        assert!(
-            result_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "the write must wait for the lock holder"
-        );
         assert_eq!(store.read(1).unwrap(), None);
         drop(lock);
-        writer.join().unwrap();
-        result_rx.recv().unwrap().unwrap();
+        writer.join().unwrap().unwrap();
         assert_eq!(store.read(1).unwrap(), Some(row(1)));
     }
 
@@ -606,7 +704,7 @@ mod tests {
                 .unwrap();
         }
         let root = store.open(true).unwrap().unwrap();
-        root.write_owner_only_atomic(BINDING_FILE, b"{}").unwrap();
+        store.write_binding(&root, &"pin".to_owned()).unwrap();
         let attempts: Vec<u64> = store.records().unwrap().iter().map(|r| r.attempt).collect();
         assert_eq!(attempts, [3, 12]);
         assert_eq!(store.max_attempt(&root).unwrap(), 12);

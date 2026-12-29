@@ -77,15 +77,16 @@ use super::VercelProvider;
 use super::client::WAIT_COMMAND_DEADLINE;
 use super::files::fits_tar;
 use crate::provider::{ProviderFiles, RemoteProvider, STDERR_TAIL_CAP, join_remote};
-use crate::selected_job::ledger::{self, BINDING_FILE, LedgerRecord, lock_ledger, store_error};
+pub use crate::selected_job::attempt::{AttemptState, Cleanup, OwnerLease};
+use crate::selected_job::attempt::{LEASE_HEARTBEAT, attempt_from_file, millis_i64, state_name};
+use crate::selected_job::ledger::{self, LedgerRecord, lock_ledger, store_error};
 pub use crate::selected_job::ledger::{ReserveRefusal, ReserveRequest};
 pub use crate::sprites::job::{
-    AttemptState, CancelToken, Cleanup, DirSnapshot, OwnerLease, ReconcileOutcome, Reconciled,
-    Resume, SnapshotContent, SnapshotSource, root_digest,
+    CancelToken, DirSnapshot, ReconcileOutcome, Reconciled, Resume, SnapshotContent,
+    SnapshotSource, root_digest,
 };
 use crate::sprites::job::{
-    LEASE_HEARTBEAT, Tail, alias_is_valid, attempt_from_file, bound_log, checked_component,
-    checked_rel_path, hex, millis_i64, nonce, signal_of, state_name,
+    Tail, alias_is_valid, bound_log, checked_component, checked_rel_path, hex, nonce, signal_of,
 };
 
 /// The provider name written into every record and receipt.
@@ -611,6 +612,7 @@ impl AttemptRecord {
 impl LedgerRecord for AttemptRecord {
     const PROVIDER: &'static str = PROVIDER;
     const LEDGER_DIR: &'static str = "vercel-jobs";
+    type Binding = BindingRecord;
 
     fn attempt(&self) -> u64 {
         self.attempt
@@ -648,14 +650,6 @@ impl LedgerRecord for AttemptRecord {
 pub type AttemptStore = ledger::AttemptStore<AttemptRecord>;
 
 impl ledger::AttemptStore<AttemptRecord> {
-    /// The team/project this ledger directory is pinned to.
-    pub fn binding(&self) -> Result<Option<BindingRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(None);
-        };
-        self.read_record(&root, BINDING_FILE)
-    }
-
     /// What a later submission of `attempt` may do.
     pub fn resume_attempt(&self, attempt: u64) -> Result<Resume> {
         Ok(self
@@ -675,12 +669,9 @@ impl ledger::AttemptStore<AttemptRecord> {
             team_id: binding.team_id().to_owned(),
             project_id: binding.project_id().to_owned(),
         };
-        match self.read_record::<BindingRecord>(root, BINDING_FILE)? {
+        match self.read_binding(root)? {
             None => {
-                let bytes =
-                    serde_json::to_vec_pretty(&intended).context("vercel job ledger: encode")?;
-                root.write_owner_only_atomic(BINDING_FILE, &bytes)
-                    .context("vercel job ledger: cannot publish the binding")?;
+                self.write_binding(root, &intended)?;
                 Ok(None)
             }
             Some(existing) if existing == intended => Ok(None),
@@ -2501,19 +2492,15 @@ mod tests {
         let mut owner = read.clone();
         owner.state = AttemptState::Finished;
         owner.exit = Some(0);
-        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        // Returns once the write is seen waiting for the lock; a write that
+        // never waits fails here.
         let writer = {
             let (store, owner) = (store.clone(), owner.clone());
-            std::thread::spawn(move || result_tx.send(store.mark(&owner)).unwrap())
+            ledger::contention::spawn_contending(move || store.mark(&owner))
         };
-        assert!(
-            result_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "the owner's write must wait while a recovery holds the lock"
-        );
         assert_eq!(store.read(read.attempt).unwrap().as_ref(), Some(&read));
         drop(lock);
-        writer.join().unwrap();
-        result_rx.recv().unwrap().unwrap();
+        writer.join().unwrap().unwrap();
         assert_eq!(store.read(read.attempt).unwrap(), Some(owner));
     }
 
