@@ -2880,8 +2880,8 @@ mod tests {
         other_live_sessions, output_tail, pane_refused_outcome, pin_env_for_run, process_exit_code,
         progress_line, project_wait_result_warning, provider_sandbox_summary,
         pull_completed_for_stop, pull_result, quota_retry_gate, refusal_evidence,
-        remembered_consent, reserve_quota_retry, row_result_target,
-        run_harness, sandbox_launch_warning, settle_quota_retry, should_record_stop_after_exit,
+        remembered_consent, reserve_quota_retry, row_result_target, run_harness,
+        sandbox_launch_warning, settle_quota_retry, should_record_stop_after_exit,
         should_stop_after_run, ssh_cli_preflight_error, start_quota_retry, status_from_sessions,
         stop_result, strip_ansi, tail_lines, tracked_exit_status, wait_deadline, wait_failure_json,
     };
