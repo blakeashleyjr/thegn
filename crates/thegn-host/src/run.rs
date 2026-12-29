@@ -2808,6 +2808,15 @@ pub(crate) fn delete_groups_with_mode(
     mode: thegn_core::hooks::HookExecutionMode,
     waker: Option<termwiz::terminal::TerminalWaker>,
 ) -> (String, Vec<String>) {
+    // Connected to a remote service, the rows name that server's paths: send
+    // the delete there and never touch the same path on this machine.
+    let remote = crate::cmd::session::selected_control_addr();
+    if keep_files
+        && let Some(refusal) =
+            crate::worktree_lifecycle::remote_connection_refusal("Closing a worktree")
+    {
+        return (refusal, Vec::new());
+    }
     targets.sort_unstable_by(|a, b| b.cmp(a));
     targets.dedup();
     let (mut deleted, mut skipped, mut already_deleting) = (0usize, 0usize, 0usize);
@@ -2829,8 +2838,9 @@ pub(crate) fn delete_groups_with_mode(
             }
             let group_name = session.worktrees[gi].name.clone();
             // Delete-from-disk stops the group's pane programs first (THE-2736);
-            // the worker signals them after the vetoing pre-destroy hook.
-            if !keep_files {
+            // the worker signals them after the vetoing pre-destroy hook. A
+            // remote service ends the worktree's sessions itself.
+            if !keep_files && remote.is_none() {
                 let stops = session.worktrees[gi]
                     .tabs
                     .iter()
@@ -2839,14 +2849,24 @@ pub(crate) fn delete_groups_with_mode(
                     .collect();
                 crate::worktree_lifecycle::register_pane_stops(Path::new(&path), stops);
             }
-            if let Err(error) = crate::worktree_lifecycle::spawn_worktree_destroy(
-                PathBuf::from(&path),
-                group_name,
-                session.id.clone(),
-                keep_files,
-                mode,
-                waker.clone(),
-            ) {
+            let spawned = match &remote {
+                Some(addr) => crate::worktree_lifecycle::spawn_remote_worktree_destroy(
+                    addr.clone(),
+                    path.clone(),
+                    group_name,
+                    matches!(mode, thegn_core::hooks::HookExecutionMode::Force),
+                    waker.clone(),
+                ),
+                None => crate::worktree_lifecycle::spawn_worktree_destroy(
+                    PathBuf::from(&path),
+                    group_name,
+                    session.id.clone(),
+                    keep_files,
+                    mode,
+                    waker.clone(),
+                ),
+            };
+            if let Err(error) = spawned {
                 drop(crate::worktree_lifecycle::take_pane_stops(Path::new(&path)));
                 spawn_errors.push(format!("{path}: {error}"));
                 continue;
@@ -2857,7 +2877,12 @@ pub(crate) fn delete_groups_with_mode(
         // that pre_destroy and the requested disk operation both succeeded.
         deleted += 1;
     }
-    let mut status = format!("Deleting {deleted} worktree(s) from disk…");
+    let place = if remote.is_some() {
+        "on the remote server"
+    } else {
+        "from disk"
+    };
+    let mut status = format!("Deleting {deleted} worktree(s) {place}…");
     if skipped > 0 {
         status.push_str(" (home checkout skipped)");
     }
@@ -4588,6 +4613,12 @@ pub(crate) fn begin_worktree_preset(
     wizard_ui: &mut Option<wizard::NewWorktreeWizard>,
     model: &mut FrameModel,
 ) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+    {
+        model.status = refusal;
+        return;
+    }
     // Headless creation is born committed (no modal form); only an open wizard
     // form blocks it. Concurrent presets each get their own generation.
     if wizard_ui.is_some() {
@@ -10566,6 +10597,13 @@ async fn event_loop<T: Terminal>(
                     slug,
                     display,
                 } => {
+                    if let Some(refusal) =
+                        crate::worktree_lifecycle::remote_connection_refusal("Removing a project")
+                    {
+                        model.status = refusal;
+                        dirty = true;
+                        continue;
+                    }
                     // Same modal + path as Alt+Shift+X: the menu
                     // defaults to the SAFE "keep all files"; deleting
                     // from disk is the explicit danger arm. Resolved in
@@ -10786,6 +10824,13 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 SidebarOutcome::ForgetGoneRows { repo_path, paths } => {
+                    if let Some(refusal) = crate::worktree_lifecycle::remote_connection_refusal(
+                        "Forgetting a gone worktree",
+                    ) {
+                        model.status = refusal;
+                        dirty = true;
+                        continue;
+                    }
                     let count = paths.len();
                     let forget_config = current_config.clone();
                     let refresh = refresh_tx.clone();
@@ -10917,6 +10962,13 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 SidebarOutcome::PromptRename { gi, branch } => {
+                    if let Some(refusal) =
+                        crate::worktree_lifecycle::remote_connection_refusal("Renaming a worktree")
+                    {
+                        model.status = refusal;
+                        dirty = true;
+                        continue;
+                    }
                     if let Some(g) = session.worktrees.get(gi) {
                         let repo_root = crate::handlers::sidebar_keys::resolve_repo_root(
                             &model,
@@ -11411,16 +11463,20 @@ async fn event_loop<T: Terminal>(
             // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
             // reason: it stats worktrees and shells out to git. This is the sweep's
             // primary trigger — there is no timer, so an entry that comes due while
-            // thegn is closed (or idle) is collected at the next launch.
-            crate::merge_sweep::spawn(
-                current_config.clone(),
-                cwd.clone(),
-                crate::merge_sweep::SweepNotify {
-                    refresh_tx: refresh_tx.clone(),
-                    waker: waker.clone(),
-                    report_empty: false,
-                },
-            );
+            // thegn is closed (or idle) is collected at the next launch. A UI
+            // connected to a remote service leaves this machine's worktrees to
+            // the next local launch.
+            if crate::cmd::session::selected_control_addr().is_none() {
+                crate::merge_sweep::spawn(
+                    current_config.clone(),
+                    cwd.clone(),
+                    crate::merge_sweep::SweepNotify {
+                        refresh_tx: refresh_tx.clone(),
+                        waker: waker.clone(),
+                        report_empty: false,
+                    },
+                );
+            }
 
             // Check registered repos for interrupted rename journals off-thread.
             // This stats each repo and runs git only when a journal is present.
@@ -33616,6 +33672,15 @@ async fn event_loop<T: Terminal>(
                                 .replace("workspace", "project");
                             }
                             Action::DeleteWorkspace => {
+                                if let Some(refusal) =
+                                    crate::worktree_lifecycle::remote_connection_refusal(
+                                        "Removing a project",
+                                    )
+                                {
+                                    model.status = refusal;
+                                    dirty = true;
+                                    continue;
+                                }
                                 // With the sidebar focused, remove the project the
                                 // cursor is in (the one the user selected) through
                                 // the sidebar's own remove path; the palette keeps

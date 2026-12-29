@@ -897,6 +897,12 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
 /// worktree-create preset and links the new worktree to the issue on
 /// completion (via `pending_issue_starts` → `on_worktree_created`).
 pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+    {
+        ctx.model.status = refusal;
+        return;
+    }
     let mine = ctx.panel_ui.open == crate::panel::Section::Mine;
     let mine_row = mine
         .then(|| mine_cursor_row(ctx.model, ctx.panel_ui.cursor))
@@ -1264,6 +1270,12 @@ pub(crate) fn start_issue(ctx: &mut TrackerCtx) -> Option<crate::sidebar::RowTar
             agent,
             agent_missing,
         } => {
+            if let Some(refusal) =
+                crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+            {
+                ctx.model.status = refusal;
+                return None;
+            }
             let candidate = match start_root(ctx) {
                 Ok(candidate) => candidate,
                 Err(error) => {
@@ -1467,6 +1479,12 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
 /// `D` on Issues: dispatch a Claude Code agent to a new worktree for the
 /// selected issue. Reuses the wizard's `Done` path.
 fn dispatch_agent(ctx: &mut TrackerCtx) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+    {
+        ctx.model.status = refusal;
+        return;
+    }
     if let Some(issue) = cursor_issue(ctx) {
         // Fresh generation for this headless dispatch: it sends `Done`
         // directly (no worker channel / progress entry) and leaves concurrent
