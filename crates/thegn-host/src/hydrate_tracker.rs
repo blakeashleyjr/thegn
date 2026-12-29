@@ -2562,7 +2562,7 @@ mod tests {
         for call in [
             concat!("IssueRouter::", "from_config_at("),
             concat!("block_on_", "tracker("),
-            concat!("list_per_", "provider("),
+            concat!("list_per_", "provider_observed("),
             concat!("Db::", "open()"),
             concat!("emit_", "matched("),
         ] {

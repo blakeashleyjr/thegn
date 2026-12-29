@@ -1118,14 +1118,20 @@ pub const CATALOG: &[Slot] = &[
     ),
     slot(
         "pair phone",
-        "host",
+        "endpoint_id",
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot(
         "pair phone",
-        "port",
+        "addresses",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot(
+        "pair phone",
+        "relay_urls",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("pair phone", "out", SourceKind::Structural),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),

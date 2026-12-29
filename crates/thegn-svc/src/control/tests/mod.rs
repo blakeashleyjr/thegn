@@ -486,7 +486,9 @@ fn workspace_fixture(path: &str) -> super::WorkspaceInfo {
 /// A syntactically valid body per POST route (contents don't matter — the
 /// scope check runs first and must reject before any parsing side effect).
 fn default_body(path: &str) -> &'static str {
-    if path.contains("/git/sync") {
+    if path.ends_with("/approvals/redeem") {
+        r#"{"nonce":"n","decision":"approve"}"#
+    } else if path.contains("/git/sync") {
         r#"{"worktree":"/w","op":"fetch"}"#
     } else if path.contains("/connections/act") {
         r#"{"worktree":"/w","provider":"linear","account":"work","client":"linear","owner_kind":"provider","owner":"issue-tracker","scope":"issue tracker","action":"reconnect"}"#

@@ -31,6 +31,18 @@
       "description": "Folder assigned to headlessly created worktrees when `wt new --folder`\nis omitted. `None` preserves the unfiled default.",
       "default": null
     },
+    "channel": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ReleaseChannel"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Release channel of this instance (see [`crate::channel`]). Read only\nfrom the instance's own `config.toml`.",
+      "default": null
+    },
     "picker": {
       "default": "auto",
       "allOf": [
@@ -2047,6 +2059,21 @@
   "title": "Config",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "ReleaseChannel": {
+      "type": "string",
+      "enum": [
+        "stable",
+        "dev"
+      ],
+      "x-thegn-enum": {
+        "kind": "channel",
+        "aliases": [
+          "release",
+          "experimental"
+        ],
+        "reserved": []
+      }
+    },
     "Picker": {
       "type": "string",
       "enum": [
