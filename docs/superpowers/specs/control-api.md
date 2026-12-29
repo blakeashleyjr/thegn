@@ -967,11 +967,11 @@ poll_interval_secs`, floored at 60 s) on the blocking pool, records and reads
   spells the worktree path. The legacy path spelling is lexically normalized
   and resolved against the registered roster; a path containing `..` is no
   topic.
-- **User-level topics** (`config`, `weather`, `usage`, `notifications`, `shares`, `plugins`, `calendar:<yyyy-mm>`: the registry's `user_level` flag)
+- **User-level topics** (`config`, `weather`, `usage`, `notifications`, `shares`, `plugins`, `lead`, `calendar:<yyyy-mm>`: the registry's `user_level` flag)
   carry the token's _user's_ personal data (a configured location; account
   emails, organizations, credential homes and calendar events) rather than workspace state.
   Remote tokens are denied by default; `thegn pair new --allow-topic weather`
-  and repeatable `--allow-topic usage` / `--allow-topic notifications` / `--allow-topic shares` / `--allow-topic plugins` / `--allow-topic calendar:2026-03` grants are stored with the pairing code
+  and repeatable `--allow-topic usage` / `--allow-topic notifications` / `--allow-topic shares` / `--allow-topic plugins` / `--allow-topic lead` / `--allow-topic calendar:2026-03` grants are stored with the pairing code
   and inherited by its token. Local callers may read every user-level topic.
   A denied `views.get` returns the typed `forbidden_topic` refusal naming the
   topic; a denied stream subscription closes with the same refusal name.

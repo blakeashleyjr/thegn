@@ -573,13 +573,37 @@ fn pending_from_reply(reply: &serde_json::Value) -> Result<Vec<PendingView>> {
     .context("decode pending approvals")
 }
 
-/// One view topic's body from a remote server. A stale body is an error: it
-/// may predate the pause it would be read to confirm.
+/// Say how to get the grant when the server refused `topic` to this pairing:
+/// user-level topics such as `lead` need one whatever the token's scopes.
+fn explain_topic_refusal(error: anyhow::Error, topic: &TopicId) -> anyhow::Error {
+    use thegn_svc::control::{ControlErrorCode, client::ControlRequestError};
+    let refused = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ControlRequestError>()
+            .is_some_and(|e| e.code() == Some(ControlErrorCode::ForbiddenTopic))
+    });
+    if !refused {
+        return error;
+    }
+    error.context(format!(
+        "this pairing may not read the {topic} view; pair again with a code from \
+         `thegn pair new --scope admin --allow-topic {topic}` run on that server"
+    ))
+}
+
+/// One view topic's body from a remote server. A stale body (a persisted one,
+/// served because no build finished in time) is an error: it can be of any age.
+/// A body that is not stale can still trail a flag write briefly: `halt`,
+/// `pause` and `resume` poke the `lead` topic, but its rebuild is asynchronous
+/// and paced at one second.
 async fn remote_view<T: serde::de::DeserializeOwned>(
     client: &ControlClient,
     topic: &TopicId,
 ) -> Result<T> {
-    let reply = client.view_get(topic).await?;
+    let reply = client
+        .view_get(topic)
+        .await
+        .map_err(|error| explain_topic_refusal(error, topic))?;
     anyhow::ensure!(
         !reply.stale,
         "the server could only return an outdated {topic} view; try again"
@@ -1264,20 +1288,39 @@ mod tests {
     }
 
     /// A thegn server on a loopback port with its own in-memory DB, separate
-    /// from the isolated local one, and an admin token for it.
+    /// from the isolated local one.
     struct RemoteServer {
         _rt: tokio::runtime::Runtime,
         _root: tempfile::TempDir,
         svc: std::sync::Arc<crate::daemon::service::DaemonService>,
         origin: String,
-        token: String,
     }
 
     impl RemoteServer {
-        fn start() -> Self {
+        /// Start a server and select it in an isolated environment, with an
+        /// admin token granted `allow_topics`. The environment is isolated
+        /// before the service is built.
+        fn start(allow_topics: &[&str]) -> (crate::testenv::IsolatedState, Self) {
             use std::sync::{Arc, Mutex};
             use thegn_core::control::{ScopeSet, TokenKind};
             use thegn_core::store::ControlStore;
+
+            let mut minted = thegn_svc::control::auth::mint(
+                TokenKind::Control,
+                ScopeSet::parse("admin"),
+                "lead remote test",
+                None,
+                None,
+                0,
+            );
+            minted.row.allow_topics = allow_topics.iter().map(|t| (*t).to_string()).collect();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let state_guard = crate::testenv::IsolatedState::with_env(&[
+                ("THEGN_CONNECT", origin.as_str()),
+                ("THEGN_CONNECT_TOKEN", minted.token.as_str()),
+            ]);
 
             let root = tempfile::tempdir().unwrap();
             let svc = crate::daemon::service::DaemonService::new_in_process(
@@ -1287,14 +1330,6 @@ mod tests {
                     socket: root.path().join("ctl").join("c.sock"),
                     profile_root: root.path().join("profile"),
                 },
-            );
-            let minted = thegn_svc::control::auth::mint(
-                TokenKind::Control,
-                ScopeSet::parse("admin"),
-                "lead remote test",
-                None,
-                None,
-                0,
             );
             svc.db.lock().unwrap().put_pairing(&minted.row).unwrap();
             let state = thegn_svc::control::http::ControlState {
@@ -1318,22 +1353,19 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let listener = rt
-                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-                .unwrap();
-            let origin = format!("http://{}", listener.local_addr().unwrap());
             rt.spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 axum::serve(listener, thegn_svc::control::http::router(state))
                     .await
                     .unwrap();
             });
-            Self {
+            let server = Self {
                 _rt: rt,
                 _root: root,
                 svc,
                 origin,
-                token: minted.token,
-            }
+            };
+            (state_guard, server)
         }
 
         fn paused(&self) -> bool {
@@ -1363,11 +1395,7 @@ mod tests {
     #[test]
     fn pause_resume_and_status_act_on_the_selected_server_only() {
         use thegn_core::store::NotificationStore;
-        let server = RemoteServer::start();
-        let _state = crate::testenv::IsolatedState::with_env(&[
-            ("THEGN_CONNECT", server.origin.as_str()),
-            ("THEGN_CONNECT_TOKEN", server.token.as_str()),
-        ]);
+        let (_state, server) = RemoteServer::start(&["lead"]);
         server
             .svc
             .db
@@ -1411,6 +1439,17 @@ mod tests {
         resume().unwrap();
         assert!(!server.paused());
         assert!(local_paused());
+    }
+
+    #[test]
+    fn status_without_the_lead_topic_grant_says_how_to_get_it() {
+        let (_state, server) = RemoteServer::start(&[]);
+        pause(true).unwrap();
+        assert!(server.paused(), "pause needs only the admin scope");
+        let error = status(&Config::default(), false).unwrap_err().to_string();
+        assert!(error.contains("--allow-topic lead"), "{error}");
+        assert!(error.contains(&server.origin), "{error}");
+        assert!(!local_paused());
     }
 
     #[test]

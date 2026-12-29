@@ -287,6 +287,9 @@ remote server selected by `THEGN_CONNECT`, or by `THEGN_CONTROL_ADDR` with
 They SHALL name the server they addressed. With a remote server selected they
 SHALL NOT read or write the local pause flag, budgets or lanes, and SHALL exit
 non-zero when the selection cannot be resolved or the server cannot be reached.
+Remote `status` SHALL need the pairing's `lead` topic grant
+(`thegn pair new --allow-topic lead`), which no scope implies. When the server
+refuses the topic, the error SHALL name that grant.
 
 #### Scenario: Pause reaches the selected server only
 
@@ -301,6 +304,13 @@ non-zero when the selection cannot be resolved or the server cannot be reached.
   `thegn lead pause`
 - **THEN** the command exits non-zero and names the server
 - **AND** the local pause flag is unchanged
+
+#### Scenario: Status without the topic grant explains the fix
+
+- **WHEN** the token for the selected server has the admin scope but no `lead`
+  topic grant and the user runs `thegn lead status`
+- **THEN** the command exits non-zero and says to pair again with
+  `--allow-topic lead`
 
 ### Requirement: Human CLI output neutralizes repository and container text
 
