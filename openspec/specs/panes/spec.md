@@ -485,6 +485,43 @@ leader waitable until after the final process-group signal.
 - **THEN** the host detects the exit during that grace and reports it without
   waiting for the full grace interval
 
+### Requirement: A lost transport never discards a running session's pane
+
+When a pane is attached to a session on a selected remote control peer, the host
+SHALL retry transport failures with capped, jittered backoff until the session
+attaches, an authoritative roster proves it absent, the peer reports a permanent
+protocol mismatch, or the user closes the pane. A pane restored while the peer is
+unreachable SHALL say that it is retrying. Other sources SHALL keep a bounded
+reconnect budget.
+
+When a pane's transport ends without an exit code, the host SHALL keep the
+pane's leaf and its session record, whether or not the pane shares its tab with
+others, so that the pane can reattach in place.
+
+#### Scenario: A remote peer is unreachable for ten minutes
+
+- **WHEN** the connection to a selected remote peer is lost for ten minutes
+  while the session keeps running there
+- **THEN** the pane reports no exit and reattaches the same session
+
+#### Scenario: A split pane loses its transport
+
+- **WHEN** a pane that shares its tab with others ends without an exit code
+- **THEN** its leaf and session record stay in the tab
+
+#### Scenario: A remote peer returns with another protocol version
+
+- **WHEN** a pane attaches to a session on a selected remote peer and the peer
+  reports a permanent protocol mismatch
+- **THEN** the pane shows the error and ends without an exit code, and no fresh
+  shell is opened
+
+#### Scenario: A split pane's process exits
+
+- **WHEN** a pane that shares its tab with others reports an exit code and was
+  not lost to an out-of-memory kill
+- **THEN** its leaf is removed from the tab
+
 ### Requirement: Tabs reorder and panes move between tabs
 
 thegn SHALL provide `move-tab-left` / `move-tab-right` (default

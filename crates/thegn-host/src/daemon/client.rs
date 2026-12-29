@@ -1604,6 +1604,10 @@ impl ExecSource for LazyDaemonSource {
         Box::pin(async move { self.recorded_source()?.session_absent(session).await })
     }
 
+    fn outlives_outage(&self) -> bool {
+        self.control_addr.is_some()
+    }
+
     fn session_pid<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Option<u32>> {
         Box::pin(async move { self.recorded_source().ok()?.lookup_pid(session).await })
     }
@@ -2952,6 +2956,10 @@ mod tests {
             client_id: pane_client_id(),
         };
         assert!(source.session_absent("live").await.is_err());
+        assert!(
+            !source.outlives_outage(),
+            "the local daemon keeps the bounded budget"
+        );
     }
 
     #[tokio::test]
@@ -3149,6 +3157,7 @@ mod tests {
         // An absence check only consults the endpoint pinned by the pane's first
         // open/attach, so pin the scoped peer the way that first attach would.
         source.source().await.unwrap();
+        assert!(source.outlives_outage(), "a selected peer is retried");
         assert!(source.session_absent("not-present").await.unwrap());
         assert!(scoped_token_seen.load(Ordering::SeqCst));
         assert!(

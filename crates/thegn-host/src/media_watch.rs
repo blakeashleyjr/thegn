@@ -422,7 +422,7 @@ fn backoff_after_stream(
     }
 }
 
-fn jittered(backoff: std::time::Duration, sample: u32) -> std::time::Duration {
+pub(crate) fn jittered(backoff: std::time::Duration, sample: u32) -> std::time::Duration {
     let lower = backoff.as_nanos() / 2;
     let span = backoff.as_nanos() - lower;
     let nanos = lower + span * u128::from(sample) / u128::from(u32::MAX);
@@ -432,7 +432,7 @@ fn jittered(backoff: std::time::Duration, sample: u32) -> std::time::Duration {
     )
 }
 
-fn jitter_sample() -> u32 {
+pub(crate) fn jitter_sample() -> u32 {
     let mut bytes = [0_u8; 4];
     if getrandom::fill(&mut bytes).is_err() {
         return u32::MAX;

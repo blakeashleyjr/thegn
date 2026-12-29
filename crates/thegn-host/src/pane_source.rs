@@ -53,6 +53,13 @@ pub(crate) trait ExecSource: Send + Sync {
     fn kill_session<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+    /// Whether the sessions behind this source keep running while it cannot be
+    /// reached, so a transport failure must be retried for as long as the
+    /// outage lasts. True for a selected remote peer; the default keeps the
+    /// bounded reconnect budget.
+    fn outlives_outage(&self) -> bool {
+        false
+    }
     /// The session's PTY child pid on the *local* host, when the source can
     /// know it (the pane daemon). A same-host pid lets persist-time
     /// cwd/foreground-command capture work for daemon panes. Default: `None`

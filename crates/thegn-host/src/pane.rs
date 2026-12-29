@@ -1894,19 +1894,52 @@ async fn relay_exec_owned(
         "native exec: opening interactive session"
     );
     let mut fell_back = false;
+    let persistent = source.outlives_outage();
+    // The exit reported when the start fails. It has no code when the session
+    // may still be running, so that the pane's leaf and record are kept.
+    let mut failed_exit = Some(1);
     let opened = if let Some(spec) = initial_open {
         source.open(&spec).await
     } else if let Some(session) = initial_attach {
-        match crate::pane_recovery::recover(
+        let first_policy = if persistent {
+            crate::pane_recovery::Policy::probe()
+        } else {
+            crate::pane_recovery::Policy::default()
+        };
+        let mut recovery = crate::pane_recovery::recover(
             source.as_ref(),
             &session,
             cols,
             rows,
             &ctrl_rx,
-            Default::default(),
+            first_policy,
         )
-        .await
-        {
+        .await;
+        let outage = persistent
+            && match &recovery {
+                crate::pane_recovery::Recovery::Exhausted(error) => {
+                    !crate::pane_recovery::is_permanent(error)
+                }
+                _ => false,
+            };
+        if outage {
+            // Say so before waiting out the outage: a pane that stays blank
+            // looks like a hung login shell, which the startup watchdog
+            // replaces. The attach snapshot repaints over this line.
+            let notice = b"\r\n[remote host unreachable; retrying until it answers]\r\n";
+            let _ = tx.send(PaneEvent::Output(id, notice.to_vec())).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            wake();
+            recovery = crate::pane_recovery::recover(
+                source.as_ref(),
+                &session,
+                cols,
+                rows,
+                &ctrl_rx,
+                crate::pane_recovery::Policy::for_outage(true),
+            )
+            .await;
+        }
+        match recovery {
             crate::pane_recovery::Recovery::Attached(session) => Ok(session),
             crate::pane_recovery::Recovery::Absent => {
                 tracing::warn!(
@@ -1961,6 +1994,9 @@ async fn relay_exec_owned(
             crate::pane_recovery::Recovery::Exhausted(error) => {
                 tracing::warn!(target: "thegn::sandbox", pane = id, session = %session, %error,
                     "session recovery exhausted without authoritative absence; refusing to open a duplicate shell");
+                if persistent {
+                    failed_exit = None;
+                }
                 Err(error)
             }
         }
@@ -1981,7 +2017,7 @@ async fn relay_exec_owned(
         }
         Err(e) => {
             // Mark the provider unhealthy so `exec=auto` panes fall back to the
-            // CLI during the cooldown; surface the failure + a non-zero exit.
+            // CLI during the cooldown; surface the failure + the exit.
             source.report_health(false);
             if !is_attach
                 && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>()
@@ -2002,7 +2038,7 @@ async fn relay_exec_owned(
                 ))
                 .await;
             wake();
-            let _ = tx.send(PaneEvent::Exit(id, Some(1))).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            let _ = tx.send(PaneEvent::Exit(id, failed_exit)).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             wake();
             return;
         }
@@ -2014,7 +2050,9 @@ async fn relay_exec_owned(
     }
 
     // Reconnect loop: a transient socket drop with a known session id reattaches
-    // (replaying scrollback). Bounded so a permanently-dead session still exits.
+    // (replaying scrollback). Bounded so a permanently-dead session still exits,
+    // except for a source that outlives an outage: its session is still running,
+    // so only proven absence, a permanent error or a close ends the retries.
     let mut dead = 0u32;
     let mut pending_control = None;
     let mut current_size = (cols, rows);
@@ -2093,7 +2131,7 @@ async fn relay_exec_owned(
                 // sandbox may need several rounds before an open succeeds, so
                 // one failed open must not end the pane while budget remains.
                 let next = loop {
-                    if dead >= MAX_DEAD_RECONNECTS {
+                    if dead >= MAX_DEAD_RECONNECTS && !persistent {
                         break None;
                     }
                     // Back off before reconnecting: a half-broken socket
@@ -2125,7 +2163,7 @@ async fn relay_exec_owned(
                             current_size.0,
                             current_size.1,
                             &ctrl_rx,
-                            Default::default(),
+                            crate::pane_recovery::Policy::for_outage(persistent),
                         )
                         .await
                         {
@@ -2154,7 +2192,7 @@ async fn relay_exec_owned(
                             }
                             crate::pane_recovery::Recovery::Exhausted(error) => {
                                 tracing::warn!(target: "thegn::sandbox", pane = id, %error,
-                                    "session reattachment retry budget exhausted");
+                                    "session reattachment gave up without proof of absence");
                                 false
                             }
                         }
@@ -4010,6 +4048,194 @@ mod tests {
             rx.blocking_recv(),
             Some(PaneEvent::Exit(9, Some(1)))
         ));
+    }
+
+    /// A selected remote peer: every attach fails until `back_at`, except the
+    /// first one when `live_first` is set (that session then drops).
+    struct OutageSource {
+        back_at: tokio::time::Instant,
+        live_first: std::sync::atomic::AtomicBool,
+        sessions: Mutex<std::collections::VecDeque<ExecSession>>,
+    }
+
+    impl crate::pane_source::ExecSource for OutageSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { panic!("an outage must never open a second shell") })
+        }
+        fn attach<'a>(
+            &'a self,
+            session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                assert_eq!(session, "agent-sid");
+                let live = self
+                    .live_first
+                    .swap(false, std::sync::atomic::Ordering::SeqCst);
+                if !live && tokio::time::Instant::now() < self.back_at {
+                    return Err(anyhow::anyhow!("selected control peer is unreachable"));
+                }
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| anyhow::anyhow!("no session left"))
+            })
+        }
+        fn outlives_outage(&self) -> bool {
+            true
+        }
+    }
+
+    /// Run a remote pane through a ten-minute outage; returns every event up to
+    /// and including the output of the session that answers afterwards.
+    async fn events_across_outage(live_first: bool) -> Vec<PaneEvent> {
+        let start = tokio::time::Instant::now();
+        let outage = std::time::Duration::from_secs(600);
+        let mut sessions = std::collections::VecDeque::new();
+        if live_first {
+            let (first, frames, _control) = scripted_session("agent-sid");
+            drop(frames);
+            sessions.push_back(first);
+        }
+        let (back, frames, _control) = scripted_session("agent-sid");
+        frames
+            .send(ExecFrame::Stdout(b"back".to_vec()))
+            .await
+            .unwrap();
+        sessions.push_back(back);
+        let source = Arc::new(OutageSource {
+            back_at: start + outage,
+            live_first: std::sync::atomic::AtomicBool::new(live_first),
+            sessions: Mutex::new(sessions),
+        });
+        let cell = Arc::new(Mutex::new(None));
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(64);
+        let (controls, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(8);
+        let relay = tokio::spawn(relay_exec(
+            9,
+            source,
+            "daemon".into(),
+            "remote".into(),
+            ExecOpen::Attach {
+                session: "agent-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Prepared(sh_spec()),
+            },
+            tx,
+            None,
+            ctrl_rx,
+            cell.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ));
+        let mut events = Vec::new();
+        loop {
+            let event = tokio::time::timeout(outage * 2, rx.recv())
+                .await
+                .expect("the pane reattaches once the peer answers")
+                .expect("the relay outlives the outage");
+            let done = matches!(&event, PaneEvent::Output(9, bytes) if bytes == b"back");
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        assert!(start.elapsed() >= outage);
+        assert_eq!(cell.lock().unwrap().as_deref(), Some("agent-sid"));
+        drop(controls);
+        relay.await.unwrap();
+        events
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_pane_reattaches_the_same_session_after_a_ten_minute_outage() {
+        let events = events_across_outage(true).await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [PaneEvent::Reattached(9), PaneEvent::Output(9, _)]
+            ),
+            "no Exit and no fresh shell: {events:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_pane_restored_during_an_outage_says_so_and_then_attaches() {
+        let events = events_across_outage(false).await;
+        let [PaneEvent::Output(9, notice), PaneEvent::Output(9, _)] = events.as_slice() else {
+            panic!("expected one notice, then the live session: {events:?}");
+        };
+        assert!(String::from_utf8_lossy(notice).contains("remote host unreachable"));
+    }
+
+    /// A selected remote peer that now speaks another control protocol.
+    struct MismatchedPeerSource;
+
+    impl crate::pane_source::ExecSource for MismatchedPeerSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { panic!("a protocol mismatch must never open a second shell") })
+        }
+        fn attach<'a>(
+            &'a self,
+            _session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async {
+                Err(anyhow::Error::new(
+                    thegn_svc::control::client::BootstrapError::VersionSkew {
+                        server: "test daemon".into(),
+                        daemon_proto: 2,
+                        client_proto: 1,
+                    },
+                ))
+            })
+        }
+        fn outlives_outage(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_protocol_mismatch_on_attach_exits_without_a_code() {
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(8);
+        let (_controls, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(1);
+        relay_exec(
+            9,
+            Arc::new(MismatchedPeerSource),
+            "daemon".into(),
+            "remote".into(),
+            ExecOpen::Attach {
+                session: "agent-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Prepared(sh_spec()),
+            },
+            tx,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+
+        let Some(PaneEvent::Output(9, error)) = rx.recv().await else {
+            panic!("the mismatch is shown in the pane");
+        };
+        assert!(String::from_utf8_lossy(&error).contains("control protocol v2"));
+        // No exit code: the session may still run, so its leaf must be kept.
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Exit(9, None))));
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]
