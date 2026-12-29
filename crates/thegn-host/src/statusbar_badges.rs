@@ -288,13 +288,10 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     } else if cfg.statusbar_window == "worst" {
         None
     } else {
-        account_for_home(&profile).or_else(|| {
-            stable_alias_match(&visible, &profile, Some("claude"))
-        })
+        account_for_home(&profile)
+            .or_else(|| stable_alias_match(&visible, &profile, Some("claude")))
     };
-    let accounts: Vec<_> = if cfg.statusbar_account.is_empty()
-        && cfg.statusbar_window == "worst"
-    {
+    let accounts: Vec<_> = if cfg.statusbar_account.is_empty() && cfg.statusbar_window == "worst" {
         visible.clone()
     } else if let Some(account) = account {
         vec![account]
@@ -322,7 +319,10 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
         })
         .fold(
             None,
-            |best: Option<(&thegn_core::usage::AccountUsage, &thegn_core::usage::UsageWindow)>,
+            |best: Option<(
+                &thegn_core::usage::AccountUsage,
+                &thegn_core::usage::UsageWindow,
+            )>,
              candidate| match best {
                 Some((_, current)) if current.used_percent >= candidate.1.used_percent => best,
                 _ => Some(candidate),
@@ -660,29 +660,26 @@ mod tests {
     #[test]
     fn statusbar_badge_golden_set() {
         use crate::chrome::DaemonChipState;
-        crate::caps::test_override::with_unicode(
-            thegn_core::termcaps::UnicodeLevel::Full,
-            || {
-                let golden = [
-                    (DaemonChipState::NonPersist, " ○ "),
-                    (DaemonChipState::Persist, " ◆ "),
-                    (DaemonChipState::Server, " ▲ "),
-                    (DaemonChipState::Client, " ▽ "),
-                    (DaemonChipState::Error, " ⚠ "),
-                ];
-                for (state, expected) in golden {
-                    let model = FrameModel {
-                        daemon_state: state,
-                        ..Default::default()
-                    };
-                    let mut items = Vec::new();
-                    push_daemon_chip(&model, &mut items);
-                    assert_eq!(items.len(), 1, "{state:?} emits one badge");
-                    assert_eq!(items[0].0, BarItemId::Badge(BarBadge::Persist));
-                    assert_eq!(chip_text(&items), expected, "{state:?}");
-                }
-            },
-        );
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+            let golden = [
+                (DaemonChipState::NonPersist, " ○ "),
+                (DaemonChipState::Persist, " ◆ "),
+                (DaemonChipState::Server, " ▲ "),
+                (DaemonChipState::Client, " ▽ "),
+                (DaemonChipState::Error, " ⚠ "),
+            ];
+            for (state, expected) in golden {
+                let model = FrameModel {
+                    daemon_state: state,
+                    ..Default::default()
+                };
+                let mut items = Vec::new();
+                push_daemon_chip(&model, &mut items);
+                assert_eq!(items.len(), 1, "{state:?} emits one badge");
+                assert_eq!(items[0].0, BarItemId::Badge(BarBadge::Persist));
+                assert_eq!(chip_text(&items), expected, "{state:?}");
+            }
+        });
     }
 
     #[test]
@@ -889,8 +886,14 @@ mod tests {
             None,
         )
         .expect("provider limits parsed");
-        assert_eq!(parsed.windows[0].scope(), thegn_core::usage::UsageWindowScope::General);
-        assert_eq!(parsed.windows[1].scope(), thegn_core::usage::UsageWindowScope::ModelScoped);
+        assert_eq!(
+            parsed.windows[0].scope(),
+            thegn_core::usage::UsageWindowScope::General
+        );
+        assert_eq!(
+            parsed.windows[1].scope(),
+            thegn_core::usage::UsageWindowScope::ModelScoped
+        );
         model.usage[1] = AccountUsage {
             account_label: thegn_core::profile::name(),
             ..parsed

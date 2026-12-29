@@ -61,7 +61,13 @@ fn a_remote_peer_without_the_view_features_is_refused_with_the_server_version() 
     assert!(local.contains("restart the daemon"), "{local}");
     let remote = feature_refusal(&views_missing, TransportKind::Remote).unwrap();
     assert!(!remote.contains("restart the daemon"), "{remote}");
-    assert!(remote.contains("upgrade thegn on the server"), "{remote}");
+    assert!(
+        remote.contains(&format!(
+            "needs thegn >= {}",
+            crate::control_handle::VIEW_FEATURE_SERVER_VERSION
+        )),
+        "{remote}"
+    );
 
     assert_eq!(feature_refusal(&Skew::Ok, TransportKind::Remote), None);
 }
@@ -204,17 +210,17 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
     row.visible = false;
     let mut rows = vec![row];
     let body = SidebarView {
+        workspaces: Vec::new(),
         worktrees: vec![SidebarWorktreeView {
             id: "wt_0000000000000000".into(),
             path: "/repo/feat".into(),
+            workspace: None,
             workspace_slug: "app".into(),
             workspace_name: "repo".into(),
             workspace_kind: "repo".into(),
             tab_name: "app/a".into(),
             repo_root: "/repo".into(),
             branch: "feat".into(),
-            position: 7,
-            created_at: 12,
             location: String::new(),
             env_name: Some("dev".into()),
             sandbox_backend: Some("bwrap".into()),
@@ -413,14 +419,13 @@ fn sidebar_worktree(path: &str, branch: &str) -> SidebarWorktreeView {
     SidebarWorktreeView {
         id: path.into(),
         path: path.into(),
+        workspace: None,
         workspace_slug: "app".into(),
         workspace_name: "repo".into(),
         workspace_kind: "repo".into(),
         tab_name: format!("app/{branch}"),
         repo_root: "/repo".into(),
         branch: branch.into(),
-        position: 0,
-        created_at: 0,
         location: String::new(),
         env_name: None,
         sandbox_backend: None,

@@ -44,7 +44,7 @@ profiling = ["dep:pprof"]
 # The dev release channel. Empty by design — it does not pull in extra code,
 # it only flips the compiled-in *default* channel to `dev` so experimental
 # subsystems (remotes, AI/proxy, placement, non-GitHub trackers) are
-# honoured instead of clamped off. `THEGN_CHANNEL` overrides it either way.
+# honoured instead of clamped off. See `channel_state` for what overrides it.
 # The regular build omits this (default = stable); Nix builds `.#dev` with it.
 # See `src/channel_state.rs` and `thegn_core::channel`.
 dev = []

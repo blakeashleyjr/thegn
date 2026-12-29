@@ -11,10 +11,6 @@
 //! accepted compatibility decision proving the operation has no success path;
 //! THE-103 is that decision for the former browser-driving stub.
 
-use thegn_core::control_wire::{
-    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, ProfileEnvRequest,
-    SessionModel,
-};
 use thegn_core::approval_request::{
     ApprovalAnswer, ApprovalAnswerReply, ApprovalRedeem, ApprovalRequest, ApprovalResolve,
     ApprovalResolvedReply, ApprovalView, ApprovalsListReply, ApprovalsListRequest,
@@ -28,27 +24,32 @@ use thegn_core::automation_control::{
     AutomationsPauseReply, AutomationsPauseRequest, HaltReply, HaltRequest, MergeDrainReply,
     MergeDrainRequest,
 };
+use thegn_core::control_wire::{
+    ApplyLayoutRequest, FeedFilter, FocusChanged, LayoutApplyReply, LayoutDelta, ProfileEnvRequest,
+    SessionModel,
+};
 use thegn_core::notification::{Notification, NotificationKind};
 use thegn_core::notification_query::{
     NotificationsAckReply, NotificationsAckRequest, NotificationsListReply,
     NotificationsListRequest,
 };
 use thegn_core::overview::{
-    CalendarView, CiView, NotificationCounts, OverviewReply, OverviewRequest, QueueView,
-    RosterView, WorktreeView,
+    CalendarView as OverviewCalendarView, CiView as OverviewCiView, NotificationCounts,
+    OverviewReply, OverviewRequest, QueueView, RosterView, WorktreeView,
 };
 use thegn_core::producer_status::{InboxAccountStatus, ProducerKindStatus, ProducersStatusReply};
 use thegn_core::store::AutomationRunRow;
-use thegn_core::worker_api::{
-    WorkerApproveReply, WorkerApproveRequest, WorkerApprovalView, WorkerCancelReply,
-    WorkerCollectReply, WorkerEventView, WorkerIdRequest, WorkerInterruptReply, WorkerListReply,
-    WorkerListRequest, WorkerSendReply, WorkerSendRequest, WorkerSpawnReply, WorkerSpawnRequest,
-    WorkerStatusReply, WorkerTranscriptReply, WorkerTranscriptRequest, WorkerView, WorkerArtifactView,
-};
 use thegn_core::view::{
     ContainerViewItem, ContainersView, LeadMeterView, LeadStatusView, PanelView, PipelineRowView,
     PipelineView, SessionsView, ShareViewItem, SharesView, StatusView, ViewCommand, ViewReply,
     WorktreesView,
+};
+use thegn_core::worker_api::{
+    WorkerApprovalView, WorkerApproveReply, WorkerApproveRequest, WorkerArtifactView,
+    WorkerCancelReply, WorkerCollectReply, WorkerEventView, WorkerIdRequest, WorkerInterruptReply,
+    WorkerListReply, WorkerListRequest, WorkerSendReply, WorkerSendRequest, WorkerSpawnReply,
+    WorkerSpawnRequest, WorkerStatusReply, WorkerTranscriptReply, WorkerTranscriptRequest,
+    WorkerView,
 };
 use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
@@ -69,7 +70,12 @@ fn wire_schema() -> serde_json::Value {
     macro_rules! add {
         ($($t:ty),* $(,)?) => {$(
             let s = generator.subschema_for::<$t>();
-            props.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap());
+            // A name listed twice is usually an import shadowing another wire
+            // type, whose schema would silently leave the contract.
+            assert!(
+                props.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap()).is_none(),
+                concat!(stringify!($t), " is listed twice"),
+            );
         )*};
     }
     add!(
@@ -282,9 +288,9 @@ fn wire_schema() -> serde_json::Value {
         WorktreeView,
         RosterView,
         QueueView,
-        CiView,
+        OverviewCiView,
         NotificationCounts,
-        CalendarView,
+        OverviewCalendarView,
         Notification,
         NotificationKind,
         NotificationsListRequest,
@@ -334,7 +340,6 @@ fn wire_schema() -> serde_json::Value {
         WorkerApproveReply,
         GitStatusReply,
         PrStatusReply,
-        CiRunsReply,
         CiRunsQuery,
         ProfileEnvRequest,
         ProfileEnvReply,
@@ -465,7 +470,7 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
     let mut missing: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for source in sources {
-        for open in ["Json<", "Query<"] {
+        for open in ["Json<", "JsonObject<", "Query<"] {
             let mut rest = source;
             while let Some(at) = rest.find(open) {
                 rest = &rest[at + open.len()..];
@@ -481,8 +486,7 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
                 }
                 if !seen.contains(&name) {
                     seen.push(name.clone());
-                    if !registered.contains_key(&name)
-                        && !UNREPRESENTABLE.contains(&name.as_str())
+                    if !registered.contains_key(&name) && !UNREPRESENTABLE.contains(&name.as_str())
                     {
                         missing.push(name);
                     }
@@ -552,7 +556,10 @@ fn lead_skill_actions_use_registered_request_types() {
         if request == "—" {
             continue;
         }
-        assert!(!request.starts_with('{'), "{capability} has inline request {request}");
+        assert!(
+            !request.starts_with('{'),
+            "{capability} has inline request {request}"
+        );
         assert!(
             types.contains_key(request) || definitions.contains_key(request),
             "{capability} request type {request} is absent from the published schema"

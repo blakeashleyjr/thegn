@@ -151,8 +151,8 @@ thegn SHALL export the focused pane's retained time-travel recording as an
 asciicast v2 file (header with the pane's geometry at the earliest retained
 event, output events with times rebased to zero), triggered from the replay
 overlay and a palette action, written under the per-profile recordings
- directory — or under `[recording] dir` when it is nonblank and trimmed. A
- leading `~` or `~/` SHALL expand against a real absolute home in native path
+directory — or under `[recording] dir` when it is nonblank and trimmed. A
+leading `~` or `~/` SHALL expand against a real absolute home in native path
 bytes, with the remainder kept beneath that home even when separators repeat.
 When no usable home is available the export SHALL fall back to the per-profile
 directory. Files SHALL have owner-only permissions on Unix. The export MUST be

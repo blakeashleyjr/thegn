@@ -237,7 +237,14 @@ mod tests {
                 deadline: Duration::from_secs(90),
             };
 
-            let result = admit(&builder, 17, "abc123", &source, &config, &SelectedCancel::new());
+            let result = admit(
+                &builder,
+                17,
+                "abc123",
+                &source,
+                &config,
+                &SelectedCancel::new(),
+            );
             let seen = builder.seen.lock().unwrap();
 
             assert_eq!(seen.len(), 1);

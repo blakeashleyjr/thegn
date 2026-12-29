@@ -794,8 +794,10 @@ mod tests {
 
     #[test]
     fn ratchet_count_ignores_comments_blanks_and_duplicate_entries() {
-        let contents = "# header\n\n path/a  \npath/b\npath/a\t\n  # comment\n";
+        let contents = "# header\n\npath/a  \npath/b\npath/a\t\n  # comment\n";
         assert_eq!(ratchet_count(contents), 2);
+        // Only trailing space is trimmed, exactly as test/ratchet.sh does.
+        assert_eq!(ratchet_count("path/a\n path/a\n"), 2);
     }
 
     #[test]

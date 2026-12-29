@@ -36,16 +36,16 @@ pub fn resolve_difft(cfg: &Config) -> Option<String> {
     let tool = thegn_core::difft::difft_tool();
     let over = cfg.managed_tools.get(&tool.name);
     match tool.resolve(over, thegn_core::util::which_path) {
-        Resolution::Override { path, args } => Some(std::iter::once(path)
-            .chain(args)
-            .map(|arg| thegn_core::util::sh_quote(&arg))
-            .collect::<Vec<_>>()
-            .join(" ")),
+        Resolution::Override { path, args } => Some(
+            std::iter::once(path)
+                .chain(args)
+                .map(|arg| thegn_core::util::sh_quote(&arg))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
         Resolution::OnPath { path } => Some(thegn_core::util::sh_quote(&path)),
         // Managed tier only counts when the pinned binary is actually present.
-        Resolution::Managed { path, current } => {
-            current.then(|| thegn_core::util::sh_quote(&path))
-        }
+        Resolution::Managed { path, current } => current.then(|| thegn_core::util::sh_quote(&path)),
     }
 }
 

@@ -291,9 +291,9 @@ pub(crate) fn publish_reserved(db: &Db, row_id: i64, session_id: &str) -> Result
                 );
             }
         }
-        Some(_) => anyhow::bail!(
-            "tracked dispatch reservation {row_id} was bound to a different session"
-        ),
+        Some(_) => {
+            anyhow::bail!("tracked dispatch reservation {row_id} was bound to a different session")
+        }
         None => anyhow::bail!("tracked dispatch reservation {row_id} disappeared"),
     }
     db.set_dispatch_status_checked(
@@ -1035,14 +1035,9 @@ mod tests {
                 },
             )
             .expect("lease-bound row");
-        let error = super::insert_and_start_superseding(
-            &db,
-            "linear:THE-4050",
-            path,
-            "coder",
-            "session-2",
-        )
-        .expect_err("a lease-bound row cannot be superseded");
+        let error =
+            super::insert_and_start_superseding(&db, "linear:THE-4050", path, "coder", "session-2")
+                .expect_err("a lease-bound row cannot be superseded");
         assert!(
             error
                 .downcast_ref::<super::ActiveDispatchDuplicate>()
@@ -1064,18 +1059,13 @@ mod tests {
         let (_repo_dir, worktree) = git_repo();
         let db = db(&state);
         let path = worktree.to_str().expect("utf8 worktree");
-        let old = insert_and_start(&db, "linear:THE-4049", path, "coder", "session-1")
-            .expect("live row");
+        let old =
+            insert_and_start(&db, "linear:THE-4049", path, "coder", "session-1").expect("live row");
         insert_and_start(&db, "linear:THE-4049", path, "coder", "session-2")
             .expect_err("a live row blocks without --supersede");
-        let admission = super::insert_and_start_superseding(
-            &db,
-            "linear:THE-4049",
-            path,
-            "coder",
-            "session-2",
-        )
-        .expect("supersede admitted");
+        let admission =
+            super::insert_and_start_superseding(&db, "linear:THE-4049", path, "coder", "session-2")
+                .expect("supersede admitted");
         assert_eq!(admission.superseded, vec![old]);
         assert_eq!(
             db.get_dispatch(admission.id)

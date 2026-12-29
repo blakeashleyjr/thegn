@@ -20,8 +20,12 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 api_port="${API_PORT:-5391}"
 evidence="${EVIDENCE_DIR:-/tmp/the-3984}"
 
-[ -x "$thegn" ] || { echo "web-client-smoke: no thegn binary at $thegn" >&2; exit 1; }
-[ -f "$bundle/index.html" ] || { echo "web-client-smoke: $bundle has no index.html" >&2; exit 1; }
+[ -x "$thegn" ] || {
+  echo "web-client-smoke: no thegn binary at $thegn" >&2; exit 1
+}
+[ -f "$bundle/index.html" ] || {
+  echo "web-client-smoke: $bundle has no index.html" >&2; exit 1
+}
 
 # shellcheck source=test/lib/env_scrub.sh disable=SC1091
 . "$repo/test/lib/env_scrub.sh"
@@ -88,6 +92,8 @@ print(json.dumps({"argv": ["/bin/sh", "-c", script], "cwd": sys.argv[1], "rows":
 
 pair_out="$("$thegn" pair new --scope read,write --label web-smoke --ttl-mins 10)"
 pair_url="$(printf '%s\n' "$pair_out" | grep -Eo 'https?://[^ ]*/pair#t=tgp1_[0-9a-f_]+' | head -n 1)"
-[ -n "$pair_url" ] || { echo "web-client-smoke: no /pair link in 'thegn pair new' output" >&2; exit 1; }
+[ -n "$pair_url" ] || {
+  echo "web-client-smoke: no /pair link in 'thegn pair new' output" >&2; exit 1
+}
 
 PAIR_URL="$pair_url" TYPED_FILE="$typed" node "$repo/gui/web/tests/serve-smoke.mjs" "$evidence"

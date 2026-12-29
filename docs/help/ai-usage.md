@@ -341,6 +341,7 @@ an approval (`approvals.resolve`) is admin-only and is never an MCP tool: it
 stays on the HTTP API and `thegn api call`.
 
 <!-- lead-tool-surface-start -->
+
 | Tool                        | Scope | What it does                                                                                                    |
 | --------------------------- | ----- | --------------------------------------------------------------------------------------------------------------- |
 | `fleet_list`                | read  | Read provider fleet inventory and estimated costs                                                               |
@@ -354,6 +355,7 @@ stays on the HTTP API and `thegn api call`.
 | `pr_status`                 | read  | Cached PR status for a worktree                                                                                 |
 | `leases_list`               | read  | Relay lease state per session                                                                                   |
 | `me`                        | read  | The caller's pairing id, label and scopes                                                                       |
+| `hello`                     | read  | The service's greeting as one call: server label, protocol version, features and the caller's scopes            |
 | `ci_runs`                   | read  | Cached CI run and job metadata for a worktree                                                                   |
 | `ci_logs`                   | read  | Bounded, redacted cached CI job logs                                                                            |
 | `calendar_events`           | read  | Merged calendar events over a date window                                                                       |
@@ -396,6 +398,7 @@ stays on the HTTP API and `thegn api call`.
 | `workers_interrupt`         | write | Interrupt a running cloud worker's current turn                                                                 |
 | `workers_collect`           | git   | Collect a finished cloud worker's result (artifacts are untrusted data)                                         |
 | `workers_cancel`            | write | Cancel a cloud worker (idempotent)                                                                              |
+
 <!-- lead-tool-surface-end -->
 
 `sessions_search` appears only when `[mcp] terminal_search = true`.

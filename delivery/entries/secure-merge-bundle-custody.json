@@ -1,0 +1,13 @@
+{
+  "change": "secure-merge-bundle-custody",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-222",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Private exclusive merge-bundle custody verified by strict lint, focused Linux native tests, and five two-process hostile-entry cases. Windows source reviewed; native proof unavailable. See maintenance07 audit for observation limits and sibling residuals.",
+  "archive_path": "openspec/changes/archive/2026-09-30-secure-merge-bundle-custody/"
+}

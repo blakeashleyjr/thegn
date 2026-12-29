@@ -1,0 +1,7 @@
+{
+  "issue": "THE-127",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-issue-autopilot"
+  ]
+}

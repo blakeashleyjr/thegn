@@ -726,7 +726,10 @@ mod tests {
         let second = lanes_with_persisted_paths(&[], &paths);
         assert_eq!(first, second);
         assert_eq!(first.len(), 1, "duplicate durable paths collapse");
-        assert_eq!(first[0].key, "durable worktree:/repo/worktrees/old-pipeline");
+        assert_eq!(
+            first[0].key,
+            "durable worktree:/repo/worktrees/old-pipeline"
+        );
         assert_eq!(first[0].worktrees[0].path, paths[0]);
     }
 
@@ -752,7 +755,11 @@ mod tests {
 
         assert_eq!(out.len(), 3);
         let keys: HashSet<&str> = out.iter().map(|lane| lane.key.as_str()).collect();
-        assert_eq!(keys.len(), out.len(), "all roster and durable keys are unique");
+        assert_eq!(
+            keys.len(),
+            out.len(),
+            "all roster and durable keys are unique"
+        );
         assert!(keys.contains("roster durable worktree:/x"));
         assert!(keys.contains("durable worktree:/x"));
 
@@ -774,7 +781,10 @@ mod tests {
                 .map(|lane| lane.key.as_str())
                 .unwrap()
         }
-        assert_eq!(durable_key(&without_roster), durable_key(&with_unrelated_roster));
+        assert_eq!(
+            durable_key(&without_roster),
+            durable_key(&with_unrelated_roster)
+        );
     }
 
     #[test]

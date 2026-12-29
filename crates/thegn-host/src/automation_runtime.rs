@@ -25,8 +25,7 @@ static BUDGET_ADMISSION: Mutex<()> = Mutex::new(());
 fn audit_retention_slot() -> &'static AtomicUsize {
     AUDIT_RETENTION.get_or_init(|| {
         AtomicUsize::new(
-            thegn_core::config_automations::AutomationsConfig::default()
-                .audit_retention_per_rule,
+            thegn_core::config_automations::AutomationsConfig::default().audit_retention_per_rule,
         )
     })
 }
@@ -1157,7 +1156,9 @@ fn consume_stop_after_exit(cfg: &Config, worktree: &str, session: &str, pulled: 
                 thegn_core::automation::AutomationEventKind::Notification,
                 format!("worktree:{worktree}:stop-after-exit"),
                 Some(worktree.to_string()),
-                Some(bounded(&format!("stop after timed-out run failed: {error:#}"))),
+                Some(bounded(&format!(
+                    "stop after timed-out run failed: {error:#}"
+                ))),
                 crate::automation_events::EventFacts::default(),
             );
         }
@@ -1337,7 +1338,10 @@ fn resolve_orphans(
     reconciled: &ReconciledExits,
     sessions: &BTreeMap<String, SessionView>,
     origins: &std::collections::BTreeSet<String>,
-) -> (Vec<(String, SessionExitFacts)>, std::collections::BTreeSet<String>) {
+) -> (
+    Vec<(String, SessionExitFacts)>,
+    std::collections::BTreeSet<String>,
+) {
     let mut exited = Vec::new();
     let mut still_unresolved = std::collections::BTreeSet::new();
     for session in pending {
@@ -2045,10 +2049,7 @@ mod tests {
         let queue_rows = db.automation_runs(Some("__queue__"), 10).unwrap();
         assert_eq!(queue_rows.len(), 2);
         assert_eq!(queue_rows[0].outcome, "dropped");
-        assert_eq!(
-            queue_rows[0].skip_reason.as_deref(),
-            Some(QUEUE_OVERFLOW)
-        );
+        assert_eq!(queue_rows[0].skip_reason.as_deref(), Some(QUEUE_OVERFLOW));
         let reload_rows = db.automation_runs(Some("__reload__"), 10).unwrap();
         assert_eq!(reload_rows.len(), 2);
         assert_eq!(reload_rows[0].outcome, "dropped");
@@ -2761,10 +2762,7 @@ mod tests {
         let first = reconcile_lagged(&sessions, &origins, &first_lifecycle);
         assert!(first.exited.is_empty());
         assert_eq!(first.recheck_sessions, ids(&["twice-lagged"]));
-        let mut orphan_check = Some((
-            tokio::time::Instant::now(),
-            first.recheck_sessions,
-        ));
+        let mut orphan_check = Some((tokio::time::Instant::now(), first.recheck_sessions));
 
         let second_lifecycle = SessionLifecycle {
             live: Default::default(),

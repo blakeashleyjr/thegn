@@ -229,7 +229,9 @@ impl App {
                 true
             }
             Err(error) => {
-                state.error = Some(format!("Account access outcome unknown; refreshing before retry: {error}"));
+                state.error = Some(format!(
+                    "Account access outcome unknown; refreshing before retry: {error}"
+                ));
                 state.busy = true;
                 let list_req = self.surfaces.reqs.issue(ReqKind::Bindings);
                 fx.push(Effect::Net(NetCmd::BindingsList {

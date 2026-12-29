@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2069",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "add-sandbox-runtime-endpoints"
+  ]
+}
