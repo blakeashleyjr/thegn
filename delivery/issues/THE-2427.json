@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2427",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "add-worktree-resource-reader"
+  ]
+}

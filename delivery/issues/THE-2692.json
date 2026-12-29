@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2692",
+  "project": "Alpha Reliability & State Compatibility",
+  "changes": [
+    "fix-clean-remove-default"
+  ]
+}

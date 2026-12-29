@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2973",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "fleet-lane-status"
+  ]
+}

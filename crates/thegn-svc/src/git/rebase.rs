@@ -1963,8 +1963,14 @@ mod tests {
             for expression in expressions {
                 assert_eq!(expression.len(), 63 + "^{commit}".len());
             }
-            let bytes: usize = expressions.iter().map(|expression| expression.len() + 1).sum();
-            assert!(bytes <= PLANNED_ID_ARG_BUDGET, "batch argv too large: {bytes}");
+            let bytes: usize = expressions
+                .iter()
+                .map(|expression| expression.len() + 1)
+                .sum();
+            assert!(
+                bytes <= PLANNED_ID_ARG_BUDGET,
+                "batch argv too large: {bytes}"
+            );
             batch_sizes.push(bytes);
             Ok(expressions
                 .iter()
@@ -2011,8 +2017,8 @@ mod tests {
         ];
         let none: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // git answered for only one of the two expressions.
-        let error = planned_commit_ids(&todo, 40, &none, &mut |_| Ok(format!("{:040x}\n", 1)))
-            .unwrap_err();
+        let error =
+            planned_commit_ids(&todo, 40, &none, &mut |_| Ok(format!("{:040x}\n", 1))).unwrap_err();
         assert!(error.to_string().contains("every planned todo entry"));
         // A 40-digit id is still an abbreviation in a 64-digit repository.
         let mut asked = 0;
@@ -2335,7 +2341,9 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let r = linear("fifo-rebase-marker");
-        let rebase_dir = r.dir.join(r.out(&["rev-parse", "--git-path", "rebase-merge"]));
+        let rebase_dir = r
+            .dir
+            .join(r.out(&["rev-parse", "--git-path", "rebase-merge"]));
         std::fs::create_dir_all(&rebase_dir).unwrap();
         let fifo = rebase_dir.join("head-name");
         let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();

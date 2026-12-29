@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2066",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "refactor-sandbox-backend-model"
+  ]
+}

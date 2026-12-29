@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn gather_reports_a_seeded_worktree_unread_note_and_active_dispatch() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open_memory().expect("db");
         db.put_worktree("tab", "/repo", "/repo/wt1", "feat", None, None)
             .expect("worktree");
@@ -384,17 +384,10 @@ mod tests {
 
     #[test]
     fn pending_approvals_compare_subsecond_expiry_at_millisecond_precision() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open_memory().expect("db");
         let sha = "4babb0901f2c3d4e5f60718293a4b5c6d7e8f901";
         let now: i64 = 1_700_000_000;
-        db.put_notification(
-            "agent_attention",
-            &thegn_core::approval_request::source_ref("linear:T-1", "code", sha),
-            "Approval requested",
-            "",
-        )
-        .expect("request");
         db.grant_approval(&thegn_core::pipeline_approval::Approval {
             issue_id: "linear:T-1".into(),
             stage: "code".into(),
@@ -406,6 +399,14 @@ mod tests {
             revoked_at_ms: None,
         })
         .expect("grant");
+        // Asked again after the grant: granting retires the request it answers.
+        db.put_notification(
+            "agent_attention",
+            &thegn_core::approval_request::source_ref("linear:T-1", "code", sha),
+            "Approval requested",
+            "",
+        )
+        .expect("request");
         let facts = SessionFacts::new();
         let cfg = thegn_core::config::CalendarConfig::default();
         let pending =

@@ -759,7 +759,10 @@ mod tests {
             limits(8, changed_deadlines),
         );
         rt.block_on(async { tokio::task::yield_now().await });
-        assert!(first_abort.is_finished(), "changed start aborts old supervisor");
+        assert!(
+            first_abort.is_finished(),
+            "changed start aborts old supervisor"
+        );
         let tasks = sup.tasks.lock().unwrap();
         let (identity, _) = &tasks[&key];
         assert_eq!(identity.max_connections, 8);
@@ -781,7 +784,9 @@ mod tests {
         let canceled = prune_worktree(&mut tasks, "/wt/a", &[]);
         assert!(tasks.is_empty());
         assert_eq!(canceled.len(), 1);
-        let error = rt.block_on(canceled.into_iter().next().unwrap()).unwrap_err();
+        let error = rt
+            .block_on(canceled.into_iter().next().unwrap())
+            .unwrap_err();
         assert!(error.is_cancelled(), "pruned supervisor is canceled");
     }
 

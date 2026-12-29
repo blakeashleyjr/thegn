@@ -810,7 +810,11 @@ fn draw_text_bold_clips_a_leading_combining_mark_by_painted_cells() {
     draw_text_bold(&mut s, 1, 0, "Z", col(S::Text), col(S::Bg1), 1);
     draw_text_bold(&mut s, 0, 0, "\u{0301}a", col(S::Text), col(S::Bg1), 1);
     let cells = s.screen_cells();
-    assert_eq!(cells[0][1].str(), "Z", "clipped bold text overwrote sentinel");
+    assert_eq!(
+        cells[0][1].str(),
+        "Z",
+        "clipped bold text overwrote sentinel"
+    );
 }
 
 #[test]
@@ -7240,10 +7244,10 @@ fn panel_column_at_splits_the_zone() {
 /// section scrolling, walking the section behind the message.
 #[test]
 fn panel_wheel_route_consumes_hidden_frames_and_routes_visible_ones() {
+    use crate::layout::PanelWidth;
     use crate::panel::frame::PanelColumn;
     use crate::panel::gitui::GitWheel;
     use crate::panel::{PanelTab, PanelUi, Section};
-    use crate::layout::PanelWidth;
 
     let rect = Rect {
         x: 0,

@@ -1,0 +1,12 @@
+{
+  "change": "pair-directly-over-iroh",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2486",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "THE-2486 direct Iroh control pairing and protocol coverage are implemented; same-LAN Apple-silicon macOS-to-Linux acceptance evidence remains open."
+}

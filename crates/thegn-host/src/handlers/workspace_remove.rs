@@ -113,6 +113,12 @@ pub(crate) fn remove_workspace(
     waker: Option<termwiz::terminal::TerminalWaker>,
     group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> String {
+    // The project's paths are the remote server's, not this machine's.
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Removing a project")
+    {
+        return refusal;
+    }
     let was_active = session.id == repo_path;
 
     // Start from live session groups. The worker adds DB-only rows after it
@@ -887,6 +893,49 @@ mod tests {
             workspace_removed_status("lib", false, 3),
             "Deleting project 'lib' (removing 3 worktrees from disk…)"
         );
+    }
+
+    #[test]
+    fn remove_workspace_refuses_on_a_remote_connection() {
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+        ]);
+        let mut session = Session {
+            id: "/tmp/repo-lib".into(),
+            worktrees: vec![WorktreeGroup::new(
+                "lib/feature",
+                GroupKind::Branch,
+                "/tmp/repo-lib-feature",
+            )],
+            active: 0,
+        };
+        let (pane_tx, _pane_rx) =
+            tokio::sync::mpsc::channel::<PaneEvent>(PANE_EVENT_CHANNEL_CAPACITY);
+        let mut panes = Panes::new(pane_tx);
+        for keep_files in [true, false] {
+            let status = remove_workspace(
+                &mut session,
+                &mut panes,
+                "/tmp/repo-lib",
+                "lib",
+                "lib",
+                keep_files,
+                &thegn_core::config::Config::default(),
+                None,
+                &mut crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut Default::default(),
+                    shell_watchdog_fired: &mut Default::default(),
+                    shell_watchdog_extended: &mut Default::default(),
+                },
+            );
+            assert_eq!(
+                status,
+                "Removing a project is not available on a remote connection"
+            );
+            assert_eq!(session.id, "/tmp/repo-lib");
+            assert_eq!(session.worktrees.len(), 1);
+        }
     }
 
     #[test]

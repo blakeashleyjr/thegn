@@ -495,17 +495,21 @@ DB reference; an absent DB row SHALL NOT delete a broker entry by account name.
 
 The managed 0600 file store SHALL support an optional `[secrets].key_source`
 using an environment variable, an owner-only file, or (on macOS) an item in the
-login Keychain. When configured, new managed
-file entries SHALL use an authenticated envelope with a per-entry data key
-wrapped by the key-encryption key; `thegn secret seal` SHALL migrate existing
-plaintext managed entries. A configured environment key SHALL be read once
-during single-threaded startup and removed from the host process environment.
+login Keychain. When configured, new managed file entries SHALL use an
+authenticated envelope with a per-entry data key wrapped by the
+key-encryption key; `thegn secret seal` SHALL migrate existing plaintext
+managed entries. Before sealing it SHALL write the identity sidecar
+for a sidecar-less managed token whose readable prefix hashes to its exact
+filename, and SHALL leave unprovable tokens untouched. A configured
+environment key SHALL be read once during single-threaded startup and removed
+from the host process environment.
 A configured `keychain:ACCOUNT` key SHALL be read once during startup from the
 login Keychain item with service `thegn-seal` and that account, through
 `/usr/bin/security` with a bounded wait and without starting a host thread; a
 missing item, a locked or refusing Keychain, and a timeout SHALL each leave the
-key source unavailable with a message naming the cause. Wrong-key authentication SHALL be reported as denied, and an unavailable key
-source SHALL be reported as unavailable with a repair hint. The managed secret
+key source unavailable with a message naming the cause. Wrong-key
+authentication SHALL be reported as denied, and an unavailable key source SHALL
+be reported as unavailable with a repair hint. The managed secret
 directory SHALL be hidden from local `standard` sandboxes.
 
 #### Scenario: Sealed managed values survive a restart

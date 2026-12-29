@@ -158,7 +158,7 @@ mod tests {
                     "patch_title": true,
                     "patch_assignee_me": false,
                     "patch_priority": true,
-                    "comments": false,
+                    "comments": true,
                     "labels": false
                 }),
             ),
@@ -364,6 +364,7 @@ mod tests {
                 ..Default::default()
             },
             IssueProviderKind::Linear => IssueCaps {
+                comments: true,
                 patch_status: true,
                 patch_title: true,
                 patch_priority: true,

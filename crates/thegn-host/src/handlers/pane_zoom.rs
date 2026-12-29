@@ -590,7 +590,10 @@ mod tests {
             true,
             true,
         );
-        assert_eq!((tiled_chrome.center.cols, tiled_chrome.center.rows), (47, 56));
+        assert_eq!(
+            (tiled_chrome.center.cols, tiled_chrome.center.rows),
+            (47, 56)
+        );
         assert_eq!(
             (fullscreen_chrome.center.cols, fullscreen_chrome.center.rows),
             (80, 56)
@@ -674,9 +677,8 @@ mod tests {
 
     #[test]
     fn activating_a_stack_bar_focuses_that_pane() {
-        let mut session = crate::session_handle::LocalSession::new(
-            crate::session::Session::default(),
-        );
+        let mut session =
+            crate::session_handle::LocalSession::new(crate::session::Session::default());
         let mut g =
             crate::session::WorktreeGroup::new("main", crate::session::GroupKind::Home, "/tmp/x");
         let tab = &mut g.tabs[0];
@@ -725,12 +727,11 @@ mod tests {
                     };
                     group.tabs[0].focused_pane = 1;
                     group.tabs[0].grow = initial;
-                    let mut session = crate::session_handle::LocalSession::new(
-                        crate::session::Session {
+                    let mut session =
+                        crate::session_handle::LocalSession::new(crate::session::Session {
                             worktrees: vec![group],
                             ..Default::default()
-                        },
-                    );
+                        });
                     let mut f = focus(Zone::Center);
                     let geometry = nav_layout(session.active_tab(), center_rect());
                     // Alt first resolves to the directional focus action; Ctrl

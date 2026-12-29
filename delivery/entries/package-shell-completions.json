@@ -1,0 +1,20 @@
+{
+  "change": "package-shell-completions",
+  "lifecycle": "archived",
+  "disposition": "superseded-retire",
+  "owners": [
+    {
+      "issue": "THE-143",
+      "project": "Cross-Platform Support & Verification"
+    },
+    {
+      "issue": "THE-144",
+      "project": "Proposal Retirement & Cleanup"
+    }
+  ],
+  "summary": "Retired package-shell-completions as superseded by openspec/changes/archive/2026-10-12-rework-shell-completions/.",
+  "successors": [
+    "openspec/changes/archive/2026-10-12-rework-shell-completions/"
+  ],
+  "archive_path": "openspec/changes/archive/2026-10-12-package-shell-completions/"
+}

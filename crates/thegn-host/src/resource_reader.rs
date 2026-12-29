@@ -547,10 +547,15 @@ impl ResourceReader {
             .set
             .classify(rel)
             .ok_or(ResourceError::NotAllowed)?;
+        // Decided by the name alone, so it does not reveal whether the file
+        // exists.
+        if rel.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
+            return Err(ResourceError::CrossesRoot);
+        }
         let permit = self.acquire()?;
         let file = open_beneath::open_regular_beneath_dir(&self.inner.root, &rel_path, true)
             .map_err(open_error)?;
-        self.refuse_nested_roots(rel, &rel_path)?;
+        self.refuse_nested_roots(&rel_path)?;
         let stamp = open_beneath::file_stamp(&file).map_err(ResourceError::Io)?;
         if stamp.nlink > 1 {
             return Err(ResourceError::UnsafeLink);
@@ -624,14 +629,10 @@ impl ResourceReader {
         Ok(Permit(Arc::clone(&self.inner)))
     }
 
-    /// Refuse `.git` components and directories that are themselves another
-    /// repository root (they hold a `.git` file or directory). The descriptor
+    /// Refuse directories that are themselves another repository root (they
+    /// hold a `.git` file or directory). The descriptor
     /// lookup that follows is what pins the bytes; this is the policy check.
-    fn refuse_nested_roots(&self, rel: &str, rel_path: &Path) -> Result<(), ResourceError> {
-        let parts: Vec<&str> = rel.split('/').collect();
-        if parts.iter().any(|part| part.eq_ignore_ascii_case(".git")) {
-            return Err(ResourceError::CrossesRoot);
-        }
+    fn refuse_nested_roots(&self, rel_path: &Path) -> Result<(), ResourceError> {
         if open_beneath::has_nested_git_dir(&self.inner.root, rel_path)
             .map_err(|_| ResourceError::PathChanged)?
         {

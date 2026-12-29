@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2810",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "defer-usage-token-rollup"
+  ]
+}

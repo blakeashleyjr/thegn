@@ -1,21 +1,16 @@
-//! Env-override completeness: every scalar config key at the top level or in a
-//! top-level section either has a `THEGN_<SECTION>_<KEY>` knob in
-//! `Config::env_overlay`, or is pinned in `test/env-overlay-ratchet.txt`.
+//! Environment overrides for config keys.
 //!
-//! `env_overlay` is hand-written, one line per knob ("the single place to
-//! extend when a setting becomes env-settable"); nothing used to notice a new
-//! key that never got its line. The allowlist is shrink-only: adding an env
-//! knob forces its entry out, and a new key with no knob must be pinned with
-//! a reason (most section-scoped keys legitimately aren't env-settable — the
-//! file says which).
-//!
-//! Depth ≤ 1 (`key`, `section.key`) is in scope automatically. Deeper tables
-//! (`[sandbox.remote]`, `[notifications.priority]`) are structured config and
-//! stay out of scope unless a specific nested key is deliberately pinned.
+//! Every config key is either settable through the generic
+//! `THEGN__SECTION__KEY` layer (`thegn_core::env_contract`) or covered by its
+//! deny list, which gives the reason. The hand-written
+//! `THEGN_<SECTION>_<KEY>` lines in `Config::env_overlay` are frozen
+//! compatibility names: the set below may shrink, never grow.
 
 mod common;
 
 use std::collections::BTreeSet;
+
+use thegn_core::env_contract::{EnvClass, REGISTRY, generic_denied, generic_overlay_keys};
 
 fn env_knobs() -> BTreeSet<String> {
     let src = include_str!("../src/config.rs");
@@ -40,90 +35,54 @@ fn env_knobs() -> BTreeSet<String> {
     out
 }
 
-fn allowlist() -> BTreeSet<String> {
-    std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/env-overlay-ratchet.txt"),
-    )
-    .unwrap_or_default()
-    .lines()
-    .map(str::trim)
-    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    .map(str::to_string)
-    .collect()
-}
+/// How many hand-written names there are. Lower it when one is removed.
+const FROZEN: usize = 94;
 
-/// `section.key` → the env name the overlay convention would use.
-fn env_name(section: &str, key: &str) -> String {
-    let mut s = String::from("THEGN_");
-    if !section.is_empty() {
-        s.push_str(&section.to_ascii_uppercase());
-        s.push('_');
-    }
-    s.push_str(&key.to_ascii_uppercase());
-    s
+#[test]
+fn compat_overlay_is_frozen() {
+    let registered: BTreeSet<String> = REGISTRY
+        .iter()
+        .filter(|var| var.class == EnvClass::Overlay)
+        .map(|var| var.name.to_string())
+        .collect();
+    let knobs = env_knobs();
+    let hint = "env_overlay is frozen compat; every config key is already \
+                settable as THEGN__SECTION__KEY";
+    assert_eq!(knobs, registered, "{hint}");
+    assert_eq!(knobs.len(), FROZEN, "{hint}");
 }
 
 #[test]
-fn every_shallow_key_has_an_env_knob_or_is_pinned() {
-    let knobs = env_knobs();
-    let allow = allowlist();
-    let required = common::required();
-    let mut in_scope: BTreeSet<String> = BTreeSet::new();
-    for (section, key) in &required.keys {
-        // Depth ≤ 1 is automatic. A nested, non-map key may opt in through an
-        // explicit ratchet entry (e.g. security policy that must never become
-        // an ambient override).
-        if section.contains('*') {
-            continue;
-        }
-        let path = if section.is_empty() {
-            key.clone()
-        } else {
-            format!("{section}.{key}")
-        };
-        if !section.contains('.') || allow.contains(&path) {
-            in_scope.insert(path);
-        }
-    }
+fn every_schema_key_is_generic_settable_or_denied() {
+    let settable: BTreeSet<&str> = generic_overlay_keys()
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    // A key inside a list entry (`calendar.accounts.name`) is set through the
+    // whole list, so an ancestor that is itself settable covers it.
     let covered = |path: &str| {
-        let (section, key) = path.split_once('.').unwrap_or(("", path));
-        knobs.contains(&env_name(section, key))
+        generic_denied(path)
+            || settable.contains(path)
+            || path
+                .match_indices('.')
+                .any(|(dot, _)| settable.contains(&path[..dot]))
     };
-    if std::env::var("THEGN_RATCHET_UPDATE").as_deref() == Ok("1") {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test/env-overlay-ratchet.txt");
-        let header: Vec<String> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
-            .map(str::to_string)
-            .collect();
-        let mut out = header;
-        out.push(String::new());
-        out.extend(in_scope.iter().filter(|p| !covered(p)).cloned());
-        let mut text = out.join("\n");
-        text.push('\n');
-        std::fs::write(&path, text).unwrap();
-        return;
-    }
-    let unpinned: Vec<&String> = in_scope
+    let missing: Vec<String> = common::required()
+        .keys
         .iter()
-        .filter(|p| !covered(p) && !allow.contains(*p))
+        // `*` is a user-named table entry (`[env.<name>]`): no default key.
+        .filter(|(section, _)| !section.split('.').any(|part| part == "*"))
+        .map(|(section, key)| match section.as_str() {
+            "" => key.clone(),
+            _ => format!("{section}.{key}"),
+        })
+        .filter(|path| !covered(path))
         .collect();
     assert!(
-        unpinned.is_empty(),
-        "config keys with neither a THEGN_* knob in env_overlay nor a \
-         test/env-overlay-ratchet.txt entry: {unpinned:?}\n\
-         Add the env line (preferred) or pin the key with a reason."
-    );
-    let stale: Vec<&String> = allow
-        .iter()
-        .filter(|p| !in_scope.contains(*p) || covered(p))
-        .collect();
-    assert!(
-        stale.is_empty(),
-        "test/env-overlay-ratchet.txt entries that now have a knob or no longer exist — \
-         the list is shrink-only, delete them: {stale:?}"
+        missing.is_empty(),
+        "config keys the generic env layer neither sets nor denies: {missing:#?}\n\
+         Add a key that is unset by default to UNSET_BY_DEFAULT, or a policy \
+         key to GENERIC_DENY with the reason, in env_contract.rs."
     );
 }
 

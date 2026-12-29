@@ -1,0 +1,7 @@
+{
+  "issue": "THE-102",
+  "project": "Plugin UI Platform",
+  "changes": [
+    "define-debugger-adapter-surface"
+  ]
+}

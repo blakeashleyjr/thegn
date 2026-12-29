@@ -204,6 +204,14 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertEqual(by_name["serde"]["license"], "MIT OR Apache-2.0")
         self.assertEqual(by_name["ghost"]["license"], "UNKNOWN")
 
+    def test_lock_packages_include_every_vendored_crate(self):
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+
+        by_name = {item["name"]: item for item in notices.lock_packages(lock, [])}
+
+        self.assertEqual(by_name["alacritty_terminal"]["license"], "Apache-2.0")
+        self.assertEqual(by_name["termwiz"]["license"], "MIT")
+
 
 if __name__ == "__main__":
     unittest.main()
