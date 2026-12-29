@@ -171,6 +171,15 @@ job run` on them), SSH/mosh remote workspaces, host placement and the
   release, and mosh needs `mosh-server` on the remote host. Neither has a
   recorded paid live run on this release yet; see [[environments]] and
   [[vercel-sandbox]].
+- **A server restart ends the sessions of a direct Iroh client.** During an
+  outage, `thegn --connect peer:NAME` keeps its layout and retries until the
+  server answers, then reattaches the same sessions. After a server restart it
+  reopens the same panes with new shells and reports that the old sessions died.
+  By default `serve` picks a new UDP port each time it starts, so a direct
+  profile without a relay or port forward needs a new invitation after a
+  restart. Set a fixed `[serve.iroh] bind` address before you create the
+  invitation to keep the profile working. No run from a real laptop is recorded
+  for this yet.
 - **Voice dictation is stable but opt-in and build-dependent.** Native
   capture + Whisper ship in the Nix package and the macOS Apple silicon release
   (14.2+); the Linux glibc 2.28 tarball and musl build omit them and report

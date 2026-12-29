@@ -27,6 +27,8 @@ use super::promotion::IrohPromotion;
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
 pub const CONTROL_ALPN: &[u8] = b"thegn/control/v1";
+/// The fixed `Host` our own clients send over Iroh, where there is no DNS name.
+const NATIVE_HOST: &str = "thegn-iroh";
 const MAX_DIRECT_CONNECTIONS: usize = 32;
 const MAX_BIDI_STREAMS: usize = 64;
 /// Live control connections one remote endpoint id may hold.
@@ -251,6 +253,10 @@ async fn serve_with_header_timeout(
 
     state.local_admin = false;
     state.daemon_euid = None;
+    // `serve` hands over a copy of the TCP listener's state, whose Host policy
+    // does not know the name our clients send here. Admit that one name; the
+    // pairing throttle and the Origin check stay the TCP listener's.
+    state.event_streams = state.event_streams.admitting_host(NATIVE_HOST);
     let store = Arc::clone(&state.store);
     let app = router(state);
     let mut listener = IrohControlListener::with_limits(

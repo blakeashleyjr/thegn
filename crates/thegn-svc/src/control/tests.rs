@@ -6528,6 +6528,48 @@ async fn iroh_client_endpoint_id_is_stable_across_restarts() {
     endpoint.close().await;
 }
 
+/// THE-4630: `serve` hands the Iroh listener a copy of the TCP listener's
+/// state, Host policy included. That policy knows only the TCP names, so it
+/// used to refuse every request of our own client with 421. The TCP and Lead
+/// listeners must go on refusing the Iroh name.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_listener_admits_its_own_host_and_tcp_does_not() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::http::EventStreamMetrics;
+    use super::ws_policy::HostPolicy;
+
+    let mut r = rig(false);
+    r.state.event_streams =
+        EventStreamMetrics::with_host_policy(HostPolicy::new(["box.example".to_string()]));
+    let endpoint = super::iroh::bind_direct([25; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(super::iroh::serve(endpoint.clone(), r.state.clone()));
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
+        token: String::new(),
+    });
+    client
+        .health()
+        .await
+        .expect("the client's own Host is served over Iroh");
+
+    let mut lead = r.state.clone();
+    lead.event_streams = EventStreamMetrics::with_host_policy(HostPolicy::default());
+    for (listener, state) in [("TCP", r.state.clone()), ("Lead", lead)] {
+        let request = Request::builder()
+            .uri("/health")
+            .header("host", "thegn-iroh")
+            .body(Body::empty())
+            .unwrap();
+        let status = router(state).oneshot(request).await.unwrap().status();
+        assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{listener}");
+    }
+    server.abort();
+    endpoint.close().await;
+}
+
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
