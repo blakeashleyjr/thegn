@@ -56,8 +56,8 @@ pub fn run(cfg: &thegn_core::config::Config, action: Action) -> anyhow::Result<(
                 println!("{}", log_path.display());
                 return Ok(());
             }
-            if !log_path.exists()
-                && !(run.is_some() && log_path.with_file_name(DAEMON_LOG_FILE).exists())
+            if !(log_path.exists()
+                || run.is_some() && log_path.with_file_name(DAEMON_LOG_FILE).exists())
             {
                 eprintln!(
                     "log file not found: {} (set THEGN_LOG to enable logging)",

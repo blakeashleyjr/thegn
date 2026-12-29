@@ -640,7 +640,7 @@ impl PaletteSession {
         // here; the local providers (tasks/tests/problems) resolve synchronously
         // in `kick_palette_search`, which always runs this turn — so neither
         // should flash a spinner.
-        self.searching = !mode.is_local() && !(mode == PaletteMode::Content && inner.is_empty());
+        self.searching = !(mode.is_local() || mode == PaletteMode::Content && inner.is_empty());
         if mode == PaletteMode::All {
             self.palette.set_query(inner.to_string());
             self.searching = false;

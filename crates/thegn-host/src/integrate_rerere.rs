@@ -150,7 +150,7 @@ impl Cache {
                 return None;
             }
         }
-        if !run(
+        if run(
             repo_root,
             &[
                 "config",
@@ -161,7 +161,7 @@ impl Cache {
             ],
             Duration::from_secs(60),
         )
-        .is_ok()
+        .is_err()
         {
             return None;
         }
