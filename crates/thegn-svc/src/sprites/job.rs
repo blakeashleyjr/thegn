@@ -92,11 +92,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thegn_cas::{Digest, Entry, encode_directory};
-use thegn_core::fsperm::{PrivateDir, ensure_private_dir, open_private_dir, owned_by_current_user};
+use thegn_core::fsperm::{PrivateDir, ensure_private_dir, open_private_dir};
 use thegn_core::sprite_hold::{HOLD_EXPIRE_SECS, hold_name, wrap_argv};
 use thegn_job_spec::selected::MAX_SELECTED_LOG_BYTES;
 use thegn_job_spec::{
@@ -107,6 +106,10 @@ use crate::provider::{
     ExecControl, ExecFrame, ExecSpec, ExecStderr, ProviderFiles, STDERR_TAIL_CAP, SpritesProvider,
     is_definite_exec_rejection, join_remote,
 };
+use crate::selected_job::ledger::{
+    self, BINDING_FILE, LedgerRecord, RECORD_LIMIT, lock_ledger, store_error,
+};
+pub use crate::selected_job::ledger::{ReserveRefusal, ReserveRequest};
 
 /// The provider name written into every record and receipt.
 pub const PROVIDER: &str = "sprites";
@@ -143,15 +146,6 @@ pub const SNAPSHOT_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// Files in flight at once while materializing.
 const TRANSFER_CONCURRENCY: usize = 8;
 
-/// Largest ledger record read back (a record is under a kilobyte).
-const RECORD_LIMIT: u64 = 256 * 1024;
-
-const BINDING_FILE: &str = "binding.json";
-const RESERVE_LOCK: &str = ".reserve.lock";
-/// How long a plain ledger write waits for the ledger lock.
-const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(5);
-/// How often a waiting ledger write retries the lock.
-const LEDGER_LOCK_POLL: Duration = Duration::from_millis(5);
 /// Directory beside the per-project ledgers holding one claim per sprite.
 const SPRITE_REGISTRY: &str = ".sprite-bindings";
 
@@ -1014,46 +1008,6 @@ pub enum Resume {
     StaleEpoch,
 }
 
-/// Why a reservation was refused. Nothing was dispatched in either case.
-#[derive(Debug)]
-pub enum ReserveRefusal {
-    /// The attempt number is already recorded.
-    Duplicate(AttemptState),
-    /// The project's spend envelope cannot cover one more attempt.
-    EnvelopeExhausted {
-        committed: u64,
-        cap: u64,
-        envelope: u64,
-    },
-    /// The sprite is already bound to another project.
-    SpriteBound { sprite: String, project: String },
-    /// The ledger could not be read or written.
-    Store(anyhow::Error),
-}
-
-impl std::fmt::Display for ReserveRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Duplicate(state) => {
-                write!(f, "attempt is already recorded as {}", state_name(*state))
-            }
-            Self::EnvelopeExhausted {
-                committed,
-                cap,
-                envelope,
-            } => write!(
-                f,
-                "spend envelope exhausted ({committed} committed + {cap} cap > {envelope} micros)"
-            ),
-            Self::SpriteBound { sprite, project } => write!(
-                f,
-                "sprite {sprite:?} is already bound to project {project:?}; one project per sprite"
-            ),
-            Self::Store(error) => write!(f, "attempt ledger: {error:#}"),
-        }
-    }
-}
-
 pub(crate) fn state_name(state: AttemptState) -> &'static str {
     match state {
         AttemptState::Reserved => "reserved",
@@ -1079,124 +1033,51 @@ pub(crate) fn attempt_from_file(name: &str) -> Option<u64> {
         .ok()
 }
 
-/// The requested reservation of one attempt.
-pub struct ReserveRequest<'a> {
-    /// An explicit attempt number, or `None` to allocate the next free one
-    /// under the ledger lock (two concurrent submits never pick the same).
-    pub attempt: Option<u64>,
-    pub recipe: Recipe,
-    pub source: &'a Digest,
-    /// Where per-attempt directories live on the sprite.
-    pub checkout_root: &'a str,
-    pub deadline_ms: i64,
-    pub transfer_budget_secs: u64,
-    pub spend_cap_micros: u64,
-    pub spend_envelope_micros: u64,
+impl LedgerRecord for AttemptRecord {
+    const PROVIDER: &'static str = PROVIDER;
+    const LEDGER_DIR: &'static str = "sprites-jobs";
+
+    fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    fn lease(&self) -> Option<&OwnerLease> {
+        self.lease.as_ref()
+    }
+
+    fn set_lease(&mut self, lease: OwnerLease) {
+        self.lease = Some(lease);
+    }
+
+    // The inherent methods win path resolution, so these do not recurse.
+    fn is_terminal(&self) -> bool {
+        AttemptRecord::is_terminal(self)
+    }
+
+    fn committed_micros(&self) -> u64 {
+        AttemptRecord::committed_micros(self)
+    }
+
+    fn cleanup(&self) -> Cleanup {
+        self.cleanup
+    }
+
+    fn mark_cleaned_in_place(&mut self) {
+        self.cleanup = Cleanup::Done;
+    }
 }
 
-/// The durable attempt ledger for one project, as a private file store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttemptStore {
-    dir: PathBuf,
-}
+/// The Sprites attempt ledger for one project
+/// (`<state home>/thegn/sprites-jobs/<project>`).
+pub type AttemptStore = ledger::AttemptStore<AttemptRecord>;
 
-impl AttemptStore {
-    /// `<state home>/thegn/sprites-jobs/<project>`.
-    pub fn for_project(project: &str) -> Self {
-        Self {
-            dir: thegn_core::util::xdg_state_home()
-                .join("thegn")
-                .join("sprites-jobs")
-                .join(project),
-        }
-    }
-
-    /// A ledger at an explicit directory (tests, or an operator-chosen root).
-    pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Open the ledger root, optionally creating it. Absent is `None`; anything
-    /// that is not an owned real directory is an error.
-    fn open(&self, create: bool) -> Result<Option<PrivateDir>> {
-        if create {
-            ensure_private_dir(&self.dir)
-                .context("sprites job ledger: not an owned private directory")?;
-            return open_private_dir(&self.dir)
-                .map(Some)
-                .context("sprites job ledger: not an owned private directory");
-        }
-        let metadata = match std::fs::symlink_metadata(&self.dir) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("sprites job ledger: cannot stat the ledger"),
-        };
-        ensure!(
-            !metadata.file_type().is_symlink()
-                && metadata.is_dir()
-                && owned_by_current_user(&metadata),
-            "sprites job ledger: {} is not an owned real directory",
-            self.dir.display()
-        );
-        open_private_dir(&self.dir)
-            .map(Some)
-            .context("sprites job ledger: not an owned private directory")
-    }
-
-    fn read_record<T: DeserializeOwned>(&self, root: &PrivateDir, name: &str) -> Result<Option<T>> {
-        let Some(bytes) = root
-            .read_regular(name, RECORD_LIMIT)
-            .with_context(|| format!("sprites job ledger: cannot read {name}"))?
-        else {
-            return Ok(None);
-        };
-        let record = serde_json::from_slice(&bytes)
-            .with_context(|| format!("sprites job ledger: {name} is not a valid record"))?;
-        Ok(Some(record))
-    }
-
+impl ledger::AttemptStore<AttemptRecord> {
     /// The binding this ledger directory is pinned to.
     pub fn binding(&self) -> Result<Option<BindingRecord>> {
         let Some(root) = self.open(false)? else {
             return Ok(None);
         };
         self.read_record(&root, BINDING_FILE)
-    }
-
-    /// Every attempt record, oldest first. A record that cannot be read is an
-    /// error, not a skip: an unreadable ledger must be repaired, never ignored.
-    pub fn records(&self) -> Result<Vec<AttemptRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(Vec::new());
-        };
-        let mut records: Vec<AttemptRecord> = Vec::new();
-        for name in root
-            .file_names()
-            .context("sprites job ledger: cannot list")?
-        {
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if attempt_from_file(name).is_none() {
-                continue;
-            }
-            if let Some(record) = self.read_record(&root, name)? {
-                records.push(record);
-            }
-        }
-        records.sort_by_key(|record| record.attempt);
-        Ok(records)
-    }
-
-    pub fn read(&self, attempt: u64) -> Result<Option<AttemptRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(None);
-        };
-        self.read_record(&root, &attempt_file(attempt))
     }
 
     /// The next free attempt number. Attempt numbers are never reused.
@@ -1208,107 +1089,6 @@ impl AttemptStore {
             .max()
             .unwrap_or(0)
             .saturating_add(1))
-    }
-
-    /// Publish a record atomically (tmp + fsync + rename), under the ledger
-    /// lock. The lock is waited for, briefly and boundedly
-    /// (`LEDGER_LOCK_WAIT`), rather than tried once: the owning run's writes
-    /// must serialize with a recovery's compare-and-swap
-    /// ([`mark_if_unchanged`](Self::mark_if_unchanged)), and a moment of
-    /// contention must not turn into a lost write.
-    pub fn mark(&self, record: &AttemptRecord) -> Result<()> {
-        let root = self
-            .open(true)?
-            .context("sprites job ledger: the ledger root vanished")?;
-        let _lock = lock_ledger_waiting(&root, LEDGER_LOCK_WAIT)?;
-        self.write_record(&root, record)
-    }
-
-    /// The atomic publish itself. The caller holds the ledger lock.
-    fn write_record(&self, root: &PrivateDir, record: &AttemptRecord) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(record).context("sprites job ledger: encode")?;
-        root.write_owner_only_atomic(&attempt_file(record.attempt), &bytes)
-            .with_context(|| {
-                format!(
-                    "sprites job ledger: cannot publish attempt {}",
-                    record.attempt
-                )
-            })?;
-        Ok(())
-    }
-
-    /// Move the owner's heartbeat to `now_ms` by compare-and-swap against
-    /// `record`, under the ledger lock: the stored row must be non-terminal and
-    /// carry this run's lease; only the lease is rewritten. False means a
-    /// recovery took the row and nothing was written: the owner must stop
-    /// trusting its own state. `record.lease` is updated only on success.
-    pub fn refresh_lease(&self, record: &mut AttemptRecord, now_ms: i64) -> Result<bool> {
-        let Some(lease) = record.lease.clone() else {
-            return Ok(true);
-        };
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let Some(mut current) =
-            self.read_record::<AttemptRecord>(&root, &attempt_file(record.attempt))?
-        else {
-            return Ok(false);
-        };
-        // Ownership, not equality: the run changes other fields locally between
-        // persists. Recovery always clears or replaces the lease when it settles
-        // a row, so a changed lease or a terminal row means the run lost it.
-        if current.is_terminal() || current.lease.as_ref() != Some(&lease) {
-            return Ok(false);
-        }
-        let refreshed = lease.refreshed(now_ms);
-        current.lease = Some(refreshed.clone());
-        self.write_record(&root, &current)?;
-        record.lease = Some(refreshed);
-        Ok(true)
-    }
-
-    /// Publish `record` only when the stored row still equals `expected` (the
-    /// row as a recovery pass read it). The check and the write happen under the
-    /// ledger lock, so a recovery never overwrites what the owning run wrote in
-    /// between. False when the row changed or vanished; nothing is written.
-    pub fn mark_if_unchanged(
-        &self,
-        expected: &AttemptRecord,
-        record: &AttemptRecord,
-    ) -> Result<bool> {
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let current = self.read_record::<AttemptRecord>(&root, &attempt_file(expected.attempt))?;
-        if current.as_ref() != Some(expected) {
-            return Ok(false);
-        }
-        self.write_record(&root, record)?;
-        Ok(true)
-    }
-
-    /// Confirm the owned command tree of a cancelled or indeterminate attempt is
-    /// gone. Idempotent; a record that is not pending is left alone. The read
-    /// and the write happen under the ledger lock, so a concurrent writer's
-    /// fields (a settle's `checkout_removed`) are never overwritten with a stale
-    /// copy.
-    pub fn mark_cleaned(&self, attempt: u64) -> Result<bool> {
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger_waiting(&root, LEDGER_LOCK_WAIT)?;
-        let Some(mut record) = self.read_record::<AttemptRecord>(&root, &attempt_file(attempt))?
-        else {
-            return Ok(false);
-        };
-        if record.cleanup != Cleanup::Pending {
-            return Ok(false);
-        }
-        record.cleanup = Cleanup::Done;
-        self.write_record(&root, &record)?;
-        Ok(true)
     }
 
     /// What a later submission of `attempt` may do, against the current epoch.
@@ -1324,7 +1104,7 @@ impl AttemptStore {
     /// ledgers, so two projects on this host cannot bind the same sprite.
     fn registry(&self) -> Result<PrivateDir> {
         let parent = self
-            .dir
+            .dir()
             .parent()
             .context("sprites job ledger: the ledger has no parent directory")?;
         let path = parent.join(SPRITE_REGISTRY);
@@ -1406,7 +1186,7 @@ impl AttemptStore {
     ) -> Result<AttemptRecord, ReserveRefusal> {
         let root = store_error(self.open(true))?
             .ok_or_else(|| ReserveRefusal::Store(anyhow::anyhow!("the ledger root vanished")))?;
-        let _lock = store_error(lock_ledger(&root))?;
+        let _lock = store_error(lock_ledger(&root, PROVIDER))?;
         if let Some(project) = store_error(self.claim_sprite(binding))? {
             return Err(ReserveRefusal::SpriteBound {
                 sprite: binding.sprite().to_owned(),
@@ -1469,19 +1249,6 @@ impl AttemptStore {
         Ok(record)
     }
 
-    fn max_attempt(&self, root: &PrivateDir) -> Result<u64> {
-        let mut max = 0u64;
-        for name in root
-            .file_names()
-            .context("sprites job ledger: cannot list")?
-        {
-            if let Some(attempt) = name.to_str().and_then(attempt_from_file) {
-                max = max.max(attempt);
-            }
-        }
-        Ok(max)
-    }
-
     /// The current epoch for `binding`, bumped when the project is rebound.
     fn binding_epoch(&self, root: &PrivateDir, binding: &ProjectBinding) -> Result<u64> {
         let intended = BindingRecord {
@@ -1518,75 +1285,6 @@ impl AttemptStore {
         root.write_owner_only_atomic(BINDING_FILE, &bytes)
             .context("sprites job ledger: cannot publish the binding")?;
         Ok(())
-    }
-
-    /// Spend already committed by this project's attempts.
-    fn committed_micros(&self, root: &PrivateDir) -> Result<u64> {
-        let mut committed = 0u64;
-        for name in root
-            .file_names()
-            .context("sprites job ledger: cannot list")?
-        {
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if attempt_from_file(name).is_none() {
-                continue;
-            }
-            if let Some(record) = self.read_record::<AttemptRecord>(root, name)? {
-                committed = committed.saturating_add(record.committed_micros());
-            }
-        }
-        Ok(committed)
-    }
-}
-
-fn store_error<T>(result: Result<T>) -> Result<T, ReserveRefusal> {
-    result.map_err(ReserveRefusal::Store)
-}
-
-/// Take the ledger's reservation lock without waiting: a second writer is a
-/// retryable refusal, never an unbounded block on the dispatcher's thread.
-fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
-    let file = root
-        .open_or_create_regular_nofollow(RESERVE_LOCK)
-        .context("sprites job ledger: cannot open the ledger lock")?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("sprites job ledger: another attempt is reserving; retry")
-        }
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(error).context("sprites job ledger: cannot take the ledger lock")
-        }
-    }
-}
-
-/// Take the ledger lock, waiting up to `wait` for a holder to finish. Every
-/// holder does a few small file reads and one atomic write, so a short wait
-/// covers honest contention; a holder that never lets go is still an error,
-/// never an unbounded block. Runs only on blocking threads.
-fn lock_ledger_waiting(root: &PrivateDir, wait: Duration) -> Result<std::fs::File> {
-    let file = root
-        .open_or_create_regular_nofollow(RESERVE_LOCK)
-        .context("sprites job ledger: cannot open the ledger lock")?;
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    bail!(
-                        "sprites job ledger: the ledger lock stayed busy for {}ms",
-                        wait.as_millis()
-                    );
-                }
-                std::thread::sleep(LEDGER_LOCK_POLL);
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(error).context("sprites job ledger: cannot take the ledger lock");
-            }
-        }
     }
 }
 
@@ -4236,7 +3934,7 @@ mod tests {
         // A recovery is inside its compare-and-swap: it holds the lock and has
         // read the row it expects.
         let root = ledger_root(&store);
-        let lock = lock_ledger(&root).unwrap();
+        let lock = lock_ledger(&root, PROVIDER).unwrap();
         let mut owner = read.clone();
         owner.state = AttemptState::Finished;
         owner.exit = Some(0);
@@ -4275,18 +3973,6 @@ mod tests {
     }
 
     #[test]
-    fn a_ledger_lock_that_stays_busy_is_a_bounded_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = AttemptStore::at(dir.path().join("ledger"));
-        let root = ledger_root(&store);
-        let _held = lock_ledger(&root).unwrap();
-        let begun = std::time::Instant::now();
-        let error = lock_ledger_waiting(&root, Duration::from_millis(50)).unwrap_err();
-        assert!(format!("{error:#}").contains("stayed busy"), "{error:#}");
-        assert!(begun.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
     fn mark_cleaned_keeps_a_concurrent_settles_checkout_removed() {
         let dir = tempfile::tempdir().unwrap();
         let store = AttemptStore::at(dir.path().join("ledger"));
@@ -4296,7 +3982,7 @@ mod tests {
         store.mark(&pending).unwrap();
         // A settle holds the lock while it records the removed checkout.
         let root = ledger_root(&store);
-        let lock = lock_ledger(&root).unwrap();
+        let lock = lock_ledger(&root, PROVIDER).unwrap();
         let cleaner = {
             let store = store.clone();
             let (started_tx, started_rx) = std::sync::mpsc::channel();
