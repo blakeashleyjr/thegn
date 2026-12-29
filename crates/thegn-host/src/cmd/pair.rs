@@ -701,48 +701,18 @@ fn run_direct(action: DirectAction) -> Result<()> {
         } => {
             let name = profile_name(&name)?;
             let invite = read_invitation(invitation_file)?;
-            let (endpoint, relay) = invitation_target(&invite)?;
-            let client = ControlClient::new(ControlAddr::Iroh {
-                endpoint: endpoint.clone(),
-                relay: relay.policy()?,
-                token: String::new(),
-            })
-            .with_iroh_secret(&client_identity(name)?);
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let result = runtime.block_on(async {
-                let result = client.pair(&invite.code, &invite.label).await;
-                client.close_iroh_session().await;
-                result
-            })?;
-            let token = result
-                .get("token")
-                .and_then(serde_json::Value::as_str)
-                .context("pair response omitted token")?;
-            let pairing_id = result
-                .get("pairing_id")
-                .and_then(serde_json::Value::as_str)
-                .context("pair response omitted pairing id")?;
-            let scopes = result
-                .get("scopes")
-                .and_then(serde_json::Value::as_str)
-                .context("pair response omitted scopes")?;
-            validate_pair_token(token, pairing_id)?;
-            validate_pair_scopes(scopes)?;
-            let secret_name = format!("thegn-iroh-{pairing_id}");
-            let token_ref = crate::secret::store(&secret_name, token)
-                .context("store direct peer token in the OS keyring or owner-only secret file")?;
-            let profile = DirectProfile {
-                endpoint,
-                token_ref,
-                pairing_id: pairing_id.to_owned(),
-                scopes: scopes.to_owned(),
-                relay: Some(relay),
-                relay_urls: Vec::new(),
+            let pair = |addr: ControlAddr| -> Result<serde_json::Value> {
+                let client = ControlClient::new(addr).with_iroh_secret(&client_identity(name)?);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let result = client.pair(&invite.code, &invite.label).await;
+                    client.close_iroh_session().await;
+                    result
+                })
             };
-            let dir = profile_dir()?;
-            dir.write_owner_only_atomic(&format!("{name}.json"), &serde_json::to_vec(&profile)?)?;
+            let profile = redeem_profile(name, &invite, pair, crate::secret::store, profile_dir)?;
             let line = direct_redeem_line(name, &profile.endpoint.id.to_string(), &profile.scopes);
             let line = format!("{line} · {}", relay_label(profile.relay()?.urls().len()));
             outln!("{}", line);
@@ -774,6 +744,52 @@ fn run_direct(action: DirectAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Redeem `invite` and save the profile `name`. The dial, the secret store and
+/// the profile directory are injected so a test can run without a peer or a
+/// keyring.
+#[cfg(feature = "iroh")]
+fn redeem_profile(
+    name: &str,
+    invite: &Invitation,
+    pair: impl FnOnce(thegn_svc::control::client::ControlAddr) -> Result<serde_json::Value>,
+    store: impl FnOnce(&str, &str) -> Result<String>,
+    dir: impl FnOnce() -> Result<thegn_core::fsperm::PrivateDir>,
+) -> Result<DirectProfile> {
+    let (endpoint, relay) = invitation_target(invite)?;
+    let result = pair(thegn_svc::control::client::ControlAddr::Iroh {
+        endpoint: endpoint.clone(),
+        relay: relay.policy()?,
+        token: String::new(),
+    })?;
+    let token = result
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .context("pair response omitted token")?;
+    let pairing_id = result
+        .get("pairing_id")
+        .and_then(serde_json::Value::as_str)
+        .context("pair response omitted pairing id")?;
+    let scopes = result
+        .get("scopes")
+        .and_then(serde_json::Value::as_str)
+        .context("pair response omitted scopes")?;
+    validate_pair_token(token, pairing_id)?;
+    validate_pair_scopes(scopes)?;
+    let secret_name = format!("thegn-iroh-{pairing_id}");
+    let token_ref = store(&secret_name, token)
+        .context("store direct peer token in the OS keyring or owner-only secret file")?;
+    let profile = DirectProfile {
+        endpoint,
+        token_ref,
+        pairing_id: pairing_id.to_owned(),
+        scopes: scopes.to_owned(),
+        relay: Some(relay),
+        relay_urls: Vec::new(),
+    };
+    dir()?.write_owner_only_atomic(&format!("{name}.json"), &serde_json::to_vec(&profile)?)?;
+    Ok(profile)
 }
 
 /// The control address of the saved direct peer `name`: its Iroh endpoint,
@@ -1446,6 +1462,67 @@ mod direct_tests {
             .to_string();
         assert!(error.contains("index 0"));
         assert!(!error.contains("secret"));
+    }
+
+    /// THE-4601: the redeem path dials a relay-only invitation under its
+    /// relays and saves that policy, so `me` can dial the peer again.
+    #[test]
+    fn redeeming_a_relay_only_invitation_saves_its_relay_policy() {
+        use thegn_svc::control::client::ControlAddr;
+        use thegn_svc::control::iroh::RelayPolicy;
+
+        let url = "https://relay.example.com/";
+        let secret = "a".repeat(thegn_core::control::TOKEN_SECRET_HEX);
+        let token = format!("tgc1_01234567_{secret}");
+        let invite = Invitation::new(
+            relay_endpoint().id.to_string(),
+            Vec::new(),
+            vec![url.into()],
+            format!("tgp1_89abcdef_{secret}"),
+            "laptop".into(),
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("direct-peers");
+        let open = || -> Result<thegn_core::fsperm::PrivateDir> {
+            thegn_core::fsperm::ensure_private_dir(&path)?;
+            Ok(thegn_core::fsperm::open_private_dir(&path)?)
+        };
+
+        redeem_profile(
+            "home",
+            &invite,
+            |addr| {
+                let ControlAddr::Iroh { relay, .. } = addr else {
+                    panic!("redeem must dial over Iroh");
+                };
+                assert_eq!(
+                    relay,
+                    RelayPolicy::Custom(vec![iroh::RelayUrl::from_str(url).unwrap()])
+                );
+                Ok(serde_json::json!({
+                    "token": token,
+                    "pairing_id": "01234567",
+                    "scopes": "read"
+                }))
+            },
+            |_, _| Ok("keyring:thegn-iroh-01234567".into()),
+            open,
+        )
+        .unwrap();
+
+        let bytes = open()
+            .unwrap()
+            .read_regular("home.json", 16 * 1024)
+            .unwrap()
+            .unwrap();
+        let saved: DirectProfile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            saved.relay,
+            Some(ProfileRelay::Custom {
+                urls: vec![url.into()]
+            })
+        );
     }
 
     #[test]
