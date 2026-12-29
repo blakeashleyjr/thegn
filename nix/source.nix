@@ -50,6 +50,7 @@
     "test/network-dependency-ratchet.txt"
     "test/surface-gaps-ratchet.txt"
     "test/action-routes.tsv" # crates/thegn-proto/src/action_authz.rs include_str!
+    "test/tui-default-chords.tsv" # GUI keymap parity and host-side generated-table ratchet.
     "test/mutating-verbs.tsv" # crates/thegn-svc/src/control/routes.rs include_str!
     "test/api-bypass-ratchet.txt"
     "test/frontend-db-ratchet.txt"

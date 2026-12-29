@@ -1712,7 +1712,7 @@ fn the_masthead_draws_nothing_under_its_controls_in_a_phone_sized_window() {
     }
 }
 
-/// Browser round: with an interactive pane focused F1 and Ctrl+K belong to the
+/// Browser round: with an interactive pane focused F1 and Ctrl+Space belong to the
 /// program, so the masthead chip must advertise the leader sequence, which
 /// always reaches the client, not a chord that would print "OP" into the shell.
 #[test]
@@ -1730,7 +1730,7 @@ fn the_commands_chip_advertises_a_chord_that_works_in_the_current_context() {
     assert!(r.app.typing(), "keys now go to the program");
     let typing = palette_hint(&r.app);
     assert!(
-        !typing.is_empty() && typing != "F1" && typing != "Ctrl+K",
+        !typing.is_empty() && typing != "F1" && typing != "Ctrl+Space",
         "a chord the program does not own, not {typing:?}"
     );
     let km = r.app.bindings();

@@ -197,7 +197,7 @@ mod tests {
         let km = Keymap::new();
         let cs = Mods::CTRL | Mods::SHIFT;
         assert_eq!(
-            toggle_action(&km, Key::Char('H'), cs),
+            toggle_action(&km, Key::F(1), Mods::NONE),
             Some(UiAction::OpenHelp)
         );
         assert_eq!(

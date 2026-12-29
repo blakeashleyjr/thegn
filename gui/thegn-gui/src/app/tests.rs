@@ -19,6 +19,16 @@ fn app() -> App {
     a
 }
 
+#[test]
+fn alt_w_opens_the_new_worktree_dialog_from_the_sidebar() {
+    let mut a = app();
+    a.update(key('w', Mods::ALT));
+    assert!(matches!(
+        a.dialog.as_ref().map(|dialog| &dialog.purpose),
+        Some(crate::app::dialog::Purpose::NewWorktree { .. })
+    ));
+}
+
 fn key(c: char, mods: Mods) -> UiEvent {
     UiEvent::Key(KeyInput {
         key: Some(Key::Char(c)),
@@ -536,10 +546,10 @@ fn palette_filters_and_dispatches() {
     a.update(UiEvent::Action(UiAction::OpenPalette));
     let fx = a.update(named(Key::Escape));
     assert!(a.palette.is_none() && nets(&fx).is_empty());
-    // Ctrl+K opens it while keys are not going to an interactive pane.
+    // Ctrl+Space opens it while keys are not going to an interactive pane.
     a.update(UiEvent::Action(UiAction::FocusSidebar));
     a.update(UiEvent::Key(KeyInput {
-        key: Some(Key::Char('k')),
+        key: Some(Key::Char(' ')),
         text: None,
         mods: Mods::CTRL,
     }));
@@ -1034,12 +1044,8 @@ fn leader_then(a: &mut App, c: char) -> Vec<Effect> {
 #[test]
 fn browser_safe_alternates_dispatch_where_no_program_is_typing() {
     let mut a = app();
-    // The sidebar has focus: F1 and the Alt chords are app chords.
-    a.update(UiEvent::Key(KeyInput {
-        key: Some(Key::F(1)),
-        text: None,
-        mods: Mods::NONE,
-    }));
+    // The sidebar has focus: Ctrl+Space and the Alt chords are app chords.
+    a.update(ctrl(' '));
     assert!(a.palette.is_some());
     a.update(named(Key::Escape));
     assert!(a.palette.is_none());
@@ -1845,13 +1851,9 @@ fn ctrl(c: char) -> UiEvent {
     })
 }
 
-/// F1 is a program's key (help in htop, mc, vim): in an interactive pane it is
-/// sent to the program, never the palette, and the masthead chip must not
-/// advertise it there. Elsewhere F1 is the palette. (The TUI's F1 is help; the
-/// GUI's palette is its help surface, and the leader sequence reaches it from
-/// a pane.)
+/// F1 opens help outside a typing pane; Ctrl+Space opens the palette.
 #[test]
-fn f1_is_the_programs_in_an_interactive_pane_and_the_palette_elsewhere() {
+fn f1_is_help_and_ctrl_space_opens_the_palette() {
     let mut a = app();
     let f1 = || {
         UiEvent::Key(KeyInput {
@@ -1860,12 +1862,19 @@ fn f1_is_the_programs_in_an_interactive_pane_and_the_palette_elsewhere() {
             mods: Mods::NONE,
         })
     };
-    a.update(f1());
+    a.update(ctrl(' '));
     assert!(
         a.palette.is_some(),
-        "no program is typing: F1 opens the palette"
+        "no program is typing: Ctrl+Space opens the palette"
     );
     a.update(UiEvent::Action(UiAction::ClosePalette));
+    a.update(UiEvent::Key(KeyInput {
+        key: Some(Key::F(1)),
+        text: None,
+        mods: Mods::NONE,
+    }));
+    assert!(matches!(a.overlay(), Some(crate::surfaces::Overlay::Help(_))));
+    a.update(named(Key::Escape));
     a.update(UiEvent::Action(UiAction::NewSession));
     assert!(a.typing());
     let fx = a.update(f1());
@@ -1877,7 +1886,7 @@ fn f1_is_the_programs_in_an_interactive_pane_and_the_palette_elsewhere() {
     );
     let chip = crate::view::masthead::palette_hint(&a);
     assert!(
-        chip != "F1" && !chip.is_empty(),
+        chip != "Ctrl+Space" && !chip.is_empty(),
         "the chip names a chord that works here, not {chip:?}"
     );
 }
