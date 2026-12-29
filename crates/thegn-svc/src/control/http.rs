@@ -1851,6 +1851,11 @@ pub(super) async fn pair(
             ControlErrorCode::Unauthorized,
             "invalid, expired, or already-redeemed pairing code",
         ),
+        Err(e) if e.is::<auth::IrohRedeemRequired>() => error_json(
+            StatusCode::UNAUTHORIZED,
+            ControlErrorCode::Unauthorized,
+            &e.to_string(),
+        ),
         Err(e) => ControlError::Internal(e).into_response(),
     }
 }

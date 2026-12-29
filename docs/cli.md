@@ -769,8 +769,18 @@ image, the startup banner prints the command through that wrapper with
 `--out /data/tmp/desktop.invite`. Remove a used or expired invitation file
 before running it again.
 
-To pair a phone by scanning, add `--qr`. The command prints a one-line
-warning and then the invitation as a terminal QR code; `--out` becomes
+To pair the phone app, use `thegn pair phone`. It issues a code limited to the
+given worktrees, takes the peer ID, addresses and relay URLs from the running
+`thegn serve`, and prints the invitation as a QR code. `--out <file>` writes an
+owner-only file instead. `--endpoint-id`, `--address` and `--relay-url` override
+the running server. The code redeems only over Iroh, so no HTTP link is printed:
+
+```sh
+thegn pair phone --worktree /path/to/worktree
+```
+
+To show an ordinary direct invitation as a QR code, add `--qr`. The command
+prints a one-line warning and then the invitation as a terminal QR code; `--out` becomes
 optional. The QR holds the one-time code, so do not screenshot or share it. If
 the code is wider than the terminal (long labels, addresses or relay URLs grow
 it), the command says so and stores nothing:

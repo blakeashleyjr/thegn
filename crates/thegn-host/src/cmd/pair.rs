@@ -45,7 +45,9 @@ pub enum PairAction {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Mint a phone pairing scoped to selected worktrees and workspaces.
+    /// Mint a phone invitation scoped to selected worktrees and workspaces, as
+    /// a terminal QR code or a file. The phone redeems it over Iroh.
+    #[cfg(feature = "iroh")]
     Phone {
         /// Worktree paths this phone may access (repeatable).
         #[arg(long = "worktree", required_unless_present = "workspace")]
@@ -63,12 +65,24 @@ pub enum PairAction {
         /// Code lifetime in minutes.
         #[arg(long, default_value_t = 15)]
         ttl_mins: i64,
-        /// Host to embed in the printed pairing URL.
+        /// Iroh control peer ID of the server (default: the running `thegn serve`).
         #[arg(long)]
-        host: Option<String>,
-        /// Port to embed in the printed pairing URL.
+        endpoint_id: Option<String>,
+        /// Concrete IP socket address the phone may dial (repeatable). Any
+        /// `--address` or `--relay-url` replaces the running server's paths.
+        #[arg(long = "address")]
+        addresses: Vec<String>,
+        /// Relay server URL the phone may dial through (https; repeatable).
+        #[arg(long = "relay-url")]
+        relay_urls: Vec<String>,
+        /// Write the invitation to this new owner-only file instead of
+        /// printing a QR code.
         #[arg(long)]
-        port: Option<u16>,
+        out: Option<std::path::PathBuf>,
+        /// Print the QR code even when `--out` is given (it holds the one-time
+        /// code: do not screenshot or share it).
+        #[arg(long)]
+        qr: bool,
     },
     /// List pairings (codes and tokens) with their state.
     List {
@@ -351,14 +365,18 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             outln!("expires    : in {} min", ttl_mins.max(1));
             print_pairing_link(&url);
         }
+        #[cfg(feature = "iroh")]
         PairAction::Phone {
             worktree,
             workspace,
             approvals,
             label,
             ttl_mins,
-            host,
-            port,
+            endpoint_id,
+            addresses,
+            relay_urls,
+            out,
+            qr,
         } => {
             if worktree
                 .iter()
@@ -367,18 +385,11 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             {
                 anyhow::bail!("--worktree and --workspace values must not be empty");
             }
-            let mut effective_serve = cfg.serve.clone();
-            if let Some(host) = host {
-                effective_serve.advertise_host = host;
-            }
-            if let Some(port) = port {
-                effective_serve.advertise_port = port;
-            }
-            let transport = effective_serve
-                .resolve_transport(None, false)
-                .map_err(anyhow::Error::msg)?;
-            let scopes = ScopeSet::parse("read,write");
             let now = now_ms();
+            let endpoint = phone_endpoint(endpoint_id, addresses, relay_urls, || {
+                crate::daemon::iroh_advert::serving(&db, &crate::daemon::scope_key(), now)
+            })?;
+            let scopes = ScopeSet::parse("read,write");
             let delay_ms = u64::try_from(ttl_mins.max(1))
                 .ok()
                 .and_then(|minutes| minutes.checked_mul(60_000));
@@ -402,20 +413,32 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
                 policy
             };
             minted.row.device_policy = Some(policy.to_json()?);
-            db.put_pairing(&minted.row)?;
-            let url = pairing_url(
-                &transport.advertise_host,
-                transport.advertise_port(transport.bind.port()),
-                minted.token,
-                transport.http_scheme() == "https",
-            );
+            // Never an HTTP link: a phone code redeems only over Iroh.
+            let prepared =
+                PreparedInvitation::new(endpoint, minted.token, label, qr || out.is_none())?;
+            prepared.store(&db, &minted.row, out.as_deref())?;
             outln!("pairing id : {}", minted.row.pairing_id);
             outln!("scopes     : {}", minted.row.scope);
             outln!("worktrees  : {}", policy.worktrees.join(", "));
             outln!("workspaces : {}", policy.workspaces.join(", "));
             outln!("approvals  : {}", approvals);
             outln!("expires    : in {} min", ttl_mins.max(1));
-            print_pairing_link(&url);
+            outln!("peer       : {}", prepared.peer);
+            outln!(
+                "paths      : {} direct, {} relay",
+                prepared.addresses,
+                prepared.relays
+            );
+            if let Some(out) = &out {
+                let line = format!("invitation : {}", out.display());
+                outln!("{}", safe_terminal_text(&line));
+            }
+            outln!(
+                "(single-use; once the phone redeems it, find its token with `thegn pair list` and run `thegn pair approve <id>`)"
+            );
+            if let Some(block) = &prepared.qr {
+                print_qr(block);
+            }
         }
         PairAction::List { json } => {
             let rows = db.pairings()?;
@@ -623,6 +646,118 @@ fn ensure_invitation_parent(out: &std::path::Path) -> Result<()> {
     })
 }
 
+/// Where an invited peer dials: the server's Iroh peer ID and its paths.
+#[cfg(feature = "iroh")]
+#[derive(Debug, PartialEq, Eq)]
+struct InviteEndpoint {
+    endpoint_id: String,
+    addresses: Vec<String>,
+    relay_urls: Vec<String>,
+}
+
+/// Fill in what the operator left out from the running `thegn serve`. Paths
+/// given explicitly replace the server's own.
+#[cfg(feature = "iroh")]
+fn phone_endpoint(
+    endpoint_id: Option<String>,
+    addresses: Vec<String>,
+    relay_urls: Vec<String>,
+    serving: impl FnOnce() -> Result<Option<crate::daemon::iroh_advert::ServingIroh>>,
+) -> Result<InviteEndpoint> {
+    let has_path = !addresses.is_empty() || !relay_urls.is_empty();
+    let endpoint_id = match endpoint_id {
+        Some(endpoint_id) if has_path => {
+            return Ok(InviteEndpoint {
+                endpoint_id,
+                addresses,
+                relay_urls,
+            });
+        }
+        other => other,
+    };
+    let serving = serving()?.context(
+        "no running `thegn serve` with an Iroh listener; start `thegn serve --iroh-direct`, or give --endpoint-id with --address or --relay-url",
+    )?;
+    if let Some(given) = endpoint_id {
+        anyhow::ensure!(
+            given == serving.endpoint_id,
+            "--endpoint-id is not the running server's peer ID; also give --address or --relay-url"
+        );
+    }
+    let (addresses, relay_urls) = if has_path {
+        (addresses, relay_urls)
+    } else {
+        (serving.addresses, serving.relay_urls)
+    };
+    Ok(InviteEndpoint {
+        endpoint_id: serving.endpoint_id,
+        addresses,
+        relay_urls,
+    })
+}
+
+/// A validated, encoded invitation whose code is not stored yet. Building it
+/// first means a bad endpoint or a too-narrow terminal leaves no live code.
+#[cfg(feature = "iroh")]
+struct PreparedInvitation {
+    peer: iroh::EndpointId,
+    addresses: usize,
+    relays: usize,
+    encoded: String,
+    qr: Option<String>,
+}
+
+#[cfg(feature = "iroh")]
+impl PreparedInvitation {
+    fn new(endpoint: InviteEndpoint, code: String, label: String, qr: bool) -> Result<Self> {
+        let InviteEndpoint {
+            endpoint_id,
+            addresses,
+            relay_urls,
+        } = endpoint;
+        let peer = iroh::EndpointId::from_str(&endpoint_id)
+            .context("invalid direct control endpoint ID")?;
+        anyhow::ensure!(
+            !addresses.is_empty() || !relay_urls.is_empty(),
+            "give at least one --address or --relay-url"
+        );
+        ProfileRelay::from_urls(&relay_urls).context("validate --relay-url")?;
+        let (address_count, relays) = (addresses.len(), relay_urls.len());
+        let invitation = Invitation::new(peer.to_string(), addresses, relay_urls, code, label)
+            .map_err(anyhow::Error::msg)?;
+        let encoded = invitation.encode().map_err(anyhow::Error::msg)?;
+        let qr = if qr {
+            Some(crate::qr::render_for_width(
+                &invitation.qr_text().map_err(anyhow::Error::msg)?,
+                crate::qr::terminal_columns(),
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            peer,
+            addresses: address_count,
+            relays,
+            encoded,
+            qr,
+        })
+    }
+
+    /// Store the code's row, then write the invitation to `out` if given.
+    fn store(&self, db: &Db, row: &PairingRow, out: Option<&std::path::Path>) -> Result<()> {
+        // Before the row is stored, so a failure leaves no undelivered code.
+        if let Some(out) = out {
+            ensure_invitation_parent(out)?;
+        }
+        db.put_pairing(row)?;
+        if let Some(out) = out {
+            thegn_core::fsperm::write_owner_only_new(out, self.encoded.as_bytes())
+                .with_context(|| format!("create owner-only invitation {}", out.display()))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "iroh")]
 fn run_direct(action: DirectAction) -> Result<()> {
     use thegn_svc::control::client::{ControlAddr, ControlClient};
@@ -638,14 +773,6 @@ fn run_direct(action: DirectAction) -> Result<()> {
             out,
             qr,
         } => {
-            let id = iroh::EndpointId::from_str(&endpoint_id)
-                .context("invalid direct control endpoint ID")?;
-            anyhow::ensure!(
-                !addresses.is_empty() || !relay_urls.is_empty(),
-                "give at least one --address or --relay-url"
-            );
-            ProfileRelay::from_urls(&relay_urls).context("validate --relay-url")?;
-            let relay_count = relay_urls.len();
             let scopes = ScopeSet::parse(&scope);
             anyhow::ensure!(!scopes.is_empty(), "no valid scopes in {scope:?}");
             let now = now_ms();
@@ -663,44 +790,29 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 Some(expires),
                 now,
             );
-            let invitation =
-                Invitation::new(id.to_string(), addresses, relay_urls, minted.token, label)
-                    .map_err(anyhow::Error::msg)?;
-            let encoded = invitation.encode().map_err(anyhow::Error::msg)?;
-            let block = if qr {
-                Some(crate::qr::render_for_width(
-                    &invitation.qr_text().map_err(anyhow::Error::msg)?,
-                    crate::qr::terminal_columns(),
-                )?)
-            } else {
-                None
+            let endpoint = InviteEndpoint {
+                endpoint_id,
+                addresses,
+                relay_urls,
             };
-            // Before the row is stored, so a failure leaves no undelivered code.
-            if let Some(out) = &out {
-                ensure_invitation_parent(out)?;
-            }
-            Db::open()?.put_pairing(&minted.row)?;
-            if let Some(out) = &out {
-                thegn_core::fsperm::write_owner_only_new(out, encoded.as_bytes()).with_context(
-                    || format!("create owner-only direct invitation {}", out.display()),
-                )?;
-            }
+            let prepared = PreparedInvitation::new(endpoint, minted.token, label, qr)?;
+            prepared.store(&Db::open()?, &minted.row, out.as_deref())?;
             let line = format!(
                 "created direct invitation {} · peer {} · scopes [{}] · expires in {} min{}",
                 out.as_ref()
                     .map_or_else(|| "(QR only)".to_owned(), |out| out.display().to_string()),
-                id,
+                prepared.peer,
                 minted.row.scope,
                 ttl_mins.max(1),
-                if relay_count == 0 {
+                if prepared.relays == 0 {
                     String::new()
                 } else {
-                    format!(" · relays {relay_count}")
+                    format!(" · relays {}", prepared.relays)
                 }
             );
             outln!("{}", safe_terminal_text(&line));
-            if let Some(block) = block {
-                print_qr(&block);
+            if let Some(block) = &prepared.qr {
+                print_qr(block);
             }
         }
         DirectAction::Redeem {
@@ -1325,6 +1437,44 @@ mod direct_tests {
     }
 
     #[test]
+    fn phone_endpoint_defaults_from_the_running_server() {
+        let serving = || {
+            Ok(Some(crate::daemon::iroh_advert::ServingIroh {
+                daemon_id: "d1".into(),
+                endpoint_id: "server".into(),
+                addresses: vec!["192.0.2.7:4567".into()],
+                relay_urls: vec!["https://relay.example.com/".into()],
+            }))
+        };
+        let defaulted = phone_endpoint(None, Vec::new(), Vec::new(), serving).unwrap();
+        assert_eq!(defaulted.endpoint_id, "server");
+        assert_eq!(defaulted.addresses, ["192.0.2.7:4567"]);
+        assert_eq!(defaulted.relay_urls, ["https://relay.example.com/"]);
+
+        // An explicit path replaces every advertised one.
+        let narrowed =
+            phone_endpoint(None, vec!["192.0.2.9:1".into()], Vec::new(), serving).unwrap();
+        assert_eq!(narrowed.endpoint_id, "server");
+        assert_eq!(narrowed.addresses, ["192.0.2.9:1"]);
+        assert!(narrowed.relay_urls.is_empty());
+
+        // Another server's ID never gets this server's paths.
+        assert!(phone_endpoint(Some("other".into()), Vec::new(), Vec::new(), serving).is_err());
+
+        let explicit = phone_endpoint(
+            Some("other".into()),
+            vec!["192.0.2.9:1".into()],
+            Vec::new(),
+            || panic!("explicit details need no running server"),
+        )
+        .unwrap();
+        assert_eq!(explicit.endpoint_id, "other");
+
+        let error = phone_endpoint(None, Vec::new(), Vec::new(), || Ok(None)).unwrap_err();
+        assert!(error.to_string().contains("--iroh-direct"), "{error}");
+    }
+
+    #[test]
     fn invitation_qr_text_round_trips_through_invitation_parse() {
         let invite = typical_invitation();
         let text = invite.qr_text().unwrap();
@@ -1569,6 +1719,7 @@ mod tests {
         action: PairAction,
     }
 
+    #[cfg(feature = "iroh")]
     #[test]
     fn phone_workspace_flag_does_not_require_worktree() {
         let parsed = PairCli::try_parse_from(["thegn", "phone", "--workspace", "/r"]).unwrap();

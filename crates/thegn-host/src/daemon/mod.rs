@@ -28,6 +28,8 @@ mod health;
 pub(crate) mod in_process;
 pub(crate) mod inbox;
 pub(crate) mod info_rows;
+#[cfg(feature = "iroh")]
+pub(crate) mod iroh_advert;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
 pub(crate) mod native_actions;
@@ -2379,6 +2381,19 @@ async fn run(
                 let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
                 let relay_urls: Vec<String> =
                     address.relay_urls().map(ToString::to_string).collect();
+                {
+                    let advert = iroh_advert::ServingIroh {
+                        daemon_id: daemon_row.daemon_id.clone(),
+                        endpoint_id: address.id.to_string(),
+                        addresses: addresses.clone(),
+                        relay_urls: relay_urls.clone(),
+                    };
+                    let db = db.lock().expect("daemon db lock");
+                    // Only the `pair phone` defaults depend on this record.
+                    if let Err(error) = iroh_advert::publish(&db, &daemon_row.scope, &advert) {
+                        tracing::warn!(target: "thegn::daemon", %error, "could not publish the Iroh control endpoint; `thegn pair phone` will need --endpoint-id");
+                    }
+                }
                 if policy == thegn_svc::control::iroh::RelayPolicy::Disabled {
                     thegn_core::outln!("direct Iroh control peer: {}", address.id);
                 } else {
