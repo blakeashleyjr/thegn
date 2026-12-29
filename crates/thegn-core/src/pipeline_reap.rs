@@ -134,6 +134,13 @@ pub enum ReapVerdict {
         /// Operator-facing reason, suitable for the row's note verbatim.
         why: &'static str,
     },
+    /// A [plain run](is_plain_run) whose worker is gone with no observed exit
+    /// code (typically a daemon restart). Nothing says whether it succeeded, so
+    /// it is parked in `waiting_human` with the reason rather than failed.
+    Park {
+        /// Operator-facing reason, suitable for the row's note verbatim.
+        why: &'static str,
+    },
     /// Worker gone, artifact committed, but **no report**. The work is real and
     /// in git, yet the contract the done-gate enforces was not completed.
     ///
@@ -150,7 +157,10 @@ pub enum ReapVerdict {
 impl ReapVerdict {
     /// Whether this verdict asks the caller to change the row.
     pub fn is_actionable(&self) -> bool {
-        matches!(self, Self::CloseDone | Self::MarkFailed { .. })
+        matches!(
+            self,
+            Self::CloseDone | Self::MarkFailed { .. } | Self::Park { .. }
+        )
     }
 
     /// A short token for tables and `--json`.
@@ -161,6 +171,7 @@ impl ReapVerdict {
             Self::Closed => "closed",
             Self::CloseDone => "close-done",
             Self::MarkFailed { .. } => "mark-failed",
+            Self::Park { .. } => "park",
             Self::NeedsDecision { .. } => "needs-decision",
         }
     }
@@ -202,9 +213,10 @@ pub fn is_plain_run(stage: Option<&str>, artifact_path: Option<&str>) -> bool {
 ///
 /// Order matters: a terminal row is never reaped, a live or unknown worker is
 /// never touched, and only a positively exited worker reaches artifact
-/// classification. [`ReapVerdict::CloseDone`] additionally requires that the
-/// HEAD/artifact snapshot stayed stable. `artifact_exists` without `artifact_tracked` counts as *no
-/// handoff* only when the artifact-specific Git probes gave a definitive
+/// classification. For a row that owes a handoff, [`ReapVerdict::CloseDone`]
+/// additionally requires that the HEAD/artifact snapshot stayed stable; a
+/// [plain run](is_plain_run) is decided by its exit code alone.
+/// `artifact_exists` without `artifact_tracked` counts as *no handoff* only when the artifact-specific Git probes gave a definitive
 /// negative and the HEAD/artifact snapshot stayed stable. An uncommitted file
 /// is exactly the state a worker leaves behind when it dies mid-stage, and it
 /// is also what a worker leaves when its sandbox forbade the commit (THE-91),
@@ -252,7 +264,7 @@ pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
             Some(_) => ReapVerdict::MarkFailed {
                 why: "plain worker exited with a non-zero code",
             },
-            None => ReapVerdict::MarkFailed {
+            None => ReapVerdict::Park {
                 why: "plain worker is gone and its exit code was never observed (the daemon hosting it may have restarted)",
             },
         };
@@ -362,6 +374,7 @@ pub fn summarize(reaps: &[Reap]) -> ReapSummary {
             ReapVerdict::Closed => s.closed += 1,
             ReapVerdict::CloseDone => s.close_done += 1,
             ReapVerdict::MarkFailed { .. } => s.mark_failed += 1,
+            ReapVerdict::Park { .. } => s.park += 1,
             ReapVerdict::NeedsDecision { .. } => s.needs_decision += 1,
         }
     }
@@ -376,13 +389,14 @@ pub struct ReapSummary {
     pub closed: usize,
     pub close_done: usize,
     pub mark_failed: usize,
+    pub park: usize,
     pub needs_decision: usize,
 }
 
 impl ReapSummary {
     /// Rows a reap would change.
     pub fn actionable(&self) -> usize {
-        self.close_done + self.mark_failed
+        self.close_done + self.mark_failed + self.park
     }
 }
 
@@ -544,7 +558,7 @@ mod tests {
         for (exit_code, token, reason) in [
             (Some(0), "close-done", ""),
             (Some(1), "mark-failed", "non-zero"),
-            (None, "mark-failed", "restarted"),
+            (None, "park", "restarted"),
         ] {
             let mut plain = row(1, S::Running);
             plain.stage = None;
@@ -553,7 +567,8 @@ mod tests {
             plain.exited_at_ms = Some(2);
             let verdict = classify(&plain, &GONE_NO_ARTIFACT);
             assert_eq!(verdict.token(), token, "{exit_code:?}");
-            if let ReapVerdict::MarkFailed { why } = verdict {
+            assert!(verdict.is_actionable(), "{exit_code:?}");
+            if let ReapVerdict::MarkFailed { why } | ReapVerdict::Park { why } = verdict {
                 assert!(why.contains(reason), "{exit_code:?}: {why}");
                 assert!(!why.contains("artifact"), "{exit_code:?}: {why}");
             }

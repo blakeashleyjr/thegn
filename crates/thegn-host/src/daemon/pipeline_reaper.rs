@@ -188,7 +188,7 @@ fn in_flight_relaunches(
         .collect()
 }
 
-fn reap_pass_with_in_flight(
+pub(super) fn reap_pass_with_in_flight(
     db: &super::service::SharedDb,
     live_ids: &[String],
     in_flight: &dyn Fn() -> std::collections::HashSet<i64>,
@@ -287,6 +287,18 @@ fn reap_running(
     limit: usize,
     fresh_live: &dyn Fn() -> Option<Vec<String>>,
 ) {
+    reap_running_observed(db, live_ids, limit, fresh_live, &|| {});
+}
+
+/// `reap_running`, calling `after_rows` between the row snapshot and the
+/// done-gate evidence reads: the window another connection can write in.
+fn reap_running_observed(
+    db: &super::service::SharedDb,
+    live_ids: &[String],
+    limit: usize,
+    fresh_live: &dyn Fn() -> Option<Vec<String>>,
+    after_rows: &dyn Fn(),
+) {
     // Snapshot under the shared mutex, then release it before any filesystem
     // or git work. A large stale roster must not stop unrelated daemon DB
     // operations for the duration of hundreds of subprocesses.
@@ -295,8 +307,10 @@ fn reap_running(
             // Never include `Spawning`: a retry reserves the row that way
             // mid-relaunch without bumping `run_gen`, so its old session and
             // exit stamp are not evidence about the worker being opened.
-            match db.reap_dispatches_with_status(&[AgentDispatchStatus::Running], limit) {
-                Ok((rows, truncated)) => {
+            match db
+                .reap_dispatch_snapshots_with_status(&[AgentDispatchStatus::Running], limit)
+            {
+                Ok((snapshots, truncated)) => {
                     if truncated {
                         tracing::warn!(
                             target: "thegn::pipeline",
@@ -304,10 +318,16 @@ fn reap_running(
                             "reap pass truncated; older non-transitionable running rows may starve newer rows"
                         );
                     }
-                    // Same lock as the roster snapshot: the generation each plan
-                    // entry is fenced on. A row we cannot fence is not planned.
-                    let runs = db.running_dispatch_run_refs().unwrap_or_default();
-                    let evidence = crate::cmd::dispatch::reap_row_evidence(&db, &rows);
+                    // One statement yields each row's exit stamp and the run
+                    // each plan entry is fenced on, so a replacement published
+                    // by another connection cannot inherit the old run's exit.
+                    let (rows, runs): (Vec<_>, Vec<_>) = snapshots
+                        .into_iter()
+                        .map(|(row, run, _)| (row, run))
+                        .unzip();
+                    after_rows();
+                    let mut evidence = crate::cmd::dispatch::reap_row_evidence(&db, &rows);
+                    crate::cmd::dispatch::drop_foreign_fences(&mut evidence, &runs);
                     (rows, runs, evidence)
                 }
                 Err(e) => {
@@ -325,7 +345,7 @@ fn reap_running(
     for r in &plan {
         if !matches!(
             r.verdict,
-            ReapVerdict::CloseDone | ReapVerdict::MarkFailed { .. }
+            ReapVerdict::CloseDone | ReapVerdict::MarkFailed { .. } | ReapVerdict::Park { .. }
         ) {
             continue;
         }
@@ -377,7 +397,7 @@ fn reap_running(
                     super::stage_executor::kick_row(r.id);
                 }
             }
-            ReapVerdict::MarkFailed { why } => {
+            ReapVerdict::MarkFailed { why } | ReapVerdict::Park { why } => {
                 // Park, do not fail. Status and reason are one atomic,
                 // compare-and-set transition: a concurrent human decision wins.
                 if matches!(
@@ -850,6 +870,49 @@ mod tests {
             assert!(last.starts_with("reaped (daemon): "), "{last}");
             assert!(last.contains(note), "{exit_code:?}: {last}");
         }
+    }
+
+    /// A replacement published by another connection after the row snapshot
+    /// must not be closed on the previous run's exit 0.
+    #[test]
+    fn a_replacement_published_between_reads_is_not_closed_on_the_old_exit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let other = Db::open_at(&path).unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch {
+                session_id: Some("old-session"),
+                ..NewDispatch::new("linear:THE-4638", "/unused", "worker")
+            })
+            .unwrap();
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(0)).unwrap();
+        let shared = Arc::new(Mutex::new(db));
+
+        let published = std::cell::Cell::new(false);
+        reap_running_observed(&shared, &[], 10, &|| Some(Vec::new()), &|| {
+            // A relaunch reserves the row, then publishes its new run.
+            other
+                .update_dispatch_status(id, AgentDispatchStatus::Spawning)
+                .unwrap();
+            published.set(
+                other
+                    .compare_and_set_dispatch_retry_run_in_epoch(
+                        id,
+                        AgentDispatchStatus::Spawning,
+                        "new-session",
+                        "",
+                        None,
+                    )
+                    .unwrap(),
+            );
+        });
+
+        assert!(published.get(), "the replacement was published mid-pass");
+        assert_eq!(status_of(&shared, id), AgentDispatchStatus::Running);
     }
 
     #[test]

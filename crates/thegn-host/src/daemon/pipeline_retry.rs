@@ -78,6 +78,7 @@ use thegn_core::store::{NotificationStore, WorkspaceStore};
 use thegn_svc::control::{AgentLaunch, ControlApi, OpenSpec, SessionInfo};
 
 use super::service::DaemonService;
+use crate::cmd::agent_spawn::{WaitStatus, pane_refused_outcome, refusal_evidence};
 
 /// Hard cap on retry cycles (backoff sleep + relaunch) in flight at once. A
 /// provider outage hitting many rows backs them all off concurrently, but never
@@ -191,6 +192,7 @@ fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
         let svc = obs.svc.clone();
         let stamp_session = session.clone();
         tokio::spawn(async move {
+            let code = clean_exit_code(&svc, &stamp_session).await;
             if let Err(e) = stamp_dispatch_exit(&svc, stamp_session.clone(), code).await {
                 tracing::warn!(target: "thegn::daemon", session = %stamp_session, "dispatch exit stamp: {e:#}");
             }
@@ -255,6 +257,25 @@ fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
             tokio::spawn(reconcile_missed_exits(obs.clone()));
         }
     });
+}
+
+/// The code to stamp for a session that reported 0. An SSH pane that refused to
+/// start can lose its exit code in transport, so the retained output decides, as
+/// it does for `agent run --wait` (THE-3121). The reaper acts on the stamp, so
+/// this runs before it. The daemon does not record a session's launch placement,
+/// so every clean exit is checked: a local run whose output ends in the refusal
+/// line is at worst parked for a human.
+async fn clean_exit_code(svc: &DaemonService, session: &str) -> Option<i32> {
+    // The actor buries the tombstone before the exit reaches the feed.
+    let Some(tomb) = svc.tombstone(session).await else {
+        return Some(0);
+    };
+    let EventFrame::PaneSnapshot { bytes, .. } = &tomb.final_screen else {
+        return Some(0);
+    };
+    let (status, _) =
+        pane_refused_outcome(WaitStatus::Exited(Some(0)), &refusal_evidence(bytes), true);
+    status.exit_code()
 }
 
 /// Recover exits the broadcast dropped (receiver lag, or overflow of the
@@ -1075,6 +1096,75 @@ mod tests {
         db.update_dispatch_status(id, St::Running)
             .expect("running status");
         id
+    }
+
+    /// THE-4638: a tracked run without `--wait` is closed from the stamp the
+    /// exit observer writes, so a refused SSH launch reported as 0 must not be
+    /// stamped as a success.
+    #[tokio::test]
+    async fn observed_exit_zero_closes_done_unless_the_pane_refused() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let refusal = thegn_core::placement::dtach_missing_warning();
+        let refused_screen = format!(
+            "{refusal}\r\nConnection to build-host-1 closed.\r\n\x1b[2J\x1b[H{refusal}"
+        );
+        let cases = [
+            ("ok-session", "all done\r\n", 0, St::Done),
+            (
+                "refused-session",
+                refused_screen.as_str(),
+                i64::from(thegn_core::placement::PANE_REFUSED_EXIT),
+                St::WaitingHuman,
+            ),
+        ];
+        let obs = Arc::new(Observer {
+            svc: svc.clone(),
+            pending: Mutex::new(HashSet::new()),
+            permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
+            overflowed: AtomicBool::new(false),
+            reconcile: ReconcileGate::default(),
+        });
+        for (session, screen, code, want) in cases {
+            let id = {
+                let db = svc.db.lock().unwrap();
+                let id = db
+                    .put_agent_dispatch(NewDispatch {
+                        session_id: Some(session),
+                        ..NewDispatch::new(session, "/wt/4638", "worker")
+                    })
+                    .unwrap();
+                db.update_dispatch_status(id, St::Running).unwrap();
+                id
+            };
+            bury(&svc, session, screen.as_bytes(), Some(0)).await;
+            observe_exit(&obs, session.to_string(), Some(0));
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while svc
+                    .db
+                    .lock()
+                    .unwrap()
+                    .get_dispatch(id)
+                    .unwrap()
+                    .unwrap()
+                    .exited_at_ms
+                    .is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the observer should stamp the exit");
+
+            crate::daemon::pipeline_reaper::reap_pass_with_in_flight(
+                &svc.db,
+                &[],
+                &HashSet::<i64>::new,
+                &|| Some(Vec::new()),
+            );
+            let row = svc.db.lock().unwrap().get_dispatch(id).unwrap().unwrap();
+            assert_eq!(row.exit_code, Some(code), "{session}");
+            assert_eq!(row.status, want, "{session}");
+        }
     }
 
     #[test]

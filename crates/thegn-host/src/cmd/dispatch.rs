@@ -139,6 +139,8 @@ pub enum Action {
     /// artifact in git. Dry-run by default; `--apply` performs only the
     /// unambiguous transitions. A row whose artifact IS committed but which
     /// filed no report is never closed automatically: that one needs a person.
+    /// A tracked run with no stage or artifact is decided by its exit code, and
+    /// is parked in `waiting_human` when no code was observed.
     Reap {
         /// Perform the unambiguous transitions instead of only reporting them.
         #[arg(long)]
@@ -2836,6 +2838,7 @@ fn reap_plan_limited(
         .map(|(_, run, _)| (run.id, run.clone()))
         .collect();
     let mut evidence = reap_row_evidence(db, &rows);
+    drop_foreign_fences(&mut evidence, snapshots.iter().map(|(_, run, _)| run));
     for (row, _, note_id) in &snapshots {
         if let Some(note_id) = note_id {
             evidence.entry(row.id).or_default().park_note_id = Some(*note_id);
@@ -2889,6 +2892,23 @@ pub(crate) fn reap_row_evidence(db: &Db, rows: &[AgentDispatch]) -> HashMap<i64,
             (row.id, evidence)
         })
         .collect()
+}
+
+/// The done-gate evidence is read after the row snapshot, so a replacement run
+/// published in between would lend its handoff fields to the old run's exit.
+/// Drop any fence that does not belong to the run the snapshot observed; that
+/// row cannot be auto-closed.
+pub(crate) fn drop_foreign_fences<'a>(
+    evidence: &mut HashMap<i64, ReapRowEvidence>,
+    runs: impl IntoIterator<Item = &'a thegn_core::issue::DispatchRunRef>,
+) {
+    for run in runs {
+        if let Some(row) = evidence.get_mut(&run.id)
+            && row.done_fence.as_ref().is_some_and(|fence| fence.run != *run)
+        {
+            row.done_fence = None;
+        }
+    }
 }
 
 /// Why a row the reap policy would close as `done` must not be auto-closed:
@@ -3075,6 +3095,18 @@ pub(crate) fn reap_plan_rows(
         if !is_daemon_parked_row(row) {
             continue;
         }
+        // THE-4638: a plain run parked because its exit code was never observed
+        // stays parked. Failing it here would turn the next reap into the guess
+        // the park avoided.
+        if row.exit_code.is_none()
+            && row.exited_at_ms.is_some()
+            && pipeline_reap::is_plain_run(row.stage.as_deref(), row.artifact_path.as_deref())
+        {
+            reap.verdict = pipeline_reap::ReapVerdict::NeedsDecision {
+                why: "plain worker's exit code was never observed, so it stays parked — check its work, then `thegn dispatch set-status <row> done` or `failed`",
+            };
+            continue;
+        }
         reap.verdict = match live.as_ref() {
             None => pipeline_reap::ReapVerdict::Unknown {
                 why: "daemon liveness is unavailable; retry `thegn dispatch reap` when the daemon is reachable",
@@ -3170,6 +3202,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
                     "verdict": r.verdict.token(),
                     "why": match &r.verdict {
                         pipeline_reap::ReapVerdict::MarkFailed { why }
+                        | pipeline_reap::ReapVerdict::Park { why }
                         | pipeline_reap::ReapVerdict::NeedsDecision { why }
                         | pipeline_reap::ReapVerdict::Unknown { why } => Some(*why),
                         _ => None,
@@ -3186,6 +3219,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
                 "unknown": summary.unknown,
                 "close_done": summary.close_done,
                 "mark_failed": summary.mark_failed,
+                "park": summary.park,
                 "needs_decision": summary.needs_decision,
             },
         }))?;
@@ -3200,6 +3234,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
                     outln!("  {} unknown: {}", r.id, reap_human_why(why));
                 }
                 pipeline_reap::ReapVerdict::MarkFailed { why }
+                | pipeline_reap::ReapVerdict::Park { why }
                 | pipeline_reap::ReapVerdict::NeedsDecision { why } => {
                     outln!("  {} {}: {}", r.id, r.verdict.token(), reap_human_why(why));
                 }
@@ -3207,11 +3242,12 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
             }
         }
         outln!(
-            "\n{} live, {} unknown, {} to close done, {} to mark failed, {} need a decision",
+            "\n{} live, {} unknown, {} to close done, {} to mark failed, {} to park, {} need a decision",
             summary.live,
             summary.unknown,
             summary.close_done,
             summary.mark_failed,
+            summary.park,
             summary.needs_decision
         );
         if !apply && summary.actionable() > 0 {
@@ -3306,6 +3342,25 @@ fn apply_reap_plan_with_output(
                 };
                 if applied {
                     say(format!("dispatch {} → failed", r.id));
+                } else {
+                    say(format!(
+                        "dispatch {} skipped (run changed or spawning; decide by hand)",
+                        r.id
+                    ));
+                }
+            }
+            pipeline_reap::ReapVerdict::Park { why } => {
+                let parked = match run_refs.get(&r.id) {
+                    Some(run) => db.compare_and_set_dispatch_status_run(
+                        run,
+                        r.observed_status,
+                        AgentDispatchStatus::WaitingHuman,
+                        Some(&format!("reaped: {why}")),
+                    )?,
+                    None => false,
+                };
+                if parked {
+                    say(format!("dispatch {} → waiting_human", r.id));
                 } else {
                     say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
@@ -7103,6 +7158,42 @@ mod tests {
         assert_eq!(
             db.get_dispatch(row.id).unwrap().unwrap().status,
             AgentDispatchStatus::Failed
+        );
+    }
+
+    #[test]
+    fn reap_apply_parks_a_plain_run_with_an_unobserved_exit_code() {
+        let (_dir, db) = db("reap-plain-no-code");
+        let row = put(
+            &db,
+            NewDispatch {
+                session_id: Some("gone-session"),
+                ..NewDispatch::new("linear:THE-4638", "/unused", "worker")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(row.id, AgentDispatchStatus::Running)
+            .unwrap();
+        let run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, None).unwrap();
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan[0].verdict.token(), "park");
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        let parked = db.get_dispatch(row.id).unwrap().unwrap();
+        assert_eq!(parked.status, AgentDispatchStatus::WaitingHuman);
+        let notes = db.dispatch_notes(row.id, None, 0).unwrap();
+        assert!(notes.last().unwrap().text.contains("restarted"));
+
+        // A row the daemon parked for the same reason stays parked too.
+        db.append_dispatch_note(row.id, "reaped (daemon): exit code unobserved")
+            .unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan[0].verdict.token(), "needs-decision");
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::WaitingHuman
         );
     }
 
