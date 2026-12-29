@@ -19,7 +19,9 @@ use thegn_core::pipeline_report::display_cell;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
 use thegn_core::{msg, outln};
-use thegn_svc::control::client::{AttachControl, ControlClient};
+use thegn_svc::control::client::{AttachControl, ControlAddr, ControlClient};
+
+use crate::platform::ProcessIdentity;
 
 /// Bytes of session output `--wait` keeps (a ring: the oldest bytes drop).
 pub(crate) const TAIL_BYTES: usize = 256 * 1024;
@@ -263,11 +265,12 @@ pub(crate) enum WaitStatus {
     Exited(Option<i32>),
     /// The timeout elapsed first; the session was left running.
     Timeout,
-    /// The timeout elapsed (or the daemon refused the caller) while the daemon
-    /// could not be reached; the session may still be running.
+    /// Contact with the session was lost and its fate is unknown: the daemon
+    /// could not be reached, refused the caller or does not list the session,
+    /// which may still be running.
     Unreachable,
-    /// The daemon that owned the session is gone, and the session with it: the
-    /// agent did not finish.
+    /// The process that hosted the session is gone, and the session with it:
+    /// the agent did not finish.
     DaemonLost,
 }
 
@@ -1261,6 +1264,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let tracked_session = info.id.clone();
     let mut observed = observe_until_exit(
         &client,
+        daemon_owner(&client).await,
         &info.id,
         Duration::from_secs(timeout_secs),
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
@@ -1364,6 +1368,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 provider_sandbox = provider_sandbox_summary(&info);
                 observed = observe_until_exit(
                     &client,
+                    daemon_owner(&client).await,
                     &info.id,
                     Duration::from_secs(timeout_secs),
                     std::io::IsTerminal::is_terminal(&std::io::stderr()),
@@ -1378,6 +1383,29 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         output: raw,
         cause,
     } = observed;
+    let owner_lost = status == WaitStatus::DaemonLost;
+    // The daemon may have recorded the exit before contact was lost: a known
+    // exit code beats any verdict about the daemon.
+    let status = match (row, status) {
+        (Some(row), WaitStatus::Unreachable | WaitStatus::DaemonLost) => {
+            let session = info.id.clone();
+            let recorded = tokio::task::spawn_blocking(move || {
+                recorded_exit_code(&Db::open()?, row, &session)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("agent run exit lookup task failed: {e}"))
+            .and_then(|r| r);
+            match recorded {
+                Ok(Some(code)) => WaitStatus::Exited(Some(code)),
+                Ok(None) => status,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the recorded agent exit");
+                    status
+                }
+            }
+        }
+        _ => status,
+    };
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     let tail = output_tail(&raw);
     let harness = run_harness(cfg, &agent, backend.as_deref());
@@ -1453,7 +1481,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     // stop if it still fails). A failure never changes the agent's exit code.
     let pull_completed = pull_completed_for_stop(pull_outcome.as_ref());
     let stop_outcome = if !status.may_still_run() && !keep_running {
-        stop_after_run(cfg, &client, &wt, &info.id, pull_completed).await
+        stop_after_run(cfg, &client, &wt, &info.id, pull_completed, owner_lost).await
     } else {
         None
     };
@@ -1591,8 +1619,8 @@ fn wait_lost_message(status: WaitStatus, session: &str, cause: Option<&str>) -> 
             format!("the pane daemon was lost and session {id} with it; the agent did not finish")
         }
         WaitStatus::Unreachable => format!(
-            "the pane daemon could not be reached; session {id} may still be running — \
-             `thegn session wait {id}` once it answers again"
+            "contact with session {id} was lost; it may still be running — \
+             `thegn session wait {id}` once the pane daemon answers again"
         ),
         WaitStatus::Exited(_) | WaitStatus::Timeout => return None,
     };
@@ -2058,14 +2086,13 @@ async fn record_stop_after_exit(
         Ok(true) => {}
         Err(e) => return Some(StopAfterExit::Failed(format!("{e:#}"))),
     }
-    // The session may have exited between the timeout and the write.
-    let gone = match client.sessions().await {
-        Ok(sessions) => sessions
+    // The session may have exited between the timeout and the write. One that is
+    // not listed may still run, so only a recorded exit counts.
+    let gone = client.sessions().await.is_ok_and(|sessions| {
+        sessions
             .iter()
-            .find(|s| s.id == own)
-            .is_none_or(|s| s.exited_at_ms.is_some()),
-        Err(_) => false,
-    };
+            .any(|s| s.id == own && s.exited_at_ms.is_some())
+    });
     if !gone {
         return Some(StopAfterExit::Recorded);
     }
@@ -2078,7 +2105,7 @@ async fn record_stop_after_exit(
             .and_then(|r| r)
     };
     match claimed {
-        Ok(true) => stop_after_run(cfg, client, wt, own, false)
+        Ok(true) => stop_after_run(cfg, client, wt, own, false, false)
             .await
             .map(StopAfterExit::Stopped),
         // Another consumer (the exit hook) already took it.
@@ -2090,12 +2117,17 @@ async fn record_stop_after_exit(
 /// After an observed exit: park a Fly / machine0 sandbox that no other live
 /// session uses. `None` when no stop applies. Provider calls run in
 /// `spawn_blocking`, never on the async loop.
+///
+/// `owner_lost`: the process that hosted the run's session is known to be gone.
+/// Only then does a missing listener mean that no session is left, and only
+/// then can `own` itself still count as live, on a successor that has it again.
 async fn stop_after_run(
     cfg: &Config,
     client: &ControlClient,
     wt: &str,
     own: &str,
     pulled: bool,
+    owner_lost: bool,
 ) -> Option<StopOutcome> {
     let target = {
         let cfg = cfg.clone();
@@ -2109,9 +2141,8 @@ async fn stop_after_run(
         return None;
     }
     let other_live = match client.sessions().await {
-        Ok(sessions) => other_live_sessions(&sessions, wt, own),
-        // No daemon is left, so no session of its can be using the machine.
-        Err(e) if proves_daemon_absent(client, &e) => 0,
+        Ok(sessions) => other_live_sessions(&sessions, wt, if owner_lost { "" } else { own }),
+        Err(e) if owner_lost && shows_no_listener(client, &e) => 0,
         Err(e) => {
             return Some(StopOutcome {
                 ok: false,
@@ -2476,8 +2507,7 @@ struct ReattachPolicy {
     /// First retry delay; doubles up to `max`.
     first: Duration,
     max: Duration,
-    /// How long the session must stay conclusively absent (no listener, or a
-    /// daemon that does not know it) before the daemon counts as lost.
+    /// How long the session must stay missing before the wait gives up on it.
     grace: Duration,
 }
 
@@ -2493,48 +2523,75 @@ impl ReattachPolicy {
 enum SessionProbe {
     Exited(Observation),
     Live,
-    /// No daemon listens, or the one that does has no such session.
-    Absent(String),
+    /// No daemon listens, or the one that `answered` does not list the session.
+    /// Neither says why: a listing hides sessions outside a device's policy and
+    /// forgets old exits, and a socket path can vanish under a live daemon.
+    Missing {
+        cause: String,
+        answered: bool,
+    },
     /// Nothing can be concluded; worth another try.
     Unreachable(String),
     /// The daemon refused this caller; retrying cannot help.
     Refused(String),
 }
 
-/// Whether `error` proves that no daemon listens at the client's address. Only
-/// a local socket can: a refused remote address may be a dropped tunnel.
-fn proves_daemon_absent(client: &ControlClient, error: &anyhow::Error) -> bool {
-    matches!(
-        client.addr(),
-        thegn_svc::control::client::ControlAddr::Unix(_)
-    ) && crate::daemon::client::proves_no_listener(error)
+/// The process whose death takes the sessions behind `client` with it. `None`
+/// for a remote address, whose daemon cannot be proven dead from here.
+async fn daemon_owner(client: &ControlClient) -> Option<ProcessIdentity> {
+    match client.addr() {
+        ControlAddr::Unix(path) => ProcessIdentity::of_unix_listener(path).await,
+        _ => None,
+    }
 }
 
-async fn probe_session(client: &ControlClient, session: &str, output: Vec<u8>) -> SessionProbe {
-    let sessions = match client.sessions().await {
-        Ok(sessions) => sessions,
-        Err(error) => {
+/// Whether `error` shows that nothing listens at the client's address. Only a
+/// local socket can: a refused remote address may be a dropped tunnel.
+fn shows_no_listener(client: &ControlClient, error: &anyhow::Error) -> bool {
+    matches!(client.addr(), ControlAddr::Unix(_))
+        && crate::daemon::client::proves_no_listener(error)
+}
+
+/// Ask the daemon about `session`, giving up at `until`. An exit code the
+/// listing reports is kept even when the final screen cannot be read in time.
+async fn probe_session(
+    client: &ControlClient,
+    session: &str,
+    output: Vec<u8>,
+    until: tokio::time::Instant,
+) -> SessionProbe {
+    let sessions = match tokio::time::timeout_at(until, client.sessions()).await {
+        Ok(Ok(sessions)) => sessions,
+        Ok(Err(error)) => {
             let cause = format!("{error:#}");
             let refused = error
                 .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
                 .is_some_and(|e| matches!(e.status(), 401 | 403));
             return if refused {
                 SessionProbe::Refused(cause)
-            } else if proves_daemon_absent(client, &error) {
-                SessionProbe::Absent(cause)
+            } else if shows_no_listener(client, &error) {
+                SessionProbe::Missing {
+                    cause,
+                    answered: false,
+                }
             } else {
                 SessionProbe::Unreachable(cause)
             };
         }
+        Err(_) => return SessionProbe::Unreachable("the session listing timed out".to_string()),
     };
-    if let Some((status, output)) = recover_exited_session(client, &sessions, session, output).await
+    if let Some((status, output)) =
+        recover_exited_session(client, &sessions, session, output, until).await
     {
         return SessionProbe::Exited(Observation::new(status, output));
     }
     if sessions.iter().any(|candidate| candidate.id == session) {
         SessionProbe::Live
     } else {
-        SessionProbe::Absent("the daemon does not know the session".to_string())
+        SessionProbe::Missing {
+            cause: "the daemon does not list the session".to_string(),
+            answered: true,
+        }
     }
 }
 
@@ -2552,8 +2609,13 @@ enum StreamOutcome {
 /// A lost stream is reattached with bounded backoff until the same deadline.
 /// Before each reattach the daemon's listing, which keeps tombstones, is asked
 /// how the session is doing, so an exit during the gap is still reported.
+///
+/// `owner` is the process hosting the session (see `daemon_owner`). The daemon
+/// counts as lost only when that process is gone and the session stayed missing
+/// for the whole grace period; every other gap ends as `Unreachable`.
 async fn observe_until_exit(
     client: &ControlClient,
+    owner: Option<ProcessIdentity>,
     session: &str,
     timeout: Duration,
     progress: bool,
@@ -2567,8 +2629,6 @@ async fn observe_until_exit(
     let mut ring = TailRing::new(TAIL_BYTES);
     let client_id = format!("agent-run-{}", std::process::id());
     let mut backoff = policy.first;
-    // The last time the daemon was known to hold the session.
-    let mut last_seen = observed;
     let mut warned = false;
     loop {
         let attached = tokio::time::Instant::now();
@@ -2579,7 +2639,6 @@ async fn observe_until_exit(
                     follow_stream(&mut stream, session, observed, timeout, progress, &mut ring)
                         .await;
                 detach(&stream.control).await;
-                last_seen = tokio::time::Instant::now();
                 match outcome {
                     StreamOutcome::Exited(code) => {
                         return Observation::new(WaitStatus::Exited(code), ring.bytes());
@@ -2612,49 +2671,43 @@ async fn observe_until_exit(
                 display_cell(session)
             ));
         }
-        // What to report if the deadline passes now.
-        let mut pending = Observation::new(WaitStatus::Timeout, Vec::new());
-        let mut absent_since: Option<tokio::time::Instant> = None;
+        let mut missing_since: Option<tokio::time::Instant> = None;
         loop {
-            let probe =
-                tokio::time::timeout_at(step_end(), probe_session(client, session, ring.bytes()))
-                    .await;
-            let live = matches!(probe, Ok(SessionProbe::Live));
-            match probe {
-                Ok(SessionProbe::Exited(observation)) => return observation,
-                Ok(SessionProbe::Live) => {
-                    last_seen = tokio::time::Instant::now();
+            // What to report if the deadline passes before the next answer.
+            // Never `DaemonLost`: a sample inside the grace proves nothing.
+            let mut pending = Observation::new(WaitStatus::Unreachable, Vec::new());
+            let mut live = false;
+            match probe_session(client, session, ring.bytes(), step_end()).await {
+                SessionProbe::Exited(observation) => return observation,
+                SessionProbe::Live => {
+                    live = true;
                     pending.status = WaitStatus::Timeout;
-                    pending.cause = None;
                 }
-                Ok(SessionProbe::Absent(cause)) => {
+                SessionProbe::Missing { cause, answered } => {
+                    pending.cause = Some(cause);
                     let now = tokio::time::Instant::now();
-                    let since = *absent_since.get_or_insert(now);
-                    pending.status = absent_status(now.duration_since(last_seen));
-                    pending.cause = Some(cause);
+                    let since = *missing_since.get_or_insert(now);
                     if now.duration_since(since) >= policy.grace {
-                        pending.output = ring.bytes();
-                        return pending;
+                        let lost = owner.is_some_and(ProcessIdentity::is_gone);
+                        if lost {
+                            pending.status = WaitStatus::DaemonLost;
+                        }
+                        // A daemon that keeps answering without the session has
+                        // nothing more to tell; a missing listener may return.
+                        if lost || answered {
+                            pending.output = ring.bytes();
+                            return pending;
+                        }
                     }
                 }
-                Ok(SessionProbe::Unreachable(cause)) => {
-                    absent_since = None;
-                    pending.status = WaitStatus::Unreachable;
+                SessionProbe::Unreachable(cause) => {
+                    missing_since = None;
                     pending.cause = Some(cause);
                 }
-                Ok(SessionProbe::Refused(cause)) => {
-                    return Observation {
-                        status: WaitStatus::Unreachable,
-                        output: ring.bytes(),
-                        cause: Some(cause),
-                    };
-                }
-                // The deadline cut the probe short: nothing answered in time.
-                Err(_) => {
-                    if pending.cause.is_none() {
-                        pending.status = WaitStatus::Unreachable;
-                        pending.cause = Some("the session listing timed out".to_string());
-                    }
+                SessionProbe::Refused(cause) => {
+                    pending.cause = Some(cause);
+                    pending.output = ring.bytes();
+                    return pending;
                 }
             }
             if !wait_timed_out(observed.elapsed(), timeout) {
@@ -2673,17 +2726,15 @@ async fn observe_until_exit(
     }
 }
 
-/// What a conclusively absent session means, `unseen` after it was last known
-/// to exist. A daemon lists an exited session for `TOMBSTONE_TTL_MS`, so a
-/// session missing sooner went down with its daemon. After that it may just as
-/// well have exited normally: over, with an exit code nobody can report.
-fn absent_status(unseen: Duration) -> WaitStatus {
-    let ttl = u128::try_from(crate::daemon::tombstone::TOMBSTONE_TTL_MS).unwrap_or(0);
-    if unseen.as_millis() < ttl {
-        WaitStatus::DaemonLost
-    } else {
-        WaitStatus::Exited(None)
-    }
+/// The exit code the daemon recorded on the tracked `row` for `session`. `None`
+/// when there is none: a successor stamps a dead daemon's runs without a code.
+/// Blocking (roster read).
+fn recorded_exit_code(db: &Db, row: i64, session: &str) -> Result<Option<i32>> {
+    Ok(db
+        .get_dispatch(row)?
+        .filter(|dispatch| dispatch.session_id.as_deref() == Some(session))
+        .and_then(|dispatch| dispatch.exit_code)
+        .and_then(|code| i32::try_from(code).ok()))
 }
 
 /// Read one attached stream until the session exits, the wait times out or
@@ -2732,12 +2783,14 @@ async fn follow_stream(
 }
 
 /// Recover a session that exited while no observer was attached. Tombstones
-/// keep the final screen, so read its snapshot as well as the recorded status.
+/// keep the final screen, so read its snapshot as well as the recorded status;
+/// one that fails or has not arrived by `until` leaves `fallback_output`.
 async fn recover_exited_session(
     client: &ControlClient,
     sessions: &[thegn_svc::control::SessionInfo],
     session: &str,
     fallback_output: Vec<u8>,
+    until: tokio::time::Instant,
 ) -> Option<(WaitStatus, Vec<u8>)> {
     if !sessions
         .iter()
@@ -2745,10 +2798,14 @@ async fn recover_exited_session(
     {
         return None;
     }
-    let output = match client.snapshot(session).await {
-        Ok((_, _, _, bytes)) => bytes,
-        Err(error) => {
+    let output = match tokio::time::timeout_at(until, client.snapshot(session)).await {
+        Ok(Ok((_, _, _, bytes))) => bytes,
+        Ok(Err(error)) => {
             tracing::debug!(%error, session, "could not read exited agent session snapshot");
+            fallback_output
+        }
+        Err(_) => {
+            tracing::debug!(session, "exited agent session snapshot timed out");
             fallback_output
         }
     };
@@ -2771,7 +2828,7 @@ mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, ReattachPolicy,
         STOP_AFTER_EXIT_SCOPE, StopAfterExit, TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose,
-        WaitStatus, absent_status, add_pane_refusal_json, add_wait_lost_json, agent_program,
+        WaitStatus, add_pane_refusal_json, add_wait_lost_json, agent_program,
         claim_stop_after_exit, cli_check_argv, cli_check_outcome, cli_missing_warning,
         close_lost_row, close_result, close_tracked_row, credential_refusal,
         credential_refusal_blocking, effective_agent_program, emit_wait_failure, env_choice,
@@ -2779,11 +2836,13 @@ mod tests {
         model_credentials_required, observe_until_exit, other_live_sessions, output_tail,
         pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
         project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop,
-        pull_result, quota_retry_gate, record_stop_after_exit, refusal_evidence,
-        remembered_consent, run_harness, sandbox_launch_warning, should_record_stop_after_exit,
-        should_stop_after_run, ssh_cli_preflight_error, stop_intent_key, stop_result, strip_ansi,
-        tail_lines, tracked_exit_status, wait_deadline, wait_failure_json, wait_lost_message,
+        pull_result, quota_retry_gate, record_stop_after_exit, recorded_exit_code,
+        refusal_evidence, remembered_consent, run_harness, sandbox_launch_warning,
+        should_record_stop_after_exit, should_stop_after_run, ssh_cli_preflight_error,
+        stop_after_run, stop_intent_key, stop_result, strip_ansi, tail_lines, tracked_exit_status,
+        wait_deadline, wait_failure_json, wait_lost_message,
     };
+    use crate::platform::ProcessIdentity;
     use std::time::Duration;
     use thegn_core::config::Config;
     use thegn_core::config::EnvProviderKind;
@@ -2792,6 +2851,7 @@ mod tests {
     use thegn_core::issue::AgentDispatchStatus;
     use thegn_core::store::WorkspaceStore;
     use thegn_core::testenv::IsolatedState;
+    use thegn_svc::control::client::{ControlAddr, ControlClient};
 
     #[test]
     fn agent_run_unset_sprites_credentials_refuse_with_typed_json_error() {
@@ -4480,6 +4540,9 @@ mod tests {
         assert_eq!(other_live_sessions(&sessions, "/wt/a", "own"), 1);
         assert_eq!(other_live_sessions(&sessions[..1], "/wt/a", "own"), 0);
         assert_eq!(other_live_sessions(&sessions, "/wt/b", "own"), 1);
+        // After a lost daemon the waited session gets no exemption: listed
+        // live again, it keeps its machine.
+        assert_eq!(other_live_sessions(&sessions[..1], "/wt/a", ""), 1);
     }
 
     #[test]
@@ -4675,12 +4738,16 @@ mod tests {
         Refuse,
     }
 
-    /// A TCP control server serving only the roster and the attach stream.
-    /// `attaches[n]` scripts the n-th attach (the last one repeats) and
-    /// `roster(n)` answers the n-th listing. Dropping the task drops the server.
+    /// One listing of the fake daemon; `None` hangs.
+    type FakeRoster = Option<Vec<thegn_svc::control::SessionInfo>>;
+
+    /// A TCP control server serving only the roster and the attach stream; a
+    /// snapshot request hangs. `attaches[n]` scripts the n-th attach (the last
+    /// one repeats) and `roster(n)` answers the n-th listing. Dropping the task
+    /// drops the server.
     async fn fake_daemon(
         attaches: Vec<FakeAttach>,
-        roster: impl Fn(usize) -> Vec<thegn_svc::control::SessionInfo> + Send + Sync + 'static,
+        roster: impl Fn(usize) -> FakeRoster + Send + Sync + 'static,
     ) -> (
         thegn_svc::control::client::ControlClient,
         tokio::task::JoinHandle<()>,
@@ -4706,8 +4773,17 @@ mod tests {
                 "/v1/sessions",
                 axum::routing::get(move || {
                     let sessions = roster();
-                    async move { axum::Json(serde_json::json!({ "sessions": sessions })) }
+                    async move {
+                        if sessions.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                        axum::Json(serde_json::json!({ "sessions": sessions }))
+                    }
                 }),
+            )
+            .route(
+                "/v1/sessions/{session}/snapshot",
+                axum::routing::get(std::future::pending::<axum::http::StatusCode>),
             )
             .route(
                 "/v1/sessions/{session}/attach",
@@ -4783,16 +4859,42 @@ mod tests {
         grace: Duration::from_millis(200),
     };
 
+    /// No pid is ever this large.
+    const DEAD_OWNER: ProcessIdentity = ProcessIdentity {
+        pid: 0x7fff_ffff,
+        start_ticks: None,
+    };
+
+    fn live_owner() -> ProcessIdentity {
+        ProcessIdentity {
+            pid: std::process::id(),
+            start_ticks: None,
+        }
+    }
+
+    /// A client of a local socket nobody listens on.
+    fn missing_socket(dir: &std::path::Path) -> ControlClient {
+        ControlClient::new(ControlAddr::Unix(dir.join("missing.sock")))
+    }
+
+    /// Wait for "s1" with the fast policy.
+    async fn observe_s1(
+        client: &ControlClient,
+        owner: Option<ProcessIdentity>,
+        timeout: Duration,
+    ) -> super::Observation {
+        observe_until_exit(client, owner, "s1", timeout, false, FAST_REATTACH).await
+    }
+
     // THE-4635: any stream end used to leave the wait loop for good.
     #[tokio::test]
     async fn wait_reattaches_after_a_dropped_stream_and_returns_the_real_exit_code() {
         let (client, server, attached) =
             fake_daemon(vec![FakeAttach::Drop, FakeAttach::Exit(7)], |_| {
-                vec![roster_session(None)]
+                Some(vec![roster_session(None)])
             })
             .await;
-        let seen =
-            observe_until_exit(&client, "s1", Duration::from_secs(30), false, FAST_REATTACH).await;
+        let seen = observe_s1(&client, None, Duration::from_secs(30)).await;
         server.abort();
         assert_eq!(seen.status, WaitStatus::Exited(Some(7)));
         assert_eq!(seen.cause, None);
@@ -4805,73 +4907,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_reports_an_exit_that_happened_while_detached() {
+    async fn an_exit_while_detached_is_kept_when_its_snapshot_stalls() {
         let (client, server, _) = fake_daemon(vec![FakeAttach::Drop, FakeAttach::Refuse], |n| {
-            vec![roster_session((n > 1).then_some(3))]
+            Some(vec![roster_session((n > 1).then_some(3))])
         })
         .await;
-        let seen =
-            observe_until_exit(&client, "s1", Duration::from_secs(30), false, FAST_REATTACH).await;
+        let seen = observe_s1(&client, None, Duration::from_secs(2)).await;
         server.abort();
         assert_eq!(seen.status, WaitStatus::Exited(Some(3)));
+        assert_eq!(output_tail(&seen.output), "attach 0", "the buffered tail");
     }
 
     #[tokio::test]
     async fn wait_with_a_live_session_and_no_stream_is_a_plain_timeout() {
-        let (client, server, _) =
-            fake_daemon(vec![FakeAttach::Refuse], |_| vec![roster_session(None)]).await;
-        let seen = observe_until_exit(
-            &client,
-            "s1",
-            Duration::from_millis(300),
-            false,
-            FAST_REATTACH,
-        )
+        let (client, server, _) = fake_daemon(vec![FakeAttach::Refuse], |_| {
+            Some(vec![roster_session(None)])
+        })
         .await;
+        let seen = observe_s1(&client, None, Duration::from_millis(300)).await;
         server.abort();
         assert_eq!(seen.status, WaitStatus::Timeout);
     }
 
+    // A listing can hide a live session, so only the owner's death is a loss.
     #[tokio::test]
-    async fn wait_on_a_successor_daemon_without_the_session_is_daemon_lost() {
-        let (client, server, _) = fake_daemon(vec![FakeAttach::Drop], |_| Vec::new()).await;
-        let started = std::time::Instant::now();
-        let seen =
-            observe_until_exit(&client, "s1", Duration::from_secs(60), false, FAST_REATTACH).await;
-        server.abort();
-        assert_eq!(seen.status, WaitStatus::DaemonLost);
-        assert!(started.elapsed() >= FAST_REATTACH.grace);
-        assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+    async fn an_unlisted_session_is_daemon_lost_only_if_its_owner_died() {
+        for (owner, expected) in [
+            (Some(DEAD_OWNER), WaitStatus::DaemonLost),
+            (Some(live_owner()), WaitStatus::Unreachable),
+            (None, WaitStatus::Unreachable),
+        ] {
+            let (client, server, _) =
+                fake_daemon(vec![FakeAttach::Drop], |_| Some(Vec::new())).await;
+            let started = std::time::Instant::now();
+            let seen = observe_s1(&client, owner, Duration::from_secs(60)).await;
+            server.abort();
+            assert_eq!(seen.status, expected, "{owner:?}");
+            assert!(started.elapsed() >= FAST_REATTACH.grace);
+            assert!(started.elapsed() < Duration::from_secs(60));
+            assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+        }
     }
 
     #[tokio::test]
     async fn wait_survives_a_roster_gap_shorter_than_the_grace() {
         let (client, server, _) = fake_daemon(vec![FakeAttach::Drop, FakeAttach::Exit(0)], |n| {
-            if n == 0 {
+            Some(if n == 0 {
                 Vec::new()
             } else {
                 vec![roster_session(None)]
-            }
+            })
         })
         .await;
-        let seen =
-            observe_until_exit(&client, "s1", Duration::from_secs(30), false, FAST_REATTACH).await;
+        let seen = observe_s1(&client, Some(DEAD_OWNER), Duration::from_secs(30)).await;
         server.abort();
         assert_eq!(seen.status, WaitStatus::Exited(Some(0)));
     }
 
     #[tokio::test]
-    async fn wait_distinguishes_an_absent_local_daemon_from_an_unreachable_remote_one() {
-        use thegn_svc::control::client::{ControlAddr, ControlClient};
+    async fn a_missing_listener_is_daemon_lost_only_if_the_owner_died() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let local = ControlClient::new(ControlAddr::Unix(dir.path().join("missing.sock")));
-        let seen =
-            observe_until_exit(&local, "s1", Duration::from_secs(60), false, FAST_REATTACH).await;
+        let local = missing_socket(dir.path());
+        let seen = observe_s1(&local, Some(DEAD_OWNER), Duration::from_secs(60)).await;
         assert_eq!(seen.status, WaitStatus::DaemonLost);
         assert!(seen.cause.is_some());
 
-        // A refused remote address may be a dropped tunnel: keep trying until
-        // the deadline, and never claim that the agent died.
+        // A socket path can vanish under a live daemon, and a refused remote
+        // address may be a dropped tunnel: keep trying until the deadline, and
+        // never claim that the agent died.
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
             listener.local_addr().expect("address").port()
@@ -4881,24 +4984,68 @@ mod tests {
             token: "fixture".into(),
         });
         let timeout = FAST_REATTACH.grace * 3;
-        let started = std::time::Instant::now();
-        let seen = observe_until_exit(&remote, "s1", timeout, false, FAST_REATTACH).await;
+        let alive = Some(live_owner());
+        for (client, owner) in [(&local, alive), (&local, None), (&remote, None)] {
+            let started = std::time::Instant::now();
+            let seen = observe_s1(client, owner, timeout).await;
+            assert_eq!(seen.status, WaitStatus::Unreachable, "{owner:?}");
+            assert!(started.elapsed() >= timeout, "retried until the deadline");
+            assert!(seen.cause.is_some());
+            assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+        }
+    }
+
+    // However long the outage, a confirmed loss never becomes an unknown exit.
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_loss_stays_daemon_lost_after_the_tombstone_ttl() {
+        let ttl = Duration::from_millis(
+            u64::try_from(crate::daemon::tombstone::TOMBSTONE_TTL_MS).expect("positive ttl"),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = ReattachPolicy {
+            grace: ttl * 2,
+            ..ReattachPolicy::DEFAULT
+        };
+        let client = missing_socket(dir.path());
+        let started = tokio::time::Instant::now();
+        let seen =
+            observe_until_exit(&client, Some(DEAD_OWNER), "s1", ttl * 10, false, policy).await;
+        assert_eq!(seen.status, WaitStatus::DaemonLost);
+        assert!(started.elapsed() > ttl);
+        assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+    }
+
+    #[tokio::test]
+    async fn a_deadline_inside_the_grace_is_inconclusive() {
+        // First missed just before the deadline.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = missing_socket(dir.path());
+        let seen = observe_s1(&client, Some(DEAD_OWNER), FAST_REATTACH.grace / 4).await;
         assert_eq!(seen.status, WaitStatus::Unreachable);
-        assert!(started.elapsed() >= timeout, "retried until the deadline");
         assert!(seen.cause.is_some());
+
+        // Missed once, then the listing stalls until the deadline.
+        let (client, server, _) =
+            fake_daemon(vec![FakeAttach::Drop], |n| (n == 0).then(Vec::new)).await;
+        let seen = observe_s1(&client, Some(DEAD_OWNER), FAST_REATTACH.grace * 3).await;
+        server.abort();
+        assert_eq!(seen.status, WaitStatus::Unreachable);
         assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
     }
 
     #[test]
-    fn a_session_missing_after_the_tombstone_ttl_is_not_called_lost() {
-        let ttl = Duration::from_millis(
-            u64::try_from(crate::daemon::tombstone::TOMBSTONE_TTL_MS).expect("positive ttl"),
-        );
-        assert_eq!(
-            absent_status(ttl - Duration::from_millis(1)),
-            WaitStatus::DaemonLost
-        );
-        assert_eq!(absent_status(ttl), WaitStatus::Exited(None));
+    fn a_recorded_exit_code_counts_only_for_the_waited_session() {
+        use thegn_core::store::NotificationStore;
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "s1");
+        assert_eq!(recorded_exit_code(&db, row, "s1").expect("read"), None);
+        let run = db
+            .dispatch_run_ref(row)
+            .expect("read run")
+            .expect("run exists");
+        db.stamp_dispatch_exit(&run, Some(7)).expect("stamp exit");
+        assert_eq!(recorded_exit_code(&db, row, "s1").expect("read"), Some(7));
+        assert_eq!(recorded_exit_code(&db, row, "other").expect("read"), None);
     }
 
     #[test]
@@ -4942,32 +5089,50 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_unreachable_daemon_still_leaves_the_stop_intent() {
-        use thegn_svc::control::client::{ControlAddr, ControlClient};
-        let state = IsolatedState::new();
-        let (wt, root) = worktree_fixture(&state);
+    /// A registered worktree whose environment is a Fly machine.
+    fn fly_worktree(state: &IsolatedState) -> (Config, String) {
+        let (wt, root) = worktree_fixture(state);
         let cfg: Config = toml::from_str(
             "[env.vm]\nplacement = \"provider\"\n[env.vm.provider]\nprovider = \"fly\"\n",
         )
         .expect("config parses");
-        {
-            let db = Db::open().expect("db");
-            db.put_worktree(
-                "wt",
-                &root.to_string_lossy(),
-                &wt,
-                "branch",
-                Some(&thegn_core::remote::GitLoc::provider_db_string(
-                    &["fly".into()],
-                    "/workspace",
-                )),
-                None,
-            )
-            .expect("register worktree");
-            db.set_worktree_env(&wt, "vm").expect("bind env");
-        }
-        let client = ControlClient::new(ControlAddr::Unix(state.root().join("missing.sock")));
+        let db = Db::open().expect("db");
+        db.put_worktree(
+            "wt",
+            &root.to_string_lossy(),
+            &wt,
+            "branch",
+            Some(&thegn_core::remote::GitLoc::provider_db_string(
+                &["fly".into()],
+                "/workspace",
+            )),
+            None,
+        )
+        .expect("register worktree");
+        db.set_worktree_env(&wt, "vm").expect("bind env");
+        (cfg, wt)
+    }
+
+    // No listener is no proof that no session is left: a live daemon's socket
+    // path can vanish. Parking the machine then would kill its sessions.
+    #[tokio::test]
+    async fn an_unconfirmed_owner_loss_leaves_the_machine_running() {
+        let state = IsolatedState::new();
+        let (cfg, wt) = fly_worktree(&state);
+        let client = missing_socket(state.root());
+        let outcome = stop_after_run(&cfg, &client, &wt, "s1", true, false)
+            .await
+            .expect("a refused stop is reported");
+        assert!(!outcome.ok);
+        let error = outcome.error.expect("reason");
+        assert!(error.contains("left running"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_daemon_still_leaves_the_stop_intent() {
+        let state = IsolatedState::new();
+        let (cfg, wt) = fly_worktree(&state);
+        let client = missing_socket(state.root());
         let outcome = record_stop_after_exit(&cfg, &client, &wt, "s1").await;
         assert!(matches!(outcome, Some(StopAfterExit::Recorded)));
         assert_eq!(

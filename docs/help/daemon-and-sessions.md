@@ -410,14 +410,17 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   (up to 5 seconds) until the same `--timeout`, so a brief drop does not change
   the result. Two outcomes are left, both with exit code 2 and, under `--json`,
   the usual object (`session` and `row` included) plus `error` and `message`:
-  - `"error": "daemon_lost"` (`status` `daemon_lost`): the local daemon is gone,
-    or a restarted one does not know the session, and stayed so for 10 seconds.
-    Sessions end with their daemon, so the agent did not finish. A tracked row
-    closes `failed`, and `--pull` and the machine stop still run.
+  - `"error": "daemon_lost"` (`status` `daemon_lost`): the local daemon process
+    that hosted the session has ended, and the session stayed missing for 10
+    seconds. Sessions end with their daemon, so the agent did not finish. A
+    tracked row closes `failed`, `--pull` still runs, and the machine is stopped
+    unless a live session uses the worktree.
   - `"error": "daemon_unreachable"` (`status` `unreachable`): the daemon could
-    not be reached by the deadline, or refused the token. The session may still
-    be running, so this is handled like a timeout: the row stays running and
-    the machine is stopped once the session exits.
+    not be reached by the deadline, refused the token, or did not list the
+    session for 10 seconds although it is not known to have ended. A remote
+    daemon is never reported as lost. The session may still be running, so this
+    is handled like a timeout: the row stays running and the machine is stopped
+    once the session exits.
 - If the bounded tail contains a failed Codex command event with the complete
   bubblewrap capability bootstrap diagnostic, `--wait` prints a warning that
   task completion is unverified even when the harness exits 0. `--json` adds

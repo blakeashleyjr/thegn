@@ -1224,10 +1224,10 @@ status; `--json` returns one `agent_executable_missing` error object. When
 agent executes locally and the storage host is not checked for the executable.
 An unreachable SSH host is not reported as a missing executable.
 
-A waited run reattaches after a lost stream until its timeout. If the pane
-daemon died, it exits 2 with `error: "daemon_lost"` (the agent did not finish);
-if the daemon stayed unreachable, it exits 2 with `error: "daemon_unreachable"`
-and the session may still be running. Both JSON objects carry `session` and
+A waited run reattaches after a lost stream until its timeout. If the local pane
+daemon's process ended, it exits 2 with `error: "daemon_lost"` (the agent did
+not finish); if the daemon stayed unreachable or no longer lists the session, it
+exits 2 with `error: "daemon_unreachable"` and the session may still be running. Both JSON objects carry `session` and
 `row`. See [[daemon-and-sessions]].
 
 For a run started without `--wait`, inspect it later with exactly one target:

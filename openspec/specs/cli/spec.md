@@ -637,18 +637,29 @@ include raw provider text in the diagnostic.
 
 #### Scenario: The daemon dies under a waited run
 
-- **WHEN** the stream is lost and the local daemon has no listener, or the
-  daemon that answers does not know the session, for the whole grace period
+- **WHEN** the stream is lost, the process that hosted the session is known to
+  be gone, and the session stays missing for the whole grace period: the local
+  daemon has no listener, or the daemon that answers does not list it
 - **THEN** the command exits with the retryable code and states that the agent
   did not finish; `--json` emits one object with `"error": "daemon_lost"`, the
   session and the row
-- **AND** a tracked row closes `failed` under the same run fence, and `--pull`
-  and the machine stop run as after an exit
+- **AND** a tracked row closes `failed` under the same run fence, `--pull` runs
+  as after an exit, and the machine is stopped only if no live session uses the
+  worktree, the waited session included
+
+#### Scenario: An exit recorded before contact was lost wins
+
+- **WHEN** contact is lost but the daemon's listing or the tracked row holds the
+  session's exit code
+- **THEN** the command reports that exit code, even when the final screen cannot
+  be read in time
 
 #### Scenario: The daemon stays unreachable under a waited run
 
-- **WHEN** the stream is lost and the daemon can be neither reached nor proven
-  absent by the deadline, or it refuses the caller's credentials
+- **WHEN** the stream is lost and the deadline passes without an answer about
+  the session or before the grace period is over, the daemon refuses the
+  caller's credentials, or it leaves the session out of its listing for the
+  whole grace period while its host process is not known to be gone
 - **THEN** the command exits with the retryable code, says that the session may
   still be running, and `--json` emits one object with
   `"error": "daemon_unreachable"`, the session and the row
