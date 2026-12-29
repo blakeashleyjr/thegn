@@ -473,3 +473,22 @@ attachments.
 - **WHEN** a frontend hides and reopens the worktree drawer
 - **THEN** the drawer keeps its selected occupant and daemon pane session
 - **AND** keyboard focus remains local to the frontend that moved focus
+
+### Requirement: The Android client survives a second activity
+
+The Android client SHALL end its process when its activity is destroyed, so
+that the next activity starts in a new process. Starting the entry point in a
+process that already has a logger SHALL NOT panic. Orientation, screen size,
+smallest screen size, screen layout and density changes SHALL be handled
+without recreating the activity.
+
+#### Scenario: Android destroys the activity in the background
+
+- **WHEN** the user leaves the app, Android destroys its activity, and the user
+  opens the app again
+- **THEN** the app starts in a new process and shows its window
+
+#### Scenario: The app enters split screen
+
+- **WHEN** the user moves the app into split screen
+- **THEN** the same activity resizes and keeps its state

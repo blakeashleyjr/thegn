@@ -3110,20 +3110,40 @@ pub fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
 /// Build and run the native Android shell with the `AndroidApp` supplied by
 /// the platform activity. Android requires this handle before winit creates
 /// its event loop.
+///
+/// Returns when the shell asks to exit or `activity_destroyed` reports that
+/// the activity is gone. winit 0.30 drops Android's destroy event, and until
+/// this returns Android's UI thread stays blocked in `onDestroy`, so the loop
+/// is pumped by hand and the activity checked after every pump.
 #[cfg(target_os = "android")]
 pub fn run_android(
     opts: Options,
     app: winit::platform::android::activity::AndroidApp,
+    activity_destroyed: impl Fn() -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     builder.with_android_app(app);
-    let event_loop = builder.build()?;
+    let mut event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut shell = Shell::new(opts, event_loop.create_proxy());
-    event_loop.run_app(&mut shell)?;
-    Ok(())
+    loop {
+        // With no timeout this blocks exactly as `run_app` does.
+        match event_loop.pump_app_events(None, &mut shell) {
+            PumpStatus::Exit(0) => return Ok(()),
+            PumpStatus::Exit(code) => return Err(format!("event loop exit code {code}").into()),
+            PumpStatus::Continue => {}
+        }
+        // Android takes the window away before it destroys the activity, so
+        // there is nothing to check while a surface is live.
+        if shell.gfx.is_none() && activity_destroyed() {
+            log::info!("Android activity destroyed; stopping the shell");
+            shell.shutdown();
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
