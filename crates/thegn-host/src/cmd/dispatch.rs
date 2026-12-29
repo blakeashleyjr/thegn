@@ -3012,10 +3012,9 @@ fn reap_reads_artifact_facts(row: &AgentDispatch, worker: pipeline_reap::WorkerL
     worker == pipeline_reap::WorkerLiveness::Exited
         && match row.status {
             AgentDispatchStatus::Spawning => true,
-            AgentDispatchStatus::Running => !pipeline_reap::is_plain_run(
-                row.stage.as_deref(),
-                row.artifact_path.as_deref(),
-            ),
+            AgentDispatchStatus::Running => {
+                !pipeline_reap::is_plain_run(row.stage.as_deref(), row.artifact_path.as_deref())
+            }
             _ => false,
         }
 }
@@ -3111,10 +3110,8 @@ pub(crate) fn reap_plan_rows(
         if reap.verdict != pipeline_reap::ReapVerdict::CloseDone {
             continue;
         }
-        let binding = if pipeline_reap::is_plain_run(
-            row.stage.as_deref(),
-            row.artifact_path.as_deref(),
-        ) {
+        let plain = pipeline_reap::is_plain_run(row.stage.as_deref(), row.artifact_path.as_deref());
+        let binding = if plain {
             // No artifact commit for a report to bind to; the kind check stays.
             pipeline_run::ReportCommitBinding::Unbound
         } else {
