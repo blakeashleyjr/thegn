@@ -1,0 +1,13 @@
+{
+  "change": "refuse-logged-out-headless-agent",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2790",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Headless remote agent runs refuse to start logged out and say how to provide model credentials.",
+  "delivered_at": "2026-11-30"
+}

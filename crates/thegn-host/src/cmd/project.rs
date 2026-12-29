@@ -232,9 +232,15 @@ mod tests {
 
         let after_workspaces = db.workspaces().unwrap();
         assert_eq!(after_workspaces.len(), 1);
-        assert_eq!(after_workspaces[0].repo_path, before_workspaces[0].repo_path);
+        assert_eq!(
+            after_workspaces[0].repo_path,
+            before_workspaces[0].repo_path
+        );
         assert_eq!(after_workspaces[0].name, "kept-name");
-        assert_eq!(after_workspaces[0].created_at, before_workspaces[0].created_at);
+        assert_eq!(
+            after_workspaces[0].created_at,
+            before_workspaces[0].created_at
+        );
         assert_eq!(
             after_workspaces[0].last_active,
             before_workspaces[0].last_active

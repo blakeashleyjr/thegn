@@ -206,10 +206,10 @@ fn spawn_writer_replacing(
     open: impl Fn() -> anyhow::Result<Shared> + Send + 'static,
 ) -> Writer {
     let replacement = spawn_writer_shared(open);
-    replacement
-        .state
-        .dropped
-        .store(previous.state.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
+    replacement.state.dropped.store(
+        previous.state.dropped.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     replacement.state.critical_lost.store(
         previous.state.critical_lost.load(Ordering::Relaxed),
         Ordering::Relaxed,

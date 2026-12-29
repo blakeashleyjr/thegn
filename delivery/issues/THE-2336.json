@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2336",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-command-authority"
+  ]
+}

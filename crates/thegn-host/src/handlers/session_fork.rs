@@ -114,9 +114,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         spawn_fork_request(
             async {
-                Err::<thegn_svc::control::SessionInfo, _>(anyhow::anyhow!(
-                    "daemon refused fork"
-                ))
+                Err::<thegn_svc::control::SessionInfo, _>(anyhow::anyhow!("daemon refused fork"))
             },
             tx,
             || {},

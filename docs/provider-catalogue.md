@@ -13,8 +13,8 @@ integration and supported-provider claims.
 **Candidate use:** A persistent Ubuntu worktree accessed through the documented
 SSH recipe. Vendor docs describe full Linux VMs, SSH/SCP, an HTTP API, and a
 CLI, but live ownership, recovery, PTY resize, exit-status, and billing cleanup
-checks remain open. The detailed dated evidence and qualification plan are in
-the [provider evaluation record](audits/provider-catalogue.md#boat).
+checks remain open. The dated evidence and qualification plan are kept in the
+private audit records.
 
 ## DigitalOcean MicroVMs
 

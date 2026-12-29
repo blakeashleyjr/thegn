@@ -477,6 +477,17 @@ fn required(action: &PlannedAction, name: &str) -> Result<String> {
         .with_context(|| format!("{}.{} is required", action.cap, name))
 }
 
+/// The client for an operator verb: the selected remote server, else the local
+/// daemon. Automation actions themselves always run locally, so they keep
+/// calling `client`.
+pub(crate) async fn operator_client(remote: Option<&ControlAddr>) -> Result<ControlClient> {
+    match remote {
+        Some(addr) => Ok(ControlClient::new(addr.clone())),
+        None => client().await,
+    }
+}
+
+/// The client for this machine's daemon.
 pub(crate) async fn client() -> Result<ControlClient> {
     let addr = tokio::task::spawn_blocking(|| -> Result<ControlAddr> {
         let db = thegn_core::db::Db::open()?;

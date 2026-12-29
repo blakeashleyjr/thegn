@@ -108,11 +108,7 @@ fn validate_transport_host(host: &str) -> Result<()> {
 }
 
 fn valid_transport_destination(host: &str) -> bool {
-    if host.is_empty()
-        || host
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if host.is_empty() || host.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return false;
     }
     let (user, host_part) = match host.split_once('@') {
@@ -461,7 +457,9 @@ fn run_bounded_with(
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     let limits = thegn_proc::Limits {
-        stderr: thegn_proc::Stream::Tail { cap: 4096 },
+        stderr: thegn_proc::Stream::Tail {
+            cap: STDERR_TAIL_BYTES,
+        },
         ..thegn_proc::Limits::silent(timeout)
     };
     let run = thegn_proc::run(&mut command, &limits, cancelled);
@@ -477,11 +475,15 @@ fn run_bounded_with(
     }))
 }
 
+/// Longest stderr tail a transport error carries.
+const STDERR_TAIL_BYTES: usize = 4096;
+
 /// Keep remote transport diagnostics single-line and terminal-safe: invalid
 /// UTF-8 is replaced by the lossy decoder and every control or format
 /// character (including newlines and tabs) becomes U+FFFD. Replacing controls
 /// with a non-space also stops sanitized text from manufacturing a rollback
-/// classification phrase such as `not mounted`.
+/// classification phrase such as `not mounted`. A replacement is longer than
+/// what it replaces, so the result is cut to [`STDERR_TAIL_BYTES`] again.
 fn diagnostic_stderr_tail(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
@@ -492,7 +494,8 @@ fn diagnostic_stderr_tail(bytes: &[u8]) -> String {
             out.push(ch);
         }
     }
-    out
+    let start = out.ceil_char_boundary(out.len().saturating_sub(STDERR_TAIL_BYTES));
+    out.split_off(start)
 }
 
 /// Planner value for a slow ssh handshake plus FUSE setup, not a measured ceiling.
@@ -533,7 +536,9 @@ fn run_mount_bounded_with(
     command.args(&argv[1..]);
     let limits = thegn_proc::Limits {
         leader_exit: thegn_proc::LeaderExit::Detach,
-        stderr: thegn_proc::Stream::Tail { cap: 4096 },
+        stderr: thegn_proc::Stream::Tail {
+            cap: STDERR_TAIL_BYTES,
+        },
         ..thegn_proc::Limits::silent(timeout)
     };
     let run = thegn_proc::run(&mut command, &limits, cancel);
@@ -641,7 +646,11 @@ fn rsync_rsh_quote(arg: &str) -> String {
 
 /// `host:remote_dir/` (trailing slash → sync directory *contents*).
 fn rsync_remote(s: &SshPlacement, remote_dir: &str) -> String {
-    format!("{}:{}/", s.file_transfer_host(), remote_dir.trim_end_matches('/'))
+    format!(
+        "{}:{}/",
+        s.file_transfer_host(),
+        remote_dir.trim_end_matches('/')
+    )
 }
 
 /// Local working-copy dir as `path/` (trailing slash, contents).
@@ -934,10 +943,7 @@ fn push_sync(spec: &ProjectionSpec) -> Result<()> {
     push_sync_with(spec, run_rsync_push)
 }
 
-fn push_sync_with(
-    spec: &ProjectionSpec,
-    run: impl FnOnce(&[String]) -> Result<()>,
-) -> Result<()> {
+fn push_sync_with(spec: &ProjectionSpec, run: impl FnOnce(&[String]) -> Result<()>) -> Result<()> {
     let Placement::Ssh(s) = &spec.placement else {
         bail!("sync projection requires an ssh placement");
     };
@@ -1093,7 +1099,10 @@ mod tests {
     #[test]
     fn rsync_remote_brackets_ipv6_host() {
         let p = SshPlacement::plain("me@2001:db8::7".into(), 2222, false, TransportKind::Ssh);
-        assert_eq!(rsync_remote(&p, "/srv/work/"), "me@[2001:db8::7]:/srv/work/");
+        assert_eq!(
+            rsync_remote(&p, "/srv/work/"),
+            "me@[2001:db8::7]:/srv/work/"
+        );
     }
 
     #[test]
@@ -1206,7 +1215,10 @@ mod tests {
         let argv = rsync_ssh_opt(&placement);
         assert_eq!(argv[0], "-e");
         let expected = vec!["ssh", "-o", "BatchMode=yes", "-i", "'backup key"];
-        assert_eq!(rsync_split_rsh(&argv[1]).expect("Samba rsync accepts -e"), expected);
+        assert_eq!(
+            rsync_split_rsh(&argv[1]).expect("Samba rsync accepts -e"),
+            expected
+        );
         assert_eq!(
             openrsync_split_rsh(&argv[1]).expect("Apple openrsync accepts -e"),
             expected
@@ -1249,12 +1261,8 @@ mod tests {
 
     #[test]
     fn projection_sshfs_operand_brackets_ipv6_host() {
-        let placement = SshPlacement::plain(
-            "me@[2001:db8::7]".into(),
-            2222,
-            false,
-            TransportKind::Ssh,
-        );
+        let placement =
+            SshPlacement::plain("me@[2001:db8::7]".into(), 2222, false, TransportKind::Ssh);
         let argv = sshfs_mount_argv_for(&placement, "/srv/work", "/tmp/mount");
         assert_eq!(argv[1], "me@[2001:db8::7]:/srv/work");
     }
@@ -1546,13 +1554,10 @@ mod tests {
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
         let mut captured = Vec::new();
 
-        mount_sync_with(
-            &projection,
-            |argv| {
-                captured = argv.to_vec();
-                Ok(())
-            },
-        )
+        mount_sync_with(&projection, |argv| {
+            captured = argv.to_vec();
+            Ok(())
+        })
         .unwrap();
 
         assert!(captured.iter().any(|arg| arg == "--delete"));
@@ -1580,14 +1585,11 @@ mod tests {
         let mut projection = spec(DataMode::Sync, ssh());
         projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
 
-        let result = mount_sync_with(
-            &projection,
-            |argv| {
-                let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
-                std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
-                Err(anyhow::anyhow!("simulated rsync failure"))
-            },
-        );
+        let result = mount_sync_with(&projection, |argv| {
+            let destination = std::path::Path::new(argv.last().unwrap().trim_end_matches('/'));
+            std::fs::write(destination.join("partial.txt"), b"partial").unwrap();
+            Err(anyhow::anyhow!("simulated rsync failure"))
+        });
 
         assert!(result.is_err());
         let working_copy = std::path::Path::new(&projection.mountpoint);
@@ -2504,13 +2506,9 @@ mod tests {
     fn sync_push_refuses_invalid_destination_before_transport() {
         let temp = tempfile::tempdir().unwrap();
         thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
-        for (index, invalid_host) in [
-            "dev-box:/other",
-            "dev-box:",
-            "user@-oProxyCommand=id",
-        ]
-        .into_iter()
-        .enumerate()
+        for (index, invalid_host) in ["dev-box:/other", "dev-box:", "user@-oProxyCommand=id"]
+            .into_iter()
+            .enumerate()
         {
             let mut projection = spec(DataMode::Sync, ssh());
             projection.mountpoint = temp

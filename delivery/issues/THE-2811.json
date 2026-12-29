@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2811",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "fix-launch-perf-harness"
+  ]
+}

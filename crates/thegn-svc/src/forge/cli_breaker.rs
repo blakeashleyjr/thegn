@@ -210,6 +210,9 @@ impl Forge for CliPollBreaker {
     fn issue_comment(&self, loc: &GitLoc, number: u64, body: &str) -> Result<(), ForgeError> {
         self.inner.issue_comment(loc, number, body)
     }
+    fn mentions_ready(&self, loc: &GitLoc) -> bool {
+        self.circuit.active_error().is_none() && self.inner.mentions_ready(loc)
+    }
     fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
         // `mentions` is a background poll (thegn-host hydrate), so it shares
         // the gh circuit like `issue_rows`.
@@ -305,6 +308,9 @@ mod tests {
         fn issue_rows(&self, _: &GitLoc, _: usize) -> Result<Vec<IssueRow>, ForgeError> {
             self.outcome().map(|()| Vec::new())
         }
+        fn mentions_ready(&self, _: &GitLoc) -> bool {
+            true
+        }
         fn mentions(&self, _: &GitLoc, _: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
             self.outcome().map(|()| Vec::new())
         }
@@ -360,6 +366,9 @@ mod tests {
         }
         fn issue_rows(&self, loc: &GitLoc, limit: usize) -> Result<Vec<IssueRow>, ForgeError> {
             self.0.issue_rows(loc, limit)
+        }
+        fn mentions_ready(&self, loc: &GitLoc) -> bool {
+            self.0.mentions_ready(loc)
         }
         fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
             self.0.mentions(loc, repo)
@@ -491,6 +500,7 @@ mod tests {
             owner: "acme".into(),
             repo: "repo".into(),
         };
+        assert!(breaker.mentions_ready(&loc));
         for _ in 0..3 {
             assert!(matches!(
                 breaker.mentions(&loc, &repo),
@@ -502,7 +512,9 @@ mod tests {
         let spawned = inner.polls.load(Ordering::Relaxed);
         let held_errors = (0..5).all(|_| breaker.mentions(&loc, &repo).is_err());
         let held_spawned = inner.polls.load(Ordering::Relaxed);
+        let ready_while_open = breaker.mentions_ready(&loc);
         circuit.record_success();
+        assert!(!ready_while_open);
         assert_eq!(failures, 3);
         assert!(opened);
         assert!(held_errors);

@@ -207,9 +207,8 @@ pub fn standard_hidden_paths_with_env(
         push(target);
     }
 
-    let env_home = |key: &str| {
-        env(key).or_else(|| (key == "HOME").then(|| home.as_os_str().to_owned()))
-    };
+    let env_home =
+        |key: &str| env(key).or_else(|| (key == "HOME").then(|| home.as_os_str().to_owned()));
     let xdg_env = |key: &str| {
         if key == crate::util::THEGN_STATE_DIR_ENV {
             None
@@ -222,11 +221,9 @@ pub fn standard_hidden_paths_with_env(
         crate::util::xdg_state_home_for(os, &xdg_env).join("thegn"),
         crate::util::xdg_data_home_for(os, &env_home).join("thegn"),
     ];
-    if let Some(data_home) = crate::util::instance_root_for(
-        os,
-        &env_home,
-        crate::util::THEGN_DATA_DIR_ENV,
-    ) {
+    if let Some(data_home) =
+        crate::util::instance_root_for(os, &env_home, crate::util::THEGN_DATA_DIR_ENV)
+    {
         thegn_roots.push(data_home.join("thegn"));
     }
     for root in thegn_roots {

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-527",
+  "project": "Thegn hosted execution — pools and recovery",
+  "changes": [
+    "the-527-s1-s1-version-warm-spares"
+  ]
+}

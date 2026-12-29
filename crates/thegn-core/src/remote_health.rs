@@ -223,10 +223,8 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
                 }
             }
             "net" => {
-                let values: Option<Vec<u64>> = rest
-                    .split_whitespace()
-                    .map(|x| x.parse().ok())
-                    .collect();
+                let values: Option<Vec<u64>> =
+                    rest.split_whitespace().map(|x| x.parse().ok()).collect();
                 if let Some(v) = values.filter(|v| v.len() == 2) {
                     s.net_rx_bytes = Some(v[0]);
                     s.net_tx_bytes = Some(v[1]);

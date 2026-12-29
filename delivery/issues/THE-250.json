@@ -1,0 +1,7 @@
+{
+  "issue": "THE-250",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "the-250c-compose-runtime-attestation"
+  ]
+}

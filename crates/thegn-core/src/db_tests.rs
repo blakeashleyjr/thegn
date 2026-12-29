@@ -67,8 +67,14 @@ fn immutable_read_only_handle_keeps_an_immutable_peer_without_sidecars() {
     let reader = Db::open_read_only_at(&path).unwrap().unwrap();
     let peer = reader.open_peer().unwrap();
     assert!(peer.conn().is_readonly("main").unwrap());
-    assert!(!wal.exists(), "immutable peer must not create a WAL sidecar");
-    assert!(!shm.exists(), "immutable peer must not create a SHM sidecar");
+    assert!(
+        !wal.exists(),
+        "immutable peer must not create a WAL sidecar"
+    );
+    assert!(
+        !shm.exists(),
+        "immutable peer must not create a SHM sidecar"
+    );
     let error = peer
         .conn()
         .execute("CREATE TABLE peer_must_not_write(value TEXT)", [])
@@ -81,8 +87,14 @@ fn immutable_read_only_handle_keeps_an_immutable_peer_without_sidecars() {
         ),
         "expected a read-only refusal, got {error}"
     );
-    assert!(!wal.exists(), "immutable peer must not create a WAL sidecar");
-    assert!(!shm.exists(), "immutable peer must not create a SHM sidecar");
+    assert!(
+        !wal.exists(),
+        "immutable peer must not create a WAL sidecar"
+    );
+    assert!(
+        !shm.exists(),
+        "immutable peer must not create a SHM sidecar"
+    );
     drop(peer);
     drop(reader);
 }
@@ -7992,10 +8004,12 @@ fn undecodable_notification_rows_are_logged_not_silently_dropped() {
         "undecodable list row must be logged: {log}"
     );
 
-    let (counts, log) = capture_db_warnings(|| {
-        db.get_unread_counts_by_worktree(&["status_changed"])
-    });
-    assert!(counts.is_err(), "an undecodable count row must surface as an error");
+    let (counts, log) =
+        capture_db_warnings(|| db.get_unread_counts_by_worktree(&["status_changed"]));
+    assert!(
+        counts.is_err(),
+        "an undecodable count row must surface as an error"
+    );
     assert!(
         log.contains("thegn::db") && log.contains("unread_counts"),
         "undecodable count row must be logged: {log}"

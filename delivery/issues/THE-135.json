@@ -1,0 +1,8 @@
+{
+  "issue": "THE-135",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "add-viewers-and-quick-open",
+    "add-workspace-search-replace"
+  ]
+}

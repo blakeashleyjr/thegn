@@ -92,3 +92,7 @@ Alternatives considered:
   ambiguity deadline and a five-second discard cap. The host's normal PTY test
   exercises production polling. Parser tests cover split boundaries, standalone
   Escape expiry, and cap discard.
+- THE-4084: `src/input.rs` `decode_mouse_record` (Windows only) used `buttons`
+  after moving it into `last_mouse_buttons`, so the crate did not compile for
+  Windows. It now clones the value. Test: the windows-gnu typecheck in
+  `just check-host-cross`.

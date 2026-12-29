@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2736",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "worktree-delete-stops-programs"
+  ]
+}

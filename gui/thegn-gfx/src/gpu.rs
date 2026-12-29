@@ -121,7 +121,10 @@ impl fmt::Debug for GpuHealth {
         f.debug_struct("GpuHealth")
             .field("lost", &self.is_lost())
             .field("oom", &self.oom.load(Ordering::Relaxed))
-            .field("validation_errors", &self.validation_errors.load(Ordering::Relaxed))
+            .field(
+                "validation_errors",
+                &self.validation_errors.load(Ordering::Relaxed),
+            )
             .field("lost_reason", &self.lost_reason())
             .finish_non_exhaustive()
     }
@@ -140,7 +143,10 @@ impl GpuHealth {
 
     /// The reason wgpu gave for the most recent device-loss signal.
     pub fn lost_reason(&self) -> Option<String> {
-        self.lost_reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.lost_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Install the event-loop wake callback once.
