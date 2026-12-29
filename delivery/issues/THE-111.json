@@ -1,0 +1,7 @@
+{
+  "issue": "THE-111",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "add-runtime-session-split"
+  ]
+}

@@ -241,14 +241,7 @@ mod tests {
             assert_eq!(got.source, LocaleSource::Lang, "{value}");
             assert!(got.diagnostic.is_none(), "{value}: {:?}", got.diagnostic);
 
-            let got = resolve_locale(
-                Some("auto"),
-                None,
-                Some(value),
-                Some("ja-JP"),
-                false,
-                false,
-            );
+            let got = resolve_locale(Some("auto"), None, Some(value), Some("ja-JP"), false, false);
             assert_eq!(got.language.to_string(), DEFAULT_LOCALE, "{value}");
             assert_eq!(got.source, LocaleSource::LcMessages, "{value}");
             assert!(got.diagnostic.is_none(), "{value}: {:?}", got.diagnostic);

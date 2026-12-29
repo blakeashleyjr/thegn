@@ -460,7 +460,10 @@ impl UrlRule {
             UrlRule::AfterMarker { marker, .. } | UrlRule::AfterMarkerRaw { marker } => marker,
             UrlRule::Fixed(_) => return false,
         };
-        !marker.is_empty() && line.windows(marker.len()).any(|window| window == marker.as_bytes())
+        !marker.is_empty()
+            && line
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
     }
 
     /// Apply the rule to one output line, returning the URL if this line matches.
@@ -695,13 +698,7 @@ fn plan_bore_resolving_secret(
         );
     }
 
-    let secret = resolve_configured_secret(
-        "bore",
-        "secret",
-        &b.secret,
-        "",
-        resolve_secret,
-    )?;
+    let secret = resolve_configured_secret("bore", "secret", &b.secret, "", resolve_secret)?;
     let mut env = vec![("RUST_LOG".into(), "info".into())];
     if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
         env.push(("BORE_SECRET".into(), SecretString::new(secret)));
@@ -2291,7 +2288,8 @@ fn read_bounded_regular_file(
     name: &str,
     limit: usize,
 ) -> Result<Option<Vec<u8>>> {
-    let rooted = thegn_core::fsperm::open_rooted_dir(dir).context("share: open Git metadata dir")?;
+    let rooted =
+        thegn_core::fsperm::open_rooted_dir(dir).context("share: open Git metadata dir")?;
     rooted
         .read_regular_entry(name, limit as u64)
         .map(|entry| entry.map(|(bytes, _)| bytes))
@@ -2641,7 +2639,9 @@ fn start_inner(
             abort_child(child, grouping);
             return Err(ShareStartCancelled.into());
         }
-        endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
+        endpoint_tracker
+            .diagnostics_enabled
+            .store(false, Ordering::Release);
         return Ok(RunningShare {
             readers,
             child: StopHandle {
@@ -2694,7 +2694,9 @@ fn start_inner(
                 abort_child(child, grouping);
                 return Err(ShareStartCancelled.into());
             }
-            endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
+            endpoint_tracker
+                .diagnostics_enabled
+                .store(false, Ordering::Release);
             return Ok(RunningShare {
                 readers,
                 child: StopHandle {
@@ -2735,7 +2737,9 @@ fn start_inner(
                         abort_child(child, grouping);
                         return Err(ShareStartCancelled.into());
                     }
-                    endpoint_tracker.diagnostics_enabled.store(false, Ordering::Release);
+                    endpoint_tracker
+                        .diagnostics_enabled
+                        .store(false, Ordering::Release);
                     return Ok(RunningShare {
                         readers,
                         child: StopHandle {
@@ -3133,7 +3137,9 @@ fn emit_line(
                         .fetch_add(text_len, Ordering::Relaxed);
                 }
                 Err(mpsc::TrySendError::Full(_)) => {
-                    endpoint_tracker.dropped_lines.fetch_add(1, Ordering::Relaxed);
+                    endpoint_tracker
+                        .dropped_lines
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => {}
             }

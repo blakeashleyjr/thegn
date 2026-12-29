@@ -1,0 +1,12 @@
+{
+  "change": "bound-bridge-proc-list-inputs",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-312",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Bound proc.list path vectors to keep process scans and responses within the bridge frame budget."
+}

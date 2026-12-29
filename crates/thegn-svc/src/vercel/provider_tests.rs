@@ -811,7 +811,10 @@ async fn ambiguous_create_keeps_the_intent_when_the_sandbox_is_not_visible_yet()
         "vercel POST /v2/sandboxes failed (503 Service Unavailable)".into(),
     ));
 
-    provider(&fake, ledger.path(), 2).create().await.unwrap_err();
+    provider(&fake, ledger.path(), 2)
+        .create()
+        .await
+        .unwrap_err();
 
     assert_eq!(fake.count("delete"), 0, "{:?}", fake.calls());
     let kept = registry::read_at(ledger.path(), NAME).expect("intent survives an unconfirmed 404");
@@ -2741,7 +2744,10 @@ async fn fresh_provider_reapplies_policy_to_an_existing_running_session() {
     assert!(first.session_for(NAME, Wake::Allow).await.is_err());
 
     let retry = provider(&fake, ledger.path(), 2);
-    assert_eq!(retry.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
+    assert_eq!(
+        retry.session_for(NAME, Wake::Allow).await.unwrap(),
+        "sess_1"
+    );
     assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
 }
 
@@ -2762,9 +2768,7 @@ async fn older_policy_success_does_not_confirm_a_replacement_session() {
     let p = Arc::new(provider(&fake, ledger.path(), 2));
 
     let first_provider = p.clone();
-    let first = tokio::spawn(async move {
-        first_provider.session_for(NAME, Wake::Allow).await
-    });
+    let first = tokio::spawn(async move { first_provider.session_for(NAME, Wake::Allow).await });
     waiting.acquire().await.unwrap().forget();
 
     assert!(p.session_for(NAME, Wake::Allow).await.is_err());

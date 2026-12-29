@@ -346,7 +346,13 @@ async fn reconcile_deadline_never_drops_a_pending_cancel_intent() {
         let fake = FakeWorkerProvider::new();
         let first = runtime(&fake);
         let id = first
-            .spawn("build-host-1", spec(), "wt/deadline", "abc", "worker:deadline")
+            .spawn(
+                "build-host-1",
+                spec(),
+                "wt/deadline",
+                "abc",
+                "worker:deadline",
+            )
             .await
             .unwrap();
         fake.fail_next("cancel", ProviderError::Transient("down".into()));

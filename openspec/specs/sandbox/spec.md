@@ -1540,6 +1540,10 @@ instance's record only under the registry lock and only if the record still
 matches the cleanup snapshot; pool cache cleanup SHALL follow successful
 record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
+After a successful VPS create POST, thegn SHALL record the vendor instance id
+on the `creating` intent, SHALL retry transient readiness-poll failures within
+the readiness budget, and on a terminal readiness failure SHALL destroy the
+instance, keeping the ledger record only if that destroy fails.
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
 resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
@@ -1635,6 +1639,12 @@ empty).
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: A VPS create that never becomes ready is destroyed
+
+- **WHEN** a VPS create POST succeeds but the instance never reports running
+- **THEN** the create fails, the instance is destroyed, and the ledger record
+  is removed unless the destroy itself failed
 
 #### Scenario: A Sprites 409 after an ambiguous attempt
 

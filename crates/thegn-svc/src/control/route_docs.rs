@@ -112,7 +112,10 @@ fn rows() -> Vec<(String, String, String)> {
             .iter()
             .find(|(m, path, _, _)| m == method && *path == route.path)
             .unwrap_or_else(|| {
-                panic!("unauthenticated route {} is not in PUBLIC_ROUTES", route.path)
+                panic!(
+                    "unauthenticated route {} is not in PUBLIC_ROUTES",
+                    route.path
+                )
             });
         let row = format!(
             "| `{method} {}` | `—` | `—` | — | — | {} | {} | {} |",

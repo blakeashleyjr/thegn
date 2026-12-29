@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2798",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "reject-control-config-inputs"
+  ]
+}

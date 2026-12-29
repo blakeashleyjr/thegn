@@ -61,7 +61,9 @@ pub enum ObservedPolicy {
     DenyAll,
     AllowAll,
     /// `None` means the API echoed the mode only.
-    Custom { allowed_domains: Option<Vec<String>> },
+    Custom {
+        allowed_domains: Option<Vec<String>>,
+    },
 }
 
 /// A session's status.
@@ -815,7 +817,10 @@ mod tests {
             }))
             .is_err()
         );
-        assert_eq!(parse_observed_policy(&json!({"name": "demo"})).unwrap(), None);
+        assert_eq!(
+            parse_observed_policy(&json!({"name": "demo"})).unwrap(),
+            None
+        );
     }
 
     #[test]

@@ -1398,8 +1398,9 @@ fn the_chord_that_opens_a_surface_closes_it_and_an_open_surface_owns_the_keyboar
     let mut a = app();
     act(&mut a, UiAction::NewSession);
     assert!(a.typing());
-    // Ctrl+Shift+H from a typing pane opens the help (a reserved chord).
-    let fx = key(&mut a, Key::Char('H'), Mods::CTRL | Mods::SHIFT);
+    // The leader and ? open help from a typing pane.
+    key(&mut a, Key::Char(' '), Mods::CTRL | Mods::SHIFT);
+    let fx = key(&mut a, Key::Char('?'), Mods::SHIFT);
     assert_eq!(kind(&a), Some(Kind::Help));
     assert!(!a.typing(), "keys no longer go to the program");
     // What is typed goes to the search, never to the pane.
@@ -1410,7 +1411,7 @@ fn the_chord_that_opens_a_surface_closes_it_and_an_open_surface_owns_the_keyboar
     };
     assert_eq!(h.query(), "s");
     // The same chord closes it.
-    key(&mut a, Key::Char('H'), Mods::CTRL | Mods::SHIFT);
+    key(&mut a, Key::F(1), Mods::NONE);
     assert_eq!(kind(&a), None);
     assert!(a.typing());
 }

@@ -1,0 +1,8 @@
+{
+  "change": "constrain-pipeline-lease-identities",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [],
+  "untracked_rationale": "THE-506 is a terminal historical child issue outside the reviewed active delivery inventory; its supplied acceptance criteria still identify lease identity persistence as unfinished.",
+  "summary": "SQLite quarantine, alias ambiguity refusal, and live-legacy fail-closed acquisition are implemented; canonical proof validation, lifecycle fencing, hard table bounds, and central verification remain."
+}

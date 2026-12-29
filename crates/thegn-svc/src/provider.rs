@@ -779,7 +779,9 @@ impl DaytonaProvider {
     async fn find_named(&self, name: &str) -> Result<Option<String>> {
         let (inventory, total) = self.list_infos_detail().await;
         let rows = complete_rows(inventory, total)?;
-        let mut matches = rows.into_iter().filter(|row| row.name.as_deref() == Some(name));
+        let mut matches = rows
+            .into_iter()
+            .filter(|row| row.name.as_deref() == Some(name));
         let first = matches.next().map(|row| row.id);
         if matches.next().is_some() {
             let count = 2 + matches.count();
@@ -2424,9 +2426,10 @@ impl ProviderEgress for SpritesProvider {
                 })?;
             let status = resp.status();
             if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(anyhow::Error::new(
-                    sprites_rate_limit(&resp, "set network policy"),
-                ));
+                return Err(anyhow::Error::new(sprites_rate_limit(
+                    &resp,
+                    "set network policy",
+                )));
             }
             if status.is_success() {
                 Ok(())
@@ -2452,9 +2455,10 @@ impl ProviderEgress for SpritesProvider {
                 })?;
             let status = resp.status();
             if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(anyhow::Error::new(
-                    sprites_rate_limit(&resp, "get network policy"),
-                ));
+                return Err(anyhow::Error::new(sprites_rate_limit(
+                    &resp,
+                    "get network policy",
+                )));
             }
             if !status.is_success() {
                 return Err(anyhow!("sprites GET /policy/network failed ({status})"));
@@ -2629,9 +2633,7 @@ impl ProviderCheckpoints for SpritesProvider {
                 .map_err(|error| redacted_transport_error("sprites", "POST /checkpoint", &error))?;
             let status = resp.status();
             if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(anyhow::Error::new(
-                    sprites_rate_limit(&resp, "checkpoint"),
-                ));
+                return Err(anyhow::Error::new(sprites_rate_limit(&resp, "checkpoint")));
             }
             if !status.is_success() {
                 return Err(anyhow!("sprites checkpoint failed ({status})"));
@@ -2724,12 +2726,12 @@ impl ProviderCheckpoints for SpritesProvider {
                     redacted_transport_error("sprites", "GET /checkpoints/{id}", &error)
                 })?;
             let checkpoint_status = checkpoint_resp.status();
-            if self.api_version == 2
-                && checkpoint_status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            if self.api_version == 2 && checkpoint_status == reqwest::StatusCode::TOO_MANY_REQUESTS
             {
-                return Err(anyhow::Error::new(
-                    sprites_rate_limit(&checkpoint_resp, "restore"),
-                ));
+                return Err(anyhow::Error::new(sprites_rate_limit(
+                    &checkpoint_resp,
+                    "restore",
+                )));
             }
             if checkpoint_status == reqwest::StatusCode::NOT_FOUND {
                 return Err(anyhow!(
@@ -7118,8 +7120,7 @@ mod tests {
         let _state = thegn_core::testenv::IsolatedState::new();
         let ledger = tempfile::tempdir().unwrap();
         let (base, server) =
-            http_sequence_server(vec![("429 Too Many Requests".into(), String::new())], None)
-                .await;
+            http_sequence_server(vec![("429 Too Many Requests".into(), String::new())], None).await;
         let provider = ledgered_sprites(&base, ledger.path(), "sprite");
         let error = provider
             .create()
@@ -7183,8 +7184,13 @@ mod tests {
             .unwrap()
             .expect("record kept");
         assert_eq!(record.state, "ready");
-        crate::sprites::ledger::prove_owned_at(ledger.path(), &ambiguous_test_scope(), "sprite", &[])
-            .expect("a committed intent proves the sprite");
+        crate::sprites::ledger::prove_owned_at(
+            ledger.path(),
+            &ambiguous_test_scope(),
+            "sprite",
+            &[],
+        )
+        .expect("a committed intent proves the sprite");
     }
 
     #[tokio::test]
@@ -11926,8 +11932,14 @@ mod tests {
         )
         .await;
         let provider = Provider::Daytona(DaytonaProvider::new(&base, "tok", "snap"));
-        let error = provider.ensure_exists_with_object("wt-a").await.unwrap_err();
-        assert!(error.to_string().contains("2 sandboxes are labelled wt-a"), "{error:#}");
+        let error = provider
+            .ensure_exists_with_object("wt-a")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("2 sandboxes are labelled wt-a"),
+            "{error:#}"
+        );
         assert_eq!(server.await.unwrap().len(), 1);
     }
 
@@ -13000,11 +13012,7 @@ mod tests {
             limited_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         }
         impl ProviderFiles for BoundedReadProbe {
-            fn read<'a>(
-                &'a self,
-                _id: &'a str,
-                _path: &'a str,
-            ) -> BoxFuture<'a, Result<Vec<u8>>> {
+            fn read<'a>(&'a self, _id: &'a str, _path: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
                 Box::pin(async {
                     Err::<Vec<u8>, anyhow::Error>(anyhow!(
                         "download must use the bounded file read"
@@ -13063,23 +13071,14 @@ mod tests {
         };
         let direct = tempfile::tempdir().unwrap();
         files.download_dir("id", "/", direct.path()).await.unwrap();
-        assert_eq!(
-            limited_reads.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            std::fs::read(direct.path().join("file")).unwrap(),
-            b"data"
-        );
+        assert_eq!(limited_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(direct.path().join("file")).unwrap(), b"data");
 
         let reconciled = tempfile::tempdir().unwrap();
         download_reconciled(&files, "id", "/", reconciled.path(), &SyncBaseline::new())
             .await
             .unwrap();
-        assert_eq!(
-            limited_reads.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(limited_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             std::fs::read(reconciled.path().join("file")).unwrap(),
             b"data"

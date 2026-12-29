@@ -1,0 +1,13 @@
+{
+  "change": "preserve-config-validation-severity",
+  "archive_path": "openspec/changes/archive/2026-10-19-preserve-config-validation-severity/",
+  "lifecycle": "archived",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-586",
+      "project": "Spec & Tracker Reconciliation"
+    }
+  ],
+  "summary": "THE-569 runtime severity repair landed; THE-586 reconciles its missing reciprocal delivery inventory."
+}

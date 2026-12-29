@@ -78,12 +78,8 @@ static SCANS: LazyLock<Mutex<HashMap<String, TokenScan>>> =
 /// interval, or `None` when neither account usage nor model-proxy budget alerts
 /// are on (no timer at all). Budget alerts keep the cadence with usage off.
 pub(crate) fn next_refresh(cfg: &Config) -> Option<Duration> {
-    (cfg.usage.enabled || budget_alerts_on(cfg))
+    (cfg.usage.enabled || crate::view_feed::budget_alerts_on(cfg))
         .then(|| Duration::from_secs(cfg.usage.effective_poll_secs()))
-}
-
-pub(crate) fn budget_alerts_on(cfg: &Config) -> bool {
-    cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled
 }
 
 /// Whether a transcript scan should start now. Pure.
@@ -336,7 +332,7 @@ fn gather(svc: &DaemonService, cfg: &Config) -> UsageSnapshot {
     );
     let now = thegn_core::util::now();
     let history = record_history(svc, &cfg.usage, &accounts, now);
-    if budget_alerts_on(cfg) {
+    if crate::view_feed::budget_alerts_on(cfg) {
         notify_proxy_budget_breaches(svc, &cfg.model_proxy.budget);
     }
     let proxy_spend = cfg
@@ -359,7 +355,7 @@ pub(crate) async fn build(svc: &Arc<DaemonService>) -> Built {
     if !cfg.usage.enabled {
         // Budget alerts still run on the topic's cadence; the account gatherer
         // deliberately does not.
-        if budget_alerts_on(&cfg) {
+        if crate::view_feed::budget_alerts_on(&cfg) {
             let work_svc = svc.clone();
             let budget = cfg.model_proxy.budget.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || {

@@ -469,9 +469,7 @@ fn proc_netdev_classifies_replacement_nic_on_first_read_after_full_cache() {
     let mut rows = Vec::new();
     let mut full = String::from(header);
     for index in 0..32 {
-        full.push_str(&format!(
-            "veth{index}: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n"
-        ));
+        full.push_str(&format!("veth{index}: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n"));
     }
     std::fs::write(&proc_path, full).unwrap();
     reader.read(&mut rows).unwrap();

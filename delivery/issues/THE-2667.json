@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2667",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "quiet-agent-readonly-sandbox-noise"
+  ]
+}

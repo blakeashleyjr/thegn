@@ -1,0 +1,12 @@
+{
+  "change": "add-command-authority",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2336",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Pure shared command admission and receipt identity are specified; MCP/native wiring, durable receipts, cost accounting and service leasing remain open."
+}

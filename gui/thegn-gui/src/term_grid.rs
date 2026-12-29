@@ -555,7 +555,9 @@ impl GridSource for TermGrid {
             col
         } else {
             let (_, start) = self.pred_at?;
-            start.saturating_add(self.pred.len() as u16).min(s.cols as u16 - 1)
+            start
+                .saturating_add(self.pred.len() as u16)
+                .min(s.cols as u16 - 1)
         };
         Some(GridCursor {
             row,

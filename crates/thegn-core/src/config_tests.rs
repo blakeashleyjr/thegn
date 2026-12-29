@@ -824,8 +824,7 @@ fn parses_clipboard_table() {
     assert_eq!(cfg.clipboard.remote_dir, "/srv/drop");
     assert_eq!(cfg.clipboard.keep_hours, 6);
     assert!(cfg.clipboard.allow_pane_writes);
-    let scrollback: Config =
-        toml::from_str("[clipboard]\ncopy_pane = \"scrollback\"\n").unwrap();
+    let scrollback: Config = toml::from_str("[clipboard]\ncopy_pane = \"scrollback\"\n").unwrap();
     assert_eq!(scrollback.clipboard.copy_pane, CopyPaneMode::Scrollback);
     let mouse: Config =
         toml::from_str("[clipboard]\ncopy_on_select = false\nword_separators = \" /\"\n").unwrap();
@@ -2535,6 +2534,7 @@ fn get_dotted_covers_all_keys() {
         "base_branch",
         "branch_prefix",
         "default_folder",
+        "channel",
         "picker",
         "worktree_mode",
         "name_scheme",
@@ -2775,8 +2775,11 @@ fn instance_overlay_layers_over_shared_config() {
         "[serve]\nbind = \"127.0.0.1:5380\"\n[update]\ncheck = false\n",
     )
     .expect("shared config");
-    std::fs::write(dev.join("overlay.toml"), "[serve]\nbind = \"127.0.0.1:5381\"\n")
-        .expect("overlay");
+    std::fs::write(
+        dev.join("overlay.toml"),
+        "[serve]\nbind = \"127.0.0.1:5381\"\n",
+    )
+    .expect("overlay");
     let xdg_str = xdg.to_str().expect("UTF-8").to_string();
     let dev_str = dev.to_str().expect("UTF-8").to_string();
     let _env = crate::testenv::EnvGuard::set(&[
@@ -2793,14 +2796,19 @@ fn instance_overlay_layers_over_shared_config() {
 
 #[test]
 fn merge_instance_overlay_deep_merges_and_overlay_wins() {
-    let shared = b"branch_prefix = \"s/\"\n[serve]\nbind = \"127.0.0.1:5380\"\ntopology = \"direct\"\n";
-    let overlay = b"[serve]\nbind = \"127.0.0.1:5381\"\n[model_proxy]\nlisten = \"127.0.0.1:8384\"\n";
+    let shared =
+        b"branch_prefix = \"s/\"\n[serve]\nbind = \"127.0.0.1:5380\"\ntopology = \"direct\"\n";
+    let overlay =
+        b"[serve]\nbind = \"127.0.0.1:5381\"\n[model_proxy]\nlisten = \"127.0.0.1:8384\"\n";
     let merged = Config::merge_instance_overlay(Some(shared), overlay).unwrap();
     let table: toml::Table = toml::from_str(std::str::from_utf8(&merged).unwrap()).unwrap();
     assert_eq!(table["branch_prefix"].as_str(), Some("s/"));
     assert_eq!(table["serve"]["bind"].as_str(), Some("127.0.0.1:5381"));
     assert_eq!(table["serve"]["topology"].as_str(), Some("direct"));
-    assert_eq!(table["model_proxy"]["listen"].as_str(), Some("127.0.0.1:8384"));
+    assert_eq!(
+        table["model_proxy"]["listen"].as_str(),
+        Some("127.0.0.1:8384")
+    );
     // An absent shared file merges over an empty table; bad TOML is refused.
     assert!(Config::merge_instance_overlay(None, overlay).is_ok());
     assert!(Config::merge_instance_overlay(Some(shared), b"[serve\n").is_err());
@@ -4969,7 +4977,10 @@ fn merge_queue_overlay_sets_strip_paths_and_inherits_the_default() {
 
     let mut inherited = MergeQueueConfig::default();
     MergeQueueOverlay::default().apply(&mut inherited);
-    assert_eq!(inherited.strip_paths, default_paths, "absent inherits default");
+    assert_eq!(
+        inherited.strip_paths, default_paths,
+        "absent inherits default"
+    );
 }
 
 /// `require_enqueue` decides whether a fold can land a branch nobody nominated,

@@ -34,6 +34,12 @@ impl HostPolicy {
         }
     }
 
+    /// This policy with one more name.
+    #[must_use]
+    pub fn with_name(&self, name: &str) -> Self {
+        Self::new(self.names.iter().cloned().chain([name.to_string()]))
+    }
+
     /// Whether a request carrying `host` (a `Host` header value, with or
     /// without a port) may be served. A missing Host is refused.
     pub fn allows(&self, host: Option<&str>) -> bool {
