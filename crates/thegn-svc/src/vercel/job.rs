@@ -216,17 +216,16 @@ fn parse_verify_output(out: &str) -> Result<(usize, Vec<Observed>)> {
         let mode = fields.next().ok_or_else(malformed)?;
         let size = fields.next().ok_or_else(malformed)?;
         let rest = fields.next().ok_or_else(malformed)?;
-        if mode.is_empty()
-            || mode.len() > 4
-            || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
-        {
+        if mode.is_empty() || mode.len() > 4 || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
             return Err(malformed());
         }
         let mode = u32::from_str_radix(mode, 8).map_err(|_| malformed())?;
         let size = size.parse::<u64>().map_err(|_| malformed())?;
         let (hash, path) = rest.split_once("  ").ok_or_else(malformed)?;
         if hash.len() != 64
-            || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || path.is_empty()
             || path.starts_with('\\')
         {
@@ -1136,7 +1135,11 @@ pub struct AttemptReceipt {
     pub cleanup: Cleanup,
     pub sandbox_deleted: bool,
     pub outputs: BTreeMap<String, String>,
+    /// Declared outputs the provider answered 404 for.
     pub outputs_missing: Vec<String>,
+    /// Declared outputs that could not be read for any reason other than a 404,
+    /// keyed by path with the read error. Their presence is unknown.
+    pub outputs_unreadable: BTreeMap<String, String>,
     pub outputs_fenced: bool,
     pub files_transferred: usize,
     pub bytes_transferred: u64,
@@ -1148,6 +1151,22 @@ pub struct AttemptReceipt {
     pub elapsed_ms: u64,
     pub cost_micros: Option<u64>,
     pub cost_basis: String,
+}
+
+/// The declared outputs after a proven exit, split by what the reads showed.
+#[derive(Debug, Default)]
+struct HashedOutputs {
+    outputs: BTreeMap<String, String>,
+    missing: Vec<String>,
+    unreadable: BTreeMap<String, String>,
+}
+
+/// True when the provider retained an HTTP 404 for the failed fs read.
+/// Only the typed status counts: a `404` in a message or path must never read as absent.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+        .is_some_and(|status| status.status == reqwest::StatusCode::NOT_FOUND)
 }
 
 /// What one materialization moved.
@@ -1879,12 +1898,19 @@ impl VercelSelectedRunner {
             .provider
             .run_exec(name, &checkout_argv, None, &[], super::Wake::Allow)
             .await?;
-        ensure!(code == 0, "vercel: cannot create the checkout (exit {code})");
+        ensure!(
+            code == 0,
+            "vercel: cannot create the checkout (exit {code})"
+        );
 
         let mut tar_files = Vec::new();
         let mut other_files = Vec::new();
         for (path, bytes) in content.files() {
-            let mode = if content.is_executable(path) { 0o755 } else { 0o644 };
+            let mode = if content.is_executable(path) {
+                0o755
+            } else {
+                0o644
+            };
             if fits_tar(path) {
                 tar_files.push((path, bytes, mode));
             } else {
@@ -1928,7 +1954,10 @@ impl VercelSelectedRunner {
                 .provider
                 .run_exec(name, &argv, None, &[], super::Wake::Allow)
                 .await?;
-            ensure!(code == 0, "vercel: checkout verification failed (exit {code})");
+            ensure!(
+                code == 0,
+                "vercel: checkout verification failed (exit {code})"
+            );
             shards.push(parse_verify_output(&output)?);
         }
         let verified = check_verified(content, checkout, shards)?;
@@ -1941,24 +1970,45 @@ impl VercelSelectedRunner {
         })
     }
 
-    /// Read and hash the declared outputs. Only ever called for an attempt that
-    /// proved a terminal exit.
-    async fn hash_outputs(
-        &self,
-        name: &str,
-        checkout: &str,
-    ) -> (BTreeMap<String, String>, Vec<String>) {
-        let mut outputs = BTreeMap::new();
-        let mut missing = Vec::new();
+    /// Read and hash the declared outputs after a proven exit. Only a provider
+    /// 404 counts as missing; any other read failure is retried once and then
+    /// reported as unreadable, with its error, so a transient provider fault is
+    /// never mistaken for a build that produced nothing.
+    async fn hash_outputs(&self, record: &AttemptRecord) -> HashedOutputs {
+        let mut hashed = HashedOutputs::default();
+        let home = self.binding.home(&record.key, &self.options.checkout_root);
         for path in &self.options.outputs {
-            match self.provider.read(name, &join_remote(checkout, path)).await {
+            // The launcher sets `CARGO_TARGET_DIR="$home/target"`, so a declared
+            // `target/...` output lives under the attempt's home, not the checkout.
+            let remote = if path.starts_with("target/") {
+                join_remote(&home, path)
+            } else {
+                join_remote(&record.checkout, path)
+            };
+            let mut read = self.provider.read(&record.sandbox, &remote).await;
+            if matches!(&read, Err(error) if !is_not_found(error)) {
+                read = self.provider.read(&record.sandbox, &remote).await;
+            }
+            match read {
                 Ok(bytes) => {
-                    outputs.insert(path.clone(), hex(Sha256::digest(&bytes)));
+                    hashed
+                        .outputs
+                        .insert(path.clone(), hex(Sha256::digest(&bytes)));
                 }
-                Err(_) => missing.push(path.clone()),
+                Err(error) if is_not_found(&error) => hashed.missing.push(path.clone()),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    tracing::warn!(
+                        target: "thegn::vercel::job",
+                        error = %message,
+                        output = %path,
+                        "cannot read a declared output"
+                    );
+                    hashed.unreadable.insert(path.clone(), message);
+                }
             }
         }
-        (outputs, missing)
+        hashed
     }
 
     /// Kill the recorded command (best effort; the teardown that follows is what
@@ -2044,10 +2094,10 @@ impl VercelSelectedRunner {
             SelectedCompletion::Exited(_) | SelectedCompletion::Signalled(_)
         );
         record.outputs_fenced = !matches!(completion, SelectedCompletion::Exited(_));
-        let (outputs, outputs_missing) = if record.outputs_fenced {
-            (BTreeMap::new(), Vec::new())
+        let hashed = if record.outputs_fenced {
+            HashedOutputs::default()
         } else {
-            self.hash_outputs(&record.sandbox, &record.checkout).await
+            self.hash_outputs(&record).await
         };
         // Anything short of a proven exit may still be running: stop it now
         // rather than letting it bill until the sandbox timeout.
@@ -2081,7 +2131,7 @@ impl VercelSelectedRunner {
         record.lease = None;
         // A sandbox that may still bill keeps its whole cap committed.
         record.spent_micros = if deleted { cost_micros } else { None };
-        record.outputs = outputs.clone();
+        record.outputs = hashed.outputs.clone();
         let written = match guard {
             None => self.persist(&record).await.map(|()| true),
             Some(expected) => self.persist_if_unchanged(expected, &record).await,
@@ -2121,8 +2171,9 @@ impl VercelSelectedRunner {
             signal: record.signal,
             cleanup: record.cleanup,
             sandbox_deleted: record.sandbox_deleted,
-            outputs,
-            outputs_missing,
+            outputs: hashed.outputs,
+            outputs_missing: hashed.missing,
+            outputs_unreadable: hashed.unreadable,
             outputs_fenced: record.outputs_fenced,
             files_transferred: transfer.transferred,
             bytes_transferred: transfer.bytes,
@@ -2463,7 +2514,11 @@ mod tests {
     }
 
     fn verify_line(path: &str, bytes: &[u8], mode: &str) -> String {
-        format!("{mode} {} {}  {path}", bytes.len(), Digest::of(bytes).hash())
+        format!(
+            "{mode} {} {}  {path}",
+            bytes.len(),
+            Digest::of(bytes).hash()
+        )
     }
 
     #[test]
@@ -2509,7 +2564,10 @@ mod tests {
             hash: Digest::of(b"source").hash().into(),
         }];
         let verified = check_verified(&content, "/co", vec![(1, good.clone())]).expect("good");
-        assert_eq!(root_digest(verified).expect("root"), content.digest().expect("digest"));
+        assert_eq!(
+            root_digest(verified).expect("root"),
+            content.digest().expect("digest")
+        );
 
         let mut tampered = good.clone();
         tampered[0].hash = Digest::of(b"tamper").hash().into();
@@ -2539,7 +2597,8 @@ mod tests {
             ("b", b"y".as_slice(), 0o644),
             ("big", large.as_slice(), 0o755),
         ];
-        let chunks = plan_chunks(&files, 1024 + 1024);
+        // The archive trailer (1024) and exactly the two one-block entries.
+        let chunks = plan_chunks(&files, 1024 + 2 * 1024);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), 2);
         assert_eq!(chunks[1].len(), 1);
@@ -2567,15 +2626,27 @@ mod tests {
                 .arg(count.to_string())
                 .output()
                 .expect("run verify script");
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             parse_verify_output(&String::from_utf8(out.stdout).expect("UTF-8 output"))
                 .expect("parse script output")
         };
         let (total, records) = run(0, 1);
         assert_eq!(total, 2);
         assert_eq!(records.len(), 2);
-        assert!(records.iter().any(|row| row.path == "space name" && row.mode == 0o644));
-        assert!(records.iter().any(|row| row.path == "run.sh" && row.mode == 0o755));
+        assert!(
+            records
+                .iter()
+                .any(|row| row.path == "space name" && row.mode == 0o644)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|row| row.path == "run.sh" && row.mode == 0o755)
+        );
         let left = run(0, 2);
         let right = run(1, 2);
         assert_eq!(left.0, 2);
@@ -2606,6 +2677,25 @@ mod tests {
             options.transfer_budget,
             crate::sprites::job::DEFAULT_TRANSFER_BUDGET
         );
+    }
+
+    #[test]
+    fn is_not_found_only_matches_a_typed_404() {
+        assert!(is_not_found(
+            &crate::provider::ProviderHttpStatusError::new(
+                "x".to_owned(),
+                reqwest::StatusCode::NOT_FOUND,
+            )
+            .into()
+        ));
+        assert!(!is_not_found(
+            &crate::provider::ProviderHttpStatusError::new(
+                "x".to_owned(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .into()
+        ));
+        assert!(!is_not_found(&anyhow!("vercel: read file: 404 somewhere")));
     }
 
     #[test]

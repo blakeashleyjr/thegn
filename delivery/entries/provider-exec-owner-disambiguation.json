@@ -1,0 +1,12 @@
+{
+  "change": "provider-exec-owner-disambiguation",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2788",
+      "project": "Sandbox & Remote 01: Truth and fixes"
+    }
+  ],
+  "summary": "vercel-exec picks the Vercel env that owns the worktree's sandbox instead of refusing when several Vercel envs exist."
+}

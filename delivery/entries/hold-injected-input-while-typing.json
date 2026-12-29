@@ -1,0 +1,12 @@
+{
+  "change": "hold-injected-input-while-typing",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2739",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Daemon holds injected pane input during an unfinished attached-session draft; configured quiet release, bounded wait, and keystroke simulation are implemented, with Escape/Ctrl-C clearing deferred."
+}

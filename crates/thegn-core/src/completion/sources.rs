@@ -1109,10 +1109,7 @@ mod tests {
         std::fs::write(dir.join(format!("{name}.toml")), theme.to_toml().unwrap()).unwrap();
     }
 
-    fn scan_theme_dir_with_expiry(
-        dir: &Path,
-        mut expired: impl FnMut() -> bool,
-    ) -> Vec<Candidate> {
+    fn scan_theme_dir_with_expiry(dir: &Path, mut expired: impl FnMut() -> bool) -> Vec<Candidate> {
         let mut normalize: fn(&str) -> String = crate::theme_identity::identity;
         theme_candidates_from_dir_with(dir, &mut expired, &mut normalize)
     }
@@ -1188,14 +1185,11 @@ mod tests {
         write_user_theme(dir.path(), "user-two");
         let mut normalize_calls = 0usize;
         let mut expired = || false;
-        let candidates = theme_candidates_from_dir_with(
-            dir.path(),
-            &mut expired,
-            &mut |name: &str| {
+        let candidates =
+            theme_candidates_from_dir_with(dir.path(), &mut expired, &mut |name: &str| {
                 normalize_calls += 1;
                 crate::theme_identity::identity(name)
-            },
-        );
+            });
         assert!(
             candidates
                 .iter()

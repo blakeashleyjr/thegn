@@ -1,0 +1,12 @@
+{
+  "change": "fix-truth-in-reporting",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-2067",
+      "project": "Sandbox & Remote 01: Truth and fixes"
+    }
+  ],
+  "summary": "Sandbox reporting must never claim more enforcement than is applied; authored in W0, implemented by WS01 items."
+}

@@ -39,14 +39,7 @@ pub(crate) fn seed(_cfg: &thegn_core::config::Config, notes_dir: &Path) -> Resul
 /// not seeded and is atomically replaced.
 fn already_seeded(path: &Path, body: &[u8]) -> bool {
     use std::io::Read as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let Ok(file) = options.open(path) else {
+    let Ok(file) = crate::platform::open_read_nofollow(path) else {
         return false;
     };
     let expected = body.len() as u64;

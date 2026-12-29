@@ -621,7 +621,7 @@ pub(crate) fn handoff_path(child_id: &str) -> PathBuf {
 pub(crate) fn write_handoff(child_id: &str, text: &str) -> Result<PathBuf> {
     let path = handoff_path(child_id);
     #[cfg(test)]
-    crate::testenv::refuse_real_state_write(&path, "fork handoff");
+    crate::daemon::support::refuse_real_state_write(&path, "fork handoff");
     let dir = path.parent().context("fork handoff has no parent")?;
 
     // Do not follow an attacker-controlled `forks` symlink. The final file is
@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn handoff_never_overwrites_a_preexisting_file_link() {
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let dir = state.state_home().join("thegn/forks");
         std::fs::create_dir_all(&dir).expect("fork directory");
         let target = state.root().join("outside.txt");

@@ -1,0 +1,13 @@
+{
+  "change": "add-merge-queue-tui",
+  "archive_path": "openspec/changes/archive/2026-10-21-add-merge-queue-tui/",
+  "lifecycle": "archived",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-146",
+      "project": "Proposal Retirement & Cleanup"
+    }
+  ],
+  "summary": "The merge-queue TUI is delivered; only final integration evidence and archive reconciliation remain."
+}

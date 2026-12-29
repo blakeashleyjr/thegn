@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2571",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "add-bridge-remote-git-owner"
+  ]
+}

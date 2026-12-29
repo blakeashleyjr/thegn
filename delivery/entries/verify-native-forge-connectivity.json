@@ -1,0 +1,13 @@
+{
+  "change": "verify-native-forge-connectivity",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-622",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "Test-only SDK global connectivity and fallback acceptance delivered to local main at 7c05e3a4 after primary and independent review, native controls, scoped counterfactual and strict lint; no provider or live restart.",
+  "archive_path": "openspec/changes/archive/2026-09-30-verify-native-forge-connectivity/"
+}

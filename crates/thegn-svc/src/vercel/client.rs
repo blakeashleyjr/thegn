@@ -507,7 +507,9 @@ impl VercelClient {
         let url = self.url(&["v2", "sandboxes", name], &[], true)?;
         let resp = self.send(p, || Ok(self.http.get(url.clone()))).await?;
         let Some(resp) = self.ok_or_404(resp, p.op).await? else {
-            return Err(anyhow!("{PROVIDER}: get network policy: sandbox {name} not found"));
+            return Err(anyhow!(
+                "{PROVIDER}: get network policy: sandbox {name} not found"
+            ));
         };
         let v = response_json(resp, PROVIDER, p.op).await?;
         parse_observed_policy(&v).map_err(|e| anyhow!("{PROVIDER}: {}: {e}", p.op))

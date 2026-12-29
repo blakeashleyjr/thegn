@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2741",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "sidebar-finished-pipelines-age-out"
+  ]
+}

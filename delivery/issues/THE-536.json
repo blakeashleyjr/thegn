@@ -1,0 +1,7 @@
+{
+  "issue": "THE-536",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "the-536d-macos-sandbox-exec"
+  ]
+}

@@ -627,6 +627,8 @@ def validate_run_entrypoint(flake: str, package: str, docs: str) -> list[str]:
 
 
 LINT_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
+# Opt-in `--timings` (THE-4212): a build report, not a different clippy pass.
+LINT_TIMINGS = "{{_gate_cargo_timings}} "
 
 
 def validate_clippy_hook(flake: str, justfile: str) -> list[str]:
@@ -634,7 +636,7 @@ def validate_clippy_hook(flake: str, justfile: str) -> list[str]:
     problems: list[str] = []
     # A whole recipe line, so a comment quoting the command does not satisfy it.
     recipe_line = rf"^[ \t]+{re.escape(LINT_CLIPPY)}[ \t]*$"
-    if not re.search(recipe_line, justfile, re.MULTILINE):
+    if not re.search(recipe_line, justfile.replace(LINT_TIMINGS, ""), re.MULTILINE):
         problems.append(
             f"justfile lint no longer runs `{LINT_CLIPPY}`; update the clippy hook to match"
         )
@@ -738,7 +740,7 @@ def validate_texts(
         r"muslCargoArtifacts\s*=\s*muslCraneLib\.buildDepsOnly\s+muslCommonArgs\s*;", flake
     ):
         problems.append("muslCargoArtifacts no longer derives from muslCommonArgs")
-    if not re.search(r"rustMusl\s*=\s*pkgs\.rust-bin\.stable\.latest\.minimal\.override", flake):
+    if not re.search(r"rustMusl\s*=\s*rustStable\.minimal\.override", flake):
         problems.append("rustMusl is not the minimal profile")
     if not re.search(
         r"thegnMusl\s*=\s*muslCraneLib\.buildPackage\s*\(muslCommonArgs\s*//\s*\{"
@@ -1214,7 +1216,7 @@ def fixture(version: str) -> tuple[str, str, str, str, set[str]]:
         version = cargoVersion; channel = "dev";
         bridge = if system == "x86_64-linux" then thegnMusl else null;
       };
-      rustMusl = pkgs.rust-bin.stable.latest.minimal.override { targets = [muslTarget]; };
+      rustMusl = rustStable.minimal.override { targets = [muslTarget]; };
       muslCommonArgs = { pname = "thegn-musl"; version = cargoVersion; };
       muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;
       thegnMusl = muslCraneLib.buildPackage (muslCommonArgs // {
@@ -1538,6 +1540,12 @@ def self_test() -> int:
         print(f"SELF-TEST FAIL: good clippy hook fixture rejected: {hook_problems}")
         return 1
     print("SELF-TEST OK: accepted the clippy hook fixture")
+    timed_justfile = hook_justfile.replace("-- -D", f"{LINT_TIMINGS}-- -D", 1)
+    hook_problems = validate_clippy_hook(hook_flake, timed_justfile)
+    if timed_justfile == hook_justfile or hook_problems:
+        print(f"SELF-TEST FAIL: lint with opt-in timings rejected: {hook_problems}")
+        return 1
+    print("SELF-TEST OK: accepted lint with opt-in timings")
     deny = "settings.denyWarnings = true;"
     hook_cases = (
         (
@@ -1705,7 +1713,7 @@ def self_test() -> int:
             "thegnMusl does not reuse muslCargoArtifacts",
         ),
         (
-            good[1].replace("latest.minimal.override", "latest.default.override", 1),
+            good[1].replace("rustStable.minimal.override", "rustStable.default.override", 1),
             good[2],
             "musl toolchain profile drift",
             "rustMusl is not the minimal profile",

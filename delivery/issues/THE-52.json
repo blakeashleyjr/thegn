@@ -1,0 +1,7 @@
+{
+  "issue": "THE-52",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "add-package-manager-releases"
+  ]
+}

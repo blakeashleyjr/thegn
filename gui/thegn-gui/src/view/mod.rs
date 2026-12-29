@@ -36,6 +36,7 @@ use crate::ui::tokens::{self, Tokens, z};
 use crate::ui::zone::{BuildCx, Engine, PaneDrawn};
 
 mod accessory;
+pub mod app_view;
 mod bindings;
 mod calendar;
 mod center;
@@ -68,7 +69,6 @@ mod toasts;
 mod tooltip;
 mod tui_banner;
 mod usage;
-pub mod app_view;
 
 /// Terminal font size (logical px).
 pub const MONO_PX: f32 = tokens::TERMINAL_PX;

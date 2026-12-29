@@ -1,0 +1,12 @@
+{
+  "change": "remote-worktree-command-snapshot",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2966",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Slice 1 snapshot capture and pin contract are in progress; later remote execution and job control deliverables remain pending."
+}

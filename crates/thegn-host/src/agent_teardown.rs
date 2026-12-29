@@ -583,15 +583,17 @@ mod tests {
         };
         crate::vercel_pull_marker::mark("tg-a");
         assert!(crate::vercel_pull_marker::is_marked("tg-a"));
-        assert!(destroy_and_clear_vercel_marker(
-            Some(&mut unconfirmed),
-            "vercel",
-            "/wt/a",
-            "tg-a",
-            &mut || clock.now() + DESTROY_VERIFY_TIMEOUT,
-            &mut |duration| clock.sleep(duration),
-        )
-        .is_err());
+        assert!(
+            destroy_and_clear_vercel_marker(
+                Some(&mut unconfirmed),
+                "vercel",
+                "/wt/a",
+                "tg-a",
+                &mut || clock.now() + DESTROY_VERIFY_TIMEOUT,
+                &mut |duration| clock.sleep(duration),
+            )
+            .is_err()
+        );
         assert!(crate::vercel_pull_marker::is_marked("tg-a"));
     }
 

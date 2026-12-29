@@ -1,0 +1,13 @@
+{
+  "change": "strict-host-definition-snapshots",
+  "lifecycle": "archived",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-602",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "THE-602 strict persisted capture and bounded checked composition delivered on local main a0f97308 after root and independent review. All 15 changed source/schema/env files match full05 tested source; original failures and corrected native/strict-lint evidence retained. THE-592 launch integration and THE-603/THE-604 remain separate.",
+  "archive_path": "openspec/changes/archive/2026-09-30-strict-host-definition-snapshots/"
+}

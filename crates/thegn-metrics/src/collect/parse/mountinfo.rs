@@ -164,12 +164,10 @@ mod tests {
     use super::{group_mounts, parse_line, parse_mountinfo, unescape_into};
     #[test]
     fn left_fields_preserve_carriage_returns_and_form_feeds() {
-        let parsed =
-            parse_line(b"1 0 8:1 / /mnt/a\rb rw - ext4 /dev/sda1 rw").unwrap();
+        let parsed = parse_line(b"1 0 8:1 / /mnt/a\rb rw - ext4 /dev/sda1 rw").unwrap();
         assert_eq!(parsed.mount_point, b"/mnt/a\rb");
         assert_eq!(parsed.options, b"rw");
-        let form_feed =
-            parse_line(b"2 0 8:1 / /mnt/a\x0cb rw,ro - ext4 /dev/sda1 rw").unwrap();
+        let form_feed = parse_line(b"2 0 8:1 / /mnt/a\x0cb rw,ro - ext4 /dev/sda1 rw").unwrap();
         assert_eq!(form_feed.mount_point, b"/mnt/a\x0cb");
         assert_eq!(form_feed.options, b"rw,ro");
     }

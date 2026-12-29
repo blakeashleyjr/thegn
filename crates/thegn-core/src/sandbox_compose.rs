@@ -2609,15 +2609,15 @@ fn up_attested(
     timeouts: (Duration, Duration, Duration),
     pin: impl FnOnce(&str) -> anyhow::Result<PinnedLaunch>,
 ) -> anyhow::Result<EnsureReport> {
-    use crate::sandbox::proc::{Capture, ProcOutcome, run_bounded};
+    use crate::sandbox::proc::{ProcOutcome, run_bounded_stdout_or_fail};
 
-    let inspection = run_bounded(
+    // Fail at the cap: draining on would report an oversized config from a
+    // still-running tool as a timeout, which permits an unverified launch.
+    let inspection = run_bounded_stdout_or_fail(
         config,
         timeouts.0,
-        Capture {
-            stdout: Some(COMPOSE_CONFIG_STDOUT_LIMIT),
-            stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
-        },
+        COMPOSE_CONFIG_STDOUT_LIMIT,
+        COMPOSE_CONFIG_STDERR_LIMIT,
     );
     let status = match &inspection {
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),
@@ -2638,11 +2638,28 @@ fn up_attested(
             blocked_env.join(", ")
         ));
     }
+    // Too much output is the repository's doing, not a missing tool: launching
+    // here would let an oversized config skip the protected-bind check.
+    if let ProcOutcome::OutputLimit(error) = &inspection {
+        return Err(anyhow::anyhow!(
+            "effective Compose config could not be verified: {error}"
+        ));
+    }
     let mut inspected_config = None;
     let verified = match status {
         Some((true, _)) => {
             let failure = inspection_failure(&inspection);
+            let complete = inspection.stdout_at_eof();
             match inspection.try_into_stdout() {
+                // A partial document may parse yet omit a protected bind.
+                Ok((true, _)) if !complete => {
+                    return Err(anyhow::anyhow!(
+                        "effective Compose config could not be verified: {}",
+                        thegn_proc::ProcError::Read {
+                            which: thegn_proc::Which::Stdout
+                        }
+                    ));
+                }
                 Ok((true, output)) => {
                     match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
                         Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
@@ -4582,14 +4599,26 @@ mod tests {
                 "head -c 1048577 /dev/zero".to_owned(),
                 "exceeded its byte cap",
             ),
+            // Still running at the cap, so the runner ends it (`OutputLimit`).
+            (
+                "head -c 1048577 /dev/zero; sleep 5".to_owned(),
+                "exceeded its byte cap",
+            ),
         ];
         if std::process::Command::new("setsid")
             .arg("true")
             .status()
             .is_ok_and(|status| status.success())
         {
+            // Exit only once the holder has left the process group; the group
+            // kill that follows would otherwise close the pipe and win.
+            let ready = root.path().join("holder-ready");
             cases.push((
-                "setsid sleep 5 & exit 0".to_owned(),
+                format!(
+                    "setsid sh -c ': > \"{0}\"; exec sleep 5' & \
+                     while [ ! -e '{0}' ]; do sleep 0.01; done; exit 0",
+                    ready.display()
+                ),
                 "could not read stdout to EOF",
             ));
         }

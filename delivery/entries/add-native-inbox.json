@@ -1,0 +1,24 @@
+{
+  "change": "add-native-inbox",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2178",
+      "project": "Agent & Workflow Platform"
+    },
+    {
+      "issue": "THE-2214",
+      "project": "Agent & Workflow Platform"
+    },
+    {
+      "issue": "THE-2215",
+      "project": "Agent & Workflow Platform"
+    },
+    {
+      "issue": "THE-2216",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Daemon-only native inbox (IMAP, Todoist, command), secret-ref credentials, sanitized untrusted items, baseline without rule events, crash-deduplicated emits, review-capped inbox rules and producers.status; help and Lead guidance cover intake and fixture dry-run, live verification open."
+}

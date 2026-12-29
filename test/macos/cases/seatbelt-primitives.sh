@@ -91,7 +91,8 @@ sb_attack() {
   fi
   s=$SC_LAST_RC
   base="$SP_OUT/$SP_ITEM/$id"
-  launched=no; denied=no
+  launched=no
+  denied=no
   grep -q 'THEGN_PROFILE_LAUNCHED' "$base.out" && launched=yes || true
   grep -Eiq 'operation not permitted|permission denied|not permitted' "$base.err" && denied=yes || true
   verdict="$(macos_sb_attack_verdict "$c" "$s" "$launched" "$denied")"
@@ -264,23 +265,23 @@ else
   sp_cleanup_path "$pd"
 fi
 if [ -z "$pd" ]; then :; else
-echo p >"$pd/f"
-case "$pd" in
-/Users/*)
-  fl="/System/Volumes/Data$pd"
-  sb_attack V-PATH-03-deny-users-read-firmlink "(version 1)(allow default)(deny file-read* (subpath \"$pd\"))" cat "$fl/f"
-  sb_attack V-PATH-03-deny-firmlink-read-users "(version 1)(allow default)(deny file-read* (subpath \"$fl\"))" cat "$pd/f"
-  # The spelling the kernel reports back for each name (F_GETPATH = 50).
-  sc_case V-PATH-03-getpath any python3 -c '
+  echo p >"$pd/f"
+  case "$pd" in
+  /Users/*)
+    fl="/System/Volumes/Data$pd"
+    sb_attack V-PATH-03-deny-users-read-firmlink "(version 1)(allow default)(deny file-read* (subpath \"$pd\"))" cat "$fl/f"
+    sb_attack V-PATH-03-deny-firmlink-read-users "(version 1)(allow default)(deny file-read* (subpath \"$fl\"))" cat "$pd/f"
+    # The spelling the kernel reports back for each name (F_GETPATH = 50).
+    sc_case V-PATH-03-getpath any python3 -c '
 import fcntl, os, sys
 for p in sys.argv[1:]:
     fd = os.open(p, os.O_RDONLY)
     print(p, "->", fcntl.fcntl(fd, 50, b"\0" * 1024).split(b"\0")[0].decode())
     os.close(fd)
 ' "$pd/f" "$fl/f"
-  ;;
-*) sc_skip V-PATH-03 "HOME is not under /Users: no firmlink spelling to test" ;;
-esac
+    ;;
+  *) sc_skip V-PATH-03 "HOME is not under /Users: no firmlink spelling to test" ;;
+  esac
 fi
 
 # ---------------------------------------------------------------- V-HOME-01 symlinked private HOME

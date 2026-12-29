@@ -139,7 +139,6 @@ crates/thegn-host/src/iroh_home.rs
 crates/thegn-host/src/launch_notice.rs
 crates/thegn-host/src/lead/launch.rs
 crates/thegn-host/src/lead/mcp.rs
-crates/thegn-host/src/lead/status.rs
 crates/thegn-host/src/lead/wake.rs
 crates/thegn-host/src/lifecycle.rs
 crates/thegn-host/src/loading/track.rs
