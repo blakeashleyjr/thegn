@@ -641,6 +641,14 @@ re-attach of a subscription the same principal and `client_id` already hold, and
 observers never resize. Servers advertise the parameter as the
 `attach-keep-size` feature; an older daemon ignores it.
 
+So that a size changed during the outage is not lost, a reconnecting interactive
+client sends one `{"type":"resize"}` right after the greeting if its size
+differs from the last one the daemon is known to have received, and none
+otherwise. A successful socket write proves nothing, so a resize counts as
+received only when something later on that connection proves it: the pong of a
+ping sent after it, the `InputAck` of input sent after it, or a snapshot at that
+size.
+
 Attach clients may advertise wire capabilities in the `caps` query parameter.
 With `input-ack.v1`, send each raw input as JSON text
 `{"type":"input","b64":"<standard-base64>","seq":N}`. `seq` is a

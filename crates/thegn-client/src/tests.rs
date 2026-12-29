@@ -872,17 +872,151 @@ fn input_and_resize_ride_the_attach_and_resize_sticks_across_reconnect() {
             s.next().await,
             Ok(Some(StreamItem::Reconnecting { .. }))
         ));
-        s.next().await.unwrap();
+        s.next().await.unwrap(); // hello
+        s.next().await.unwrap(); // snapshot, after the resend
     });
     let log = log.lock().unwrap();
+    // The first socket died with nothing proving the resize arrived, so the
+    // reconnect sends it again.
     assert_eq!(
         log.sent,
         vec![
             WsOutgoing::Binary(b"ls\r".to_vec()),
-            WsOutgoing::Text(r#"{"type":"resize","rows":50,"cols":132}"#.into()),
+            resize_msg(50, 132),
+            resize_msg(50, 132),
         ]
     );
     assert!(log.paths[1].contains("&rows=50&cols=132&"));
+}
+
+fn resize_msg(rows: u16, cols: u16) -> WsOutgoing {
+    WsOutgoing::Text(format!(
+        r#"{{"type":"resize","rows":{rows},"cols":{cols}}}"#
+    ))
+}
+
+/// Attach at 24x80, lose the connection after `first`, run `offline` between
+/// `Reconnecting` and the next `Hello`, then read on until the second loss.
+/// Returns what was sent after the first loss, and the reconnect's path.
+fn sent_after_reconnect(
+    first: Vec<WsIncoming>,
+    online: impl FnOnce(&StreamSender),
+    offline: impl FnOnce(&StreamSender),
+) -> (Vec<WsOutgoing>, String) {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(first),
+        Ok(vec![bin(hello_with_ack()), bin(snap(9))]),
+    ]);
+    let before = block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        let tx = s.sender();
+        online(&tx);
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+        let before = log.lock().unwrap().sent.len();
+        offline(&tx);
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+        before
+    });
+    let log = log.lock().unwrap();
+    (log.sent[before..].to_vec(), log.paths[1].clone())
+}
+
+#[test]
+fn a_resize_while_disconnected_is_sent_once_after_the_greeting() {
+    let (sent, path) = sent_after_reconnect(
+        vec![bin(hello_with_ack()), bin(snap(1))],
+        |_| {},
+        |tx| {
+            tx.send_input(b"y".to_vec()).unwrap();
+            tx.resize(40, 100).unwrap();
+            tx.resize(50, 132).unwrap();
+        },
+    );
+    // Only the latest size, and ahead of the replayed input.
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], resize_msg(50, 132));
+    assert!(matches!(&sent[1], WsOutgoing::Text(t) if t.contains(r#""type":"input""#)));
+    assert!(
+        path.contains("&resize=keep"),
+        "the attach still keeps the size"
+    );
+}
+
+#[test]
+fn a_reconnect_without_a_size_change_sends_no_resize() {
+    let first = || vec![bin(hello_with_ack()), bin(snap(1))];
+    let (sent, _) = sent_after_reconnect(first(), |_| {}, |_| {});
+    assert_eq!(sent, vec![]);
+    // Resized and back while disconnected: the daemon still has this size.
+    let (sent, _) = sent_after_reconnect(
+        first(),
+        |_| {},
+        |tx| {
+            tx.resize(50, 132).unwrap();
+            tx.resize(24, 80).unwrap();
+        },
+    );
+    assert_eq!(sent, vec![]);
+}
+
+#[test]
+fn a_resize_the_daemon_is_known_to_have_is_not_sent_again() {
+    // The acknowledgement of input written after the resize proves it.
+    let (sent, _) = sent_after_reconnect(
+        vec![
+            bin(hello_with_ack()),
+            bin(snap(1)),
+            bin(EventFrame::InputAck { seq: 1 }),
+        ],
+        |tx| {
+            tx.resize(50, 132).unwrap();
+            tx.send_input(b"y".to_vec()).unwrap();
+        },
+        |_| {},
+    );
+    assert_eq!(sent, vec![]);
+    // The acknowledgement of earlier input does not.
+    let (sent, _) = sent_after_reconnect(
+        vec![
+            bin(hello_with_ack()),
+            bin(snap(1)),
+            bin(EventFrame::InputAck { seq: 1 }),
+        ],
+        |tx| {
+            tx.send_input(b"y".to_vec()).unwrap();
+            tx.resize(50, 132).unwrap();
+        },
+        |_| {},
+    );
+    assert_eq!(sent, vec![resize_msg(50, 132)]);
+    // So does a snapshot at that size.
+    let resized = EventFrame::PaneSnapshot {
+        session: "s1".into(),
+        seq: 2,
+        cols: 132,
+        rows: 50,
+        bytes: b"screen".to_vec(),
+    };
+    let (sent, _) = sent_after_reconnect(
+        vec![bin(hello_with_ack()), bin(snap(1)), bin(resized)],
+        |tx| tx.resize(50, 132).unwrap(),
+        |_| {},
+    );
+    assert_eq!(sent, vec![]);
 }
 
 #[test]

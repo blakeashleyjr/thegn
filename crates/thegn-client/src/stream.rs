@@ -204,13 +204,7 @@ impl StreamSender {
                 bytes.len().max(1),
             ),
             Outgoing::Paste(text) => (None, text.len().max(1)),
-            Outgoing::Resize { rows, cols } => (
-                None,
-                serde_json::json!({ "type": "resize", "rows": rows, "cols": cols })
-                    .to_string()
-                    .len()
-                    .max(1),
-            ),
+            Outgoing::Resize { rows, cols } => (None, resize_text(*rows, *cols).len()),
             Outgoing::View(command) => (None, view_command_text(command).len().max(1)),
         };
         {
@@ -300,13 +294,17 @@ impl StreamSender {
         self.push(Outgoing::Paste(text))
     }
 
-    /// Queue a resize. It also becomes the geometry used on reconnect.
+    /// Queue a resize. If the connection is lost before the daemon is known to
+    /// have received it, the latest size is sent once after the reconnect.
     pub fn resize(&self, rows: u16, cols: u16) -> Result<(), ClientError> {
-        self.push(Outgoing::Resize { rows, cols })?;
-        *self
+        // Held across the push: a reconnect that discards the queued message
+        // then always sees the size it carried.
+        let mut latest = self
             .latest_resize
             .lock()
-            .expect("latest resize lock poisoned") = Some((rows, cols));
+            .expect("latest resize lock poisoned");
+        self.push(Outgoing::Resize { rows, cols })?;
+        *latest = Some((rows, cols));
         Ok(())
     }
 
@@ -331,6 +329,7 @@ pub struct LiveStream {
     wake_pending: Arc<AtomicBool>,
     outgoing_queue: Arc<Mutex<OutgoingQueue>>,
     latest_resize: Arc<Mutex<Option<(u16, u16)>>>,
+    server_size: ServerSize,
     input_ttl_ms: Arc<AtomicU64>,
     unacked_input: VecDeque<QueuedInput>,
     input_ack_enabled: bool,
@@ -345,6 +344,57 @@ pub struct LiveStream {
     greeting_due: Option<Hello>,
     ended: bool,
     discarded: u64,
+}
+
+/// What this client knows about the PTY size the daemon took from it. A resize
+/// has no acknowledgement of its own and a write to a dying socket succeeds, so
+/// a written resize counts as received only once something later proves it.
+struct ServerSize {
+    /// `None` while a written resize is unproven: it may or may not have
+    /// reached the daemon.
+    known: Option<(u16, u16)>,
+    /// The unproven resize written on the current connection.
+    sent: Option<SentResize>,
+}
+
+struct SentResize {
+    size: (u16, u16),
+    /// The first sequenced input written after it. The daemon reads messages in
+    /// order, so that input's acknowledgement proves the resize arrived.
+    followed_by: Option<u64>,
+}
+
+impl ServerSize {
+    fn resize_written(&mut self, size: (u16, u16)) {
+        self.known = None;
+        self.sent = Some(SentResize {
+            size,
+            followed_by: None,
+        });
+    }
+
+    fn input_written(&mut self, seq: u64) {
+        if let Some(sent) = &mut self.sent {
+            sent.followed_by.get_or_insert(seq);
+        }
+    }
+
+    fn input_acknowledged(&mut self, seq: u64) {
+        if let Some(sent) = &self.sent
+            && sent.followed_by.is_some_and(|after| after <= seq)
+        {
+            self.known = Some(sent.size);
+            self.sent = None;
+        }
+    }
+
+    /// A snapshot carries the PTY's size: one that matches needs no resend.
+    fn snapshot(&mut self, size: (u16, u16)) {
+        if self.sent.as_ref().is_some_and(|sent| sent.size == size) {
+            self.known = Some(size);
+            self.sent = None;
+        }
+    }
 }
 
 struct QueuedInput {
@@ -415,6 +465,10 @@ impl LiveStream {
             wake_pending,
             outgoing_queue,
             latest_resize,
+            server_size: ServerSize {
+                known: None,
+                sent: None,
+            },
             input_ttl_ms,
             unacked_input: VecDeque::new(),
             input_ack_enabled: false,
@@ -425,6 +479,9 @@ impl LiveStream {
             discarded: 0,
         };
         let hello = stream.connect(true).await?;
+        // The first attach carries its size in the request the daemon just
+        // answered.
+        stream.server_size.known = stream.wanted_size();
         stream.apply_hello(&hello);
         stream.counter.greeted(monotonic_ms());
         stream.resubscribe().await?;
@@ -587,6 +644,7 @@ impl LiveStream {
                             self.pending
                                 .push_back(input_dropped_notice(dropped + unacked_dropped));
                         }
+                        self.queue_missed_resize();
                         // The subscribe and the greeting's delivery are the top
                         // of the loop's job, driven by state: a caller that
                         // cancels this future after the greeting loses neither.
@@ -636,6 +694,11 @@ impl LiveStream {
                         continue;
                     };
                     let msg = self.encode(&out);
+                    // Before the write: a failed or cancelled one may still
+                    // have reached the daemon.
+                    if let Outgoing::Resize { rows, cols } = &out {
+                        self.server_size.resize_written((*rows, *cols));
+                    }
                     if let Some(conn) = self.conn.as_mut()
                         && let Err(e) = conn.send(msg).await
                     {
@@ -648,6 +711,7 @@ impl LiveStream {
                     if let (Some(queued), Outgoing::Input { seq, bytes }) = (queued, out)
                         && self.input_ack_enabled
                     {
+                        self.server_size.input_written(seq);
                         self.unacked_input.push_back(QueuedInput {
                             seq,
                             bytes,
@@ -672,8 +736,12 @@ impl LiveStream {
                 Event::In(WsIncoming::Binary(bytes)) => match self.state.on_message(&bytes) {
                     Ok(Admitted::Deliver(frame)) => {
                         if let EventFrame::InputAck { seq } = &frame {
+                            self.server_size.input_acknowledged(*seq);
                             self.acknowledge_input(*seq);
                             continue;
+                        }
+                        if let EventFrame::PaneSnapshot { rows, cols, .. } = &frame {
+                            self.server_size.snapshot((*rows, *cols));
                         }
                         self.counter.frame(&frame);
                         return Ok(Waited::Item(StreamItem::Frame(frame)));
@@ -825,6 +893,41 @@ impl LiveStream {
         }
     }
 
+    /// This client's size (attach streams only).
+    fn wanted_size(&self) -> Option<(u16, u16)> {
+        match &self.target {
+            StreamTarget::Attach { rows, cols, .. } => Some((*rows, *cols)),
+            StreamTarget::Events { .. } | StreamTarget::Views { .. } => None,
+        }
+    }
+
+    /// After a reconnect's greeting: put one resize ahead of the replayed input
+    /// if the daemon is not known to have this client's latest size. The attach
+    /// itself asked to keep the shared PTY's size (`resize=keep`), and
+    /// [`Self::drop_transient_outgoing`] discarded any queued resize.
+    fn queue_missed_resize(&mut self) {
+        // Whatever the old connection carried can no longer be proven.
+        self.server_size.sent = None;
+        self.apply_latest_resize();
+        let Some((rows, cols)) = self.wanted_size() else {
+            return;
+        };
+        if self.server_size.known == Some((rows, cols)) {
+            return;
+        }
+        let mut queue = self
+            .outgoing_queue
+            .lock()
+            .expect("outgoing queue lock poisoned");
+        let queued_bytes = resize_text(rows, cols).len();
+        queue.queued_bytes += queued_bytes;
+        queue.entries.push_front(QueuedOutgoing {
+            message: Outgoing::Resize { rows, cols },
+            enqueued_at_ms: None,
+            queued_bytes,
+        });
+    }
+
     fn drop_expired_unacked(&mut self) -> usize {
         let ttl = self.input_ttl_ms.load(Ordering::Relaxed);
         let now = input_clock_ms();
@@ -915,9 +1018,7 @@ impl LiveStream {
                 })
                 .to_string(),
             ),
-            Outgoing::Resize { rows, cols } => WsOutgoing::Text(
-                serde_json::json!({ "type": "resize", "rows": rows, "cols": cols }).to_string(),
-            ),
+            Outgoing::Resize { rows, cols } => WsOutgoing::Text(resize_text(*rows, *cols)),
             Outgoing::Paste(text) => {
                 WsOutgoing::Text(serde_json::json!({ "type": "paste", "text": text }).to_string())
             }
@@ -1013,6 +1114,10 @@ fn input_unacknowledged_notice(dropped: usize) -> StreamItem {
             "{dropped} input message(s) were not acknowledged before their TTL expired"
         ),
     }
+}
+
+fn resize_text(rows: u16, cols: u16) -> String {
+    serde_json::json!({ "type": "resize", "rows": rows, "cols": cols }).to_string()
 }
 
 fn view_command_text(command: &ViewCommand) -> String {
