@@ -350,6 +350,16 @@ pending approvals and live automation lanes. Lead status comes from the daemon
 view topic; unfinished headless turns are shown as working for the configured
 automation action timeout plus 60 seconds. The other automation sections
 continue to answer with the daemon down.
+
+`thegn lead pause`, `resume` and `status` act on the server `THEGN_CONNECT`
+selects (or `THEGN_CONTROL_ADDR` with its token; see [[native-client]]), else on
+this machine, and print which one as `server:`. With a remote server selected,
+every section of `status` comes from that server and the local pause flag is
+never touched. If the server cannot be reached or refuses, the command fails and
+exits non-zero. `pause` and `resume` need an admin token there. A remote server
+lists the live lanes of every launcher, without their rule or the `all lanes`
+count.
+
 The `thegn lead` operator commands are available on the dev channel; stable
 installs refuse them with guidance to use a dev build.
 

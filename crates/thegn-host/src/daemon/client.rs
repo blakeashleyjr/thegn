@@ -246,7 +246,8 @@ fn addr_key(addr: &ControlAddr) -> String {
     }
 }
 
-fn addr_label(addr: &ControlAddr) -> String {
+/// `addr` as shown to a person: never its token.
+pub(crate) fn addr_label(addr: &ControlAddr) -> String {
     match addr {
         ControlAddr::Unix(path) => path.display().to_string(),
         ControlAddr::Tcp { addr, .. } => addr.clone(),
