@@ -2109,7 +2109,9 @@ fn daemon_channel_line(cli: thegn_core::channel::Channel, daemon: Option<Option<
         Some(None) => "unknown (older daemon)".to_string(),
         Some(Some(ch)) if ch == cli.as_str() => format!("{ch} (matches)"),
         Some(Some(ch)) if ch == Channel::Stable.as_str() && cli == Channel::Dev => {
-            format!("{ch} — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev")
+            format!(
+                "{ch} — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
+            )
         }
         Some(Some(ch)) => format!("{ch} (this CLI is {})", cli.as_str()),
     }
@@ -2162,7 +2164,10 @@ fn channel_report(cfg: &Config) {
     );
     if matches!(channel, thegn_core::channel::Channel::Stable) {
         outln!("  note             experimental features need the dev build (`nix run .#dev`)");
-        outln!("                   or THEGN_CHANNEL=dev. GitHub PR/issue viewing stays available.");
+        outln!(
+            "                   or {}. GitHub PR/issue viewing stays available.",
+            crate::channel_state::enable_hint()
+        );
     }
 }
 
@@ -4361,6 +4366,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
         &|path| path.exists(),
         &|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
     ))
+    .chain(crate::channel_state::ignored_env_note())
     .collect();
     InstanceInfo {
         binary,
@@ -14348,7 +14354,7 @@ args = ["--verbose"]
         );
         assert_eq!(
             daemon_channel_line(Channel::Dev, Some(Some("stable"))),
-            "stable — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev"
+            "stable — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
         );
         assert_eq!(
             daemon_channel_line(Channel::Stable, Some(Some("dev"))),

@@ -315,6 +315,65 @@ pub fn layout_path(name: &str) -> Option<&'static Path> {
     })
 }
 
+/// An installation this machine's layout file names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LocalInstance {
+    Stable,
+    Dev,
+}
+
+impl LocalInstance {
+    /// The selector spelling (`thegn --instance <name>`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
+    }
+
+    /// The release channel this instance runs in unless its config says
+    /// otherwise.
+    pub const fn default_channel(self) -> crate::channel::Channel {
+        match self {
+            Self::Stable => crate::channel::Channel::Stable,
+            Self::Dev => crate::channel::Channel::Dev,
+        }
+    }
+
+    /// This instance's own config directory under the account `home`.
+    pub fn config_dir(self, home: &Path) -> Option<PathBuf> {
+        let key = match self {
+            Self::Stable => "stable_config",
+            Self::Dev => "dev_config",
+        };
+        layout_path(key).map(|path| home.join(path))
+    }
+
+    /// The instance that owns `state_home` under the account `home`. The state
+    /// root decides because it holds the database and the daemon; `None` for
+    /// any other root (tests, throwaway instances).
+    pub fn owning_state_home(state_home: &Path, home: &Path) -> Option<Self> {
+        Self::owning_state_home_by(state_home, home, |path| path.to_path_buf())
+    }
+
+    /// [`Self::owning_state_home`] comparing `normalize(state_home)` with
+    /// `normalize(<home>/<instance state>)`, so both sides can be resolved the
+    /// same way (for example through symlinks).
+    pub fn owning_state_home_by(
+        state_home: &Path,
+        home: &Path,
+        normalize: impl Fn(&Path) -> PathBuf,
+    ) -> Option<Self> {
+        let wanted = normalize(state_home);
+        [(Self::Stable, "stable_state"), (Self::Dev, "dev_state")]
+            .into_iter()
+            .find(|(_, key)| {
+                layout_path(key).is_some_and(|path| normalize(&home.join(path)) == wanted)
+            })
+            .map(|(instance, _)| instance)
+    }
+}
+
 /// Evaluate the build identity, including the test-utils veto.
 pub const fn release_stamped(build_stamp: bool, test_utils: bool) -> bool {
     build_stamp && !test_utils
@@ -1157,6 +1216,35 @@ mod tests {
             path: Some(
                 std::env::join_paths([fixture_path("/usr/bin"), fixture_path("/bin")]).unwrap(),
             ),
+        }
+    }
+
+    #[test]
+    fn state_home_names_the_owning_instance() {
+        let home = fixture_path("/home/example");
+        for (instance, name) in [
+            (LocalInstance::Stable, "stable"),
+            (LocalInstance::Dev, "dev"),
+        ] {
+            assert_eq!(instance.as_str(), name);
+            // The state root the selector exports is recognised as its own.
+            let resolved = resolve_instance(name, &installed()).unwrap();
+            let (_, state) = resolved
+                .set
+                .iter()
+                .find(|(key, _)| *key == "XDG_STATE_HOME")
+                .unwrap();
+            assert_eq!(
+                LocalInstance::owning_state_home(Path::new(state), &home),
+                Some(instance)
+            );
+        }
+        for other in ["/tmp/state", "/home/other/.local/state", "/home/example"] {
+            assert_eq!(
+                LocalInstance::owning_state_home(&fixture_path(other), &home),
+                None,
+                "{other}"
+            );
         }
     }
 

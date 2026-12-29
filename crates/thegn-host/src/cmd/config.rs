@@ -597,8 +597,9 @@ fn clamp_notice(key: &str, clamped: &[thegn_core::channel::Feature]) -> Option<S
     };
     clamped.contains(&feature).then(|| {
         format!(
-            "configuration for [{}] was disabled by the stable channel; set THEGN_CHANNEL=dev to enable {}",
+            "configuration for [{}] was disabled by the stable channel; {} to enable {}",
             root,
+            crate::channel_state::enable_hint(),
             feature.id()
         )
     })

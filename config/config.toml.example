@@ -21,9 +21,9 @@
 # and related confinement, egress, plugin, preset, and escalation features are
 # experimental. `thegn doctor` lists each feature's channel status.
 # To enable the experimental subsystems, run the dev build (`nix run .#dev`,
-# installed as `thegn-dev`) or set THEGN_CHANNEL=dev for one run. It prints the
-# resolved channel and which features it allows. There is no config
-# key for the channel — it is a property of the binary/env, not the config file.
+# installed as `thegn-dev`), the dev instance (`just live`), or set the root
+# `channel` key below. `thegn doctor` prints the resolved channel and which
+# features it allows. THEGN_CHANNEL cannot override an installed instance.
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
 # Nothing here is a config key — these are the four things that bite on macOS
@@ -74,6 +74,12 @@ branch_prefix = "tg/"
 # Optional sidebar folder for headlessly created worktrees (`wt new`).
 # An explicit `wt new --folder` takes precedence; omit this to leave them unfiled.
 # default_folder = "Agents"
+
+# Release channel of this instance: "stable" | "dev". Omit it for the default
+# (the stable instance runs stable, the dev instance runs dev). Read only from
+# this file, at startup: profile overlays, --config, --set and .thegn.toml do
+# not change the channel, and a THEGN_CHANNEL that disagrees is ignored.
+# channel = "dev"
 
 # Picker UI: "auto" | "gum" | "fzf" | "select"
 picker = "auto"

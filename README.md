@@ -653,7 +653,7 @@ you run `thegn voice setup` or set `[voice] enabled = true`. Native dictation is
 available in the Nix package and macOS Apple silicon release, but not in the
 Linux/musl tarballs.
 
-Enable them with `THEGN_CHANNEL=dev`, or install the dev build
+Enable them with `channel = "dev"` in `config.toml`, or install the dev build
 (`nix run github:blakeashleyjr/thegn#dev` / `nix profile install
 github:blakeashleyjr/thegn#dev`, which lands as `thegn-dev` alongside a stable
 install). `thegn doctor` prints which channel you are on and what is clamped. On

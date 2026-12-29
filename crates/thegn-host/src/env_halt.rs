@@ -352,7 +352,8 @@ pub(crate) fn remote_features_clamped() -> bool {
 pub(crate) fn unresolved_env_reason(name: &str) -> String {
     if remote_features_clamped() {
         format!(
-            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing{UNRESOLVED_ENV_SUFFIX}"
+            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one {}), or [env.{name}] is missing{UNRESOLVED_ENV_SUFFIX}",
+            crate::channel_state::enable_hint()
         )
     } else {
         format!("env '{name}' is not defined ([env.{name}] missing){UNRESOLVED_ENV_SUFFIX}")

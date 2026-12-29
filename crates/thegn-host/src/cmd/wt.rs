@@ -526,7 +526,7 @@ fn dev_env_daemon_refusal(
 ) -> Result<(), String> {
     if cli_allows && needs_dev && daemon == Some(thegn_core::channel::Channel::Stable.as_str()) {
         return Err(format!(
-            "the running daemon is on the stable channel and drops [env.{env}]; restart it with THEGN_CHANNEL=dev (thegn daemon stop, then rerun)"
+            "the running daemon is on the stable channel and drops [env.{env}]; run it from the dev instance (`thegn --instance dev`) or set channel = \"dev\" in this instance's config.toml, then restart it (thegn daemon stop, then rerun)"
         ));
     }
     Ok(())
@@ -2409,7 +2409,8 @@ mod dev_env_daemon_tests {
             );
             if let Err(msg) = got {
                 assert!(msg.contains("[env.m0]"), "{msg}");
-                assert!(msg.contains("THEGN_CHANNEL=dev"), "{msg}");
+                assert!(msg.contains("--instance dev"), "{msg}");
+                assert!(!msg.contains("THEGN_CHANNEL"), "{msg}");
                 assert!(msg.contains("thegn daemon stop"), "{msg}");
             }
         }

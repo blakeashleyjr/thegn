@@ -2889,6 +2889,13 @@
       "changes": [
         "device-policy-workspaces"
       ]
+    },
+    {
+      "issue": "THE-4039",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "channel-follows-instance"
+      ]
     }
   ]
 }

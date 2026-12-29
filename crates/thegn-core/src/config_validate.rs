@@ -3531,11 +3531,13 @@ mod tests {
         // inactive workspace rows to the main worktree.
         // 131 -> 132 (THE-4027): `[clipboard] copy_pane` selects screen or
         // scrollback text.
-        // 132 -> 133 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
+        // 132 -> 133 (THE-4039): root `channel` (ReleaseChannel) - the
+        // per-instance release channel opt-in.
+        // 133 -> 134 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
         // which Iroh listener serve starts.
         assert_eq!(
             defs.len(),
-            133,
+            134,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3554,6 +3556,7 @@ mod tests {
         };
         // All 16 legacy hand-checked paths.
         has("picker", "Picker");
+        has("channel", "ReleaseChannel");
         has("worktree_mode", "WorktreeMode");
         has("name_scheme", "NameScheme");
         has("sandbox.backend", "SandboxBackend");

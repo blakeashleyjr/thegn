@@ -20,7 +20,7 @@ surface: it reads overviews and notifications, opens workers, writes a few
 automation rules and asks you for approvals. It never edits a repository and
 it never lands work itself.
 
-On the dev channel `[lead]` always applies. On stable
+On the dev channel (see [[release-channels]]) `[lead]` always applies. On stable
 the Lead is a **preview**: `[lead]` is ignored unless `preview = true` is set
 under it, which the in-app setup writes for you. Until then the sidebar shows
 one "Lead — set up" row, on either channel.

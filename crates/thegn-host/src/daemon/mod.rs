@@ -1821,6 +1821,7 @@ async fn run(
             thegn_core::log_trace::Role::Daemon
         };
         thegn_core::log_trace::install(role, &log);
+        crate::channel_state::warn_ignored_env();
     }
     let serve_transport = serve
         .as_ref()

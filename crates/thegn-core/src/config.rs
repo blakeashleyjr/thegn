@@ -5961,6 +5961,9 @@ pub struct Config {
     /// Folder assigned to headlessly created worktrees when `wt new --folder`
     /// is omitted. `None` preserves the unfiled default.
     pub default_folder: Option<String>,
+    /// Release channel of this instance (see [`crate::channel`]). Read only
+    /// from the instance's own `config.toml`.
+    pub channel: Option<crate::channel::ReleaseChannel>,
     pub picker: Picker,
     pub worktree_mode: WorktreeMode,
     pub name_scheme: NameScheme,
@@ -6278,6 +6281,7 @@ impl Default for Config {
             window_margin: 0,
             branch_prefix: "tg/".into(),
             default_folder: None,
+            channel: None,
             picker: Picker::Auto,
             worktree_mode: WorktreeMode::Global,
             name_scheme: NameScheme::Words,
@@ -8902,6 +8906,7 @@ impl Config {
             "base_branch" => self.base_branch.clone(),
             "branch_prefix" => self.branch_prefix.clone(),
             "default_folder" => self.default_folder.clone().unwrap_or_default(),
+            "channel" => self.channel.map(|c| c.to_string()).unwrap_or_default(),
             "picker" => self.picker.to_string(),
             "worktree_mode" => self.worktree_mode.to_string(),
             "name_scheme" => self.name_scheme.to_string(),

@@ -32,6 +32,10 @@ const OMITTED: &[(&str, &str)] = &[
     ),
     ("window_margin", "terminal geometry is host-specific"),
     ("default_folder", "worktree filing policy is not exposed"),
+    (
+        "channel",
+        "the release channel is a per-instance opt-in, not exposed",
+    ),
     ("profile", "profile selection is host-specific"),
     ("keymap_preset", "keymap presets are host-specific"),
     ("accounts", "coding-agent accounts are not exposed"),

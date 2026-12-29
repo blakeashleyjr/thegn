@@ -7,16 +7,24 @@
 //! once at startup and read lock-free everywhere (masthead, palette, panel,
 //! CLI guards).
 //!
-//! Resolution order (highest first):
-//! 1. `THEGN_CHANNEL` env (`stable` / `dev` / `experimental`) — lets a stable
-//!    binary be opened in dev mode for testing and vice-versa;
-//! 2. the compiled-in default: the `dev` Cargo feature ⇒ [`Channel::Dev`],
-//!    otherwise [`Channel::Stable`].
+//! An installed instance (the stable or dev roots of `instance-layout.txt`)
+//! runs in its own channel: the `channel` key of its `config.toml`, else
+//! stable → stable and dev → dev. A `THEGN_CHANNEL` that disagrees is ignored
+//! with a warning, so a variable leaked from a dev pane cannot turn on dev
+//! features on stable data (THE-4039). Any other state root (tests, throwaway
+//! instances) and a `dev`-feature build on the stable roots still honour
+//! `THEGN_CHANNEL`, then the key, then the compiled default. The rule itself is
+//! [`ChannelInputs::resolve`].
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use thegn_core::channel::{Channel, Feature};
-use thegn_core::config::EnvSource;
+use thegn_core::channel::{Channel, ChannelInputs, ChannelResolution, Feature, configured_channel};
+use thegn_core::config::{Config, EnvSource};
+use thegn_core::instance::LocalInstance;
+
+/// Largest `config.toml` the startup channel read accepts.
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 // 0 = Stable (also the safe pre-install default), 1 = Dev.
 static CHANNEL: AtomicU8 = AtomicU8::new(0);
@@ -24,6 +32,8 @@ static CHANNEL: AtomicU8 = AtomicU8::new(0);
 // lifetime of this process because later config refreshes must not erase the
 // explanation for the config generation already in use.
 static CLAMPED: AtomicU32 = AtomicU32::new(0);
+// How the installed channel was chosen; `None` until startup resolves it.
+static RESOLUTION: Mutex<Option<ChannelResolution>> = Mutex::new(None);
 
 // `u32` since WS00-P1-01: the sixteen features no longer fit a `u8`.
 const fn feature_bit(feature: Feature) -> u32 {
@@ -122,20 +132,111 @@ pub const fn default_channel() -> Channel {
     default_channel_for(cfg!(feature = "dev"))
 }
 
-/// Resolve the channel from an environment source, falling back to
-/// [`default_channel`]. Pure over `env` so it is unit-testable.
-pub fn resolve(env: &dyn EnvSource) -> Channel {
-    env.get("THEGN_CHANNEL")
-        .and_then(|v| Channel::parse(&v))
-        .unwrap_or_else(default_channel)
+/// Resolve the channel for `instance` from its `config.toml` body and an
+/// environment source. Pure so it is unit-testable.
+pub fn resolve(
+    instance: Option<LocalInstance>,
+    config_body: Option<&str>,
+    env: &dyn EnvSource,
+) -> ChannelResolution {
+    ChannelInputs {
+        instance,
+        config: config_body.and_then(configured_channel),
+        env: env.get("THEGN_CHANNEL").and_then(|v| Channel::parse(&v)),
+        compiled: default_channel(),
+    }
+    .resolve()
+}
+
+/// The installed instance whose state root this process uses. Compares against
+/// the state home from before any profile reroot, so every profile of an
+/// instance counts as that instance.
+fn identify_instance(
+    state_home: &std::path::Path,
+    home: &std::path::Path,
+) -> Option<LocalInstance> {
+    let real =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    LocalInstance::owning_state_home(state_home, home)
+        .or_else(|| LocalInstance::owning_state_home_by(state_home, home, real))
+}
+
+/// The installed instance whose state root this process uses, with the
+/// `config.toml` that instance owns. The opt-in is read from that file, never
+/// from the ambient config directory, so another instance's config cannot
+/// change this instance's channel.
+fn current_instance() -> Option<(LocalInstance, std::path::PathBuf)> {
+    let home = crate::platform::account_home().filter(|home| home.is_absolute())?;
+    let instance = identify_instance(&thegn_core::profile::default_state_home(), &home)?;
+    let config = instance.config_dir(&home)?.join("config.toml");
+    Some((instance, config))
 }
 
 /// Resolve from the real process environment and install the result. Returns
-/// the resolved channel. Call once at startup, before config clamping.
+/// the resolved channel. Call once at startup, before config clamping; it
+/// usually runs before the log subscriber exists, so follow it with
+/// [`warn_ignored_env`] once logging is installed.
 pub fn resolve_and_install() -> Channel {
-    let ch = resolve(&thegn_core::config::ProcessEnv);
-    install(ch);
-    ch
+    let (instance, config_path) = match current_instance() {
+        Some((instance, path)) => (Some(instance), path),
+        None => (None, Config::path()),
+    };
+    let body = thegn_core::fsperm::read_regular_text_bounded(&config_path, MAX_CONFIG_BYTES);
+    let resolution = resolve(
+        instance,
+        body.ok().as_deref(),
+        &thegn_core::config::ProcessEnv,
+    );
+    *RESOLUTION.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolution);
+    install(resolution.channel);
+    resolution.channel
+}
+
+fn resolution() -> Option<ChannelResolution> {
+    *RESOLUTION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Why `THEGN_CHANNEL` had no effect, when it was ignored.
+fn ignored_env_message(resolution: &ChannelResolution) -> Option<String> {
+    let env = resolution.ignored_env?;
+    let instance = resolution.pinned_by?.as_str();
+    Some(format!(
+        "ignoring THEGN_CHANNEL={env}: the {instance} instance runs in the {} channel; to change it, {}",
+        resolution.channel, CONFIG_HINT
+    ))
+}
+
+fn warn_if_ignored(resolution: &ChannelResolution) {
+    if let Some(message) = ignored_env_message(resolution) {
+        tracing::warn!(target: "thegn::startup", "{message}");
+    }
+}
+
+/// Log that `THEGN_CHANNEL` was ignored, if it was.
+pub fn warn_ignored_env() {
+    if let Some(resolution) = resolution() {
+        warn_if_ignored(&resolution);
+    }
+}
+
+/// `doctor`'s note for an ignored `THEGN_CHANNEL`.
+pub fn ignored_env_note() -> Option<String> {
+    ignored_env_message(&resolution()?)
+}
+
+const CONFIG_HINT: &str = "set the root key `channel` in this instance's config.toml";
+
+/// How to turn the dev channel on for this process: the environment variable,
+/// or the config key where the instance ignores that variable.
+pub fn enable_hint() -> &'static str {
+    enable_hint_for(resolution().and_then(|r| r.pinned_by))
+}
+
+const fn enable_hint_for(pinned_by: Option<LocalInstance>) -> &'static str {
+    match pinned_by {
+        Some(_) => "set channel = \"dev\" in this instance's config.toml",
+        None => "set THEGN_CHANNEL=dev",
+    }
 }
 
 /// Install the resolved channel into the process-global holder.
@@ -149,6 +250,7 @@ pub fn install(channel: Channel) {
 /// startup waterfall. Keeps the compositor's startup path (run.rs) to one call.
 pub fn apply_startup_channel(cfg: &mut thegn_core::config::Config) -> Option<String> {
     let channel = resolve_and_install();
+    warn_ignored_env();
     let clamped = clamp_and_record(cfg, channel);
     if clamped.is_empty() {
         return None;
@@ -158,14 +260,15 @@ pub fn apply_startup_channel(cfg: &mut thegn_core::config::Config) -> Option<Str
         .map(|f| f.id())
         .collect::<Vec<_>>()
         .join(", ");
+    let hint = enable_hint();
     tracing::warn!(
         target: "thegn::startup",
         channel = channel.as_str(),
         clamped = %feats,
-        "release channel disabled configured experimental features ({feats}); set THEGN_CHANNEL=dev to enable"
+        "release channel disabled configured experimental features ({feats}); {hint} to enable"
     );
     Some(format!(
-        "stable channel: disabled {feats} (set THEGN_CHANNEL=dev to enable)"
+        "stable channel: disabled {feats} ({hint} to enable)"
     ))
 }
 
@@ -196,17 +299,143 @@ mod tests {
         }
     }
 
+    fn channel_for(instance: Option<LocalInstance>, env: Option<&'static str>) -> Channel {
+        resolve(instance, None, &Env(env)).channel
+    }
+
     #[test]
-    fn env_overrides_default() {
-        assert_eq!(resolve(&Env(Some("dev"))), Channel::Dev);
-        assert_eq!(resolve(&Env(Some("stable"))), Channel::Stable);
-        assert_eq!(resolve(&Env(Some("experimental"))), Channel::Dev);
+    fn env_overrides_default_outside_an_installed_instance() {
+        assert_eq!(channel_for(None, Some("dev")), Channel::Dev);
+        assert_eq!(channel_for(None, Some("stable")), Channel::Stable);
+        assert_eq!(channel_for(None, Some("experimental")), Channel::Dev);
+    }
+
+    /// Run `f` and return the WARN lines it logged.
+    fn captured_warnings(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = capture.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// THE-4039: a `THEGN_CHANNEL=dev` leaked into a stable process must not
+    /// turn on dev features over stable data.
+    #[test]
+    fn dev_env_on_the_stable_instance_resolves_to_stable_and_warns() {
+        let stable = Some(LocalInstance::Stable);
+        let resolution = resolve(stable, None, &Env(Some("dev")));
+        assert_eq!(resolution.channel, Channel::Stable);
+        let log = captured_warnings(|| warn_if_ignored(&resolution));
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("ignoring THEGN_CHANNEL=dev"), "{log}");
+        assert!(
+            log.contains("the stable instance runs in the stable channel"),
+            "{log}"
+        );
+
+        // Agreement, and the instance's own opt-in, are silent.
+        for (body, env, channel) in [
+            (None, Some("stable"), Channel::Stable),
+            (None, None, Channel::Stable),
+            (Some("channel = \"dev\""), None, Channel::Dev),
+            (Some("channel = \"dev\""), Some("dev"), Channel::Dev),
+        ] {
+            let resolution = resolve(stable, body, &Env(env));
+            assert_eq!(resolution.channel, channel, "{body:?} {env:?}");
+            assert_eq!(captured_warnings(|| warn_if_ignored(&resolution)), "");
+        }
+
+        // A variable that matches the instance default but not its configured
+        // channel still disagrees with the effective channel, in both directions.
+        for (instance, body, env) in [
+            (LocalInstance::Dev, "channel = \"stable\"", "dev"),
+            (LocalInstance::Stable, "channel = \"dev\"", "stable"),
+        ] {
+            let resolution = resolve(Some(instance), Some(body), &Env(Some(env)));
+            let log = captured_warnings(|| warn_if_ignored(&resolution));
+            assert!(
+                log.contains(&format!("ignoring THEGN_CHANNEL={env}")),
+                "{log}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_is_identified_through_symlinked_state_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let alias = dir.path().join("alias");
+        for key in ["stable_state", "dev_state"] {
+            let path = home.join(thegn_core::instance::layout_path(key).unwrap());
+            std::fs::create_dir_all(&path).unwrap();
+        }
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let real = |key| home.join(thegn_core::instance::layout_path(key).unwrap());
+        let via_alias = |key| alias.join(thegn_core::instance::layout_path(key).unwrap());
+        for (key, instance) in [
+            ("stable_state", LocalInstance::Stable),
+            ("dev_state", LocalInstance::Dev),
+        ] {
+            // Resolved state root with the account home reached by an alias,
+            // and the reverse.
+            assert_eq!(identify_instance(&real(key), &alias), Some(instance));
+            assert_eq!(identify_instance(&via_alias(key), &home), Some(instance));
+        }
+        let independent = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&independent).unwrap();
+        assert_eq!(identify_instance(&independent, &home), None);
+    }
+
+    #[test]
+    fn each_instance_reads_only_its_own_config() {
+        let home = std::path::Path::new("/home/example");
+        let stable = LocalInstance::Stable.config_dir(home).unwrap();
+        let dev = LocalInstance::Dev.config_dir(home).unwrap();
+        assert_ne!(stable, dev);
+        assert!(stable.starts_with(home) && dev.starts_with(home));
+    }
+
+    #[test]
+    fn stable_env_on_the_dev_instance_is_ignored() {
+        let resolution = resolve(Some(LocalInstance::Dev), None, &Env(Some("stable")));
+        assert_eq!(resolution.channel, Channel::Dev);
+        let message = ignored_env_message(&resolution).unwrap();
+        assert!(message.contains("the dev instance"), "{message}");
+    }
+
+    #[test]
+    fn enable_hint_never_names_a_variable_the_instance_ignores() {
+        assert_eq!(enable_hint_for(None), "set THEGN_CHANNEL=dev");
+        for instance in [LocalInstance::Stable, LocalInstance::Dev] {
+            let hint = enable_hint_for(Some(instance));
+            assert!(!hint.contains("THEGN_CHANNEL"), "{hint}");
+            assert!(hint.contains("channel = \"dev\""), "{hint}");
+        }
     }
 
     #[test]
     fn stable_env_keeps_replay_enabled_by_default() {
-        let channel = resolve(&Env(Some("stable")));
-        let mut cfg = thegn_core::config::Config::default();
+        let channel = channel_for(None, Some("stable"));
+        let mut cfg = Config::default();
 
         assert!(cfg.clamp_to_channel(channel).is_empty());
         assert!(cfg.replay.enabled);
@@ -228,8 +457,8 @@ mod tests {
 
     #[test]
     fn unset_or_bad_env_falls_back_to_default() {
-        assert_eq!(resolve(&Env(None)), default_channel());
-        assert_eq!(resolve(&Env(Some("garbage"))), default_channel());
+        assert_eq!(channel_for(None, None), default_channel());
+        assert_eq!(channel_for(None, Some("garbage")), default_channel());
     }
 
     #[test]

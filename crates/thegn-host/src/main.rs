@@ -2575,9 +2575,15 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
             // Host install.
             let _clamped = crate::channel_state::clamp_and_record(&mut cfg, channel);
             match cmd::open::run(&cfg, &repo, no_launch, preset.as_deref()) {
-                Ok(cmd::open::OpenOutcome::Delivered) => Ok(()),
+                Ok(cmd::open::OpenOutcome::Delivered) => {
+                    print_ignored_env_notice(&Command::Setup);
+                    Ok(())
+                }
                 Ok(cmd::open::OpenOutcome::LaunchTui) => Err(None), // fall through
-                Err(e) => Err(Some(e)),
+                Err(e) => {
+                    print_ignored_env_notice(&Command::Setup);
+                    Err(Some(e))
+                }
             }
         } else {
             run_subcommand(&cli, command).map_err(Some)
@@ -3164,7 +3170,8 @@ fn stable_refusal_message(verb: &str, feature_id: &str) -> String {
     };
     format!(
         "`thegn {verb}` is a dev-channel feature ({feature_id}); this is the stable build. \
-         Run the dev build (`nix run .#dev`) or set THEGN_CHANNEL=dev to enable it.{alt}"
+         Run the dev build (`nix run .#dev`) or {} to enable it.{alt}",
+        crate::channel_state::enable_hint()
     )
 }
 
@@ -3184,6 +3191,29 @@ fn verb_manages_own_logging(command: &Command) -> bool {
             | Command::SpriteExec { .. }
             | Command::VercelExec { .. }
     )
+}
+
+/// Whether `command` may print a notice on stderr: not the stdio protocol
+/// bridges, and not the daemon/serve run paths that log it themselves.
+fn command_prints_startup_notice(command: &Command) -> bool {
+    !verb_manages_own_logging(command)
+        || matches!(
+            command,
+            Command::Daemon {
+                action: Some(_),
+                ..
+            }
+        )
+}
+
+/// Tell the user on stderr (never stdout, which may carry structured output)
+/// that `THEGN_CHANNEL` was ignored by the resolved instance.
+fn print_ignored_env_notice(command: &Command) {
+    if command_prints_startup_notice(command)
+        && let Some(note) = crate::channel_state::ignored_env_note()
+    {
+        eprintln!("thegn: warning: {note}");
+    }
 }
 
 async fn run_bridge_revtunnel<S>(
@@ -3208,6 +3238,8 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     // consistent view. Experimental verbs are refused in the stable build with
     // a clear pointer to the dev channel rather than silently no-op'ing.
     let channel = crate::channel_state::resolve_and_install();
+    // Before the refusal and the read-only early returns, so no path misses it.
+    print_ignored_env_notice(&command);
     if let Some(message) = command_channel_refusal(&command, channel) {
         return Err(crate::public_refusal(message));
     }
@@ -4050,6 +4082,29 @@ mod cli_profile_env_tests {
         );
         assert_eq!(cli_profile_value(None, env).as_deref(), Some("work"));
         assert_eq!(cli_profile_value(Some(" "), || None), None);
+    }
+}
+
+#[cfg(test)]
+mod startup_notice_tests {
+    use super::{Cli, command_prints_startup_notice};
+    use clap::Parser;
+
+    /// The ignored-`THEGN_CHANNEL` notice reaches ordinary and read-only verbs
+    /// and daemon management, and stays off the stdio protocol and the daemon
+    /// run path (which logs it itself).
+    #[test]
+    fn notice_covers_cli_verbs_and_spares_protocol_streams() {
+        for (args, expected) in [
+            (vec!["thegn", "info"], true),
+            (vec!["thegn", "daemon", "stop"], true),
+            (vec!["thegn", "daemon"], false),
+            (vec!["thegn", "bridge"], false),
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).unwrap();
+            let command = cli.command.as_ref().unwrap();
+            assert_eq!(command_prints_startup_notice(command), expected, "{args:?}");
+        }
     }
 }
 
