@@ -369,7 +369,7 @@ mod tests {
         let escaped = r"title\\with\usep";
         let decoded = unescape_field(escaped).unwrap();
         assert!(matches!(&decoded, Cow::Owned(_)));
-        let expected = format!("title\\with{SEP}ep");
+        let expected = format!("title\\with{SEP}sep");
         assert_eq!(decoded.as_ref(), expected.as_str());
     }
 
