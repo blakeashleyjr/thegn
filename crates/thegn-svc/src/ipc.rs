@@ -122,7 +122,7 @@ fn create_owner_pipe(
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
     let mut sid = windows_pipe::process_user_sid()
-        .map_err(|error| PipeCreateError::setup("query daemon process token", error))?;
+        .map_err(|error| PipeCreateError::setup("query daemon process token", error).into_io())?;
     let mut sid_string = std::ptr::null_mut();
     // SAFETY: `sid` is a valid SID copied from the daemon's process token;
     // the API allocates `sid_string`, which is released with LocalFree below.
@@ -246,11 +246,11 @@ fn pipe_bind_access_denied(error: &io::Error) -> bool {
 mod windows_pipe {
     use std::io;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         GetLengthSid, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
         TOKEN_USER, TokenUser,
     };
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
@@ -1956,7 +1956,10 @@ async fn send_pipe_connection_after_first_read(
                 server,
                 first_byte: prefix,
             }),
-            IpcConnectInfo { endpoint, peer: identity },
+            IpcConnectInfo {
+                endpoint,
+                peer: identity,
+            },
         )))
         .await
     {
@@ -2196,10 +2199,7 @@ fn open_control_directory_without_read(path: &Path) -> io::Result<std::fs::File>
 /// `fchmod`, so they stay anchored to the pinned inode through relative `*at`
 /// calls or the Linux procfs magic link. Nothing resolves the original path.
 #[cfg(unix)]
-fn set_control_directory_mode(
-    dir: &std::fs::File,
-    permission_independent: bool,
-) -> io::Result<()> {
+fn set_control_directory_mode(dir: &std::fs::File, permission_independent: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
     if !permission_independent {
@@ -2488,7 +2488,8 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("cleanup reaches its locked identity check");
 
-        let mut successor_bind = tokio::spawn(async move { IpcListener::bind_exclusive(&ep).await });
+        let mut successor_bind =
+            tokio::spawn(async move { IpcListener::bind_exclusive(&ep).await });
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut successor_bind)
                 .await
@@ -2621,7 +2622,10 @@ mod tests {
         std::fs::create_dir(&parent).unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
         assert!(
-            std::fs::OpenOptions::new().read(true).open(&parent).is_err(),
+            std::fs::OpenOptions::new()
+                .read(true)
+                .open(&parent)
+                .is_err(),
             "fixture must not be readable by the unprivileged test user"
         );
 
@@ -2667,12 +2671,9 @@ mod tests {
         let runtime = root.path().join("thegn");
         std::fs::create_dir(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let error = repair_runtime_root(
-            &runtime,
-            &runtime,
-            effective_uid().unwrap().wrapping_add(1),
-        )
-        .expect_err("a runtime root owned by another uid must be refused");
+        let error =
+            repair_runtime_root(&runtime, &runtime, effective_uid().unwrap().wrapping_add(1))
+                .expect_err("a runtime root owned by another uid must be refused");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
@@ -2851,7 +2852,10 @@ mod tests {
         assert!(pipe_server_allowed(Ok(sid(1001)), Ok(sid(1001))).is_ok());
         for (server, own) in [
             (Ok(sid(1002)), Ok(sid(1001))),
-            (Err(io::Error::other("cannot query pipe owner")), Ok(sid(1001))),
+            (
+                Err(io::Error::other("cannot query pipe owner")),
+                Ok(sid(1001)),
+            ),
             (Ok(sid(1001)), Err(io::Error::other("no own token"))),
             (Ok(vec![1, 0]), Ok(vec![1, 0])),
         ] {
@@ -2911,11 +2915,13 @@ mod tests {
             classify_pipe_first_read(Some(Ok(2)), 0),
             PipeFirstRead::Drop(_)
         ));
-        assert!(classify_pipe_first_read_for_worker(
-            Some(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_pipe_first_read_for_worker(
+                Some(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
+                0
+            )
+            .is_none()
+        );
     }
 
     #[cfg(windows)]

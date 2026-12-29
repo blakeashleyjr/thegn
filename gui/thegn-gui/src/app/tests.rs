@@ -19,6 +19,16 @@ fn app() -> App {
     a
 }
 
+#[test]
+fn alt_w_opens_the_new_worktree_dialog_from_the_sidebar() {
+    let mut a = app();
+    a.update(key('w', Mods::ALT));
+    assert!(matches!(
+        a.dialog.as_ref().map(|dialog| &dialog.purpose),
+        Some(crate::app::dialog::Purpose::NewWorktree { .. })
+    ));
+}
+
 fn key(c: char, mods: Mods) -> UiEvent {
     UiEvent::Key(KeyInput {
         key: Some(Key::Char(c)),
@@ -536,10 +546,10 @@ fn palette_filters_and_dispatches() {
     a.update(UiEvent::Action(UiAction::OpenPalette));
     let fx = a.update(named(Key::Escape));
     assert!(a.palette.is_none() && nets(&fx).is_empty());
-    // Ctrl+K opens it while keys are not going to an interactive pane.
+    // Ctrl+Space opens it while keys are not going to an interactive pane.
     a.update(UiEvent::Action(UiAction::FocusSidebar));
     a.update(UiEvent::Key(KeyInput {
-        key: Some(Key::Char('k')),
+        key: Some(Key::Char(' ')),
         text: None,
         mods: Mods::CTRL,
     }));
@@ -1034,12 +1044,8 @@ fn leader_then(a: &mut App, c: char) -> Vec<Effect> {
 #[test]
 fn browser_safe_alternates_dispatch_where_no_program_is_typing() {
     let mut a = app();
-    // The sidebar has focus: F1 and the Alt chords are app chords.
-    a.update(UiEvent::Key(KeyInput {
-        key: Some(Key::F(1)),
-        text: None,
-        mods: Mods::NONE,
-    }));
+    // The sidebar has focus: Ctrl+Space and the Alt chords are app chords.
+    a.update(ctrl(' '));
     assert!(a.palette.is_some());
     a.update(named(Key::Escape));
     assert!(a.palette.is_none());
@@ -1203,6 +1209,92 @@ fn ime_composition_swallows_keys_and_the_commit_is_text() {
     });
     a.update(UiEvent::Focused(false));
     assert_eq!(a.preedit(), None);
+}
+
+fn press_touch_control(a: &mut App) {
+    use crate::surfaces::{SurfaceHit, TouchKey};
+    let mut fx = Vec::new();
+    assert!(a.surface_press(
+        Hit::Surface(SurfaceHit::TouchKey(TouchKey::Control)),
+        PointerButton::Left,
+        &mut fx,
+    ));
+    assert!(a.touch_control);
+}
+
+/// A touch device typing into a shell, with the accessory row's Ctrl pressed.
+fn app_with_touch_control() -> App {
+    let mut a = app();
+    a.update(UiEvent::TouchDevice(true));
+    a.update(UiEvent::Action(UiAction::NewSession));
+    assert!(a.touch_accessory_visible());
+    press_touch_control(&mut a);
+    a
+}
+
+fn pty_input(fx: &[Effect]) -> Vec<u8> {
+    nets(fx)
+        .into_iter()
+        .filter_map(|c| match c {
+            NetCmd::Input { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn touch_control_applies_to_the_next_ime_commit_only() {
+    // A soft keyboard may capitalise the first letter by itself.
+    for text in ["c", "C"] {
+        let mut a = app_with_touch_control();
+        let fx = a.update(UiEvent::Ime(text.into()));
+        assert_eq!(pty_input(&fx), [0x03], "{text}");
+        assert!(!a.touch_control);
+        let fx = a.update(UiEvent::Ime(text.into()));
+        assert_eq!(pty_input(&fx), text.as_bytes());
+    }
+}
+
+#[test]
+fn touch_control_applies_to_the_next_key_only() {
+    let mut a = app_with_touch_control();
+    let fx = a.update(key('c', Mods::NONE));
+    assert_eq!(pty_input(&fx), [0x03]);
+    assert!(!a.touch_control);
+    let fx = a.update(key('c', Mods::NONE));
+    assert_eq!(pty_input(&fx), b"c");
+
+    // A dead key types nothing, so the latch waits for the text after it.
+    press_touch_control(&mut a);
+    let keyless = |text: Option<&str>| {
+        UiEvent::Key(KeyInput {
+            key: None,
+            text: text.map(str::to_string),
+            mods: Mods::NONE,
+        })
+    };
+    assert!(pty_input(&a.update(keyless(None))).is_empty());
+    assert!(a.touch_control);
+    assert_eq!(pty_input(&a.update(keyless(Some("d")))), [0x04]);
+    assert!(!a.touch_control);
+}
+
+#[test]
+fn touch_control_leaves_a_multi_character_commit_as_text_and_clears() {
+    let mut a = app_with_touch_control();
+    let fx = a.update(UiEvent::Ime("cd".into()));
+    assert_eq!(pty_input(&fx), b"cd");
+    assert!(!a.touch_control);
+}
+
+#[test]
+fn a_touch_control_latch_that_is_not_shown_does_not_alter_keys() {
+    let mut a = app_with_touch_control();
+    a.update(UiEvent::TouchDevice(false));
+    assert!(!a.touch_accessory_visible());
+    let fx = a.update(key('c', Mods::NONE));
+    assert_eq!(pty_input(&fx), b"c");
 }
 
 #[test]
@@ -1845,13 +1937,9 @@ fn ctrl(c: char) -> UiEvent {
     })
 }
 
-/// F1 is a program's key (help in htop, mc, vim): in an interactive pane it is
-/// sent to the program, never the palette, and the masthead chip must not
-/// advertise it there. Elsewhere F1 is the palette. (The TUI's F1 is help; the
-/// GUI's palette is its help surface, and the leader sequence reaches it from
-/// a pane.)
+/// F1 opens help outside a typing pane; Ctrl+Space opens the palette.
 #[test]
-fn f1_is_the_programs_in_an_interactive_pane_and_the_palette_elsewhere() {
+fn f1_is_help_and_ctrl_space_opens_the_palette() {
     let mut a = app();
     let f1 = || {
         UiEvent::Key(KeyInput {
@@ -1860,12 +1948,22 @@ fn f1_is_the_programs_in_an_interactive_pane_and_the_palette_elsewhere() {
             mods: Mods::NONE,
         })
     };
-    a.update(f1());
+    a.update(ctrl(' '));
     assert!(
         a.palette.is_some(),
-        "no program is typing: F1 opens the palette"
+        "no program is typing: Ctrl+Space opens the palette"
     );
     a.update(UiEvent::Action(UiAction::ClosePalette));
+    a.update(UiEvent::Key(KeyInput {
+        key: Some(Key::F(1)),
+        text: None,
+        mods: Mods::NONE,
+    }));
+    assert!(matches!(
+        a.overlay(),
+        Some(crate::surfaces::Overlay::Help(_))
+    ));
+    a.update(named(Key::Escape));
     a.update(UiEvent::Action(UiAction::NewSession));
     assert!(a.typing());
     let fx = a.update(f1());
@@ -1877,7 +1975,7 @@ fn f1_is_the_programs_in_an_interactive_pane_and_the_palette_elsewhere() {
     );
     let chip = crate::view::masthead::palette_hint(&a);
     assert!(
-        chip != "F1" && !chip.is_empty(),
+        chip != "Ctrl+Space" && !chip.is_empty(),
         "the chip names a chord that works here, not {chip:?}"
     );
 }

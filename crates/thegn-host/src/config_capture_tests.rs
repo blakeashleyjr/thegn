@@ -160,6 +160,15 @@ fn host_capture_resolves_captured_home_binding_before_overlay_lookup() {
     ));
 }
 
+/// The frozen environment only answers for names the capture probed, so the
+/// daemon and compositor see a generic variable only because of that probe.
+#[test]
+fn generic_env_names_survive_the_frozen_environment() {
+    let seed = seed(&[("THEGN__THEME__ACCENT", "cyan")], &[]);
+    let admitted = load_empty(&seed, &Sources::empty()).unwrap();
+    assert_eq!(admitted.config().theme.accent, "cyan");
+}
+
 #[test]
 fn frozen_profile_environment_paths_and_cli_are_not_reread() {
     let cwd = std::env::temp_dir().join("thegn-capture-frozen-cwd");
@@ -515,11 +524,9 @@ fn pre_resolved_legacy_capped_profile_is_bound_through_startup_marker() {
     let cwd = std::env::temp_dir().join("thegn-capture-profile-legacy-marker");
     let keys = crate::platform::config_file_capture::native_path_keys();
     let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
-    let legacy = thegn_core::profile::legacy_cap_name(
-        &long,
-        thegn_core::profile::MAX_NEW_PROFILE_NAME,
-    )
-    .expect("cut follows a dash");
+    let legacy =
+        thegn_core::profile::legacy_cap_name(&long, thegn_core::profile::MAX_NEW_PROFILE_NAME)
+            .expect("cut follows a dash");
     let selected_root = cwd.join("app/profiles").join(&legacy);
     let vars = BTreeMap::from([
         (keys.home.to_owned(), OsString::from(cwd.join("home"))),
@@ -556,11 +563,9 @@ fn pre_resolved_legacy_capped_profile_is_bound_for_full_cli_selector() {
     let cwd = std::env::temp_dir().join("thegn-capture-profile-legacy-cli");
     let keys = crate::platform::config_file_capture::native_path_keys();
     let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
-    let legacy = thegn_core::profile::legacy_cap_name(
-        &long,
-        thegn_core::profile::MAX_NEW_PROFILE_NAME,
-    )
-    .expect("cut follows a dash");
+    let legacy =
+        thegn_core::profile::legacy_cap_name(&long, thegn_core::profile::MAX_NEW_PROFILE_NAME)
+            .expect("cut follows a dash");
     let selected_root = cwd.join("app/profiles").join(&legacy);
     let vars = BTreeMap::from([
         (keys.home.to_owned(), OsString::from(cwd.join("home"))),
@@ -863,4 +868,67 @@ fn empty_and_whitespace_environment_values_are_unset() {
     );
     let admitted = load_empty(&captured, &sources).expect("empty exports are unset");
     assert_eq!(admitted.config().branch_prefix, "file/");
+}
+
+/// A dev-instance seed: state under `~/.thegn-devel`, channel dev.
+fn dev_seed(cwd: &Path) -> ConfigCaptureSeed {
+    let keys = crate::platform::config_file_capture::native_path_keys();
+    let home = cwd.join("home");
+    let vars: BTreeMap<String, OsString> = [
+        (keys.home.to_owned(), home.clone().into_os_string()),
+        (keys.config.to_owned(), cwd.join("config").into_os_string()),
+        (
+            keys.state.to_owned(),
+            home.join(".thegn-devel/state").into_os_string(),
+        ),
+        (
+            "THEGN_DIR".to_owned(),
+            home.join(".thegn-devel/home").into_os_string(),
+        ),
+        ("THEGN_CHANNEL".to_owned(), OsString::from("dev")),
+    ]
+    .into_iter()
+    .collect();
+    ConfigCaptureSeed::capture_with(
+        CapturedCliInputs {
+            config: None,
+            profile: None,
+            profile_paths: None,
+            overrides: &[],
+        },
+        cwd.to_path_buf(),
+        |key| vars.get(key).cloned(),
+        Config::default,
+    )
+    .unwrap()
+}
+
+#[test]
+fn dev_config_naming_stables_worktree_store_is_refused_at_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().canonicalize().unwrap();
+    let seed = dev_seed(&cwd);
+    let shared = b"worktrees_dir = \"~/.shared/worktrees\"\n".to_vec();
+    let stable_path = seed.home.join(".config/thegn").join("config.toml");
+
+    // Dev's own config leaves the store unset: its default is separate.
+    let mut sources = Sources::empty();
+    sources.bodies.insert(stable_path, Ok(Some(shared.clone())));
+    let admitted = load_empty(&seed, &sources).unwrap();
+    assert_eq!(admitted.config().branch_prefix, "tgd/");
+    assert!(
+        Path::new(&admitted.config().worktrees_dir)
+            .ends_with(Path::new(".thegn-devel/home/worktrees"))
+    );
+
+    sources
+        .bodies
+        .insert(seed.base.path.clone(), Ok(Some(shared)));
+    let error = load_empty(&seed, &sources).unwrap_err();
+    assert!(matches!(error, CaptureFailure::WorktreeStore(_)));
+    let message = error.to_string();
+    assert!(
+        message.contains("stable instance's worktree store"),
+        "{message}"
+    );
 }

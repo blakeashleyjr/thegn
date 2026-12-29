@@ -1,0 +1,12 @@
+{
+  "change": "add-windows-ci-distribution",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-140",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "A native Windows release artifact requires repeatable MSVC CI and smoke evidence."
+}

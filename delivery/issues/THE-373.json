@@ -1,0 +1,7 @@
+{
+  "issue": "THE-373",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "fail-closed-interactive-rebase"
+  ]
+}

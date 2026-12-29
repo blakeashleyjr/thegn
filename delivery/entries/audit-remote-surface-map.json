@@ -1,0 +1,12 @@
+{
+  "change": "audit-remote-surface-map",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-98",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Persist a generated remote surface map and record explicit parity decisions."
+}

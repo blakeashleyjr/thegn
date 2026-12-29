@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2244",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "terminal-search-off-loop"
+  ]
+}

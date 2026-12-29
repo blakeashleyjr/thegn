@@ -1,0 +1,7 @@
+{
+  "issue": "THE-112",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "add-skills-registry"
+  ]
+}

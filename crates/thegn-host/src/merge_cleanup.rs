@@ -1057,6 +1057,9 @@ impl Verified {
         if common(&path)? != common_dir {
             return Err(unsafe_reason("worktree belongs to a different repository"));
         }
+        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, &path) {
+            return Err(unsafe_reason(reason));
+        }
         if canonical(Path::new(&text(&path, &["rev-parse", "--show-toplevel"])?))? != path {
             return Err(unsafe_reason(
                 "Git working directory is redirected or not a root",

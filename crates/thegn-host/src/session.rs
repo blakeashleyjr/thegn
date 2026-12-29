@@ -586,15 +586,23 @@ fn adopt_registered_worktrees(
             // resurrect it. Remote rows (a set `location` OR a non-local env
             // placement, including one INHERITED from the repo's ambient
             // default) are kept: their tree isn't on the host.
-            if !crate::hydrate::row_is_remote_effective(
+            let is_remote = crate::hydrate::row_is_remote_effective(
                 db,
                 cfg,
                 &wt.location,
                 wt.env_name.as_deref(),
                 &wt.repo_root,
                 &mut ambient_cache,
-            ) && !std::path::Path::new(&wt.worktree).is_dir()
-            {
+            );
+            if is_remote {
+                // Remote rows are not backed by a local owner marker.
+            } else if let Some(reason) = thegn_core::worktree_owner::refusal(
+                std::path::Path::new(&wt.repo_root),
+                std::path::Path::new(&wt.worktree),
+            ) {
+                tracing::info!(target: "thegn::session", worktree = %wt.worktree, %reason, "not adopting a foreign worktree registry row");
+                continue;
+            } else if !std::path::Path::new(&wt.worktree).is_dir() {
                 continue;
             }
             let known = |ws: &[WorktreeGroup]| ws.iter().any(|g| g.name == wt.tab_name);

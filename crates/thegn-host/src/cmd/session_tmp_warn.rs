@@ -74,7 +74,9 @@ fn resolve_spec(
     }
     let env_name = environment.name.clone();
     let name = thegn_core::sandbox::container_name_for_config_profile(worktree, &cfg.profile);
-    let spec = thegn_core::sandbox::resolve(&environment.sandbox, &loc, &name)?;
+    let spec = thegn_core::sandbox::resolve(&environment.sandbox, &loc, &name)
+        .ok()
+        .flatten()?;
     Some((env_name, spec))
 }
 
@@ -94,10 +96,8 @@ mod tests {
 
     #[test]
     fn warning_env_name_cannot_add_terminal_control_or_diagnostic_lines() {
-        let lines = safe_warning_lines(
-            "hostile\u{1b}[31m\nforged\u{202e}",
-            &["/tmp/secret".into()],
-        );
+        let lines =
+            safe_warning_lines("hostile\u{1b}[31m\nforged\u{202e}", &["/tmp/secret".into()]);
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains('\n'));
         assert!(!lines[0].contains('\u{1b}'));
@@ -114,7 +114,10 @@ mod tests {
             &Config::default(),
             worktree.path().to_str().expect("utf8 worktree path"),
         );
-        assert!(resolved.is_none(), "an unregistered temp dir has no sandbox");
+        assert!(
+            resolved.is_none(),
+            "an unregistered temp dir has no sandbox"
+        );
         assert_eq!(thegn_core::db_open_stats::total_opens() - before, 1);
     }
 }

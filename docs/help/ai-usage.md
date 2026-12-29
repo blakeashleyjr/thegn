@@ -262,8 +262,17 @@ overlay shows cost for up to three routes, and the panel shows route costs at
 full width. The block is absent when either setting is disabled. It is hydrated
 off the event loop from the proxy's audit tables on the same refresh cadence as
 the quota gauge, so it never blocks a frame. The numbers are the same rollup
-`thegn proxy stats` prints and the daemon's `/stats` endpoint serves — one
-calculation, three surfaces.
+`thegn proxy stats` prints and the daemon's `/stats` endpoint serves (host token
+required) — one calculation, three surfaces.
+
+The proxy listens on loopback. A non-loopback `listen` is a validation error
+unless you also set `allow_non_loopback = true`. The daemon's `/metrics`,
+`/resolved` and `/stats` endpoints accept only the host token, never the keys
+routed agents hold.
+
+Upgrade `tgproxy` together with `thegn`. `thegn` refuses to reuse a daemon from
+an older release and reports an incompatible protocol; install the matching
+`tgproxy`, then run `thegn proxy stop` so the next start replaces the old one.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling
@@ -332,6 +341,7 @@ an approval (`approvals.resolve`) is admin-only and is never an MCP tool: it
 stays on the HTTP API and `thegn api call`.
 
 <!-- lead-tool-surface-start -->
+
 | Tool                        | Scope | What it does                                                                                                    |
 | --------------------------- | ----- | --------------------------------------------------------------------------------------------------------------- |
 | `fleet_list`                | read  | Read provider fleet inventory and estimated costs                                                               |
@@ -345,6 +355,7 @@ stays on the HTTP API and `thegn api call`.
 | `pr_status`                 | read  | Cached PR status for a worktree                                                                                 |
 | `leases_list`               | read  | Relay lease state per session                                                                                   |
 | `me`                        | read  | The caller's pairing id, label and scopes                                                                       |
+| `hello`                     | read  | The service's greeting as one call: server label, protocol version, features and the caller's scopes            |
 | `ci_runs`                   | read  | Cached CI run and job metadata for a worktree                                                                   |
 | `ci_logs`                   | read  | Bounded, redacted cached CI job logs                                                                            |
 | `calendar_events`           | read  | Merged calendar events over a date window                                                                       |
@@ -387,6 +398,7 @@ stays on the HTTP API and `thegn api call`.
 | `workers_interrupt`         | write | Interrupt a running cloud worker's current turn                                                                 |
 | `workers_collect`           | git   | Collect a finished cloud worker's result (artifacts are untrusted data)                                         |
 | `workers_cancel`            | write | Cancel a cloud worker (idempotent)                                                                              |
+
 <!-- lead-tool-surface-end -->
 
 `sessions_search` appears only when `[mcp] terminal_search = true`.

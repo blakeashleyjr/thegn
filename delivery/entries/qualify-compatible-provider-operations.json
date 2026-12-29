@@ -1,0 +1,12 @@
+{
+  "change": "qualify-compatible-provider-operations",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2292",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Track versioned compatible-provider qualification, approved discovery, embeddings, OpenRouter constraints and per-lane context routing."
+}

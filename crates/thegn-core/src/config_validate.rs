@@ -2801,7 +2801,11 @@ mod tests {
                 UnknownKeys::RejectSecurityRelevant,
             )
         });
-        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_index"),
+            1,
+            "{events:?}"
+        );
         assert_eq!(
             count_events(&events, "split_unknown_key_probe"),
             messages.len(),
@@ -2852,13 +2856,21 @@ mod tests {
             .count();
         assert_eq!(errors, KEYS / 2 + 1, "{diagnostics:#?}");
         assert_eq!(warnings, KEYS / 2, "{diagnostics:#?}");
-        assert_eq!(count_events(&events, "load_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "load_unknown_key_index"),
+            1,
+            "{events:?}"
+        );
         assert_eq!(
             count_events(&events, "load_unknown_key_probe"),
             KEYS + 1,
             "{events:?}"
         );
-        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_index"),
+            1,
+            "{events:?}"
+        );
         assert_eq!(
             count_events(&events, "split_unknown_key_probe"),
             KEYS + 1,
@@ -3519,11 +3531,13 @@ mod tests {
         // inactive workspace rows to the main worktree.
         // 131 -> 132 (THE-4027): `[clipboard] copy_pane` selects screen or
         // scrollback text.
-        // 132 -> 133 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
+        // 132 -> 133 (THE-4039): root `channel` (ReleaseChannel) - the
+        // per-instance release channel opt-in.
+        // 133 -> 134 (THE-4108): `[serve.iroh] listen` (ServeIrohListen) -
         // which Iroh listener serve starts.
         assert_eq!(
             defs.len(),
-            133,
+            134,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -3542,6 +3556,7 @@ mod tests {
         };
         // All 16 legacy hand-checked paths.
         has("picker", "Picker");
+        has("channel", "ReleaseChannel");
         has("worktree_mode", "WorktreeMode");
         has("name_scheme", "NameScheme");
         has("sandbox.backend", "SandboxBackend");
@@ -3737,14 +3752,12 @@ pre_create = [
     #[test]
     fn k8s_pod_names_are_strict_checked() {
         for pod in ["tg", "dev-blake", "pod/tg", "pods/tg"] {
-            let body =
-                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let body = format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
             let errors = validate_str(&body);
             assert!(errors.is_empty(), "{pod}: {errors:?}");
         }
         for pod in ["pod/--all", "pods/--all", "--all", "Bad_Name", "a/b"] {
-            let body =
-                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let body = format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
             let errors = validate_str(&body);
             assert!(
                 errors.iter().any(|e| e.contains("env.k.k8s.pod")),
@@ -5464,7 +5477,9 @@ prompt = "do {stage}"
         let diagnostics = validate_diagnostics(body);
         let orphan_warnings = diagnostics
             .iter()
-            .filter(|d| d.severity == ValidationSeverity::Warning && d.message.contains("\"orphan\""))
+            .filter(|d| {
+                d.severity == ValidationSeverity::Warning && d.message.contains("\"orphan\"")
+            })
             .count();
         assert_eq!(orphan_warnings, 1, "{diagnostics:#?}");
         assert!(

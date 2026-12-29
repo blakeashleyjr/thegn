@@ -5,11 +5,13 @@
 ### Requirement: The Lead is set up from inside the app
 
 When the Lead jump key is pressed or its sidebar row is clicked and `[lead]` is absent, or the Lead
-is not logged in, or the daemon's Lead listener is not up, thegn SHALL open a guided setup instead
+is not logged in (its private home has `.credentials.json` or, on macOS, its Claude Code Keychain
+item), or the daemon's Lead listener is not up, thegn SHALL open a guided setup instead
 of opening the Lead. The
 setup SHALL check bubblewrap, preview the `[lead]` and `[daemon] enabled` lines before writing them with
 the config writer, confirm before restarting the daemon, run the agent and MCP logins by running
 `thegn lead login` in a thegn pane, and offer a reset that removes `[lead]`. Only claude SHALL be offered as the Lead's agent.
+
 #### Scenario: Unconfigured jump
 
 - **WHEN** the jump key is pressed with no `[lead]`
@@ -64,6 +66,12 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **AND** the Lead's private home has no `.claude.json`
 - **THEN** both files are copied into the private home
 - **AND** an existing `.claude.json` in the private home is preserved
+
+#### Scenario: Login installs a macOS Keychain credential
+
+- **WHEN** Claude Code writes its login credential to the Keychain for the temporary login config dir
+- **THEN** login copies the credential into the Lead's private harness home
+- **AND** setup and doctor recognise a Keychain credential for that harness home when the file is absent
 
 #### Scenario: MCP login ignores the operator's working directory
 

@@ -338,7 +338,10 @@ mod tests {
 
         assert_eq!(supplied, vec!["sandbox.enabled:override"]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0], "sandbox.enabled: invalid override value (ignored)");
+        assert_eq!(
+            warnings[0],
+            "sandbox.enabled: invalid override value (ignored)"
+        );
         assert!(!warnings[0].contains(token), "{}", warnings[0]);
     }
 

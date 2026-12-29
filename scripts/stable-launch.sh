@@ -4,8 +4,8 @@ set -eu
 
 dev_state="${HOME:-}/.thegn-devel/state"
 dev_config="${HOME:-}/.config/thegn-dev"
-if [ "${THEGN_INSTANCE_SELECTED:-}" != 1 ] && [ "${THEGN_CHANNEL:-}" = dev ] \
-  && { [ "${XDG_STATE_HOME:-}" = "$dev_state" ] || [ "${THEGN_CONFIG_DIR:-}" = "$dev_config" ]; }; then
+if [ "${THEGN_INSTANCE_SELECTED:-}" != 1 ] && [ "${THEGN_CHANNEL:-}" = dev ] &&
+  { [ "${XDG_STATE_HOME:-}" = "$dev_state" ] || [ "${THEGN_CONFIG_DIR:-}" = "$dev_config" ]; }; then
   unset THEGN_CHANNEL THEGN_DIR THEGN_NO_MIGRATE THEGN_PROFILE THEGN_DEFAULT_STATE_HOME
   unset THEGN_BIN THEGN_DEVEL_BIN THEGN_INSTANCE_SELECTED
   unset THEGN_CONTROL_SOCKET THEGN_CONTROL_ADDR THEGN_CONTROL_TOKEN THEGN_SESSION_ID

@@ -182,7 +182,12 @@ impl BindingsState {
             .put(&self.busy)
             .put(&self.confirm.as_ref().map(ConnectionActionReq::summary))
             .put(&self.confirm.as_ref().map(|req| &req.owner))
-            .put(&self.confirm.as_ref().map(|req| format!("{:?}", req.owner_kind)));
+            .put(
+                &self
+                    .confirm
+                    .as_ref()
+                    .map(|req| format!("{:?}", req.owner_kind)),
+            );
         if let Some(data) = &self.data {
             h.put(&data.worktree);
             if let Some(check) = &data.verification {

@@ -751,6 +751,12 @@ pub fn build_panel(
             left.push(sp(1));
         }
         left.push(label);
+        // A remote TUI marks the System sections that still show this
+        // machine's data rather than the service host's.
+        if section.seat_labelled(model.view_remote) {
+            left.push(sp(1));
+            left.push(seg(Tok::Slot(S::Ghost), "seat"));
+        }
         let right = if section == crate::panel::Section::Help {
             // A Split row lets its right side win, so an unbounded query
             // pushed the section label off the row and `cut` dropped the
@@ -918,7 +924,11 @@ pub(crate) fn uses_git_full(ui: &PanelUi) -> bool {
 /// `cols`, the open section accented. Returns the rows plus the rail-relative
 /// hit spans (`build_full` absolutizes the row indices).
 /// Only sections belonging to the active tab are shown.
-fn rail_rows_and_spans(ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpan>) {
+fn rail_rows_and_spans(
+    view_remote: bool,
+    ui: &PanelUi,
+    cols: usize,
+) -> (Vec<PanelRow>, Vec<RailSpan>) {
     let mut rows: Vec<PanelRow> = Vec::new();
     let mut spans: Vec<RailSpan> = Vec::new();
     let mut cur: Vec<Seg> = vec![sp(1)];
@@ -932,7 +942,11 @@ fn rail_rows_and_spans(ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpa
     for (i, section) in visible.iter().copied().enumerate() {
         let on = section == ui.open;
         let num = crate::panel::section_digit(i).map(|digit| digit.to_string());
-        let label = section.label();
+        let label = if section.seat_labelled(view_remote) {
+            format!("{} seat", section.label())
+        } else {
+            section.label().to_owned()
+        };
         let entry_w =
             num.as_ref().map_or(0, |number| number.chars().count() + 1) + label.chars().count();
         let sep_w = if x > 1 { 3 } else { 0 };
@@ -1006,7 +1020,7 @@ fn build_full(
     let rows_for_body = rows.saturating_sub(1);
 
     let header = header_with_flow_chips(model, ui, focused, cols);
-    let (rail, mut spans) = rail_rows_and_spans(ui, cols);
+    let (rail, mut spans) = rail_rows_and_spans(model.view_remote, ui, cols);
     let plan = budget::allocate_full(rows_for_body, header.len(), rail.len());
 
     let mut out: Vec<PanelRow> = Vec::new();
@@ -2278,6 +2292,69 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_tui_labels_seat_sections_in_the_system_accordion() {
+        let header = |model: &FrameModel, width, open, section: Section| {
+            let mut ui = chip_ui(width, open);
+            ui.tab = PanelTab::System;
+            build_panel(model, &ui, 60, 60, true)
+                .rows
+                .iter()
+                .find(|row| {
+                    matches!(row.hit, Some(super::super::PanelHit::OpenSection(s)) if s == section)
+                })
+                .map(|row| text_of(&row.line))
+                .unwrap_or_else(|| panic!("{section:?} row is drawn"))
+        };
+        let mut model = model_with(PanelData::default());
+        assert!(
+            !header(
+                &model,
+                crate::layout::PanelWidth::Normal,
+                Section::Share,
+                Section::Share
+            )
+            .contains("seat")
+        );
+        model.view_remote = true;
+        for width in [
+            crate::layout::PanelWidth::Normal,
+            crate::layout::PanelWidth::Half,
+        ] {
+            assert!(header(&model, width, Section::Share, Section::Share).contains("share seat"));
+            assert!(
+                header(&model, width, Section::Forward, Section::Forward).contains("forward seat")
+            );
+        }
+        // The Sandbox section draws the service host's containers topic.
+        assert!(
+            !header(
+                &model,
+                crate::layout::PanelWidth::Normal,
+                Section::Sandbox,
+                Section::Sandbox
+            )
+            .contains("seat")
+        );
+
+        let mut full = chip_ui(crate::layout::PanelWidth::Full, Section::Share);
+        full.tab = PanelTab::System;
+        let frame = build_panel(&model, &full, 100, 50, true);
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|row| text_of(&row.line).contains("share seat"))
+        );
+        let span = frame
+            .rail
+            .iter()
+            .find(|span| span.section == Section::Share)
+            .unwrap();
+        assert!(span.row < frame.rows.len());
+        assert!(span.cols.start < span.cols.end);
+    }
+
+    #[test]
     fn tab_bar_labels_compact_before_tabs_disappear() {
         use crate::layout::PanelWidth::Normal;
         let model = model_with(PanelData::default());
@@ -2696,7 +2773,10 @@ mod tests {
                 panic!("Help header should be a split row");
             };
             let label = l.iter().map(|seg| seg.text.as_str()).collect::<String>();
-            assert!(label.to_lowercase().contains("help"), "cols={cols}: {label:?}");
+            assert!(
+                label.to_lowercase().contains("help"),
+                "cols={cols}: {label:?}"
+            );
             let right = r.iter().map(|seg| seg.text.as_str()).collect::<String>();
             if !r.is_empty() {
                 assert!(

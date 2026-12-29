@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3246",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "add-runtime-session-split"
+  ]
+}

@@ -27,6 +27,7 @@ use thegn_core::proxy::cost::{ProviderUsage, Usage};
 use tokio::time::{Instant, timeout, timeout_at};
 
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const ERROR_FRAME_GRACE: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 mod test_probe {
@@ -317,7 +318,10 @@ pub fn parse_openai_usage(usage: &serde_json::Value) -> Usage {
 pub(crate) fn chunk_has_output(chunk: &OpenAiChunk) -> bool {
     #[cfg(test)]
     test_probe::record_output_check();
-    chunk.content.as_deref().is_some_and(|s| !s.trim().is_empty())
+    chunk
+        .content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
         || !chunk.tool_calls.is_empty()
         || chunk.finish_reason.as_deref() == Some("tool_calls")
 }
@@ -325,7 +329,9 @@ pub(crate) fn chunk_has_output(chunk: &OpenAiChunk) -> bool {
 /// Whether an SSE `data:` line carries usable output (text, a tool call, or a
 /// tool-call finish). Port of `sseChunkHasOutput`.
 pub fn sse_chunk_has_output(line: &[u8]) -> bool {
-    parse_sse_data_line(line).as_ref().is_some_and(chunk_has_output)
+    parse_sse_data_line(line)
+        .as_ref()
+        .is_some_and(chunk_has_output)
 }
 
 /// Maps upstream SSE lines to client bytes while accumulating usage. Each surface
@@ -333,6 +339,9 @@ pub fn sse_chunk_has_output(line: &[u8]) -> bool {
 pub trait StreamSink: Send + 'static {
     /// Keep-alive frame emitted during upstream silence.
     fn heartbeat_frame(&self) -> Vec<u8>;
+    /// Frame telling the client the stream was cut short; sent at most once,
+    /// never after finish frames.
+    fn error_frame(&self, end: StreamEnd) -> Vec<u8>;
     /// Process one complete SSE line (including its trailing `\n`), returning the
     /// bytes to send to the client (may be empty).
     fn process(&mut self, line: &[u8]) -> Vec<u8>;
@@ -377,10 +386,7 @@ pub type ByteStream = std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Resu
 
 /// Processes one complete line and clears the buffer while retaining its
 /// capacity for the next line in the stream.
-fn process_line_and_clear<S: StreamSink>(
-    sink: &mut S,
-    line_buf: &mut Vec<u8>,
-) -> (Vec<u8>, bool) {
+fn process_line_and_clear<S: StreamSink>(sink: &mut S, line_buf: &mut Vec<u8>) -> (Vec<u8>, bool) {
     let result = sink.process_line(line_buf);
     line_buf.clear();
     result
@@ -436,8 +442,7 @@ pub async fn peek<S: StreamSink>(
                         if line_buf.last() != Some(&b'\n') {
                             break;
                         }
-                        let (out, has_output) =
-                            process_line_and_clear(&mut sink, &mut line_buf);
+                        let (out, has_output) = process_line_and_clear(&mut sink, &mut line_buf);
                         if has_output {
                             committed = true;
                         }
@@ -451,8 +456,7 @@ pub async fn peek<S: StreamSink>(
                 None => {
                     // EOF: flush any trailing partial line, then decide.
                     if !line_buf.is_empty() {
-                        let (out, has_output) =
-                            process_line_and_clear(&mut sink, &mut line_buf);
+                        let (out, has_output) = process_line_and_clear(&mut sink, &mut line_buf);
                         if has_output {
                             committed = true;
                         }
@@ -488,12 +492,45 @@ enum PeekInner {
     Errored(String),
 }
 
+/// Why a committed stream's relay loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEnd {
+    Eof,
+    UpstreamError,
+    IdleTimeout,
+    TotalTimeout,
+    LineCap,
+    ClientGone,
+}
+
+impl StreamEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eof => "eof",
+            Self::UpstreamError => "upstream_error",
+            Self::IdleTimeout => "idle_timeout",
+            Self::TotalTimeout => "total_timeout",
+            Self::LineCap => "line_cap",
+            Self::ClientGone => "client_gone",
+        }
+    }
+
+    /// The upstream side cut the stream short (the client did not leave).
+    pub fn is_truncation(self) -> bool {
+        matches!(
+            self,
+            Self::UpstreamError | Self::IdleTimeout | Self::TotalTimeout | Self::LineCap
+        )
+    }
+}
+
 /// Stats handed back when a committed stream finishes.
 #[derive(Debug, Clone)]
 pub struct RelayStats {
     pub usage: Usage,
     pub finish_reason: Option<String>,
     pub tool_proposal_signals: Vec<ToolProposalSignal>,
+    pub end: StreamEnd,
 }
 
 async fn send_before_deadline(
@@ -506,6 +543,22 @@ async fn send_before_deadline(
         timeout_at(total_deadline.min(idle_deadline), tx.send(bytes)).await,
         Ok(Ok(()))
     )
+}
+
+fn send_failure_end(
+    tx: &tokio::sync::mpsc::Sender<Bytes>,
+    total_deadline: Instant,
+    idle_deadline: Instant,
+) -> StreamEnd {
+    if tx.is_closed() {
+        StreamEnd::ClientGone
+    } else if Instant::now() >= total_deadline {
+        StreamEnd::TotalTimeout
+    } else if Instant::now() >= idle_deadline {
+        StreamEnd::IdleTimeout
+    } else {
+        StreamEnd::ClientGone
+    }
 }
 
 /// Spawns the relay loop for a committed stream and returns the client [`Body`].
@@ -543,6 +596,7 @@ where
                 usage: sink.usage(),
                 finish_reason: sink.finish_reason(),
                 tool_proposal_signals: sink.tool_proposal_signals(),
+                end: StreamEnd::ClientGone,
             });
             return;
         }
@@ -553,13 +607,14 @@ where
         let mut hb = tokio::time::interval(cfg.heartbeat);
         hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         hb.tick().await; // consume the immediate first tick
-        let mut normal_eof = false;
+        let mut end = None;
 
-        'relay: while !client_gone {
+        'relay: while !client_gone && end.is_none() {
             tokio::select! {
                 biased;
                 _ = &mut total_sleep => {
                     tracing::warn!("stream total timeout — terminating");
+                    end = Some(StreamEnd::TotalTimeout);
                     break;
                 }
                 next = rest.next() => match next {
@@ -567,17 +622,20 @@ where
                         last_data = Instant::now();
                         let mut start = 0;
                         while start < chunk.len() {
-                            let end = match chunk[start..].iter().position(|&b| b == b'\n') {
+                            let line_end = match chunk[start..].iter().position(|&b| b == b'\n') {
                                 Some(pos) => start + pos + 1,
                                 None => chunk.len(),
                             };
-                            if line_buf.len().saturating_add(end - start) > MAX_SSE_LINE_BYTES {
+                            if line_buf.len().saturating_add(line_end - start)
+                                > MAX_SSE_LINE_BYTES
+                            {
                                 line_buf.clear();
                                 tracing::warn!("stream SSE line exceeded size limit — terminating");
+                                end = Some(StreamEnd::LineCap);
                                 break 'relay;
                             }
-                            line_buf.extend_from_slice(&chunk[start..end]);
-                            start = end;
+                            line_buf.extend_from_slice(&chunk[start..line_end]);
+                            start = line_end;
                             if line_buf.last() != Some(&b'\n') {
                                 break;
                             }
@@ -594,7 +652,13 @@ where
                             {
                                 // Keep parsing the rest of this buffered chunk so
                                 // usage and finish_reason still reach accounting.
-                                client_gone = true;
+                                let cause = send_failure_end(
+                                    &tx,
+                                    total_deadline,
+                                    last_data + cfg.idle,
+                                );
+                                client_gone = cause == StreamEnd::ClientGone;
+                                end = Some(cause);
                             }
                         }
                         if tx.is_closed() {
@@ -604,19 +668,24 @@ where
                             client_gone = true;
                         }
                     }
-                    Some(Err(_)) => break,
+                    Some(Err(_)) => {
+                        end = Some(StreamEnd::UpstreamError);
+                        break;
+                    }
                     None => {
-                        normal_eof = true;
+                        end = Some(StreamEnd::Eof);
                         break;
                     }
                 },
                 _ = tx.closed(), if !client_gone => {
                     client_gone = true;
+                    end = Some(StreamEnd::ClientGone);
                 }
                 _ = hb.tick() => {
                     if last_data.elapsed() >= cfg.idle {
                         // Idle watchdog: upstream went silent — terminate.
                         tracing::warn!("stream idle timeout — terminating");
+                        end = Some(StreamEnd::IdleTimeout);
                         break;
                     }
                     let frame = sink.heartbeat_frame();
@@ -630,14 +699,21 @@ where
                         )
                         .await
                     {
-                        client_gone = true;
+                        let cause = send_failure_end(
+                            &tx,
+                            total_deadline,
+                            last_data + cfg.idle,
+                        );
+                        client_gone = cause == StreamEnd::ClientGone;
+                        end = Some(cause);
                     }
                 }
             }
         }
+        let mut end = end.unwrap_or(StreamEnd::ClientGone);
 
         // Flush any trailing partial line, then the sink's closing frames.
-        if normal_eof && !line_buf.is_empty() {
+        if end == StreamEnd::Eof && !line_buf.is_empty() {
             let out = process_and_clear(&mut sink, &mut line_buf);
             if !out.is_empty()
                 && !send_before_deadline(
@@ -649,20 +725,37 @@ where
                 .await
             {
                 tracing::debug!("stream trailing line could not be delivered before deadline");
+                end = send_failure_end(&tx, total_deadline, last_data + cfg.idle);
             }
         }
         let tail = sink.finish();
-        if normal_eof
+        if end == StreamEnd::Eof
             && !tail.is_empty()
             && !send_before_deadline(&tx, Bytes::from(tail), total_deadline, last_data + cfg.idle)
                 .await
         {
             tracing::debug!("stream closing frames could not be delivered before deadline");
+            end = send_failure_end(&tx, total_deadline, last_data + cfg.idle);
+        }
+        if end.is_truncation() && !client_gone {
+            let frame = sink.error_frame(end);
+            if !frame.is_empty()
+                && !matches!(
+                    timeout(ERROR_FRAME_GRACE, tx.send(Bytes::from(frame))).await,
+                    Ok(Ok(()))
+                )
+            {
+                tracing::debug!(
+                    cause = end.as_str(),
+                    "stream error frame could not be delivered"
+                );
+            }
         }
         on_finish(RelayStats {
             usage: sink.usage(),
             finish_reason: sink.finish_reason(),
             tool_proposal_signals: sink.tool_proposal_signals(),
+            end,
         });
     });
 
@@ -702,6 +795,20 @@ impl OpenAiSink {
 impl StreamSink for OpenAiSink {
     fn heartbeat_frame(&self) -> Vec<u8> {
         b": keep-alive\n\n".to_vec()
+    }
+    fn error_frame(&self, end: StreamEnd) -> Vec<u8> {
+        let cause = end.as_str();
+        let message = format!("upstream stream ended early: {cause}");
+        let payload = serde_json::json!({
+            "error": {"message": message, "type": "proxy_error", "code": cause}
+        });
+        let Ok(payload) = serde_json::to_vec(&payload) else {
+            return Vec::new();
+        };
+        let mut frame = b"data: ".to_vec();
+        frame.extend_from_slice(&payload);
+        frame.extend_from_slice(b"\n\n");
+        frame
     }
     fn process(&mut self, line: &[u8]) -> Vec<u8> {
         let parsed = parse_sse_data_line(line);
@@ -797,6 +904,7 @@ mod tests {
             .expect("on_finish should run");
         assert_eq!(stats.usage.prompt_tokens, 11);
         assert_eq!(stats.usage.completion_tokens, 7);
+        assert_eq!(stats.end, StreamEnd::ClientGone);
     }
 
     #[tokio::test]
@@ -909,6 +1017,17 @@ mod tests {
         assert!(output.contains("event: message_stop"));
     }
 
+    /// Nothing of the oversized line is relayed: the client gets the error
+    /// frame that names the cause, and nothing else.
+    fn assert_only_line_cap_frame(output: &[u8]) {
+        let expected = OpenAiSink::default().error_frame(StreamEnd::LineCap);
+        assert!(expected.windows(8).any(|part| part == b"line_cap"));
+        assert_eq!(
+            String::from_utf8_lossy(output),
+            String::from_utf8_lossy(&expected)
+        );
+    }
+
     #[tokio::test]
     async fn oversized_unterminated_sse_line_is_dropped() {
         let bytes = Bytes::from(vec![b'x'; MAX_SSE_LINE_BYTES + 1]);
@@ -928,7 +1047,7 @@ mod tests {
         while let Some(chunk) = data.next().await {
             output.extend_from_slice(&chunk.unwrap());
         }
-        assert!(output.is_empty());
+        assert_only_line_cap_frame(&output);
     }
 
     async fn chunked_upstream(chunks: Vec<Vec<u8>>) -> String {
@@ -1012,11 +1131,11 @@ mod tests {
                 .into_iter()
                 .map(|chunk| chunk.unwrap())
                 .collect::<Vec<_>>();
-            let output_len = output.iter().map(Bytes::len).sum::<usize>();
+            let output = output.concat();
             if expect_full_line {
-                assert_eq!(output_len, expected_len);
+                assert_eq!(output.len(), expected_len);
             } else {
-                assert_eq!(output_len, 0);
+                assert_only_line_cap_frame(&output);
             }
         }
     }
@@ -1082,6 +1201,7 @@ mod tests {
         else {
             panic!("mock upstream should produce a first event");
         };
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         let body = spawn_relay(
             prefix_out,
             partial_line,
@@ -1089,7 +1209,9 @@ mod tests {
             sink,
             cfg,
             Duration::from_secs(3600),
-            |_| {},
+            move |stats| {
+                let _ = finished_tx.send(stats);
+            },
         );
         let mut data = body.into_data_stream();
         let result = tokio::time::timeout(Duration::from_millis(250), async {
@@ -1102,6 +1224,165 @@ mod tests {
         .await
         .unwrap();
         assert!(result.windows(1).any(|window| window == b"x"));
+        let stats = tokio::time::timeout(Duration::from_millis(250), finished_rx)
+            .await
+            .expect("relay should finalize after idle timeout")
+            .expect("on_finish should run");
+        let body = String::from_utf8_lossy(&result);
+        assert!(body.contains("\"code\":\"idle_timeout\""));
+        assert!(!body.contains("[DONE]"));
+        assert_eq!(stats.end, StreamEnd::IdleTimeout);
+    }
+
+    #[tokio::test]
+    async fn upstream_drop_after_first_delta_emits_anthropic_error_frame() {
+        let url = stalled_upstream(true).await;
+        let response = thegn_svc::reqwest_client().get(url).send().await.unwrap();
+        let cfg = RelayConfig {
+            first_byte: Duration::from_secs(1),
+            idle: Duration::from_secs(5),
+            heartbeat: Duration::from_secs(5),
+        };
+        let Peek::Commit {
+            prefix_out,
+            partial_line,
+            rest,
+            sink,
+        } = peek(
+            response,
+            crate::anthropic_stream::AnthropicSink::new("msg_t", "m", 0),
+            cfg,
+        )
+        .await
+        else {
+            panic!("mock upstream should produce a first event");
+        };
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            prefix_out,
+            partial_line,
+            rest,
+            sink,
+            cfg,
+            Duration::from_secs(3600),
+            move |stats| {
+                let _ = finished_tx.send(stats);
+            },
+        );
+        let output = tokio::time::timeout(Duration::from_secs(2), async {
+            body.into_data_stream()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .map(|chunk| chunk.unwrap())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .expect("stream should finish after upstream disconnect");
+        let output_bytes = output
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect::<Vec<_>>();
+        let output = String::from_utf8_lossy(&output_bytes);
+        let stats = finished_rx.await.expect("on_finish should run");
+        assert!(output.contains("event: error"));
+        assert!(output.contains("overloaded_error"));
+        assert!(!output.contains("message_stop"));
+        assert_eq!(stats.end, StreamEnd::UpstreamError);
+    }
+
+    #[tokio::test]
+    async fn oversized_line_after_commit_emits_line_cap_error_frame() {
+        let oversized_line = vec![b'x'; MAX_SSE_LINE_BYTES + 1];
+        let rest: ByteStream = Box::pin(futures::stream::once(async move {
+            Ok::<_, reqwest::Error>(Bytes::from(oversized_line))
+        }));
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n".to_vec(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig::default(),
+            Duration::from_secs(1),
+            move |stats| {
+                let _ = finished_tx.send(stats);
+            },
+        );
+        let output = body
+            .into_data_stream()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|chunk| chunk.unwrap())
+            .collect::<Vec<_>>();
+        let output = output
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect::<Vec<_>>();
+        let output = String::from_utf8_lossy(&output);
+        let stats = finished_rx.await.expect("on_finish should run");
+        assert!(output.contains("\"code\":\"line_cap\""));
+        assert_eq!(stats.end, StreamEnd::LineCap);
+    }
+
+    #[tokio::test]
+    async fn normal_eof_reports_eof_without_error_frame() {
+        let rest: ByteStream = Box::pin(futures::stream::once(async {
+            Ok::<_, reqwest::Error>(Bytes::from_static(b"data: [DONE]\n"))
+        }));
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let body = spawn_relay(
+            Vec::new(),
+            Vec::new(),
+            rest,
+            OpenAiSink::default(),
+            RelayConfig::default(),
+            Duration::from_secs(1),
+            move |stats| {
+                let _ = finished_tx.send(stats);
+            },
+        );
+        let output = body
+            .into_data_stream()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|chunk| chunk.unwrap())
+            .collect::<Vec<_>>();
+        let stats = finished_rx.await.expect("on_finish should run");
+        assert_eq!(stats.end, StreamEnd::Eof);
+        assert!(
+            !output
+                .iter()
+                .any(|chunk| String::from_utf8_lossy(chunk).contains("\"error\""))
+        );
+    }
+
+    #[test]
+    fn stream_end_truncation_classification() {
+        assert!(!StreamEnd::Eof.is_truncation());
+        assert!(!StreamEnd::ClientGone.is_truncation());
+        for end in [
+            StreamEnd::UpstreamError,
+            StreamEnd::IdleTimeout,
+            StreamEnd::TotalTimeout,
+            StreamEnd::LineCap,
+        ] {
+            assert!(end.is_truncation());
+        }
+        let causes = [
+            StreamEnd::Eof,
+            StreamEnd::UpstreamError,
+            StreamEnd::IdleTimeout,
+            StreamEnd::TotalTimeout,
+            StreamEnd::LineCap,
+            StreamEnd::ClientGone,
+        ]
+        .map(StreamEnd::as_str);
+        for (index, cause) in causes.iter().enumerate() {
+            assert!(!causes[..index].contains(cause));
+        }
     }
 
     #[test]
@@ -1192,6 +1473,9 @@ mod tests {
         fn heartbeat_frame(&self) -> Vec<u8> {
             Vec::new()
         }
+        fn error_frame(&self, _: StreamEnd) -> Vec<u8> {
+            Vec::new()
+        }
         fn process(&mut self, line: &[u8]) -> Vec<u8> {
             let _parsed = parse_sse_data_line(line);
             line.to_vec()
@@ -1236,16 +1520,15 @@ mod tests {
     async fn peek_parses_each_line_once_for_both_builtin_sinks() {
         let openai = peek_parse_counts(OpenAiSink::default()).await;
         assert_eq!(openai, (3, 2));
-        let anthropic = peek_parse_counts(
-            crate::anthropic_stream::AnthropicSink::new("msg", "model", 0),
-        )
+        let anthropic = peek_parse_counts(crate::anthropic_stream::AnthropicSink::new(
+            "msg", "model", 0,
+        ))
         .await;
         assert_eq!(anthropic, (3, 2));
     }
 
     async fn committed_parse_counts<S: StreamSink>(sink: S) -> (usize, usize) {
-        let first =
-            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n");
+        let first = Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}\n");
         let second = Bytes::from_static(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n");
         let rest: ByteStream = Box::pin(futures::stream::iter(vec![
             Ok::<_, reqwest::Error>(first),
@@ -1283,8 +1566,10 @@ mod tests {
     async fn committed_relay_processes_lines_once_without_output_classification() {
         let cases = [
             committed_parse_counts(OpenAiSink::default()).await,
-            committed_parse_counts(crate::anthropic_stream::AnthropicSink::new("msg", "model", 0))
-                .await,
+            committed_parse_counts(crate::anthropic_stream::AnthropicSink::new(
+                "msg", "model", 0,
+            ))
+            .await,
             committed_parse_counts(DefaultParsingSink::default()).await,
         ];
         for counts in cases {

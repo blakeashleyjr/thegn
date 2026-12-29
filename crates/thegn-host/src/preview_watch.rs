@@ -273,7 +273,10 @@ mod tests {
                         .map(drop)
                         .is_ok()
                 });
-                assert!(writer.join().unwrap(), "could not release blocked FIFO reader");
+                assert!(
+                    writer.join().unwrap(),
+                    "could not release blocked FIFO reader"
+                );
                 Err("reader timed out")
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

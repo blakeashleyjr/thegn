@@ -441,12 +441,8 @@ mod tests {
         );
         assert_eq!((physical, all), ((5, 7), (5, 7)));
 
-        let (rows, physical, all) = aggregate(
-            [("lo-local", 900, 900)].into_iter(),
-            &classes,
-            &up,
-            true,
-        );
+        let (rows, physical, all) =
+            aggregate([("lo-local", 900, 900)].into_iter(), &classes, &up, true);
         assert!(rows.is_empty());
         assert_eq!((physical, all), ((0, 0), (0, 0)));
     }

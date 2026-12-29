@@ -1,0 +1,12 @@
+{
+  "change": "add-pre-push-merge-base-guard",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3201",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Refuse pre-push branch refs with no merge base with origin/main while leaving tags and deletions unaffected."
+}

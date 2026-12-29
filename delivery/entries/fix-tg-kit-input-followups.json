@@ -1,0 +1,12 @@
+{
+  "change": "fix-tg-kit-input-followups",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3283",
+      "project": "Plugin UI Platform"
+    }
+  ],
+  "summary": "Reject invalid touch gesture inputs and preserve standalone terminal events across run boundaries."
+}
