@@ -27,7 +27,8 @@ pub(crate) trait ExecSource: Send + Sync {
         false
     }
     /// Reattach to a persisted session id (the server replays scrollback or a
-    /// screen snapshot).
+    /// screen snapshot). The source itself delivers `cols` x `rows` to the
+    /// session when it may not have that size yet, so the relay never repeats it.
     fn attach<'a>(
         &'a self,
         session: &'a str,

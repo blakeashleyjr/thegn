@@ -2506,6 +2506,47 @@ waiting for another output chunk.
   continues running
 - **AND** a value of `0` disables the window limit but retains reconnect backoff
 
+### Requirement: A reconnect delivers a missed terminal size
+
+A reconnecting interactive attach SHALL ask the daemon to keep the shared PTY's
+size. After the greeting, the client SHALL send one resize with its latest size
+if that size differs from the last one the daemon is known to have received, and
+MUST NOT send one otherwise. A resize written to a connection that ended before
+anything proved its receipt SHALL NOT count as received, and a snapshot at the
+same size SHALL NOT count as proof. Repeating a size the daemon is already known
+to have received SHALL keep it known. An observer attach MUST NOT send a resize.
+
+#### Scenario: The window is resized while disconnected
+
+- **WHEN** an interactive client changes size after losing its attach stream
+- **AND** the stream reconnects
+- **THEN** the client sends one resize with its latest size after the greeting
+
+#### Scenario: A resize was lost with the old connection
+
+- **WHEN** the connection ends after a resize was written but before anything
+  proved the daemon received it
+- **THEN** the client sends its latest size once after the reconnect
+
+#### Scenario: A matching snapshot was already in flight
+
+- **WHEN** a client writes two resizes, the second back to the size of a snapshot
+  the daemon sent before it read either
+- **AND** the connection ends with no other proof
+- **THEN** the client sends its latest size once after the reconnect
+
+#### Scenario: A known size is repeated
+
+- **WHEN** a client writes the size the daemon is already known to have received
+- **AND** the connection ends before anything proves that write
+- **THEN** the client sends no resize after the reconnect
+
+#### Scenario: The size did not change
+
+- **WHEN** a stream reconnects and the daemon is known to have received the
+  client's current size
+- **THEN** the client sends no resize, so another client's size stands
+
 ### Requirement: Restoration checks absence against its attached daemon
 
 Daemon-backed panes SHALL query the authoritative roster of the daemon used for
