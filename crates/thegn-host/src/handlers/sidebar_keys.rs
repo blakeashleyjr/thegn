@@ -1652,8 +1652,10 @@ impl SidebarState {
     /// panel's Esc collapse). Returns whether anything changed so the caller can
     /// gate a relayout. Persists "0" so an unfocused bar doesn't re-expand on
     /// restart, matching `adjust_width`'s "drops out of Wide + sticks" rule.
+    /// A no-op under the narrow-screen overlay: the expand is not on screen
+    /// there, so dismissing the overlay must not cost the wide layout its width.
     pub(crate) fn collapse_wide(&mut self) -> bool {
-        if !self.expanded {
+        if self.overlay || !self.expanded {
             return false;
         }
         self.expanded = false;

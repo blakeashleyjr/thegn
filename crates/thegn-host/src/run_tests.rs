@@ -2783,6 +2783,20 @@ fn the_narrow_sidebar_overlay_never_saves_a_mode() {
     assert_eq!(sb.mode, SidebarMode::Full);
     assert_eq!(saved().as_deref(), Some("full"));
 
+    // Leaving the overlay with `Esc` keeps a Wide expand saved by a wide
+    // terminal; once the overlay is closed the collapse works as before.
+    let saved_wide = || crate::client_prefs::snapshot().sidebar.expanded;
+    sb.expanded = true;
+    sb.persist("sidebar_expanded", "1");
+    assert!(sb.reveal_full(45));
+    assert!(!sb.collapse_wide());
+    assert!(sb.expanded);
+    assert!(saved_wide());
+    assert!(sb.close_stale_overlay(false, 45));
+    assert!(sb.collapse_wide());
+    assert!(!sb.expanded);
+    assert!(!saved_wide());
+
     // A wide screen still promotes the rail and saves that choice.
     sb.mode = SidebarMode::Rail;
     sb.persist("sidebar_mode", "rail");
