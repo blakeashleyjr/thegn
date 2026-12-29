@@ -5,6 +5,7 @@
 Reviewed commit: `59310c11f842ecd5fbef4c8113198a61cabba531`.
 
 Source paths:
+
 - `crates/thegn-host/src/theme_rename.rs`
 - `crates/thegn-host/src/cmd/theme.rs`
 - `crates/thegn-host/src/theme_builder.rs`

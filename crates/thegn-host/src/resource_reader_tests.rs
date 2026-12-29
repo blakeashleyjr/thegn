@@ -363,6 +363,7 @@ fn directories_and_special_files_are_refused() {
     {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         assert!(matches!(
             reader.open("pipe.png"),
@@ -637,7 +638,17 @@ fn content_snapshot_validator_and_stream_are_bound_to_opened_bytes() {
     let mut buf = [0; 8];
     assert_eq!(body.read_chunk(&mut buf).unwrap(), 8);
     bytes[10] ^= 1;
-    std::fs::write(dir.path().join("doc.pdf"), &bytes).unwrap();
+    let path = dir.path().join("doc.pdf");
+    let opened_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    // A same-length rewrite within one kernel timestamp tick leaves the stamp
+    // unchanged, so move the mtime explicitly.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(opened_mtime + Duration::from_secs(1))
+        .unwrap();
     assert!(matches!(
         body.read_chunk(&mut buf),
         Err(ResourceError::ChangedDuringRead)
@@ -952,14 +963,31 @@ fn expired_handles_stop_reading() {
     require_beneath!();
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.png", PNG);
-    let reader = reader_with(
+    // Opening reads the whole snapshot, so a lifetime that is already over
+    // fails there.
+    let expired = reader_with(
         dir.path(),
         ResourceLimits {
             handle_lifetime: Duration::ZERO,
             ..ResourceLimits::DEFAULT
         },
     );
+    assert!(matches!(
+        expired.open("a.png"),
+        Err(ResourceError::TimedOut)
+    ));
+    assert_eq!(expired.open_handles(), 0);
+
+    let lifetime = Duration::from_secs(1);
+    let reader = reader_with(
+        dir.path(),
+        ResourceLimits {
+            handle_lifetime: lifetime,
+            ..ResourceLimits::DEFAULT
+        },
+    );
     let mut body = reader.open("a.png").unwrap().body(None);
+    std::thread::sleep(lifetime);
     let mut buf = [0u8; 16];
     assert!(matches!(
         body.read_chunk(&mut buf),

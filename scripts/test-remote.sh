@@ -171,7 +171,9 @@ remote_dir=${remote_dir#\~/}
 check_remote_path THEGN_REMOTE_DIR "$remote_dir"
 min_free_gib=${THEGN_REMOTE_MIN_FREE_GIB:-40}
 case "$min_free_gib" in
-'' | *[!0-9]*) echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must be a non-negative integer" >&2; exit 2 ;;
+'' | *[!0-9]*)
+  echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must be a non-negative integer" >&2; exit 2
+  ;;
 esac
 # Strip leading zeroes before any arithmetic: Bash otherwise treats a leading
 # zero as octal, while the setting is documented as decimal.

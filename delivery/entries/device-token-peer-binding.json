@@ -1,0 +1,12 @@
+{
+  "change": "device-token-peer-binding",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3149",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Device bearer authentication is bound to its Iroh endpoint; remote verification remains open."
+}

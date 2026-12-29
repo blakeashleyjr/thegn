@@ -1,0 +1,13 @@
+{
+  "change": "serialize-validate-frp-configuration",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-326",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Typed FRP serialization, validation before secret resolution, strict reparse and equality verified by 16 focused FRP tests plus strict all-target lint. Credential transport and filesystem custody remain THE-325/THE-328.",
+  "archive_path": "openspec/changes/archive/2026-09-30-serialize-validate-frp-configuration/"
+}

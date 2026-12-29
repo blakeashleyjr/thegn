@@ -97,7 +97,7 @@ for key in ("tag_object", "commit", "workflow_sha", "run_id"):
         raise SystemExit(f"clean-batteries-vm: manifest missing generation field {key}")
 print(record["commit"], record["tag_object"], record["workflow_sha"], record["run_id"])
 PY
-)
+  )
   echo "release tag: $release_tag"
   echo "release generation: commit=$commit tag_object=$tag_object workflow_sha=$workflow_sha run_id=$run_id"
   resolved_commit="$(git -C "$repo" rev-parse "$release_tag^{commit}")"
@@ -142,9 +142,9 @@ nix_resolved_revision() {
 }
 [[ $(nix_resolved_revision "$current_commit") == "$current_commit" &&
   $(nix_resolved_revision "$previous_commit") == "$previous_commit" ]] || {
-  echo "clean-batteries-vm: Nix resolved a revision outside the verified generations" >&2
-  exit 1
-}
+    echo "clean-batteries-vm: Nix resolved a revision outside the verified generations" >&2
+    exit 1
+  }
 
 # Assert the locked Nix wrapper's launcher inputs and preserve an existing
 # terminal config across an actual launch.
@@ -305,11 +305,11 @@ grep -Fq 'FiraCode Nerd Font' "$previous_install_output"
 echo "Standalone batteries components:"
 cat "$marker"
 cat "$previous_install_output"
-cmp -s "$work/standalone-config.before" "$standalone_config" && \
+cmp -s "$work/standalone-config.before" "$standalone_config" &&
   cmp -s "$work/standalone-fontconfig.before" "$XDG_CONFIG_HOME/fontconfig/fonts.conf" || {
-  echo "clean-batteries-vm: standalone installer changed the existing Alacritty config" >&2
-  exit 1
-}
+    echo "clean-batteries-vm: standalone installer changed the existing Alacritty config" >&2
+    exit 1
+  }
 
 previous_version_output="$(xvfb-run -a "$HOME/.local/bin/thegn" --version)"
 [[ $previous_version_output == *"${previous_tag#v}"* ]] || {
@@ -320,14 +320,14 @@ echo "previous standalone child version: $previous_version_output"
 xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
 fc-match --format '%{file}\n' "FiraCode Nerd Font" |
   grep -Fq "$XDG_DATA_HOME/fonts/thegn-nerd-fonts/" || {
-  echo "clean-batteries-vm: installed Fira Code Nerd Font was not selected" >&2
-  exit 1
-}
-cmp -s "$work/standalone-config.before" "$standalone_config" && \
+    echo "clean-batteries-vm: installed Fira Code Nerd Font was not selected" >&2
+    exit 1
+  }
+cmp -s "$work/standalone-config.before" "$standalone_config" &&
   cmp -s "$work/standalone-fontconfig.before" "$XDG_CONFIG_HOME/fontconfig/fonts.conf" || {
-  echo "clean-batteries-vm: standalone launch changed the existing Alacritty config" >&2
-  exit 1
-}
+    echo "clean-batteries-vm: standalone launch changed the existing Alacritty config" >&2
+    exit 1
+  }
 echo "PASS standalone Linux batteries: terminal launcher, user-local font, existing config preserved"
 
 extract_release "$tag" "$current_commit"
@@ -345,31 +345,31 @@ echo "current standalone child version: $current_version_output"
 cat "$current_install_output"
 fc-match --format '%{file}\n' "FiraCode Nerd Font" |
   grep -Fq "$XDG_DATA_HOME/fonts/thegn-nerd-fonts/" || {
-  echo "clean-batteries-vm: upgraded standalone font was not selected" >&2
-  exit 1
-}
-cmp -s "$work/standalone-config.before" "$standalone_config" && \
+    echo "clean-batteries-vm: upgraded standalone font was not selected" >&2
+    exit 1
+  }
+cmp -s "$work/standalone-config.before" "$standalone_config" &&
   cmp -s "$work/standalone-fontconfig.before" "$XDG_CONFIG_HOME/fontconfig/fonts.conf" || {
-  echo "clean-batteries-vm: standalone upgrade changed pre-existing configs" >&2
-  exit 1
-}
+    echo "clean-batteries-vm: standalone upgrade changed pre-existing configs" >&2
+    exit 1
+  }
 xvfb-run -a "$HOME/.local/bin/tg" --standalone --version
-cmp -s "$work/standalone-config.before" "$standalone_config" && \
+cmp -s "$work/standalone-config.before" "$standalone_config" &&
   cmp -s "$work/standalone-fontconfig.before" "$XDG_CONFIG_HOME/fontconfig/fonts.conf" || {
-  echo "clean-batteries-vm: standalone current launch changed pre-existing configs" >&2
-  exit 1
-}
+    echo "clean-batteries-vm: standalone current launch changed pre-existing configs" >&2
+    exit 1
+  }
 echo "PASS standalone upgrade: $previous_tag -> $tag"
 (cd "$stage" && ./install.sh --uninstall "$HOME/.local/bin")
 [[ -f $standalone_config && ! -e $HOME/.local/bin/thegn && ! -e $HOME/.local/bin/tg &&
   ! -e $HOME/.local/bin/tg-tui && ! -e $marker && ! -e $font_dir ]] || {
-  echo "clean-batteries-vm: standalone uninstall left launchers, marker, or owned font files" >&2
-  exit 1
-}
-cmp -s "$work/standalone-config.before" "$standalone_config" && \
+    echo "clean-batteries-vm: standalone uninstall left launchers, marker, or owned font files" >&2
+    exit 1
+  }
+cmp -s "$work/standalone-config.before" "$standalone_config" &&
   cmp -s "$work/standalone-fontconfig.before" "$XDG_CONFIG_HOME/fontconfig/fonts.conf" || {
-  echo "clean-batteries-vm: standalone uninstall changed pre-existing configs" >&2
-  exit 1
-}
+    echo "clean-batteries-vm: standalone uninstall changed pre-existing configs" >&2
+    exit 1
+  }
 echo "PASS standalone uninstall: launchers, marker and font removed; user configs retained"
 echo "clean-batteries-vm: smoke checks passed for $tag"

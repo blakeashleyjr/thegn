@@ -7,17 +7,21 @@
 //! not restarted. `status` prints the flag, budget usage vs limits, pending
 //! approvals and live automation lanes.
 //!
-//! Both mutating verbs talk to the daemon the way `thegn automations` does
-//! (`automation_executor::client`, the CLI's implicit-admin connection).
-//! `status` reads the flag, budgets and lanes from the local DB and asks the
-//! daemon only for pending approvals, so it still answers with the daemon
-//! down. `log` prints the Lead's recorded control calls, also from the DB.
+//! All three act on the selected server: the remote one `THEGN_CONNECT` (or
+//! `THEGN_CONTROL_ADDR` with its token) names, else this machine's daemon
+//! (THE-4613). With a remote selected nothing is read from or written to the
+//! local DB, and an unreachable server is an error. Locally, `status` reads the
+//! flag, budgets and lanes from the DB, so it still answers with the daemon
+//! down, and `pause` sets the flag itself when the daemon cannot.
+//! `log` prints the Lead's recorded control calls, from the local DB.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use thegn_core::automation_budget::{BudgetUsage, Budgets};
 use thegn_core::config::Config;
 use thegn_core::store::{LeadEventRow, LeadEventStore};
+use thegn_core::view::{LeadStatusView, PipelineView, TopicId};
+use thegn_svc::control::client::{ControlAddr, ControlClient};
 
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum Action {
@@ -70,13 +74,32 @@ pub fn run(cfg: &Config, a: Action) -> Result<()> {
     }
 }
 
-fn call_daemon(path: &'static str, body: serde_json::Value) -> Result<serde_json::Value> {
-    call_daemon_split(path, body).and_then(|reply| reply)
+/// The remote server the environment selects, if any. A selection that cannot
+/// be resolved (no token, unknown peer) is an error, never "local".
+fn selected_remote() -> Result<Option<ControlAddr>> {
+    Ok(crate::control_handle::resolve_ambient_connect(None)?)
+}
+
+/// The server a verb addressed, for display.
+fn server_label(remote: Option<&ControlAddr>) -> String {
+    remote.map_or_else(
+        || "this machine".to_string(),
+        |addr| single_line_field(&crate::daemon::client::addr_label(addr)),
+    )
+}
+
+fn call_daemon(
+    remote: Option<&ControlAddr>,
+    path: &'static str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    call_daemon_split(remote, path, body).and_then(|reply| reply)
 }
 
 /// Like `call_daemon`, but keeps "no daemon to talk to" (outer `Err`) apart
 /// from "the daemon answered with an error" (inner `Err`).
 fn call_daemon_split(
+    remote: Option<&ControlAddr>,
     path: &'static str,
     body: serde_json::Value,
 ) -> Result<Result<serde_json::Value>> {
@@ -84,7 +107,7 @@ fn call_daemon_split(
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let client = crate::automation_executor::client().await?;
+        let client = crate::automation_executor::operator_client(remote).await?;
         Ok(client.call_raw("POST", path, Some(body)).await)
     })
 }
@@ -158,13 +181,37 @@ fn halt_fallback_message(kind: HaltFailureKind, error: &anyhow::Error) -> String
     }
 }
 
+/// The error `pause` returns when `automations.halt` did not succeed on a
+/// remote server. The local flag is left alone: it would halt nothing there.
+fn remote_halt_error(kind: HaltFailureKind, server: &str, error: &anyhow::Error) -> anyhow::Error {
+    let detail = format!("{error:#}");
+    let error = single_line_field(&detail);
+    match kind {
+        HaltFailureKind::ConnectionFailed => {
+            anyhow::anyhow!("automations on {server} were NOT paused (connection failed: {error})")
+        }
+        HaltFailureKind::DaemonResponse => anyhow::anyhow!(
+            "automations.halt failed on {server}: {error}; automations and sessions there may \
+             still be running, check `thegn lead status`"
+        ),
+        HaltFailureKind::OutcomeUnknown => anyhow::anyhow!(
+            "automations.halt outcome on {server} is unknown: {error}; automations and sessions \
+             there may still be running, check `thegn lead status`"
+        ),
+    }
+}
+
 fn pause(keep_sessions: bool) -> Result<()> {
+    let remote = selected_remote()?;
+    let server = server_label(remote.as_ref());
     let outcome = call_daemon_split(
+        remote.as_ref(),
         "/v1/automations/halt",
         serde_json::json!({ "keep_sessions": keep_sessions }),
     );
     let (kind, error) = match outcome {
         Ok(Ok(reply)) => {
+            thegn_core::outln!("server: {server}");
             for line in format_halt(&reply) {
                 thegn_core::outln!("{line}");
             }
@@ -173,6 +220,9 @@ fn pause(keep_sessions: bool) -> Result<()> {
         Ok(Err(error)) => (classify_halt_failure(&error, false), error),
         Err(error) => (classify_halt_failure(&error, true), error),
     };
+    if remote.is_some() {
+        return Err(remote_halt_error(kind, &server, &error));
+    }
     // Still set the flag so the UI-process runtime and every executor
     // refuse from here on.
     tracing::warn!(
@@ -182,6 +232,7 @@ fn pause(keep_sessions: bool) -> Result<()> {
         "automations.halt did not succeed; setting the pause flag directly"
     );
     thegn_core::automation_control::set_paused(&thegn_core::db::Db::open()?, true)?;
+    thegn_core::outln!("server: {server}");
     thegn_core::outln!("{}", halt_fallback_message(kind, &error));
     Ok(())
 }
@@ -259,20 +310,29 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
 }
 
 fn resume() -> Result<()> {
-    call_daemon("/v1/automations/resume", serde_json::json!({})).context("automations.resume")?;
+    let remote = selected_remote()?;
+    let server = server_label(remote.as_ref());
+    call_daemon(
+        remote.as_ref(),
+        "/v1/automations/resume",
+        serde_json::json!({}),
+    )
+    .with_context(|| format!("automations.resume on {server}"))?;
+    thegn_core::outln!("server: {server}");
     thegn_core::outln!("automations resumed");
     thegn_core::outln!("sessions killed by `thegn lead pause` are not restarted");
     Ok(())
 }
 
-/// One live automation lane row.
+/// One live lane row. A remote server lists every launcher's lanes and does
+/// not say which rule started one, so `rule` and `autonomy` are `None` there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct LaneView {
     id: i64,
     issue_id: String,
     stage: Option<String>,
     status: String,
-    rule: String,
+    rule: Option<String>,
     autonomy: Option<String>,
 }
 
@@ -284,18 +344,26 @@ struct PendingView {
     commit_sha: String,
     #[serde(default)]
     message: String,
+    /// The server's own trusted description; empty when unverified.
+    #[serde(default, skip_serializing)]
+    description: String,
 }
 
 /// Everything `status` prints. A section that could not be read carries its
 /// error instead of a value, so a partial answer never looks like "none".
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusView {
-    lead: Result<thegn_core::view::LeadStatusView, String>,
+    /// The remote server this describes; `None` for this machine.
+    server: Option<String>,
+    lead: Result<LeadStatusView, String>,
     paused: Result<bool, String>,
-    limits: Budgets,
+    /// `None` when the remote server did not report them.
+    limits: Option<Budgets>,
     usage: Result<BudgetUsage, String>,
     pending_approvals: Result<Vec<PendingView>, String>,
     lanes: Result<Vec<LaneView>, String>,
+    /// The remote server cut its roster short.
+    lanes_truncated: bool,
 }
 
 /// The JSON shape of `status --json`: each section is either its value or
@@ -307,19 +375,22 @@ fn status_json(v: &StatusView) -> serde_json::Value {
             Err(e) => serde_json::json!({ "error": e }),
         }
     }
+    // A remote server does not report the all-launcher count.
+    let all_lanes = |u: &BudgetUsage| v.server.is_none().then_some(u.all_lanes);
     serde_json::json!({
+        "server": v.server,
         "lead": match &v.lead {
             Ok(value) => serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
             Err(error) => serde_json::json!({ "error": error }),
         },
         "paused": part(&v.paused),
         "budget": {
-            "max_concurrent_lanes": v.limits.max_concurrent_lanes,
-            "max_spawns_per_day": v.limits.max_spawns_per_day,
+            "max_concurrent_lanes": v.limits.map(|l| l.max_concurrent_lanes),
+            "max_spawns_per_day": v.limits.map(|l| l.max_spawns_per_day),
             "usage": match &v.usage {
                 Ok(u) => serde_json::json!({
                     "active_lanes": u.active_lanes,
-                    "all_lanes": u.all_lanes,
+                    "all_lanes": all_lanes(u),
                     "spawns_24h": u.spawns_24h,
                 }),
                 Err(e) => serde_json::json!({ "error": e }),
@@ -327,6 +398,7 @@ fn status_json(v: &StatusView) -> serde_json::Value {
         },
         "pending_approvals": part(&v.pending_approvals),
         "lanes": part(&v.lanes),
+        "lanes_truncated": v.lanes_truncated,
     })
 }
 
@@ -335,10 +407,19 @@ fn format_status(v: &StatusView) -> Vec<String> {
     let mut out = Vec::new();
     out.push(match &v.lead {
         Ok(lead) => {
-            let mut line = format!("lead: {}", thegn_core::lead_bar::LeadState::from_token(&lead.state).word());
-            if lead.tab_sessions > 0 { line.push_str(&format!(" ({} tabs)", lead.tab_sessions)); }
-            if lead.headless_running { line.push_str(" headless turn running"); }
-            if let Some(last) = &lead.last { line.push_str(&format!(", last: {}", plain_field(last))); }
+            let mut line = format!(
+                "lead: {}",
+                thegn_core::lead_bar::LeadState::from_token(&lead.state).word()
+            );
+            if lead.tab_sessions > 0 {
+                line.push_str(&format!(" ({} tabs)", lead.tab_sessions));
+            }
+            if lead.headless_running {
+                line.push_str(" headless turn running");
+            }
+            if let Some(last) = &lead.last {
+                line.push_str(&format!(", last: {}", plain_field(last)));
+            }
             line
         }
         Err(error) => format!("lead: unavailable ({})", single_line_field(error)),
@@ -348,19 +429,28 @@ fn format_status(v: &StatusView) -> Vec<String> {
         Ok(false) => "automations: running".into(),
         Err(e) => format!("automations: unknown ({})", single_line_field(e)),
     });
+    let limit = |of: fn(&Budgets) -> u32| {
+        v.limits
+            .as_ref()
+            .map_or_else(|| "?".to_string(), |l| of(l).to_string())
+    };
     match &v.usage {
         Ok(u) => {
             out.push(format!(
                 "lanes:  {} of {} active ([automations] max_concurrent_lanes)",
-                u.active_lanes, v.limits.max_concurrent_lanes
+                u.active_lanes,
+                limit(|l| l.max_concurrent_lanes)
             ));
-            out.push(format!(
-                "all lanes: {} occupied (live sessions, every launcher)",
-                u.all_lanes
-            ));
+            if v.server.is_none() {
+                out.push(format!(
+                    "all lanes: {} occupied (live sessions, every launcher)",
+                    u.all_lanes
+                ));
+            }
             out.push(format!(
                 "spawns: {} of {} in the last 24 h ([automations] max_spawns_per_day)",
-                u.spawns_24h, v.limits.max_spawns_per_day
+                u.spawns_24h,
+                limit(|l| l.max_spawns_per_day)
             ));
         }
         Err(e) => out.push(format!(
@@ -382,8 +472,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
                     a.message
                         .chars()
                         .filter(|c| {
-                            !c.is_control()
-                                && !thegn_core::pipeline_report::is_format_control(*c)
+                            !c.is_control() && !thegn_core::pipeline_report::is_format_control(*c)
                         })
                         .take(160)
                         .collect::<String>()
@@ -395,10 +484,20 @@ fn format_status(v: &StatusView) -> Vec<String> {
             single_line_field(e)
         )),
     }
+    let lanes_title = if v.server.is_some() {
+        "live lanes (every launcher)"
+    } else {
+        "live automation lanes"
+    };
     match &v.lanes {
-        Ok(l) if l.is_empty() => out.push("live automation lanes: none".into()),
+        Ok(l) if l.is_empty() => out.push(format!("{lanes_title}: none")),
         Ok(l) => {
-            out.push(format!("live automation lanes: {}", l.len()));
+            let cut = if v.lanes_truncated {
+                " (list may be incomplete)"
+            } else {
+                ""
+            };
+            out.push(format!("{lanes_title}: {}{cut}", l.len()));
             for lane in l {
                 let stage = lane
                     .stage
@@ -410,19 +509,24 @@ fn format_status(v: &StatusView) -> Vec<String> {
                     .as_deref()
                     .map(plain_field)
                     .unwrap_or_else(|| "-".to_string());
+                let rule = lane
+                    .rule
+                    .as_deref()
+                    .map(plain_field)
+                    .unwrap_or_else(|| "-".to_string());
                 out.push(format!(
                     "  #{} {} {} {} rule={} autonomy={}",
                     lane.id,
                     plain_field(&lane.issue_id),
                     stage,
                     plain_field(&lane.status),
-                    plain_field(&lane.rule),
+                    rule,
                     autonomy
                 ));
             }
         }
         Err(e) => out.push(format!(
-            "live automation lanes: unavailable ({})",
+            "{lanes_title}: unavailable ({})",
             single_line_field(e)
         )),
     }
@@ -453,7 +557,7 @@ fn live_lanes(db: &thegn_core::db::Db) -> Result<Vec<LaneView>> {
             continue;
         }
         let (autonomy, rule) = db.dispatch_automation(row.id)?;
-        if let Some(rule) = rule {
+        if rule.is_some() {
             out.push(LaneView {
                 id: row.id,
                 issue_id: row.issue_id,
@@ -477,7 +581,162 @@ fn pending_from_reply(reply: &serde_json::Value) -> Result<Vec<PendingView>> {
     .context("decode pending approvals")
 }
 
+/// Say how to get the grant when the server refused `topic` to this pairing:
+/// user-level topics such as `lead` need one whatever the token's scopes.
+fn explain_topic_refusal(error: anyhow::Error, topic: &TopicId) -> anyhow::Error {
+    use thegn_svc::control::{ControlErrorCode, client::ControlRequestError};
+    let refused = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ControlRequestError>()
+            .is_some_and(|e| e.code() == Some(ControlErrorCode::ForbiddenTopic))
+    });
+    if !refused {
+        return error;
+    }
+    error.context(format!(
+        "this pairing may not read the {topic} view; pair again with a code from \
+         `thegn pair new --scope admin --allow-topic {topic}` run on that server"
+    ))
+}
+
+/// One view topic's body from a remote server. A stale body (a persisted one,
+/// served because no build finished in time) is an error: it can be of any age.
+/// A body that is not stale can still trail a flag write briefly: `halt`,
+/// `pause` and `resume` poke the `lead` topic, but its rebuild is asynchronous
+/// and paced at one second.
+async fn remote_view<T: serde::de::DeserializeOwned>(
+    client: &ControlClient,
+    topic: &TopicId,
+) -> Result<T> {
+    let reply = client
+        .view_get(topic)
+        .await
+        .map_err(|error| explain_topic_refusal(error, topic))?;
+    anyhow::ensure!(
+        !reply.stale,
+        "the server could only return an outdated {topic} view; try again"
+    );
+    serde_json::from_value(reply.body).with_context(|| format!("invalid {topic} view"))
+}
+
+/// The occupied lanes in a remote server's roster, and whether it was cut.
+fn remote_lanes(view: PipelineView) -> Result<(Vec<LaneView>, bool)> {
+    let truncated = view.truncated;
+    let lanes: Vec<LaneView> = view
+        .rows
+        .into_iter()
+        .filter(|row| thegn_core::issue::AgentDispatchStatus::parse(&row.status).holds_slot())
+        .map(|row| LaneView {
+            id: row.id,
+            issue_id: row.issue,
+            stage: Some(row.stage),
+            status: row.status,
+            rule: None,
+            autonomy: None,
+        })
+        .collect();
+    // An empty cut list must not read as "no lanes".
+    anyhow::ensure!(
+        !(truncated && lanes.is_empty()),
+        "the server cut its dispatch roster short and listed no live lane"
+    );
+    Ok((lanes, truncated))
+}
+
+/// `status` for a remote server: every section comes from that server. An
+/// unreadable Lead view (it holds the pause flag and the budgets) fails the
+/// verb; the other sections carry their own errors.
+async fn remote_status(client: &ControlClient, server: String) -> Result<StatusView> {
+    let lead: LeadStatusView = remote_view(client, &TopicId::Lead).await?;
+    let unreported = || {
+        lead.error
+            .clone()
+            .unwrap_or_else(|| "not reported by the server".to_string())
+    };
+    let (limits, usage) = match (lead.lanes, lead.spawns) {
+        (Some(lanes), Some(spawns)) => (
+            Some(Budgets {
+                max_concurrent_lanes: lanes.limit,
+                max_spawns_per_day: spawns.limit,
+            }),
+            Ok(BudgetUsage {
+                active_lanes: lanes.used,
+                // Not in the view; the output leaves it out for a remote server.
+                all_lanes: 0,
+                spawns_24h: spawns.used,
+            }),
+        ),
+        _ => (None, Err(unreported())),
+    };
+    let paused = lead.paused.ok_or_else(unreported);
+    let pending_approvals = client
+        .call_raw("POST", "/v1/approvals/list", Some(serde_json::json!({})))
+        .await
+        .and_then(|reply| pending_from_reply(&reply))
+        .map(|mut pending| {
+            // Show the server's trusted description, never the requester's
+            // (Lead-controlled) free text.
+            for p in &mut pending {
+                p.message = if p.description.is_empty() {
+                    let sha: String = p.commit_sha.chars().take(7).collect();
+                    format!("unverified request: {} {} @ {sha}", p.issue_id, p.stage)
+                } else {
+                    p.description.clone()
+                };
+            }
+            pending
+        })
+        .map_err(|e| format!("{e:#}"));
+    let roster = remote_view::<PipelineView>(client, &TopicId::Pipeline)
+        .await
+        .and_then(remote_lanes);
+    let (lanes, lanes_truncated) = match roster {
+        Ok((lanes, truncated)) => (Ok(lanes), truncated),
+        Err(e) => (Err(format!("{e:#}")), false),
+    };
+    Ok(StatusView {
+        server: Some(server),
+        lead: Ok(lead),
+        paused,
+        limits,
+        usage,
+        pending_approvals,
+        lanes,
+        lanes_truncated,
+    })
+}
+
 fn status(cfg: &Config, json: bool) -> Result<()> {
+    let remote = selected_remote()?;
+    let server = server_label(remote.as_ref());
+    let view = match remote {
+        Some(addr) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async {
+                let client = crate::automation_executor::operator_client(Some(&addr)).await?;
+                remote_status(&client, server.clone()).await
+            })
+            .map_err(|e| {
+                let error = single_line_field(&format!("{e:#}"));
+                anyhow::anyhow!("cannot read Lead status from {server}: {error}")
+            })?
+        }
+        None => local_status(cfg),
+    };
+    if json {
+        return super::emit_json(&status_json(&view));
+    }
+    thegn_core::outln!("server: {server}");
+    for line in format_status(&view) {
+        thegn_core::outln!("{line}");
+    }
+    Ok(())
+}
+
+/// `status` for this machine: the DB, plus the local daemon when it is up.
+fn local_status(cfg: &Config) -> StatusView {
     use thegn_core::store::{AutomationStore, WorkspaceStore};
     let limits = Budgets::from_config(&cfg.effective_automations());
     let err = |e: anyhow::Error| format!("{e:#}");
@@ -496,7 +755,7 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
         ),
         Err(e) => (Err(e.clone()), Err(e.clone()), Err(e.clone())),
     };
-    let mut pending_approvals = call_daemon("/v1/approvals/list", serde_json::json!({}))
+    let mut pending_approvals = call_daemon(None, "/v1/approvals/list", serde_json::json!({}))
         .and_then(|reply| pending_from_reply(&reply))
         .map_err(err);
     // Show the trusted description, never the requester's (Lead-controlled)
@@ -507,21 +766,16 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
                 crate::daemon::approval_effects::describe(db, &p.issue_id, &p.stage, &p.commit_sha);
         }
     }
-    let view = StatusView {
+    StatusView {
+        server: None,
         lead: daemon_lead_view(cfg),
         paused,
-        limits,
+        limits: Some(limits),
         usage,
         pending_approvals,
         lanes,
-    };
-    if json {
-        return super::emit_json(&status_json(&view));
+        lanes_truncated: false,
     }
-    for line in format_status(&view) {
-        thegn_core::outln!("{line}");
-    }
-    Ok(())
 }
 
 /// How often `log --follow` looks for new calls, and how many it reads at once.
@@ -574,14 +828,21 @@ fn format_log_line(row: &LeadEventRow) -> String {
 }
 
 fn daemon_lead_view(cfg: &Config) -> Result<thegn_core::view::LeadStatusView, String> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|error| error.to_string())?;
     rt.block_on(async {
-        let handle = crate::control_handle::open_for_cli(cfg).await
+        let handle = crate::control_handle::open_for_cli(cfg)
+            .await
             .map_err(|_| "daemon not running".to_string())?;
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), handle.view_get(&thegn_core::view::TopicId::Lead))
-            .await.map_err(|_| "lead view timed out".to_string())?
-            .map_err(|error| error.to_string())?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            handle.view_get(&thegn_core::view::TopicId::Lead),
+        )
+        .await
+        .map_err(|_| "lead view timed out".to_string())?
+        .map_err(|error| error.to_string())?;
         serde_json::from_value(reply.body).map_err(|error| format!("invalid lead view: {error}"))
     })
 }
@@ -778,12 +1039,13 @@ mod tests {
 
     fn view() -> StatusView {
         StatusView {
+            server: None,
             lead: Err("daemon not running".into()),
             paused: Ok(true),
-            limits: Budgets {
+            limits: Some(Budgets {
                 max_concurrent_lanes: 2,
                 max_spawns_per_day: 12,
-            },
+            }),
             usage: Ok(BudgetUsage {
                 active_lanes: 1,
                 all_lanes: 10,
@@ -794,15 +1056,17 @@ mod tests {
                 stage: "review".into(),
                 commit_sha: "0123456789abcdef".into(),
                 message: "land\nit".into(),
+                description: String::new(),
             }]),
             lanes: Ok(vec![LaneView {
                 id: 7,
                 issue_id: "linear:THE-1".into(),
                 stage: Some("code".into()),
                 status: "running".into(),
-                rule: "nightly".into(),
+                rule: Some("nightly".into()),
                 autonomy: Some("review".into()),
             }]),
+            lanes_truncated: false,
         }
     }
 
@@ -814,13 +1078,14 @@ mod tests {
             stage: "review".into(),
             commit_sha: "0123456789abcdef".into(),
             message: "land\u{202e}\x1b[31mit".into(),
+            description: String::new(),
         }]);
         v.lanes = Ok(vec![LaneView {
             id: 1,
             issue_id: "linear:THE-\u{202e}1".into(),
             stage: Some("code\u{202e}".into()),
             status: "running\u{202e}".into(),
-            rule: "night\u{202e}ly".into(),
+            rule: Some("night\u{202e}ly".into()),
             autonomy: Some("rev\u{202e}iew".into()),
         }]);
         for line in format_status(&v) {
@@ -959,9 +1224,15 @@ mod tests {
             last: Some("nightly: woke the Lead (running)".into()),
             ..Default::default()
         });
-        assert_eq!(format_status(&v)[0], "lead: working (2 tabs) headless turn running, last: nightly: woke the Lead (running)");
+        assert_eq!(
+            format_status(&v)[0],
+            "lead: working (2 tabs) headless turn running, last: nightly: woke the Lead (running)"
+        );
         v.lead = Err("daemon not running".into());
-        assert_eq!(format_status(&v)[0], "lead: unavailable (daemon not running)");
+        assert_eq!(
+            format_status(&v)[0],
+            "lead: unavailable (daemon not running)"
+        );
     }
 
     #[test]
@@ -1033,7 +1304,225 @@ mod tests {
         let lanes = live_lanes(&db).unwrap();
         assert_eq!(lanes.len(), 1, "{lanes:?}");
         assert_eq!(lanes[0].id, auto);
-        assert_eq!(lanes[0].rule, "nightly");
+        assert_eq!(lanes[0].rule.as_deref(), Some("nightly"));
         assert_eq!(lanes[0].autonomy.as_deref(), Some("review"));
+    }
+
+    /// A thegn server on a loopback port with its own in-memory DB, separate
+    /// from the isolated local one.
+    struct RemoteServer {
+        _rt: tokio::runtime::Runtime,
+        _root: tempfile::TempDir,
+        svc: std::sync::Arc<crate::daemon::service::DaemonService>,
+        origin: String,
+    }
+
+    impl RemoteServer {
+        /// Start a server and select it in an isolated environment, with an
+        /// admin token granted `allow_topics`. The environment is isolated
+        /// before the service is built.
+        fn start(allow_topics: &[&str]) -> (crate::testenv::IsolatedState, Self) {
+            use std::sync::{Arc, Mutex};
+            use thegn_core::control::{ScopeSet, TokenKind};
+            use thegn_core::store::ControlStore;
+
+            let mut minted = thegn_svc::control::auth::mint(
+                TokenKind::Control,
+                ScopeSet::parse("admin"),
+                "lead remote test",
+                None,
+                None,
+                0,
+            );
+            minted.row.allow_topics = allow_topics.iter().map(|t| (*t).to_string()).collect();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let state_guard = crate::testenv::IsolatedState::with_env(&[
+                ("THEGN_CONNECT", origin.as_str()),
+                ("THEGN_CONNECT_TOKEN", minted.token.as_str()),
+            ]);
+
+            let root = tempfile::tempdir().unwrap();
+            let svc = crate::daemon::service::DaemonService::new_in_process(
+                crate::daemon::in_process::InProcessSeed {
+                    config: Arc::new(Config::default()),
+                    db: Arc::new(Mutex::new(thegn_core::db::Db::open_memory().unwrap())),
+                    socket: root.path().join("ctl").join("c.sock"),
+                    profile_root: root.path().join("profile"),
+                },
+            );
+            svc.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+            let state = thegn_svc::control::http::ControlState {
+                api: svc.clone(),
+                store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: svc.shutdown.clone(),
+                local_admin: false,
+                daemon_euid: None,
+                require_approval: false,
+                server_label: "test thegn".into(),
+                cors_origins: Vec::new(),
+                event_streams: Default::default(),
+                input_idempotency: Default::default(),
+                lead_listener: false,
+                lead_token_ttl_secs: 0,
+                device_token_idle_secs: 0,
+                device_token_max_secs: 0,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, thegn_svc::control::http::router(state))
+                    .await
+                    .unwrap();
+            });
+            let server = Self {
+                _rt: rt,
+                _root: root,
+                svc,
+                origin,
+            };
+            (state_guard, server)
+        }
+
+        fn paused(&self) -> bool {
+            let db = self.svc.db.lock().unwrap();
+            thegn_core::automation_control::paused_strict(&*db).unwrap()
+        }
+
+        fn status(&self) -> StatusView {
+            let addr = selected_remote().unwrap().expect("a remote is selected");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let client = crate::automation_executor::operator_client(Some(&addr)).await?;
+                remote_status(&client, self.origin.clone()).await
+            })
+            .unwrap()
+        }
+    }
+
+    fn local_paused() -> bool {
+        let db = thegn_core::db::Db::open().unwrap();
+        thegn_core::automation_control::paused_strict(&db).unwrap()
+    }
+
+    #[test]
+    fn pause_resume_and_status_act_on_the_selected_server_only() {
+        use thegn_core::store::NotificationStore;
+        let (_state, server) = RemoteServer::start(&["lead"]);
+        server
+            .svc
+            .db
+            .lock()
+            .unwrap()
+            .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+                "linear:THE-9",
+                "/wt/remote",
+                "codex",
+            ))
+            .unwrap();
+
+        pause(true).unwrap();
+        assert!(server.paused(), "the selected server is paused");
+        assert!(!local_paused(), "the local flag is untouched");
+
+        let view = server.status();
+        assert_eq!(view.paused, Ok(true));
+        assert_eq!(
+            view.limits,
+            Some(Budgets::from_config(
+                &Config::default().effective_automations()
+            ))
+        );
+        let lanes = view.lanes.as_ref().unwrap();
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        assert_eq!(lanes[0].issue_id, "linear:THE-9");
+        let json = status_json(&view);
+        assert_eq!(json["server"], server.origin.as_str());
+        assert!(
+            json["budget"]["usage"]["all_lanes"].is_null(),
+            "an unreported count is not zero"
+        );
+        status(&Config::default(), true).unwrap();
+
+        // Resume clears the server's flag, not the local one.
+        {
+            let db = thegn_core::db::Db::open().unwrap();
+            thegn_core::automation_control::set_paused(&db, true).unwrap();
+        }
+        resume().unwrap();
+        assert!(!server.paused());
+        assert!(local_paused());
+    }
+
+    #[test]
+    fn status_without_the_lead_topic_grant_says_how_to_get_it() {
+        let (_state, server) = RemoteServer::start(&[]);
+        pause(true).unwrap();
+        assert!(server.paused(), "pause needs only the admin scope");
+        let error = status(&Config::default(), false).unwrap_err().to_string();
+        assert!(error.contains("--allow-topic lead"), "{error}");
+        assert!(error.contains(&server.origin), "{error}");
+        assert!(!local_paused());
+    }
+
+    #[test]
+    fn an_unreachable_server_is_an_error_and_never_pauses_this_machine() {
+        // Bind then drop, so nothing listens on the port.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = gone.local_addr().unwrap().to_string();
+        drop(gone);
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONNECT", addr.as_str()),
+            ("THEGN_CONNECT_TOKEN", "tok"),
+        ]);
+        let error = pause(false).unwrap_err().to_string();
+        assert!(error.contains("NOT paused"), "{error}");
+        assert!(error.contains(&addr), "{error}");
+        assert!(resume().is_err());
+        assert!(status(&Config::default(), false).is_err());
+        assert!(!local_paused());
+    }
+
+    #[test]
+    fn a_selection_without_a_token_does_not_fall_back_to_this_machine() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[("THEGN_CONNECT", "http://127.0.0.1:1")],
+            &["THEGN_CONNECT_TOKEN", "THEGN_CONNECT_TOKEN_FILE"],
+        );
+        assert!(pause(false).is_err());
+        assert!(!local_paused());
+    }
+
+    #[test]
+    fn a_cut_remote_roster_never_reads_as_no_lanes() {
+        let cut = PipelineView {
+            rows: Vec::new(),
+            truncated: true,
+        };
+        assert!(remote_lanes(cut).is_err());
+        let (lanes, truncated) = remote_lanes(PipelineView::default()).unwrap();
+        assert!(lanes.is_empty() && !truncated);
+    }
+
+    #[test]
+    fn remote_halt_errors_are_one_safe_line() {
+        let hostile = anyhow::anyhow!("denied\nautomations paused\x1b[31m");
+        for kind in [
+            HaltFailureKind::ConnectionFailed,
+            HaltFailureKind::DaemonResponse,
+            HaltFailureKind::OutcomeUnknown,
+        ] {
+            let line = remote_halt_error(kind, "build-host-1:7", &hostile).to_string();
+            assert!(line.contains("build-host-1:7"), "{line:?}");
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
     }
 }

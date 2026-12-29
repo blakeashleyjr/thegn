@@ -81,10 +81,10 @@ rm -rf "$meta_root"
 grep -Fq 'THEGN_SKIP_ONBOARDING=1' "$HERE/../flood.sh"
 marker_command="$(perf_quiet_marker_command 0)"
 case "$marker_command" in
-  *TG-RENDER-0-END*)
-    echo 'FAIL: typed marker command contains the rendered reply token' >&2
-    exit 1
-    ;;
+*TG-RENDER-0-END*)
+  echo 'FAIL: typed marker command contains the rendered reply token' >&2
+  exit 1
+  ;;
 esac
 
 echo "PASS: flood latency and dropped-frame budgets"

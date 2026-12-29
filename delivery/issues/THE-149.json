@@ -1,0 +1,7 @@
+{
+  "issue": "THE-149",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "bind-identity-commit-signing"
+  ]
+}

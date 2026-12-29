@@ -1,0 +1,12 @@
+{
+  "change": "bound-daemon-footprint",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3052",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Bound and document daemon idle resources, with PTY thread and descriptor recovery after session teardown."
+}

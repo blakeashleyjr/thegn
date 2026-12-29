@@ -1,0 +1,13 @@
+{
+  "change": "the-2800-provider-provision-failure",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2800",
+      "project": "Sandbox & Remote 01: Truth and fixes"
+    }
+  ],
+  "summary": "Failed provider env up destroys the sandbox it created and explains blocked Nix egress.",
+  "delivered_at": "2026-11-30"
+}

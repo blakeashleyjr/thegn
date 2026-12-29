@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PaneRequestId(u64);
 
-static NEXT_PANE_REQUEST_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_PANE_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PANE_REQUEST_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 fn pane_request_nonce() -> u64 {
@@ -367,10 +366,19 @@ mod tests {
 
         let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         assert_ne!(first, second);
-        assert!(log.contains(&format!("request_id={}", first.value())), "{log}");
-        assert!(log.contains(&format!("request_id={}", second.value())), "{log}");
+        assert!(
+            log.contains(&format!("request_id={}", first.value())),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!("request_id={}", second.value())),
+            "{log}"
+        );
         assert!(log.contains("spec_worker_complete"), "{log}");
-        assert!(log.contains("pane.host_spawn_and_session_schedule"), "{log}");
+        assert!(
+            log.contains("pane.host_spawn_and_session_schedule"),
+            "{log}"
+        );
         assert!(log.contains("bridge_open_start"), "{log}");
         assert!(log.contains("elapsed_us=17"), "{log}");
         assert!(log.contains("duration_us="), "{log}");

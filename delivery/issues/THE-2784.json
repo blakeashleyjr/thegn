@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2784",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "the-2784-perf-harness-host-assumptions"
+  ]
+}

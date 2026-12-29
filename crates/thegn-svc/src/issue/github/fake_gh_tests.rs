@@ -646,7 +646,10 @@ async fn worktree_host_selection_retries_after_transient_auth_probe() {
                 .starts_with("auth status --hostname ghe.example")
         })
         .count();
-    assert_eq!(probes, 2, "a transient failure is retried for the next remote");
+    assert_eq!(
+        probes, 2,
+        "a transient failure is retried for the next remote"
+    );
 }
 
 /// Regression (HUNT2-perf-svc-25): a transient `ssh -G` failure is retried for

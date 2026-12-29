@@ -1,0 +1,12 @@
+{
+  "change": "bare-lane-owner-marker",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2599",
+      "project": "Host Lifecycle & Reliability"
+    }
+  ],
+  "summary": "Bare target lanes can be reclaimed from verified owner markers; marker production and worktree-store verification remain open."
+}

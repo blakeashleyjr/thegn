@@ -20,7 +20,7 @@ surface: it reads overviews and notifications, opens workers, writes a few
 automation rules and asks you for approvals. It never edits a repository and
 it never lands work itself.
 
-On the dev channel `[lead]` always applies. On stable
+On the dev channel (see [[release-channels]]) `[lead]` always applies. On stable
 the Lead is a **preview**: `[lead]` is ignored unless `preview = true` is set
 under it, which the in-app setup writes for you. Until then the sidebar shows
 one "Lead — set up" row, on either channel.
@@ -146,8 +146,7 @@ open until that evidence is recorded.
 `thegn lead login` runs the Lead agent's own login in your terminal, on the
 host network, from a fresh temporary directory. It copies the credentials
 file into the Lead's private home and seeds `.claude.json` only when that file
-is absent there. On macOS, where Claude Code saves its login to the keychain,
-the login is moved from there into that file. `thegn lead login --mcp
+is absent there. On macOS, where Claude Code saves its login to the keychain, the login is moved into that file, so the Lead can use it even when `macos_keychain = false`. `thegn lead login --mcp
 <server>` does the same for one of the Lead's MCP servers (it must be listed in
 `[lead] mcp_profile`), using temporary package caches and copying back only
 token files. The Lead cannot influence either login. The verb is refused

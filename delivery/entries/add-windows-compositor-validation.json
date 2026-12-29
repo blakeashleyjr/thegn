@@ -1,0 +1,12 @@
+{
+  "change": "add-windows-compositor-validation",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-145",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Interactive compositor behavior still requires real Windows validation."
+}

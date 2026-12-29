@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2599",
+  "project": "Host Lifecycle & Reliability",
+  "changes": [
+    "bare-lane-owner-marker"
+  ]
+}

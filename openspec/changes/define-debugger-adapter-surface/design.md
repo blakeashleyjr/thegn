@@ -26,11 +26,11 @@ and runtime path exist.
 
 ## Shape comparison
 
-| Shape | Decision | Reason |
-| --- | --- | --- |
-| Native closed adapters | Adopt the narrow host seam with a fixed one-entry supported list and explicit CLI selector | It preserves a typed operation boundary without granting config or plugin code command execution. The selector accepts only the built-in `bugstalker` ID. |
-| Runtime plugin provider | Defer | The plugin runtime has no debugger lifecycle, process authority contract, or host-rendered debugger surface. `DebugAdapter` in the plugin wire remains reserved and rejected during negotiation. |
-| Host-owned DAP client with provider-neutral launch/transport configuration | Defer | A DAP client would add protocol state, transport ownership, credentials/ports, cancellation, reconnection, payload bounds, and UI/lifecycle responsibilities. This issue does not adopt those operations or make a DAP support claim. |
+| Shape                                                                      | Decision                                                                                   | Reason                                                                                                                                                                                                                                |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native closed adapters                                                     | Adopt the narrow host seam with a fixed one-entry supported list and explicit CLI selector | It preserves a typed operation boundary without granting config or plugin code command execution. The selector accepts only the built-in `bugstalker` ID.                                                                             |
+| Runtime plugin provider                                                    | Defer                                                                                      | The plugin runtime has no debugger lifecycle, process authority contract, or host-rendered debugger surface. `DebugAdapter` in the plugin wire remains reserved and rejected during negotiation.                                      |
+| Host-owned DAP client with provider-neutral launch/transport configuration | Defer                                                                                      | A DAP client would add protocol state, transport ownership, credentials/ports, cancellation, reconnection, payload bounds, and UI/lifecycle responsibilities. This issue does not adopt those operations or make a DAP support claim. |
 
 BugStalker remains the default and only implementation. It is also the
 compatibility fallback because there is no alternate supported adapter. The

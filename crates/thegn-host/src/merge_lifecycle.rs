@@ -4072,9 +4072,7 @@ mod tests {
             db.del_workspace(&root_s).unwrap();
             db.put_workspace(&alias_s, "repo alias", "git").unwrap();
             db.put_workspace(&root_s, "repo", "git").unwrap();
-            let fid = db
-                .ensure_folder(&alias_s, folder, "repo", "repo")
-                .unwrap();
+            let fid = db.ensure_folder(&alias_s, folder, "repo", "repo").unwrap();
             db.set_worktree_folder(&feat_s, Some(fid)).unwrap();
 
             apply(

@@ -147,17 +147,13 @@ async fn fire_at(
         });
     }
     if !status.is_success() {
-        let message = crate::provider::response_bytes(
-            response,
-            "routine",
-            "fire",
-            limits.body_limit,
-        )
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ErrorEnvelope>(&bytes).ok())
-        .and_then(|envelope| envelope.error.map(|error| error.message))
-        .unwrap_or_default();
+        let message =
+            crate::provider::response_bytes(response, "routine", "fire", limits.body_limit)
+                .await
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ErrorEnvelope>(&bytes).ok())
+                .and_then(|envelope| envelope.error.map(|error| error.message))
+                .unwrap_or_default();
         let mapped = super::errors::map_error(&message);
         return Err(format!(
             "routine_http_error: HTTP {}: {}",
@@ -423,7 +419,12 @@ mod tests {
         };
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            fire_at("task", &opts, reqwest::Url::parse(&endpoint).unwrap(), limits),
+            fire_at(
+                "task",
+                &opts,
+                reqwest::Url::parse(&endpoint).unwrap(),
+                limits,
+            ),
         )
         .await
         .expect("fire_at must honour its own timeout");
@@ -440,7 +441,8 @@ mod tests {
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
-            let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+            let header =
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
             stream.write_all(header).unwrap_or(());
             stream.write_all(&[b'a'; 4096]).unwrap_or(());
         });
@@ -454,7 +456,13 @@ mod tests {
             timeout: Duration::from_secs(2),
             body_limit: 1024,
         };
-        let result = fire_at("task", &opts, reqwest::Url::parse(&endpoint).unwrap(), limits).await;
+        let result = fire_at(
+            "task",
+            &opts,
+            reqwest::Url::parse(&endpoint).unwrap(),
+            limits,
+        )
+        .await;
         assert!(result.unwrap_err().starts_with("routine_response_invalid:"));
     }
 
@@ -472,7 +480,13 @@ mod tests {
             timeout: Duration::from_secs(2),
             body_limit: 1024,
         };
-        let result = fire_at("task", &opts, reqwest::Url::parse(&endpoint).unwrap(), limits).await;
+        let result = fire_at(
+            "task",
+            &opts,
+            reqwest::Url::parse(&endpoint).unwrap(),
+            limits,
+        )
+        .await;
         assert!(result.unwrap_err().starts_with("routine_response_invalid:"));
     }
 

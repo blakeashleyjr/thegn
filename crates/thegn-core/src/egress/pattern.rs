@@ -696,7 +696,12 @@ mod tests {
     fn allows_skips_normalisation_when_no_pattern_needs_the_name() {
         let cases: [(HostRules, &str, u16, bool); 4] = [
             (rules(&[], &[]), "B\u{fc}cher.de", 443, true),
-            (rules(&["example.com"], &["*"]), "B\u{fc}cher.de", 443, false),
+            (
+                rules(&["example.com"], &["*"]),
+                "B\u{fc}cher.de",
+                443,
+                false,
+            ),
             (rules(&["*"], &[]), "B\u{fc}cher.de", 443, true),
             (
                 rules(&["a.example:8443"], &["b.example:9443"]),

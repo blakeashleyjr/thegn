@@ -1,0 +1,13 @@
+{
+  "change": "poll-open-pr-feed-once-per-repo-ttl",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2775",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Share the repository-wide open-PR feed poll across focused worktrees for the configured PR interval.",
+  "delivered_at": "2026-11-27"
+}

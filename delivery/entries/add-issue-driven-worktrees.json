@@ -1,0 +1,12 @@
+{
+  "change": "add-issue-driven-worktrees",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-125",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Tracker-driven worktree start and optional agent launch are implemented; end-to-end context and persistence verification remain open."
+}

@@ -96,7 +96,7 @@ THEGN_REMOTE_CMD='exit 0' run >"$tmp/out2" 2>&1 || fail "a passing gate did not 
 grep -q '^fake$' "$tmp/ssh-destinations" || fail "SSH host was not passed as a destination"
 
 # 2a. Deterministic disk probes cover exact-floor admission and below-floor refusal.
-REMOTE_DF_KIB=41943040 THEGN_REMOTE_CMD='exit 0' run >"$tmp/out-at-floor" 2>&1 || \
+REMOTE_DF_KIB=41943040 THEGN_REMOTE_CMD='exit 0' run >"$tmp/out-at-floor" 2>&1 ||
   fail "an at-floor gate did not exit 0"
 REMOTE_DF_KIB=419430400 THEGN_REMOTE_MIN_FREE_GIB=040 THEGN_REMOTE_CMD='exit 0' run \
   >"$tmp/out-leading-zero" 2>&1 || fail "decimal leading-zero floor was not normalized"
@@ -125,7 +125,7 @@ metachar_host='fake$(touch injected)'
 REMOTE_DF_KIB=41943040 THEGN_REMOTE_CMD='exit 0' \
   PATH="$tmp/bin:$PATH" FAKE_HOME=$fakehome THEGN_REMOTE_SSH="$tmp/ssh" \
   THEGN_REMOTE_OS=unix THEGN_REMOTE_DIR=rt \
-  "$repo/scripts/test-remote.sh" "$metachar_host" >"$tmp/out-metachar" 2>&1 || \
+  "$repo/scripts/test-remote.sh" "$metachar_host" >"$tmp/out-metachar" 2>&1 ||
   fail "metacharacter destination changed the generated gate"
 [ ! -e "$fakehome/injected" ] || fail "destination text executed remotely"
 
