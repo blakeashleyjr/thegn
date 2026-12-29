@@ -627,6 +627,21 @@ include raw provider text in the diagnostic.
   otherwise, fenced on the run that opened it so a republished session or a
   supervisor verdict is never overwritten, and a timeout leaves the row running
 
+#### Scenario: A remote daemon never receives this host's dispatch state
+
+- **WHEN** `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` name an address other
+  than the Lead listener this host's own daemon published, and `thegn agent run`
+  is given `--track`, `--env` or `--pull`, or a plain `thegn session open` is
+  given `--track`
+- **THEN** the command refuses before opening a session, names the flags and the
+  address, changes no dispatch row or env selection, and `agent run --json`
+  emits `status: "refused"` with `refused.reason` of `remote_daemon`
+- **AND** an `agent run` without those flags opens the session with no dispatch
+  row id, and does not pin an env, provision a sandbox or stop a machine from
+  this host
+- **AND** if the address does not answer, the error names the address instead of
+  the Lead listener
+
 #### Scenario: A pane that refused to start is a failed run
 
 - **WHEN** `thegn agent run --wait` observes its session exit and the last

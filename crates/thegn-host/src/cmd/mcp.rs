@@ -1866,7 +1866,7 @@ fn notification_control_error_message(error: anyhow::Error) -> String {
         });
     let endpoint_failure = error
         .to_string()
-        .contains("THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable")
+        .starts_with("THEGN_CONTROL_ADDR is set but the daemon")
         || error
             .to_string()
             .starts_with("no thegn pane daemon is running")
