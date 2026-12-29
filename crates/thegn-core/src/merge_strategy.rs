@@ -663,10 +663,19 @@ mod tests {
     }
 
     #[test]
-    fn json_array_union_handles_delivery_index_entries() {
-        let registry: serde_json::Value =
-            serde_json::from_str(include_str!("../../../delivery/index.json"))
-                .expect("delivery index fixture parses");
+    fn json_array_union_handles_delivery_style_entries() {
+        let registry = serde_json::json!({
+            "$schema": "./schema.json",
+            "schema_version": 1,
+            "projects": ["P"],
+            "entries": [{
+                "change": "a-change",
+                "lifecycle": "active",
+                "disposition": "alpha-delivery",
+                "owners": [{"issue": "THE-1", "project": "P"}],
+                "summary": "Synthetic entry for merge strategy tests."
+            }]
+        });
         let entries = registry["entries"]
             .as_array()
             .expect("delivery index entries are an array");
@@ -696,7 +705,7 @@ mod tests {
             sort_order: None,
         };
         let merged = json_array_union_with_rule(&base, &ours, &theirs, &rule)
-            .expect("real delivery registry appends merge");
+            .expect("delivery-style registry appends merge");
         let parsed: serde_json::Value =
             serde_json::from_str(&merged).expect("delivery registry remains valid JSON");
 
@@ -999,7 +1008,10 @@ mod tests {
             "deleting the shared blank line must fail closed"
         );
         assert_eq!(union("", "\n", "").expect("added blank line"), "\n");
-        assert_eq!(union("\n", "\n", "\nx\n").expect("append after blank line"), "\nx\n");
+        assert_eq!(
+            union("\n", "\n", "\nx\n").expect("append after blank line"),
+            "\nx\n"
+        );
     }
 
     #[test]

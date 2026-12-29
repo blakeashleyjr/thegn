@@ -1,0 +1,7 @@
+{
+  "issue": "THE-107",
+  "project": "Plugin UI Platform",
+  "changes": [
+    "decide-plugin-ui-extension-surfaces"
+  ]
+}

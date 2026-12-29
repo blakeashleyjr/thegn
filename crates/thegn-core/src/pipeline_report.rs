@@ -652,12 +652,9 @@ fn is_explicit_gate_failure(result: &str) -> bool {
         || has_word("failure")
         || has_phrase(&["not", "run"])
         || has_phrase(&["did", "not", "run"])
-        || words.windows(2).any(|pair| {
-            pair[0] == "exit"
-                && pair[1]
-                    .parse::<u64>()
-                    .is_ok_and(|code| code != 0)
-        })
+        || words
+            .windows(2)
+            .any(|pair| pair[0] == "exit" && pair[1].parse::<u64>().is_ok_and(|code| code != 0))
 }
 
 /// A report claiming PASS while citing no gate result.

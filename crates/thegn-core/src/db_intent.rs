@@ -158,7 +158,7 @@ mod tests {
         let take = std::thread::spawn(move || {
             let result = take_intents_after_read(&db, "focus_workspace", || {
                 read_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             });
             (result, db)
         });
@@ -167,7 +167,9 @@ mod tests {
         let (commit_now_tx, commit_now_rx) = mpsc::channel();
         let (commit_tx, commit_rx) = mpsc::channel();
         let commit = std::thread::spawn(move || {
-            match commit_now_rx.recv_timeout(Duration::from_secs(1)) {
+            // Much longer than the coordinator waits below: with equal waits
+            // the writer could stop listening before the coordinator sends.
+            match commit_now_rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     panic!("take contention coordinator stopped before commit")
@@ -184,7 +186,7 @@ mod tests {
                 panic!("take exited before the contention writer committed")
             }
         }
-        commit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        commit_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         release_tx.send(()).unwrap();
         commit.join().unwrap();
         let (result, db) = take.join().unwrap();

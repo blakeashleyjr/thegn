@@ -555,11 +555,9 @@ mod tests {
 
         let payload = Box::new(crate::fleet_read::FleetSnapshot::default());
         let payload_ptr = &*payload as *const crate::fleet_read::FleetSnapshot;
-        let delivered = scheduled_delivery(
-            Some(&fence),
-            crate::hydrate::RefreshKind::Fleet(payload),
-        )
-        .expect("current tagged delivery");
+        let delivered =
+            scheduled_delivery(Some(&fence), crate::hydrate::RefreshKind::Fleet(payload))
+                .expect("current tagged delivery");
         match delivered {
             crate::hydrate::RefreshKind::Scheduled { generation, kind } => {
                 assert_eq!(generation, 7);

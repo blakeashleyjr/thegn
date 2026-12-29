@@ -1,0 +1,16 @@
+{
+  "change": "update-available-notice",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2777",
+      "project": "Distribution & Release Readiness"
+    },
+    {
+      "issue": "THE-2987",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Check the ten-release GitHub list daily, select the newest applicable semantic version by build policy, retain both selections and ETag state, and report release found, no release found, or request error in doctor."
+}

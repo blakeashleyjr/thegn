@@ -280,7 +280,7 @@ HOST_THREAD_GROWTH_CEILING="$THREAD_GROWTH_CEILING"
 for ceiling_name in ZOMBIE_CEILING CHILD_GROWTH_CEILING FD_GROWTH_CEILING \
   THREAD_GROWTH_CEILING SYSCR_RATE_CEILING DB_FD_CEILING THREAD_PEAK_CEILING; do
   ceiling_value="${!ceiling_name}"
-  if [[ ! "$ceiling_value" =~ ^[0-9]+$ ]]; then
+  if [[ ! $ceiling_value =~ ^[0-9]+$ ]]; then
     echo "FAIL: $ceiling_name must be a non-negative decimal integer" >&2
     exit 1
   fi
@@ -1768,12 +1768,12 @@ fi
 # path — the one that leaked 4,408 children — actually runs.
 if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
   if [ -n "$RSS_CEILING" ]; then
-    if [[ ! "${RSS_PEAK:-}" =~ ^[0-9]+$ ]] || [ "${RSS_PEAK:-0}" -le 0 ]; then
+    if [[ ! ${RSS_PEAK:-} =~ ^[0-9]+$ ]] || [ "${RSS_PEAK:-0}" -le 0 ]; then
       echo 'FAIL: host RSS sample is missing or invalid while RSS gating is enabled' >&2
       exit 1
     fi
-    if [ "$SCENARIO" = soak-daemon ] && \
-      { [[ ! "${RSS_DAEMON_JSON:-}" =~ ^[0-9]+$ ]] || [ "${RSS_DAEMON_JSON:-0}" -le 0 ]; }; then
+    if [ "$SCENARIO" = soak-daemon ] &&
+      { [[ ! ${RSS_DAEMON_JSON:-} =~ ^[0-9]+$ ]] || [ "${RSS_DAEMON_JSON:-0}" -le 0 ]; }; then
       echo 'FAIL: daemon RSS sample is missing or invalid while RSS gating is enabled' >&2
       exit 1
     fi

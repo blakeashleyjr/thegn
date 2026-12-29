@@ -474,12 +474,14 @@ impl FoldGit for PlumbingAdapter {
                         });
                     }
                     let base = CliGit.merge_base(&self.loc, ours, theirs)?;
-                    Ok(match self.resolve_conflict(base.as_deref(), ours, theirs, tree, paths) {
-                        MergeOutcome::Clean { tree } => MergeOutcome::Clean {
-                            tree: self.strip(tree)?,
+                    Ok(
+                        match self.resolve_conflict(base.as_deref(), ours, theirs, tree, paths) {
+                            MergeOutcome::Clean { tree } => MergeOutcome::Clean {
+                                tree: self.strip(tree)?,
+                            },
+                            other => other,
                         },
-                        other => other,
-                    })
+                    )
                 }
             }
         })
@@ -5692,7 +5694,14 @@ mod tests {
         git(&repo.dir, &["rm", "-q", ".lane/report.md"]);
         git(
             &repo.dir,
-            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete scratch"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "delete scratch",
+            ],
         );
 
         let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
@@ -5721,7 +5730,12 @@ mod tests {
         let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(!report.advanced);
         assert_eq!(report.deferred.len(), 1);
-        assert!(report.deferred[0].paths.iter().any(|path| path == "base.txt"));
+        assert!(
+            report.deferred[0]
+                .paths
+                .iter()
+                .any(|path| path == "base.txt")
+        );
     }
 
     #[test]
@@ -5738,10 +5752,12 @@ mod tests {
         config.strip_paths.clear();
         let report = run_fold(&config, &added.dir, added.branch_set()).unwrap();
         assert!(report.advanced);
-        assert!(added
-            .out(&["ls-tree", "-r", "--name-only", "main"])
-            .lines()
-            .any(|path| path == ".lane/report.md"));
+        assert!(
+            added
+                .out(&["ls-tree", "-r", "--name-only", "main"])
+                .lines()
+                .any(|path| path == ".lane/report.md")
+        );
     }
 
     #[test]
@@ -5758,7 +5774,14 @@ mod tests {
         git(&modified.dir, &["rm", "-q", ".lane/report.md"]);
         git(
             &modified.dir,
-            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete scratch"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "delete scratch",
+            ],
         );
         let mut config = cfg("true");
         config.strip_paths.clear();

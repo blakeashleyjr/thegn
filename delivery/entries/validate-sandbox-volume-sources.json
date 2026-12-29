@@ -1,0 +1,13 @@
+{
+  "change": "validate-sandbox-volume-sources",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-247",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Named-volume source grammar and typed pre-resolution/final-composed refusal gates verified by strict all-target lint and focused Linux native tests. See maintenance07 audit for exact selectors and Linux-only scope.",
+  "archive_path": "openspec/changes/archive/2026-09-30-validate-sandbox-volume-sources/"
+}

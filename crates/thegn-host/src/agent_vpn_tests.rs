@@ -59,7 +59,9 @@ impl VpnProvider for FakeProvider {
             .push(container.to_string());
         if self.ready_fails {
             if self.ready_context {
-                return Err(anyhow::anyhow!("readiness timeout").context("underlying probe failure"));
+                return Err(
+                    anyhow::anyhow!("readiness timeout").context("underlying probe failure")
+                );
             }
             anyhow::bail!("readiness timeout")
         }
@@ -272,10 +274,7 @@ fn vpn_teardown_uses_the_config_profile_container_name() {
     assert_eq!(vpn_teardown_container_name(path, " work "), work);
     assert_ne!(
         vpn_teardown_container_name(path, "work"),
-        thegn_core::sandbox::container_name_for_path_with_profile(
-            std::path::Path::new(path),
-            None,
-        )
+        thegn_core::sandbox::container_name_for_path_with_profile(std::path::Path::new(path), None,)
     );
 }
 

@@ -923,7 +923,9 @@ fn validate_schema_operation(
 /// version before the new DB handle can escape. An error simply drops/unlocks
 /// the guard; no partially initialized `Db` is returned.
 struct MigrationGuard {
-    slot: MutexGuard<'static, Option<MigrationLease>>,
+    /// `None` in a process that installed no migration policy: it takes the
+    /// lease only to create the schema and keeps nothing afterwards.
+    slot: Option<MutexGuard<'static, Option<MigrationLease>>>,
     database: PathBuf,
     file: Option<std::fs::File>,
 }
@@ -950,10 +952,12 @@ impl MigrationGuard {
             }
             .into());
         }
-        *self.slot = Some(MigrationLease {
-            database: self.database.clone(),
-            file,
-        });
+        if let Some(slot) = self.slot.as_mut() {
+            **slot = Some(MigrationLease {
+                database: self.database.clone(),
+                file,
+            });
+        }
         Ok(())
     }
 }
@@ -972,6 +976,34 @@ struct SchemaAccess {
     _migration: Option<MigrationGuard>,
 }
 
+/// Create the shared schema from a process that installed no migration policy.
+///
+/// Creation spans many statements and `user_version` is stamped last, so two
+/// first openers that both read version 0 must not run it together: the loser
+/// would find the winner's tables under version 0 and refuse the database as
+/// unstamped. The same bootstrap lease the policy path uses orders them.
+fn bootstrap_without_policy(conn: &Connection, database: &Path) -> Result<SchemaAccess> {
+    let file = open_schema_lock(database)?;
+    if let BootstrapLease::Joined(version) =
+        wait_for_bootstrap_lease(&file, conn, database, SCHEMA_BOOTSTRAP_WAIT)?
+    {
+        return Ok(SchemaAccess {
+            version,
+            _migration: None,
+        });
+    }
+    // Another opener may have finished between our first read and the lease.
+    let version = query_user_version(conn)?;
+    Ok(SchemaAccess {
+        version,
+        _migration: (version == 0).then(|| MigrationGuard {
+            slot: None,
+            database: database.to_path_buf(),
+            file: Some(file),
+        }),
+    })
+}
+
 /// Join the process-lifetime shared schema lease, or (only when authorized)
 /// take its exclusive side for a pending migration. Re-read `user_version`
 /// after the lock is held to close the check/lock race.
@@ -988,6 +1020,9 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
                 required: SCHEMA_VERSION,
             }
             .into());
+        }
+        if initial == 0 {
+            return bootstrap_without_policy(conn, database);
         }
         return Ok(SchemaAccess {
             version: initial,
@@ -1089,7 +1124,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
     Ok(SchemaAccess {
         version: observed,
         _migration: Some(MigrationGuard {
-            slot,
+            slot: Some(slot),
             database: database.to_path_buf(),
             file: Some(file),
         }),
@@ -1321,8 +1356,7 @@ impl Db {
                 } else {
                     Self::open_read_only_wal_at(&path)?
                 };
-                return peer
-                    .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
+                return peer.ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
             }
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
@@ -2032,18 +2066,21 @@ impl Db {
         // so a short CLI never leaves a second SQLite connection open at exit.
         // (A full init also prunes inline; the overlap on the first open after
         // a migration is an idempotent no-op.)
-        static PRUNE_ONCE: std::sync::Once = std::sync::Once::new();
+        // Every handle reports the process's count: a command's own handle is
+        // rarely the first, since loading the configuration opens one before.
+        static PRUNED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         if db.schema_mismatch.is_none() {
-            let mut pruned_notifications = 0;
-            PRUNE_ONCE.call_once(|| {
-                pruned_notifications = db.startup_prune();
+            let pruned_notifications = *PRUNED.get_or_init(|| {
+                let pruned = db.startup_pruned_notifications + db.startup_prune();
                 if SEMANTIC_SWEEP_PATH.set(path.clone()).is_err() {
                     tracing::debug!("semantic sweep database path was already recorded");
                 }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 maybe_start_semantic_sweep();
+                pruned
             });
-            db.startup_pruned_notifications += pruned_notifications;
+            db.startup_pruned_notifications =
+                db.startup_pruned_notifications.max(pruned_notifications);
         }
         Ok(db)
     }
@@ -2472,7 +2509,8 @@ impl Db {
             && ver == SCHEMA_VERSION
             && shared_path.is_some()
         {
-            let schema_cookie: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            let schema_cookie: i64 =
+                conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
             shared_path.and_then(|path| {
                 db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
             })
@@ -3676,7 +3714,7 @@ impl Db {
         }
     }
 
-    /// Expired read notifications deleted by this handle's startup prune.
+    /// Expired read notifications deleted by this process's startup prune.
     pub fn startup_pruned_notifications(&self) -> usize {
         self.startup_pruned_notifications
     }

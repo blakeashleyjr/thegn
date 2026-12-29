@@ -1,0 +1,12 @@
+{
+  "change": "undo-redo-worktree-provenance",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-388",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "Delivered slice: legacy undo marks keyed by host-side worktree cache identity, exact full-OID matching, and fail-closed mark reads. Canonical authority generations, exact reflog-event behavior, recoverable mutation provenance, typed migration recovery, and expiry reconciliation remain outstanding."
+}

@@ -9,12 +9,6 @@ trap 'rm -rf "$tmp"' EXIT
 fakehome="$tmp/home"
 mkdir -p "$fakehome" "$tmp/bin" "$tmp/sdk/platforms/android-36" \
   "$tmp/sdk/build-tools/36.0.0" "$tmp/sdk/ndk/28.2.13676358"
-mkdir -p "$fakehome/gui/platform/android"
-cat >"$fakehome/gui/platform/android/build.sh" <<'SH'
-#!/usr/bin/env bash
-printf 'build.sh\n' >>"$LOG"
-SH
-chmod +x "$fakehome/gui/platform/android/build.sh"
 printf 'Pkg.Revision = 28.2.13676358\n' >"$tmp/sdk/ndk/28.2.13676358/source.properties"
 export LOG="$tmp/log"
 export SSH_DEST_LOG="$tmp/ssh-destinations"
@@ -82,6 +76,11 @@ SH
 cat >"$tmp/bin/gradle" <<'SH'
 #!/usr/bin/env bash
 printf 'gradle %s\n' "$*" >>"$LOG"
+# `gradle -p <project> assembleDebug`: the shipped build.sh checks for the APK.
+if [ "${1:-}" = -p ] && [ "${3:-}" = assembleDebug ]; then
+  mkdir -p "$2/app/build/outputs/apk/debug"
+  : >"$2/app/build/outputs/apk/debug/app-debug.apk"
+fi
 SH
 chmod +x "$tmp/bin/"*
 
@@ -104,11 +103,11 @@ run doctor host=fake >"$tmp/doctor" 2>&1 || fail "doctor failed: $(cat "$tmp/doc
 check_line=$(grep -n 'bootstrap.sh: check ok' "$tmp/doctor" | head -n1 | cut -d: -f1)
 env_line=$(grep -n 'bootstrap.sh: print-env' "$tmp/doctor" | head -n1 | cut -d: -f1)
 rustc_line=$(grep -n '^rustc:' "$tmp/doctor" | head -n1 | cut -d: -f1)
-[ -n "$check_line" ] && [ -n "$env_line" ] && [ -n "$rustc_line" ] && \
-  [ "$check_line" -lt "$env_line" ] && [ "$env_line" -lt "$rustc_line" ] || \
+[ -n "$check_line" ] && [ -n "$env_line" ] && [ -n "$rustc_line" ] &&
+  [ "$check_line" -lt "$env_line" ] && [ "$env_line" -lt "$rustc_line" ] ||
   fail "doctor did not check, print env, then report versions: $(cat "$tmp/doctor")"
 expected_order=$(printf 'bootstrap --check\nbootstrap --print-env\nexport ANDROID_HOME=%s/sdk\nexport ANDROID_NDK_ROOT=%s/sdk/ndk/28.2.13676358\nprobe rustc\nprobe cargo-ndk-version\nprobe java' "$tmp" "$tmp")
-[ "$(cat "$MOBILE_ORDER_LOG")" = "$expected_order" ] || \
+[ "$(cat "$MOBILE_ORDER_LOG")" = "$expected_order" ] ||
   fail "bootstrap and version probe order differed: $(cat "$MOBILE_ORDER_LOG")"
 for label in rustc cargo-ndk jdk sdk ndk; do
   grep -q "^$label:" "$tmp/doctor" || fail "doctor omitted $label"
@@ -118,7 +117,7 @@ grep -q 'cargo-ndk 4.1.2' "$tmp/doctor" || fail "doctor did not report fake carg
 grep -q 'openjdk version "21.0.1"' "$tmp/doctor" || fail "doctor did not report fake JDK version"
 grep -q 'android-36.*36.0.0' "$tmp/doctor" || fail "doctor did not report fake SDK versions"
 grep -q '28.2.13676358' "$tmp/doctor" || fail "doctor did not report fake NDK version"
-head -n1 "$LOG" | grep -q '^nix develop .#mobile --command bash mobile/tools/step.sh doctor$' || \
+head -n1 "$LOG" | grep -q '^nix develop .#mobile --command bash mobile/tools/step.sh doctor$' ||
   fail "remote command was not wrapped in nix develop: $(head -n1 "$LOG")"
 grep -q '^fake$' "$SSH_DEST_LOG" || fail "SSH host was not passed as a destination"
 
@@ -131,7 +130,7 @@ set -e
 [ "$rc" -eq 1 ] || fail "failing preflight returned $rc"
 ! grep -q 'bootstrap.sh: print-env' "$tmp/preflight-fail" || fail "print-env ran after failed check"
 ! grep -Eq '^(rustc|cargo|java) ' "$LOG" || fail "tool ran after failing check"
-[ "$(cat "$MOBILE_ORDER_LOG")" = 'bootstrap --check' ] || \
+[ "$(cat "$MOBILE_ORDER_LOG")" = 'bootstrap --check' ] ||
   fail "failed bootstrap check did not stop before env evaluation and probes"
 
 : >"$LOG"
@@ -140,7 +139,7 @@ run nope host=fake >"$tmp/unknown" 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ] || fail "unknown step returned $rc"
-grep -q 'known: doctor rust-check rust-test apk-debug' "$tmp/unknown" || \
+grep -q 'known: doctor rust-check rust-test apk-debug' "$tmp/unknown" ||
   fail "unknown step omitted known steps"
 
 : >"$LOG"
@@ -177,7 +176,7 @@ set -e
 
 : >"$LOG"
 run rust-check host=fake Cargo.toml >"$tmp/rust-check" 2>&1 || fail "rust-check failed: $(cat "$tmp/rust-check")"
-grep -q '^cargo ndk -t arm64-v8a check --manifest-path Cargo.toml$' "$LOG" || \
+grep -q '^cargo ndk -t arm64-v8a check --manifest-path Cargo.toml$' "$LOG" ||
   fail "rust-check did not invoke cargo ndk as specified"
 set +e
 run rust-check host=fake ../x >"$tmp/bad-path" 2>&1
@@ -187,7 +186,7 @@ set -e
 
 : >"$LOG"
 run rust-test host=fake Cargo.toml >"$tmp/rust-test" 2>&1 || fail "rust-test failed: $(cat "$tmp/rust-test")"
-grep -q '^cargo test --manifest-path Cargo.toml$' "$LOG" || \
+grep -q '^cargo test --manifest-path Cargo.toml$' "$LOG" ||
   fail "rust-test did not invoke cargo test as specified"
 set +e
 run rust-test host=fake ../x >"$tmp/bad-test-path" 2>&1
@@ -196,9 +195,15 @@ set -e
 [ "$rc" -eq 2 ] || fail "unsafe rust-test path returned $rc"
 
 : >"$LOG"
-run apk-debug host=fake >"$tmp/apk-debug" 2>&1 || \
+run apk-debug host=fake >"$tmp/apk-debug" 2>&1 ||
   fail "apk-debug failed: $(cat "$tmp/apk-debug")"
-grep -q '^build.sh$' "$LOG" || fail "apk-debug did not invoke build.sh"
+# The step runs the shipped tree's own build.sh, so check what that invoked.
+grep -q '^cargo ndk -t arm64-v8a -o .*/gui/platform/android/app/src/main/jniLibs rustc ' "$LOG" ||
+  fail "apk-debug did not build the native library"
+grep -q '^gradle -p .*/gui/platform/android assembleDebug$' "$LOG" ||
+  fail "apk-debug did not run gradle assembleDebug"
+grep -q 'build.sh: built .*/app-debug.apk$' "$tmp/apk-debug" ||
+  fail "apk-debug did not report the built APK"
 set +e
 run apk-debug host=fake extra >"$tmp/apk-debug-usage" 2>&1
 rc=$?
@@ -219,9 +224,9 @@ set +e
 rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "apk-debug without gradle returned $rc"
-grep -q 'bootstrap.sh: check ok' "$tmp/no-gradle" || \
+grep -q 'bootstrap.sh: check ok' "$tmp/no-gradle" ||
   fail "apk-debug without gradle did not pass bootstrap check"
-grep -q 'apk-debug needs gradle on PATH' "$tmp/no-gradle" || \
+grep -q 'apk-debug needs gradle on PATH' "$tmp/no-gradle" ||
   fail "apk-debug without gradle reported the wrong error"
 
 : >"$LOG"
@@ -244,9 +249,9 @@ cp "$repo/mobile/README.md" "$isolated/mobile/README.md"
 (cd "$isolated" && THEGN_MOBILE_FETCH=src/mobile/README.md FAKE_HOME=$fakehome THEGN_REMOTE_SSH="$tmp/ssh" \
   THEGN_REMOTE_DIR=isolated THEGN_REMOTE_OS=unix PATH="$tmp/bin:$PATH" \
   ANDROID_HOME="$tmp/sdk" ANDROID_NDK_ROOT="$tmp/sdk/ndk/28.2.13676358" \
-  "$isolated/scripts/mobile-remote.sh" host=fake step=doctor) >"$tmp/default-fetch" 2>&1 || \
+  "$isolated/scripts/mobile-remote.sh" host=fake step=doctor) >"$tmp/default-fetch" 2>&1 ||
   fail "default fetch destination failed: $(cat "$tmp/default-fetch")"
-cmp "$tmp/isolated/target/mobile/README.md" "$repo/mobile/README.md" || \
+cmp "$tmp/isolated/target/mobile/README.md" "$repo/mobile/README.md" ||
   fail "default target/mobile fetch differs from worktree"
 
 echo "mobile-step-selftest: ok"

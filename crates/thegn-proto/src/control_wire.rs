@@ -2522,9 +2522,7 @@ mod tests {
     #[test]
     fn malformed_outer_limits_default_to_empty() {
         for value in ["null", "\"broken\"", "7", "false", "[]"] {
-            let json = format!(
-                r#"{{"proto":1,"server":"x","scopes":[],"limits":{value}}}"#
-            );
+            let json = format!(r#"{{"proto":1,"server":"x","scopes":[],"limits":{value}}}"#);
             let hello: Hello = serde_json::from_str(&json).unwrap();
             assert!(hello.limits.is_empty(), "{value}");
         }

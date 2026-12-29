@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3092",
+  "project": "Cross-Platform Support & Verification",
+  "changes": [
+    "the-3092-gate-refusal-details"
+  ]
+}

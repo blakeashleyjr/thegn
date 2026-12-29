@@ -316,6 +316,24 @@ SHALL be resolved to the provider's issue id before the create mutation.
   Linear account
 - **THEN** creation returns an error before sending the create mutation
 
+### Requirement: Linear issues accept comments
+
+The Linear provider SHALL post comments on an issue named by its identifier and
+SHALL report the comment capability. The issue identifier and comment body SHALL
+be sent as GraphQL variables. The provider SHALL return an error when Linear
+does not confirm that the comment was created.
+
+#### Scenario: Comment on a Linear issue
+
+- **WHEN** a caller posts a comment on `linear:ABC-123`
+- **THEN** the provider creates the comment on issue `ABC-123` with the body
+  unchanged
+
+#### Scenario: Linear does not confirm the comment
+
+- **WHEN** Linear answers the comment mutation with an error or without success
+- **THEN** the caller receives an error instead of a posted confirmation
+
 ### Requirement: Router reads validate tracker identity per row and per request
 
 The issue router SHALL validate each returned row's provider/id identity

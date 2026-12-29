@@ -1,0 +1,12 @@
+{
+  "change": "gate-unverified-mediaremote-transport",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-498",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Hide MediaRemote skip controls until the selected session reports capability evidence; native Darwin contract verification remains open."
+}

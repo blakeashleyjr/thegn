@@ -260,12 +260,7 @@ fn probe(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args([
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "maintenance.auto=false",
-        ])
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .args(args);
     // Config stderr can contain configuration values. Do not publish those as
     // diagnostics; an unreadable/oversized/timed-out probe is always a hold.
@@ -920,10 +915,7 @@ impl Workspace {
                 );
                 previous.verify(Some(oid))?;
                 ensure!(
-                    gate_git_ok(
-                        &wt,
-                        &["clean", "-ffdx", "-q"]
-                    ),
+                    gate_git_ok(&wt, &["clean", "-ffdx", "-q"]),
                     "gate cleanup of untracked files failed; existing path retained"
                 );
             }
@@ -1011,8 +1003,7 @@ impl Workspace {
                     // Retain the *entire* writing lease, not just the index.
                     // Set poison first so future reuse AND throwaway attempts
                     // cannot accumulate children with unknown wait ownership.
-                    const REASON: &str =
-                        "gate materialization wait ownership unknown; restart and inspect retained state";
+                    const REASON: &str = "gate materialization wait ownership unknown; restart and inspect retained state";
                     poisoned.store(true, Ordering::Release);
                     self.poison(REASON);
                     std::mem::forget((child, self, index));
@@ -1954,7 +1945,11 @@ fn capture_verdict_inner(
             GateVerdict::Error {
                 reason,
                 log,
-                phase: if setup { GatePhase::Setup } else { GatePhase::Gate },
+                phase: if setup {
+                    GatePhase::Setup
+                } else {
+                    GatePhase::Gate
+                },
                 class: GateErrorClass::Cancelled,
             },
             true,

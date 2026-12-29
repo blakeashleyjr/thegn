@@ -25,6 +25,7 @@ use thegn_core::worker_api::{
 };
 
 use super::http::{ControlState, RequestAuth, authed_shaped, authed_shaped_also, bad_request};
+use super::http_lead::JsonObject;
 use super::{ControlError, LeadCaller};
 
 /// The audit target of a worker body: the worker id, else the worktree.
@@ -40,13 +41,13 @@ async fn worker_post<T>(
     state: &ControlState,
     headers: &RequestAuth,
     verb: Verb,
-    body: Result<axum::Json<T>, axum::extract::rejection::JsonRejection>,
+    body: Result<JsonObject<T>, String>,
 ) -> Response
 where
     T: DeserializeOwned + Serialize,
 {
     let (target, parsed) = match body {
-        Ok(axum::Json(request)) => {
+        Ok(JsonObject(request)) => {
             let value = serde_json::to_value(&request).unwrap_or_default();
             (worker_target(&value), Ok(request))
         }
@@ -71,7 +72,7 @@ where
     }
     let request = match parsed {
         Ok(request) => request,
-        Err(rejection) => return bad_request(&rejection.body_text()),
+        Err(rejection) => return bad_request(&rejection),
     };
     let body = match serde_json::to_value(request) {
         Ok(body) => body,
@@ -94,7 +95,7 @@ macro_rules! worker_handlers {
             pub(super) async fn $handler(
                 State(state): State<ControlState>,
                 headers: RequestAuth,
-                body: Result<axum::Json<$request>, axum::extract::rejection::JsonRejection>,
+                body: Result<JsonObject<$request>, String>,
             ) -> Response {
                 worker_post(&state, &headers, Verb::$verb, body).await
             }
@@ -106,7 +107,11 @@ worker_handlers!(
     (workers_spawn, WorkersSpawn, WorkerSpawnRequest),
     (workers_list, WorkersList, WorkerListRequest),
     (workers_status, WorkersStatus, WorkerIdRequest),
-    (workers_transcript, WorkersTranscript, WorkerTranscriptRequest),
+    (
+        workers_transcript,
+        WorkersTranscript,
+        WorkerTranscriptRequest
+    ),
     (workers_send, WorkersSend, WorkerSendRequest),
     (workers_interrupt, WorkersInterrupt, WorkerIdRequest),
     (workers_collect, WorkersCollect, WorkerIdRequest),

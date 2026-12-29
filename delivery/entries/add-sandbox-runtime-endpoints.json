@@ -1,0 +1,12 @@
+{
+  "change": "add-sandbox-runtime-endpoints",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2069",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Real runtime evidence is captured with output-boundary protections; product qualification remains open for unavailable or unproven installs."
+}
