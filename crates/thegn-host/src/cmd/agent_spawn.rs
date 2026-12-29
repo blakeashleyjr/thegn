@@ -1654,7 +1654,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         stop: stop_outcome,
     } = match status {
         WaitStatus::Exited(code) => {
-            let pull = pull.then(|| async {
+            let pull = pull.then_some(async {
                 let (cfg, wt) = (cfg.clone(), wt.clone());
                 let res = tokio::task::spawn_blocking(move || {
                     crate::provider_git::pull_back_if_provider(&cfg, &wt)
