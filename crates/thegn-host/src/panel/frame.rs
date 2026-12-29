@@ -924,7 +924,11 @@ pub(crate) fn uses_git_full(ui: &PanelUi) -> bool {
 /// `cols`, the open section accented. Returns the rows plus the rail-relative
 /// hit spans (`build_full` absolutizes the row indices).
 /// Only sections belonging to the active tab are shown.
-fn rail_rows_and_spans(view_remote: bool, ui: &PanelUi, cols: usize) -> (Vec<PanelRow>, Vec<RailSpan>) {
+fn rail_rows_and_spans(
+    view_remote: bool,
+    ui: &PanelUi,
+    cols: usize,
+) -> (Vec<PanelRow>, Vec<RailSpan>) {
     let mut rows: Vec<PanelRow> = Vec::new();
     let mut spans: Vec<RailSpan> = Vec::new();
     let mut cur: Vec<Seg> = vec![sp(1)];
@@ -2302,28 +2306,50 @@ mod tests {
                 .unwrap_or_else(|| panic!("{section:?} row is drawn"))
         };
         let mut model = model_with(PanelData::default());
-        assert!(!header(&model, crate::layout::PanelWidth::Normal, Section::Share, Section::Share)
-            .contains("seat"));
+        assert!(
+            !header(
+                &model,
+                crate::layout::PanelWidth::Normal,
+                Section::Share,
+                Section::Share
+            )
+            .contains("seat")
+        );
         model.view_remote = true;
-        for width in [crate::layout::PanelWidth::Normal, crate::layout::PanelWidth::Half] {
+        for width in [
+            crate::layout::PanelWidth::Normal,
+            crate::layout::PanelWidth::Half,
+        ] {
             assert!(header(&model, width, Section::Share, Section::Share).contains("share seat"));
-            assert!(header(&model, width, Section::Forward, Section::Forward)
-                .contains("forward seat"));
+            assert!(
+                header(&model, width, Section::Forward, Section::Forward).contains("forward seat")
+            );
         }
         // The Sandbox section draws the service host's containers topic.
-        assert!(!header(
-            &model,
-            crate::layout::PanelWidth::Normal,
-            Section::Sandbox,
-            Section::Sandbox
-        )
-        .contains("seat"));
+        assert!(
+            !header(
+                &model,
+                crate::layout::PanelWidth::Normal,
+                Section::Sandbox,
+                Section::Sandbox
+            )
+            .contains("seat")
+        );
 
         let mut full = chip_ui(crate::layout::PanelWidth::Full, Section::Share);
         full.tab = PanelTab::System;
         let frame = build_panel(&model, &full, 100, 50, true);
-        assert!(frame.rows.iter().any(|row| text_of(&row.line).contains("share seat")));
-        let span = frame.rail.iter().find(|span| span.section == Section::Share).unwrap();
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|row| text_of(&row.line).contains("share seat"))
+        );
+        let span = frame
+            .rail
+            .iter()
+            .find(|span| span.section == Section::Share)
+            .unwrap();
         assert!(span.row < frame.rows.len());
         assert!(span.cols.start < span.cols.end);
     }
@@ -2747,7 +2773,10 @@ mod tests {
                 panic!("Help header should be a split row");
             };
             let label = l.iter().map(|seg| seg.text.as_str()).collect::<String>();
-            assert!(label.to_lowercase().contains("help"), "cols={cols}: {label:?}");
+            assert!(
+                label.to_lowercase().contains("help"),
+                "cols={cols}: {label:?}"
+            );
             let right = r.iter().map(|seg| seg.text.as_str()).collect::<String>();
             if !r.is_empty() {
                 assert!(

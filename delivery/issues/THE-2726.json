@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2726",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "remote-sandbox-visibility"
+  ]
+}

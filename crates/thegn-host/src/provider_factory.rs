@@ -31,7 +31,10 @@ pub(crate) fn worker_provider_for(
 /// startup path can run against one (THE-4112).
 #[cfg(test)]
 static INJECTED_WORKER_PROVIDERS: std::sync::Mutex<
-    Vec<(String, std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>)>,
+    Vec<(
+        String,
+        std::sync::Arc<dyn thegn_svc::worker::WorkerProvider>,
+    )>,
 > = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]

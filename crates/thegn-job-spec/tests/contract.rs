@@ -1079,7 +1079,6 @@ fn a_hook_that_cancels_its_own_token_does_not_deadlock() {
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
-
 #[test]
 fn cache_key_interpolation_hashes_only_a_snapshot_file() {
     let invalid = EXAMPLE.replace("hash(package-lock.json)", "hash(test-results/)");

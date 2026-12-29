@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3426",
+  "project": "Host Lifecycle & Reliability",
+  "changes": [
+    "fix-host-daemon-hunt-followups"
+  ]
+}

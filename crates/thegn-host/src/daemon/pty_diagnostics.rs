@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn record_never_writes_the_callers_xdg_state() {
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
 
         record("d0-guard", "s1", None, "teardown_complete", Some("x"));
 
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn a_hostile_session_id_writes_inside_the_notes_dir() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let session = "x/../../escaped-pty-note/n";
         record("d1-hostile", session, None, "running", None);
         let escaped = state_root().join("thegn/escaped-pty-note");
@@ -167,7 +167,7 @@ mod tests {
         if thegn_core::sandbox_backend::host_os() == thegn_core::sandbox_backend::HostOs::Windows {
             return;
         }
-        let state = crate::testenv::IsolatedState::with_real_home_layout();
+        let state = crate::daemon::support::IsolatedState::with_real_home_layout();
         let refused_path = state.root().join(".local/state/thegn/probe/x");
         let refused = std::panic::catch_unwind(|| {
             crate::platform::write_state_file(&refused_path, "v");
@@ -198,7 +198,7 @@ mod tests {
         if thegn_core::sandbox_backend::host_os() == thegn_core::sandbox_backend::HostOs::Windows {
             return;
         }
-        let state = crate::testenv::IsolatedState::with_real_home_layout();
+        let state = crate::daemon::support::IsolatedState::with_real_home_layout();
         let dir = crate::handlers::task_output::task_output_dir();
         let refused =
             std::panic::catch_unwind(|| crate::handlers::task_output::ensure_task_output_dir(&dir));
@@ -213,7 +213,7 @@ mod tests {
         if thegn_core::sandbox_backend::host_os() == thegn_core::sandbox_backend::HostOs::Windows {
             return;
         }
-        let state = crate::testenv::IsolatedState::with_real_home_layout();
+        let state = crate::daemon::support::IsolatedState::with_real_home_layout();
         let refused = std::panic::catch_unwind(|| crate::daemon::fork::write_handoff("c", "t"));
         assert!(
             matches!(refused, Err(payload) if panic_message(payload.as_ref()).is_some_and(|message| message.contains("THE-744")))

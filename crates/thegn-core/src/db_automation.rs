@@ -1598,7 +1598,9 @@ mod tests {
         let id = db.start_automation_run(&spawned).unwrap();
         db.finish_automation_run(id, "succeeded", None, None, now - 100)
             .unwrap();
-        let newest = db.start_automation_run(&run("r", "newest", now - 10)).unwrap();
+        let newest = db
+            .start_automation_run(&run("r", "newest", now - 10))
+            .unwrap();
         db.finish_automation_run(newest, "succeeded", None, None, now - 10)
             .unwrap();
 

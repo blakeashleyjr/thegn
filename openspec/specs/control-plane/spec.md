@@ -250,6 +250,13 @@ A client SHALL be able to warm-reattach to a daemon-owned session and MUST recei
 
 When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes. The relaunch overlay SHALL render the command with credential-shaped arguments redacted while preserving the recorded shell-ready command for Enter-to-relaunch.
 
+The compositor SHALL treat a session's child pid as a local pid only when it reached the daemon over the local control socket. A pane on a daemon reached over the network SHALL have no local pid, so its cwd and foreground command are not captured from local processes and no local process is signalled for it.
+
+#### Scenario: A network daemon's pid is never used locally
+
+- **WHEN** a pane's daemon is reached over the network, its roster reports a child pid, and the pane's worktree is deleted
+- **THEN** the pane reports no local pid and the delete signals no local process group for it
+
 #### Scenario: Reattach restores live screen
 
 - **WHEN** a client reattaches to a session whose agent has been running while detached
@@ -632,6 +639,30 @@ server mode alone.
 - **WHEN** a local pane daemon starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
 - **THEN** no producer is installed and the terminal UI drives the PR queue
 
+### Requirement: Headless producers recover from offline without a client
+
+While connectivity is observed offline, the daemon's tracker, mentions and
+inbox producers SHALL skip their normal pass. When the shared recovery probe
+interval has elapsed, a tick with something to ask SHALL instead run a reduced
+pass over one repository or one account, and a network success SHALL restore
+normal polling with no client attached. A tick with nothing to ask MUST NOT
+consume the probe: fresh tracker caches, a mentions origin or transport that
+would refuse the request, and `command` inbox accounts give it nothing to ask.
+Only an answer to a dispatched request is network evidence, and the tracker
+probe pass SHALL stop at its first dispatch. A skipped inbox tick MUST NOT
+prune account state. These producers MUST NOT probe under a forced offline
+mode.
+
+#### Scenario: The tracker alone recovers
+
+- **WHEN** only the tracker producer is armed, three transient failures set the daemon offline, and the probe interval elapses
+- **THEN** the next tick refreshes one repository, and its success makes later ticks refresh every due repository
+
+#### Scenario: Forced offline stays silent
+
+- **WHEN** `[network] mode = "offline"` is set
+- **THEN** producer ticks make no tracker, mentions or inbox request
+
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
 The control API and event feed SHALL support a read-mostly paired client that
@@ -941,6 +972,13 @@ or the startup log SHALL also remain single-line and terminal-safe.
 
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
+
+#### Scenario: The caller disconnects while the daemon is draining
+
+- **WHEN** an authorized `POST /v1/daemon/shutdown` caller disconnects before
+  the daemon's sessions have finished draining
+- **THEN** the shutdown still runs to completion, and the daemon exits and
+  removes its control socket
 
 #### Scenario: A hostile listener cannot forge stop status lines
 
@@ -2507,6 +2545,47 @@ waiting for another output chunk.
   stream unstable diagnostic and exit status 254, while the daemon session
   continues running
 - **AND** a value of `0` disables the window limit but retains reconnect backoff
+
+### Requirement: A reconnect delivers a missed terminal size
+
+A reconnecting interactive attach SHALL ask the daemon to keep the shared PTY's
+size. After the greeting, the client SHALL send one resize with its latest size
+if that size differs from the last one the daemon is known to have received, and
+MUST NOT send one otherwise. A resize written to a connection that ended before
+anything proved its receipt SHALL NOT count as received, and a snapshot at the
+same size SHALL NOT count as proof. Repeating a size the daemon is already known
+to have received SHALL keep it known. An observer attach MUST NOT send a resize.
+
+#### Scenario: The window is resized while disconnected
+
+- **WHEN** an interactive client changes size after losing its attach stream
+- **AND** the stream reconnects
+- **THEN** the client sends one resize with its latest size after the greeting
+
+#### Scenario: A resize was lost with the old connection
+
+- **WHEN** the connection ends after a resize was written but before anything
+  proved the daemon received it
+- **THEN** the client sends its latest size once after the reconnect
+
+#### Scenario: A matching snapshot was already in flight
+
+- **WHEN** a client writes two resizes, the second back to the size of a snapshot
+  the daemon sent before it read either
+- **AND** the connection ends with no other proof
+- **THEN** the client sends its latest size once after the reconnect
+
+#### Scenario: A known size is repeated
+
+- **WHEN** a client writes the size the daemon is already known to have received
+- **AND** the connection ends before anything proves that write
+- **THEN** the client sends no resize after the reconnect
+
+#### Scenario: The size did not change
+
+- **WHEN** a stream reconnects and the daemon is known to have received the
+  client's current size
+- **THEN** the client sends no resize, so another client's size stands
 
 ### Requirement: Restoration checks absence against its attached daemon
 

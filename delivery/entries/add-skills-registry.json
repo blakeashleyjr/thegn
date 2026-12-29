@@ -1,0 +1,12 @@
+{
+  "change": "add-skills-registry",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-112",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "A versioned proxy-backed registry remains distinct from shipped embedded skills."
+}

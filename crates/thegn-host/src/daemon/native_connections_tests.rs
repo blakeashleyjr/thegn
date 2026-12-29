@@ -12,7 +12,7 @@ use thegn_svc::control::{BindingsQuery, ControlApi};
 const FIXTURE_LOGIN: &str = "fixture-login-material";
 
 struct Rig {
-    _state: crate::testenv::IsolatedState,
+    _state: crate::daemon::support::IsolatedState,
     _dir: tempfile::TempDir,
     worktree: String,
     adopted: PathBuf,
@@ -26,7 +26,7 @@ fn marker(dir: &Path) -> PathBuf {
 /// Two thegn-managed claude accounts (`work`, `spare`), one adopted
 /// (`adopted`), all signed in, and two configured linear accounts.
 async fn rig() -> Rig {
-    let state = crate::testenv::IsolatedState::new();
+    let state = crate::daemon::support::IsolatedState::new();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap().join("app");
     let adopted = dir.path().canonicalize().unwrap().join("adopted-home");

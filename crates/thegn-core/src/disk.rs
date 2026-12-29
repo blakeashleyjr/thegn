@@ -264,8 +264,7 @@ fn read_lane_owner_checked(
             path.display()
         ));
     }
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|err| format!("{}: {err}", path.display()))?;
+    let text = std::str::from_utf8(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
     serde_json::from_str::<LaneOwner>(text)
         .map(Some)
         .map_err(|err| format!("{}: {err}", path.display()))

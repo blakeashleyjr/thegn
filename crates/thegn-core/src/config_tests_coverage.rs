@@ -1553,7 +1553,12 @@ fn builtin_claude_agent_resumes_by_default() {
         crate::agent_task::auto_resume_id(&c, "claude", Some("sess-abc")),
         Some("sess-abc".to_string()),
     );
-    assert!(c.agents.iter().filter(|a| a.name == "shell").all(|a| !a.resume));
+    assert!(
+        c.agents
+            .iter()
+            .filter(|a| a.name == "shell")
+            .all(|a| !a.resume)
+    );
     assert!(c.tools.iter().all(|t| !t.resume));
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);

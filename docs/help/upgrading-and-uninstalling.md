@@ -221,6 +221,9 @@ If the newer build has already migrated the database, the older binary refuses
 to open it. In that case, continue forward with a compatible build or restore
 a backup made before the upgrade. Never edit SQLite's `user_version` by hand.
 
+These steps are for a local install. On a server that restarts automatically,
+follow **Servers that restart automatically** below.
+
 ## Back up and restore the state database
 
 The database is the SQLite file `$XDG_STATE_HOME/thegn/thegn.db`. It uses WAL
@@ -242,6 +245,26 @@ The database can contain live bearer credentials. Keep its backup private.
 3. Restrict access to the backup files (`chmod 600`) and keep the directory
    private.
 
+To back up without stopping thegn, let SQLite make the copy (this needs the
+`sqlite3` command). Use a new file name in a private directory:
+
+First find the database of the instance you are upgrading. Its state root is
+`THEGN_STATE_DIR` when set, else `XDG_STATE_HOME`, else `~/.local/state`. A
+shell outside that instance may not have these variables. For any instance but
+the default one, set `state` to its own state root (for example
+`~/.thegn-devel/state` for the dev instance):
+
+```sh
+umask 077
+state="${THEGN_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}}"
+sqlite3 -readonly "$state/thegn/thegn.db" \
+  ".timeout 5000" "BEGIN" "PRAGMA user_version" ".backup 'thegn-backup.db'" &&
+  sqlite3 thegn-backup.db "PRAGMA integrity_check"
+```
+
+The last command must print `ok`. The copy is one complete file with no
+separate WAL. Never use `cp` on `thegn.db` while thegn is running.
+
 ### Automatic backup before a migration
 
 Before the first forward migration of an existing database, thegn writes a
@@ -250,6 +273,10 @@ verified copy next to it, named
 `thegn.db.pre-migrate-20261130T120000Z-v82.bak`), mode 0600. Automatic rotation
 keeps the just-published copy plus the two newest remaining copies by stamp.
 If the copy fails, thegn logs a warning and migrates anyway.
+
+On a server that restarts automatically, first stop it through its supervisor
+(see **Servers that restart automatically** below); `thegn daemon stop` is not
+enough there.
 
 To roll back to one: quit thegn, run `thegn daemon stop`, delete `thegn.db-wal`
 and `thegn.db-shm`, copy the chosen `.bak` over `thegn.db`, then start the
@@ -270,6 +297,10 @@ edit SQLite's `user_version` by hand.
 
 ### Restore
 
+On a server that restarts automatically, first stop it through its supervisor
+(see **Servers that restart automatically** below). Otherwise it can reopen the
+database between these steps.
+
 1. Quit thegn and run `thegn daemon stop`.
 2. Remove any existing `thegn.db-wal` and `thegn.db-shm` next to the live
    database, so they cannot be applied to the restored file.
@@ -277,6 +308,20 @@ edit SQLite's `user_version` by hand.
    `thegn.db-wal`, copy it beside the restored database too.
 4. Start thegn. A database from an older build migrates forward when the
    controller starts; a newer database is refused by an older binary.
+
+### Servers that restart automatically
+
+`thegn daemon stop` is not enough on a server run by a supervisor that always
+restarts it, such as a Fly machine with `policy = "always"` or a systemd unit
+with `Restart=always`. The supervisor starts the server again, and it reopens
+the database while you restore it.
+
+Stop the server through its supervisor first. With systemd, use
+`systemctl stop` on the unit. On Fly, replace the server process with an idle
+one, restore the matching `pre-migrate` backup, then deploy the old image tag.
+The commands for backing up a running server and for the Fly rollback are in
+[the server runbook](https://github.com/blakeashleyjr/thegn/blob/main/docs/nix-packages.md#upgrading-the-server)
+(`docs/nix-packages.md` in the source tree).
 
 ## Uninstall by install channel
 

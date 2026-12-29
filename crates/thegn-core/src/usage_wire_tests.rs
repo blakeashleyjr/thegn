@@ -157,8 +157,14 @@ fn older_wire_windows_fall_back_to_legacy_label_classification() {
     )
     .expect("older view without scope deserializes");
     let snapshot = from_view(&view);
-    assert_eq!(snapshot.accounts[0].windows[0].scope(), UsageWindowScope::General);
-    assert_eq!(snapshot.accounts[0].windows[1].scope(), UsageWindowScope::ModelScoped);
+    assert_eq!(
+        snapshot.accounts[0].windows[0].scope(),
+        UsageWindowScope::General
+    );
+    assert_eq!(
+        snapshot.accounts[0].windows[1].scope(),
+        UsageWindowScope::ModelScoped
+    );
 }
 
 #[cfg(unix)]
@@ -189,4 +195,14 @@ fn counters_larger_than_this_platform_reads_saturate() {
     let (rollup, skipped) = from_view(&view).tokens.expect("tokens");
     assert_eq!(rollup.records, usize::MAX);
     assert_eq!(skipped, 2);
+}
+
+#[test]
+fn a_scope_a_newer_service_invented_reads_like_an_absent_one() {
+    let json = r#"{"label":"weekly","used_percent":1.0,"scope":"team_scoped"}"#;
+    let mut view: UsageWindowView = serde_json::from_str(json).expect("the window still decodes");
+    assert_eq!(view.scope, Some(UsageWindowScopeView::Unknown));
+    let unknown = window_back(&view);
+    view.scope = None;
+    assert_eq!(unknown, window_back(&view));
 }

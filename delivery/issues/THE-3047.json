@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3047",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "truthful-git-panel-hydration"
+  ]
+}

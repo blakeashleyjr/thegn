@@ -4,8 +4,9 @@
 //! facts (in the CLI process only) and applies the verdicts through the same
 //! worktree teardown used by `wt rm`.
 //!
-//! Limitations: the live-process check scans `/proc` (Linux only; elsewhere it
-//! sees nothing), and a worktree open in a running instance is not detected.
+//! Limitations: the live-process check scans `/proc` on Linux and
+//! `proc_listallpids` on macOS (elsewhere it sees nothing), and a worktree open
+//! in a running instance is not detected.
 //! Active dispatches, fleet lanes and merge-queue rows are checked. Facts are re-checked per worktree immediately before its
 //! removal, and a branch whose tip moved since planning is left alone.
 
@@ -465,12 +466,14 @@ struct TargetPaths {
 }
 
 /// Most `u64` words the per-commit path sets may use together (128 MiB).
+// mechanism: memory bound of one in-process computation
 const MAX_REACH_WORDS: usize = 16 * 1024 * 1024;
 
 /// How many commits one patch-id read covers, bounding the diff text in memory.
 const PATCH_ID_BATCH: usize = 200;
 
 /// Most target commits whose patches are read for the shared comparison.
+// mechanism: work bound; past it a row falls back to its own comparison
 const MAX_PATCH_WALK: usize = 20_000;
 
 struct WalkedCommit {
@@ -502,8 +505,7 @@ impl TargetWalk {
         let target_paths = if directory_renames_move_paths(dir) {
             None
         } else {
-            changed_paths(dir, &walked_target)
-                .map(|paths| TargetPaths::new(&walked_target, &paths))
+            changed_paths(dir, &walked_target).map(|paths| TargetPaths::new(&walked_target, &paths))
         };
         // Patch ids and changed paths of every candidate commit, read once.
         let mut unique_paths = changed_paths(dir, &unique).unwrap_or_default();
@@ -902,7 +904,9 @@ fn patch_ids(
         for id in chunk {
             patches.insert(
                 (*id).to_owned(),
-                found.get(id).map_or_else(String::new, |patch| (*patch).to_owned()),
+                found
+                    .get(id)
+                    .map_or_else(String::new, |patch| (*patch).to_owned()),
             );
         }
     }
@@ -1538,6 +1542,7 @@ fn merged_branch_names(root: &Path, target: &str) -> Result<HashMap<String, Stri
 
 /// Most worktrees inspected at once. Each inspection is mostly Git processes,
 /// so more workers than this contend for disk rather than finish sooner.
+// mechanism: disk contention bound of a one-shot scan
 const MAX_INSPECT_WORKERS: usize = 16;
 
 fn inspect_workers(worktrees: usize) -> usize {
@@ -1569,6 +1574,7 @@ fn workers_for(cpus: usize, worktrees: usize) -> usize {
 }
 
 /// How often the calling thread looks up from waiting for a result.
+// mechanism: how promptly the caller notices a cancel
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Run `inspect` over `items` on one thread per element of `states`, handing
@@ -2001,7 +2007,8 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
     let mut present = Vec::new();
     let mut inspected = 0;
     for worktree in worktrees {
-        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, Path::new(&worktree.path)) {
+        if let Some(reason) = thegn_core::worktree_owner::refusal(&root, Path::new(&worktree.path))
+        {
             inspected += 1;
             report_inspect_progress(inspected, candidate_count);
             stream.kept(&worktree.path, &reason)?;
@@ -2167,9 +2174,12 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
             .collect();
         let apply_total = plan.len() + missing_rows.len();
         thegn_core::msg::info(&format!("Applying prune to {apply_total} plan entries..."));
-        let mut remove = |path: &str, del: bool| -> Result<()> {
+        let mut remove = |path: &str, del: bool, preserved_tip: Option<&str>| -> Result<()> {
             let branch = branch_of.get(path).copied().unwrap_or_default();
             let planned_tip = tips.get(path).cloned().flatten();
+            let expected_tip = preserved_tip
+                .map(str::to_owned)
+                .or_else(|| planned_tip.clone());
             let revalidate = || -> std::result::Result<(), String> {
                 let dir = Path::new(path);
                 let current_target =
@@ -2200,9 +2210,18 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 if live_head != format!("refs/heads/{branch}")
                     || Path::new(&live_root).canonicalize().ok() != dir.canonicalize().ok()
                     || common_git_dir(dir).ok() != common_git_dir(&root).ok()
-                    || branch_tip(dir, branch).map_err(|error| error.to_string())? != planned_tip
+                    || branch_tip(dir, branch).map_err(|error| error.to_string())? != expected_tip
                 {
                     return Err("checkout identity or branch tip changed before teardown".into());
+                }
+                if let Some(tip) = preserved_tip {
+                    let parents = GitLoc::Local(dir.to_path_buf())
+                        .git_text(&["rev-list", "--parents", "-n", "1", tip])
+                        .map_err(|error| error.to_string())?;
+                    let mut ids = parents.split_whitespace().skip(1);
+                    if ids.next() != planned_tip.as_deref() || ids.next().is_some() {
+                        return Err("WIP commit no longer sits on the planned branch tip".into());
+                    }
                 }
                 let mut fresh = facts_for_with_contained(
                     path,
@@ -2230,6 +2249,15 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                 fresh.held_by_session = db
                     .has_cleanup_dispatch(path)
                     .map_err(|error| error.to_string())?;
+                if preserved_tip.is_some() {
+                    // The WIP commit is new work on a tip verified merged at plan and
+                    // apply time; only merged-ness is waived, never clean/holds/locks.
+                    fresh.ancestor_of_target = args.merged_into.is_none()
+                        && planned_tip.as_deref().is_some_and(|tip| {
+                            thegn_core::util::git_is_ancestor(dir, tip, &target) == Some(true)
+                        });
+                    fresh.tip_equals_target = false;
+                }
                 if !matches!(wt_prune::decide(&fresh), PruneDecision::Remove { .. }) {
                     return Err(
                         "worktree became dirty, held, or outside the protected lines".into(),
@@ -2604,6 +2632,8 @@ struct ApplyOptions<'a> {
     protected_branches: &'a [String],
 }
 
+type RemoveWorktree<'a> = dyn FnMut(&str, bool, Option<&str>) -> Result<()> + 'a;
+
 /// Remove every `Remove` entry. Each worktree's facts are recomputed right
 /// before removal. A normal candidate is skipped if its branch tip changed;
 /// an opted-in stale dirty candidate first receives its preservation commit.
@@ -2619,7 +2649,7 @@ fn apply_plan(
     root: &Path,
     db: &Db,
     cherry_enabled: bool,
-    remove: &mut dyn FnMut(&str, bool) -> Result<()>,
+    remove: &mut RemoveWorktree<'_>,
 ) -> Applied {
     apply_plan_with_options(
         plan,
@@ -2656,7 +2686,7 @@ fn apply_plan_with_options(
     root: &Path,
     db: &Db,
     options: ApplyOptions<'_>,
-    remove: &mut dyn FnMut(&str, bool) -> Result<()>,
+    remove: &mut RemoveWorktree<'_>,
 ) -> Applied {
     let ApplyOptions {
         cherry_enabled,
@@ -2950,7 +2980,23 @@ fn apply_plan_with_options(
                 .push((path.clone(), "branch moved since planning".to_string()));
             continue;
         }
-        match remove(path, delete_branch_enabled && !preserving_wip) {
+        let preserved_tip = if preserving_wip {
+            current_tip.as_deref()
+        } else {
+            None
+        };
+        if preserving_wip && preserved_tip.is_none() {
+            out.skipped.push((
+                path.clone(),
+                "branch tip unavailable after WIP commit".to_string(),
+            ));
+            continue;
+        }
+        match remove(
+            path,
+            delete_branch_enabled && !preserving_wip,
+            preserved_tip,
+        ) {
             Ok(()) => out.removed += 1,
             Err(_) if !Path::new(path).is_dir() => {
                 out.skipped.push((path.clone(), "missing".to_string()));
@@ -3628,11 +3674,7 @@ mod tests {
 
         let target = resolve_commit(dir, "main").unwrap();
         let tips: Vec<String> = (0..30)
-            .map(|index| {
-                branch_tip(dir, &format!("lane{index}"))
-                    .unwrap()
-                    .unwrap()
-            })
+            .map(|index| branch_tip(dir, &format!("lane{index}")).unwrap().unwrap())
             .collect();
         let tips: Vec<&str> = tips.iter().map(String::as_str).collect();
         let walk = TargetWalk::read(dir, &target, &tips).unwrap();
@@ -3676,7 +3718,15 @@ mod tests {
         git(dir, &["mv", "old", "renamed"]);
         std::fs::write(dir.join("renamed/new"), "same\n").unwrap();
         git(dir, &["add", "renamed/new"]);
-        git(dir, &["commit", "-q", "-m", "rename the directory and add the file"]);
+        git(
+            dir,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                "rename the directory and add the file",
+            ],
+        );
         git(dir, &["config", "merge.directoryRenames", "true"]);
         assert!(directory_renames_move_paths(dir));
 
@@ -3936,7 +3986,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let f = f.unwrap();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(f.live_cwd_pids.contains(&child.id()));
         }
         assert!(f.branch.is_none());
@@ -4152,7 +4202,7 @@ mod tests {
                 merged_into_targets: &[],
                 protected_branches: &[],
             },
-            &mut |_, _| {
+            &mut |_, _, _| {
                 called = true;
                 Ok(())
             },
@@ -4227,6 +4277,87 @@ mod tests {
         assert_eq!(
             wt_prune::decide(&facts),
             PruneDecision::Keep(wt_prune::KeepReason::TargetBranch)
+        );
+    }
+
+    #[test]
+    fn run_stale_wip_removes_worktree_and_keeps_wip_branch() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_COUNT", "0"),
+                ("GIT_LITERAL_PATHSPECS", "1"),
+            ],
+            &["GIT_CONFIG_PARAMETERS"],
+        );
+        let main = repo();
+        let root = main.path();
+        git(root, &["config", "commit.gpgsign", "false"]);
+        let wt = root.join(".worktrees/wt-stale");
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tg/stale",
+                wt.to_str().unwrap(),
+            ],
+        );
+        git(&wt, &["commit", "--allow-empty", "-q", "-m", "work"]);
+        git(root, &["merge", "--no-ff", "-q", "-m", "merge", "tg/stale"]);
+        std::fs::write(wt.join("user-change"), "preserve me\n").unwrap();
+
+        let db = Db::open().unwrap();
+        let repo_path = root.to_string_lossy().into_owned();
+        let wt_path = wt.to_string_lossy().into_owned();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.put_worktree("repo/stale", &repo_path, &wt_path, "tg/stale", None, None)
+            .unwrap();
+        let cfg = Config {
+            worktrees_dir: root.join(".worktrees").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        run_at(
+            &cfg,
+            PruneArgs {
+                merged: true,
+                cherry: false,
+                contained: false,
+                missing: false,
+                stale_days: Some(0),
+                wip: true,
+                delete_branch: false,
+                target: Some("main".into()),
+                apply: true,
+                json: true,
+                ignore_thegn_metadata: false,
+                merged_into: None,
+            },
+            root.to_path_buf(),
+        )
+        .unwrap();
+
+        assert!(!wt.exists());
+        assert!(util::git_ok(
+            root,
+            &["show-ref", "--verify", "refs/heads/tg/stale"]
+        ));
+        assert_eq!(
+            GitLoc::Local(root.to_path_buf())
+                .git_text(&["show", "tg/stale:user-change"])
+                .unwrap(),
+            "preserve me"
+        );
+        assert_eq!(
+            GitLoc::Local(root.to_path_buf())
+                .git_text(&["log", "-1", "--format=%s", "tg/stale"])
+                .unwrap(),
+            "wip: preserved before prune"
         );
     }
 
@@ -4357,7 +4488,7 @@ mod tests {
             main.path(),
             &Db::open_memory().unwrap(),
             false,
-            &mut |p, d| {
+            &mut |p, d, _| {
                 seen.push((p.to_string(), d));
                 git(main.path(), &["worktree", "remove", "--force", p]);
                 Ok(())
@@ -4404,7 +4535,7 @@ mod tests {
             main.path(),
             &db,
             false,
-            &mut |_, _| {
+            &mut |_, _, _| {
                 called = true;
                 Ok(())
             },
@@ -4438,7 +4569,7 @@ mod tests {
             main.path(),
             &Db::open_memory().unwrap(),
             false,
-            &mut |_, _| {
+            &mut |_, _, _| {
                 called = true;
                 Ok(())
             },
@@ -4478,6 +4609,7 @@ mod tests {
         let branch_of = HashMap::from([(path.as_str(), branch)]);
         let stale_wip = HashMap::from([(path.clone(), true)]);
         let mut deleted_branch = true;
+        let mut seen_tip: Option<String> = None;
         let out = apply_plan_with_options(
             &plan,
             &tips,
@@ -4499,11 +4631,17 @@ mod tests {
                 merged_into_targets: &[],
                 protected_branches: &[],
             },
-            &mut |path, delete_branch| {
+            &mut |path, delete_branch, preserved_tip| {
                 deleted_branch = delete_branch;
+                seen_tip = preserved_tip.map(str::to_owned);
                 git(main.path(), &["worktree", "remove", "--force", path]);
                 Ok(())
             },
+        );
+        assert_eq!(
+            seen_tip,
+            branch_tip(main.path(), "tg/stale-wip").unwrap(),
+            "remove must receive the post-WIP tip"
         );
         assert_eq!(
             out.removed, 1,
@@ -4602,7 +4740,7 @@ mod tests {
                 merged_into_targets: &[],
                 protected_branches: &[],
             },
-            &mut |path, _| {
+            &mut |path, _, _| {
                 git(main.path(), &["worktree", "remove", "--force", path]);
                 Ok(())
             },
@@ -4712,7 +4850,7 @@ mod tests {
             main.path(),
             &Db::open_memory().unwrap(),
             false,
-            &mut |_, _| {
+            &mut |_, _, _| {
                 called = true;
                 Ok(())
             },
@@ -4738,7 +4876,7 @@ mod tests {
             main.path(),
             &Db::open_memory().unwrap(),
             false,
-            &mut |_, _| {
+            &mut |_, _, _| {
                 called = true;
                 Ok(())
             },
@@ -4776,7 +4914,7 @@ mod tests {
             Path::new("/nonexistent"),
             &Db::open_memory().unwrap(),
             false,
-            &mut |_, _| {
+            &mut |_, _, _| {
                 called = true;
                 Ok(())
             },
@@ -4916,7 +5054,7 @@ mod tests {
             main.path(),
             &Db::open_memory().unwrap(),
             false,
-            &mut |_, delete| {
+            &mut |_, delete, _| {
                 delete_branch = delete;
                 Ok(())
             },
@@ -4947,7 +5085,7 @@ mod tests {
             main.path(),
             &Db::open_memory().unwrap(),
             false,
-            &mut |path, _| {
+            &mut |path, _, _| {
                 std::fs::remove_dir_all(path)?;
                 anyhow::bail!("worktree disappeared")
             },
@@ -4985,7 +5123,7 @@ mod tests {
             main.path(),
             &Db::open_memory().unwrap(),
             false,
-            &mut |p, _| {
+            &mut |p, _, _| {
                 if p == first {
                     anyhow::bail!("boom")
                 }

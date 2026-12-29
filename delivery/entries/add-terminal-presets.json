@@ -1,0 +1,13 @@
+{
+  "change": "add-terminal-presets",
+  "archive_path": "openspec/changes/archive/2026-10-21-add-terminal-presets/",
+  "lifecycle": "archived",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-146",
+      "project": "Proposal Retirement & Cleanup"
+    }
+  ],
+  "summary": "Terminal presets are delivered; only final verification and archive reconciliation remain."
+}

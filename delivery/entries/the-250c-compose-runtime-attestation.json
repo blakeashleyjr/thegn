@@ -1,0 +1,12 @@
+{
+  "change": "the-250c-compose-runtime-attestation",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-250",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Compose-backed sandboxes are attested by exact container ID before hardened policy is trusted."
+}

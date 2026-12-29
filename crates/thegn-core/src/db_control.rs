@@ -1018,7 +1018,10 @@ mod tests {
         db.put_worktree("tab", "/r", "/r/wt", "main", None, None)
             .unwrap();
         db.conn()
-            .execute("UPDATE worktrees SET repo_path = NULL WHERE worktree = '/r/wt'", [])
+            .execute(
+                "UPDATE worktrees SET repo_path = NULL WHERE worktree = '/r/wt'",
+                [],
+            )
             .unwrap();
         db.put_worktree("tab", "/r", "/r/wt-2", "main", None, None)
             .unwrap();
@@ -1523,10 +1526,16 @@ mod tests {
 
         let mut rewritten_successor = pending.clone();
         rewritten_successor.successor_pairing_id = Some("other-public-id".into());
-        assert!(db.put_route_credential_rotation(&rewritten_successor).is_err());
+        assert!(
+            db.put_route_credential_rotation(&rewritten_successor)
+                .is_err()
+        );
         let mut rewritten_predecessor = pending.clone();
         rewritten_predecessor.predecessor_pairing_id = None;
-        assert!(db.put_route_credential_rotation(&rewritten_predecessor).is_err());
+        assert!(
+            db.put_route_credential_rotation(&rewritten_predecessor)
+                .is_err()
+        );
         assert_eq!(db.route_credential_rotations().unwrap(), vec![pending]);
     }
 
@@ -1748,7 +1757,11 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let code = pairing("code-race", "code", "hash-code", Some(9_000));
         db.put_pairing(&code).unwrap();
-        assert!(db.redeem_pairing_code("code-race", 2_000).unwrap().is_some());
+        assert!(
+            db.redeem_pairing_code("code-race", 2_000)
+                .unwrap()
+                .is_some()
+        );
         assert!(db.revoke_pairing("code-race", 2_100).unwrap());
 
         // A redeem racing a revoke can mint after the cascade already ran;

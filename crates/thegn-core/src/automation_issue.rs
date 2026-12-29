@@ -243,9 +243,7 @@ mod tests {
         let mut new = iss("linear:A-1", &["b", "a"]);
         new.assignees = vec!["u2".into(), "u1".into()];
         new.project_ids = vec!["p1".into()];
-        assert!(
-            matched_candidates(&[old.clone()], std::slice::from_ref(&new), true).is_empty()
-        );
+        assert!(matched_candidates(&[old.clone()], std::slice::from_ref(&new), true).is_empty());
         new.assignees.push("u3".into());
         assert_eq!(
             ids(matched_candidates(&[old], std::slice::from_ref(&new), true)),
@@ -270,9 +268,7 @@ mod tests {
         // Duplicate ids in `old`: the last occurrence wins for both functions.
         let old = vec![iss("linear:A-1", &["x"]), iss("linear:A-1", &["y"])];
         let mut new = vec![iss("linear:A-1", &["y"])];
-        new.extend(
-            (0..MAX_ISSUE_EVENTS_PER_REFRESH).map(|n| iss(&format!("linear:B-{n}"), &[])),
-        );
+        new.extend((0..MAX_ISSUE_EVENTS_PER_REFRESH).map(|n| iss(&format!("linear:B-{n}"), &[])));
         let candidates = matched_candidates(&old, &new, true);
         assert_eq!(candidates.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
         assert!(candidates.iter().all(|i| i.id != "linear:A-1"));
@@ -284,9 +280,7 @@ mod tests {
         // Duplicate ids in `old`: the last occurrence wins for both functions.
         let old = vec![iss("linear:A-1", &["x"]), iss("linear:A-1", &["y"])];
         let mut new = vec![iss("linear:A-1", &["y"])];
-        new.extend(
-            (0..MAX_ISSUE_EVENTS_PER_REFRESH).map(|n| iss(&format!("linear:B-{n}"), &[])),
-        );
+        new.extend((0..MAX_ISSUE_EVENTS_PER_REFRESH).map(|n| iss(&format!("linear:B-{n}"), &[])));
         let candidates = matched_candidates(&old, &new, true);
         assert_eq!(candidates.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
         assert!(candidates.iter().all(|i| i.id != "linear:A-1"));
@@ -297,7 +291,9 @@ mod tests {
     fn combined_pass_returns_ordered_capped_candidates_and_overflow() {
         let old = vec![iss("linear:A-1", &[])];
         let mut new = vec![iss("linear:A-1", &["x"]), iss("linear:A-2", &[])];
-        new.extend((0..MAX_ISSUE_EVENTS_PER_REFRESH + 3).map(|n| iss(&format!("linear:B-{n}"), &[])));
+        new.extend(
+            (0..MAX_ISSUE_EVENTS_PER_REFRESH + 3).map(|n| iss(&format!("linear:B-{n}"), &[])),
+        );
         let (kept, overflow) = matched_candidates_with_overflow(&old, &new, true);
         assert_eq!(overflow, 5);
         assert_eq!(kept.len(), MAX_ISSUE_EVENTS_PER_REFRESH);

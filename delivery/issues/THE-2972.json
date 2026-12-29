@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2972",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "the-2972-host-hygiene"
+  ]
+}

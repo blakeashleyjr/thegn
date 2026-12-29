@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2975",
+  "project": "Host Lifecycle & Reliability",
+  "changes": [
+    "stop-owned-work"
+  ]
+}

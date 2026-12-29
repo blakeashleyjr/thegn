@@ -403,6 +403,12 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   `dispatch list` and the sidebar see the run. It is optional: ad-hoc runs
   have no issue, and an issue that already has an active dispatch row is
   refused before the session is opened.
+- When `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` point at another host's
+  daemon (including through a local tunnel), `--track`, `--env` and `--pull` are
+  refused: they act on this host's thegn state, which that daemon does not use.
+  Run the command on the daemon's host instead. A run without them still opens
+  there, but this host does not provision the sandbox or stop its machine.
+  `session open --track` is refused the same way.
 - Without `--wait`, the command prints the session id (and
   `dispatch <row> tracked`) and returns. `--json` includes `session`, `row`,
   `dispatch_run` and `env`; `dispatch_run` identifies the issue, session, row
@@ -440,7 +446,11 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
 ### Reading a run you did not wait for
 
 Without `--wait`, `agent run` returns the session id and (with `--track`) the
-dispatch row. Two commands finish the job later:
+dispatch row. After the agent exits, the daemon's periodic reap (every five
+minutes) closes that row `done` on exit 0. Any other exit, or one whose code was
+lost to a daemon restart, parks it in `waiting_human` for you to decide;
+`thegn dispatch reap --apply` closes an exit-0 row without the wait. Two
+commands finish the job later:
 
 - `thegn dispatch wait --row <row>` **blocks** until the run exits.
 - `thegn agent result --row <row>` (or `--session <id>`) **reports now**: it

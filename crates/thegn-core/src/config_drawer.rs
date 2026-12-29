@@ -566,7 +566,10 @@ mod tests {
         };
         assert_eq!(resolve(r"~//tools"), PathBuf::from(r"C:\Users\user\tools"));
         assert_eq!(resolve(r"~/\tools"), PathBuf::from(r"C:\Users\user\tools"));
-        assert_eq!(resolve(r"~//\tools\sub"), PathBuf::from(r"C:\Users\user\tools\sub"));
+        assert_eq!(
+            resolve(r"~//\tools\sub"),
+            PathBuf::from(r"C:\Users\user\tools\sub")
+        );
         assert_eq!(resolve(r"~\tools"), PathBuf::from(r"C:\Users\user\tools"));
         assert_eq!(resolve("~/"), home.to_path_buf());
         assert_eq!(resolve("~//"), home.to_path_buf());
@@ -580,13 +583,8 @@ mod tests {
         }
         let home = Path::new("/home/user");
         let resolve = |cwd: &str| {
-            resolve_drawer_cwd(
-                DrawerScope::Global,
-                Some(cwd),
-                Path::new("/worktree"),
-                home,
-            )
-            .unwrap()
+            resolve_drawer_cwd(DrawerScope::Global, Some(cwd), Path::new("/worktree"), home)
+                .unwrap()
         };
         assert_eq!(resolve(r"~/\tools"), home.join(r"\tools"));
         assert_eq!(resolve(r"~/a\b"), home.join(r"a\b"));

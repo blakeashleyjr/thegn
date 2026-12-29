@@ -1,0 +1,13 @@
+{
+  "change": "harden-nix-copy-proxy-lifecycle",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-427",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Use an exclusive per-attempt private SSH proxy wrapper for host-side Nix P2P copies and reject managed wrapper or identity paths that NIX_SSHOPTS or OpenSSH cannot represent safely.",
+  "delivered_at": "2026-11-27"
+}

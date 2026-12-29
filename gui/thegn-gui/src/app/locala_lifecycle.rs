@@ -43,8 +43,15 @@ mod tests {
     #[test]
     fn palette_keyboard_detaches_demo_client_and_keeps_the_action_palette_only() {
         let mut app = App::new(Theme::default(), true);
-        app.update(key(Key::F(1), None));
-        assert!(app.palette.is_some(), "F1 opens the command palette");
+        app.update(UiEvent::Key(KeyInput {
+            key: Some(Key::Char(' ')),
+            text: Some(" ".into()),
+            mods: Mods::CTRL,
+        }));
+        assert!(
+            app.palette.is_some(),
+            "Ctrl+Space opens the command palette"
+        );
         for ch in "detach".chars() {
             app.update(key(Key::Char(ch), Some(&ch.to_string())));
         }
