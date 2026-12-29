@@ -222,6 +222,59 @@ podman exec "$fresh_container" /bin/sh -c '
   echo "server image did not take ownership of a root-owned /data" >&2
   exit 1
 }
+
+# Run the first-boot runbook (docs/nix-packages.md) from a root shell. It must
+# leave nothing on the volume that the server user cannot write. A local
+# repository stands in for the clone URL and `gh config set` for the interactive
+# `gh auth login`; both write the same places. `serve.health_bind` is Fly-only.
+podman exec --user 0:0 --env SPRITES_TOKEN=smoke-placeholder "$fresh_container" /bin/sh -c '
+  set -eu
+  [ "$(id -u)" = 0 ]
+  [ "$(thegn-admin-shell -c "id -u")" = 1000 ]
+  thegn-admin config set daemon.idle_exit_secs 0
+  thegn-admin config set serve.bind 127.0.0.1:5380
+  thegn-admin config validate
+  thegn-admin doctor >/dev/null
+  thegn-admin-shell -c "git init -q -b main /tmp/origin &&
+    git -C /tmp/origin -c user.name=smoke -c user.email=smoke@example.com \
+      commit -q --allow-empty -m init"
+  thegn-admin-shell -c "gh config set git_protocol https"
+  thegn-admin-shell -c "mkdir -p /data/repos && git clone -q /tmp/origin /data/repos/smoke"
+  thegn-admin config set projects_dir /data/repos
+  thegn-admin config set worktrees_dir /data/worktrees
+  thegn-admin env create sprites --provider sprites --token-env SPRITES_TOKEN
+  # The placeholder token cannot pass, but the environment must be found.
+  result="$(thegn-admin env test sprites 2>&1 || true)"
+  case "$result" in *"no [env."*) echo "$result" >&2; exit 1 ;; esac
+' || {
+  echo "the first-boot runbook failed from a root shell" >&2
+  exit 1
+}
+# The server reads its [serve] settings at start.
+podman restart --time 10 "$fresh_container" >/dev/null
+wait_ready "$fresh_container" "server image did not restart after the first-boot runbook" 1
+podman exec --user 0:0 "$fresh_container" /bin/sh -c '
+  set -eu
+  thegn-admin pair new --scope read,write >/dev/null
+  # The API call makes the running server, not the caller, create the worktree.
+  thegn-admin api call worktrees.create \
+    --params "{\"repo\":\"/data/repos/smoke\",\"branch\":\"smoke-worktree\"}" >/dev/null
+  thegn-admin-shell -c "git -C /data/repos/smoke worktree list --porcelain" |
+    while read -r key value; do
+      [ "$key" = worktree ] || continue
+      case "$value" in /data/worktrees/*) echo found ;; esac
+    done | { read -r found && [ "$found" = found ]; }
+' || {
+  podman logs "$fresh_container" >&2 || true
+  echo "the server could not create a worktree in the runbook clone" >&2
+  exit 1
+}
+# The image has no find, so look from the same user namespace on the host.
+foreign="$(podman unshare find "$fresh_data" ! -uid 1000 -print)"
+[ -z "$foreign" ] || {
+  printf 'the runbook left files the server does not own:\n%s\n' "$foreign" >&2
+  exit 1
+}
 podman stop --time 10 "$fresh_container" >/dev/null
 
 # An already-owned volume with a different group must keep its group and mode.
