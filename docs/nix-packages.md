@@ -71,6 +71,11 @@ The server image and its per-host recipes share one contract:
   a private network (Fly 6PN uses `[::]:8080`), never on a public service. Keep
   the main `[serve] bind` on loopback behind a declared tunnel or TLS
   terminator unless the unsafe plaintext escape hatch is deliberately set.
+- A host may set `THEGN_CONFIG_SEED` to TOML text. The entrypoint writes it, as
+  uid 1000 with mode 0600, to `/data/.config/thegn/config.toml` only when that
+  file does not exist. It never overwrites or merges an existing file, so a later
+  change to the seed has no effect on a seeded volume. The seed is plain host
+  configuration: keep secrets out of it.
 
 ## Fly provisioning
 
@@ -95,10 +100,14 @@ command).
 
 ## First boot
 
-1. Start the image with an empty `/data` volume, then write
-   `/data/.config/thegn/config.toml` (or run `thegn setup` while attached to the
-   TUI). Set `[daemon] idle_exit_secs = 0`, `[serve] bind`, and on Fly
-   `[serve] health_bind = "[::]:8080"`.
+1. Start the image with an empty `/data` volume. On Fly, `THEGN_CONFIG_SEED` in
+   `fly.toml` writes `/data/.config/thegn/config.toml` with
+   `[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`, and
+   `[secrets] key_source = "env:THEGN_SEAL_KEY"`, so the health checks have a
+   listener and the seal key is selected before any secret is stored. Edit that
+   file for anything else, such as `[serve] bind`, then restart. On a host with
+   no seed, write the file yourself (or run `thegn setup` while attached to the
+   TUI).
 2. Validate the configuration and posture with `thegn-admin config validate`
    and `thegn-admin doctor`.
 3. Clone repositories onto the volume, for example `mkdir -p /data/repos` and

@@ -97,6 +97,25 @@ non-zero with a diagnostic when it cannot.
 - **AND** the image smoke confirms this by checking that the command succeeds
   and only one `thegn` serve or daemon process is running
 
+### Requirement: First-boot server configuration
+
+When the host sets `THEGN_CONFIG_SEED` and `/data/.config/thegn/config.toml`
+does not exist, the entrypoint SHALL write the seed text to that file as uid
+1000 before it starts the server. The entrypoint SHALL NOT overwrite or modify
+an existing config file. The Fly recipe SHALL supply a seed that sets
+`[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`, and
+`[secrets] key_source = "env:THEGN_SEAL_KEY"`.
+
+#### Scenario: Empty volume with the Fly seed
+
+- **WHEN** the container starts with an empty `/data` volume and the Fly seed
+- **THEN** `/health` and `/ready` answer 200 on port 8080
+
+#### Scenario: Restart over an edited config
+
+- **WHEN** an operator edits the seeded config and the container starts again
+- **THEN** the file is unchanged
+
 ### Requirement: Host-selected publication target
 
 The image publication recipe SHALL accept a complete registry image reference
