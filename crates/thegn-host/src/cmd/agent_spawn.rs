@@ -1157,6 +1157,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         crate::cmd::session::PlainOpen {
             agent: Some(agent.clone()),
             backend: backend.clone(),
+            resume: None,
             stage: None,
             worktree: Some(worktree.clone()),
             prompt: prompt.clone(),
@@ -1329,6 +1330,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                     crate::cmd::session::PlainOpen {
                         agent: Some(agent.clone()),
                         backend: Some(next_backend.clone()),
+                        resume: None,
                         stage: None,
                         worktree: Some(worktree),
                         prompt,

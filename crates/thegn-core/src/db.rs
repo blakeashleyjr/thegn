@@ -286,7 +286,8 @@ mod db_open_memo;
 /// instead of a full journal scan on every append (HUNT2-perf-core-38).
 /// v148: agent_dispatches.daemon_epoch, the boot epoch of the daemon hosting a run (THE-4042).
 /// v149: lead_events, the Lead control-call log behind `thegn lead log` (THE-4058).
-pub const SCHEMA_VERSION: i64 = 149;
+/// v150: agent_dispatches.launch_backend + launch_env, recorded with native_session_id at launch (THE-4640).
+pub const SCHEMA_VERSION: i64 = 150;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -2662,6 +2663,7 @@ impl Db {
                     crate::db_migrate::verify_v147_schema(&conn)?;
                     crate::db_migrate::verify_v148_schema(&conn)?;
                     crate::db_lead_events::verify_v149_schema(&conn)?;
+                    crate::db_migrate::verify_v150_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3445,6 +3447,7 @@ impl Db {
         crate::db_migrate::migrate_v147(&conn)?;
         crate::db_migrate::migrate_v148(&conn)?;
         crate::db_lead_events::migrate_v149(&conn)?;
+        crate::db_migrate::migrate_v150(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3587,6 +3590,7 @@ impl Db {
             crate::db_migrate::verify_v147_schema(&conn)?;
             crate::db_migrate::verify_v148_schema(&conn)?;
             crate::db_lead_events::verify_v149_schema(&conn)?;
+            crate::db_migrate::verify_v150_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

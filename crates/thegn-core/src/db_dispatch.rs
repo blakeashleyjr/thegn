@@ -1620,8 +1620,8 @@ impl Db {
     /// can tear down the process it already opened.
     ///
     /// The caller is usually the CLI, not the daemon hosting the session, so an
-    /// epoch the daemon already recorded for this same session is kept and any
-    /// other is cleared.
+    /// epoch and native session id the daemon already recorded for this same
+    /// session are kept and any other is cleared.
     pub fn publish_dispatch_run(
         &self,
         id: i64,
@@ -1632,7 +1632,8 @@ impl Db {
         let tx = conn.unchecked_transaction()?;
         let changed = tx.execute(
             "UPDATE agent_dispatches SET session_id=?1, artifact_path=?2, status=?3, \
-             run_gen=run_gen+1, exit_code=NULL, exited_at_ms=NULL, native_session_id=NULL, report_head_oid=NULL, \
+             run_gen=run_gen+1, exit_code=NULL, exited_at_ms=NULL, report_head_oid=NULL, \
+             native_session_id=CASE WHEN session_id=?1 THEN native_session_id END, \
              retry_attempt=0, retry_counted_gen=NULL, retry_last_class=NULL, \
              daemon_epoch=CASE WHEN session_id=?1 THEN daemon_epoch END \
              WHERE id=?4 AND status IN (?5, ?6)",
@@ -3071,14 +3072,34 @@ impl Db {
         run: &crate::issue::DispatchRunRef,
         native_session_id: &str,
     ) -> Result<bool> {
+        self.record_dispatch_launch(run, native_session_id, None, None)
+    }
+
+    /// [`Self::set_dispatch_native_session`] plus the names of the backend and
+    /// execution env the run was launched with (THE-4640). All three are one
+    /// write, so the names never outlive the native id they describe.
+    pub fn record_dispatch_launch(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        native_session_id: &str,
+        backend: Option<&str>,
+        env: Option<&str>,
+    ) -> Result<bool> {
         if native_session_id.is_empty() {
             return Ok(false);
         }
         Ok(self.conn().execute(
-            "UPDATE agent_dispatches SET native_session_id=?1 \
+            "UPDATE agent_dispatches SET native_session_id=?1, launch_backend=?5, launch_env=?6 \
              WHERE id=?2 AND COALESCE(session_id,'')=?3 AND run_gen=?4 \
                AND native_session_id IS NULL",
-            rusqlite::params![native_session_id, run.id, run.session_id, run.run_gen],
+            rusqlite::params![
+                native_session_id,
+                run.id,
+                run.session_id,
+                run.run_gen,
+                backend,
+                env
+            ],
         )? != 0)
     }
 

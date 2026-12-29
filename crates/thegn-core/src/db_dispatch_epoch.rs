@@ -17,6 +17,21 @@ use std::collections::HashSet;
 /// The note written on a slot-holding row whose worker died with its daemon.
 pub const DAEMON_RESTART_NOTE: &str = "daemon restarted; worker lost";
 
+/// The first turn a resumed worker gets after its daemon was lost.
+const RESTART_NUDGE: &str =
+    "The daemon restarted and interrupted you; continue where you left off.";
+
+/// Longest resume text put in a note, so it always fits beside the reason.
+const RESUME_TEXT_MAX_CHARS: usize = crate::pipeline_report::NOTE_MAX_CHARS / 2;
+
+/// `note`, extended with the [`Db::dispatch_resume_command`] text, if any.
+pub fn note_with_resume(note: &str, resume: Option<&str>) -> String {
+    match resume {
+        Some(resume) => format!("{note}; {resume}"),
+        None => note.to_string(),
+    }
+}
+
 /// What one [`Db::reconcile_dispatch_epochs`] pass changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EpochReconcile {
@@ -39,6 +54,68 @@ impl Db {
             )
             .optional()?
             .flatten())
+    }
+
+    /// How to resume exactly the conversation of the run `run` identifies, as
+    /// note text ending in a command, or `None` when its native session id was
+    /// never recorded or the row moved to another run (THE-4640). The command
+    /// goes through `session open`, so the resumed worker gets the same
+    /// sandbox and credentials the launch did.
+    pub fn dispatch_resume_command(&self, run: &DispatchRunRef) -> Result<Option<String>> {
+        Self::resume_command_on(self.conn(), run)
+    }
+
+    fn resume_command_on(
+        conn: &rusqlite::Connection,
+        run: &DispatchRunRef,
+    ) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        let text = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+        let recorded = conn
+            .query_row(
+                "SELECT agent_name, worktree_path, native_session_id, stage, \
+                        launch_backend, launch_env \
+                 FROM agent_dispatches \
+                 WHERE id=?1 AND COALESCE(session_id,'')=?2 AND run_gen=?3",
+                rusqlite::params![run.id, run.session_id, run.run_gen],
+                |row| {
+                    Ok((
+                        text(row.get(0)?),
+                        text(row.get(1)?),
+                        text(row.get(2)?),
+                        text(row.get(3)?),
+                        text(row.get(4)?),
+                        text(row.get(5)?),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((Some(agent), Some(worktree), Some(native), stage, backend, env)) = recorded
+        else {
+            return Ok(None);
+        };
+        if !crate::harness::session_id_ok(&native) {
+            return Ok(None);
+        }
+        let mut resume = String::from("resume");
+        if let Some(env) = env {
+            resume.push_str(&format!(" (launched in env {env})"));
+        }
+        resume.push_str(": thegn session open");
+        let flags = [
+            ("--agent", Some(agent)),
+            ("--stage", stage),
+            ("--backend", backend),
+            ("--worktree", Some(worktree)),
+            ("--resume", Some(native)),
+            ("--prompt", Some(RESTART_NUDGE.to_string())),
+        ];
+        for (flag, value) in flags {
+            if let Some(value) = value {
+                resume.push_str(&format!(" {flag} {}", util::sh_quote(&value)));
+            }
+        }
+        Ok((resume.chars().count() <= RESUME_TEXT_MAX_CHARS).then_some(resume))
     }
 
     /// Reconcile every active, unexited run with the daemon that hosts it.
@@ -159,7 +236,12 @@ impl Db {
         status: AgentDispatchStatus,
         epoch: Option<&str>,
     ) -> Result<bool> {
-        let note = status.holds_slot().then_some(DAEMON_RESTART_NOTE);
+        let note = if status.holds_slot() {
+            let resume = Self::resume_command_on(tx, run)?;
+            Some(note_with_resume(DAEMON_RESTART_NOTE, resume.as_deref()))
+        } else {
+            None
+        };
         let now = util::now_ms();
         let changed = tx.execute(
             "UPDATE agent_dispatches \
@@ -244,6 +326,46 @@ mod tests {
             .reconcile_dispatch_epochs("new", &set(&[]), &set(&[]))
             .unwrap();
         assert_eq!(again, EpochReconcile::default(), "stamped once");
+    }
+
+    /// THE-4640: the launch facts recorded while the worker ran survive the CLI
+    /// publishing the same session, and a later daemon turns them into an exact
+    /// resume command. Another session's publication drops them.
+    #[test]
+    fn an_orphaned_run_with_a_recorded_launch_is_noted_with_its_resume_command() {
+        let db = Db::open_memory().unwrap();
+        let id = hosted(&db, "s1", Some("old"), S::Spawning);
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert_eq!(db.dispatch_resume_command(&run).unwrap(), None);
+        assert!(
+            db.record_dispatch_launch(&run, "native-1", Some("claude-a"), Some("box"))
+                .unwrap()
+        );
+        db.publish_dispatch_run(id, "s1", "a.md").unwrap();
+        assert_eq!(
+            db.dispatch_resume_command(&run).unwrap(),
+            None,
+            "a replaced generation names nothing"
+        );
+
+        let out = db
+            .reconcile_dispatch_epochs("new", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(out.orphaned, vec![id]);
+        let note = db.get_dispatch(id).unwrap().unwrap().note.unwrap();
+        assert_eq!(
+            note,
+            "daemon restarted; worker lost; resume (launched in env box): thegn session open \
+             --agent worker --backend claude-a --worktree /wt/a --resume native-1 --prompt \
+             'The daemon restarted and interrupted you; continue where you left off.'"
+        );
+
+        let moved = hosted(&db, "s2", Some("old"), S::Spawning);
+        let run = db.dispatch_run_ref(moved).unwrap().unwrap();
+        assert!(db.set_dispatch_native_session(&run, "native-2").unwrap());
+        db.publish_dispatch_run(moved, "s3", "a.md").unwrap();
+        let run = db.dispatch_run_ref(moved).unwrap().unwrap();
+        assert_eq!(db.dispatch_resume_command(&run).unwrap(), None);
     }
 
     #[test]

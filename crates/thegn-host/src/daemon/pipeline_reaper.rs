@@ -377,12 +377,25 @@ fn reap_running(
             ReapVerdict::MarkFailed { why } => {
                 // Park, do not fail. Status and reason are one atomic,
                 // compare-and-set transition: a concurrent human decision wins.
+                // The park note replaces the restart note, so it carries the
+                // resume command too (THE-4640).
+                let resume = db.dispatch_resume_command(run).unwrap_or_else(|error| {
+                    tracing::warn!(
+                        target: "thegn::pipeline", row = r.id, %error,
+                        "resume command unavailable for the park note"
+                    );
+                    None
+                });
+                let note = thegn_core::db_dispatch_epoch::note_with_resume(
+                    &format!("reaped (daemon): {why}"),
+                    resume.as_deref(),
+                );
                 if matches!(
                     db.compare_and_set_dispatch_status_run(
                         run,
                         r.observed_status,
                         AgentDispatchStatus::WaitingHuman,
-                        Some(&format!("reaped (daemon): {why}")),
+                        Some(&note),
                     ),
                     Ok(true)
                 ) {
@@ -642,6 +655,10 @@ mod tests {
         };
         assert_eq!(unknown(&db), 2);
 
+        // What the dead daemon recorded when it launched the lost worker.
+        let run = db.dispatch_run_ref(lost).unwrap().unwrap();
+        assert!(db.set_dispatch_native_session(&run, "native-1").unwrap());
+
         // One pass alone is enough: the boot step may have failed.
         let shared = Arc::new(Mutex::new(db));
         reap_pass(
@@ -653,6 +670,14 @@ mod tests {
         );
         assert_eq!(status_of(&shared, done), AgentDispatchStatus::Done);
         assert_eq!(status_of(&shared, lost), AgentDispatchStatus::WaitingHuman);
+        let parked = shared.lock().unwrap().get_dispatch(lost).unwrap().unwrap();
+        let note = parked.note.unwrap();
+        assert!(note.starts_with("reaped (daemon): "), "{note}");
+        assert!(
+            note.contains("thegn session open --agent worker --stage code --worktree "),
+            "{note}"
+        );
+        assert!(note.contains(" --resume native-1 "), "{note}");
     }
 
     #[test]

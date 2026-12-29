@@ -236,7 +236,10 @@ hosting. The hosting daemon records its epoch with each run publication,
 including `session open --track`. The next daemon records those rows as
 exited, with the note `daemon restarted; worker lost`, and the reaper then
 closes each one, parks it or leaves it for your decision, based on its
-committed handoff and report. Rows launched before upgrading to a version that
+committed handoff and report. For a headless `claude` worker the note also ends
+in a `thegn session open … --resume <id>` command that continues the same
+conversation, and names the env it ran in; the resumed session is not tied to
+the old row. Rows launched before upgrading to a version that
 records the hosting daemon stay open for you to reconcile. A live daemon keeps
 its workers protected while its process is alive, even if its heartbeat is
 stale.

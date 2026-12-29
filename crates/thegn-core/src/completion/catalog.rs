@@ -585,6 +585,9 @@ pub const CATALOG: &[Slot] = &[
     slot("session open", "worktree", SourceKind::Worktree),
     slot("session open", "track", SourceKind::Structural),
     slot("session open", "account", SourceKind::Structural),
+    // A backend name on the chosen agent, and a harness-native session id.
+    slot("session open", "backend", SourceKind::Structural),
+    slot("session open", "resume", SourceKind::Structural),
     slot("session open", "brief_file", SourceKind::Structural),
     slot(
         "session open",

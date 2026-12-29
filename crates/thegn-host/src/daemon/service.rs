@@ -494,8 +494,9 @@ pub(crate) struct DaemonService {
     pub tombs: Arc<tokio::sync::Mutex<Graveyard<Tombstone>>>,
     /// Harness-native session ids assigned at launch, keyed by daemon session
     /// id. In-memory only: the durable, generation-fenced copy is
-    /// `agent_dispatches.native_session_id`, written by the retry observer once
-    /// the row's run identity is known. Entries are removed at session exit.
+    /// `agent_dispatches.native_session_id`, written when the row is bound to
+    /// the session (`persist_launch_identity`), so a daemon crash cannot lose
+    /// it. Entries are removed at session exit.
     pub native_ids: Mutex<HashMap<String, String>>,
     /// Dispatch rows whose retry reservation is being opened in this daemon,
     /// with their live guard counts. Empty after a crash, so the reaper can
@@ -1754,6 +1755,32 @@ fn bind_failure_action(row: i64, stage_launch: bool, outcome: Result<bool, Strin
             "could not bind dispatch row {row} to the new worker: {error}"
         )),
         Err(_) => BindAction::Proceed,
+    }
+}
+
+/// Record on dispatch row `row` what an exact resume of its current run needs:
+/// the native session id, the backend name and the selected env name, never an
+/// environment value. Best-effort: the worker is already running, and losing
+/// this costs only the resume command after a daemon crash (THE-4640).
+pub(super) fn persist_launch_identity(
+    db: &Db,
+    row: i64,
+    native: Option<&str>,
+    backend: Option<&str>,
+) {
+    let Some(native) = native else { return };
+    let record = || -> anyhow::Result<()> {
+        let (Some(run), Some(dispatch)) = (db.dispatch_run_ref(row)?, db.get_dispatch(row)?) else {
+            return Ok(());
+        };
+        let worktree = &dispatch.worktree_path;
+        let repo_root = db.repo_root_for(worktree)?.unwrap_or_default();
+        let env = db.effective_env_checked(worktree, &repo_root)?;
+        db.record_dispatch_launch(&run, native, backend, env.as_deref())?;
+        Ok(())
+    };
+    if let Err(error) = record() {
+        tracing::warn!(target: "thegn::dispatch", row, %error, "launch identity not recorded");
     }
 }
 
@@ -3253,7 +3280,7 @@ impl DaemonService {
                 }
                 _ => None,
             };
-            if let Some(native) = assigned {
+            if let Some(native) = assigned.clone() {
                 self.native_ids
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -3444,11 +3471,21 @@ impl DaemonService {
                 if let Some(row) = row {
                     let sid = id.clone();
                     let epoch = self.dispatch_epoch().map(str::to_owned);
+                    let native = assigned;
+                    let backend = spec.agent.as_ref().and_then(|agent| agent.backend.clone());
                     let (bind_result, row_kind) = match self
                         .with_db(move |db| {
                             match db.bind_dispatch_session_in_epoch(row, &sid, epoch.as_deref()) {
                                 // The row kind is immaterial for a successful bind.
-                                Ok(true) => Ok((Ok(false), BoundRowKind::Unknown)),
+                                Ok(true) => {
+                                    persist_launch_identity(
+                                        db,
+                                        row,
+                                        native.as_deref(),
+                                        backend.as_deref(),
+                                    );
+                                    Ok((Ok(false), BoundRowKind::Unknown))
+                                }
                                 Ok(false) => match db.get_dispatch(row) {
                                     Ok(stored) => {
                                         let kind = classify_bound_row(Ok(stored));
@@ -12333,6 +12370,26 @@ esac
                     panic!("expected Proceed, got refusal {actual:?}")
                 }
             }
+        }
+    }
+
+    /// THE-4640: what the daemon records at launch is on disk before any exit.
+    #[test]
+    fn launch_identity_is_recorded_on_the_bound_row() {
+        let db = Db::open_memory().unwrap();
+        let row = staged_dispatch(&db, None);
+        let worktree = db.get_dispatch(row).unwrap().unwrap().worktree_path;
+        db.set_worktree_env(&worktree, "box").unwrap();
+        assert!(db.bind_dispatch_session(row, "s1").unwrap());
+
+        persist_launch_identity(&db, row, None, Some("claude-a"));
+        let run = db.dispatch_run_ref(row).unwrap().unwrap();
+        assert_eq!(db.dispatch_resume_command(&run).unwrap(), None);
+
+        persist_launch_identity(&db, row, Some("native-1"), Some("claude-a"));
+        let resume = db.dispatch_resume_command(&run).unwrap().unwrap();
+        for part in ["env box", "--backend claude-a", "--resume native-1"] {
+            assert!(resume.contains(part), "{resume}");
         }
     }
 

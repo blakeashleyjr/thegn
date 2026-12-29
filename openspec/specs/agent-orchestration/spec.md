@@ -221,6 +221,17 @@ supervisor closes it — exiting is not the same as being reconciled.
 - **AND** a slot-holding row is noted `daemon restarted; worker lost`, a parked
   row keeps its note, and the row's status is left to the reap classification
 
+#### Scenario: A lost worker's note names an exact resume
+
+- **GIVEN** the hosting daemon recorded the native session id, backend name and
+  selected env name of a run on its dispatch row when it bound the session,
+  never an environment value
+- **WHEN** a later daemon notes that run as lost, or the daemon reaper parks it
+- **THEN** the note ends in a `thegn session open --resume <id>` command for
+  that run's agent, stage, backend and worktree, and names the recorded env
+- **AND** publishing the same session keeps the recorded id, publishing another
+  session drops it, and a run without a recorded id gets no command
+
 #### Scenario: A live session is never treated as lost
 
 - **WHEN** the run's session is live, its epoch belongs to a registered daemon
