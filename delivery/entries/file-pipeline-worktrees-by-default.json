@@ -1,0 +1,12 @@
+{
+  "change": "file-pipeline-worktrees-by-default",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2491",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "THE-2491 owns pipeline worktree filing; implementation landed, with coordinator Mac sidebar proof and rendered evidence still unchecked."
+}

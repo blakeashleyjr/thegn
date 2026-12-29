@@ -2549,7 +2549,10 @@ mod tests {
         let mask = pos(&["--tmpfs", &thegn_home_s]);
         let ro = pos(&["--ro-bind", &repo_s, &repo_s]);
         let remask = pos(&["--tmpfs", &config_s]);
-        assert!(mask < ro, "the repo is re-exposed after the outer state mask");
+        assert!(
+            mask < ro,
+            "the repo is re-exposed after the outer state mask"
+        );
         assert!(
             ro < remask,
             "the nested config dir is masked again after the repo re-bind"

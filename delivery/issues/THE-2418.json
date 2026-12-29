@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2418",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "add-vercel-selected-runner"
+  ]
+}

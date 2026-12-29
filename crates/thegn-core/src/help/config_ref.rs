@@ -24,7 +24,7 @@ struct Section {
 /// array-of-tables header doesn't parse as an internal help link. A mention
 /// already inside a code span is left alone (re-wrapping it would render
 /// stray backticks around the code).
-fn escape_wikilinks(line: &str) -> String {
+pub(crate) fn escape_wikilinks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     let mut offset = 0;

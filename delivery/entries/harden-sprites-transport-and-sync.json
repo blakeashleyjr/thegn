@@ -1,0 +1,13 @@
+{
+  "change": "harden-sprites-transport-and-sync",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3344",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Redact Sprites transport failures, retry reset teardown requests, and fail sync uploads on walk errors or invalid names; source changes and regression coverage are present.",
+  "delivered_at": "2026-12-13"
+}

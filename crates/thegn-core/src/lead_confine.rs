@@ -995,7 +995,11 @@ mod tests {
 
     #[test]
     fn b155_rows_redeem_and_halt_refused_outward_and_profile_env_daemon_gated() {
-        for verb in [Verb::ApprovalsRedeem, Verb::ApprovalsAnswer, Verb::AutomationsHalt] {
+        for verb in [
+            Verb::ApprovalsRedeem,
+            Verb::ApprovalsAnswer,
+            Verb::AutomationsHalt,
+        ] {
             let msg = check(verb, &RequestShape::Opaque).unwrap_err().to_string();
             assert!(msg.starts_with(REFUSAL_PREFIX), "{msg}");
         }

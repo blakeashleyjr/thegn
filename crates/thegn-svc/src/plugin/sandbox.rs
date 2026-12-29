@@ -469,18 +469,16 @@ fn mount_plan_with_plugin_dir_and_config_and_checks(
     let plugin_root = config_dir.as_ref().and_then(|config| {
         existing(&config.join("plugins")).filter(|root| {
             root.parent() == Some(config.as_path())
-                && root.file_name().is_some_and(|name| {
-                    name == std::ffi::OsStr::new("plugins")
-                })
+                && root
+                    .file_name()
+                    .is_some_and(|name| name == std::ffi::OsStr::new("plugins"))
         })
     });
-    let plugin_dir = plugin_dir
-        .and_then(existing)
-        .filter(|dir| {
-            plugin_root
-                .as_ref()
-                .is_some_and(|root| dir.parent() == Some(root.as_path()))
-        });
+    let plugin_dir = plugin_dir.and_then(existing).filter(|dir| {
+        plugin_root
+            .as_ref()
+            .is_some_and(|root| dir.parent() == Some(root.as_path()))
+    });
     let is_config_root = |configured: &Path| -> bool {
         let Some(config) = config_dir.as_ref() else {
             return false;
@@ -540,9 +538,9 @@ fn mount_plan_with_plugin_dir_and_config_and_checks(
         };
         let destinations = bind_paths(given, path, &tmpfs_roots);
         let inside_plugin_dir = |dest: &Path| -> bool {
-            plugin_dir.as_ref().is_some_and(|dir| {
-                existing(dest).is_some_and(|target| target.starts_with(dir))
-            })
+            plugin_dir
+                .as_ref()
+                .is_some_and(|dir| existing(dest).is_some_and(|target| target.starts_with(dir)))
         };
         let hidden = hidden_roots
             .iter()
@@ -556,11 +554,7 @@ fn mount_plan_with_plugin_dir_and_config_and_checks(
             .or_else(|| {
                 masked_files
                     .iter()
-                    .find(|masked| {
-                        destinations
-                            .iter()
-                            .any(|dest| overlaps(dest, masked))
-                    })
+                    .find(|masked| destinations.iter().any(|dest| overlaps(dest, masked)))
                     .map(PathBuf::as_path)
             })
             .or_else(|| {

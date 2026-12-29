@@ -1,0 +1,7 @@
+{
+  "issue": "THE-262",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "canonicalize-pipeline-roster-identities"
+  ]
+}

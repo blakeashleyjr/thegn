@@ -1,0 +1,12 @@
+{
+  "change": "add-vps-providers",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-142",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Hetzner lifecycle and billable-resource leak safety require live-account verification."
+}

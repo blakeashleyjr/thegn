@@ -370,12 +370,7 @@ impl DaemonService {
             ))
         })?;
         let started = lock(&self.shares.shared.forwards)
-            .start(
-                &self.config.forward,
-                &worktree,
-                container_port,
-                &runtime,
-            )
+            .start(&self.config.forward, &worktree, container_port, &runtime)
             .map_err(|error| ControlError::FailedPrecondition(format!("forwards.add: {error}")))?;
         let (worktree_key, url, host_port) =
             (worktree.clone(), started.url.clone(), started.host_port);

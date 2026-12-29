@@ -217,7 +217,15 @@ fn resident_scrubs_every_repo_targeting_git_env_var() {
     let Some(SessionEvent::Message(message)) = events.first() else {
         panic!("resident git env probe missing: {events:?}");
     };
-    for key in ["dir", "index", "work", "common", "ns", "objects", "alternates"] {
+    for key in [
+        "dir",
+        "index",
+        "work",
+        "common",
+        "ns",
+        "objects",
+        "alternates",
+    ] {
         assert_eq!(message.params[key], "unset", "{key} leaked");
     }
 }
@@ -678,7 +686,13 @@ fn nonblocking_release_admission_observes_replacement_after_probe() {
         "admission must recheck the entry that currently owns the key"
     );
 
-    supervisor.0.registry.lock().unwrap().entries.remove("changing");
+    supervisor
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .entries
+        .remove("changing");
 }
 
 #[test]

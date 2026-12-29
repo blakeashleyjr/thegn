@@ -1059,7 +1059,12 @@ fn a_nonpersisted_yank_moves_the_payload_into_the_default_register() {
     let payload = String::from("a nonempty yank payload");
     let original = payload.as_ptr();
 
-    store_yank(&mut registers, thegn_core::registers::DEFAULT, payload, false);
+    store_yank(
+        &mut registers,
+        thegn_core::registers::DEFAULT,
+        payload,
+        false,
+    );
 
     let stored = registers
         .get(thegn_core::registers::DEFAULT)
@@ -5949,4 +5954,61 @@ fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_r
     assert_ne!(rotated_layout, initial_layout);
     assert_eq!(rotated_layout[0].1.cols, 80);
     assert_eq!(rotated_layout[0].1.rows, 12);
+}
+
+fn focus_in(zone: crate::focus::Zone, locked: bool) -> crate::focus::FocusState {
+    crate::focus::FocusState { zone, locked }
+}
+
+#[test]
+fn pty_target_prefers_center_when_drawer_open_but_unfocused() {
+    // Regression (THE-4271): the locked-key path used `drawer.unwrap_or(focused)`,
+    // which sent every locked keystroke to the drawer while typing in the center.
+    // `focused_program` shares this target, so program remaps follow the center pane.
+    let locked = focus_in(crate::focus::Zone::Center, true);
+    assert_eq!(pty_target(&locked, 3, Some(7), None), 3);
+    let unlocked = focus_in(crate::focus::Zone::Center, false);
+    assert_eq!(pty_target(&unlocked, 3, Some(7), None), 3);
+}
+
+#[test]
+fn pty_target_routes_to_drawer_and_corner_only_when_focused() {
+    use crate::focus::Zone;
+    assert_eq!(
+        pty_target(&focus_in(Zone::Drawer, false), 3, Some(7), None),
+        7
+    );
+    assert_eq!(
+        pty_target(&focus_in(Zone::Corner, false), 3, None, Some(9)),
+        9
+    );
+    assert_eq!(pty_target(&focus_in(Zone::Drawer, false), 3, None, None), 3);
+    assert_eq!(
+        pty_target(&focus_in(Zone::Corner, false), 3, Some(7), None),
+        3
+    );
+    assert_eq!(
+        pty_target(&focus_in(Zone::Sidebar, false), 3, Some(7), Some(9)),
+        3
+    );
+    assert_eq!(
+        pty_target(&focus_in(Zone::Panel, false), 3, Some(7), Some(9)),
+        3
+    );
+}
+
+#[test]
+fn sync_broadcast_ids_covers_every_center_pane_when_on() {
+    assert_eq!(
+        sync_broadcast_ids(true, None, || vec![1, 2, 3]),
+        Some(vec![1, 2, 3])
+    );
+    let called = std::cell::Cell::new(false);
+    let ids = || {
+        called.set(true);
+        vec![1]
+    };
+    assert_eq!(sync_broadcast_ids(false, None, ids), None);
+    assert_eq!(sync_broadcast_ids(true, Some(7), ids), None);
+    assert!(!called.get());
 }

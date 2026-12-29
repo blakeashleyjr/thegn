@@ -34,6 +34,7 @@ unsafe impl GlobalAlloc for CountingSystem {
         record(|c| {
             c.requested_bytes = c.requested_bytes.saturating_add(layout.size() as u64);
         });
+        // SAFETY: the caller upholds `alloc`'s contract for `layout`.
         unsafe { System.alloc(layout) }
     }
 
@@ -41,6 +42,7 @@ unsafe impl GlobalAlloc for CountingSystem {
         record(|c| {
             c.requested_bytes = c.requested_bytes.saturating_add(layout.size() as u64);
         });
+        // SAFETY: the caller upholds `alloc_zeroed`'s contract for `layout`.
         unsafe { System.alloc_zeroed(layout) }
     }
 
@@ -48,10 +50,13 @@ unsafe impl GlobalAlloc for CountingSystem {
         record(|c| {
             c.requested_bytes = c.requested_bytes.saturating_add(size as u64);
         });
+        // SAFETY: `ptr` came from `System` through this allocator with `layout`;
+        // the caller upholds the rest of `realloc`'s contract.
         unsafe { System.realloc(ptr, layout, size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System` through this allocator with `layout`.
         unsafe { System.dealloc(ptr, layout) };
     }
 }

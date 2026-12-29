@@ -1,0 +1,12 @@
+{
+  "change": "the-2821-host-identity-attach",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2821",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "The host-relation helper is implemented; authenticated host identity, connection integration, and named-host attach remain pending."
+}

@@ -1,0 +1,16 @@
+{
+  "change": "add-seatbelt-backend",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3025",
+      "project": "Sandbox & Remote 05: macOS"
+    },
+    {
+      "issue": "THE-3031",
+      "project": "Sandbox & Remote 05: macOS"
+    }
+  ],
+  "summary": "Add a pure shared SBPL writer, lower pane policies, and supervise the pane daemon's tagged Seatbelt denial stream."
+}

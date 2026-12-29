@@ -1,0 +1,12 @@
+{
+  "change": "device-approvals-answer",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3194",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Allow paired devices to list pending approvals in their worktrees and answer them from the app."
+}

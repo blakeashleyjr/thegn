@@ -49,7 +49,9 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u
         });
         let owner = req.map_or_else(String::new, |req| format!("Owner: {}", req.owner));
         let scope = req.map_or_else(String::new, |req| {
-            let capabilities = if req.capabilities.is_empty() { String::new() } else {
+            let capabilities = if req.capabilities.is_empty() {
+                String::new()
+            } else {
                 format!(" [{}]", req.capabilities.join(", "))
             };
             format!("Permission: {}{capabilities}", req.scope)
@@ -60,7 +62,10 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u
             owner,
             scope,
             "Press Enter again to authorize · Esc cancels".to_owned(),
-        ].iter().enumerate() {
+        ]
+        .iter()
+        .enumerate()
+        {
             p.text_fit(
                 line,
                 &ty,
@@ -108,9 +113,15 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u
             s.mode == Some(crate::surfaces::bindings::PickerMode::Connections)
                 && data.connections.is_empty()
         }) {
-            ("No account access controls", "This daemon has no Connections inventory.")
+            (
+                "No account access controls",
+                "This daemon has no Connections inventory.",
+            )
         } else if s.filter.text().is_empty() {
-            ("No choices available", "No accounts or access controls are configured.")
+            (
+                "No choices available",
+                "No accounts or access controls are configured.",
+            )
         } else {
             (
                 "No matching choices",

@@ -937,11 +937,14 @@ mod tests {
         assert!(set_active(&db, Bind::Workspace, "/wt", None, "work").is_err());
         assert!(set_active(&db, Bind::Workspace, "/wt", Some(""), "work").is_err());
         assert_eq!(db.get_ui_state("identity:ws:", "active").unwrap(), None);
-        db.set_ui_state("identity:ws:", "active", "sentinel").unwrap();
+        db.set_ui_state("identity:ws:", "active", "sentinel")
+            .unwrap();
         assert!(clear_active(&db, Bind::Workspace, "/wt", None).is_err());
         assert!(clear_active(&db, Bind::Workspace, "/wt", Some("")).is_err());
         assert_eq!(
-            db.get_ui_state("identity:ws:", "active").unwrap().as_deref(),
+            db.get_ui_state("identity:ws:", "active")
+                .unwrap()
+                .as_deref(),
             Some("sentinel")
         );
         // A pre-existing unscoped workspace row must not apply to a lookup

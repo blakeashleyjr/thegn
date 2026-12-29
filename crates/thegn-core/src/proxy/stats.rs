@@ -233,9 +233,7 @@ impl AiSpendBuilder {
     /// Adds one audit row, applying the same window and provenance filters as
     /// [`ai_spend`].
     pub fn push(&mut self, r: &ModelProxyRequestRow) {
-        if r.cost_source == "subscription"
-            || r.ts_ms < self.month_start_ms
-            || r.ts_ms > self.now_ms
+        if r.cost_source == "subscription" || r.ts_ms < self.month_start_ms || r.ts_ms > self.now_ms
         {
             return;
         }

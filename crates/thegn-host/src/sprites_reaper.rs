@@ -822,10 +822,7 @@ mod tests {
             NOW_MS,
         );
 
-        assert_eq!(
-            fake.renewals.lock().unwrap().as_slice(),
-            &["sx-live-renew"]
-        );
+        assert_eq!(fake.renewals.lock().unwrap().as_slice(), &["sx-live-renew"]);
         assert!(summary.destroyed.is_empty());
     }
 

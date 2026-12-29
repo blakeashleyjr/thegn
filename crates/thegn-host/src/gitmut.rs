@@ -2046,10 +2046,7 @@ mod tests {
         assert!(git_out(dir, &["ls-files", "-z", "--", path]).is_empty());
         let status = git_out(dir, &["status", "--porcelain", "-z"]);
         assert!(status.contains(&format!("?? {path}")), "{status:?}");
-        assert_eq!(
-            std::fs::read_to_string(dir.join(path)).unwrap(),
-            "two\n"
-        );
+        assert_eq!(std::fs::read_to_string(dir.join(path)).unwrap(), "two\n");
     }
 
     #[test]

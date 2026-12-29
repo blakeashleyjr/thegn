@@ -164,7 +164,7 @@ if ((batteries)); then
   [[ $release_assets == /* ]] || release_assets="$(cd "$(dirname "$release_assets")" && pwd)/$(basename "$release_assets")"
   [[ $release_manifest == /* ]] || release_manifest="$(cd "$(dirname "$release_manifest")" && pwd)/$(basename "$release_manifest")"
 fi
-if ((!batteries)) && [[ -n $release_tag || -n $release_assets || -n $release_manifest || -n $release_target ]]; then
+if ((! batteries)) && [[ -n $release_tag || -n $release_assets || -n $release_manifest || -n $release_target ]]; then
   echo "make-app.sh: release input options require --batteries" >&2
   exit 2
 fi
@@ -203,20 +203,20 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-if ((!batteries)) && [[ -z $bin ]]; then
+if ((! batteries)) && [[ -z $bin ]]; then
   bin="$(command -v thegn || true)"
 fi
-if ((!batteries)) && [[ -z $bin ]]; then
+if ((! batteries)) && [[ -z $bin ]]; then
   echo "make-app.sh: no thegn binary given and none on PATH — pass --bin PATH" >&2
   exit 1
 fi
 # Absolute + resolved: the launcher runs with launchd's PATH and no cwd of ours.
 # A `~/.nix-profile` or `~/.local/bin` path is kept as-is (it survives upgrades);
 # only a relative path is made absolute.
-if ((!batteries)); then
+if ((! batteries)); then
   [[ $bin == /* ]] || bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
 fi
-if ((!batteries)) && [[ ! -x $bin ]]; then
+if ((! batteries)) && [[ ! -x $bin ]]; then
   echo "make-app.sh: not executable: $bin" >&2
   exit 1
 fi
@@ -229,7 +229,7 @@ if ((batteries)); then
   version="${release_tag#v}"
 else
   version_output="$(
-  python3 - "$bin" 2>/dev/null <<'PY'
+    python3 - "$bin" 2>/dev/null <<'PY'
 import re
 import subprocess
 import sys
@@ -253,14 +253,14 @@ if not re.fullmatch(rb"thegn ([0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.]+)?)", output):
     raise SystemExit(3)
 sys.stdout.buffer.write(output)
 PY
-)" || {
-  version_status=$?
-  if ((version_status == 3)); then
-    echo "make-app.sh: unsupported version output from $bin" >&2
-  else
-    echo "make-app.sh: could not read version from $bin" >&2
-  fi
-  exit 1
+  )" || {
+    version_status=$?
+    if ((version_status == 3)); then
+      echo "make-app.sh: unsupported version output from $bin" >&2
+    else
+      echo "make-app.sh: could not read version from $bin" >&2
+    fi
+    exit 1
   }
   version="${version_output#thegn }"
 fi
@@ -311,11 +311,26 @@ if [[ -z ${THEGN_MAKE_APP_PINNED-} ]]; then
   fi
   for ((i = 0; i < ${#original_args[@]}; i++)); do
     case "${original_args[i]}" in
-    --alacritty) original_args[i+1]="$batteries_alacritty"; ((i += 1)) ;;
-    --font) original_args[i+1]="$batteries_font"; ((i += 1)) ;;
-    --alacritty-config) original_args[i+1]="$alacritty_config"; ((i += 1)) ;;
-    --release-assets) original_args[i+1]="$release_assets"; ((i += 1)) ;;
-    --release-manifest) original_args[i+1]="$release_manifest"; ((i += 1)) ;;
+    --alacritty)
+      original_args[i + 1]="$batteries_alacritty"
+      ((i += 1))
+      ;;
+    --font)
+      original_args[i + 1]="$batteries_font"
+      ((i += 1))
+      ;;
+    --alacritty-config)
+      original_args[i + 1]="$alacritty_config"
+      ((i += 1))
+      ;;
+    --release-assets)
+      original_args[i + 1]="$release_assets"
+      ((i += 1))
+      ;;
+    --release-manifest)
+      original_args[i + 1]="$release_manifest"
+      ((i += 1))
+      ;;
     esac
   done
   python3 "$fs_helper" pin --dest "$dest" -- "$here/make-app.sh" "${original_args[@]}"

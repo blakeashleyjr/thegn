@@ -841,7 +841,10 @@ fn missing_and_suspended_readings_keep_time_alignment_and_paint_blank_gaps() {
     {
         assert_eq!(ring.len(), len + 1);
         let newest = ring.values[(ring.next + HISTORY_CAP - 1) % HISTORY_CAP];
-        assert!(newest.is_nan(), "suspend records a gap in every GPU history ring");
+        assert!(
+            newest.is_nan(),
+            "suspend records a gap in every GPU history ring"
+        );
     }
 }
 

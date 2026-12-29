@@ -58,7 +58,7 @@ pub(crate) fn connect_target(
     cwd: Option<&Path>,
     open_group_paths: &[(String, String)], // (canonical path, original registry key)
     db_worktrees: &[(String, String, String, String)], // (canonical path, canonical repo, repo key, tab)
-    workspaces: &[(String, String)], // (canonical path, original workspace key)
+    workspaces: &[(String, String)],                   // (canonical path, original workspace key)
 ) -> Option<ConnectTarget> {
     let cwd = cwd?;
     let Some(root) = root else {

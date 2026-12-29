@@ -698,6 +698,9 @@ pub fn branch_exists_checked(root: &Path, branch: &str) -> Result<bool, String> 
 /// Prune stale worktree registrations using bounded Git execution. Another
 /// instance's registrations are kept even when their folder is missing.
 pub fn prune_registrations(root: &Path) -> Result<(), String> {
+    // Ask Git first: its own reason ("not a git repository", a broken
+    // `.git`) beats a mutation-lock error on a path that has no repository.
+    git_destructive(root, &["rev-parse", "--git-common-dir"]).map_err(|error| error.to_string())?;
     let _foreign = crate::worktree_owner::ForeignRegistrations::protect(root)?;
     git_destructive(root, &["worktree", "prune"]).map_err(|error| error.to_string())
 }
@@ -1477,7 +1480,13 @@ pub fn add_checked_with_state(
             ) {
                 let rollback = git_destructive(
                     root,
-                    &["worktree", "remove", "--force", "--", &path.to_string_lossy()],
+                    &[
+                        "worktree",
+                        "remove",
+                        "--force",
+                        "--",
+                        &path.to_string_lossy(),
+                    ],
                 );
                 let branch_rollback = if !branch_preexisted {
                     git_destructive(root, &["branch", "-D", "--", branch])
@@ -2491,9 +2500,7 @@ pub(crate) fn reconcile_rename_intent_locked(
         (old_path, old_registered.is_some()),
         (new_path, new_registered.is_some()),
     ] {
-        if registered
-            && let Some(reason) = crate::worktree_owner::refusal(root, worktree_path)
-        {
+        if registered && let Some(reason) = crate::worktree_owner::refusal(root, worktree_path) {
             return Err(format!(
                 "refusing rename recovery for foreign worktree at {}: {reason}; journal kept at {}",
                 worktree_path.display(),
@@ -2840,7 +2847,14 @@ mod tests {
         let path = repo.join(".wt-dirty-no-discard");
         assert!(util::git_ok(
             &repo,
-            &["worktree", "add", "-q", "-b", "dirty-no-discard", &path.to_string_lossy()]
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "dirty-no-discard",
+                &path.to_string_lossy()
+            ]
         ));
         let edit = path.join("local-edit.txt");
         std::fs::write(&edit, "keep me").unwrap();
@@ -3208,7 +3222,13 @@ mod tests {
                 wait.set(Some(Duration::from_millis(100)));
             });
             sender
-                .send(remove_detailed(&worker_repo, &worker_path, "timeout", true, true))
+                .send(remove_detailed(
+                    &worker_repo,
+                    &worker_path,
+                    "timeout",
+                    true,
+                    true,
+                ))
                 .unwrap();
         });
 
@@ -4363,7 +4383,10 @@ mod tests {
             repo.join("-wt/dirty.txt").exists(),
             "a refused removal preserves the checkout and its edits"
         );
-        assert!(branch_exists(&repo, "dash-path"), "refusal keeps the branch");
+        assert!(
+            branch_exists(&repo, "dash-path"),
+            "refusal keeps the branch"
+        );
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -5591,7 +5614,11 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let admin = inspect_registered(&repo, &old_path).unwrap().admin_dir().as_path().to_path_buf();
+        let admin = inspect_registered(&repo, &old_path)
+            .unwrap()
+            .admin_dir()
+            .as_path()
+            .to_path_buf();
         crate::worktree_owner::stamp_admin_dir(
             &admin,
             &crate::worktree_owner::InstanceOwner {
@@ -5604,8 +5631,14 @@ mod tests {
         let error = reconcile_rename_intent(&repo).unwrap_err();
 
         assert!(error.contains("owned by other"), "{error}");
-        assert!(rename_intent_path(&repo).exists(), "foreign owner's journal remains");
-        assert!(branch_exists(&repo, "new"), "foreign branch is not renamed back");
+        assert!(
+            rename_intent_path(&repo).exists(),
+            "foreign owner's journal remains"
+        );
+        assert!(
+            branch_exists(&repo, "new"),
+            "foreign branch is not renamed back"
+        );
         std::fs::remove_dir_all(&repo).unwrap();
     }
 
