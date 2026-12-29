@@ -1863,7 +1863,7 @@ async fn run(
     let scope = scope_key_for(&state_dir);
     let legacy_scope = state_dir.to_str();
     {
-        let db = db.lock().expect("daemon db lock");
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(reason) =
             startup_registry_block_after_sweep(&*db, &scope, legacy_scope, pid_alive)?
         {
@@ -2038,7 +2038,7 @@ async fn run(
         heartbeat_at: now_ms(),
     };
     {
-        let db = db.lock().expect("daemon db lock");
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // A capped boot sweep removes dead rows from the newest window; older rows are swept by a later start.
         let rows = scoped_registry_rows(&*db, &scope, legacy_scope)
             .map(|registry| registry.rows)
@@ -2163,7 +2163,7 @@ async fn run(
         // Keep the first registry write inside teardown coverage: a failed
         // write still owns the socket bound above and must release it.
         {
-            let db = db.lock().expect("daemon db lock");
+            let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             db.put_daemon(&daemon_row)?;
         }
         for (env, runtime) in pending_recovery {
@@ -2315,7 +2315,7 @@ async fn run(
             daemon_row.control_origin = Some(registry_control_origin(&transport, actual.port()));
             daemon_row.heartbeat_at = now_ms();
             {
-                let db = db.lock().expect("daemon db lock");
+                let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 db.put_daemon(&daemon_row)
                     .context("record serve addresses in the daemon registry")?;
             }
@@ -2513,7 +2513,7 @@ async fn run(
                     now,
                 );
                 {
-                    let db = db.lock().expect("daemon db lock");
+                    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     db.put_pairing(&minted.row)?;
                 }
                 let url = thegn_core::control::PairingUrl {
@@ -2629,7 +2629,10 @@ async fn with_daemon_teardown(
     // Cleanup: registry row + socket file. Leases stay only if sessions do —
     // a graceful shutdown killed them, so sweep ours.
     {
-        let db = svc.db.lock().expect("daemon db lock");
+        let db = svc
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = db.clear_daemon_leases(&svc.daemon_id); // best-effort: cache write: the daemon row is bookkeeping; the sweep below derives from live state
         let _ = db.del_daemon(&svc.daemon_id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
@@ -2985,6 +2988,13 @@ async fn server_calendar_reminders(cfg: Config, shutdown: tokio_util::sync::Canc
     }
 }
 
+/// One heartbeat write. Recovers a poisoned lock: the DB is a cache, so one
+/// panicking holder must not silence discovery for the daemon's lifetime.
+fn heartbeat_once(db: &service::SharedDb, daemon_id: &str, now: i64) {
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = db.touch_daemon_heartbeat(daemon_id, now); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+}
+
 async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(HEARTBEAT_SECS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2994,8 +3004,7 @@ async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
         let id = daemon_id.clone();
         // best-effort: a missed heartbeat only delays discovery
         let _ = tokio::task::spawn_blocking(move || {
-            let db = db.lock().expect("daemon db lock");
-            let _ = db.touch_daemon_heartbeat(&id, now_ms()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            heartbeat_once(&db, &id, now_ms());
         })
         .await;
     }
@@ -3062,7 +3071,7 @@ async fn lease_loop(
             let db = Arc::clone(&svc.db);
             let daemon_id = svc.daemon_id.clone();
             let pass = tokio::task::spawn_blocking(move || {
-                let db = db.lock().expect("daemon db lock");
+                let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 lease_pass(&*db, &daemon_id, now_ms(), now_ms)
             })
             .await;
@@ -3912,6 +3921,31 @@ mod tests {
     fn lease_test_db(dir: &std::path::Path) -> (Db, std::path::PathBuf) {
         let path = dir.join("leases.sqlite");
         (Db::open_at(&path).unwrap(), path)
+    }
+
+    /// THE-4162: a holder that panicked must not stop the heartbeat for good.
+    #[test]
+    fn heartbeat_survives_poisoned_db_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _path) = lease_test_db(dir.path());
+        db.put_daemon(&row("d1", "s", 1)).unwrap();
+        let shared: service::SharedDb = Arc::new(std::sync::Mutex::new(db));
+        let holder = shared.clone();
+        std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("poison the daemon db lock");
+        })
+        .join()
+        .unwrap_err();
+        assert!(shared.is_poisoned());
+
+        for now in [5_000, 6_000] {
+            heartbeat_once(&shared, "d1", now);
+            let db = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(db.daemons().unwrap()[0].heartbeat_at, now);
+        }
     }
 
     #[test]
