@@ -510,8 +510,13 @@ impl ConfigCaptureSeed {
             profile_paths: Some(&active),
             overrides: cli.overrides,
         };
-        Self::capture_with(cli, cwd, |key| std::env::var_os(key), Config::default)
-            .map_err(CaptureFailure::Input)
+        Self::capture_with(
+            cli,
+            cwd,
+            |key| thegn_core::secret_env::var_os(key),
+            Config::default,
+        )
+        .map_err(CaptureFailure::Input)
     }
 
     pub(crate) fn capture_with(

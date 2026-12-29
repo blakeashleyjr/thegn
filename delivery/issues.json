@@ -2884,6 +2884,13 @@
       ]
     },
     {
+      "issue": "THE-4634",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3710-server-image"
+      ]
+    },
+    {
       "issue": "THE-4214",
       "project": "Client API & Remote Access",
       "changes": [

@@ -24,88 +24,8 @@ pub(crate) trait SealKeySource: Send + Sync {
     fn read_key(&self) -> Result<Vec<u8>>;
 }
 
-/// Names the inherited descriptor that carries secrets in place of the initial
-/// environment. Written by `nix/server-secret-handoff.sh`.
-#[cfg(unix)]
-const ENV_HANDOFF_FD_VAR: &str = "THEGN_ENV_HANDOFF_FD";
-/// Upper bound on the handed-off records, in bytes.
-#[cfg(unix)]
-const MAX_ENV_HANDOFF_BYTES: u64 = 1024 * 1024;
-
-/// Take over the secrets a launcher passed through an inherited descriptor.
-///
-/// Linux keeps the environment a process was exec'd with readable to its own
-/// uid in `/proc/<pid>/environ`, and `remove_var` does not clear it. Variables
-/// set after startup live on the heap and never show up there, so a secret that
-/// arrives this way works like an ordinary variable without being exposed.
-///
-/// Must run before the first thread starts. Without the variable this is a
-/// no-op. Errors never contain a record.
-#[cfg(unix)]
-pub(crate) fn adopt_env_handoff() -> Result<()> {
-    let Some(value) = std::env::var_os(ENV_HANDOFF_FD_VAR) else {
-        return Ok(());
-    };
-    // SAFETY: called from run_main before the first thread starts.
-    unsafe { std::env::remove_var(ENV_HANDOFF_FD_VAR) };
-    let fd = value
-        .to_str()
-        .and_then(|value| value.parse::<i32>().ok())
-        .filter(|fd| *fd > 2)
-        .with_context(|| format!("{ENV_HANDOFF_FD_VAR} is not a usable descriptor number"))?;
-    for (name, value) in parse_env_handoff(&read_env_handoff(fd)?)? {
-        // SAFETY: as above; parsing refused empty names and `=` or NUL in them.
-        unsafe { std::env::set_var(name, value) };
-    }
-    Ok(())
-}
-
-/// Read the handoff to its end and close the descriptor.
-#[cfg(unix)]
-fn read_env_handoff(fd: i32) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-    use std::os::fd::FromRawFd as _;
-    // SAFETY: F_GETFD only checks that the descriptor is open.
-    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-        bail!("the secret handoff descriptor is not open");
-    }
-    // SAFETY: the launcher opened this descriptor for this process alone, and
-    // nothing else here refers to it.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut payload = Vec::new();
-    file.take(MAX_ENV_HANDOFF_BYTES + 1)
-        .read_to_end(&mut payload)
-        .context("the secret handoff could not be read")?;
-    if payload.len() as u64 > MAX_ENV_HANDOFF_BYTES {
-        bail!("the secret handoff exceeds {MAX_ENV_HANDOFF_BYTES} bytes");
-    }
-    Ok(payload)
-}
-
-/// Split NUL-terminated `NAME=VALUE` records, keeping values byte for byte.
-#[cfg(unix)]
-fn parse_env_handoff(payload: &[u8]) -> Result<Vec<(&std::ffi::OsStr, &std::ffi::OsStr)>> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let records = payload
-        .strip_suffix(b"\0")
-        .context("the secret handoff is empty or truncated")?;
-    records
-        .split(|byte| *byte == 0)
-        .map(|record| {
-            let separator = record
-                .iter()
-                .position(|byte| *byte == b'=')
-                .filter(|separator| *separator > 0)
-                .context("the secret handoff holds a malformed record")?;
-            Ok((
-                std::ffi::OsStr::from_bytes(&record[..separator]),
-                std::ffi::OsStr::from_bytes(&record[separator + 1..]),
-            ))
-        })
-        .collect()
-}
-
-/// Read seal key material from an environment variable.
+/// Read seal key material from an environment variable or the secret a launcher
+/// handed over under that name (`platform::secret_handoff`).
 ///
 /// The variable is removed so children do not inherit it. That does not clear
 /// this process's own `/proc/<pid>/environ`: a launcher that shares its uid
@@ -114,8 +34,9 @@ pub(crate) struct EnvSealKeySource(pub(crate) String);
 
 impl SealKeySource for EnvSealKeySource {
     fn read_key(&self) -> Result<Vec<u8>> {
-        let key = std::env::var_os(&self.0)
+        let key = thegn_core::secret_env::var_os(&self.0)
             .with_context(|| format!("seal key environment variable {} is unavailable", self.0))?;
+        thegn_core::secret_env::forget(&self.0);
         // SAFETY: install() runs in run_main before the first thread (the credential-audit writer
         // is started after profile reroot; see install_credential_audit_sink in main.rs).
         unsafe { std::env::remove_var(&self.0) };
@@ -175,7 +96,8 @@ impl SystemdCredsSealKeySource {
 
 impl SealKeySource for SystemdCredsSealKeySource {
     fn read_key(&self) -> Result<Vec<u8>> {
-        self.read_from(std::env::var_os("CREDENTIALS_DIRECTORY"))
+        // The name is credential-shaped, so a launcher may hand it over too.
+        self.read_from(thegn_core::secret_env::var_os("CREDENTIALS_DIRECTORY"))
     }
 }
 
@@ -403,7 +325,9 @@ pub(crate) fn install(configured: Option<&str>) {
     });
     // Another key source (or none) leaves the documented variable unread, and
     // every child would then show it in its own /proc/<pid>/environ.
-    // SAFETY: as in EnvSealKeySource, no thread has started yet.
+    thegn_core::secret_env::forget("THEGN_SEAL_KEY");
+    // SAFETY: as in EnvSealKeySource, no thread is running yet. The order test in main.rs keeps
+    // the audit writers after this point.
     unsafe { std::env::remove_var("THEGN_SEAL_KEY") };
     match SEAL_KEY.set(material) {
         Ok(()) | Err(_) => {}
@@ -524,88 +448,12 @@ fn key(bytes: &[u8; 32]) -> Result<LessSafeKey> {
 }
 
 #[cfg(test)]
+#[path = "platform/secret_seal_keychain_tests.rs"]
+mod keychain_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A stand-in for `/usr/bin/security` that records its argv and runs `body`.
-    #[cfg(unix)]
-    fn fake_security(dir: &std::path::Path, body: &str) -> KeychainSealKeySource {
-        use std::os::unix::fs::PermissionsExt;
-        let program = dir.join("security");
-        let argv = dir.join("argv");
-        std::fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{body}\n",
-                argv.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        KeychainSealKeySource {
-            account: "build-host-1".to_string(),
-            program,
-            keychain: dir.join("login.keychain-db"),
-            timeout: std::time::Duration::from_secs(5),
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keychain_source_reads_login_keychain_item_without_trailing_newline() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = fake_security(dir.path(), "printf 'keychain-fixture-key\\n'");
-        assert_eq!(source.read_key().unwrap(), b"keychain-fixture-key");
-        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
-        let expected = format!(
-            "find-generic-password\n-s\nthegn-seal\n-a\nbuild-host-1\n-w\n{}\n",
-            dir.path().join("login.keychain-db").display()
-        );
-        assert_eq!(argv, expected);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keychain_source_unseals_what_its_key_sealed() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = fake_security(dir.path(), "printf 'restart-stable-key\\n'");
-        let sealed = seal(b"sentinel secret", &source.read_key().unwrap()).unwrap();
-        assert_eq!(
-            unseal(&sealed, &source.read_key().unwrap())
-                .unwrap()
-                .as_slice(),
-            b"sentinel secret"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keychain_source_distinguishes_missing_denied_and_empty_items() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = fake_security(dir.path(), "exit 44").read_key().unwrap_err();
-        assert!(
-            missing.to_string().contains("has no thegn-seal item"),
-            "{missing}"
-        );
-        let denied = fake_security(dir.path(), "exit 36").read_key().unwrap_err();
-        assert!(denied.to_string().contains("denied"), "{denied}");
-        let empty = fake_security(dir.path(), "printf '\\n'")
-            .read_key()
-            .unwrap_err();
-        assert!(empty.to_string().contains("no key material"), "{empty}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn keychain_source_abandons_a_hung_keychain_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut source = fake_security(dir.path(), "exec sleep 30");
-        source.timeout = std::time::Duration::from_millis(200);
-        let started = std::time::Instant::now();
-        let error = source.read_key().unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{error}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    }
 
     #[test]
     fn keychain_source_without_the_security_tool_is_unavailable() {
@@ -695,23 +543,6 @@ mod tests {
         for value in ["", "env:", "aws-kms: ", "vault:seal", "plain"] {
             let error = parse_source(value).err().expect(value);
             assert!(error.contains("aws-secretsmanager:SECRET_ID"), "{error}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn env_handoff_records_keep_values_intact_and_refuse_damage() {
-        let records = parse_env_handoff(b"A_KEY=x=y\nz\0B_TOKEN=\0").unwrap();
-        assert_eq!(
-            records,
-            [
-                ("A_KEY".as_ref(), "x=y\nz".as_ref()),
-                ("B_TOKEN".as_ref(), "".as_ref()),
-            ] as [(&std::ffi::OsStr, &std::ffi::OsStr); 2]
-        );
-        for damaged in [&b""[..], b"A_KEY=cut", b"=sentinel\0", b"sentinel\0"] {
-            let error = parse_env_handoff(damaged).unwrap_err().to_string();
-            assert!(!error.contains("sentinel"), "{error}");
         }
     }
 

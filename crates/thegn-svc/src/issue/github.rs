@@ -11,6 +11,7 @@ use thegn_core::issue::{
     Issue, IssueComment, IssueDetail, IssueDraft, IssueFilter, IssuePatch, IssuePriority,
     IssueStatus,
 };
+use thegn_core::secret_env;
 
 use super::{IssueBackend, IssueError};
 use futures_util::future::BoxFuture;
@@ -61,6 +62,7 @@ impl GitHubIssuesBackend {
             None => Command::new("gh"),
         };
         cmd.args(args);
+        secret_env::grant(&mut cmd, secret_env::GH_TOKEN_VARS);
         if let Some(dir) = &self.dir {
             cmd.current_dir(dir);
         }
@@ -294,6 +296,7 @@ async fn worktree_remote_host_with_ssh(
         };
         cmd.args(["auth", "status", "--hostname", &host])
             .current_dir(dir);
+        secret_env::grant(&mut cmd, secret_env::GH_TOKEN_VARS);
         let host_is_default = matches!(
             host.to_ascii_lowercase().as_str(),
             "github.com" | "ssh.github.com"

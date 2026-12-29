@@ -283,6 +283,7 @@ fn run_inner(
     };
     let mut command = Command::new(program);
     command.args(&argv[1..]);
+    crate::secret_env::hand_to_self_bridge(&mut command);
     let limits = thegn_proc::Limits {
         leader_exit,
         kill_settle: KILL_REAP_BUDGET,

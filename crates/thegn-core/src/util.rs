@@ -1389,8 +1389,13 @@ where
 
 /// The current process environment filtered through [`filter_host_env`] with the
 /// configured [`host_env_allow_extra`] — the seed env for a freshly spawned pane.
+/// A handed-over secret passes the same filter, so only an explicit extra name
+/// admits it.
 pub fn host_base_env() -> Vec<(String, String)> {
-    filter_host_env(std::env::vars(), host_env_allow_extra())
+    filter_host_env(
+        std::env::vars().chain(crate::secret_env::vars()),
+        host_env_allow_extra(),
+    )
 }
 
 /// The marker Linux appends to `/proc/self/exe` once the running binary's inode

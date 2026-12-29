@@ -1144,6 +1144,9 @@ pub(crate) mod gate_path;
 pub(crate) mod open_beneath;
 pub(crate) mod private_fs;
 
+/// Secrets passed through an inherited descriptor instead of the environment.
+pub(crate) mod secret_handoff;
+
 /// Private custody of the merge queue's temp bundle (per-OS exclusive creation
 /// and identity-verified cleanup); `merge_remote.rs` stays platform-free.
 pub(crate) mod bundle_custody;

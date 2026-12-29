@@ -56,8 +56,18 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
     exit 1
   }
 
+# The entrypoint selects /data as a non-default state root, and thegn refuses
+# such a layout unless its three roots carry the same instance marker. Seed them
+# so that this run reaches the secret check. The fresh and owned volumes below
+# stay unmarked: whether a new volume starts is a separate question.
+for instance_root in thegn .config/thegn .thegn; do
+  mkdir -p "$data/$instance_root"
+  echo "stable 00000000-0000-4000-8000-000000004634" >"$data/$instance_root/instance"
+done
+printf '[secrets]\nkey_source = "env:THEGN_SEAL_KEY"\n' >"$data/.config/thegn/config.toml"
+
 podman run --detach --name "$container" \
-  --userns=keep-id:uid=1000,gid=1000 \
+  --userns=keep-id:uid=1000,gid=1000 --env THEGN_INSTANCE=stable \
   --env "THEGN_SEAL_KEY=$seal_sentinel" --env "SPRITES_TOKEN=$token_sentinel" \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 
@@ -88,7 +98,11 @@ if grep -Eqi 'thegn://|pairing (url|credential)|pair-url' "$logs"; then
   exit 1
 fi
 
-podman exec --user 1000:1000 "$container" /bin/sh -c '
+# podman gives an exec session the container's own environment, which a pane
+# never gets. Every uid-1000 session therefore starts with the secrets blanked.
+no_secrets=(--env THEGN_SEAL_KEY= --env SPRITES_TOKEN=)
+
+podman exec --user 1000:1000 "${no_secrets[@]}" "$container" /bin/sh -c '
   set -eu
   [ "$(stat -c %a /data)" = 700 ]
   [ "$(stat -c %u /data)" = 1000 ]
@@ -145,12 +159,10 @@ ENVIRONMENT
 '
 
 # Panes share the server's uid, so nothing that uid can read may show the
-# container's secrets. podman gives an exec session the container's own
-# environment, which a pane never gets, so the probe overrides those variables.
-# It gets the sentinels on stdin to keep them out of its argv and environment.
+# container's secrets. The probe gets the sentinels on stdin to keep them out
+# of its argv and environment.
 printf '%s\n' "$seal_sentinel" "$token_sentinel" |
-  podman exec --interactive --user 1000:1000 \
-    --env THEGN_SEAL_KEY= --env SPRITES_TOKEN= "$container" /bin/sh -c '
+  podman exec --interactive --user 1000:1000 "${no_secrets[@]}" "$container" /bin/sh -c '
   set -eu
   read -r seal
   read -r token
@@ -172,6 +184,15 @@ printf '%s\n' "$seal_sentinel" "$token_sentinel" |
     exit 1
   }
 
+# Admin commands enter as root, where the wrapper can still hide the secrets. As
+# uid 1000 it works without them and refuses to run with them.
+podman exec --user 1000:1000 "${no_secrets[@]}" "$container" \
+  thegn-admin session list --json >/dev/null || {
+  echo "thegn-admin did not work as uid 1000 without secrets" >&2; exit 1; }
+if podman exec --user 1000:1000 "$container" thegn-admin session list >/dev/null 2>&1; then
+  echo "thegn-admin accepted an exposed secret as uid 1000" >&2
+  exit 1
+fi
 podman exec "$container" thegn-admin session list --json >/dev/null || {
   echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1; }
 if podman exec "$container" thegn-admin info 2>&1 | grep -q 'no daemon?'; then
@@ -223,7 +244,7 @@ status="$(podman wait "$container")"
 }
 
 podman run --detach --name "$second_container" \
-  --userns=keep-id:uid=1000,gid=1000 \
+  --userns=keep-id:uid=1000,gid=1000 --env THEGN_INSTANCE=stable \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 wait_ready "$second_container" "server image did not start over existing /data"
 podman stop --time 10 "$second_container" >/dev/null

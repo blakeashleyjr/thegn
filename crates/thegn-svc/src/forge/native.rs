@@ -47,7 +47,7 @@ fn github_parts(identity: &ForgeRepoIdentity) -> Option<(String, String)> {
 /// path, not as a dependency). Returns `None` if no token is available.
 pub fn resolve_token() -> Option<String> {
     token_from(
-        |k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()),
+        |k| thegn_core::secret_env::var(k).filter(|v| !v.trim().is_empty()),
         gh_auth_token,
     )
 }
@@ -1019,7 +1019,7 @@ impl Probe for GithubNative {
     fn probe(&self) -> ProbeReport {
         let env_token = ["GH_TOKEN", "GITHUB_TOKEN"]
             .iter()
-            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+            .any(|k| thegn_core::secret_env::var(k).is_some_and(|v| !v.trim().is_empty()));
         let availability = if env_token {
             Availability::Ready
         } else {

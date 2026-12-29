@@ -3,9 +3,11 @@
 
 #![cfg(target_os = "linux")]
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const HANDOFF: &str = concat!(
@@ -39,7 +41,17 @@ fn launch(root: &Path, sentinel: &str, args: &[&str]) -> Command {
         .arg("launcher")
         .arg(HANDOFF)
         .arg(env!("CARGO_BIN_EXE_thegn"))
-        .args(args)
+        .args(args);
+    instance_environment(&mut command, root);
+    command
+        .env("THEGN_SEAL_KEY", format!("{sentinel}-seal"))
+        .env("SPRITES_TOKEN", format!("{sentinel}-token"));
+    command
+}
+
+/// The environment, without any secret, of the thegn instance under `root`.
+fn instance_environment(command: &mut Command, root: &Path) {
+    command
         .env_clear()
         .current_dir(root.join("cwd"))
         .env("HOME", root)
@@ -51,10 +63,7 @@ fn launch(root: &Path, sentinel: &str, args: &[&str]) -> Command {
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_RUNTIME_DIR", root.join("run"))
         .env("TMPDIR", root)
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("THEGN_SEAL_KEY", format!("{sentinel}-seal"))
-        .env("SPRITES_TOKEN", format!("{sentinel}-token"));
-    command
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default());
 }
 
 /// Pids whose environment this uid can read and which contains `needle`, plus
@@ -158,6 +167,194 @@ fn handed_off_secrets_work_and_never_show_in_proc_environ() {
             .sum()
     }
     assert_eq!(sealed(root.path()), 1);
+}
+
+/// Kills and reaps a child when the test ends, also on a failed assertion.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test teardown reaps the child it spawned"
+    )]
+    fn drop(&mut self) {
+        if self.0.kill().is_ok() {
+            drop(self.0.wait());
+        }
+    }
+}
+
+/// A provider credential that arrived through the handoff is the one the
+/// provider API receives.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test waits for its helper outside the event loop"
+)]
+fn a_handed_off_token_authenticates_the_provider_call() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let sentinel = format!("provider-sentinel-{}", std::process::id());
+    let api = TcpListener::bind("127.0.0.1:0").unwrap();
+    api.set_nonblocking(true).unwrap();
+    let mut command = launch(root.path(), &sentinel, &["env", "test", "sprites"]);
+    std::fs::write(
+        root.path().join("config/thegn/config.toml"),
+        format!(
+            "[env.sprites]\nplacement = \"provider\"\n\n[env.sprites.provider]\n\
+             provider = \"sprites\"\napi_base = \"http://{}\"\napi_key_env = \"SPRITES_TOKEN\"\n",
+            api.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut child = Reaped(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stream = loop {
+        match api.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                assert!(Instant::now() < deadline, "no provider call arrived");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0; 1024];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "the request ended before its headers");
+        request.extend_from_slice(&chunk[..read]);
+    }
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 14\r\n\
+              connection: close\r\n\r\n{\"sprites\":[]}",
+        )
+        .unwrap();
+    drop(stream);
+    let request = String::from_utf8_lossy(&request);
+    assert!(
+        request.contains(&format!("Bearer {sentinel}-token")),
+        "the provider call did not carry the handed-off token"
+    );
+    assert!(child.0.wait().unwrap().success());
+}
+
+/// Write an executable `name` into the directory that leads the server's PATH.
+fn stand_in(root: &Path, name: &str, script: &str) {
+    let path = root.join("bin").join(name);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The server's Git children inherit its environment, so they show what the
+/// server holds there. Scan while one of them is alive.
+#[test]
+fn a_live_server_child_shows_neither_secret() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let sentinel = format!("server-sentinel-{}", std::process::id());
+    let mut server = launch(
+        root.path(),
+        &sentinel,
+        &["serve", "--bind", "127.0.0.1:0", "--no-pair-url"],
+    );
+    // While `hold` exists, this Git reports its pid and stays alive.
+    stand_in(
+        root.path(),
+        "git",
+        "#!/bin/sh\n\
+         tries=0\n\
+         while [ -e \"$HOME/hold\" ] && [ $tries -lt 200 ]; do\n\
+         [ $tries -gt 0 ] || echo $$ >\"$HOME/pid.$$\"\n\
+         [ $tries -gt 0 ] || mv \"$HOME/pid.$$\" \"$HOME/git-pid\"\n\
+         sleep 0.05\n\
+         tries=$((tries + 1))\n\
+         done\n\
+         echo main\n",
+    );
+    stand_in(root.path(), "gh", "#!/bin/sh\nexit 1\n");
+    let mut path = vec![root.path().join("bin")];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    server.env("PATH", std::env::join_paths(path).unwrap());
+    let worktree = root.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    let worktree = worktree.canonicalize().unwrap();
+    let worktree = worktree.to_str().unwrap();
+    {
+        use thegn_core::store::WorkspaceStore as _;
+        let db = thegn_core::db::Db::open_at(&root.path().join("state/thegn/thegn.db")).unwrap();
+        db.put_worktree("fixture", worktree, worktree, "main", None, None)
+            .unwrap();
+    }
+
+    let mut server = Reaped(
+        server
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // The pipe closes when the server exits, so this ends either way.
+    let mut stdout = BufReader::new(server.0.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("listening on ") {
+        line.clear();
+        assert!(
+            stdout.read_line(&mut line).unwrap() > 0,
+            "the server exited before it listened"
+        );
+    }
+
+    let hold = root.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut caller = Command::new(env!("CARGO_BIN_EXE_thegn"));
+    instance_environment(&mut caller, root.path());
+    let params = format!("{{\"worktree\":{worktree:?}}}");
+    let _caller = Reaped(
+        caller
+            .args(["api", "call", "ci.runs", "--params", &params])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let marker = root.path().join("git-pid");
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "the server never ran git");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (found, _) = environments_with(&sentinel);
+    // Only the server and its children have the stand-in directory on PATH.
+    let (server_tree, _) = environments_with(&root.path().join("bin").to_string_lossy());
+    let git = std::fs::read_to_string(&marker).unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    assert!(found.is_empty(), "sentinel visible in pids {found:?}");
+    assert!(
+        server_tree.contains(&server.0.id().to_string()),
+        "the scan read the server"
+    );
+    assert!(
+        server_tree.contains(&git.trim().to_owned()),
+        "the scan read the server's live git"
+    );
 }
 
 #[test]

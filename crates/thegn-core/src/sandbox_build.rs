@@ -549,11 +549,14 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
         crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed { err: err.clone() });
         anyhow::anyhow!(err)
     };
-    let mut child = std::process::Command::new(&argv[0])
+    let mut command = std::process::Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::secret_env::hand_to_self_bridge(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| fail(format!("{rt} build spawn failed: {e}")))?;
     // A stderr read error is reported with the failure; the child is still waited.

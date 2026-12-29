@@ -22,8 +22,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
 use thegn_core::seam::SeamError;
+use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
+use thegn_core::secret_env;
 use thegn_core::secret_store::{SecretBackendCaps, SecretBackendKind, SecretError, SecretStore};
 use thegn_core::secretref::{BareAs, SecretRef};
 
@@ -218,7 +219,7 @@ fn resolve_ref_for_outcome_with(
                 (None, SecretOutcome::OutcomeUnknown)
             }
         },
-        SecretRef::Env { var } => match std::env::var(var).ok().filter(|s| !s.trim().is_empty()) {
+        SecretRef::Env { var } => match secret_env::var(var).filter(|s| !s.trim().is_empty()) {
             Some(v) => (Some(v), SecretOutcome::Resolved),
             None => (None, SecretOutcome::Missing),
         },
@@ -352,7 +353,7 @@ pub(crate) fn explain_unresolved(secret_ref: &str) -> String {
             explain_file_ref(path, account.as_deref(), &env_home)
         }
         SecretRef::Env { var } => {
-            let set = std::env::var_os(var)
+            let set = secret_env::var_os(var)
                 .is_some_and(|value| !value.to_string_lossy().trim().is_empty());
             if set {
                 format!("environment variable {var} is set in this process")
@@ -482,11 +483,7 @@ pub fn resolve_present_nonblocking(secret_ref: &str) -> Option<bool> {
     let reference = SecretRef::parse(secret_ref, BareAs::EnvName);
     match &reference {
         SecretRef::Env { var } => {
-            return Some(
-                std::env::var(var)
-                    .ok()
-                    .is_some_and(|value| !value.trim().is_empty()),
-            );
+            return Some(secret_env::var(var).is_some_and(|value| !value.trim().is_empty()));
         }
         SecretRef::Literal(_) => return Some(reference.is_configured()),
         SecretRef::Keyring { .. } | SecretRef::File { .. } => {}

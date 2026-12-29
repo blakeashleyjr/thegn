@@ -8,6 +8,9 @@
 # secrets must never be in the environment thegn is exec'd with. This moves
 # every credential-shaped variable into a pipe that thegn inherits, reads once
 # at startup and closes.
+#
+# Only a caller that still runs as root can hide anything: this shell and the
+# `env` it starts were exec'd with the secrets themselves.
 
 # Keep in step with the names documented in docs/nix-packages.md.
 thegn_secret_env_name() {
@@ -18,6 +21,22 @@ thegn_secret_env_name() {
     ;;
   esac
   return 1
+}
+
+# Refuse to go on as the server user with a secret in the environment. It is
+# already visible in /proc/<pid>/environ, and a handoff cannot take that back.
+# Uses builtins only, so no further process is exec'd with the secret.
+thegn_secret_refuse_exposed() {
+  local line name
+  while IFS= read -r line; do
+    [[ $line =~ ^declare\ -x\ ([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+    name="${BASH_REMATCH[1]}"
+    [ -n "${!name:-}" ] || continue
+    thegn_secret_env_name "$name" || continue
+    echo "thegn-admin: $name is set in an environment that panes can read." >&2
+    echo "Run thegn-admin as root, or start this session without $name." >&2
+    return 1
+  done < <(export -p)
 }
 
 # Unset the secrets in this shell and leave them readable on the descriptor

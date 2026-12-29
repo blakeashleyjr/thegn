@@ -33,12 +33,14 @@
 
   adminWrapper = pkgs.writeShellScriptBin "thegn-admin" ''
     ${secretHandoff}
-    PATH="${pkgs.coreutils}/bin:$PATH" thegn_secret_handoff || exit 1
     # Run admin verbs as the server user against the serve daemon's state and socket.
-    if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
+    if [ "$EUID" = ${uid} ]; then
+      thegn_secret_refuse_exposed || exit 1
       exec ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
         XDG_RUNTIME_DIR=${runtimeDir} ${thegn}/bin/thegn "$@"
     fi
+    # Still root here, so uid ${uid} cannot read this shell's environment.
+    PATH="${pkgs.coreutils}/bin:$PATH" thegn_secret_handoff || exit 1
     exec ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} ${pkgs.coreutils}/bin/env \
       HOME=/data XDG_STATE_HOME=/data XDG_RUNTIME_DIR=${runtimeDir} \
       ${thegn}/bin/thegn "$@"

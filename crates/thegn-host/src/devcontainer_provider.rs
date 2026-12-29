@@ -541,7 +541,7 @@ fn status_for_selected_with_probe_and_endpoint(
     let firewall = thegn_core::profile::CredentialFirewall::active();
     let local_env = |key: &str| {
         (allowed.iter().any(|allowed_key| allowed_key == key) && firewall.admits(key))
-            .then(|| std::env::var(key).ok())
+            .then(|| thegn_core::secret_env::var(key))
             .flatten()
     };
     let allow_local_env =

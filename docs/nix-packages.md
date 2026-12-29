@@ -60,8 +60,18 @@ The server image and its per-host recipes share one contract:
   `PRIVATE_KEY` or `ACCESS_KEY`, or ends in `_KEY`, `_APIKEY`, `_AUTH`,
   `AUTHKEY`, `_PASS` or `_PASSPHRASE`. Give any other secret variable, such as a
   custom `key_source = "env:NAME"`, a name of that shape. `env:NAME` references
-  keep working unchanged. This covers environments only: a same-uid process that
-  may trace the server can still read its memory, so run untrusted agents in a
+  keep working unchanged.
+- The server keeps the handed-over values in its own memory and does not put
+  them in its environment, so its children do not inherit them. Three children
+  get some on purpose. `gh` takes a token only from its environment, so
+  `GH_TOKEN`, `GITHUB_TOKEN` and their `ENTERPRISE` forms are visible to uid 1000
+  while a `gh` command runs; keep the `gh` login on `/data` instead to avoid
+  that. `thegn`'s own provider commands get the values through a private
+  descriptor. A pane or sandbox gets a variable that your configuration passes
+  through by name. Any other helper, such as a custom provider command or a Git
+  credential helper, no longer sees them: give it a credential file.
+- This covers environments only. A same-uid process that may trace the server
+  can still read its memory and descriptors, so run untrusted agents in a
   sandbox.
 - Run admin verbs from `fly ssh console`, `podman exec` or a mosh shell through
   `thegn-admin` (also in `$THEGN_ADMIN_WRAPPER`), for example
@@ -69,8 +79,14 @@ The server image and its per-host recipes share one contract:
   1000 with the server's `HOME`, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR`, so it
   reaches the serve daemon rather than starting a second one as root. A root
   shell can use the wrapper through `su-exec`; when already running as uid
-  1000, the wrapper runs `thegn` directly. The wrapper hands secrets over the
-  same way as the entrypoint. Running `thegn` itself from such a shell does not.
+  1000, the wrapper runs `thegn` directly.
+- Credentials for an admin command must enter as root. A plain `podman exec` or
+  `fly ssh console` starts `thegn-admin` as root with the container's secrets,
+  and the wrapper hands them over the same way as the entrypoint. Started as uid
+  1000 with a secret in its environment, `thegn-admin` refuses to run, because
+  every pane can already read it. Start such a session with each secret blanked,
+  for example with `podman exec --user 1000:1000 --env THEGN_SEAL_KEY=`. Running
+  `thegn` itself gives no such protection.
 - Server configuration sets `[daemon] idle_exit_secs = 0`. `thegn serve` never
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.

@@ -2291,9 +2291,9 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         return systemd_secret_exec::run(std::env::args_os().skip(2));
     }
     run::mark_process_start();
-    // Sets variables, so it must precede every thread and every env reader.
-    #[cfg(unix)]
-    secret_seal::adopt_env_handoff()?;
+    // Unsets a variable, so it must precede every thread, and credential
+    // lookups need the values it takes over.
+    platform::secret_handoff::adopt_env_handoff()?;
     // Preflight both the active profile state and the saved default state
     // before selector errors, completion, diagnostics, or background workers
     // can write. The actual refusal waits until read-free help is dispatched.
@@ -2445,7 +2445,6 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // passed the marked-root gate. The crash hook writes beneath state.
     thegn_core::log_trace::install_panic_hook();
     thegn_core::db::set_background_worker_hook(background_qos);
-    cmd::secret_audit::install_persistence_sink();
 
     // One-time superzej → thegn state migration (renames the old state/config/
     // app-home roots). MUST run before profile::reroot (profile roots live
@@ -3009,7 +3008,7 @@ mod startup_order_tests {
             .find("crate::complete::maybe_complete();")
             .expect("completion check should be present");
         let env_handoff = run_main_body
-            .find("secret_seal::adopt_env_handoff()?;")
+            .find("platform::secret_handoff::adopt_env_handoff()?;")
             .expect("secret handoff should be present");
         let seal_install = run_main_body
             .find("secret_seal::install(")
@@ -3027,6 +3026,18 @@ mod startup_order_tests {
             .find("tokio::runtime::Builder::new_multi_thread()")
             .expect("runtime creation should be present");
 
+        // Every audit installer starts a thread that opens the state DB, so
+        // none may run before the last change to the environment, whichever
+        // module it lives in.
+        for installer in [
+            "install_credential_audit_sink(",
+            "install_persistence_sink(",
+        ] {
+            assert!(
+                !run_main_body[..profile_reroot].contains(installer),
+                "{installer} runs before the profile reroot"
+            );
+        }
         assert!(env_handoff < scrub_git_env);
         assert!(audit_sink > scrub_git_env);
         assert!(audit_sink > maybe_complete);

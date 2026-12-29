@@ -1006,10 +1006,11 @@ impl GitLoc {
             GitLoc::Local(p) => {
                 let mut c = Command::new("gh");
                 c.current_dir(p).args(args);
+                crate::secret_env::grant(&mut c, crate::secret_env::GH_TOKEN_VARS);
                 c
             }
             GitLoc::Remote { ssh, path } => {
-                let mut gh = vec!["gh".to_string()];
+                let mut gh =vec!["gh".to_string()];
                 gh.extend(args.iter().map(|s| s.to_string()));
                 let remote = format!("cd {} && {}", util::sh_quote(path), util::sh_join(&gh));
                 self.ssh_command(ssh, remote)
@@ -1106,6 +1107,7 @@ impl GitLoc {
         argv.push(script);
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
+        crate::secret_env::hand_to_self_bridge(&mut c);
         c
     }
 

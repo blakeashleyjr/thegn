@@ -4730,9 +4730,13 @@
         {
           "issue": "THE-3710",
           "project": "Distribution & Release Readiness"
+        },
+        {
+          "issue": "THE-4634",
+          "project": "Distribution & Release Readiness"
         }
       ],
-      "summary": "Build a versioned host-neutral server OCI image with supervised startup and a host-selected registry publication target."
+      "summary": "Build a versioned host-neutral server OCI image with supervised startup, secrets kept out of process environments, and a host-selected registry publication target."
     },
     {
       "change": "the-3721-server-operations",
