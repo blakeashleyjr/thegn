@@ -9,15 +9,17 @@ failure_container="thegn-server-failure-$$"
 second_container="thegn-server-second-$$"
 fresh_container="thegn-server-fresh-volume-$$"
 owned_container="thegn-server-owned-volume-$$"
+seed_container="thegn-server-seed-$$"
 data="$(mktemp -d)"
 fresh_data="$(mktemp -d)"
 owned_data="$(mktemp -d)"
+seed_data="$(mktemp -d)"
 logs="$(mktemp)"
 image_loaded=false
 
 cleanup() {
   podman rm -f "$container" "$failure_container" "$second_container" \
-    "$fresh_container" "$owned_container" >/dev/null 2>&1 || true
+    "$fresh_container" "$owned_container" "$seed_container" >/dev/null 2>&1 || true
   if [ "$image_loaded" = true ]; then
     podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
       --entrypoint /bin/sh --mount "type=bind,src=$data,dst=/data" "$image" \
@@ -27,7 +29,8 @@ cleanup() {
   # namespace can remove.
   podman unshare rm -rf -- "$fresh_data" >/dev/null 2>&1 || true
   podman unshare rm -rf -- "$owned_data" >/dev/null 2>&1 || true
-  rm -rf -- "$data" "$fresh_data" "$owned_data" "$logs"
+  podman unshare rm -rf -- "$seed_data" >/dev/null 2>&1 || true
+  rm -rf -- "$data" "$fresh_data" "$owned_data" "$seed_data" "$logs"
 }
 trap cleanup EXIT
 
@@ -249,6 +252,61 @@ podman exec "$owned_container" /bin/sh -c '
   exit 1
 }
 podman stop --time 10 "$owned_container" >/dev/null
+
+# The Fly recipe's seed on an empty volume must give its health checks a
+# listener, and must never replace a config that already exists.
+seed="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("packaging/fly-server/fly.toml").read_text())["env"]["THEGN_CONFIG_SEED"], end="")')"
+seed_config="$seed_data/.config/thegn/config.toml"
+
+wait_probes() {
+  address="$(podman port "$seed_container" 8080/tcp | head -n 1)"
+  for path in /health /ready; do
+    code=000
+    for _ in $(seq 1 30); do
+      code="$(curl --silent --max-time 5 --output /dev/null --write-out '%{http_code}' "http://$address$path" || true)"
+      [ "$code" = 200 ] && break
+      sleep 1
+    done
+    if [ "$code" != 200 ]; then
+      podman logs "$seed_container" >&2 || true
+      echo "seeded server answered $code for $path, expected 200" >&2
+      exit 1
+    fi
+  done
+}
+
+podman run --detach --name "$seed_container" \
+  --userns=keep-id:uid=1000,gid=1000 \
+  --publish 127.0.0.1::8080 \
+  --env "THEGN_CONFIG_SEED=$seed" \
+  --env THEGN_SEAL_KEY=smoke-only-seal-key \
+  --mount "type=bind,src=$seed_data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
+wait_ready "$seed_container" "seeded server did not print its endpoint before the timeout"
+wait_probes
+printf '%s\n' "$seed" | cmp - "$seed_config" || {
+  echo "server image did not write the config seed verbatim" >&2
+  exit 1
+}
+podman exec "$seed_container" /bin/sh -c '
+  set -eu
+  [ "$(stat -c %u /data/.config/thegn/config.toml)" = 1000 ]
+  [ "$(stat -c %a /data/.config/thegn/config.toml)" = 600 ]
+' || {
+  echo "seeded config has the wrong owner or mode" >&2
+  exit 1
+}
+
+podman stop --time 10 "$seed_container" >/dev/null
+printf '# operator edit\n' >>"$seed_config"
+edited="$(cat "$seed_config")"
+podman start "$seed_container" >/dev/null
+wait_ready "$seed_container" "seeded server did not print its endpoint after restart" 1
+wait_probes
+[ "$(cat "$seed_config")" = "$edited" ] || {
+  echo "server image overwrote an edited config" >&2
+  exit 1
+}
+podman stop --time 10 "$seed_container" >/dev/null
 
 # A bad serve option reaches the supervised server command and must retain its
 # non-zero CLI exit status through tini and the entrypoint.
