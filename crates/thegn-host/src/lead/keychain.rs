@@ -92,8 +92,13 @@ mod tests {
         let link = home.join(".credentials.json");
         if let Err(error) = thegn_core::fsperm::create_symlink(&source, &link, false) {
             // Windows may refuse an unprivileged symlink.
-            assert!(cfg!(windows), "{error}");
-            return;
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) {
+                return;
+            }
+            panic!("fixture symlink: {error}");
         }
         assert!(!super::lead_logged_in(&home, false, &|_| panic!(
             "unexpected probe"

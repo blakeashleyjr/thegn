@@ -2063,7 +2063,9 @@
       "type": "string",
       "enum": [
         "stable",
-        "dev"
+        "dev",
+        "release",
+        "experimental"
       ],
       "x-thegn-enum": {
         "kind": "channel",
