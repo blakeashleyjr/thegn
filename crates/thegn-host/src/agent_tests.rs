@@ -6611,6 +6611,13 @@ fn compose_spec_resolved_reuses_the_callers_expanded_agent_env() {
             .contains(&("API_TOKEN".into(), "second-read".into()))
     );
 
+    let contract: Vec<_> = spec
+        .env
+        .iter()
+        .filter(|(key, _)| key == "THEGN_CONTRACT")
+        .collect();
+    assert_eq!(contract, [&("THEGN_CONTRACT".into(), "1".into())]);
+
     // The public entry point still resolves the env itself for callers that
     // have not (the wizard, tests).
     let standalone = compose_spec(

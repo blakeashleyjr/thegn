@@ -8334,6 +8334,10 @@ fn compose_spec_resolved(
     if let Some(exe) = thegn_core::util::self_exe_path() {
         env.push(("THEGN_BIN".to_string(), exe.to_string_lossy().into_owned()));
     }
+    env.push((
+        thegn_core::env_contract::CONTRACT_ENV.to_string(),
+        thegn_core::env_contract::CONTRACT_VERSION.to_string(),
+    ));
     // Match the build's parallelism to the pane's OWN ceiling. `CARGO_BUILD_JOBS`
     // is per-invocation, so without this every worktree claims the whole machine
     // independently and N of them multiply — the amplification behind ~67

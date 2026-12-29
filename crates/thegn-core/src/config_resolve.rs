@@ -2715,6 +2715,15 @@ pub fn explain_layers(
     // L3: + env.
     let mut env_cfg = profile_cfg.clone();
     crate::config::env_overlay(env).apply(&mut env_cfg);
+    for pair in crate::env_contract::generic_env_pairs(env) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair.as_str(), ""));
+        Config::apply_override_str(&mut env_cfg, key, value).map_err(|_| {
+            format!(
+                "{} cannot be applied; nothing can be explained",
+                crate::env_contract::generic_env_name(key)
+            )
+        })?;
+    }
     // L4: + `--set`, then post-process (the effective config).
     let mut flag_cfg = env_cfg.clone();
     for ov in cli_overrides {

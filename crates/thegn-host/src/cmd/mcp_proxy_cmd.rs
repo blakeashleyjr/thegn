@@ -462,7 +462,7 @@ pub fn wire(cfg: &Config, agent: Option<&str>, all: bool, remove: bool) -> Resul
     Ok(())
 }
 
-const PI_EXTENSION_VERSION: &str = "1";
+const PI_EXTENSION_VERSION: &str = "2";
 const PI_EXTENSION_BODY: &str = include_str!("../../../../extensions/pi/thegn-agent-state.ts");
 const PI_EXTENSION_MARKER: &str = "// x-thegn-managed: version=";
 
