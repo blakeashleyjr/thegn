@@ -632,6 +632,26 @@ server mode alone.
 - **WHEN** a local pane daemon starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
 - **THEN** no producer is installed and the terminal UI drives the PR queue
 
+### Requirement: Headless producers recover from offline without a client
+
+While connectivity is observed offline, the daemon's tracker, mentions and
+inbox producers SHALL skip their normal pass. When the shared recovery probe
+interval has elapsed, a tick with something to ask SHALL instead run a reduced
+pass over one repository or one account, and a network success SHALL restore
+normal polling with no client attached. A tick with nothing to ask MUST NOT
+consume the probe. Success of a `command` inbox account is not network
+evidence. These producers MUST NOT probe under a forced offline mode.
+
+#### Scenario: The tracker alone recovers
+
+- **WHEN** only the tracker producer is armed, three transient failures set the daemon offline, and the probe interval elapses
+- **THEN** the next tick refreshes one repository, and its success makes later ticks refresh every due repository
+
+#### Scenario: Forced offline stays silent
+
+- **WHEN** `[network] mode = "offline"` is set
+- **THEN** producer ticks make no tracker, mentions or inbox request
+
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
 The control API and event feed SHALL support a read-mostly paired client that

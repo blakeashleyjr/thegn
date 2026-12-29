@@ -13,6 +13,10 @@
 //! `ceil(repos / MAX_REPOS_PER_TICK)` ticks. Issue rules and autopilot share
 //! the normalized event intake. One `ListMemo` per tick means an
 //! account shared by several repos is listed once per tick, not once per repo.
+//!
+//! While the network is offline a tick asks at most one repo's tracker, and only
+//! when `connectivity::should_probe` allows it: that pass is the recovery
+//! probe, so a daemon with no UI resumes on its own (THE-4619).
 #![allow(dead_code, reason = "the tick is driven by the b161 lane 5 owner")]
 
 use std::collections::{BTreeSet, HashMap};
@@ -38,13 +42,11 @@ static CURSOR: Mutex<Option<String>> = Mutex::new(None);
 
 /// One tracker tick. Blocking.
 pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
-    if crate::connectivity_gate::should_skip_refresh(
+    let offline = crate::connectivity_gate::should_skip_refresh(
         &crate::hydrate::RefreshKind::Issues,
         thegn_core::connectivity::current(),
-    ) {
-        return TickOutcome::Skipped("offline");
-    }
-    let roots = {
+    );
+    let mut roots = {
         let Ok(db) = thegn_core::db::Db::open() else {
             return TickOutcome::Skipped("database unavailable");
         };
@@ -64,6 +66,17 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
             (row.repo_root.as_str(), remote)
         }))
     };
+    if offline {
+        // Only a repo with a tracker account can probe. Claim the shared
+        // probe last, so a tick with nothing to ask leaves it to the others.
+        roots.retain(|root| {
+            let path = Path::new(root);
+            path.is_dir() && !ctx.cfg.repo_issues(Some(path)).active_accounts().is_empty()
+        });
+        if roots.is_empty() || !thegn_core::connectivity::should_probe() {
+            return TickOutcome::Skipped("offline");
+        }
+    }
     let batch = {
         let cursor = CURSOR
             .lock()
@@ -73,6 +86,7 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
     let refreshed = refresh_batch(
         &ctx.cfg,
         &batch,
+        offline,
         |cfg, path, site, memo| refresh_repo_memo(path, cfg, site, memo),
         |root| {
             *CURSOR
@@ -85,10 +99,13 @@ pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
 
 /// Refresh the selected local roots through the route shared with the UI's
 /// tracker cache. The callback seam lets a no-TUI fixture prove the daemon
-/// route without constructing a live provider or reading credentials.
+/// route without constructing a live provider or reading credentials. A
+/// `probe` pass stops after the first repo that asked its tracker anything (a
+/// repo whose cache is still fresh asks nothing).
 fn refresh_batch(
     cfg: &thegn_core::config::Config,
     batch: &[String],
+    probe: bool,
     mut refresh: impl FnMut(
         &thegn_core::config::Config,
         &Path,
@@ -122,6 +139,9 @@ fn refresh_batch(
         );
         advance_cursor(root);
         refreshed += 1;
+        if probe && summary.accounts_ok + summary.accounts_failed > 0 {
+            break;
+        }
     }
     refreshed
 }
@@ -161,6 +181,10 @@ fn next_batch(sorted: &[String], after: Option<&str>, max: usize) -> Vec<String>
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -180,6 +204,7 @@ mod tests {
         let refreshed = refresh_batch(
             &cfg,
             &roots,
+            false,
             |_cfg, path, site, _memo| {
                 seen.push(path.to_path_buf());
                 assert_eq!(site, RefreshSite::Daemon);
@@ -268,5 +293,144 @@ mod tests {
         assert_eq!(next_batch(&repos, Some("/b"), 1), vec!["/c".to_owned()]);
         // A cursor past every key wraps to the start.
         assert_eq!(next_batch(&repos, Some("/z"), 1), vec!["/a".to_owned()]);
+    }
+
+    /// Answer every connection to `listener` with an empty Kaneo board,
+    /// counting them.
+    fn serve_empty_board(listener: std::net::TcpListener) -> Arc<AtomicUsize> {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut head = Vec::new();
+                let mut buf = [0; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).unwrap() {
+                        0 => break,
+                        n => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let body = r#"{"data":{"columns":[],"workspaceId":"ws"}}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        seen
+    }
+
+    /// THE-4619: with only the tracker ticking and no UI, three transient
+    /// failures go offline, a due probe asks once, and its success resumes
+    /// full ticks. A forced offline mode asks nothing.
+    #[test]
+    fn an_offline_daemon_recovers_through_one_tracker_probe() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::tracker::tests::an_offline_daemon_recovers_through_one_tracker_probe",
+        ) {
+            return;
+        }
+        use thegn_core::config::{IssueAccount, IssueProviderKind};
+        use thegn_core::connectivity::{self, Connectivity};
+
+        let _state = crate::testenv::IsolatedState::new();
+        // Bound but not listening: connections are refused, and no other
+        // process can take the port before the tracker comes up.
+        let down = tokio::net::TcpSocket::new_v4().unwrap();
+        down.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let origin = format!("http://{}", down.local_addr().unwrap());
+        let repos = tempfile::tempdir().unwrap();
+        let db = thegn_core::db::Db::open().unwrap();
+        let register = |name: &str| {
+            let root = repos.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let root = root.to_str().unwrap();
+            db.put_worktree(name, root, root, "main", None, None)
+                .unwrap();
+        };
+        // One repo at first: each repo sharing the account reports its failure.
+        register("a");
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.issues.ttl_secs = 0;
+        cfg.issues.filter_assignee_me = false;
+        cfg.issues.issue_accounts = vec![IssueAccount {
+            name: "work".into(),
+            provider: IssueProviderKind::Kaneo,
+            token: "fixture".into(),
+            base_url: origin,
+            workspace_id: "ws".into(),
+            project_id: "proj".into(),
+            ..Default::default()
+        }];
+        let ctx = TickCtx {
+            cfg: Arc::new(cfg),
+            now_ms: 0,
+        };
+
+        // Three failed ticks: offline.
+        connectivity::install_thresholds(3, 3_600_000);
+        for _ in 0..3 {
+            assert_ne!(connectivity::current(), Connectivity::Offline);
+            tick(&ctx);
+        }
+        assert_eq!(connectivity::current(), Connectivity::Offline);
+        register("b");
+
+        // The first probe is due at once and fails; the next is not due.
+        assert_eq!(tick(&ctx), TickOutcome::Done { work: 1 });
+        assert_eq!(connectivity::current(), Connectivity::Offline);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let up = runtime.block_on(async { down.listen(8).unwrap().into_std().unwrap() });
+        up.set_nonblocking(false).unwrap();
+        let seen = serve_empty_board(up);
+        let requests = || seen.load(Ordering::SeqCst);
+        assert_eq!(tick(&ctx), TickOutcome::Skipped("offline"));
+        assert_eq!(requests(), 0, "no request between probes");
+
+        // The interval has passed, but a forced offline mode never asks.
+        connectivity::install_thresholds(3, 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        connectivity::install_forced(Some(Connectivity::Offline));
+        assert_eq!(tick(&ctx), TickOutcome::Skipped("offline"));
+        assert_eq!(requests(), 0, "no request while forced offline");
+        connectivity::install_forced(None);
+
+        // One repo, one request, back online; then every repo again.
+        assert_eq!(tick(&ctx), TickOutcome::Done { work: 1 });
+        assert_eq!(requests(), 1);
+        assert_eq!(connectivity::current(), Connectivity::Online);
+        assert_eq!(tick(&ctx), TickOutcome::Done { work: 2 });
+    }
+
+    #[test]
+    fn a_probe_pass_stops_at_the_first_repo_that_asks() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let roots: Vec<String> = dirs
+            .iter()
+            .map(|dir| dir.path().to_str().unwrap().to_owned())
+            .collect();
+        let mut asked = Vec::new();
+        let mut advanced = Vec::new();
+        refresh_batch(
+            &thegn_core::config::Config::default(),
+            &roots,
+            true,
+            |_cfg, path, _site, _memo| {
+                asked.push(path.to_str().unwrap().to_owned());
+                // The first repo's cache is fresh: it asks nothing.
+                crate::hydrate_tracker::RefreshSummary {
+                    accounts_failed: usize::from(asked.len() > 1),
+                    ..Default::default()
+                }
+            },
+            |root| advanced.push(root.to_owned()),
+        );
+        assert_eq!(asked, roots[..2]);
+        assert_eq!(advanced, roots[..2]);
     }
 }
