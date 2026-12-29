@@ -3299,8 +3299,9 @@ mod tests {
             + "<!-- lead-tool-surface-start -->\n".len();
         let end = doc.find("<!-- lead-tool-surface-end -->").unwrap();
         assert!(start < end);
-        let table = &doc[start..end];
-        assert_eq!(table, lead_tool_surface_table());
+        // treefmt puts a blank line between an HTML comment and a table.
+        let table = doc[start..end].trim_matches('\n');
+        assert_eq!(table, lead_tool_surface_table().trim_end_matches('\n'));
     }
 
     #[test]

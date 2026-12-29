@@ -638,7 +638,17 @@ fn content_snapshot_validator_and_stream_are_bound_to_opened_bytes() {
     let mut buf = [0; 8];
     assert_eq!(body.read_chunk(&mut buf).unwrap(), 8);
     bytes[10] ^= 1;
-    std::fs::write(dir.path().join("doc.pdf"), &bytes).unwrap();
+    let path = dir.path().join("doc.pdf");
+    let opened_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    // A same-length rewrite within one kernel timestamp tick leaves the stamp
+    // unchanged, so move the mtime explicitly.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(opened_mtime + Duration::from_secs(1))
+        .unwrap();
     assert!(matches!(
         body.read_chunk(&mut buf),
         Err(ResourceError::ChangedDuringRead)
