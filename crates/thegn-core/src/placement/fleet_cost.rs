@@ -399,8 +399,7 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
                 #[cfg(test)]
                 BIND_ROW_ACCESSES.with(|accesses| accesses.set(accesses.get() + 1));
                 view.rows.get_mut(i)
-            })
-        {
+            }) {
             Some(row) => {
                 if row.worktree.is_none() {
                     row.worktree = Some(rec.worktree);

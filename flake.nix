@@ -225,7 +225,7 @@
       # The dev release channel (`nix build .#dev`): same source, built with the
       # host `dev` Cargo feature so experimental subsystems (remotes, AI/proxy,
       # placement, non-GitHub trackers) are enabled instead of clamped off. Installs as `thegn-dev`/`tg-dev`, so it coexists with a stable
-      # install. `THEGN_CHANNEL=stable` still forces either binary to stable.
+      # install. `THEGN_CHANNEL=stable` still forces this binary to stable.
       # On x86_64-linux the wrapper points THEGN_BRIDGE_BINARY at the musl
       # bridge (`thegnMusl`), the provider bridge this channel enables;
       # elsewhere there is no bridge build.
@@ -395,10 +395,12 @@
       thegnWeb = pkgs.callPackage ./nix/thegn-web.nix {
         inherit rustToolchain;
         wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_130;
-        src = import ./nix/gui-source.nix {
-          inherit (pkgs) lib;
-          withWeb = true;
-        } ./.;
+        src =
+          import ./nix/gui-source.nix {
+            inherit (pkgs) lib;
+            withWeb = true;
+          }
+          ./.;
         version = cargoVersion;
       };
 
@@ -450,7 +452,11 @@
       # the moment it moved to a runner without devenv (`704eee77`). There is now
       # one shell, so there is nothing left to keep in sync.
       #
-      # The last two lines are what LINKING (not checking) for windows-gnu
+      # The compilers are exported on every system: `just release-gate` runs on a
+      # Mac too, and `just check-host-cross` there needs them to typecheck
+      # thegn-host for Windows. cache.nixos.org carries the aarch64-darwin build.
+      #
+      # The Linux-only lines are what LINKING (not checking) for windows-gnu
       # needs, i.e. `cargo test --target x86_64-pc-windows-gnu` /
       # `just test-windows-wine`; `cargo check` never reaches either step:
       #   - the `windows-*` crates use raw-dylib, and rustc builds those import
@@ -459,14 +465,17 @@
       #     prefixed, so PATH-prepending them shadows nothing native.
       #   - Rust's windows-gnu std links `-l:libpthread.a` (winpthreads), which
       #     the nixpkgs mingw cc does not put on its search path.
-      mingwCrossEnv = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
-        export CC_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
-        export CXX_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-c++"
-        export AR_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-ar"
-        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
-        export PATH="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin:$PATH"
-        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib"
-      '';
+      mingwCrossEnv =
+        ''
+          export CC_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
+          export CXX_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-c++"
+          export AR_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-ar"
+        ''
+        + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
+          export PATH="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin:$PATH"
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib"
+        '';
 
       # ── git hooks ────────────────────────────────────────────────────────────
       # The tiered local gate. Generates the pre-commit config in the Nix store
@@ -554,6 +563,15 @@
             # (unfetched registry entry) right after a dependency is added.
             # `just lint` / CI run plain `cargo clippy`, so match them.
             settings.offline = false;
+            # Same pass as `just lint` (`cargo clippy --workspace --all-targets
+            # -- -D warnings`). Without --all-targets the hook checked lib/bin
+            # only, so dev-dep feature unification (e.g. thegn-host's tokio
+            # test-util) gave it a different feature set from lint's: its
+            # artifacts could not be reused, and it missed test-cfg breakage.
+            # The module's denyWarnings default is false; lint denies.
+            # test/nix_metadata_test.py pins both (THE-4345).
+            settings.extraArgs = "--workspace --all-targets";
+            settings.denyWarnings = true;
           };
           shellcheck.enable = true;
           yamllint.enable = true;
@@ -1051,10 +1069,12 @@
         # THEGN_DEVSHELL=sandbox) has a real login shell — the pane's shell probe
         # finds it instead of dropping to a bare `/bin/sh`.
         packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu thegnDebug];
-        shellHook = devShellHook + ''
-          echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
-          echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
-        '';
+        shellHook =
+          devShellHook
+          + ''
+            echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
+            echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
+          '';
       };
 
       # Lean shell for the macOS build/test and release flood gates.
@@ -1090,7 +1110,7 @@
         {
           name = "thegn-mobile";
           packages =
-            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
+            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just pkgs.gradle_8]
             ++ pkgs.lib.optionals androidSupported [androidSdk];
         }
         // pkgs.lib.optionalAttrs androidSupported {

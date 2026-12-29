@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3477",
+  "project": "Host Lifecycle & Reliability",
+  "changes": [
+    "the-3477-ssh-seed-path-safety"
+  ]
+}

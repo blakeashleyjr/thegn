@@ -1,0 +1,16 @@
+{
+  "change": "truthful-git-panel-hydration",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-375",
+      "project": "Alpha Reliability & State Compatibility"
+    },
+    {
+      "issue": "THE-3047",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Git panel reads retain bounded last-known values with per-worktree eviction on close; bridge batching, cross-backend submodule failures, full fan-out generation fences, and remote verification remain open."
+}

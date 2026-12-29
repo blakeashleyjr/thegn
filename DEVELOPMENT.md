@@ -198,10 +198,14 @@ run a step in `nix develop .#mobile` (for example,
 `just mobile-remote host=example-host step=doctor`). Set `THEGN_MOBILE_HOST` to
 provide the host by default, and `THEGN_MOBILE_FETCH` to copy a named remote
 file back into `target/mobile/`. The fetch path is relative to the remote
-runner's work directory (for example, `target/mobile/app.apk`); the step itself
-runs from `src/`. Available steps are `doctor`, `rust-check <manifest>`
-(an `arm64-v8a` check) and `rust-test <manifest>` (host-target unit tests). Coding agents never run this command; it is the Mac
-build and verify step for issues marked `needs_mac_build`.
+runner's work directory (for example,
+`src/gui/platform/android/app/build/outputs/apk/debug/app-debug.apk`); the step
+itself runs from `src/`. Available steps are `doctor`, `rust-check <manifest>`
+(an `arm64-v8a` check), `rust-test <manifest>` (host-target unit tests), and
+`apk-debug` (build a debug APK). Set
+`THEGN_MOBILE_FETCH=src/gui/platform/android/app/build/outputs/apk/debug/app-debug.apk`
+to fetch the APK. Coding agents never run this command; it is the Mac build and
+verify step for issues marked `needs_mac_build`.
 
 There used to be a devenv shell,
 and it cost:
@@ -254,8 +258,8 @@ enforce this automatically:
   full-workspace gates by hand while iterating.
 - **CI-only** (`just ci`): coverage (`cargo llvm-cov` — the heaviest gate,
   instrumented recompile), cross/feature/MSRV checks, docs, term-check,
-  nix-build, and `just test-doc`. e2e is in `just ci-local` only (opt-in in CI —
-  see the e2e note below), so `just ci` is green-able on a clean checkout. Run
+  nix-build, and `just test-doc`. e2e is in `just ci-local` only (opt-in in CI — see
+  the e2e note below). Run
   `just coverage` locally on demand before a PR if you want the gate early.
 
 **`just test` is nextest only — doctests are `just test-doc`, CI-only.** The doc
@@ -519,17 +523,13 @@ part of the shipped `thegn` binary.
   The macOS job remains opt-in at 10x cost and has never completed a run. The
   other cheap wins still stand: self-hosted runners with the fork-PR caveat in
   the workflow, lean dev shells, and tiering.
-- **e2e (`just e2e`) is a local gate; in CI it is temporarily opt-in.** The CI
-  job kept hitting its 30-minute timeout, and the committed baselines are stale
-  (last recorded in `0f9c5a9a`; `1726a8e1` changed the UI without re-recording,
-  and all 45 baselines are `__linux`, so none exist for darwin) — so it gated
-  nothing while costing half an hour a push. Run it in CI with a workflow
-  dispatch (`-f extras=true`; there is no `[ci-e2e]` commit-message trigger);
-  locally it is unchanged and still the gate for anything that alters a frame.
-  **On a Mac it hard-fails** rather than skipping — `--ci` treats a missing
-  baseline as a failure — which is why `just ci` as a whole doesn't pass on
-  darwin. Fix the timeout AND re-record (both platforms) before making it
-  blocking again.
+- **e2e (`just e2e`) gates anything that alters a frame; in CI it stays opt-in
+  until the baselines are re-recorded.** The job (two shards, `just e2e <specs>`)
+  runs on dispatch with `-f extras=true`. The committed baselines are stale
+  (`1726a8e1` changed the UI without re-recording) and `__linux` only, recorded
+  with `just e2e-update` on Linux. **On a Mac the snapshot diffs are skipped** with a printed notice
+  (throwaway baselines go to a temp dir); semantic asserts and the log guard
+  still run, so `just ci-local` can pass there.
   muse drives the built binary in a
   PTY under the `THEGN_E2E=1` determinism freeze (`src/e2e_freeze.rs`) and
   diffs snapshots against `test/muse/snapshots/`. A UI change that alters a

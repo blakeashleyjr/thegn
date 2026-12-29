@@ -340,12 +340,15 @@ mod tests {
         let b = collect(&Config::default());
         for (legacy, canonical, default_chord) in [
             ("new-workspace", "new-project", "Alt-W"),
-            ("switch-workspace", "switch-project", "Alt-O"),
+            ("switch-workspace", "switch-project", "Alt-o"),
         ] {
             assert!(!b.iter().any(|x| x.id == legacy), "`{legacy}` not listed");
             let rows: Vec<&Binding> = b.iter().filter(|x| x.id == canonical).collect();
             assert_eq!(rows.len(), 1, "`{canonical}` listed exactly once");
-            assert_eq!(rows[0].zone, "global", "`{canonical}` is a global host action");
+            assert_eq!(
+                rows[0].zone, "global",
+                "`{canonical}` is a global host action"
+            );
             assert_eq!(rows[0].source, Source::Registry);
             assert_eq!(rows[0].chords, vec![default_chord.to_string()]);
         }
@@ -372,7 +375,11 @@ mod tests {
 
         for (spelling, canonical, action) in [
             ("new-workspace", "new-project", Action::NewWorkspace),
-            ("switch-workspace", "switch-project", Action::SwitchWorkspace),
+            (
+                "switch-workspace",
+                "switch-project",
+                Action::SwitchWorkspace,
+            ),
         ] {
             for raw in ["Ctrl\tAlt F12", "Ctrl  Alt F12", "Ctrl\nAlt F12"] {
                 let mut cfg = Config::default();
@@ -421,7 +428,7 @@ mod tests {
             (
                 "switch-project",
                 "switch-workspace",
-                "Alt-O",
+                "Alt-o",
                 Action::SwitchWorkspace,
             ),
         ] {

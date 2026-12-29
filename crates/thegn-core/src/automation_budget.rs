@@ -16,10 +16,16 @@ pub struct Budgets {
 /// What the DB says is in use now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BudgetUsage {
-    /// Distinct issues with an active dispatch row carrying an automation
-    /// rule, plus in-flight lane-opening runs and non-terminal issue-autopilot
-    /// runs (THE-2196).
+    /// Automation lanes, the count admission budgets: distinct issues with an
+    /// occupied dispatch row ([`crate::issue::AgentDispatch::occupies_lane`])
+    /// carrying an automation rule, plus in-flight lane-opening runs and
+    /// non-terminal issue-autopilot runs (THE-2196).
     pub active_lanes: u32,
+    /// Occupied dispatch rows with a nonempty session ID from ANY launcher
+    /// (automation, `thegn agent run`, the Lead, a manual dispatch). Multiple
+    /// sessions for one issue count separately; rows without a session are not
+    /// part of the live roster. Display only: admission budgets `active_lanes`.
+    pub all_lanes: u32,
     /// Automation spawns in the last 24 h.
     pub spawns_24h: u32,
 }
@@ -147,6 +153,7 @@ mod tests {
     fn usage(active_lanes: u32, spawns_24h: u32) -> BudgetUsage {
         BudgetUsage {
             active_lanes,
+            all_lanes: 0,
             spawns_24h,
         }
     }

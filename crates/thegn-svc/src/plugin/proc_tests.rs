@@ -66,10 +66,7 @@ fn strict_frame_decoder_accepts_only_canonical_rpc_frames() {
             FrameReject::Member,
         ),
         (r#"{"id":1,"id":2,"result":0}"#, FrameReject::Member),
-        (
-            r#"{"id":7,"result":1,"params":{}}"#,
-            FrameReject::Member,
-        ),
+        (r#"{"id":7,"result":1,"params":{}}"#, FrameReject::Member),
         (
             r#"{"id":7,"error":{"code":"invalid","message":"bad"},"params":null}"#,
             FrameReject::Member,
@@ -621,10 +618,7 @@ fn runner_reports_an_exit_observation_error_as_protocol() {
 #[cfg(unix)]
 #[test]
 fn leader_exit_observation_retries_after_eintr() {
-    let mut child = Command::new("sh")
-        .args(["-c", "exit 0"])
-        .spawn()
-        .unwrap();
+    let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
     let pid = child.id();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !leader_exited_nowait(pid).unwrap() {
@@ -645,9 +639,7 @@ fn live_group_scan_tolerates_non_utf8_process_names() {
     std::fs::create_dir_all(&pid_dir).unwrap();
     let mut stat = b"4242 (bad".to_vec();
     stat.push(0xff);
-    stat.extend_from_slice(
-        b"name) S 1 4242 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123 0 0\n",
-    );
+    stat.extend_from_slice(b"name) S 1 4242 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123 0 0\n");
     std::fs::write(pid_dir.join("stat"), stat).unwrap();
     assert!(process_group_has_live_members_in(root.path(), 4242).unwrap());
 }

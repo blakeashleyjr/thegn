@@ -1,0 +1,13 @@
+{
+  "change": "detect-active-network-kind",
+  "lifecycle": "archived",
+  "archive_path": "openspec/changes/archive/2026-10-19-detect-active-network-kind/",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-92",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "Classify active Ethernet, Wi-Fi, and generic network fallback semantics truthfully."
+}

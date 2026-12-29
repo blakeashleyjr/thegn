@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2942",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "mcp-state-output-scope"
+  ]
+}

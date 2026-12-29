@@ -1,0 +1,12 @@
+{
+  "change": "canonicalize-pipeline-roster-identities",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-262",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Define durable canonical tracker and registered-worktree identities across roster admission, migration, artifacts, attribution, and consumers."
+}

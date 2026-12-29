@@ -9,18 +9,29 @@ source "$HERE/test/lib/pty.sh"
 
 TG="${1:?usage: first-run-smoke.sh /path/to/thegn}"
 TG="$(cd "$(dirname "$TG")" && pwd)/$(basename "$TG")"
-[[ $TG == /* ]] || { echo "cannot resolve an absolute path for the binary (unreadable working directory?): $TG" >&2; exit 1; }
-[[ -x $TG ]] || { echo "not executable: $TG" >&2; exit 1; }
-command -v script >/dev/null 2>&1 || { echo "first-run smoke requires script(1)" >&2; exit 1; }
+[[ $TG == /* ]] || {
+  echo "cannot resolve an absolute path for the binary (unreadable working directory?): $TG" >&2; exit 1
+}
+[[ -x $TG ]] || {
+  echo "not executable: $TG" >&2; exit 1
+}
+command -v script >/dev/null 2>&1 || {
+  echo "first-run smoke requires script(1)" >&2; exit 1
+}
 TIMEOUT="$(pty_timeout_bin)"
-[[ -n $TIMEOUT ]] || { echo "first-run smoke requires timeout(1) or gtimeout(1)" >&2; exit 1; }
+[[ -n $TIMEOUT ]] || {
+  echo "first-run smoke requires timeout(1) or gtimeout(1)" >&2; exit 1
+}
 
 # Keep this path short: macOS daemon socket fallback uses TMPDIR when XDG
 # runtime directories are absent from the caller's environment.
 ROOT_BASE="${THEGN_FIRST_RUN_ROOT:-/tmp}"
 # Resolve symlinks (macOS /tmp is /private/tmp): sandbox-exec matches real paths.
 ROOT="$(cd "$(mktemp -d "$ROOT_BASE/tg-XXXXXX")" && pwd -P)"
-cleanup() { local rc=$?; rm -rf "$ROOT" 2>/dev/null || true; exit "$rc"; }
+cleanup() {
+  local rc=$?
+  rm -rf "$ROOT" 2>/dev/null || true; exit "$rc"
+}
 trap cleanup EXIT
 
 HOME="$ROOT/home"
@@ -34,7 +45,9 @@ LOG="$ROOT/terminal.log"
 mkdir -p "$HOME" "$CONFIG" "$STATE" "$CACHE" "$DATA" "$RUNTIME" "$EMPTY_PATH"
 chmod 700 "$RUNTIME"
 if [[ $(uname -s) == Linux ]]; then
-  [[ -n ${THEGN_FIRST_RUN_ROOT:-} ]] || { echo "Linux first-run smoke requires its read-only release container" >&2; exit 1; }
+  [[ -n ${THEGN_FIRST_RUN_ROOT:-} ]] || {
+    echo "Linux first-run smoke requires its read-only release container" >&2; exit 1
+  }
   chmod 755 "$ROOT_BASE" "$ROOT"
   chown -R nobody:nogroup "$HOME" "$CONFIG" "$STATE" "$CACHE" "$DATA" "$RUNTIME"
   chmod 500 "$HOME" "$EMPTY_PATH"
@@ -73,7 +86,9 @@ printf -v CMD \
   "$ROOT" "$HOME" "$CONFIG" "$STATE" "$CACHE" "$DATA" "$RUNTIME" "$RUNTIME" "$EMPTY_PATH" "$TG"
 
 if [[ $(uname -s) == Darwin ]]; then
-  command -v sandbox-exec >/dev/null 2>&1 || { echo "first-run smoke requires sandbox-exec on macOS" >&2; exit 1; }
+  command -v sandbox-exec >/dev/null 2>&1 || {
+    echo "first-run smoke requires sandbox-exec on macOS" >&2; exit 1
+  }
   PROFILE="$ROOT/first-run.sb"
   cat >"$PROFILE" <<EOF
 (version 1)
@@ -139,10 +154,13 @@ fi
 # into its non-XDG children (including nested paths) fail the smoke.
 while IFS= read -r path; do
   case "$path" in
-    "$HOME"|"$CONFIG"|"$CONFIG"/*|"$STATE"|"$STATE"/*|"$CACHE"|"$CACHE"/*|"$DATA"|"$DATA"/*|"$RUNTIME"|"$RUNTIME"/*|"$EMPTY_PATH"|"$LOG"|"$ROOT/processes-before"|"$ROOT/processes-after"|"$ROOT/processes-leaked"|"$ROOT/first-run.sb") ;;
-    *) echo "first-run smoke: unexpected fixture-root write: $path" >&2; WRITE_FAILURE=1 ;;
+  "$HOME" | "$CONFIG" | "$CONFIG"/* | "$STATE" | "$STATE"/* | "$CACHE" | "$CACHE"/* | "$DATA" | "$DATA"/* | "$RUNTIME" | "$RUNTIME"/* | "$EMPTY_PATH" | "$LOG" | "$ROOT/processes-before" | "$ROOT/processes-after" | "$ROOT/processes-leaked" | "$ROOT/first-run.sb") ;;
+  *)
+    echo "first-run smoke: unexpected fixture-root write: $path" >&2
+    WRITE_FAILURE=1
+    ;;
   esac
 done < <(find "$ROOT" -mindepth 1 -print)
-if (( WRITE_FAILURE )); then exit 1; fi
+if ((WRITE_FAILURE)); then exit 1; fi
 
 echo "first-run release smoke passed"

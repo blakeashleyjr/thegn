@@ -7,17 +7,26 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The model proxy refuses a non-loopback `listen` unless `[model_proxy] allow_non_loopback = true`. Its `/metrics`, `/resolved` and `/stats` endpoints now require the host usage-push token, so an external Prometheus scrape of `/metrics` must send it as a bearer token. `thegn` no longer reuses an older `tgproxy`: upgrade both together, then run `thegn proxy stop` so the old daemon is replaced.
+
 ### Changed
 
 - GUI: control requests are built from typed `thegn-client` routes.
+- The release gate now typechecks `thegn-host` for both macOS and Windows, and fails when it cannot check one of them.
 - `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
 
 ### Fixed
 
-- README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
+- `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
 - `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
+- The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
 - A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
+- README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
+- The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.
+
 ## [0.1.0-alpha.183] — 2026-12-19
 
 ### Fixed

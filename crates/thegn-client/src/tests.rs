@@ -46,6 +46,16 @@ fn hello() -> EventFrame {
     })
 }
 
+fn hello_with_ack() -> EventFrame {
+    let EventFrame::Hello(mut hello) = hello() else {
+        unreachable!();
+    };
+    hello
+        .features
+        .push(thegn_proto::control_wire::FEATURE_INPUT_ACK_V1.into());
+    EventFrame::Hello(hello)
+}
+
 fn snap(seq: u64) -> EventFrame {
     EventFrame::PaneSnapshot {
         session: "s1".into(),
@@ -172,9 +182,9 @@ impl Transport for Scripted {
 
     fn sleep(&self, delay: Duration) -> BoxFuture<'_, ()> {
         self.log.lock().unwrap().sleeps.push(delay);
-        // A frozen test clock moves only here: the sleep "takes" its time.
-        crate::platform::test_clock::advance(delay);
-        Box::pin(async {})
+        // A frozen test clock moves only if the sleep future is polled: a timer
+        // that loses a select must not age input.
+        Box::pin(async move { crate::platform::test_clock::advance(delay) })
     }
 }
 
@@ -568,6 +578,104 @@ fn reconnect_resnapshots_without_history_and_discards_stale_deltas() {
     }
 }
 
+/// The sequenced envelope input rides in once Hello advertised input acks.
+fn acked_input(seq: u64, bytes: &[u8]) -> WsOutgoing {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    WsOutgoing::Text(serde_json::json!({ "type": "input", "b64": b64, "seq": seq }).to_string())
+}
+
+#[test]
+fn queued_and_unacked_input_is_dropped_after_a_suspend() {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(vec![bin(hello_with_ack()), bin(snap(1))]),
+        Ok(vec![bin(hello_with_ack()), bin(snap(2))]),
+    ]);
+    block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::PaneSnapshot { seq: 1, .. }
+        ));
+        s.sender().send_input(b"make deploy\r".to_vec()).unwrap();
+        assert!(matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ));
+        s.sender().send_input(b"y".to_vec()).unwrap();
+        crate::platform::test_clock::suspend(Duration::from_secs(3_600));
+
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
+        assert_eq!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Notice {
+                code: Some("input_dropped".into()),
+                message: "dropped 2 stale queued input message(s)".into(),
+            })
+        );
+    });
+    assert_eq!(
+        log.lock().unwrap().sent,
+        vec![acked_input(1, b"make deploy\r")]
+    );
+}
+
+#[test]
+fn queued_input_without_a_suspend_is_replayed_after_reconnect() {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(vec![bin(hello_with_ack()), bin(snap(1))]),
+        Ok(vec![bin(hello_with_ack()), bin(snap(2))]),
+    ]);
+    block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        s.next().await.unwrap();
+        s.next().await.unwrap();
+        s.sender().send_input(b"make deploy\r".to_vec()).unwrap();
+        assert!(matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ));
+        s.sender().send_input(b"y".to_vec()).unwrap();
+
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::PaneSnapshot { seq: 2, .. }
+        ));
+        assert!(matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ));
+    });
+    assert_eq!(
+        log.lock().unwrap().sent,
+        vec![
+            // Unacknowledged, so it is replayed under its original number.
+            acked_input(1, b"make deploy\r"),
+            acked_input(1, b"make deploy\r"),
+            acked_input(2, b"y"),
+        ]
+    );
+}
+
 #[test]
 fn reconnects_stop_when_the_policy_is_exhausted() {
     let (t, _) = Scripted::new(vec![Ok(vec![bin(hello()), bin(snap(1)), closed()])]);
@@ -781,17 +889,208 @@ fn input_and_resize_ride_the_attach_and_resize_sticks_across_reconnect() {
             s.next().await,
             Ok(Some(StreamItem::Reconnecting { .. }))
         ));
-        s.next().await.unwrap();
+        s.next().await.unwrap(); // hello
+        s.next().await.unwrap(); // snapshot, after the resend
     });
     let log = log.lock().unwrap();
+    // The first socket died with nothing proving the resize arrived, so the
+    // reconnect sends it again.
     assert_eq!(
         log.sent,
         vec![
             WsOutgoing::Binary(b"ls\r".to_vec()),
-            WsOutgoing::Text(r#"{"type":"resize","rows":50,"cols":132}"#.into()),
+            resize_msg(50, 132),
+            resize_msg(50, 132),
         ]
     );
     assert!(log.paths[1].contains("&rows=50&cols=132&"));
+}
+
+fn resize_msg(rows: u16, cols: u16) -> WsOutgoing {
+    WsOutgoing::Text(format!(
+        r#"{{"type":"resize","rows":{rows},"cols":{cols}}}"#
+    ))
+}
+
+/// Attach at 24x80, lose the connection after `first`, run `offline` between
+/// `Reconnecting` and the next `Hello`, then read on until the second loss.
+/// Returns what was sent after the first loss, and the reconnect's path.
+fn sent_after_reconnect(
+    first: Vec<WsIncoming>,
+    online: impl FnOnce(&StreamSender),
+    offline: impl FnOnce(&StreamSender),
+) -> (Vec<WsOutgoing>, String) {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(first),
+        Ok(vec![bin(hello_with_ack()), bin(snap(9))]),
+    ]);
+    let before = block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        let tx = s.sender();
+        online(&tx);
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+        let before = log.lock().unwrap().sent.len();
+        offline(&tx);
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+        before
+    });
+    let log = log.lock().unwrap();
+    (log.sent[before..].to_vec(), log.paths[1].clone())
+}
+
+#[test]
+fn a_resize_while_disconnected_is_sent_once_after_the_greeting() {
+    let (sent, path) = sent_after_reconnect(
+        vec![bin(hello_with_ack()), bin(snap(1))],
+        |_| {},
+        |tx| {
+            tx.send_input(b"y".to_vec()).unwrap();
+            tx.resize(40, 100).unwrap();
+            tx.resize(50, 132).unwrap();
+        },
+    );
+    // Only the latest size, and ahead of the replayed input.
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], resize_msg(50, 132));
+    assert!(matches!(&sent[1], WsOutgoing::Text(t) if t.contains(r#""type":"input""#)));
+    assert!(
+        path.contains("&resize=keep"),
+        "the attach still keeps the size"
+    );
+}
+
+#[test]
+fn a_reconnect_without_a_size_change_sends_no_resize() {
+    let first = || vec![bin(hello_with_ack()), bin(snap(1))];
+    let (sent, _) = sent_after_reconnect(first(), |_| {}, |_| {});
+    assert_eq!(sent, vec![]);
+    // Resized and back while disconnected: the daemon still has this size.
+    let (sent, _) = sent_after_reconnect(
+        first(),
+        |_| {},
+        |tx| {
+            tx.resize(50, 132).unwrap();
+            tx.resize(24, 80).unwrap();
+        },
+    );
+    assert_eq!(sent, vec![]);
+}
+
+#[test]
+fn a_resize_the_daemon_is_known_to_have_is_not_sent_again() {
+    // The acknowledgement of input written after the resize proves it.
+    let (sent, _) = sent_after_reconnect(
+        vec![
+            bin(hello_with_ack()),
+            bin(snap(1)),
+            bin(EventFrame::InputAck { seq: 1 }),
+        ],
+        |tx| {
+            tx.resize(50, 132).unwrap();
+            tx.send_input(b"y".to_vec()).unwrap();
+        },
+        |_| {},
+    );
+    assert_eq!(sent, vec![]);
+    // The acknowledgement of earlier input does not.
+    let (sent, _) = sent_after_reconnect(
+        vec![
+            bin(hello_with_ack()),
+            bin(snap(1)),
+            bin(EventFrame::InputAck { seq: 1 }),
+        ],
+        |tx| {
+            tx.send_input(b"y".to_vec()).unwrap();
+            tx.resize(50, 132).unwrap();
+        },
+        |_| {},
+    );
+    assert_eq!(sent, vec![resize_msg(50, 132)]);
+}
+
+#[test]
+fn a_snapshot_already_in_flight_does_not_prove_a_resize() {
+    // The daemon took the 24x80 snapshot before it read either resize, and may
+    // have read only the first one before the connection died.
+    let (sent, _) = sent_after_reconnect(
+        vec![bin(hello_with_ack()), bin(snap(1))],
+        |tx| {
+            tx.resize(50, 132).unwrap();
+            tx.resize(24, 80).unwrap();
+        },
+        |_| {},
+    );
+    assert_eq!(sent, vec![resize_msg(24, 80)]);
+}
+
+#[test]
+fn repeating_a_known_size_keeps_it_known() {
+    // No proof of the repeat arrives, and none is needed: a resend could undo
+    // another client's newer size.
+    let (sent, _) = sent_after_reconnect(
+        vec![bin(hello_with_ack()), bin(snap(1))],
+        |tx| tx.resize(24, 80).unwrap(),
+        |_| {},
+    );
+    assert_eq!(sent, vec![]);
+}
+
+#[test]
+fn a_resize_racing_the_reconnect_is_sent_once() {
+    let _clock = crate::platform::test_clock::freeze();
+    let (t, log) = Scripted::new(vec![
+        Ok(vec![bin(hello_with_ack()), bin(snap(1))]),
+        Ok(vec![bin(hello_with_ack()), bin(snap(9))]),
+    ]);
+    block_on(async {
+        let mut s = client(t, fast())
+            .attach("s1", AttachKind::Interactive, 24, 80)
+            .await
+            .unwrap();
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+        let tx = s.sender();
+        tx.resize(40, 100).unwrap();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        crate::stream::MID_RESTAGE.set(Some(Box::new(move || {
+            let sender = std::thread::spawn(move || tx.resize(50, 132));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !sender.is_finished(),
+                "a resize must not land between the discard and the resend"
+            );
+            handle_tx.send(sender).unwrap();
+        })));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
+        handle_rx.recv().unwrap().join().unwrap().unwrap();
+        while !matches!(
+            s.next().await.unwrap(),
+            Some(StreamItem::Reconnecting { .. })
+        ) {}
+    });
+    assert_eq!(
+        log.lock().unwrap().sent,
+        vec![resize_msg(40, 100), resize_msg(50, 132)]
+    );
 }
 
 #[test]
@@ -1707,11 +2006,8 @@ fn an_unacknowledged_open_is_refused_and_its_session_killed() {
     let client = crate::Client::new(t);
     let refused = block_on(client.open_session(&guarded_spec())).unwrap_err();
     assert!(matches!(refused, ClientError::DaemonSkew(_)), "{refused}");
-    let generic = block_on(client.call_cap(
-        "sessions.open",
-        &guarded_spec(),
-        CallOptions::default(),
-    ));
+    let generic =
+        block_on(client.call_cap("sessions.open", &guarded_spec(), CallOptions::default()));
     assert!(matches!(generic, Err(ClientError::DaemonSkew(_))));
     let log = log.lock().unwrap();
     for kill in [&log.requests[1], &log.requests[3]] {
@@ -1721,7 +2017,6 @@ fn an_unacknowledged_open_is_refused_and_its_session_killed() {
         );
     }
 }
-
 
 fn hello_with_paste_limit(paste_bytes: Option<u64>) -> EventFrame {
     let EventFrame::Hello(mut greeting) = hello() else {
@@ -1760,7 +2055,10 @@ fn a_paste_over_the_advertised_limit_is_refused_locally() {
         assert_eq!(s.sender().send_paste("x".repeat(100_000)), Ok(()));
 
         let s = attach_with_paste_limits(&[Some(0)]).await;
-        assert!(matches!(s.sender().send_paste("x"), Err(ClientError::Oversized(_))));
+        assert!(matches!(
+            s.sender().send_paste("x"),
+            Err(ClientError::Oversized(_))
+        ));
     });
 }
 
@@ -1783,6 +2081,9 @@ fn a_reconnect_adopts_the_new_daemons_paste_limit() {
                 greetings += 1;
             }
         }
-        assert!(matches!(sender.send_paste("hello"), Err(ClientError::Oversized(_))));
+        assert!(matches!(
+            sender.send_paste("hello"),
+            Err(ClientError::Oversized(_))
+        ));
     });
 }

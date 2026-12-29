@@ -1,0 +1,12 @@
+{
+  "change": "the-305b-bind-mount-inode",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-305",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Sandbox mount policy is bound to the inode the backend mounts."
+}

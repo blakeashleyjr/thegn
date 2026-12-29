@@ -177,7 +177,7 @@ fn collect_streams(
 ) -> Result<StreamResult, (TailResult, TailResult, StreamStop)> {
     let mut stop_cause = StreamStop::Deadline;
     let mut receive = |rx: &mpsc::Receiver<io::Result<TailResult>>,
-                   ready: &mut Option<io::Result<TailResult>>| {
+                       ready: &mut Option<io::Result<TailResult>>| {
         if ready.is_some() {
             return ready.take();
         }
@@ -481,9 +481,15 @@ where
                 "gate descendant retained an output pipe after the deadline; the gate workspace lease is quarantined"
             };
             return if matches!(stop_reason, StreamStop::Cancelled) {
-                CaptureResult::CancelledPoisoned { reason: reason.into(), log }
+                CaptureResult::CancelledPoisoned {
+                    reason: reason.into(),
+                    log,
+                }
             } else {
-                CaptureResult::Poisoned { reason: reason.into(), log }
+                CaptureResult::Poisoned {
+                    reason: reason.into(),
+                    log,
+                }
             };
         }
     };
@@ -870,10 +876,8 @@ mod tests {
 
     #[test]
     fn cancel_probe_stops_an_unbounded_gate_and_reaps_it() {
-        let marker = std::env::temp_dir().join(format!(
-            "thegn-gate-cancel-live-{}",
-            std::process::id()
-        ));
+        let marker =
+            std::env::temp_dir().join(format!("thegn-gate-cancel-live-{}", std::process::id()));
         if marker.exists() {
             std::fs::remove_file(&marker).expect("remove stale cancellation marker");
         }
@@ -926,7 +930,10 @@ mod tests {
 
     fn cancel_on_marker(
         marker: std::path::PathBuf,
-    ) -> (crate::fold_cancel::CancelScope, std::thread::JoinHandle<bool>) {
+    ) -> (
+        crate::fold_cancel::CancelScope,
+        std::thread::JoinHandle<bool>,
+    ) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&cancelled);
         let signal_thread = std::thread::spawn(move || {
@@ -949,10 +956,8 @@ mod tests {
 
     #[test]
     fn cancel_stops_an_unbounded_gate_whose_descendant_retains_a_pipe() {
-        let marker = std::env::temp_dir().join(format!(
-            "thegn-gate-cancel-pipe-{}",
-            std::process::id()
-        ));
+        let marker =
+            std::env::temp_dir().join(format!("thegn-gate-cancel-pipe-{}", std::process::id()));
         if marker.exists() {
             std::fs::remove_file(&marker).expect("remove stale cancellation marker");
         }
@@ -983,10 +988,8 @@ mod tests {
 
     #[test]
     fn cancel_stops_an_unbounded_gate_whose_group_outlives_its_leader() {
-        let marker = std::env::temp_dir().join(format!(
-            "thegn-gate-cancel-group-{}",
-            std::process::id()
-        ));
+        let marker =
+            std::env::temp_dir().join(format!("thegn-gate-cancel-group-{}", std::process::id()));
         if marker.exists() {
             std::fs::remove_file(&marker).expect("remove stale cancellation marker");
         }

@@ -474,12 +474,14 @@ impl FoldGit for PlumbingAdapter {
                         });
                     }
                     let base = CliGit.merge_base(&self.loc, ours, theirs)?;
-                    Ok(match self.resolve_conflict(base.as_deref(), ours, theirs, tree, paths) {
-                        MergeOutcome::Clean { tree } => MergeOutcome::Clean {
-                            tree: self.strip(tree)?,
+                    Ok(
+                        match self.resolve_conflict(base.as_deref(), ours, theirs, tree, paths) {
+                            MergeOutcome::Clean { tree } => MergeOutcome::Clean {
+                                tree: self.strip(tree)?,
+                            },
+                            other => other,
                         },
-                        other => other,
-                    })
+                    )
                 }
             }
         })
@@ -5064,6 +5066,26 @@ mod tests {
     }
 
     #[test]
+    fn union_attribute_folds_two_ratchet_additions_at_the_same_spot() {
+        let repo = Repo::new("union-ratchet");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.commit(".gitattributes", "*-ratchet.txt merge=union\n", "attrs");
+        repo.commit("demo-ratchet.txt", "a.rs\nm.rs\nz.rs\n", "seed");
+        repo.feature("one", "demo-ratchet.txt", "a.rs\nb.rs\nm.rs\nz.rs\n");
+        repo.feature("two", "demo-ratchet.txt", "a.rs\nc.rs\nm.rs\nz.rs\n");
+
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced, "{report:?}");
+        assert_eq!(report.landed.len(), 2, "{report:?}");
+        assert!(report.deferred.is_empty(), "{report:?}");
+        let contents = repo.out(&["show", "main:demo-ratchet.txt"]);
+        assert!(contents.lines().any(|line| line == "b.rs"), "{contents:?}");
+        assert!(contents.lines().any(|line| line == "c.rs"), "{contents:?}");
+    }
+
+    #[test]
     fn metadata_only_custom_driver_with_builtin_default_defers_branch() {
         let repo = Repo::new("metadata-only-driver-default");
         if !repo.history_supported_or_refused() {
@@ -5112,6 +5134,27 @@ mod tests {
             all,
             BTreeMap::from([("d.txt".to_string(), "custom".to_string())])
         );
+    }
+
+    #[test]
+    fn conflict_driver_probe_never_refuses_builtin_union() {
+        let repo = Repo::new("builtin-union-driver-probe");
+        git(&repo.dir, &["config", "merge.custom.driver", "false"]);
+        git(&repo.dir, &["config", "merge.default", "custom"]);
+        repo.commit(
+            ".gitattributes",
+            "r.txt merge=union\nd.txt merge=custom\n",
+            "attrs",
+        );
+        let refused = configured_merge_drivers(&repo.dir).unwrap();
+        let paths: Vec<String> = ["r.txt", "d.txt", "u.txt"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let all = configured_conflict_drivers(&repo.dir, &paths, &refused).unwrap();
+        assert!(!all.contains_key("r.txt"), "{all:?}");
+        assert!(all.contains_key("d.txt"), "{all:?}");
+        assert!(all.contains_key("u.txt"), "{all:?}");
     }
 
     /// A long multi-line preparation error is truncated for its headline;
@@ -5651,7 +5694,14 @@ mod tests {
         git(&repo.dir, &["rm", "-q", ".lane/report.md"]);
         git(
             &repo.dir,
-            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete scratch"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "delete scratch",
+            ],
         );
 
         let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
@@ -5680,7 +5730,12 @@ mod tests {
         let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(!report.advanced);
         assert_eq!(report.deferred.len(), 1);
-        assert!(report.deferred[0].paths.iter().any(|path| path == "base.txt"));
+        assert!(
+            report.deferred[0]
+                .paths
+                .iter()
+                .any(|path| path == "base.txt")
+        );
     }
 
     #[test]
@@ -5697,10 +5752,12 @@ mod tests {
         config.strip_paths.clear();
         let report = run_fold(&config, &added.dir, added.branch_set()).unwrap();
         assert!(report.advanced);
-        assert!(added
-            .out(&["ls-tree", "-r", "--name-only", "main"])
-            .lines()
-            .any(|path| path == ".lane/report.md"));
+        assert!(
+            added
+                .out(&["ls-tree", "-r", "--name-only", "main"])
+                .lines()
+                .any(|path| path == ".lane/report.md")
+        );
     }
 
     #[test]
@@ -5717,7 +5774,14 @@ mod tests {
         git(&modified.dir, &["rm", "-q", ".lane/report.md"]);
         git(
             &modified.dir,
-            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "delete scratch"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "delete scratch",
+            ],
         );
         let mut config = cfg("true");
         config.strip_paths.clear();

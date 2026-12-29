@@ -356,11 +356,7 @@ pub(crate) fn provision_worktree_on_host(
         home_ref,
         &marker_generation,
         |home, generation| {
-            runner.exec_in_container(
-                &container,
-                &marker_probe_script(home, generation),
-                secs(30),
-            )
+            runner.exec_in_container(&container, &marker_probe_script(home, generation), secs(30))
         },
         || host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles),
     ) {

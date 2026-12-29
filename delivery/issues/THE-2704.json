@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2704",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "dynamic-key-discovery"
+  ]
+}

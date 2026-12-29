@@ -183,31 +183,33 @@ fn route_and_render(
                 },
                 |reason| {
                     // Fallback: extracted text, or a truthful note on why there is none.
-                    Ok(match crate::rasterize::pdf_text_with_status_for_preview(
-                        abs,
-                        cancel,
-                        &mut preview_probe.borrow_mut(),
-                    ) {
-                        Ok(rendered) => {
-                            let mut lines = bounded_lines(&rendered.text);
-                            if let Some(reason) = reason {
-                                lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
-                                lines.push(bounded_line(&format!(
-                                    "(PDF graphics renderer unavailable: {})",
-                                    thegn_core::msg::terminal_safe(reason)
-                                )));
+                    Ok(
+                        match crate::rasterize::pdf_text_with_status_for_preview(
+                            abs,
+                            cancel,
+                            &mut preview_probe.borrow_mut(),
+                        ) {
+                            Ok(rendered) => {
+                                let mut lines = bounded_lines(&rendered.text);
+                                if let Some(reason) = reason {
+                                    lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
+                                    lines.push(bounded_line(&format!(
+                                        "(PDF graphics renderer unavailable: {})",
+                                        thegn_core::msg::terminal_safe(reason)
+                                    )));
+                                }
+                                if rendered.uncontained {
+                                    lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
+                                    lines.push(UNCONTAINED_MARKER.to_string());
+                                }
+                                lines
                             }
-                            if rendered.uncontained {
-                                lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
-                                lines.push(UNCONTAINED_MARKER.to_string());
-                            }
-                            lines
-                        }
-                        Err(why) => vec![bounded_line(&format!(
-                            "(PDF — {why}; graphics renderer: {})",
-                            thegn_core::msg::terminal_safe(reason.unwrap_or("not attempted"))
-                        ))],
-                    })
+                            Err(why) => vec![bounded_line(&format!(
+                                "(PDF — {why}; graphics renderer: {})",
+                                thegn_core::msg::terminal_safe(reason.unwrap_or("not attempted"))
+                            ))],
+                        },
+                    )
                 },
             )
         }

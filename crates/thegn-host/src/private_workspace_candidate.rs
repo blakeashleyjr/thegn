@@ -359,7 +359,11 @@ mod tests {
         limits: Limits,
     ) -> Result<ValidationSummary, String> {
         validate_candidate(
-            [(meta, TrustedEncodedByteCount(bytes.len() as u64), Cursor::new(bytes.to_vec()))],
+            [(
+                meta,
+                TrustedEncodedByteCount(bytes.len() as u64),
+                Cursor::new(bytes.to_vec()),
+            )],
             limits,
         )
     }
@@ -472,12 +476,12 @@ mod tests {
             cursor: Cursor::new(b"data-extra".to_vec()),
             consumed: Rc::clone(&consumed),
         };
-        let error = validate_candidate(
-            [(entry, TrustedEncodedByteCount(10), reader)],
-            limits(),
-        )
-        .unwrap_err();
-        assert_eq!(error, "candidate file exceeds declared or per-file byte limit");
+        let error = validate_candidate([(entry, TrustedEncodedByteCount(10), reader)], limits())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "candidate file exceeds declared or per-file byte limit"
+        );
         assert!(consumed.get() <= 5, "consumed {} bytes", consumed.get());
     }
 

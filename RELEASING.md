@@ -62,10 +62,11 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    for the exact `main` commit you intend to tag, with the opt-in jobs enabled.
    The Linux job builds the GNU release candidate with the 2.28 glibc floor,
    then runs `just release-gate` against it. That gate runs release-feature
-   clippy, every shell leg of `just test`, `just smoke`, and the first-run smoke
-   plus its harness test in the release Ubuntu image. The macOS job builds the
-   Darwin release candidate and runs the first-run smoke and harness test under
-   the isolated `nobody` account.
+   clippy, a macOS and Windows typecheck of `thegn-host` (each job covers the
+   target the other cannot), every shell leg of `just test`, `just smoke`, and
+   the first-run smoke plus its harness test in the release Ubuntu image. The
+   macOS job builds the Darwin release candidate and runs the first-run smoke
+   and harness test under the isolated `nobody` account.
 
    ```sh
    gh workflow run ci.yml --ref main -f extras=true

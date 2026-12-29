@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2065",
+  "project": "Sandbox & Remote 06: Windows",
+  "changes": [
+    "fix-windows-backend-gates"
+  ]
+}

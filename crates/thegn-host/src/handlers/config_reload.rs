@@ -608,12 +608,10 @@ mod tests {
 
     #[test]
     fn active_profile_keybind_reload_refreshes_help_and_palette_topics() {
-        let old = cfg(
-            "profile = \"dev\"\n[profiles.dev.keybinds]\nnew-worktree = \"Ctrl Alt F9\"\n",
-        );
-        let new = cfg(
-            "profile = \"dev\"\n[profiles.dev.keybinds]\nnew-worktree = \"Ctrl Alt F10\"\n",
-        );
+        let old =
+            cfg("profile = \"dev\"\n[profiles.dev.keybinds]\nnew-worktree = \"Ctrl Alt F9\"\n");
+        let new =
+            cfg("profile = \"dev\"\n[profiles.dev.keybinds]\nnew-worktree = \"Ctrl Alt F10\"\n");
         let plan = plan(&old, &new);
         assert!(
             plan.runs(ReloadHook::Keymap),
@@ -790,9 +788,7 @@ mod tests {
         assert!(!notifications_runs(&keys(&["theme.accent"])));
         // Help embeds the effective keymap, including the active profile layer.
         assert!(help_runs(&keys(&["profile"])));
-        assert!(help_runs(&keys(&[
-            "profiles.dev.keybinds.new-worktree"
-        ])));
+        assert!(help_runs(&keys(&["profiles.dev.keybinds.new-worktree"])));
         assert!(!help_runs(&keys(&[
             "profiles.dev.notifications.active_mode"
         ])));

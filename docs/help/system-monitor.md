@@ -343,7 +343,10 @@ and new/exited values unknown until their baselines are available.
   list; select it again”. A signal that fails — no such process, permission
   denied — is shown in the footer, never silently swallowed. When process
   identity cannot be pinned, the signal is refused and the reason is shown in
-  the footer. This is a local, terminal-only action: it is not exposed to the
+  the footer. `x` and `X` refuse thegn's own UI process, its pane daemon and
+  the processes it runs under, reporting “the tree contains thegn itself; not
+  signalled” without sending anything.
+  This is a local, terminal-only action: it is not exposed to the
   CLI, the control API, or any remote surface.
 - `X` opens the platform signal menu: `t` TERM, `i` INT, `h` HUP, `k` KILL,
   `s` STOP and `c` CONT on Linux and macOS; Windows offers `t` TERM. All

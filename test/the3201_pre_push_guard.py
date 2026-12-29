@@ -345,7 +345,9 @@ class ShellHookTest(unittest.TestCase):
         flake = (ROOT / "flake.nix").read_text()
         precommit = flake.split("      preCommit = git-hooks.lib.", 1)[1].split("      # The one hook-adjacent", 1)[0]
         self.assertIn("install.enable = false;", precommit)
-        shell_hook = flake.split("        shellHook = devShellHook", 1)[1].split("\n", 1)[0]
+        # Other shells also start their hook with devShellHook; check the default one.
+        default_shell = flake.split("      devShells.default = pkgs.mkShell {\n", 1)[1].split("\n      };", 1)[0]
+        shell_hook = default_shell.split("        shellHook = devShellHook", 1)[1].split("\n", 1)[0]
         dev_shell_body = flake.split("      devShellHook = ''\n", 1)[1].split("\n      '';", 1)[0]
         self.assertIn("preCommit.shellHook", shell_hook)
         self.assertNotIn(".git/hooks", shell_hook)

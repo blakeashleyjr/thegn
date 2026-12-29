@@ -96,8 +96,8 @@ pub(crate) use skew::{
     RESTART_FEATURES, Skew, VIEW_FEATURE_SERVER_VERSION, remote_feature_refusal, skew_policy,
 };
 pub(crate) use startup::{
-    install_connect_selection, installed_connect_selection, open_for_cli, open_for_tui,
-    open_for_tui_with_inputs, resolve_ambient_connect,
+    install_connect_selection, installed_connect_selection, open_for_cli, open_for_cli_local,
+    open_for_tui, open_for_tui_with_inputs, resolve_ambient_connect,
 };
 pub(crate) use stream::{
     ControlStream, Next, Refused, Role, StreamCommand, StreamControl, StreamEnded,

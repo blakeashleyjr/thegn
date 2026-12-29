@@ -15,7 +15,9 @@ to restore the terminal. After restoring, the hook SHALL print a concise,
 sanitized crash notice naming the crash-report path to the original
 (pre-redirect) stderr, falling back to stderr when no host notice writer is
 registered. Worker-thread panics skip terminal restore and interactive terminal
-output but still report.
+output but still report. Panics contained by an explicit UI-thread recovery
+boundary (`log_trace::contain_panic`) also skip restore and the notice, but
+are still reported and tagged as contained.
 
 #### Scenario: Mid-frame panic leaves a usable terminal
 
@@ -32,6 +34,13 @@ output but still report.
 - **THEN** the restore sequence executes at most once and the second caller
   is a no-op
 
+#### Scenario: Contained UI-thread panic leaves the session intact
+
+- **WHEN** a UI-thread panic is caught by a recovery boundary that keeps running
+- **THEN** the terminal is not restored, no crash notice is printed, the report
+  is tagged `contained: true`, and a later uncontained panic still restores
+  the terminal
+
 #### Scenario: Worker-thread panic does not touch the screen
 
 - **WHEN** a background thread panics while the compositor is rendering
@@ -40,7 +49,8 @@ output but still report.
 
 ### Requirement: Every panic produces a crash report
 
-Every panic in any thegn process SHALL write a best-effort crash report file
+The first panic at each site (same location and payload) in any thegn process
+SHALL write a best-effort crash report file
 under a dedicated crash directory in the state dir, containing: thegn
 version, channel and build metadata, OS/platform, the process kind and run
 id, the panicking thread's name, the panic message and location, a
@@ -53,7 +63,11 @@ name (bounded retries). A report whose body write fails MUST be removed rather
 than left truncated. Acknowledgement markers MUST be created exclusively, never
 following or truncating an existing path. Report writing MUST NOT itself panic
 or deadlock, MUST work with `THEGN_LOG` unset, and retention MUST be bounded
-(oldest reports pruned). Before the hook reports or prints panic text, it MUST
+(oldest reports pruned; the process's protected first report is an exception,
+so retention 1 may leave that report plus the newest distinct report). A repeat of a site already reported by the process
+SHALL be counted in the existing report instead of writing another, unless that
+report no longer exists, and a process MUST NOT prune the first report it wrote.
+Before the hook reports or prints panic text, it MUST
 scrub secret values. It MUST restore terminal state only for its owning UI
 thread before reporting or printing. Panic output MUST NOT delegate to the
 previous hook or tracing subscriber, and a failure while restoring, reporting,
@@ -86,7 +100,8 @@ reports.
 
 #### Scenario: Two panics land in the same millisecond within the retention limit
 
-- **WHEN** two threads of one process panic within the same millisecond
+- **WHEN** two threads of one process panic with distinct deduplication keys
+  within the same millisecond
 - **THEN** both crash reports are persisted under distinct names when the
   retention limit permits retaining both
 
@@ -106,6 +121,17 @@ reports.
 - **WHEN** a daemon worker panics while the daemon is serving control requests
 - **THEN** the daemon continues to serve a subsequent control request
 
+#### Scenario: A daemon worker panics while holding the state database lock
+
+- **WHEN** a daemon worker panics while it holds the shared state database lock
+- **THEN** later daemon heartbeats still update the daemon's registry row
+
+#### Scenario: Repeated panic does not evict the root cause
+
+- **WHEN** the same panic site fires many times in one process
+- **THEN** one report exists for that site, with the repeats counted in it, and
+  the process's first report survives retention
+
 #### Scenario: Next launch surfaces the crash
 
 - **WHEN** the compositor starts and an unacknowledged crash report exists
@@ -115,7 +141,8 @@ reports.
 #### Scenario: Retention is bounded
 
 - **WHEN** more reports exist than the retention limit after a new crash
-- **THEN** the oldest reports are pruned and the newest retained
+- **THEN** the oldest reports other than the process's first are pruned and the
+  newest retained; retention 1 may therefore leave two reports
 
 ### Requirement: Crash capture is always on; full logging stays opt-in
 

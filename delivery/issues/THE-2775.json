@@ -1,0 +1,9 @@
+{
+  "issue": "THE-2775",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "attribute-main-loop-wakeups",
+    "poll-open-pr-feed-once-per-repo-ttl",
+    "share-issue-feed-across-repo-worktrees"
+  ]
+}

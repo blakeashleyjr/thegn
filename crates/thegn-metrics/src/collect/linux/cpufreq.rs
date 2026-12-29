@@ -414,7 +414,9 @@ impl Collector for CpuFreqCollector {
                     files.cur_avg = None;
                 }
             }
-            let mut cur = files.cur.read_with(&mut self.held, self.cap, slow, parse_khz);
+            let mut cur = files
+                .cur
+                .read_with(&mut self.held, self.cap, slow, parse_khz);
             if files.cur.open_failed
                 && let Some(scaling_cur) = files.cur_fallback.take()
             {
@@ -447,20 +449,28 @@ impl Collector for CpuFreqCollector {
             files.policy.cur_source = cur_source;
             if slow {
                 files.policy.scaling_min_khz =
-                    files.scaling_min.read_with(&mut self.held, self.cap, true, parse_khz);
+                    files
+                        .scaling_min
+                        .read_with(&mut self.held, self.cap, true, parse_khz);
                 files.policy.scaling_max_khz =
-                    files.scaling_max.read_with(&mut self.held, self.cap, true, parse_khz);
+                    files
+                        .scaling_max
+                        .read_with(&mut self.held, self.cap, true, parse_khz);
                 files.policy.governor =
-                    files.governor.read_with(&mut self.held, self.cap, true, parse_token);
+                    files
+                        .governor
+                        .read_with(&mut self.held, self.cap, true, parse_token);
                 files.policy.epp = files
                     .epp
                     .read_with(&mut self.held, self.cap, true, parse_token);
-                files.policy.boost = files
-                    .boost
-                    .read_with(&mut self.held, self.cap, true, parse_flag);
-                files.policy.prefcore_rank = files
-                    .rank
-                    .read_with(&mut self.held, self.cap, true, parse_u32);
+                files.policy.boost =
+                    files
+                        .boost
+                        .read_with(&mut self.held, self.cap, true, parse_flag);
+                files.policy.prefcore_rank =
+                    files
+                        .rank
+                        .read_with(&mut self.held, self.cap, true, parse_u32);
             }
         }
         if slow && let Some(power) = &mut self.power_files {
@@ -1197,7 +1207,10 @@ mod tests {
         let path = root.path().join("scaling_cur_freq");
         fs::write(&path, "1800000\n").unwrap();
         let mut unheld = super::Attr::open(path, &mut held, 1);
-        assert_eq!(unheld.read_with(&mut held, 1, false, parse_khz), Some(1_800_000));
+        assert_eq!(
+            unheld.read_with(&mut held, 1, false, parse_khz),
+            Some(1_800_000)
+        );
         assert_eq!(held, 1);
     }
 

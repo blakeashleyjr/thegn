@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2790",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "refuse-logged-out-headless-agent"
+  ]
+}

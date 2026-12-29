@@ -325,9 +325,7 @@ fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
         session
             .worktrees
             .iter()
-            .find(|group| {
-                group.kind == crate::session::GroupKind::Home && !group.path.is_empty()
-            })
+            .find(|group| group.kind == crate::session::GroupKind::Home && !group.path.is_empty())
             .map(|group| PathBuf::from(&group.path))
     })
 }
@@ -899,31 +897,38 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
 /// worktree-create preset and links the new worktree to the issue on
 /// completion (via `pending_issue_starts` → `on_worktree_created`).
 pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+    {
+        ctx.model.status = refusal;
+        return;
+    }
     let mine = ctx.panel_ui.open == crate::panel::Section::Mine;
+    let mine_row = mine
+        .then(|| mine_cursor_row(ctx.model, ctx.panel_ui.cursor))
+        .flatten();
     // `Session::repo_root` is hydrated from the workspace identity and is
     // safe to read on the event loop; resolving `main_worktree` here can fork git.
     let active_root = active_repo_root(ctx.session);
-    let fields: Option<(String, String, String, Option<String>)> =
-        if ctx.panel_ui.open == crate::panel::Section::Mine {
-            let rows = crate::panel::sections::my_work::ordered_rows(&ctx.model.panel);
-            rows.get(ctx.panel_ui.cursor).and_then(|r| {
-                r.issue_id
-                    .clone()
-                    .map(|id| (id, r.number.clone(), r.title.clone(), r.branch_hint.clone()))
-            })
-        } else {
-            cursor_issue(ctx).map(|i| {
-                (
-                    i.id.clone(),
-                    i.number.clone(),
-                    i.title.clone(),
-                    i.branch_hint.clone(),
-                )
-            })
-        };
+    let fields: Option<(String, String, String, Option<String>)> = if mine {
+        mine_row.as_ref().and_then(|r| {
+            r.issue_id
+                .clone()
+                .map(|id| (id, r.number.clone(), r.title.clone(), r.branch_hint.clone()))
+        })
+    } else {
+        cursor_issue(ctx).map(|i| {
+            (
+                i.id.clone(),
+                i.number.clone(),
+                i.title.clone(),
+                i.branch_hint.clone(),
+            )
+        })
+    };
     if mine
-        && crate::panel::sections::my_work::ordered_rows(&ctx.model.panel)
-            .get(ctx.panel_ui.cursor)
+        && mine_row
+            .as_ref()
             .is_some_and(|r| r.kind != thegn_core::work::WorkKind::Issue || r.issue_id.is_none())
     {
         ctx.model.status = "b branches from an issue row".into();
@@ -931,10 +936,8 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
     }
     if let Some((issue_id, number, title, hint)) = fields {
         let root_result = if mine {
-            let row = crate::panel::sections::my_work::ordered_rows(&ctx.model.panel)
-                .get(ctx.panel_ui.cursor)
-                .cloned();
-            row.as_ref()
+            mine_row
+                .as_ref()
                 .map(|r| branch_root(r, crate::panel::scope::mine_all(), active_root.as_deref()))
                 .unwrap_or_else(|| Err("b branches from an issue row".into()))
         } else {
@@ -1081,6 +1084,14 @@ pub(crate) fn linked_worktree_paths(
     out
 }
 
+/// The Mine row under the cursor, indexed in the lane-filtered display order.
+fn mine_cursor_row(model: &FrameModel, cursor: usize) -> Option<thegn_core::work::WorkRow> {
+    let lane = crate::panel::scope::pipeline_lane();
+    crate::panel::sections::my_work::visible_rows(model, lane.as_deref())
+        .into_iter()
+        .nth(cursor)
+}
+
 fn mine_issue_id_has_multiple_accounts(rows: &[thegn_core::work::WorkRow], issue_id: &str) -> bool {
     rows.iter()
         .filter(|row| row.issue_id.as_deref() == Some(issue_id))
@@ -1120,8 +1131,7 @@ struct StartSubject {
 fn start_subject(ctx: &TrackerCtx) -> Result<StartSubject, String> {
     const NOT_AN_ISSUE: &str = "s starts an issue row";
     if ctx.panel_ui.open == crate::panel::Section::Mine {
-        let rows = crate::panel::sections::my_work::ordered_rows(&ctx.model.panel);
-        let row = rows.get(ctx.panel_ui.cursor).ok_or(NOT_AN_ISSUE)?;
+        let row = mine_cursor_row(ctx.model, ctx.panel_ui.cursor).ok_or(NOT_AN_ISSUE)?;
         let Some(issue_id) = row
             .issue_id
             .clone()
@@ -1141,7 +1151,9 @@ fn start_subject(ctx: &TrackerCtx) -> Result<StartSubject, String> {
             .find(|i| i.id == issue_id && i.account == row.account)
             .and_then(|i| i.body.clone())
             .unwrap_or_default();
-        let ambiguous = mine_issue_id_has_multiple_accounts(&rows, &issue_id);
+        // Ambiguity is a property of the whole feed: a lane that hides the
+        // other account's row must not make this id look unique.
+        let ambiguous = mine_issue_id_has_multiple_accounts(&ctx.model.panel.my_work, &issue_id);
         let mut linked: Vec<String> = if ambiguous {
             Vec::new()
         } else {
@@ -1189,11 +1201,13 @@ fn start_subject(ctx: &TrackerCtx) -> Result<StartSubject, String> {
 fn start_root(ctx: &TrackerCtx) -> Result<PathBuf, String> {
     let active_root = active_repo_candidate(ctx.session);
     if ctx.panel_ui.open == crate::panel::Section::Mine {
-        let rows = crate::panel::sections::my_work::ordered_rows(&ctx.model.panel);
-        let row = rows
-            .get(ctx.panel_ui.cursor)
+        let row = mine_cursor_row(ctx.model, ctx.panel_ui.cursor)
             .ok_or_else(|| "s starts an issue row".to_string())?;
-        branch_root(row, crate::panel::scope::mine_all(), active_root.as_deref())
+        branch_root(
+            &row,
+            crate::panel::scope::mine_all(),
+            active_root.as_deref(),
+        )
     } else {
         active_root.ok_or_else(|| "start-from-issue: not inside a git repository".to_string())
     }
@@ -1256,6 +1270,12 @@ pub(crate) fn start_issue(ctx: &mut TrackerCtx) -> Option<crate::sidebar::RowTar
             agent,
             agent_missing,
         } => {
+            if let Some(refusal) =
+                crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+            {
+                ctx.model.status = refusal;
+                return None;
+            }
             let candidate = match start_root(ctx) {
                 Ok(candidate) => candidate,
                 Err(error) => {
@@ -1459,6 +1479,12 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
 /// `D` on Issues: dispatch a Claude Code agent to a new worktree for the
 /// selected issue. Reuses the wizard's `Done` path.
 fn dispatch_agent(ctx: &mut TrackerCtx) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+    {
+        ctx.model.status = refusal;
+        return;
+    }
     if let Some(issue) = cursor_issue(ctx) {
         // Fresh generation for this headless dispatch: it sends `Done`
         // directly (no worker channel / progress entry) and leaves concurrent
