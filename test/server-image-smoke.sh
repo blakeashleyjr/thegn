@@ -172,6 +172,132 @@ count="$(podman exec "$container" /bin/sh -c '
   echo "admin command started another thegn daemon" >&2; exit 1
 }
 
+# Run the runbook's own backup block against the live server while another
+# connection keeps committing. A pinned reader keeps every new row in the WAL,
+# so a copy of the main file alone misses them. Every commit adds one row to
+# both tables, so a copy that is not one snapshot has unequal counts.
+backup_block="$(awk '
+  /<!-- server-backup:begin/ { inside = 1; next }
+  /<!-- server-backup:end/ { exit }
+  inside && /^```/ { fenced = !fenced; next }
+  inside && fenced { print }
+' docs/nix-packages.md)"
+[ -n "$backup_block" ] || {
+  echo "docs/nix-packages.md has no server-backup block" >&2
+  exit 1
+}
+server_sql() {
+  podman exec --user 1000:1000 "$container" sqlite3 -cmd '.timeout 5000' "$@"
+}
+live_db=/data/thegn/thegn.db
+podman exec --user 1000:1000 "$container" /bin/sh -c '
+  set -eu
+  mkdir -p /data/.config/thegn
+  printf "[daemon]\nidle_exit_secs = 0\n" >/data/.config/thegn/config.toml
+'
+server_sql "$live_db" 'CREATE TABLE smoke_backup_a(i INTEGER PRIMARY KEY);
+  CREATE TABLE smoke_backup_b(i INTEGER PRIMARY KEY);'
+podman exec --user 1000:1000 "$container" /bin/sh -c '
+  {
+    echo "BEGIN; SELECT count(*) FROM smoke_backup_a;"
+    echo ".shell touch /tmp/smoke-backup-pinned"
+    n=0
+    while [ ! -e /tmp/smoke-backup-stop ] && [ "$n" -lt 1200 ]; do
+      n=$((n + 1))
+      sleep 0.1
+    done
+  } | sqlite3 -bail /data/thegn/thegn.db >/dev/null
+' &
+reader=$!
+pinned=false
+for _ in $(seq 1 50); do
+  if podman exec "$container" /bin/sh -c '[ -e /tmp/smoke-backup-pinned ]'; then
+    pinned=true
+    break
+  fi
+  sleep 0.1
+done
+[ "$pinned" = true ] || {
+  echo "backup smoke reader did not start" >&2
+  exit 1
+}
+# The loop count bounds the writer if the smoke fails before stopping it.
+podman exec --user 1000:1000 "$container" /bin/sh -c '
+  n=0
+  while [ ! -e /tmp/smoke-backup-stop ] && [ "$n" -lt 3000000 ]; do
+    n=$((n + 1))
+    echo "BEGIN IMMEDIATE; INSERT INTO smoke_backup_a DEFAULT VALUES;
+      INSERT INTO smoke_backup_b DEFAULT VALUES; COMMIT;"
+  done | sqlite3 -bail -cmd ".timeout 5000" /data/thegn/thegn.db
+' &
+writer=$!
+before=0
+for _ in $(seq 1 50); do
+  before="$(server_sql "$live_db" 'SELECT count(*) FROM smoke_backup_a')"
+  [ "$before" -gt 0 ] && break
+  sleep 0.1
+done
+[ "$before" -gt 0 ] || {
+  echo "backup smoke writer committed nothing" >&2
+  exit 1
+}
+# Commit from inside the backup's read transaction, between its first read and
+# the copy, so a commit inside the backup window is certain and not a race.
+hooked_block="$(printf '%s\n' "$backup_block" |
+  sed 's|"\.backup |".shell /bin/sh /tmp/smoke-backup-hook" &|')"
+[ "$hooked_block" != "$backup_block" ] || {
+  echo "server-backup block has no .backup command to synchronize with" >&2
+  exit 1
+}
+podman exec --user 1000:1000 "$container" /bin/sh -c '
+  echo "sqlite3 -bail -cmd \".timeout 30000\" /data/thegn/thegn.db \
+    \"CREATE TABLE smoke_backup_window(i)\"" >/tmp/smoke-backup-hook
+'
+printf '%s\n' "$hooked_block" |
+  timeout 60 podman exec --interactive "$container" /bin/sh || {
+    echo "documented server backup failed during writes" >&2
+    exit 1
+  }
+podman exec "$container" /bin/sh -c ': >/tmp/smoke-backup-stop'
+wait "$writer" || {
+  echo "backup smoke writer failed" >&2
+  exit 1
+}
+wait "$reader" || {
+  echo "backup smoke reader failed" >&2
+  exit 1
+}
+backup_dir="$(podman exec "$container" /bin/sh -c '
+  set -- /data/backups/pre-upgrade-*
+  [ "$#" = 1 ] && [ -f "$1/thegn.db" ] && [ -f "$1/config.toml" ] &&
+    [ "$(stat -c %a:%u "$1/thegn.db")" = 600:1000 ] && echo "$1"
+')" || {
+  echo "documented server backup did not leave one private backup" >&2
+  exit 1
+}
+integrity="$(server_sql "$backup_dir/thegn.db" 'PRAGMA integrity_check')"
+[ "$integrity" = ok ] || {
+  echo "documented server backup is corrupt: $integrity" >&2
+  exit 1
+}
+copied_a="$(server_sql "$backup_dir/thegn.db" 'SELECT count(*) FROM smoke_backup_a')"
+copied_b="$(server_sql "$backup_dir/thegn.db" 'SELECT count(*) FROM smoke_backup_b')"
+if [ "$copied_a" != "$copied_b" ] || [ "$copied_a" -lt "$before" ]; then
+  echo "documented server backup is not one snapshot taken during writes:" \
+    "$copied_a/$copied_b rows, $before before the backup" >&2
+  exit 1
+fi
+window_sql="SELECT count(*) FROM sqlite_master WHERE name = 'smoke_backup_window'"
+committed="$(server_sql "$live_db" "$window_sql")"
+copied="$(server_sql "$backup_dir/thegn.db" "$window_sql")"
+if [ "$committed" != 1 ] || [ "$copied" != 0 ]; then
+  echo "no commit landed inside the backup window, or the backup saw it:" \
+    "live $committed, backup $copied" >&2
+  exit 1
+fi
+server_sql "$live_db" 'DROP TABLE smoke_backup_a; DROP TABLE smoke_backup_b;
+  DROP TABLE smoke_backup_window;'
+
 # stop waits for the supervisor to forward SIGTERM and reap the server cleanly.
 podman stop --time 10 "$container" >/dev/null
 status="$(podman wait "$container")"
