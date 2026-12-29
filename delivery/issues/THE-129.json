@@ -1,0 +1,6 @@
+{
+  "issue": "THE-129",
+  "project": "Workspace Product & Observability",
+  "changes": [],
+  "no_spec_rationale": "The Observe tab was removed; this change was withdrawn with it."
+}

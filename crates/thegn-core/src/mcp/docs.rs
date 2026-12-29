@@ -534,7 +534,11 @@ mod tests {
         let whole = call(&r, "get_config", json!({}));
         let table = call(&r, "get_config", json!({ "key": "issues.linear" }));
         let leaf = call(&r, "get_config", json!({ "key": "issues.linear.api_key" }));
-        let miss = call(&r, "get_config", json!({ "key": "issues.linear.api_key.x" }));
+        let miss = call(
+            &r,
+            "get_config",
+            json!({ "key": "issues.linear.api_key.x" }),
+        );
         let resource = r.handle(
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/read",
             "params": { "uri": "thegn://config/current" } }),

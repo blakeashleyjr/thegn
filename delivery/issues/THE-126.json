@@ -1,0 +1,7 @@
+{
+  "issue": "THE-126",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-generic-tracker-model"
+  ]
+}

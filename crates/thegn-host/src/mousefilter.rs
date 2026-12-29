@@ -101,9 +101,7 @@ impl MouseResidueFilter {
                     Verdict::Swallow
                 }
                 KeyCode::Char(';')
-                    if mods.is_empty()
-                        && separators < SGR_MAX_SEPARATORS
-                        && field_has_digit =>
+                    if mods.is_empty() && separators < SGR_MAX_SEPARATORS && field_has_digit =>
                 {
                     self.state = State::InMouse {
                         separators: separators + 1,
@@ -111,7 +109,9 @@ impl MouseResidueFilter {
                     };
                     Verdict::Swallow
                 }
-                KeyCode::Char('M' | 'm') if mods.is_empty() && separators == 2 && field_has_digit => {
+                KeyCode::Char('M' | 'm')
+                    if mods.is_empty() && separators == 2 && field_has_digit =>
+                {
                     self.state = State::Idle;
                     Verdict::Swallow
                 }
@@ -169,7 +169,8 @@ impl MouseResidueFilter {
                 if matches!(ready.as_ref(), Some(InputEvent::Key(KeyEvent {
                     key: KeyCode::Char('<'),
                     modifiers,
-                })) if modifiers.is_empty()) {
+                })) if modifiers.is_empty())
+                {
                     self.state = State::InMouse {
                         separators: 0,
                         field_has_digit: false,
@@ -534,7 +535,10 @@ mod tests {
         let start = std::time::Instant::now();
         let mut filter = MouseResidueFilter::default();
         let mut pending = VecDeque::new();
-        assert_eq!(filter.feed(&KeyCode::Char('['), Modifiers::ALT), Verdict::Swallow);
+        assert_eq!(
+            filter.feed(&KeyCode::Char('['), Modifiers::ALT),
+            Verdict::Swallow
+        );
         let (mut duration, mut deadline) = reschedule_deadline(&filter, None, None, start);
         assert_eq!(duration, Some(INTRODUCER_DEADLINE));
         assert_eq!(deadline, Some(start + INTRODUCER_DEADLINE));
@@ -546,7 +550,10 @@ mod tests {
             &mut filter,
             deadline,
             delayed,
-            Some(InputEvent::Key(key_event(&KeyCode::Char('<'), Modifiers::NONE))),
+            Some(InputEvent::Key(key_event(
+                &KeyCode::Char('<'),
+                Modifiers::NONE
+            ))),
             &mut pending,
         ));
         assert!(pending.is_empty());
@@ -557,12 +564,24 @@ mod tests {
         assert_eq!(deadline, Some(delayed + MOUSE_SAFETY_CAP));
 
         for c in "65;40;".chars() {
-            assert_eq!(filter.feed(&KeyCode::Char(c), Modifiers::NONE), Verdict::Swallow);
+            assert_eq!(
+                filter.feed(&KeyCode::Char(c), Modifiers::NONE),
+                Verdict::Swallow
+            );
         }
         let at_100ms = start + std::time::Duration::from_millis(100);
-        assert!(!expire_before_ready_event(&mut filter, deadline, at_100ms, None, &mut pending));
+        assert!(!expire_before_ready_event(
+            &mut filter,
+            deadline,
+            at_100ms,
+            None,
+            &mut pending
+        ));
         for c in "12M".chars() {
-            assert_eq!(filter.feed(&KeyCode::Char(c), Modifiers::NONE), Verdict::Swallow);
+            assert_eq!(
+                filter.feed(&KeyCode::Char(c), Modifiers::NONE),
+                Verdict::Swallow
+            );
         }
         assert_eq!(filter.pending_deadline_duration(), None);
     }
@@ -585,11 +604,23 @@ mod tests {
             &mut filter,
             deadline,
             deadline.unwrap(),
-            Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE))),
+            Some(InputEvent::Key(key_event(
+                &KeyCode::Char('x'),
+                Modifiers::NONE
+            ))),
             &mut pending,
         ));
-        assert_eq!(pending.pop_front(), Some(InputEvent::Key(key_event(&KeyCode::Char('x'), Modifiers::NONE))));
-        assert_eq!(filter.feed(&KeyCode::Char('x'), Modifiers::NONE), Verdict::Pass);
+        assert_eq!(
+            pending.pop_front(),
+            Some(InputEvent::Key(key_event(
+                &KeyCode::Char('x'),
+                Modifiers::NONE
+            )))
+        );
+        assert_eq!(
+            filter.feed(&KeyCode::Char('x'), Modifiers::NONE),
+            Verdict::Pass
+        );
         assert_eq!(filter.pending_deadline_duration(), None);
     }
 
@@ -598,21 +629,41 @@ mod tests {
         for malformed in ["[<;", "[<65;;"] {
             let mut filter = MouseResidueFilter::default();
             for c in malformed.chars() {
-                let mods = if c == '[' { Modifiers::ALT } else { Modifiers::NONE };
+                let mods = if c == '[' {
+                    Modifiers::ALT
+                } else {
+                    Modifiers::NONE
+                };
                 filter.feed(&KeyCode::Char(c), mods);
             }
-            assert_eq!(filter.feed(&KeyCode::Char('7'), Modifiers::NONE), Verdict::Pass);
-            assert_eq!(filter.feed(&KeyCode::Char('M'), Modifiers::NONE), Verdict::Pass);
+            assert_eq!(
+                filter.feed(&KeyCode::Char('7'), Modifiers::NONE),
+                Verdict::Pass
+            );
+            assert_eq!(
+                filter.feed(&KeyCode::Char('M'), Modifiers::NONE),
+                Verdict::Pass
+            );
         }
 
         let mut filter = MouseResidueFilter::default();
         for c in "[<65;40;".chars() {
-            let mods = if c == '[' { Modifiers::ALT } else { Modifiers::NONE };
+            let mods = if c == '[' {
+                Modifiers::ALT
+            } else {
+                Modifiers::NONE
+            };
             filter.feed(&KeyCode::Char(c), mods);
         }
         filter.break_on_non_key_event();
-        assert_eq!(filter.feed(&KeyCode::Char('1'), Modifiers::NONE), Verdict::Pass);
-        assert_eq!(filter.feed(&KeyCode::Char('M'), Modifiers::NONE), Verdict::Pass);
+        assert_eq!(
+            filter.feed(&KeyCode::Char('1'), Modifiers::NONE),
+            Verdict::Pass
+        );
+        assert_eq!(
+            filter.feed(&KeyCode::Char('M'), Modifiers::NONE),
+            Verdict::Pass
+        );
     }
 
     #[test]

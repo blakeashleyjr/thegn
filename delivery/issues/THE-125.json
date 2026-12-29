@@ -1,0 +1,7 @@
+{
+  "issue": "THE-125",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-issue-driven-worktrees"
+  ]
+}

@@ -139,13 +139,12 @@ impl Db {
         // use CiLogEntry::new: public text is redacted and hard-capped before it
         // reaches SQLite.
         let redacted = crate::ci_log::redact(&entry.text);
-        let changed = if redacted != entry.text
-            || entry.text.contains(crate::ci_log::REDACTION_MARKER)
-        {
-            Some(true)
-        } else {
-            entry.redaction_changed
-        };
+        let changed =
+            if redacted != entry.text || entry.text.contains(crate::ci_log::REDACTION_MARKER) {
+                Some(true)
+            } else {
+                entry.redaction_changed
+            };
         let (text, hard_truncated) =
             crate::ci_log::bounded_tail(&redacted, HARD_MAX_LOG_LINES, HARD_MAX_LOG_BYTES);
         self.conn().execute(

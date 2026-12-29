@@ -4698,7 +4698,7 @@ mod set_location_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ssh_down_tests {
     use super::down_ssh;
     use std::path::Path;
@@ -4774,6 +4774,7 @@ mod ssh_down_tests {
         (local, remote.to_path_buf())
     }
 
+    #[cfg(unix)]
     fn fake_ssh(root: &Path) -> String {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = root.join("bin");
@@ -5919,11 +5920,7 @@ mod env_rm_token_tests {
     }
 
     fn write_profile(name: &str, text: &str) {
-        let dir = Config::path()
-            .parent()
-            .unwrap()
-            .join("profiles")
-            .join(name);
+        let dir = Config::path().parent().unwrap().join("profiles").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), text).unwrap();
     }

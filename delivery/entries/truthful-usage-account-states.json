@@ -1,0 +1,12 @@
+{
+  "change": "truthful-usage-account-states",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2782",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Structured usage reasons, readable identity labels, and truthful network-consent state; remote Mac verification remains."
+}

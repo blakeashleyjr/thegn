@@ -268,7 +268,10 @@ async fn stdout_is_persisted_before_the_second_burst_is_released() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sink_write_failure_keeps_parsing_and_reports_error() {
-    let output = fs::File::options().write(true).open("/dev/full").expect("/dev/full");
+    let output = fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
     let mut sink = JsonlSink::new(output);
     sink.feed(format!("{{\"type\":\"turn.completed\",{USAGE}}}\n").as_bytes());
     let state = sink.finish();
@@ -334,7 +337,10 @@ fn resume_kills_hung_codex_after_deadline() {
     let path = fixture_path(fixture.path(), None);
     let executable = binary.clone();
     let pidfile = fixture.path().join("pid");
-    let script = format!("sleep 600 & printf '%s' $! > {}; wait", shell_literal(&pidfile.display().to_string()));
+    let script = format!(
+        "sleep 600 & printf '%s' $! > {}; wait",
+        shell_literal(&pidfile.display().to_string())
+    );
     write_fake_cli(
         &binary,
         &fixture.path().join("calls"),

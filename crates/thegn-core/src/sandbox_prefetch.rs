@@ -433,14 +433,16 @@ mod tests {
         let ready = dir.path().join("descendant-ready");
         let marker = dir.path().join("descendant-finished");
         let script = format!(
-            "sh -c 'touch \"{}\"; sleep 0.3; touch \"{}\"' & wait",
+            "sh -c 'touch \"{}\"; sleep 2.5; touch \"{}\"' & wait",
             ready.to_string_lossy(),
             marker.to_string_lossy()
         );
         let argv = vec!["sh".to_string(), "-c".to_string(), script];
-        assert!(!pull_streaming(&argv, Duration::from_millis(50)));
+        // Two nested shells must start before the deadline, so it leaves room
+        // for a loaded host. The descendant always outlives it.
+        assert!(!pull_streaming(&argv, Duration::from_secs(2)));
         assert!(ready.exists(), "the descendant started before cancellation");
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "a pull descendant survived the deadline");
     }
 

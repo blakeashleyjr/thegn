@@ -233,7 +233,12 @@ pub fn build_diff_from_repo(source: &Path, edits: usize) -> GitFixture {
         &home,
         &gitconfig,
     );
-    git(&repo, &["checkout", "-q", "--detach", "HEAD"], &home, &gitconfig);
+    git(
+        &repo,
+        &["checkout", "-q", "--detach", "HEAD"],
+        &home,
+        &gitconfig,
+    );
     let output = thegn_core::util::git_cmd(&repo)
         .args(["ls-files", "-z"])
         .env("HOME", &home)
@@ -254,7 +259,11 @@ pub fn build_diff_from_repo(source: &Path, edits: usize) -> GitFixture {
         .filter(|path| std::fs::read_to_string(repo.join(path)).is_ok())
         .take(edits)
         .collect::<Vec<_>>();
-    assert_eq!(candidates.len(), edits, "not enough tracked text files to edit");
+    assert_eq!(
+        candidates.len(),
+        edits,
+        "not enough tracked text files to edit"
+    );
     for path in candidates {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()

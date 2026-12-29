@@ -121,6 +121,7 @@ bound field size, undo history and recovery storage (8 records, 8 MiB).
 - **WHEN** a grid receives a paste containing CRLF or bare CR line endings
 - **THEN** the delivered paste event contains LF line endings and the 32 KiB
   event limit applies to the normalized payload
+
 #### Scenario: Plugin text carries bidi or invisible formatting controls
 
 - **WHEN** a plugin view or diagnostic rendered by the shared UI engine contains

@@ -16,13 +16,18 @@ for arg in "$@"; do
   case "$arg" in
   host=*) host=${arg#host=} ;;
   step=*) step=${arg#step=} ;;
-  *) step_args+=("$arg"); step_arg_count=$((step_arg_count + 1)) ;;
+  *)
+    step_args+=("$arg")
+    step_arg_count=$((step_arg_count + 1))
+    ;;
   esac
 done
 host=${host:-${THEGN_MOBILE_HOST:-}}
 [ -n "$host" ] && [ -n "$step" ] || usage
 case "$host" in
--*) echo "mobile-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2 ;;
+-*)
+  echo "mobile-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2
+  ;;
 esac
 
 case "$step" in

@@ -2221,7 +2221,9 @@ mod tests {
             report_park_outcome(
                 "/wt",
                 "tg-sbx-1",
-                &Err(anyhow::anyhow!("fly: GET authentication expired (HTTP 401)")),
+                &Err(anyhow::anyhow!(
+                    "fly: GET authentication expired (HTTP 401)"
+                )),
             )
         });
 

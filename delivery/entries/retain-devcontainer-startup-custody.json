@@ -1,0 +1,13 @@
+{
+  "change": "retain-devcontainer-startup-custody",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-639",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Reviewed bounded startup capture and retained child/session custody landed locally at491320b7; all23 exact positive selectors and three intended counterfactual failures verified, strict lint/source gates passed. Controller-lifetime and platform limits remain explicit in the audit.",
+  "archive_path": "openspec/changes/archive/2026-09-30-retain-devcontainer-startup-custody/"
+}

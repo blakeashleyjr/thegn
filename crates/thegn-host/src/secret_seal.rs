@@ -32,7 +32,7 @@ impl SealKeySource for EnvSealKeySource {
         let key = std::env::var_os(&self.0)
             .with_context(|| format!("seal key environment variable {} is unavailable", self.0))?;
         // SAFETY: install() runs in run_main before the first thread (the credential-audit writer
-        // is started after profile reroot; see install_credential_audit_sink in main.rs).
+        // is started after profile reroot; see cmd::creds::install_credential_audit_sink).
         unsafe { std::env::remove_var(&self.0) };
         let key = key.into_string().map_err(|_| {
             anyhow::anyhow!("seal key environment variable {} is not UTF-8", self.0)
@@ -112,6 +112,7 @@ impl SealKeySource for AwsSecretsManagerSealKeySource {
 /// either raw or as the base64 text `--output text` prints.
 pub(crate) struct AwsKmsSealKeySource(pub(crate) std::path::PathBuf);
 
+// mechanism: read bound on an untrusted blob
 const MAX_KMS_CIPHERTEXT_BYTES: u64 = 64 * 1024;
 
 impl AwsKmsSealKeySource {
@@ -183,8 +184,10 @@ fn parse_source(value: &str) -> std::result::Result<Box<dyn SealKeySource>, Stri
 /// The Keychain service every `keychain:ACCOUNT` seal key lives under.
 pub(crate) const KEYCHAIN_SEAL_SERVICE: &str = "thegn-seal";
 /// How long the startup read may wait on the Keychain before it is abandoned.
+// mechanism: hang guard on the Keychain tool at startup
 const KEYCHAIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Upper bound on the key bytes accepted from the Keychain tool.
+// mechanism: read bound on tool output
 const KEYCHAIN_MAX_KEY_BYTES: u64 = 64 * 1024;
 /// `security` exit status for errSecItemNotFound (-25300).
 const SECURITY_EXIT_ITEM_NOT_FOUND: i32 = 44;

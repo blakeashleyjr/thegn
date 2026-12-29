@@ -10,6 +10,7 @@
 use crate::db::Db;
 use crate::issue::{AgentDispatchStatus, DispatchRunRef};
 use crate::pipeline_reap::{EpochVerdict, classify_epoch};
+use crate::store::DaemonRow;
 use crate::util;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -79,11 +80,20 @@ impl Db {
             // while holding the write reservation; old crashed rows must not
             // keep protecting workers forever.
             let cutoff = util::now_ms().saturating_sub(60_000);
-            let mut stmt = tx.prepare(
-                "SELECT daemon_id FROM daemons WHERE heartbeat_at >= ?1",
-            )?;
-            let rows = stmt.query_map([cutoff], |row| row.get::<_, String>(0))?;
-            registered_epochs.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            let mut stmt =
+                tx.prepare("SELECT daemon_id, pid FROM daemons WHERE heartbeat_at >= ?1")?;
+            let rows = stmt.query_map([cutoff], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            let own_pid = std::process::id();
+            for row in rows {
+                let (daemon_id, pid) = row?;
+                // A fresh heartbeat under our own pid is a predecessor's
+                // leftover; the heartbeat alone vouches for any other pid.
+                if DaemonRow::other_process_alive(pid, own_pid, |_| true) {
+                    registered_epochs.insert(daemon_id);
+                }
+            }
         }
         for (run, status, epoch) in Self::unexited_epoch_runs(&tx)? {
             let verdict = classify_epoch(
@@ -265,7 +275,7 @@ mod tests {
 
     #[test]
     fn a_sibling_registered_on_another_connection_is_seen_during_reconcile() {
-        use crate::store::{ControlStore as _, DaemonRow};
+        use crate::store::ControlStore as _;
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("thegn.db");
@@ -275,7 +285,7 @@ mod tests {
         publisher
             .put_daemon(&DaemonRow {
                 daemon_id: "sibling".into(),
-                pid: i64::from(std::process::id()),
+                pid: i64::from(std::process::id()) + 1,
                 scope: "test".into(),
                 endpoint: "test".into(),
                 tcp_addr: None,

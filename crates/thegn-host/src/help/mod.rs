@@ -231,14 +231,9 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let loaded = Arc::new(probe);
 
-        let overlay = open_palette_topic(
-            &loaded,
-            &cfg,
-            "index",
-            crate::keymap::Mode::Normal,
-            &layers,
-        )
-        .expect("probe topic opens");
+        let overlay =
+            open_palette_topic(&loaded, &cfg, "index", crate::keymap::Mode::Normal, &layers)
+                .expect("probe topic opens");
         assert_eq!(overlay.page_id(), "index");
         assert!(
             Arc::ptr_eq(overlay.registry_for_test(), &loaded),

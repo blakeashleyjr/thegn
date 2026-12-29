@@ -1,0 +1,12 @@
+{
+  "change": "bind-diagnostic-evidence-to-worktree-runs",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-518",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Specify versioned canonical scope and bounded, exclusive hook-run evidence, split into independently mergeable implementation slices."
+}

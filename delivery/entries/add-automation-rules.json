@@ -1,0 +1,12 @@
+{
+  "change": "add-automation-rules",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-21",
+      "project": "Spec & Tracker Reconciliation"
+    }
+  ],
+  "summary": "Typed-event and catalog-action contract recorded, including shipped issue/inbox extensions and evaluation/runtime guarantees; session-state production, explicit run, per-rule CLI overrides, config-rule override scope, doctor diagnostics, end-to-end coverage, and docs reconciliation remain."
+}

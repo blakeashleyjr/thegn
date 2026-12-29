@@ -9,12 +9,14 @@ const MAX_CLAIMS: usize = 64;
 const SWEEP_EXPIRED_OUTBOX_SQL: &str = "INSERT INTO command_outbox(run_id,kind,payload)
              SELECT run_id,'expired','{}' FROM command_attempt
              WHERE state='leased' AND expires_ms<=?1";
-const SWEEP_EXPIRED_ATTEMPTS_SQL: &str = "UPDATE command_attempt SET state='expired', failure='lease expired'
+const SWEEP_EXPIRED_ATTEMPTS_SQL: &str =
+    "UPDATE command_attempt SET state='expired', failure='lease expired'
              WHERE state='leased' AND expires_ms<=?1";
 const SWEEP_TIMED_OUT_OUTBOX_SQL: &str = "INSERT INTO command_outbox(run_id,kind,payload)
              SELECT run_id,'timed_out','{}' FROM command_queue INDEXED BY command_queue_queued_deadline
              WHERE state='queued' AND deadline_ms<=?1";
-const SWEEP_TIMED_OUT_QUEUE_SQL: &str = "UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out'
+const SWEEP_TIMED_OUT_QUEUE_SQL: &str =
+    "UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out'
              WHERE state='queued' AND deadline_ms<=?1";
 const CLAIM_CANDIDATES_SQL: &str = "SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2";
 

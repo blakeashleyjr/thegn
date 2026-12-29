@@ -43,3 +43,10 @@ mise_provider.rs
 # IsolatedState sets HOME to its root, which would nest the worktree and socket
 # inside the read-only home bind the tests inspect.
 ssh_shim.rs
+
+# cmd/instance.rs: no environment is written. The tests build the pairs that a
+# pane export would carry (`pair("XDG_STATE_HOME", ..)`) and pass them as data.
+cmd/instance.rs
+# secret.rs: the keyring-service test names two config roots itself, because the
+# service name depends on the root's last component; the guard restores both.
+secret.rs

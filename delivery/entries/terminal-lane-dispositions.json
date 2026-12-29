@@ -1,0 +1,12 @@
+{
+  "change": "terminal-lane-dispositions",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2772",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Record terminal lane dispositions and protect explicitly kept lanes during worktree pruning."
+}

@@ -111,13 +111,10 @@ pub(crate) fn compose_host_definitions_checked_with_paths(
     if !config_validate::validate_config_schema_value(&value).is_empty() {
         return Err(HostCompositionError::InvalidFinalConfig);
     }
-    if let Some(error) = config_validate::typed_semantic_errors_with_paths(
-        &config,
-        SemanticMode::StopOnError,
-        paths,
-    )
-    .into_iter()
-    .next()
+    if let Some(error) =
+        config_validate::typed_semantic_errors_with_paths(&config, SemanticMode::StopOnError, paths)
+            .into_iter()
+            .next()
     {
         // This diagnostic contains only a bounded config key and a fixed
         // message. Do not expose the configured cap value in a refusal.

@@ -145,7 +145,7 @@ class MacHostRecipeTests(unittest.TestCase):
     def test_install_fails_closed_and_upgrade_tracks_explicit_bind_and_account(self):
         install = (RECIPE / "install.sh").read_text(encoding="utf-8")
         self.assertIn("login Keychain lookup failed or was ambiguous", install)
-        self.assertIn("config selects a different key source", install)
+        self.assertIn("selects a different key source; repair it before installing", install)
         self.assertIn("if [ \"$bind_explicit\" = false ]", install)
         self.assertIn("if [ \"$account_explicit\" = false ]", install)
         self.assertIn("install -m 0600 \"$rendered_config\"", install)

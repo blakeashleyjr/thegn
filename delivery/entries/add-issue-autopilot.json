@@ -1,0 +1,12 @@
+{
+  "change": "add-issue-autopilot",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-127",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Opt-in issue-to-PR autopilot with durable claims remains unstarted."
+}

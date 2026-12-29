@@ -428,7 +428,11 @@ mod tests {
         assert!(error.contains("HTTP 200"), "{error}");
         assert!(!error.contains("access_token"), "{error}");
         assert!(!error.contains("xxxx"), "{error}");
-        assert!(error.len() < 200, "diagnostic carried {} bytes", error.len());
+        assert!(
+            error.len() < 200,
+            "diagnostic carried {} bytes",
+            error.len()
+        );
         server.abort();
     }
 
@@ -460,8 +464,8 @@ mod tests {
                     });
                     let stalled =
                         futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
-                    let mut response = (StatusCode::OK, Body::from_stream(first.chain(stalled)))
-                        .into_response();
+                    let mut response =
+                        (StatusCode::OK, Body::from_stream(first.chain(stalled))).into_response();
                     response.headers_mut().insert(
                         reqwest::header::CONTENT_TYPE,
                         axum::http::HeaderValue::from_static("application/json"),
@@ -541,10 +545,7 @@ mod tests {
             TokenPoll::Pending
         );
         assert_eq!(
-            classify_token_response(
-                StatusCode::BAD_REQUEST,
-                &json!({ "error": "slow_down" })
-            ),
+            classify_token_response(StatusCode::BAD_REQUEST, &json!({ "error": "slow_down" })),
             TokenPoll::SlowDown
         );
         assert_eq!(

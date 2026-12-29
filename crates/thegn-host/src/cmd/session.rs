@@ -554,9 +554,7 @@ pub(crate) async fn connect_with_identity(
     if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
         let client = ControlClient::new(addr);
         if client.health().await.is_err() {
-            anyhow::bail!(
-                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
-            );
+            return Err(control_addr_unreachable(client.addr()));
         }
         return Ok((client, None));
     }
@@ -618,9 +616,7 @@ pub(crate) async fn connect_routed(
     let client = ControlClient::new(addr);
     if explicit_control_addr {
         if client.health().await.is_err() {
-            anyhow::bail!(
-                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
-            );
+            return Err(control_addr_unreachable(client.addr()));
         }
         return Ok(client);
     }
@@ -636,6 +632,65 @@ pub(crate) fn env_control_addr(get: &dyn Fn(&str) -> Option<String>) -> Option<C
     let addr = nonempty("THEGN_CONTROL_ADDR")?;
     let token = nonempty("THEGN_CONTROL_TOKEN")?;
     Some(ControlAddr::Tcp { addr, token })
+}
+
+/// The display label of the daemon at `addr` when it is not provably the one
+/// serving this process's state directory; `None` for this host's own daemon.
+///
+/// A TCP address is ours only when it is the Lead listener our daemon
+/// published. Loopback alone proves nothing: it is also what an SSH tunnel to
+/// another host looks like.
+pub(crate) fn remote_daemon_label(addr: &ControlAddr) -> Option<String> {
+    match addr {
+        ControlAddr::Unix(_) => None,
+        ControlAddr::Tcp { addr, .. } => {
+            let published =
+                crate::lead::mcp::read_published_addr(&thegn_core::util::xdg_state_home()).ok();
+            let given = addr.trim().parse::<std::net::SocketAddr>().ok();
+            let own = given.is_some() && given == published;
+            (!own).then(|| display_cell(addr))
+        }
+        _ => Some("the selected address".to_string()),
+    }
+}
+
+/// `remote_daemon_label` for the `THEGN_CONTROL_ADDR` selection, if any.
+pub(crate) fn env_remote_daemon() -> Option<String> {
+    env_control_addr(&|k| std::env::var(k).ok())
+        .as_ref()
+        .and_then(remote_daemon_label)
+}
+
+/// Refuse `flags` on a run opened on the remote daemon `remote`: they act on
+/// this host's state directory, which that daemon never reads. A dispatch row
+/// id minted here could even name an unrelated row there.
+pub(crate) fn remote_daemon_refusal(flags: &[&str], remote: &str) -> anyhow::Error {
+    let flags = flags.join(", ");
+    crate::public_refusal(format!(
+        "{flags} cannot be used with the remote daemon at {remote}: it would act on this host's thegn state, not that daemon's. Run the command on the daemon's host, or drop {flags}"
+    ))
+}
+
+/// Refuse `--track` when `client` reaches a remote daemon.
+fn refuse_remote_track(client: &ControlClient, track: Option<&str>) -> Result<()> {
+    if track.is_some()
+        && let Some(remote) = remote_daemon_label(client.addr())
+    {
+        return Err(remote_daemon_refusal(&["--track"], &remote));
+    }
+    Ok(())
+}
+
+/// The error for an explicit control address that does not answer. Only our
+/// own published listener is described as the Lead's. `cmd::mcp` recognises
+/// both texts by their shared prefix.
+fn control_addr_unreachable(addr: &ControlAddr) -> anyhow::Error {
+    crate::public_refusal(match remote_daemon_label(addr) {
+        None => "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)".to_string(),
+        Some(remote) => format!(
+            "THEGN_CONTROL_ADDR is set but the daemon at {remote} is unreachable (check the address, any tunnel to it, and that the daemon is running)"
+        ),
+    })
 }
 
 /// Explicit scoped peer selected for this compositor process. The credential
@@ -908,6 +963,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                 (Some(name), Some(owner), None) => LeadProof::Lease { name, owner },
                 _ => LeadProof::Unbound,
             };
+            // Before provisioning, so a refused open has no side effects.
+            refuse_remote_track(&client, track.as_deref())?;
             // A headless open (`--headless`, a prompted open — headless by the
             // daemon's default — or a stage dispatch, always headless) onto an
             // unprovisioned provider worktree: provision it here first. Only the
@@ -1634,6 +1691,7 @@ pub(crate) async fn open_plain(
     open: PlainOpen<'_>,
 ) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
     let (track, supersede) = (open.track, open.supersede);
+    refuse_remote_track(client, track)?;
     let (mut spec, wt, agent) = plain_open_spec(cfg, open)?;
     // Claim the issue before spawning. The database transaction makes a
     // concurrent same-issue launch observe this reservation and refuse. Keep
@@ -1695,6 +1753,15 @@ pub(crate) async fn open_plain(
     // the durable dispatch row prevents a retry from opening duplicate work.
     confirm_opened(client, &info.id).await?;
     Ok((info, tracked.map(|(_, row_id)| row_id)))
+}
+
+/// Open a plain session and return its daemon identity before roster confirmation.
+/// Callers that publish the identity themselves can then stop it if confirmation fails.
+pub(crate) async fn open_plain_unconfirmed(
+    cfg: &Config, client: &ControlClient, open: PlainOpen<'_>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (spec, _, _) = plain_open_spec(cfg, open)?;
+    client.open(&spec).await
 }
 
 /// The `session open` refusals that are answerable before `connect` — both are
@@ -1872,7 +1939,9 @@ fn resolve_lookup(
     match res {
         Ok(issue) => {
             let snap = want_snapshot.then(|| thegn_core::issue_snapshot::render(&issue));
-            let thegn_core::issue::Issue { title, body, url, .. } = issue;
+            let thegn_core::issue::Issue {
+                title, body, url, ..
+            } = issue;
             let facts = IssueFacts {
                 number,
                 title,
@@ -3465,7 +3534,7 @@ impl std::fmt::Display for SessionRequestError {
 impl std::error::Error for SessionRequestError {}
 
 /// Refuse an id the daemon does not list (live or tombstone).
-async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
+pub(crate) async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
     if client.sessions().await?.iter().any(|info| info.id == id) {
         return Ok(());
     }
@@ -5385,13 +5454,14 @@ mod terminal_safe_output_tests {
             "nested": { "rows": ["one", "two"], "ok": true },
         });
         let warmup = serde_json::to_string_pretty(&value).unwrap();
-        assert!(warmup.lines().count() > 1, "fixture must exercise pretty layout");
-        let (baseline, base) = crate::proc_workload_alloc::measure(|| {
-            serde_json::to_string_pretty(&value).unwrap()
-        });
-        let (rendered, counts) = crate::proc_workload_alloc::measure(|| {
-            terminal_safe_pretty_json(&value).unwrap()
-        });
+        assert!(
+            warmup.lines().count() > 1,
+            "fixture must exercise pretty layout"
+        );
+        let (baseline, base) =
+            crate::proc_workload_alloc::measure(|| serde_json::to_string_pretty(&value).unwrap());
+        let (rendered, counts) =
+            crate::proc_workload_alloc::measure(|| terminal_safe_pretty_json(&value).unwrap());
         assert_eq!(rendered, baseline);
         assert_eq!(counts.allocation_calls, base.allocation_calls);
         assert_eq!(counts.realloc_calls, base.realloc_calls);
@@ -5554,7 +5624,7 @@ mod issue_snapshot_tests {
 
 #[cfg(test)]
 mod env_control_addr_tests {
-    use super::env_control_addr;
+    use super::{control_addr_unreachable, env_control_addr, remote_daemon_label};
     use thegn_svc::control::client::ControlAddr;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -5593,6 +5663,37 @@ mod env_control_addr_tests {
             .is_none()
         );
         assert!(env_control_addr(&env(&[])).is_none());
+    }
+
+    /// Only the published Lead listener is this host's daemon; any other
+    /// address, another loopback port included, is remote and named as such.
+    #[test]
+    fn only_the_published_listener_is_the_local_daemon() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tcp = |addr: &str| ControlAddr::Tcp {
+            addr: addr.to_string(),
+            token: "t".into(),
+        };
+        let own = tcp("127.0.0.1:4242");
+        assert!(remote_daemon_label(&own).is_some(), "nothing published yet");
+        crate::lead::mcp::write_control_addr(
+            &thegn_core::util::xdg_state_home(),
+            "127.0.0.1:4242".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(remote_daemon_label(&own), None);
+        assert_eq!(
+            remote_daemon_label(&ControlAddr::Unix("/run/thegn.sock".into())),
+            None
+        );
+        for remote in ["127.0.0.1:4243", "example-host:4242"] {
+            assert_eq!(remote_daemon_label(&tcp(remote)).as_deref(), Some(remote));
+            let error = control_addr_unreachable(&tcp(remote)).to_string();
+            assert!(error.contains(remote), "{error}");
+            assert!(!error.contains("Lead"), "{error}");
+        }
+        let error = control_addr_unreachable(&own).to_string();
+        assert!(error.contains("Lead listener is unreachable"), "{error}");
     }
 }
 
@@ -6517,6 +6618,8 @@ mod hunt2_host_36_tests {
         let (_temp, wt) = git_worktree();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // The address is this state dir's own daemon, so tracking is allowed.
+        crate::lead::mcp::write_control_addr(&thegn_core::util::xdg_state_home(), addr).unwrap();
         let server = tokio::spawn(async move {
             let mut lines = Vec::new();
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -6552,8 +6655,8 @@ mod hunt2_host_36_tests {
             }
             lines
         });
-        let client = ControlClient::new(ControlAddr::HttpOrigin {
-            origin: format!("http://{addr}"),
+        let client = ControlClient::new(ControlAddr::Tcp {
+            addr: addr.to_string(),
             token: "test-token".into(),
         });
         let cfg = Config::default();
@@ -6591,7 +6694,6 @@ mod hunt2_host_36_tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod perf_host_36_tests {

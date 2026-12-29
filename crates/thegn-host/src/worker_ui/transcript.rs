@@ -235,7 +235,11 @@ pub(crate) fn lines_for(row: &WorkerEventRow) -> Vec<TranscriptLine> {
             let _uri = bounded_redact(parts.next().unwrap_or(""));
             vec![line(
                 LineKind::Artifact,
-                format!("{} result: {} ({media})", glyphs.diamond_filled, name.trim()),
+                format!(
+                    "{} result: {} ({media})",
+                    glyphs.diamond_filled,
+                    name.trim()
+                ),
             )]
         }
         // Cost moves the row's spend; it is not transcript text.

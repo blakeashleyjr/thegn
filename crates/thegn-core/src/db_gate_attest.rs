@@ -333,7 +333,10 @@ mod tests {
     fn existing_dispatch_check_does_not_decode_the_full_row() {
         let (db, row, att) = fixture();
         db.conn()
-            .execute("UPDATE agent_dispatches SET note = X'FF' WHERE id = ?1", [row])
+            .execute(
+                "UPDATE agent_dispatches SET note = X'FF' WHERE id = ?1",
+                [row],
+            )
             .unwrap();
         assert!(
             db.record_gate_attestation(&att, GateOutcome::Passed, "")

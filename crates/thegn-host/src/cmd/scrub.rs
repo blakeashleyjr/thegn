@@ -272,10 +272,12 @@ fn parse_guard_location_bytes(line: &[u8]) -> Option<(&[u8], usize)> {
         let index = search + offset;
         let tail = &line[index + 1..];
         let digits = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        if digits > 0 && tail.get(digits) == Some(&b':')
-            && let Ok(number) = std::str::from_utf8(&tail[..digits]).ok()?.parse() {
-                return Some((&line[..index], number));
-            }
+        if digits > 0
+            && tail.get(digits) == Some(&b':')
+            && let Ok(number) = std::str::from_utf8(&tail[..digits]).ok()?.parse()
+        {
+            return Some((&line[..index], number));
+        }
         search = index + 1;
     }
     None

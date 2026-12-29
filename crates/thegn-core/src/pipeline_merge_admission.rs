@@ -300,9 +300,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        let rows = db
-            .pipeline_rows_for_worktree_paths(&["/wt/typed"])
-            .unwrap();
+        let rows = db.pipeline_rows_for_worktree_paths(&["/wt/typed"]).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, AgentDispatchStatus::Running);
         assert!(matches!(

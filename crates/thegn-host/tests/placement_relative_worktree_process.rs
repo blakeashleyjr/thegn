@@ -4,9 +4,7 @@
 )]
 
 use std::process::Command;
-use thegn_core::store::{
-    ComputeLedgerStore, PlacementEventRow, PlacementStore, WorkspaceStore,
-};
+use thegn_core::store::{ComputeLedgerStore, PlacementEventRow, PlacementStore, WorkspaceStore};
 
 #[test]
 fn placement_plan_and_explain_resolve_relative_worktree_from_a_subdirectory() {
@@ -80,11 +78,7 @@ fn unknown_budget_scope_refusal_is_public_and_precedes_all_writes() {
         .unwrap();
     drop(db);
     let config = temp.path().join("config.toml");
-    std::fs::write(
-        &config,
-        "[placement]\nmax_monthly_spend = 20.0\n",
-    )
-    .unwrap();
+    std::fs::write(&config, "[placement]\nmax_monthly_spend = 20.0\n").unwrap();
     let invoke = |scope: &str, force: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_thegn"));
         command
@@ -102,7 +96,10 @@ fn unknown_budget_scope_refusal_is_public_and_precedes_all_writes() {
         let output = invoke(scope, false);
         assert!(!output.status.success(), "unknown scope mutation succeeded");
         let diagnostic = String::from_utf8_lossy(&output.stderr);
-        assert!(diagnostic.contains("unknown budget scope"), "{diagnostic:?}");
+        assert!(
+            diagnostic.contains("unknown budget scope"),
+            "{diagnostic:?}"
+        );
         assert!(diagnostic.contains("--force"), "{diagnostic:?}");
         assert!(!diagnostic.contains("daemon state"), "{diagnostic:?}");
 

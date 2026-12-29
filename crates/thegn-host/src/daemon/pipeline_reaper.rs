@@ -22,7 +22,9 @@
 //!   recorded facts, not a judgement about whether the work was any good, so
 //!   there is nothing here for a human to decide differently. Refusing to
 //!   apply it would not protect anything; it would only mean the row keeps
-//!   lying about being live.
+//!   lying about being live. A plain run (`agent run --track`, no stage and no
+//!   artifact) gets the same verdict from exit code 0 alone, because it promised
+//!   no handoff: that is how `--wait` closes the same row.
 //! - **`MarkFailed` → `waiting_human` + a note.** Parked, never failed. The
 //!   CLI writes `failed` here because a supervisor is present and owns the
 //!   verdict; the daemon has no such standing, and "the worker vanished leaving
@@ -112,15 +114,19 @@ async fn reap_loop(svc: Arc<DaemonService>) {
 /// Epochs of other daemons whose registered process is still alive. A stale
 /// heartbeat can mean suspension or a database stall; startup retains expired
 /// rows while their PID is alive, so this check does not confuse that with
-/// proof that the daemon's workers have disappeared.
+/// proof that the daemon's workers have disappeared. A different daemon under
+/// our own pid is gone, however (THE-4631).
 fn other_live_epochs(
     rows: &[thegn_core::store::DaemonRow],
     own_epoch: &str,
-    _now_ms: i64,
+    own_pid: u32,
     pid_alive: impl Fn(i64) -> bool,
 ) -> std::collections::HashSet<String> {
     rows.iter()
-        .filter(|row| row.daemon_id != own_epoch && pid_alive(row.pid))
+        .filter(|row| {
+            row.daemon_id != own_epoch
+                && thegn_core::store::DaemonRow::other_process_alive(row.pid, own_pid, &pid_alive)
+        })
         .map(|row| row.daemon_id.clone())
         .collect()
 }
@@ -129,16 +135,21 @@ fn other_live_epochs(
 /// daemon hosts that another process published (THE-4042). Database work and
 /// pid probes only.
 pub(super) fn reconcile_epochs(db: &thegn_core::db::Db, own_epoch: &str, live_sessions: &[String]) {
+    reconcile_epochs_as(db, own_epoch, std::process::id(), live_sessions);
+}
+
+/// [`reconcile_epochs`] for the daemon process `own_pid`.
+fn reconcile_epochs_as(
+    db: &thegn_core::db::Db,
+    own_epoch: &str,
+    own_pid: u32,
+    live_sessions: &[String],
+) {
     use thegn_core::store::ControlStore as _;
     // Without the registry another daemon's live runs look orphaned, so a
     // failed read skips the step until the next pass.
     let outcome = db.daemons().and_then(|rows| {
-        let others = other_live_epochs(
-            &rows,
-            own_epoch,
-            thegn_core::util::now_ms(),
-            crate::platform::pid_alive,
-        );
+        let others = other_live_epochs(&rows, own_epoch, own_pid, crate::platform::pid_alive);
         db.reconcile_dispatch_epochs(own_epoch, &others, &live_sessions.iter().cloned().collect())
     });
     match outcome {
@@ -198,7 +209,7 @@ fn in_flight_relaunches(
         .collect()
 }
 
-fn reap_pass_with_in_flight(
+pub(super) fn reap_pass_with_in_flight(
     db: &super::service::SharedDb,
     live_ids: &[String],
     in_flight: &dyn Fn() -> std::collections::HashSet<i64>,
@@ -297,6 +308,18 @@ fn reap_running(
     limit: usize,
     fresh_live: &dyn Fn() -> Option<Vec<String>>,
 ) {
+    reap_running_observed(db, live_ids, limit, fresh_live, &|| {});
+}
+
+/// `reap_running`, calling `after_rows` between the row snapshot and the
+/// done-gate evidence reads: the window another connection can write in.
+fn reap_running_observed(
+    db: &super::service::SharedDb,
+    live_ids: &[String],
+    limit: usize,
+    fresh_live: &dyn Fn() -> Option<Vec<String>>,
+    after_rows: &dyn Fn(),
+) {
     // Snapshot under the shared mutex, then release it before any filesystem
     // or git work. A large stale roster must not stop unrelated daemon DB
     // operations for the duration of hundreds of subprocesses.
@@ -305,8 +328,8 @@ fn reap_running(
             // Never include `Spawning`: a retry reserves the row that way
             // mid-relaunch without bumping `run_gen`, so its old session and
             // exit stamp are not evidence about the worker being opened.
-            match db.reap_dispatches_with_status(&[AgentDispatchStatus::Running], limit) {
-                Ok((rows, truncated)) => {
+            match db.reap_dispatch_snapshots_with_status(&[AgentDispatchStatus::Running], limit) {
+                Ok((snapshots, truncated)) => {
                     if truncated {
                         tracing::warn!(
                             target: "thegn::pipeline",
@@ -314,10 +337,16 @@ fn reap_running(
                             "reap pass truncated; older non-transitionable running rows may starve newer rows"
                         );
                     }
-                    // Same lock as the roster snapshot: the generation each plan
-                    // entry is fenced on. A row we cannot fence is not planned.
-                    let runs = db.running_dispatch_run_refs().unwrap_or_default();
-                    let evidence = crate::cmd::dispatch::reap_row_evidence(&db, &rows);
+                    // One statement yields each row's exit stamp and the run
+                    // each plan entry is fenced on, so a replacement published
+                    // by another connection cannot inherit the old run's exit.
+                    let (rows, runs): (Vec<_>, Vec<_>) = snapshots
+                        .into_iter()
+                        .map(|(row, run, _)| (row, run))
+                        .unzip();
+                    after_rows();
+                    let mut evidence = crate::cmd::dispatch::reap_row_evidence(&db, &rows);
+                    crate::cmd::dispatch::drop_foreign_fences(&mut evidence, &runs);
                     (rows, runs, evidence)
                 }
                 Err(e) => {
@@ -335,7 +364,7 @@ fn reap_running(
     for r in &plan {
         if !matches!(
             r.verdict,
-            ReapVerdict::CloseDone | ReapVerdict::MarkFailed { .. }
+            ReapVerdict::CloseDone | ReapVerdict::MarkFailed { .. } | ReapVerdict::Park { .. }
         ) {
             continue;
         }
@@ -369,24 +398,25 @@ fn reap_running(
                     continue;
                 };
                 if matches!(
-                    db.compare_and_set_dispatch_status_run_fenced(
+                    crate::cmd::dispatch::apply_close_done(
+                        &db,
                         run,
                         r.observed_status,
                         fence,
-                        None,
+                        "reaped (daemon)",
                     ),
                     Ok(true)
                 ) {
                     tracing::info!(
                         target: "thegn::pipeline",
                         row = r.id,
-                        "reaped: artifact committed and report filed — closing done"
+                        "reaped: closing done (gated handoff, or a plain run that exited 0)"
                     );
                     // b155: the stage executor re-plans the lane.
                     super::stage_executor::kick_row(r.id);
                 }
             }
-            ReapVerdict::MarkFailed { why } => {
+            ReapVerdict::MarkFailed { why } | ReapVerdict::Park { why } => {
                 // Park, do not fail. Status and reason are one atomic,
                 // compare-and-set transition: a concurrent human decision wins.
                 if matches!(
@@ -604,6 +634,7 @@ mod tests {
     #[test]
     fn live_process_protects_its_epoch_even_after_heartbeat_expiry() {
         let now = 10_000_000;
+        // `own_pid` 3 belongs to no row here.
         let rows = [
             registry_row("own", 1, now),
             registry_row("sibling", 1, now),
@@ -611,9 +642,33 @@ mod tests {
             registry_row("reused-pid", 1, 0),
         ];
         assert_eq!(
-            other_live_epochs(&rows, "own", now, |pid| pid == 1),
+            other_live_epochs(&rows, "own", 3, |pid| pid == 1),
             HashSet::from(["sibling".to_string(), "reused-pid".to_string()])
         );
+        // Under our own pid, another daemon's row proves nothing.
+        assert!(other_live_epochs(&rows, "own", 1, |pid| pid == 1).is_empty());
+    }
+
+    #[test]
+    fn a_predecessor_with_our_reused_pid_has_its_run_stamped_exited() {
+        use thegn_core::store::ControlStore as _;
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch::new("linear:THE-1", "/wt/a", "worker"))
+            .unwrap();
+        db.bind_dispatch_session_in_epoch(id, "s1", Some("predecessor"))
+            .unwrap();
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        // A fresh heartbeat: the restart was quicker than the registry TTL.
+        db.put_daemon(&registry_row(
+            "predecessor",
+            i64::from(std::process::id()),
+            thegn_core::util::now_ms(),
+        ))
+        .unwrap();
+        reconcile_epochs(&db, "own", &[]);
+        assert!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms.is_some());
     }
 
     /// Two workers were running when their daemon died: one had committed its
@@ -707,17 +762,15 @@ mod tests {
             .unwrap();
         db.bind_dispatch_session_in_epoch(id, "s1", Some("sibling"))
             .unwrap();
-        db.put_daemon(&registry_row(
-            "sibling",
-            i64::from(std::process::id()),
-            0,
-        ))
-        .unwrap();
-        reconcile_epochs(&db, "own", &[]);
+        db.put_daemon(&registry_row("sibling", i64::from(std::process::id()), 0))
+            .unwrap();
+        // The sibling's pid is this test process, so reconcile as another one.
+        let own_pid = std::process::id() + 1;
+        reconcile_epochs_as(&db, "own", own_pid, &[]);
         assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
         // It stops: the next pass stamps the run it left behind.
         db.del_daemon("sibling").unwrap();
-        reconcile_epochs(&db, "own", &[]);
+        reconcile_epochs_as(&db, "own", own_pid, &[]);
         assert!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms.is_some());
     }
 
@@ -842,6 +895,86 @@ mod tests {
                 .status,
             AgentDispatchStatus::Done
         );
+    }
+
+    /// THE-4638: nothing but the reaper closes a tracked run started without
+    /// `--wait`, and it used to park every one for a missing artifact.
+    #[test]
+    fn tracked_runs_without_wait_are_closed_by_their_exit_code() {
+        for (exit_code, want, note) in [
+            (Some(0), AgentDispatchStatus::Done, "exited 0"),
+            (Some(1), AgentDispatchStatus::WaitingHuman, "non-zero"),
+            (None, AgentDispatchStatus::WaitingHuman, "restarted"),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+            let wt = dir.path().join("wt");
+            observed_worktree(&wt);
+            // The roster writes `agent run --track` makes around its open.
+            let id = crate::cmd::session_track::reserve_track(
+                &db,
+                "linear:THE-4638",
+                wt.to_str().unwrap(),
+                "worker",
+                false,
+            )
+            .unwrap()
+            .id;
+            crate::cmd::session_track::publish_reserved(&db, id, "tracked-session").unwrap();
+            let run = db.dispatch_run_ref(id).unwrap().unwrap();
+            db.stamp_dispatch_exit(&run, exit_code).unwrap();
+            let shared = Arc::new(Mutex::new(db));
+
+            reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
+            assert_eq!(status_of(&shared, id), want, "{exit_code:?}");
+            let notes = shared.lock().unwrap().dispatch_notes(id, None, 0).unwrap();
+            let last = &notes.last().unwrap().text;
+            assert!(last.starts_with("reaped (daemon): "), "{last}");
+            assert!(last.contains(note), "{exit_code:?}: {last}");
+        }
+    }
+
+    /// A replacement published by another connection after the row snapshot
+    /// must not be closed on the previous run's exit 0.
+    #[test]
+    fn a_replacement_published_between_reads_is_not_closed_on_the_old_exit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let other = Db::open_at(&path).unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch {
+                session_id: Some("old-session"),
+                ..NewDispatch::new("linear:THE-4638", "/unused", "worker")
+            })
+            .unwrap();
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(0)).unwrap();
+        let shared = Arc::new(Mutex::new(db));
+
+        let published = std::cell::Cell::new(false);
+        reap_running_observed(&shared, &[], 10, &|| Some(Vec::new()), &|| {
+            // A relaunch reserves the row, then publishes its new run.
+            other
+                .update_dispatch_status(id, AgentDispatchStatus::Spawning)
+                .unwrap();
+            published.set(
+                other
+                    .compare_and_set_dispatch_retry_run_in_epoch(
+                        id,
+                        AgentDispatchStatus::Spawning,
+                        "new-session",
+                        "",
+                        None,
+                    )
+                    .unwrap(),
+            );
+        });
+
+        assert!(published.get(), "the replacement was published mid-pass");
+        assert_eq!(status_of(&shared, id), AgentDispatchStatus::Running);
     }
 
     #[test]

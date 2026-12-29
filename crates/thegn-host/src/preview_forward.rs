@@ -345,7 +345,10 @@ mod tests {
         let generation = ssh.generation_key();
         f.ensure_with("/a", &generation, 5173, sleeper).unwrap();
         f.ensure_with("/a", &generation, 3000, sleeper).unwrap();
-        assert_eq!(f.retain_selection(Some("/a"), Some(&selected), Some(&ssh)), 1);
+        assert_eq!(
+            f.retain_selection(Some("/a"), Some(&selected), Some(&ssh)),
+            1
+        );
         assert_eq!(f.len(), 1, "only the selected service remains active");
 
         let changed_ssh = thegn_core::placement::SshPlacement::plain(

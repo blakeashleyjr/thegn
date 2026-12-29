@@ -352,7 +352,8 @@ pub(crate) fn remote_features_clamped() -> bool {
 pub(crate) fn unresolved_env_reason(name: &str) -> String {
     if remote_features_clamped() {
         format!(
-            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing{UNRESOLVED_ENV_SUFFIX}"
+            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one {}), or [env.{name}] is missing{UNRESOLVED_ENV_SUFFIX}",
+            crate::channel_state::enable_hint()
         )
     } else {
         format!("env '{name}' is not defined ([env.{name}] missing){UNRESOLVED_ENV_SUFFIX}")
@@ -580,11 +581,8 @@ mod tests {
         std::fs::write(conflict_root.join(".thegn.toml"), "env = \"remote\"\n").unwrap();
         std::fs::write(conflict_root.join(".thegn.yaml"), "env: remote\n").unwrap();
         let conflict_path = conflict_root.to_string_lossy().into_owned();
-        let conflict = env_halt_reason(
-            &thegn_core::config::Config::default(),
-            &conflict_path,
-        )
-        .expect("ambiguous repo placement must halt pane admission");
+        let conflict = env_halt_reason(&thegn_core::config::Config::default(), &conflict_path)
+            .expect("ambiguous repo placement must halt pane admission");
         assert_eq!(conflict.placement, "unknown");
         assert_eq!(
             classify_halt(&conflict.placement, &conflict.reason),
@@ -623,9 +621,11 @@ mod tests {
             classify_halt(&parse.placement, &parse.reason),
             HaltClass::RepoOverlay
         );
-        let parse_remedy =
-            remedy_text_for(HaltClass::RepoOverlay, &parse.env_name, &parse.reason);
-        assert!(parse_remedy.contains("fix the repo overlay"), "{parse_remedy}");
+        let parse_remedy = remedy_text_for(HaltClass::RepoOverlay, &parse.env_name, &parse.reason);
+        assert!(
+            parse_remedy.contains("fix the repo overlay"),
+            "{parse_remedy}"
+        );
         assert!(
             !parse_remedy.contains("check the provider token")
                 && !parse_remedy.contains("top up the provider account")
