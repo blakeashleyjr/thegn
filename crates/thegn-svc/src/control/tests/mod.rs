@@ -412,10 +412,14 @@ async fn device_post_json(
     bearer: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let response = device_call_response(rig, "POST", path, Some(bearer), Some(&body.to_string())).await;
+    let response =
+        device_call_response(rig, "POST", path, Some(bearer), Some(&body.to_string())).await;
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
@@ -1068,4 +1072,3 @@ fn read_token_with_topic(r: &Rig, topic: bool) -> String {
     r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
     minted.token
 }
-

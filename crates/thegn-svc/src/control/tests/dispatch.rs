@@ -831,4 +831,3 @@ async fn in_process_dispatch_refuses_streaming_capabilities() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
-

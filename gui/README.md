@@ -364,16 +364,16 @@ bindings grouped by context for the palette and F1 help overlay.
 | Ctrl+Shift+N / T · Alt+T · leader n                                           | new shell in the selected worktree (new tab)                                                                      |
 | Ctrl+Shift+E · Alt+\\ · leader e / Ctrl+Shift+O · Alt+- · leader o            | split right / split down                                                                                          |
 | Ctrl+Shift+W · Alt+x · leader w · leader x (tab)                              | close pane (detach) / close tab                                                                                   |
-| Alt+X                                                                           | close worktree                                                                                                     |
+| Alt+X                                                                         | close worktree                                                                                                    |
 | Ctrl+Shift+B · Alt+B · leader b / Ctrl+Shift+G · Alt+G · leader g             | toggle sidebar / right panel                                                                                      |
 | Alt+1 … Alt+9 · leader 1 … 9                                                  | summon worktree n / switch to tab n                                                                               |
 | Ctrl+Shift+F · leader f                                                       | focus sidebar (↑↓/j k move, Enter attaches or folds, ←/→ fold, n or + new shell, Esc/Tab back)                    |
 | Ctrl+Tab · Ctrl+PageDown · leader ] / Ctrl+Shift+Tab · Ctrl+PageUp · leader [ | next / previous tab                                                                                               |
 | Alt+←↑→↓ · leader h j k l / arrows                                            | focus pane in that direction                                                                                      |
-| Ctrl+Shift+I · leader i                                                      | toggle observer ↔ interactive                                                                                     |
-| leader u                                                                       | cycle latency mode                                                                                                |
+| Ctrl+Shift+I · leader i                                                       | toggle observer ↔ interactive                                                                                     |
+| leader u                                                                      | cycle latency mode                                                                                                |
 | Ctrl+Shift+L                                                                  | redraw                                                                                                            |
-| Alt+W                                                                          | new worktree                                                                                                      |
+| Alt+W                                                                         | new worktree                                                                                                      |
 | F1 · leader ?                                                                 | help                                                                                                              |
 | Ctrl+Shift+H                                                                  | Search & Replace                                                                                                  |
 | Ctrl+Shift+R · leader r                                                       | refresh lists                                                                                                     |

@@ -38,16 +38,56 @@ const ALLOW: &[(&str, &str, &str)] = &[
         "scroll-down",
         "Bare PageDown is the panel section key; Shift+PageDown scrolls the pane.",
     ),
-    ("Alt i", "jump-lead", "There is no GUI action for this id yet."),
-    ("Alt [", "rotate-split-ccw", "There is no GUI action for this id yet."),
-    ("Alt ]", "rotate-split-cw", "There is no GUI action for this id yet."),
-    ("Alt v", "voice-toggle", "There is no GUI action for this id yet."),
-    ("Alt V", "voice-cancel", "There is no GUI action for this id yet."),
-    ("Alt Shift S", "share-worktree-port", "There is no GUI action for this id yet."),
-    ("Ctrl Alt d", "notify-dnd-toggle", "There is no GUI action for this id yet."),
-    ("Ctrl Alt m", "notify-mode-cycle", "There is no GUI action for this id yet."),
-    ("F2", "plugin-app-drafts", "There is no GUI action for this id yet."),
-    ("F3", "plugin-app-requests", "There is no GUI action for this id yet."),
+    (
+        "Alt i",
+        "jump-lead",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "Alt [",
+        "rotate-split-ccw",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "Alt ]",
+        "rotate-split-cw",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "Alt v",
+        "voice-toggle",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "Alt V",
+        "voice-cancel",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "Alt Shift S",
+        "share-worktree-port",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "Ctrl Alt d",
+        "notify-dnd-toggle",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "Ctrl Alt m",
+        "notify-mode-cycle",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "F2",
+        "plugin-app-drafts",
+        "There is no GUI action for this id yet.",
+    ),
+    (
+        "F3",
+        "plugin-app-requests",
+        "There is no GUI action for this id yet.",
+    ),
 ];
 
 fn rows() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -106,9 +146,9 @@ fn the_gui_defaults_match_the_tui_defaults_or_are_allow_listed() {
         let want = UiAction::from_id(id);
         let got = fire(&km, &seq);
         if (want.is_none() || got != want)
-            && !ALLOW.iter().any(|(allowed_chord, allowed_id, _)| {
-                *allowed_chord == chord && *allowed_id == id
-            })
+            && !ALLOW
+                .iter()
+                .any(|(allowed_chord, allowed_id, _)| *allowed_chord == chord && *allowed_id == id)
         {
             unexpected.push(format!(
                 "{chord} → {id}: GUI fires {got:?}; bind it or add an ALLOW entry with a reason"
@@ -127,7 +167,10 @@ fn every_allow_list_entry_is_a_real_divergence_with_a_reason() {
     let km = Keymap::new();
     for (chord, id, reason) in ALLOW {
         assert!(!reason.trim().is_empty(), "empty reason for {chord} → {id}");
-        assert!(rows().any(|row| row == (*chord, *id)), "stale allow-list entry: {chord} → {id}");
+        assert!(
+            rows().any(|row| row == (*chord, *id)),
+            "stale allow-list entry: {chord} → {id}"
+        );
         let seq = parse(chord).unwrap_or_else(|error| panic!("{chord}: {error}"));
         let want = UiAction::from_id(id);
         let got = fire(&km, &seq);

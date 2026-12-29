@@ -866,7 +866,10 @@ fn idempotency_cache_is_bounded() {
             body: serde_json::json!({"sent":true}),
         });
     }
-    assert_eq!(cache.len(), crate::control::idempotency::INPUT_IDEMPOTENCY_CAP);
+    assert_eq!(
+        cache.len(),
+        crate::control::idempotency::INPUT_IDEMPOTENCY_CAP
+    );
     assert!(matches!(
         cache.begin("p", "s", "key-000000000000", hash),
         crate::control::idempotency::Begin::Fresh(_)
@@ -966,4 +969,3 @@ async fn ordinary_listener_success_does_not_bypass_lead_session_authorization_on
     );
     assert_eq!(r.api.calls(), ["send_input", "lead_input_precheck:test:s1"]);
 }
-

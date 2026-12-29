@@ -288,9 +288,7 @@ impl Server {
     /// The live sessions. A failed command or an unreadable reply is an error,
     /// never an empty roster.
     fn roster(&self) -> Result<Vec<SessionInfo>, String> {
-        let stdout = self
-            .machine
-            .run(&["session", "list", "--json", "--live"])?;
+        let stdout = self.machine.run(&["session", "list", "--json", "--live"])?;
         serde_json::from_str(&stdout).map_err(|error| format!("session roster: {error}\n{stdout}"))
     }
 
@@ -847,9 +845,11 @@ fn a_two_minute_outage_keeps_sessions_and_layout() {
     rig.wait("the marker is set", STEP_TIMEOUT, |rig| {
         Ok(rig.showing("before_42")?.len() == 1)
     });
-    rig.wait("each pane is attached to its session", STEP_TIMEOUT, |rig| {
-        rig.originals(|clients| clients > 0)
-    });
+    rig.wait(
+        "each pane is attached to its session",
+        STEP_TIMEOUT,
+        |rig| rig.originals(|clients| clients > 0),
+    );
 
     set_loopback(false);
     let restored = Instant::now() + OUTAGE;

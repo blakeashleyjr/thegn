@@ -680,7 +680,10 @@ async fn pair_refuses_host_reserved_labels_without_burning_the_code() {
             .unwrap();
         assert_eq!(
             error_code(res).await,
-            (StatusCode::BAD_REQUEST, crate::control::ControlErrorCode::BadRequest),
+            (
+                StatusCode::BAD_REQUEST,
+                crate::control::ControlErrorCode::BadRequest
+            ),
             "label {label:?} must be refused"
         );
     }
@@ -700,4 +703,3 @@ async fn pair_refuses_host_reserved_labels_without_burning_the_code() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 }
-

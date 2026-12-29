@@ -26,8 +26,7 @@ pub(in crate::control) struct FakeApi {
     pub(super) attach_started: tokio::sync::Notify,
     pub(super) release_attach: tokio::sync::Notify,
     pub(super) suppress_pairing_frames: std::sync::atomic::AtomicBool,
-    pub(super) attach_sender:
-        Mutex<Option<tokio::sync::mpsc::Sender<crate::control::EventFrame>>>,
+    pub(super) attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::control::EventFrame>>>,
     pub(super) events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
     /// What `list_sessions` answers (empty by default).
     pub(super) sessions: Mutex<Vec<SessionInfo>>,
@@ -197,7 +196,10 @@ impl ControlApi for FakeApi {
         approver: String,
         _allowed_worktrees: Vec<String>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        self.record(&format!("approvals_answer:{approver}:{}", req["notification_id"]));
+        self.record(&format!(
+            "approvals_answer:{approver}:{}",
+            req["notification_id"]
+        ));
         Box::pin(async { Ok(serde_json::json!({ "resolved": true })) })
     }
 
@@ -232,7 +234,11 @@ impl ControlApi for FakeApi {
         request: thegn_core::control_wire::ApplyLayoutRequest,
     ) -> BoxFuture<'a, ControlResult<crate::control::LayoutApplyReply>> {
         self.record(&format!("apply_layout:{}", request.session_id));
-        Box::pin(async { Err(crate::control::ControlError::Unimplemented("test layout apply")) })
+        Box::pin(async {
+            Err(crate::control::ControlError::Unimplemented(
+                "test layout apply",
+            ))
+        })
     }
 
     fn launch_catalog(&self) -> BoxFuture<'_, ControlResult<crate::control::LaunchCatalogReply>> {
@@ -602,7 +608,9 @@ impl ControlApi for FakeApi {
             ))
         } else if req.branch.as_deref() == Some("flaky") {
             // A 503 that does not say `retryable`: the effect is uncertain.
-            Err(crate::control::ControlError::Unavailable("backend vanished".into()))
+            Err(crate::control::ControlError::Unavailable(
+                "backend vanished".into(),
+            ))
         } else {
             Ok(crate::control::WorktreeInfo {
                 id: String::new(),
@@ -1459,7 +1467,11 @@ impl ControlApi for FakeApi {
             self.record("approvals_redeem");
             return Box::pin(async { Ok(serde_json::json!({ "redeemed": true })) });
         }
-        Box::pin(async { Err(crate::control::ControlError::Unimplemented("approvals.redeem")) })
+        Box::pin(async {
+            Err(crate::control::ControlError::Unimplemented(
+                "approvals.redeem",
+            ))
+        })
     }
     /// Records whether the transport called as an admin, for the probe profile.
     fn mcp_proxy_profile_env(
@@ -1954,4 +1966,3 @@ impl ControlApi for SplitApi {
         panic!("unexpected shutdown")
     }
 }
-

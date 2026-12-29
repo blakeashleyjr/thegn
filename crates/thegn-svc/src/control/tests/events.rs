@@ -779,4 +779,3 @@ async fn a_revocation_no_frame_announced_still_closes_idle_streams() {
     wait_for_call_prefix(&r.api, "detach").await;
     server.abort();
 }
-

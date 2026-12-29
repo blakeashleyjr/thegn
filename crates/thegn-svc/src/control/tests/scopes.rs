@@ -68,41 +68,26 @@ async fn pairing_store_routes_wait_for_store_without_blocking_executor() {
     }
 
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "GET", "/v1/pairings", None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "GET", "/v1/pairings", None).await, StatusCode::OK);
     })
     .await;
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "POST", "/v1/pairings", None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "POST", "/v1/pairings", None).await, StatusCode::OK);
     })
     .await;
     let approve_path = format!("/v1/pairings/{}/approve", pending.row.pairing_id);
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "POST", &approve_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "POST", &approve_path, None).await, StatusCode::OK);
     })
     .await;
     let revoke_path = format!("/v1/pairings/{}", pairing_id_of(&token_bearer));
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "DELETE", &revoke_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "DELETE", &revoke_path, None).await, StatusCode::OK);
     })
     .await;
     let local_path = format!("/_local/pairings/{}", code.row.pairing_id);
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "DELETE", &local_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "DELETE", &local_path, None).await, StatusCode::OK);
     })
     .await;
 }
@@ -140,7 +125,10 @@ async fn control_scope_forbidden_403() {
 
     assert_eq!(
         error_code(response).await,
-        (StatusCode::FORBIDDEN, crate::control::ControlErrorCode::NoScope)
+        (
+            StatusCode::FORBIDDEN,
+            crate::control::ControlErrorCode::NoScope
+        )
     );
     assert!(r.api.calls().is_empty());
 }
@@ -160,7 +148,10 @@ async fn control_malformed_json_400_code() {
 
     assert_eq!(
         error_code(response).await,
-        (StatusCode::BAD_REQUEST, crate::control::ControlErrorCode::BadRequest)
+        (
+            StatusCode::BAD_REQUEST,
+            crate::control::ControlErrorCode::BadRequest
+        )
     );
     assert!(r.api.calls().is_empty());
 }
@@ -203,7 +194,10 @@ async fn control_unknown_route_404() {
 
     assert_eq!(
         error_code(response).await,
-        (StatusCode::NOT_FOUND, crate::control::ControlErrorCode::NotFound)
+        (
+            StatusCode::NOT_FOUND,
+            crate::control::ControlErrorCode::NotFound
+        )
     );
 }
 
@@ -222,7 +216,10 @@ async fn retired_calendar_ingest_route_returns_control_not_found() {
 
     assert_eq!(
         error_code(response).await,
-        (StatusCode::NOT_FOUND, crate::control::ControlErrorCode::NotFound)
+        (
+            StatusCode::NOT_FOUND,
+            crate::control::ControlErrorCode::NotFound
+        )
     );
 }
 
@@ -284,7 +281,10 @@ async fn authenticated_service_resource_exhausted_keeps_typed_http_envelope() {
     let error: crate::control::ErrorBody = serde_json::from_slice(&bytes).unwrap();
 
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(error.code, crate::control::ControlErrorCode::ResourceExhausted);
+    assert_eq!(
+        error.code,
+        crate::control::ControlErrorCode::ResourceExhausted
+    );
     assert_eq!(
         error.error,
         "resource exhausted: recording issue fixture queue is full"
@@ -1982,4 +1982,3 @@ async fn http_auth_returns_safe_error_when_store_mutex_is_poisoned() {
         "poison response was not the safe internal error: {body:?}"
     );
 }
-

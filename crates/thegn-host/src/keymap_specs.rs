@@ -2765,15 +2765,17 @@ mod tests {
 
     #[test]
     fn tui_default_chords_tsv_matches_action_specs() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/tui-default-chords.tsv");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test/tui-default-chords.tsv"
+        );
         let expected = render_tui_default_chords();
         if std::env::var("THEGN_BLESS").is_ok_and(|value| value == "1") {
             std::fs::write(path, expected).expect("write TUI default chord table");
         } else {
             let actual = std::fs::read_to_string(path).expect("read TUI default chord table");
             assert_eq!(
-                actual,
-                expected,
+                actual, expected,
                 "test/tui-default-chords.tsv is stale against ACTION_SPECS; run THEGN_BLESS=1 cargo nextest run -p thegn-host tui_default_chords_tsv"
             );
         }

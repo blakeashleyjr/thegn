@@ -431,4 +431,3 @@ async fn issues_create_requires_write_scope_before_the_api_call() {
         Some(format!("issues_create_confined:Lead follow-up:{LEAD_LABEL}").as_str())
     );
 }
-

@@ -77,11 +77,8 @@ pub(crate) fn item_exists(_service: &str, _account: &str) -> bool {
         static NEVER: AtomicBool = AtomicBool::new(false);
         let mut command = Command::new("/usr/bin/security");
         command.args(["find-generic-password", "-s", _service, "-a", _account]);
-        let result = crate::agent_run::bounded::run_bounded(
-            &mut command,
-            Duration::from_secs(5),
-            &NEVER,
-        );
+        let result =
+            crate::agent_run::bounded::run_bounded(&mut command, Duration::from_secs(5), &NEVER);
         matches!(
             result.outcome,
             crate::agent_run::bounded::AgentRunOutcome::Exited(status) if status.success()
@@ -111,11 +108,8 @@ pub(crate) fn read_secret(_service: &str, _account: &str) -> anyhow::Result<Opti
             _account,
             "-w",
         ]);
-        let result = crate::agent_run::bounded::run_bounded(
-            &mut command,
-            Duration::from_secs(5),
-            &NEVER,
-        );
+        let result =
+            crate::agent_run::bounded::run_bounded(&mut command, Duration::from_secs(5), &NEVER);
         match result.outcome {
             crate::agent_run::bounded::AgentRunOutcome::Exited(status) if status.success() => {
                 let stdout = result.stdout;
@@ -137,7 +131,9 @@ pub(crate) fn read_secret(_service: &str, _account: &str) -> anyhow::Result<Opti
             }
             crate::agent_run::bounded::AgentRunOutcome::Exited(status) => Err(anyhow::anyhow!(
                 "reading the login's Keychain item failed: exit {}",
-                status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
+                status
+                    .code()
+                    .map_or_else(|| "signal".to_string(), |code| code.to_string())
             )),
             crate::agent_run::bounded::AgentRunOutcome::Spawn(_) => Err(anyhow::anyhow!(
                 "reading the login's Keychain item failed: spawn failed"
@@ -173,11 +169,8 @@ pub(crate) fn delete_item(_service: &str, _account: &str) {
         static NEVER: AtomicBool = AtomicBool::new(false);
         let mut command = Command::new("/usr/bin/security");
         command.args(["delete-generic-password", "-s", _service, "-a", _account]);
-        let result = crate::agent_run::bounded::run_bounded(
-            &mut command,
-            Duration::from_secs(5),
-            &NEVER,
-        );
+        let result =
+            crate::agent_run::bounded::run_bounded(&mut command, Duration::from_secs(5), &NEVER);
         if !matches!(
             result.outcome,
             crate::agent_run::bounded::AgentRunOutcome::Exited(status) if status.success()
@@ -225,7 +218,9 @@ mod tests {
     fn lead_logged_in_accepts_the_file_without_probing() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(".credentials.json"), "credentials").unwrap();
-        assert!(super::lead_logged_in(root.path(), true, &|_| panic!("unexpected probe")));
+        assert!(super::lead_logged_in(root.path(), true, &|_| panic!(
+            "unexpected probe"
+        )));
     }
 
     #[test]
@@ -234,7 +229,9 @@ mod tests {
         let expected = super::claude_service(&root.path().to_string_lossy());
         assert!(super::lead_logged_in(root.path(), true, &|service| service == expected));
         assert!(!super::lead_logged_in(root.path(), true, &|_| false));
-        assert!(!super::lead_logged_in(root.path(), false, &|_| panic!("unexpected probe")));
+        assert!(!super::lead_logged_in(root.path(), false, &|_| panic!(
+            "unexpected probe"
+        )));
     }
 
     #[cfg(unix)]
@@ -246,6 +243,8 @@ mod tests {
         std::fs::create_dir(&home).unwrap();
         std::fs::write(&source, "credentials").unwrap();
         std::os::unix::fs::symlink(source, home.join(".credentials.json")).unwrap();
-        assert!(!super::lead_logged_in(&home, false, &|_| panic!("unexpected probe")));
+        assert!(!super::lead_logged_in(&home, false, &|_| panic!(
+            "unexpected probe"
+        )));
     }
 }

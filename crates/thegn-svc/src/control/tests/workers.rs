@@ -205,4 +205,3 @@ async fn refused_worker_approval_is_audited_as_no_scope_never_ok() {
     let seen = outcomes(&captured.records());
     assert_eq!(seen, ["no_scope", "lead_confined", "device_policy", "ok"]);
 }
-

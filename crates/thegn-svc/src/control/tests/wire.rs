@@ -224,4 +224,3 @@ async fn plugins_status_route_requires_read_scope_and_serves_the_api_result() {
     );
     assert_eq!(api.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
-

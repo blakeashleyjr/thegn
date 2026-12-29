@@ -165,7 +165,10 @@ fn agent_hook_source_extracts_worktree_for_audit_attribution() {
         crate::control::agent_hook_worktree("agent-hook:claude@/work/tree"),
         Some("/work/tree")
     );
-    assert_eq!(crate::control::agent_hook_worktree("agent-hook:claude"), None);
+    assert_eq!(
+        crate::control::agent_hook_worktree("agent-hook:claude"),
+        None
+    );
     assert_eq!(crate::control::agent_hook_worktree("api"), None);
 }
 
@@ -207,7 +210,10 @@ fn agent_hook_source_with_an_at_in_the_agent_name_keeps_the_whole_worktree() {
         crate::control::agent_hook_worktree("agent-hook:claude@relative"),
         Some("relative")
     );
-    assert_eq!(crate::control::agent_hook_worktree("agent-hook:claude@"), Some(""));
+    assert_eq!(
+        crate::control::agent_hook_worktree("agent-hook:claude@"),
+        Some("")
+    );
 }
 
 /// Regression (THE-3416): HTTP mutating handlers whose target is in the body
@@ -480,4 +486,3 @@ async fn path_targeted_mutations_name_their_resource_in_the_audit_record() {
         );
     }
 }
-

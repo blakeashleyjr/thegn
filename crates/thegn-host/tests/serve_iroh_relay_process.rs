@@ -623,7 +623,10 @@ fn pair_phone_prints_a_qr_code_and_no_http_link() {
             !text.contains("http://") && !text.contains("https://"),
             "{text}"
         );
-        assert!(!text.contains("tgp1_"), "the code is only in the QR: {text}");
+        assert!(
+            !text.contains("tgp1_"),
+            "the code is only in the QR: {text}"
+        );
     }
     assert!(stdout.contains("one-time pairing code"), "{stdout}");
     assert!(stdout.contains('█'), "{stdout}");

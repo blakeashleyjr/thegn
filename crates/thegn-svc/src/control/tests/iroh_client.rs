@@ -77,7 +77,10 @@ async fn iroh_client_redials_after_a_server_restart_and_after_a_wake() {
     let endpoint = bind_direct_at([22; 32], 0).await.unwrap();
     let address = crate::control::iroh::direct_address(&endpoint).unwrap();
     let port = address.ip_addrs().next().unwrap().port();
-    let server = tokio::spawn(crate::control::iroh::serve(endpoint.clone(), r.state.clone()));
+    let server = tokio::spawn(crate::control::iroh::serve(
+        endpoint.clone(),
+        r.state.clone(),
+    ));
 
     let client = ControlClient::new(ControlAddr::Iroh {
         endpoint: address,
@@ -1101,4 +1104,3 @@ async fn relay_policy_custom_rejects_empty_url_list() {
         .unwrap_err();
     assert!(err.to_string().contains("at least one relay URL"), "{err}");
 }
-

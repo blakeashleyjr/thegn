@@ -596,8 +596,18 @@ pub fn defaults() -> Vec<Binding> {
             true,
             UiAction::SummonWorktree(n),
         );
-        add(one(ch(ctrl, char::from(b'0' + n))), g, true, UiAction::SummonProject(n));
-        add(one(ch(ctrl | alt, char::from(b'0' + n))), g, false, UiAction::SummonPin(n));
+        add(
+            one(ch(ctrl, char::from(b'0' + n))),
+            g,
+            true,
+            UiAction::SummonProject(n),
+        );
+        add(
+            one(ch(ctrl | alt, char::from(b'0' + n))),
+            g,
+            false,
+            UiAction::SummonPin(n),
+        );
     }
     for (key, m) in [
         (Key::Left, Move::Left),
@@ -606,7 +616,12 @@ pub fn defaults() -> Vec<Binding> {
         (Key::Down, Move::Down),
     ] {
         add(one(named(ctrl, key)), g, true, UiAction::FocusPane(m));
-        add(one(named(ctrl | shift, key)), g, false, UiAction::ResizePane(m));
+        add(
+            one(named(ctrl | shift, key)),
+            g,
+            false,
+            UiAction::ResizePane(m),
+        );
     }
     for (key, action) in [
         ('h', UiAction::FocusPane(Move::Left)),
@@ -639,8 +654,18 @@ pub fn defaults() -> Vec<Binding> {
         };
         add(one(ch(mods, key)), g, false, action);
     }
-    add(one(ch(ctrl | shift, 'h')), g, false, UiAction::SearchReplaceOpen);
-    add(one(ch(ctrl | alt | shift, 'c')), g, false, UiAction::CopySelection);
+    add(
+        one(ch(ctrl | shift, 'h')),
+        g,
+        false,
+        UiAction::SearchReplaceOpen,
+    );
+    add(
+        one(ch(ctrl | alt | shift, 'c')),
+        g,
+        false,
+        UiAction::CopySelection,
+    );
     for (key, action) in [
         (Key::Down, UiAction::NextProject),
         (Key::Up, UiAction::PrevProject),
@@ -650,18 +675,39 @@ pub fn defaults() -> Vec<Binding> {
     for (seq, action) in [
         (vec![ch(alt, 'm'), ch(none, 'n')], UiAction::MediaNext),
         (vec![ch(alt, 'm'), ch(none, 'p')], UiAction::MediaPrevious),
-        (vec![ch(alt, 'm'), ch(none, 's')], UiAction::MediaShuffleToggle),
+        (
+            vec![ch(alt, 'm'), ch(none, 's')],
+            UiAction::MediaShuffleToggle,
+        ),
         (vec![ch(alt, 'm'), ch(none, 'r')], UiAction::MediaLoopCycle),
         (vec![ch(alt, 'm'), ch(none, 'k')], UiAction::MediaVolumeUp),
         (vec![ch(alt, 'm'), ch(none, 'j')], UiAction::MediaVolumeDown),
-        (vec![ch(alt, 'm'), ch(none, '.')], UiAction::MediaSeekForward),
+        (
+            vec![ch(alt, 'm'), ch(none, '.')],
+            UiAction::MediaSeekForward,
+        ),
         (vec![ch(alt, 'm'), ch(none, ',')], UiAction::MediaSeekBack),
-        (vec![ch(alt, 'm'), ch(none, ']')], UiAction::MediaChapterNext),
-        (vec![ch(alt, 'm'), ch(none, '[')], UiAction::MediaChapterPrev),
+        (
+            vec![ch(alt, 'm'), ch(none, ']')],
+            UiAction::MediaChapterNext,
+        ),
+        (
+            vec![ch(alt, 'm'), ch(none, '[')],
+            UiAction::MediaChapterPrev,
+        ),
         (vec![ch(alt, 'm'), ch(none, 'v')], UiAction::MediaFullscreen),
-        (vec![ch(alt, 'm'), ch(none, 'l')], UiAction::MediaSelectPlaylist),
-        (vec![ch(alt, 'm'), ch(none, 'o')], UiAction::MediaSelectPlayer),
-        (vec![ch(alt, 'm'), named(none, Key::Enter)], UiAction::MediaOpenPanel),
+        (
+            vec![ch(alt, 'm'), ch(none, 'l')],
+            UiAction::MediaSelectPlaylist,
+        ),
+        (
+            vec![ch(alt, 'm'), ch(none, 'o')],
+            UiAction::MediaSelectPlayer,
+        ),
+        (
+            vec![ch(alt, 'm'), named(none, Key::Enter)],
+            UiAction::MediaOpenPanel,
+        ),
         (vec![ch(alt, 'm'), ch(none, 'm')], UiAction::MediaPlayPause),
     ] {
         add(seq.into_iter().map(Step::Chord).collect(), g, true, action);
@@ -1471,6 +1517,6 @@ pub fn conflicts(bindings: &[Binding], leader: &Chord) -> Vec<Conflict> {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod tests;

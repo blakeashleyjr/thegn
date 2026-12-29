@@ -593,7 +593,10 @@ async fn the_default_confined_input_fails_closed() {
         .send_input_confined("w1", b"hi".to_vec(), caller)
         .await
         .unwrap_err();
-    assert!(matches!(err, crate::control::ControlError::FailedPrecondition(_)));
+    assert!(matches!(
+        err,
+        crate::control::ControlError::FailedPrecondition(_)
+    ));
     assert!(
         err.to_string()
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
@@ -653,10 +656,12 @@ async fn the_default_confined_open_fails_closed() {
         .open_confined(OpenSpec::default(), caller)
         .await
         .unwrap_err();
-    assert!(matches!(err, crate::control::ControlError::FailedPrecondition(_)));
+    assert!(matches!(
+        err,
+        crate::control::ControlError::FailedPrecondition(_)
+    ));
     assert!(
         err.to_string()
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
     );
 }
-

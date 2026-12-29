@@ -139,7 +139,6 @@ the `dev` channel the clamp MUST be a no-op.
 - **WHEN** a stable binary loads `[issues] providers = ["linear", "github", "kaneo"]`
 - **THEN** the resolved providers remain `["linear", "github", "kaneo"]`
 
-
 ### Requirement: Experimental CLI verbs are refused in the stable channel
 
 thegn SHALL refuse the experimental `lead` verb in the stable channel with a

@@ -920,7 +920,10 @@ async fn device_token_from_tcp_is_401() {
     )
     .unwrap();
 
-    assert_eq!(response_body.code, crate::control::ControlErrorCode::Unauthorized);
+    assert_eq!(
+        response_body.code,
+        crate::control::ControlErrorCode::Unauthorized
+    );
     assert_eq!(response_body.error, "invalid or revoked token");
     assert_eq!(response_body.code, unknown_body.code);
     assert_eq!(response_body.error, unknown_body.error);
@@ -1057,14 +1060,15 @@ async fn peer_mismatch_does_not_slide_device_expiry() {
             "GET",
             "/v1/me",
             Some(&minted.token),
-            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId(
+                "other-peer".into()
+            )),
         )
         .await,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        r.db
-            .lock()
+        r.db.lock()
             .unwrap()
             .pairing_by_id(&minted.row.pairing_id)
             .unwrap()
@@ -1078,15 +1082,14 @@ async fn peer_mismatch_does_not_slide_device_expiry() {
         device_call(&r, "GET", "/v1/me", Some(&minted.token)).await,
         StatusCode::OK
     );
-    let slid = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&minted.row.pairing_id)
-        .unwrap()
-        .unwrap()
-        .expires_at
-        .unwrap();
+    let slid =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .unwrap();
     assert!(slid > expires_at, "matching peer slides the idle expiry");
 }
 
@@ -1296,7 +1299,10 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
     let mut table: Vec<(&str, &str, String, u16)> = Vec::new();
     let mut bad: Vec<String> = Vec::new();
     let mut passed: BTreeSet<&str> = BTreeSet::new();
-    for route in crate::control::routes::ROUTES.iter().filter(|r| !r.caps.is_empty()) {
+    for route in crate::control::routes::ROUTES
+        .iter()
+        .filter(|r| !r.caps.is_empty())
+    {
         for cap in route.caps {
             let allowed = policy.capabilities.contains(*cap);
             // The SSE alias of `events.subscribe` has no API_CALLS row of its
@@ -1369,14 +1375,8 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
                         status == 501
                             && error.1 == Some(crate::control::ControlErrorCode::Unimplemented)
                     }
-                    "me"
-                    | "sessions.list"
-                    | "sessions.snapshot"
-                    | "sessions.wait"
-                    | "sessions.input" =>
-                    {
-                        (200..300).contains(&status)
-                    }
+                    "me" | "sessions.list" | "sessions.snapshot" | "sessions.wait"
+                    | "sessions.input" => (200..300).contains(&status),
                     _ => false,
                 };
                 if reached_handler {
@@ -1735,13 +1735,15 @@ async fn device_approvals_list_is_filtered() {
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, body) = device_post_json(&r, "/v1/approvals/list", &phone, serde_json::json!({})).await;
+    let (status, body) =
+        device_post_json(&r, "/v1/approvals/list", &phone, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["approvals"], serde_json::json!([]));
     assert_eq!(body["pending"].as_array().unwrap().len(), 1);
     assert_eq!(body["pending"][0]["notification_id"], 1);
     let ordinary = token(&r, "write");
-    let (status, body) = post_json(&r, "/v1/approvals/list", &ordinary, serde_json::json!({})).await;
+    let (status, body) =
+        post_json(&r, "/v1/approvals/list", &ordinary, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(body["pending"].as_array().unwrap().len(), 3);
@@ -1760,30 +1762,74 @@ async fn device_answer_outside_allowlist_is_403() {
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, body) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    let (status, body) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(refusal_text(&body).contains("not allowed for this device"), "{body}");
-    assert!(!r.api.calls.lock().unwrap().iter().any(|call| call.starts_with("approvals_answer:")));
-    assert!(captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("device_policy")));
-    assert!(!captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:2")));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":999,"decision":"approve"})).await;
+    assert!(
+        refusal_text(&body).contains("not allowed for this device"),
+        "{body}"
+    );
+    assert!(
+        !r.api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("approvals_answer:"))
+    );
+    assert!(
+        captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("device_policy")
+            )
+    );
+    assert!(
+        !captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("ok")
+                    && record.get("resource").map(String::as_str) == Some("notification:2")
+            )
+    );
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":999,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let ordinary = token(&r, "write");
-    let (status, _) = post_json(&r, "/v1/approvals/answer", &ordinary,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    let (status, _) = post_json(
+        &r,
+        "/v1/approvals/answer",
+        &ordinary,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
     let no_answer_policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-        .to_json().unwrap();
-    let no_answer = device_token_with_scopes(&r, "phone-readonly", "read,write", Some(&no_answer_policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &no_answer,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+        .to_json()
+        .unwrap();
+    let no_answer =
+        device_token_with_scopes(&r, "phone-readonly", "read,write", Some(&no_answer_policy));
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &no_answer,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -1820,23 +1866,53 @@ async fn device_answer_is_audited() {
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":9,"decision":"approve"})).await;
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":9,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(r.api.calls.lock().unwrap().iter().filter(|call| call.as_str() == format!("approvals_answer:device:{}:9", thegn_core::control::parse_token(&phone).unwrap().1.id)).count(), 1);
-    let successes = captured.records().into_iter().filter(|record|
+    assert_eq!(
+        r.api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.as_str()
+                == format!(
+                    "approvals_answer:device:{}:9",
+                    thegn_core::control::parse_token(&phone).unwrap().1.id
+                ))
+            .count(),
+        1
+    );
+    let successes = captured.records().into_iter().filter(|record| {
         record.get("capability").map(String::as_str) == Some("approvals.answer")
             && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:9"));
+            && record.get("resource").map(String::as_str) == Some("notification:9")
+    });
     assert_eq!(successes.count(), 1);
     let read_only = device_token_with_scopes(&r, "phone-read", "read", Some(&policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &read_only,
-        serde_json::json!({"notification_id":9,"decision":"approve"})).await;
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &read_only,
+        serde_json::json!({"notification_id":9,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:9")));
+    assert!(
+        captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("ok")
+                    && record.get("resource").map(String::as_str) == Some("notification:9")
+            )
+    );
 }
 
 /// b155 review: a non-Lead Write token on a token-authenticated listener
@@ -1863,4 +1939,3 @@ async fn approvals_redeem_refuses_token_callers_but_not_implicit_local_admin() {
         StatusCode::NOT_IMPLEMENTED
     );
 }
-

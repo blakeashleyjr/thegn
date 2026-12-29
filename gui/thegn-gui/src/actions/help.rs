@@ -165,7 +165,11 @@ mod tests {
             .iter()
             .find(|e| e.id.as_deref() == Some("help"))
             .unwrap();
-        assert!(help.keys.iter().any(|key| key.label == "F1" && key.browser_safe));
+        assert!(
+            help.keys
+                .iter()
+                .any(|key| key.label == "F1" && key.browser_safe)
+        );
         assert!(by("Ctrl+Shift+Space P").browser_safe && !by("Ctrl+Shift+Space P").yields);
         assert!(!by("Ctrl+Shift+P").browser_safe);
     }

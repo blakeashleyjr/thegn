@@ -48,7 +48,10 @@ mod tests {
             text: Some(" ".into()),
             mods: Mods::CTRL,
         }));
-        assert!(app.palette.is_some(), "Ctrl+Space opens the command palette");
+        assert!(
+            app.palette.is_some(),
+            "Ctrl+Space opens the command palette"
+        );
         for ch in "detach".chars() {
             app.update(key(Key::Char(ch), Some(&ch.to_string())));
         }

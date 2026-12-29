@@ -247,12 +247,9 @@ async fn token_backed_ws_ticket_waits_for_store_without_blocking_executor() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         release_tx.send(()).unwrap();
     });
-    let (stream, _) = ws_with_protocols(
-        &format!("{base}/v1/events"),
-        &ticket_protocols(&ticket),
-    )
-    .await
-    .expect("ticket opens the feed once the store frees");
+    let (stream, _) = ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+        .await
+        .expect("ticket opens the feed once the store frees");
     drop(stream);
     release.await.unwrap();
     assert!(
@@ -534,4 +531,3 @@ async fn raw_status_line(addr: &str, request: &str) -> u16 {
         .and_then(|code| code.parse().ok())
         .unwrap_or_else(|| panic!("no status in {line:?}"))
 }
-

@@ -446,7 +446,11 @@ async fn observer_input_and_resize_are_refused_and_never_reach_the_pty() {
                 panic!("refusal is a JSON text frame");
             };
             let body: crate::control::ErrorBody = serde_json::from_str(&text).unwrap();
-            assert_eq!(body.code, crate::control::ControlErrorCode::NoScope, "{scope}");
+            assert_eq!(
+                body.code,
+                crate::control::ControlErrorCode::NoScope,
+                "{scope}"
+            );
         }
         // Still a live view after the refusals.
         let frame = EventFrame::PaneDelta {
@@ -722,7 +726,10 @@ async fn paste_messages_are_routed_to_the_paste_path() {
         panic!("the refusal is a text frame");
     };
     let body: crate::control::ErrorBody = serde_json::from_str(&text).unwrap();
-    assert_eq!(body.code, crate::control::ControlErrorCode::ResourceExhausted);
+    assert_eq!(
+        body.code,
+        crate::control::ControlErrorCode::ResourceExhausted
+    );
     assert_eq!(
         r.api
             .calls()

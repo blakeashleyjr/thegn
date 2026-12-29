@@ -608,7 +608,10 @@ mod tests {
         assert_eq!(specs.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [3, 7]);
         for (_, spec) in &specs {
             assert_eq!(spec.server_launch_id(), Some("shell"));
-            assert_eq!(spec.cwd.as_deref(), Some(std::path::Path::new("/srv/app/wt")));
+            assert_eq!(
+                spec.cwd.as_deref(),
+                Some(std::path::Path::new("/srv/app/wt"))
+            );
             assert!(spec.env.is_empty() && spec.secret_env_file.is_none());
         }
         assert!(matches!(
