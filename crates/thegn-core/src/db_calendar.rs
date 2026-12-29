@@ -67,7 +67,9 @@ pub(crate) fn migrate_v52(conn: &Connection) -> Result<()> {
 /// incomplete rather than losing every healthy event beside it.
 fn text_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
     Ok(match row.get_ref(index)? {
-        ValueRef::Text(bytes) => std::str::from_utf8(bytes).map(str::to_owned).unwrap_or_default(),
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .unwrap_or_default(),
         _ => String::new(),
     })
 }

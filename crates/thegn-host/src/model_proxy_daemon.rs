@@ -1037,8 +1037,7 @@ fn wait_for_proxy_exit_with(
             return true;
         }
         if target.is_none() {
-            target = listen_addr(old_cfg).ok().zip(load_secret()
-                .ok());
+            target = listen_addr(old_cfg).ok().zip(load_secret().ok());
         }
         target
             .as_ref()

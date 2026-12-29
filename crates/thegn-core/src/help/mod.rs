@@ -10,6 +10,7 @@
 //! test that keeps every action documented.
 
 pub mod config_ref;
+pub mod env_ref;
 pub mod frontmatter;
 pub mod markdown;
 pub mod registry;

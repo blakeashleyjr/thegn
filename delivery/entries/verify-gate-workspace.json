@@ -1,0 +1,13 @@
+{
+  "change": "verify-gate-workspace",
+  "archive_path": "openspec/changes/archive/2026-10-19-verify-gate-workspace/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-597",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Fail closed on gate lock or linked-checkout identity failure; never purge unknown reused gate paths."
+}

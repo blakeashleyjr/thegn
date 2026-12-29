@@ -162,7 +162,7 @@ macro_rules! for_each_control_route {
             preview_fetch [] POST "preview.fetch" "/v1/preview/fetch",
                 PreviewFetchRequest => "PreviewFetchRequest", PreviewFetchReply => "PreviewFetchReply";
             git_status [] GET "git.status" "/v1/git/status",
-                WorktreeQuery => "WorktreeQuery", Value => "{files:[GitFileStatus]}";
+                WorktreeQuery => "WorktreeQuery", GitStatusReply => "GitStatusReply";
             git_stage [] POST "git.stage" "/v1/git/stage",
                 StageBody => "StageBody", Value => "{staged}";
             git_commit [] POST "git.commit" "/v1/git/commit",
@@ -174,7 +174,7 @@ macro_rules! for_each_control_route {
             merge_clear [] POST "merge.clear" "/v1/merge/clear",
                 MergeBody => "MergeBody", Value => "{cleared}";
             pr_status [] GET "pr.status" "/v1/pr/status",
-                () => "—", Value => "{prs:[PrStatusRow]}";
+                () => "—", PrStatusReply => "PrStatusReply";
             pr_queue_list [] GET "pr_queue.list" "/v1/pr_queue",
                 PrQueueQuery => "PrQueueQuery", PrQueueListReply => "PrQueueListReply";
             pr_queue_add [] POST "pr_queue.add" "/v1/pr_queue/add",
@@ -194,7 +194,7 @@ macro_rules! for_each_control_route {
             placement_inspect [] POST "placement.inspect" "/v1/placement/inspect",
                 PlacementInspectQuery => "PlacementInspectQuery", PlacementInspectReply => "PlacementInspectReply";
             ci_runs [] GET "ci.runs" "/v1/ci/runs",
-                CiRunsQuery => "{worktree, limit}", CiRunsReply => "CiRunsReply";
+                CiRunsQuery => "CiRunsQuery", CiRunsReply => "CiRunsReply";
             ci_logs [] GET "ci.logs" "/v1/ci/logs",
                 CiLogsQuery => "{worktree, run, job, tail_lines}", CiLogsReply => "CiLogsReply";
             ci_rerun [] POST "ci.rerun" "/v1/ci/rerun",
@@ -215,62 +215,62 @@ macro_rules! for_each_control_route {
                 ToolRunRequest => "ToolRunRequest", SessionInfo => "SessionInfo";
             // Lead tool surface (THE-2172).
             overview_get [] POST "overview.get" "/v1/overview",
-                Value => "{workspace, limit}", Value => "{OverviewReply}";
+                Value => "OverviewRequest", Value => "OverviewReply";
             producers_status [] POST "producers.status" "/v1/producers/status",
-                Value => "{}", Value => "{ProducersStatusReply}";
+                EmptyRequest => "EmptyRequest", Value => "ProducersStatusReply";
             notifications_list [] POST "notifications.list" "/v1/notifications/list",
-                Value => "{kind, unread, since, worktree, limit}", Value => "{notifications:[Notification], unread_total}";
+                Value => "NotificationsListRequest", Value => "NotificationsListReply";
             notifications_ack [] POST "notifications.ack" "/v1/notifications/ack",
-                Value => "{id, all, worktree}", Value => "{acked}";
+                Value => "NotificationsAckRequest", Value => "NotificationsAckReply";
             automations_put [] POST "automations.put" "/v1/automations/put",
-                Value => "{rule: AutomationRuleConfig}", Value => "{id, created, inert_reason}";
+                Value => "LeadRulePut", Value => "LeadRulePutReply";
             automations_rm [] POST "automations.rm" "/v1/automations/rm",
-                Value => "{name}", Value => "{removed}";
+                Value => "LeadRuleRm", Value => "LeadRuleRmReply";
             automations_enable [] POST "automations.enable" "/v1/automations/enable",
-                Value => "{name, enabled}", Value => "{name, enabled}";
+                Value => "LeadRuleEnable", Value => "LeadRuleEnableReply";
             automations_runs [] POST "automations.runs" "/v1/automations/runs",
-                Value => "{rule, limit}", Value => "{runs:[AutomationRunRow]}";
+                Value => "AutomationRunsQuery", Value => "AutomationRunsReply";
             approvals_list [] POST "approvals.list" "/v1/approvals/list",
-                Value => "{issue_id, limit}", Value => "{approvals:[ApprovalView], pending:[PendingApproval]}";
+                Value => "ApprovalsListRequest", Value => "ApprovalsListReply";
             approvals_request [] POST "approvals.request" "/v1/approvals/request",
-                Value => "{issue_id, stage, commit_sha, worktree, reason}", Value => "{requested, notification_id}";
+                Value => "ApprovalRequest", Value => "ApprovalsRequestReply";
             approvals_resolve [] POST "approvals.resolve" "/v1/approvals/resolve",
-                Value => "{ApprovalResolve}", Value => "{resolved}";
+                Value => "ApprovalResolve", Value => "ApprovalResolvedReply";
             merge_drain [] POST "merge.drain" "/v1/merge/drain",
-                Value => "{worktree}", Value => "{started, repo, pid}";
+                Value => "MergeDrainRequest", Value => "MergeDrainReply";
             // Automation kill switch (THE-2197): no arguments.
             automations_pause [] POST "automations.pause" "/v1/automations/pause",
-                Value => "{}", Value => "{paused}";
+                EmptyRequest => "EmptyRequest", Value => "AutomationsPauseReply";
             automations_resume [] POST "automations.resume" "/v1/automations/resume",
-                Value => "{}", Value => "{paused}";
+                EmptyRequest => "EmptyRequest", Value => "AutomationsPauseReply";
             // b155 Lead spine.
             approvals_redeem [] POST "approvals.redeem" "/v1/approvals/redeem",
-                Value => "{nonce, decision}", Value => "{resolved}";
+                Value => "ApprovalRedeem", Value => "ApprovalAnswerReply";
             approvals_answer [] POST "approvals.answer" "/v1/approvals/answer",
-                Value => "ApprovalAnswer", Value => "{resolved, issue_id, stage}";
+                Value => "ApprovalAnswer", Value => "ApprovalAnswerReply";
             automations_halt [] POST "automations.halt" "/v1/automations/halt",
-                Value => "{keep_sessions}", Value => "{paused, killed}";
+                Value => "HaltRequest", Value => "HaltReply";
             // Agent-only cloud workers (THE-2878).
             workers_spawn [] POST "workers.spawn" "/v1/workers/spawn",
-                Value => "{env, worktree, prompt, billing, model, effort, budget_usd, issue_id}", Value => "{worker: WorkerView}";
+                Value => "WorkerSpawnRequest", Value => "WorkerSpawnReply";
             workers_list [] POST "workers.list" "/v1/workers/list",
-                Value => "{env, active}", Value => "{workers:[WorkerView]}";
+                Value => "WorkerListRequest", Value => "WorkerListReply";
             workers_status [] POST "workers.status" "/v1/workers/status",
-                Value => "{id}", Value => "{worker: WorkerView}";
+                Value => "WorkerIdRequest", Value => "WorkerStatusReply";
             workers_transcript [] POST "workers.transcript" "/v1/workers/transcript",
-                Value => "{id, after_seq, limit}", Value => "{id, events:[WorkerEventView], next_after_seq}";
+                Value => "WorkerTranscriptRequest", Value => "WorkerTranscriptReply";
             workers_send [] POST "workers.send" "/v1/workers/send",
-                Value => "{id, message}", Value => "{sent}";
+                Value => "WorkerSendRequest", Value => "WorkerSendReply";
             workers_interrupt [] POST "workers.interrupt" "/v1/workers/interrupt",
-                Value => "{id}", Value => "{interrupted}";
+                Value => "WorkerIdRequest", Value => "WorkerInterruptReply";
             workers_collect [] POST "workers.collect" "/v1/workers/collect",
-                Value => "{id}", Value => "{id, artifacts, bundle, landed, landed_note}";
+                Value => "WorkerIdRequest", Value => "WorkerCollectReply";
             workers_cancel [] POST "workers.cancel" "/v1/workers/cancel",
-                Value => "{id}", Value => "{cancelled, worker: WorkerView}";
+                Value => "WorkerIdRequest", Value => "WorkerCancelReply";
             workers_approve [] POST "workers.approve" "/v1/workers/approve",
-                Value => "{id, request_id, allow}", Value => "{approved}";
+                Value => "WorkerApproveRequest", Value => "WorkerApproveReply";
             mcp_proxy_profile_env [] POST "mcp_proxy.profile_env" "/v1/mcp_proxy/profile_env",
-                Value => "{profile}", Value => "{env}";
+                ProfileEnvRequest => "ProfileEnvRequest", ProfileEnvReply => "ProfileEnvReply";
             mcp_proxy_status [] GET "mcp_proxy.status" "/v1/mcp_proxy/status",
                 () => "—", Value => "{enabled, daemon_owned, upstreams}";
             mcp_proxy_reload [] POST "mcp_proxy.reload" "/v1/mcp_proxy/reload",

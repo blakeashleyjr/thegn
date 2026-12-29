@@ -1875,8 +1875,18 @@ mod tests {
     fn upsert_issue_account_provider_change_drops_stale_fields() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("accts.toml");
-        upsert_issue_account(&p, "w", "jira", "env:J", "", "", "https://j.example", "a@b.c", "P")
-            .unwrap();
+        upsert_issue_account(
+            &p,
+            "w",
+            "jira",
+            "env:J",
+            "",
+            "",
+            "https://j.example",
+            "a@b.c",
+            "P",
+        )
+        .unwrap();
         upsert_issue_account(&p, "w", "linear", "", "TEAM", "", "", "", "").unwrap();
         let doc = std::fs::read_to_string(&p)
             .unwrap()
@@ -2233,7 +2243,11 @@ mod tests {
     #[test]
     fn promote_agent_writes_resume_only_for_resumable_plain_commands() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, command) in [("pi", "pi"), ("aider", "aider"), ("claude", "claude --fast")] {
+        for (name, command) in [
+            ("pi", "pi"),
+            ("aider", "aider"),
+            ("claude", "claude --fast"),
+        ] {
             let path = dir.path().join(format!("{name}.toml"));
             std::fs::write(&path, "").unwrap();
             promote_agent(&path, name, command, &[]).unwrap();

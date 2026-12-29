@@ -1,0 +1,7 @@
+{
+  "issue": "THE-361",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "contain-managed-tool-installers"
+  ]
+}

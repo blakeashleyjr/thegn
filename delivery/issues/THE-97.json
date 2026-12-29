@@ -1,0 +1,8 @@
+{
+  "issue": "THE-97",
+  "project": "Alpha Reliability & State Compatibility",
+  "changes": [
+    "harden-remote-teardown-proof",
+    "self-maintaining-state"
+  ]
+}

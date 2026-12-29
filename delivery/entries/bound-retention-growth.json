@@ -1,0 +1,12 @@
+{
+  "change": "bound-retention-growth",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-3012",
+      "project": "Host Lifecycle & Reliability"
+    }
+  ],
+  "summary": "Finite storage retention across replay, state tables, logs, caches, and live terminal cells; runner evidence remains outstanding."
+}

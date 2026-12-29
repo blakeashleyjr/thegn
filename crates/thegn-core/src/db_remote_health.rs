@@ -230,7 +230,8 @@ mod tests {
         let now = 10 * EVENT_MAX_AGE_MS;
         db.add_remote_event("e/quiet", now - EVENT_MAX_AGE_MS - 1, "restart", "{}")
             .unwrap();
-        db.add_remote_event("e/other", now, "oom_kill", "{}").unwrap();
+        db.add_remote_event("e/other", now, "oom_kill", "{}")
+            .unwrap();
         let stored: i64 = db
             .conn()
             .query_row(

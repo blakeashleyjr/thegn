@@ -19,9 +19,8 @@ static QUOTA_RESET_TIMESTAMP: LazyLock<Regex> =
 // boundary class is positive (ASCII JSON whitespace and closing delimiters, the
 // escaped-quote backslash of a stringified error, or end of input) so stray
 // punctuation or non-ASCII bytes (`30/2`, `1700000000é`) are rejected too.
-static RESETS_AT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"resets_at\\?"\s*:\s*([0-9]+)(?:[ \t\r\n,}\]"\\]|$)"#).unwrap()
-});
+static RESETS_AT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"resets_at\\?"\s*:\s*([0-9]+)(?:[ \t\r\n,}\]"\\]|$)"#).unwrap());
 static RESETS_IN_SECONDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"resets_in_seconds\\?"\s*:\s*([0-9]+(?:\.[0-9]+)?)(?:[ \t\r\n,}\]"\\]|$)"#)
         .unwrap()

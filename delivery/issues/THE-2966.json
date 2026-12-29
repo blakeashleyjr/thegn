@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2966",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "remote-worktree-command-snapshot"
+  ]
+}

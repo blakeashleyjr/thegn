@@ -340,15 +340,11 @@ mod tests {
         let boot = cfg_serving("lead", "old");
         let detail = "configuration admission failed: config file: /home/test/thegn.toml: \
             unknown grant kind at mcp_servers.git.grants[0].kind";
-        let unavailable = |caller: &ProfileEnvCaller| match serve(
-            &boot,
-            || Err(detail.into()),
-            caller,
-            "lead",
-        ) {
-            Err(ControlError::Unavailable(message)) => message,
-            other => panic!("expected Unavailable, got {other:?}"),
-        };
+        let unavailable =
+            |caller: &ProfileEnvCaller| match serve(&boot, || Err(detail.into()), caller, "lead") {
+                Err(ControlError::Unavailable(message)) => message,
+                other => panic!("expected Unavailable, got {other:?}"),
+            };
 
         let lead = unavailable(&caller(Some("lead"), false));
         assert!(

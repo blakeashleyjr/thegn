@@ -738,7 +738,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "test fixture invokes git off the event loop")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture invokes git off the event loop"
+    )]
     fn doctor_lists_pipeline_warnings_and_the_unbound_overlay_with_its_fix() {
         use thegn_core::config_pipeline::PipelineStage;
         let state = crate::testenv::IsolatedState::new();
@@ -790,7 +793,10 @@ mod tests {
         let body = "[observe]\nenabled = true\n";
         for _ in 0..3 {
             let warnings = thegn_core::config_validate::retired_section_warnings(body);
-            assert_eq!(warnings, ["[observe] is no longer supported and is ignored"]);
+            assert_eq!(
+                warnings,
+                ["[observe] is no longer supported and is ignored"]
+            );
         }
         assert!(thegn_core::config_validate::retired_section_warnings("[ui]\n").is_empty());
     }

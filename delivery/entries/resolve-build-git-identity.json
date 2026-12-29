@@ -1,0 +1,13 @@
+{
+  "change": "resolve-build-git-identity",
+  "archive_path": "openspec/changes/archive/2026-10-21-resolve-build-git-identity/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-575",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Resolve checkout Git identity and keep unchanged linked builds fresh."
+}
