@@ -3741,7 +3741,9 @@ async fn device_token_from_other_iroh_peer_is_401() {
             "GET /v1/me HTTP/1.1\r\nHost: thegn-daemon\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         );
         send.write_all(request.as_bytes()).await.unwrap();
-        send.finish().unwrap();
+        // Do not finish `send` yet: the server does not allow HTTP half-close,
+        // so an early EOF can abort the request before it is answered.
+        // `Connection: close` ends the read.
         let response = recv.read_to_end(64 * 1024).await.unwrap();
         let response = String::from_utf8(response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -6636,6 +6638,8 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         reconnect.me().await.unwrap()["scopes"].as_str(),
         Some("read")
     );
+    // Redemption has already recorded its pairing publish.
+    let calls_before = r.api.calls();
     let shutdown_error = reconnect
         .call_raw("POST", "/v1/daemon/shutdown", None)
         .await
@@ -6647,8 +6651,9 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         Some(403),
         "read-only direct pairing must receive a forbidden response"
     );
-    assert!(
-        r.api.calls().is_empty(),
+    assert_eq!(
+        r.api.calls(),
+        calls_before,
         "unauthorized direct shutdown must not reach the API"
     );
 
@@ -7079,7 +7084,10 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
                     tokio::io::join(recv, send),
                     "POST",
                     "/v1/pair",
-                    None,
+                    super::client::RequestPeer {
+                        host: "thegn-iroh",
+                        token: None,
+                    },
                     Some(serde_json::json!({ "code": code, "label": "phone" })),
                     std::time::Duration::from_secs(5),
                     64 * 1024,
@@ -7442,8 +7450,11 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     );
     let mut device_row = code.row.clone();
     device_row.device_kind = Some("phone".into());
-    device_row.device_policy =
-        Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+    device_row.device_policy = Some(
+        thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+            .to_json()
+            .unwrap(),
+    );
     r.db.lock().unwrap().put_pairing(&device_row).unwrap();
     let ordinary_code = auth::mint(
         TokenKind::PairingCode,
