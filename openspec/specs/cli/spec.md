@@ -826,6 +826,21 @@ it; a missing trusted attestation SHALL name that requirement.
 - **THEN** `set-status done` is not gated and behaves exactly as it did before
   this change
 
+#### Scenario: Reap closes a plain tracked run by its exit code
+
+- **WHEN** `dispatch reap --apply` or the daemon's periodic reaper plans a
+  `running` row that has no stage and no artifact path, and whose worker has a
+  durable exit stamp
+- **THEN** exit code 0 closes the row `done` without an artifact, report or gate
+  attestation, fenced on the observed run and status
+- **AND** a non-zero exit code is closed `failed` by the CLI and parked in
+  `waiting_human` by the daemon, with a note that says so
+- **AND** an unobserved exit code is parked in `waiting_human` by both, with a
+  note that names a possible daemon restart, and a later reap does not fail it
+- **AND** a session that reported 0 but whose retained output ends in the SSH
+  pane refusal is stamped with the refusal exit code before any reap reads it
+- **AND** a row that names an artifact path keeps the handoff classification
+
 #### Scenario: Reap does not auto-close a row the done gate would refuse
 
 - **WHEN** `dispatch reap --apply` (or the daemon's periodic reaper) plans a

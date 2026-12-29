@@ -1359,6 +1359,17 @@ that same requirement in its completion verdict and shows the attestation state.
 The worker's own `gate:` line is a claim, not evidence. `--force --why` remains
 the recorded override.
 
+A plain tracked row (no stage, no artifact) has no handoff to gate: once its
+worker has exited, `dispatch reap` closes it `done` on exit 0 and `failed` on any
+other code.
+When no exit code was observed (the hosting daemon restarted), it parks the row
+in `waiting_human` with a note, and later reaps leave it there until you set its
+status.
+The daemon's periodic reap also closes exit 0 as `done`, but parks every other
+outcome.
+An SSH pane that refused to start counts as exit 125, even when the transport
+reported 0.
+
 `dispatch reap` also offers to fail a daemon-parked plain `waiting_human` row when its session
 is absent from the verified roster of the daemon serving the local dispatch
 ledger. An unavailable or unverified roster leaves the row unchanged. Use

@@ -273,7 +273,7 @@ impl WaitStatus {
         }
     }
 
-    fn exit_code(self) -> Option<i32> {
+    pub(crate) fn exit_code(self) -> Option<i32> {
         match self {
             WaitStatus::Exited(code) => code,
             WaitStatus::Timeout => None,
@@ -340,7 +340,7 @@ fn snapshot_history(bytes: &[u8]) -> Option<&[u8]> {
 /// Refusal evidence comes from retained launch history when available. The
 /// displayed tail still uses the full repaint, but classification sees rows
 /// before the snapshot's clear-and-home sequence in their original order.
-fn refusal_evidence(raw: &[u8]) -> String {
+pub(crate) fn refusal_evidence(raw: &[u8]) -> String {
     snapshot_history(raw).map_or_else(|| strip_ansi(raw), strip_ansi)
 }
 
