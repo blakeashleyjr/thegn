@@ -15,11 +15,18 @@ them, so keyboard-visible viewport sizing remains unverified. The initial
 build is a demo shell; pairing and secure credential storage are separate
 outstanding work.
 
-Each activity gets its own process lifetime. winit 0.30 allows one event loop
-per process and drops Android's destroy event, so the shell ends the process
-when its activity is destroyed and the next launch starts a new one. The
-manifest handles size, density and split-screen changes in place, so those do
-not recreate the activity.
+Each running shell needs its own process, because winit 0.30 allows one event
+loop per process. When Android destroys the activity, the shell stops and
+returns so that the destroy can complete; Android may keep the process. If it
+then starts another activity in that process, the new entry ends the process
+and Android restarts the activity in a new one. `stateNotNeeded` allows that
+restart without saved state, and `singleTask` routes a repeated launch to the
+running activity. The manifest handles size, density, split-screen, font and
+locale changes in place, so those do not recreate the activity.
+
+The restart has not been checked on a device or emulator. To check it, enable
+"Don't keep activities" in the developer options, leave and reopen the app five
+times, then enter split screen.
 
 The packaging script deliberately selects only the Rust library target. The
 desktop binary has no mobile `main`; use `./build.sh` for the supported mobile

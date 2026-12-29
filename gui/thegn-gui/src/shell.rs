@@ -3121,6 +3121,7 @@ pub fn run_android(
     app: winit::platform::android::activity::AndroidApp,
     activity_destroyed: impl Fn() -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::mobile::{Stop, drive};
     use winit::platform::android::EventLoopBuilderExtAndroid;
     use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 
@@ -3129,19 +3130,24 @@ pub fn run_android(
     let mut event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut shell = Shell::new(opts, event_loop.create_proxy());
-    loop {
+    let stop = drive(
+        &mut shell,
         // With no timeout this blocks exactly as `run_app` does.
-        match event_loop.pump_app_events(None, &mut shell) {
-            PumpStatus::Exit(0) => return Ok(()),
-            PumpStatus::Exit(code) => return Err(format!("event loop exit code {code}").into()),
-            PumpStatus::Continue => {}
-        }
+        |shell| match event_loop.pump_app_events(None, shell) {
+            PumpStatus::Exit(code) => Some(code),
+            PumpStatus::Continue => None,
+        },
         // Android takes the window away before it destroys the activity, so
         // there is nothing to check while a surface is live.
-        if shell.gfx.is_none() && activity_destroyed() {
+        |shell| shell.gfx.is_none() && activity_destroyed(),
+    );
+    match stop {
+        Stop::Exit(0) => Ok(()),
+        Stop::Exit(code) => Err(format!("event loop exit code {code}").into()),
+        Stop::Destroyed => {
             log::info!("Android activity destroyed; stopping the shell");
             shell.shutdown();
-            return Ok(());
+            Ok(())
         }
     }
 }
