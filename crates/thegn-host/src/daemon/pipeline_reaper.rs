@@ -513,6 +513,26 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_leaves_a_row_reserved_for_a_quota_retry_alone() {
+        let state = crate::testenv::IsolatedState::new();
+        let wt = state.root().join("wt");
+        observed_worktree(&wt);
+        let db = Db::open().unwrap();
+        let reserved = row(&db, &wt, "reserved.md");
+        let abandoned = row(&db, &wt, "abandoned.md");
+        let run = db.dispatch_run_ref(reserved).unwrap().unwrap();
+        assert!(
+            db.reserve_dispatch_retry(&run, Some(1), "retrying")
+                .unwrap()
+                .is_some()
+        );
+        reap_pass_for_test(&[]);
+        let status = |id| db.get_dispatch(id).unwrap().unwrap().status;
+        assert_eq!(status(reserved), AgentDispatchStatus::Spawning);
+        assert_eq!(status(abandoned), AgentDispatchStatus::WaitingHuman);
+    }
+
+    #[test]
     fn bounded_pass_defers_newer_running_rows_to_the_next_pass() {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();

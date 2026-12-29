@@ -1526,20 +1526,11 @@ fn tracked_publish_message(
     format!("dispatch {row_id} tracked publish failed: {teardown}; {reservation}")
 }
 
-/// A plain open (THE-57) — optionally with a stage layered over the agent:
-/// `--stage` without `--issue` applies that stage's `model`/`env`/
-/// `permissions` (THE-83) and defaults the agent to the stage's configured
-/// one. A promptless open stays an interactive launch. Returns the opened
-/// session and, with `track`, the dispatch row written for it. With `track`,
-/// an atomic dispatch reservation is written before opening the session and
-/// the daemon session id is published before the roster is checked. Shared
-/// by `session open` and `agent run` (THE-2005); prints nothing beyond the
-/// private-/tmp warning, so each caller owns its output shape.
-pub(crate) async fn open_plain(
+/// The launch spec of a plain open, with the resolved worktree and agent.
+fn plain_open_spec(
     cfg: &Config,
-    client: &ControlClient,
     open: PlainOpen<'_>,
-) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
+) -> Result<(thegn_svc::control::OpenSpec, String, String)> {
     use thegn_svc::control::{AgentLaunch, OpenSpec};
     let PlainOpen {
         agent,
@@ -1550,8 +1541,8 @@ pub(crate) async fn open_plain(
         headless,
         bind,
         adopt,
-        track,
-        supersede,
+        track: _,
+        supersede: _,
         permissions,
         widen_permissions,
     } = open;
@@ -1565,7 +1556,7 @@ pub(crate) async fn open_plain(
     // read and rendered), so the private-/tmp warning sees what the
     // agent will see (THE-1979).
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
-    let mut spec = OpenSpec {
+    let spec = OpenSpec {
         automation_origin: None,
         secret_env_file_path: None,
         program: None,
@@ -1604,6 +1595,46 @@ pub(crate) async fn open_plain(
         already_capped: false,
         pane_request_id: None,
     };
+    Ok((spec, wt, agent))
+}
+
+/// Open the replacement session of an `agent run` quota retry. `row` is the
+/// dispatch row its caller reserved: the hosting daemon binds the session to
+/// it and records its epoch, as for a first tracked launch. The session is
+/// returned as soon as the daemon accepts it, without a roster check, so the
+/// caller always holds the id of a session it must track or stop.
+pub(crate) async fn open_retry(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+    row: Option<i64>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (mut spec, _, _) = plain_open_spec(cfg, open)?;
+    if let Some(row) = row {
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row.to_string(),
+        ));
+    }
+    client.open(&spec).await
+}
+
+/// A plain open (THE-57) — optionally with a stage layered over the agent:
+/// `--stage` without `--issue` applies that stage's `model`/`env`/
+/// `permissions` (THE-83) and defaults the agent to the stage's configured
+/// one. A promptless open stays an interactive launch. Returns the opened
+/// session and, with `track`, the dispatch row written for it. With `track`,
+/// an atomic dispatch reservation is written before opening the session and
+/// the daemon session id is published before the roster is checked. Shared
+/// by `session open` and `agent run` (THE-2005); prints nothing beyond the
+/// private-/tmp warning, so each caller owns its output shape.
+pub(crate) async fn open_plain(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
+    let (track, supersede) = (open.track, open.supersede);
+    let (mut spec, wt, agent) = plain_open_spec(cfg, open)?;
     // Claim the issue before spawning. The database transaction makes a
     // concurrent same-issue launch observe this reservation and refuse. Keep
     // this connection through the open, publication and any compensation so a

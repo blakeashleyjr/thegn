@@ -1397,10 +1397,13 @@ future reset among matching provider usage windows and omit expired resets.
 #### Scenario: A tracked row follows the quota retry
 
 - WHEN a tracked waited run retries on another backend after a quota exit
-- THEN its dispatch row is reserved as `spawning` while the retry opens and is
-  then republished as `running` with the retry session, a new run generation
-  and no exit stamp
-- AND a daemon reaper pass during the retry leaves the row unchanged
+- THEN its dispatch row is reserved as `spawning`, without a session, before a
+  backend is chosen, and is then republished as `running` with the retry
+  session, a new run generation, the hosting daemon's epoch and no exit stamp
+- AND a daemon reaper pass or a late exit event of the first session during the
+  retry leaves the row unchanged
+- AND a park the daemon made of the exited run before the reservation is taken
+  back
 - AND the retry's exit closes the row
 
 #### Scenario: A quota retry that cannot start still finishes the run
@@ -1413,9 +1416,20 @@ future reset among matching provider usage windows and omit expired resets.
 
 #### Scenario: A row that moved on is not retried under
 
-- WHEN another writer gives the tracked row a terminal verdict or another
-  session before the retry is published
-- THEN that verdict is preserved and no retry session is left running for it
+- WHEN another writer gives the tracked row a terminal verdict, a
+  `waiting_human` decision or a newer run before the retry is published
+- THEN that write is preserved and the retry is not started, or its session is
+  stopped
+- AND if that session cannot be stopped, a stop of the machine is recorded for
+  when it exits
+
+#### Scenario: A lost quota retry observer does not lose the result
+
+- WHEN the run can no longer attach to or list its quota retry session
+- THEN a recorded exit of that session supplies the run's result
+- AND a session that is live or whose state is unknown is watched until the
+  timeout, after which the row stays with it like any timed-out run
+- AND a session the daemon no longer lists closes the row `failed`
 
 #### Scenario: Backend status ignores expired usage resets
 

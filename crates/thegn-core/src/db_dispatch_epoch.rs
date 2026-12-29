@@ -391,6 +391,37 @@ mod tests {
         );
     }
 
+    /// The daemon that hosts a quota retry dies before its first reaper pass
+    /// could claim the run.
+    #[test]
+    fn a_published_retry_is_orphaned_with_its_daemon() {
+        let db = Db::open_memory().unwrap();
+        let id = hosted(&db, "s1", Some("d1"), S::Running);
+        let first = db.dispatch_run_ref(id).unwrap().unwrap();
+        let reserved = db
+            .reserve_dispatch_retry(&first, Some(1), "retrying")
+            .unwrap()
+            .expect("reserved");
+        assert!(
+            db.bind_dispatch_session_in_epoch(id, "s2", Some("d1"))
+                .unwrap()
+        );
+        let run = db
+            .publish_dispatch_retry(&reserved, "s2")
+            .unwrap()
+            .expect("published");
+        assert_eq!(run, db.dispatch_run_ref(id).unwrap().unwrap());
+        assert_eq!(db.dispatch_daemon_epoch(id).unwrap().as_deref(), Some("d1"));
+        assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
+
+        let out = db
+            .reconcile_dispatch_epochs("d2", &set(&[]), &set(&[]))
+            .unwrap();
+        assert_eq!(out.orphaned, vec![id]);
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert!(row.exited_at_ms.is_some());
+    }
+
     #[test]
     fn publication_keeps_the_epoch_of_the_same_session_only() {
         let db = Db::open_memory().unwrap();
