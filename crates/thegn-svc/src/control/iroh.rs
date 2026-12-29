@@ -33,6 +33,7 @@ const MAX_BIDI_STREAMS: usize = 64;
 const MAX_CONNECTIONS_PER_PEER: usize = 4;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections that have not yet passed credential auth (THE-4101). Endpoint ids
 /// are free to mint, so these cannot share the pool with authenticated peers.
@@ -367,6 +368,7 @@ struct IrohControlListener {
 }
 
 impl IrohControlListener {
+    #[cfg(test)]
     fn new(endpoint: iroh::Endpoint) -> Self {
         Self::with_limits(
             endpoint,
