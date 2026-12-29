@@ -2609,15 +2609,15 @@ fn up_attested(
     timeouts: (Duration, Duration, Duration),
     pin: impl FnOnce(&str) -> anyhow::Result<PinnedLaunch>,
 ) -> anyhow::Result<EnsureReport> {
-    use crate::sandbox::proc::{Capture, ProcOutcome, run_bounded};
+    use crate::sandbox::proc::{ProcOutcome, run_bounded_stdout_or_fail};
 
-    let inspection = run_bounded(
+    // Fail at the cap: draining on would report an oversized config from a
+    // still-running tool as a timeout, which permits an unverified launch.
+    let inspection = run_bounded_stdout_or_fail(
         config,
         timeouts.0,
-        Capture {
-            stdout: Some(COMPOSE_CONFIG_STDOUT_LIMIT),
-            stderr: Some(COMPOSE_CONFIG_STDERR_LIMIT),
-        },
+        COMPOSE_CONFIG_STDOUT_LIMIT,
+        COMPOSE_CONFIG_STDERR_LIMIT,
     );
     let status = match &inspection {
         ProcOutcome::Exited { status, .. } => Some((status.success(), status.code())),

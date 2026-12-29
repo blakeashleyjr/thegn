@@ -29,7 +29,7 @@ The instance selector also sets `THEGN_STATE_DIR` to the instance's state root.
 It outranks `XDG_STATE_HOME`, so a shell that re-exports `XDG_STATE_HOME` cannot point the dev instance at the stable database or crash directory.
 The dev instance also sets `THEGN_CACHE_DIR` and `THEGN_DATA_DIR` under `~/.thegn-devel`, which outrank `XDG_CACHE_HOME` and `XDG_DATA_HOME` for thegn's own cache and data.
 
-`just start` and `just start-dev` remain throwaway instances with their own state but the shared config. `just start` has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
+`just start` runs a throwaway instance. It has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
 
 ## Set it up
 

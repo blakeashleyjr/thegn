@@ -171,6 +171,31 @@ pub(crate) fn run_bounded(argv: &[String], timeout: Duration, capture: Capture) 
         argv,
         timeout,
         capture,
+        stream_for(capture.stdout),
+        None,
+        thegn_proc::LeaderExit::Quiesce,
+    )
+    .0
+}
+
+/// Like [`run_bounded`], but more than `stdout_cap` bytes of stdout ends the run
+/// with [`ProcOutcome::OutputLimit`] instead of being drained until the command
+/// exits or times out. For callers that must tell an oversized document from a
+/// slow tool. Excess stderr is still only truncated.
+pub(crate) fn run_bounded_stdout_or_fail(
+    argv: &[String],
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> ProcOutcome {
+    run_inner(
+        argv,
+        timeout,
+        Capture {
+            stdout: Some(stdout_cap),
+            stderr: Some(stderr_cap),
+        },
+        thegn_proc::Stream::HeadOrFail { cap: stdout_cap },
         None,
         thegn_proc::LeaderExit::Quiesce,
     )
@@ -184,7 +209,15 @@ pub(crate) fn run_bounded_detached(
     timeout: Duration,
     capture: Capture,
 ) -> ProcOutcome {
-    run_inner(argv, timeout, capture, None, thegn_proc::LeaderExit::Detach).0
+    run_inner(
+        argv,
+        timeout,
+        capture,
+        stream_for(capture.stdout),
+        None,
+        thegn_proc::LeaderExit::Detach,
+    )
+    .0
 }
 
 pub(crate) fn run_bounded_with_input(
@@ -197,6 +230,7 @@ pub(crate) fn run_bounded_with_input(
         argv,
         timeout,
         capture,
+        stream_for(capture.stdout),
         Some(input),
         thegn_proc::LeaderExit::Quiesce,
     )
@@ -282,6 +316,7 @@ fn run_inner(
     argv: &[String],
     timeout: Duration,
     capture: Capture,
+    stdout: thegn_proc::Stream,
     input: Option<Vec<u8>>,
     leader_exit: thegn_proc::LeaderExit,
 ) -> (ProcOutcome, InputDelivery) {
@@ -300,7 +335,7 @@ fn run_inner(
         leader_exit,
         kill_settle: KILL_REAP_BUDGET,
         reader_grace: READER_REAP_BUDGET,
-        stdout: stream_for(capture.stdout),
+        stdout,
         stderr: stream_for(capture.stderr),
         ..thegn_proc::Limits::silent(timeout)
     };

@@ -3462,7 +3462,8 @@ mod tests {
         // wrapping argv (the shell is exec'd inside) — modulo the optional
         // cpu-cap prefix `sandbox_cpucap` prepends, whose SHAPE is also
         // host-dependent: a `systemd-run --user --scope` transient unit when
-        // the host has cgroup `cpu` delegation, else the `ionice -c3 nice -n N`
+        // the host has cgroup `cpu` delegation (with `env` around it so only
+        // `systemd-run` sees the user bus), else the `ionice -c3 nice -n N`
         // priority fallback. If bwrap didn't resolve, the chain fell through —
         // nothing bwrap-specific to prove.
         if let Some(pos) = spec.argv.iter().position(|a| a.contains("bwrap")) {
@@ -3478,9 +3479,16 @@ mod tests {
                         | "--scope"
                         | "--quiet"
                         | "--collect"
+                        | "--expand-environment=no"
                         | "-p"
                         | "--"
+                        | "env"
+                        | "-u"
+                        | "XDG_RUNTIME_DIR"
+                        | "DBUS_SESSION_BUS_ADDRESS"
                 ) || a.parse::<i64>().is_ok()
+                    || a.starts_with("XDG_RUNTIME_DIR=")
+                    || a.starts_with("DBUS_SESSION_BUS_ADDRESS=")
                     || a.starts_with("--slice=")
                     || a.starts_with("CPUQuota=")
             });
