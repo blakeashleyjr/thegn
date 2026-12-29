@@ -12,13 +12,18 @@
 //! against.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use thegn_gfx::pacing::Instant;
+use thegn_term::input::Key;
 
 use super::help_pages::{self, body};
 use super::keys::OKey;
 use super::markdown::{self, Block, Target};
-use crate::actions::chord::{self, Step};
+use crate::actions::chord::{self, ChordKey, Step};
 use crate::actions::help::HelpGroup;
+use crate::actions::keymap::{Ctx, Ctxs, Feed, Query, SeqState};
 use crate::actions::{Keymap, UiAction, fuzzy, tui};
 use crate::ui::text_input::{Edit, TextInput};
 
@@ -209,14 +214,86 @@ pub struct ChordSwap {
     pub show: String,
 }
 
-/// The swaps for keymap `km`: each TUI default chord to this client's first
-/// binding for the same action, to the action's name marked `(palette)` when
-/// it has none, or to its id marked `(terminal UI only)` when this client
+/// What typing `seq` in `ctx` runs, if it runs something at its last key and
+/// not before.
+fn fire(km: &Keymap, seq: &[Step], ctx: Ctx) -> Option<UiAction> {
+    let mut st = SeqState::default();
+    let now = Instant::now();
+    for (i, step) in seq.iter().enumerate() {
+        let c = match step {
+            Step::Leader => km.leader,
+            Step::Chord(c) => *c,
+        };
+        let key = match c.key {
+            ChordKey::Char(ch) => Key::Char(ch),
+            ChordKey::Key(k) => k,
+        };
+        let q = Query { ctx, locked: false };
+        match km.feed(&mut st, key, c.mods, q, now) {
+            Feed::Action(action) => return (i + 1 == seq.len()).then_some(action),
+            Feed::Pending => {}
+            Feed::Aborted | Feed::Pass => return None,
+        }
+    }
+    None
+}
+
+/// The label of the binding to name for `action`: the one that runs it in the
+/// most places, the first of those in table order. A binding another one
+/// shadows (its first key already runs something else) runs it nowhere.
+fn working_label(km: &Keymap, action: &UiAction) -> Option<String> {
+    km.bindings()
+        .iter()
+        .filter(|b| b.mode.is_none() && b.action == *action)
+        .map(|b| {
+            let places = Ctxs::GLOBAL
+                .list()
+                .into_iter()
+                .filter(|ctx| fire(km, &b.seq, *ctx).as_ref() == Some(action))
+                .count();
+            (places, b)
+        })
+        .filter(|(places, _)| *places > 0)
+        .min_by_key(|(places, _)| Reverse(*places))
+        .map(|(_, b)| b.label(&km.leader))
+}
+
+/// `label` as inline code. The markdown subset has no escapes, so the two
+/// characters that would end the span or its table cell are spelled out.
+fn code(label: &str) -> String {
+    let label = label.replace('`', "Backtick").replace('|', "Pipe");
+    format!("`{label}`")
+}
+
+/// The steps of a chord as the pages write it: the TUI's grammar, with each
+/// modifier joined by `-` whatever the key is (`Alt-/`, `Ctrl-Alt--`), where
+/// the grammar itself splits only before a letter or digit.
+fn authored_steps(span: &str) -> Option<Vec<Step>> {
+    let mut spec = String::new();
+    let mut rest = span;
+    while let Some((modifier, key)) = rest.split_once('-')
+        && matches!(modifier, "Ctrl" | "Alt" | "Shift" | "Super")
+        && !key.is_empty()
+    {
+        spec.push_str(modifier);
+        spec.push(' ');
+        rest = key;
+    }
+    spec.push_str(rest);
+    chord::parse(&spec).ok()
+}
+
+/// The swaps for keymap `km`: each TUI default chord to a binding that runs
+/// the same action in this client, to the action's name marked `(palette)`
+/// when none does, or to its id marked `(terminal UI only)` when this client
 /// lacks the action.
 ///
 /// Of the TUI's unmodified keys only `F1` is taken: the pages use the others
 /// (`PageUp`, `F2`…) for keys local to one surface, not for the global action.
 pub fn chord_swaps(km: &Keymap) -> Vec<ChordSwap> {
+    // A chord that yields to a terminal program is still the action's chord.
+    let mut km = km.clone();
+    km.app_first = true;
     tui::default_chords()
         .filter_map(|(spec, id)| {
             let steps = chord::parse(spec).ok()?;
@@ -225,14 +302,11 @@ pub fn chord_swaps(km: &Keymap) -> Vec<ChordSwap> {
                 return None;
             }
             let show = match UiAction::from_id(id) {
-                Some(action) => match km.labels_for(&action).first() {
-                    // A backtick cannot stand in a code span, nor a pipe in a
-                    // table cell.
-                    Some(l) if l.contains('`') => l.clone(),
-                    Some(l) => format!("`{}`", l.replace('|', "Pipe")),
-                    None => format!("`{}` (palette)", action.label()),
+                Some(action) => match working_label(&km, &action) {
+                    Some(label) => code(&label),
+                    None => format!("{} (palette)", code(&action.label())),
                 },
-                None => format!("`{id}` (terminal UI only)"),
+                None => format!("{} (terminal UI only)", code(id)),
             };
             Some(ChordSwap { steps, id, show })
         })
@@ -242,9 +316,10 @@ pub fn chord_swaps(km: &Keymap) -> Vec<ChordSwap> {
 /// `md` with every inline-code span that spells one of `swaps`' chords replaced
 /// by its [`ChordSwap::show`]. Fenced code blocks are left alone, and so is a
 /// span followed by " means": that is a page explaining the notation itself.
-/// Only the TUI's spelling (`Alt-w`, `Alt w`) is a chord here; the pages write
-/// `Alt+w` for keys local to one surface. `Ctrl-C` is the terminal's notation
-/// for Ctrl and `c`, not the grammar's Ctrl+Shift+C, so it is left alone too.
+/// Only the TUI's spelling (`Alt-w`, `Alt w`) names a global action; the pages
+/// write `Alt+w` for a key local to one surface, or for the key press itself.
+/// `Ctrl-C` is the terminal's notation for Ctrl and `c`, not the grammar's
+/// Ctrl+Shift+C, so it is left alone too.
 pub fn swap_chords<'a>(md: &'a str, swaps: &[ChordSwap]) -> Cow<'a, str> {
     let mut out = String::new();
     // How much of `md` is in `out`, and where the text being gathered starts.
@@ -307,15 +382,16 @@ fn swap_spans(
             continue;
         };
         i = close + n;
-        let span = &text[from..close];
+        let span = text[from..close].trim();
         let control = span
             .strip_prefix("Ctrl-")
             .is_some_and(|k| k.len() == 1 && k.as_bytes()[0].is_ascii_uppercase());
         // No chord is spelled this long: skip parsing the commands and paths.
-        if n != 1 || span.len() > 32 || control || text[i..].starts_with(" means") {
+        // Two backticks quote a chord that holds one (Alt and the backtick).
+        if n > 2 || span.len() > 32 || control || text[i..].starts_with(" means") {
             continue;
         }
-        if let Ok(steps) = chord::parse(span)
+        if let Some(steps) = authored_steps(span)
             && let Some(swap) = swaps.iter().find(|s| s.steps == steps)
         {
             out.push_str(&md[*done..open]);
@@ -1040,12 +1116,13 @@ mod tests {
             "a span that wraps does not put the next one out of step"
         );
         assert_eq!(swap("stray ` tick\n\n`Alt-w`"), "stray ` tick\n\n`X`");
+        assert_eq!(swap("``Alt-w`` and `` ` ``"), "`X` and `` ` ``");
         for same in [
             "in search, `Alt+w` is whole word",
             "`Alt-W` is another chord",
             "run `thegn wt new`",
             "`Alt-w` means hold Alt",
-            "``Alt-w`` and Alt-w",
+            "see ```Alt-w``` and Alt-w",
             "~~~\n`Alt-w`\n~~~\n",
             "unclosed `Alt-w",
             "",
@@ -1067,10 +1144,7 @@ mod tests {
                 .show
         };
         let mut km = Keymap::new();
-        assert_eq!(
-            show(&km, "new-worktree"),
-            format!("`{}`", km.labels_for(&UiAction::NewWorktree)[0])
-        );
+        assert_eq!(show(&km, "new-worktree"), "`Alt+W`");
         assert_eq!(
             show(&km, "voice-toggle"),
             "`voice-toggle` (terminal UI only)"
@@ -1083,8 +1157,56 @@ mod tests {
         );
         // Marks that would break the markdown around them.
         km.apply_overrides(&[("new-worktree", "Alt `"), ("new-project", "Alt |")]);
-        assert_eq!(show(&km, "new-worktree"), "Alt+`");
+        assert_eq!(show(&km, "new-worktree"), "`Alt+Backtick`");
         assert_eq!(show(&km, "new-project"), "`Alt+Pipe`");
+    }
+
+    #[test]
+    fn a_shadowed_sequence_is_not_named_but_a_later_binding_that_works_is() {
+        let show = |km: &Keymap| {
+            chord_swaps(km)
+                .into_iter()
+                .find(|s| s.id == "new-worktree")
+                .expect("a swap")
+                .show
+        };
+        let mut km = Keymap::new();
+        km.apply_overrides(&[("new-worktree", "leader w")]);
+        assert_eq!(show(&km), "`Ctrl+Shift+Space W`");
+        // The palette takes the sequence's first key.
+        km.apply_overrides(&[("palette", "Ctrl Shift Space")]);
+        assert_eq!(
+            show(&km),
+            format!("`{}` (palette)", UiAction::NewWorktree.label())
+        );
+        let mut bindings = km.bindings().to_vec();
+        let mut second = bindings
+            .iter()
+            .find(|b| b.mode.is_none() && b.action == UiAction::NewWorktree)
+            .expect("the shadowed binding")
+            .clone();
+        second.seq = chord::parse("Ctrl Alt F9").unwrap();
+        bindings.push(second);
+        let km = Keymap::with_bindings(km.leader, bindings);
+        assert_eq!(show(&km), "`Ctrl+Alt+F9`");
+    }
+
+    #[test]
+    fn authored_chords_split_after_each_modifier_whatever_the_key() {
+        for (authored, spec) in [
+            ("Alt-/", "Alt /"),
+            ("Ctrl-Alt-,", "Ctrl Alt ,"),
+            ("Ctrl-Alt--", "Ctrl Alt -"),
+            ("Alt-`", "Alt `"),
+            ("Shift-Alt-Left", "Shift Alt Left"),
+            ("Alt W", "Alt W"),
+            ("-", "-"),
+        ] {
+            let steps = chord::parse(spec).expect(spec);
+            assert_eq!(authored_steps(authored), Some(steps), "{authored}");
+        }
+        assert_eq!(authored_steps("Alt-"), None);
+        assert_eq!(authored_steps("Alt+/"), None);
     }
 
     #[test]
@@ -1099,67 +1221,176 @@ mod tests {
         );
     }
 
-    /// The chords in `page`'s code spans that this client's keymap binds in
-    /// every mode outside the palette and text fields, in its own spelling or the TUI's, with what they run. An
-    /// unmodified key other than an F-key (`Esc` in a dialog) belongs to the
-    /// surface it is described in.
-    fn bound_spans(km: &Keymap, page: &str) -> Vec<(String, UiAction)> {
-        let local = |seq: &[Step]| {
-            matches!(seq, [Step::Chord(c)] if c.mods.is_empty()
-                && !matches!(c.key, chord::ChordKey::Key(thegn_term::input::Key::F(_))))
+    /// The inline code of `blocks`, in reading order (table cells are plain).
+    fn code_spans(blocks: &[Block]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut take = |spans: &[markdown::Span]| {
+            for s in spans {
+                if let markdown::Span::Code(t) = s {
+                    out.push(t.clone());
+                }
+            }
         };
-        page.split('`')
-            .skip(1)
-            .step_by(2)
-            .flat_map(|t| {
-                let tui = chord::parse(t).ok();
-                km.bindings()
-                    .iter()
-                    .filter(move |b| {
-                        b.mode.is_none()
-                            && b.when.overlaps(crate::actions::keymap::Ctxs::GLOBAL)
-                            && !local(&b.seq)
-                            && (b.label(&km.leader) == t || tui.as_ref() == Some(&b.seq))
-                    })
-                    .map(move |b| (t.to_owned(), b.action.clone()))
-            })
-            .collect()
+        for b in blocks {
+            match b {
+                Block::Heading { spans, .. } | Block::Para(spans) | Block::Quote(spans) => {
+                    take(spans);
+                }
+                Block::List(items) => items.iter().for_each(|i| take(&i.spans)),
+                Block::Code(_) | Block::Rule | Block::Table { .. } => {}
+            }
+        }
+        out
+    }
+
+    /// The table rows of the page shown.
+    fn table_rows(s: &HelpState) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        for b in s.blocks.iter() {
+            if let Block::Table { rows, .. } = b {
+                out.extend(rows.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// The first cell of the row whose second cell is `what`.
+    fn key_for(s: &HelpState, what: &str) -> String {
+        table_rows(s)
+            .iter()
+            .find(|r| r[1] == what)
+            .unwrap_or_else(|| panic!("no row {what:?}"))[0]
+            .clone()
+    }
+
+    /// What pressing a chord written in this client's spelling runs.
+    fn press(km: &Keymap, label: &str) -> Option<UiAction> {
+        let spec = label
+            .to_lowercase()
+            .replace('+', " ")
+            .replace("backtick", "`")
+            .replace("pipe", "|");
+        fire(km, &chord::parse(&spec).ok()?, Ctx::PaneObserver)
+    }
+
+    /// Opens the page under `overrides` and checks each chord it shows against
+    /// the keymap. `unreachable` are the actions no chord runs.
+    fn check_getting_started(overrides: &[(&str, &str)], unreachable: &[UiAction]) {
+        let mut km = Keymap::new();
+        km.apply_overrides(overrides);
+        let s = HelpState::open(&km, Some("getting-started"));
+        let Source::Doc(doc) = s.cat[s.page].source else {
+            panic!("not an authored page");
+        };
+        let authored = code_spans(&markdown::parse(body(doc)));
+        let shown = code_spans(&s.blocks);
+        assert_eq!(authored.len(), shown.len(), "{overrides:?}: {shown:?}");
+        let mut told = Vec::new();
+        for (was, now) in authored.iter().zip(&shown) {
+            let steps = authored_steps(was);
+            let bare = matches!(steps.as_deref(), Some([Step::Chord(c)]) if c.mods.is_empty());
+            let id = tui::default_chords()
+                .find(|(spec, _)| steps.is_some() && chord::parse(spec).ok() == steps)
+                .map(|(_, id)| id)
+                .filter(|id| !bare || *id == "help");
+            let Some(id) = id else {
+                assert_eq!(was, now, "not a global chord: left as written");
+                let runs = steps.and_then(|s| fire(&km, &s, Ctx::PaneObserver));
+                assert!(bare || runs.is_none(), "{now} runs {runs:?}");
+                continue;
+            };
+            let action = UiAction::from_id(id).unwrap_or_else(|| panic!("no action {id}"));
+            if unreachable.contains(&action) {
+                assert_eq!(*now, action.label(), "{was}");
+                let marked = format!("`{now}` (palette)");
+                assert!(s.text_of(s.page).contains(&marked), "{marked}");
+            } else {
+                let ran = press(&km, now);
+                assert_eq!(ran, Some(action.clone()), "{was} is shown as {now}");
+            }
+            told.push(action);
+        }
+        // The setup steps, in the order the page gives them.
+        assert_eq!(
+            told[..5],
+            [
+                UiAction::NewProject,
+                UiAction::NewWorktree,
+                UiAction::NewWorktree,
+                UiAction::OpenPalette,
+                UiAction::OpenHelp,
+            ]
+        );
     }
 
     #[test]
     fn getting_started_names_the_gui_chords() {
-        let mut moved = Keymap::new();
-        moved.apply_overrides(&[
-            ("new-worktree", "Ctrl Alt F9"),
-            ("new-project", "Alt w"),
-            ("palette", "Ctrl Alt F8"),
-            ("help", "none"),
-        ]);
-        for km in [Keymap::new(), moved] {
-            let s = HelpState::open(&km, Some("getting-started"));
-            assert_eq!(s.cat[s.page].id, "getting-started");
-            let page = s.text_of(s.page);
-            let new_worktree = format!("`{}`", km.labels_for(&UiAction::NewWorktree)[0]);
-            assert!(page.contains(&new_worktree), "{new_worktree}: {page}");
+        check_getting_started(&[], &[]);
+        // Rebound, exchanged and unbound actions.
+        check_getting_started(
+            &[
+                ("new-worktree", "Ctrl Alt F9"),
+                ("new-project", "Alt w"),
+                ("palette", "Ctrl Alt F8"),
+                ("help", "none"),
+            ],
+            &[UiAction::OpenHelp],
+        );
+        // The palette takes the leader, so no leader sequence works: neither
+        // this one nor the smart split's default.
+        check_getting_started(
+            &[
+                ("new-worktree", "leader w"),
+                ("palette", "Ctrl Shift Space"),
+            ],
+            &[UiAction::NewWorktree, UiAction::NewPane],
+        );
+        // A key that is a markdown mark leaves the spans after it intact.
+        check_getting_started(&[("new-worktree", "Alt `")], &[]);
+    }
+
+    #[test]
+    fn keys_of_the_search_and_replace_surface_are_not_global_chords() {
+        let mut km = Keymap::new();
+        km.apply_overrides(&[("new-worktree", "Ctrl Alt F9")]);
+        let s = HelpState::open(&km, Some("search-replace"));
+        let rows = table_rows(&s);
+        for (key, option) in [
+            ("Alt+r", "regex"),
+            ("Alt+w", "whole-word"),
+            ("Alt+s", "structural"),
+            ("Alt+i", "no-ignore"),
+        ] {
             assert!(
-                format!("{:?}", s.blocks).contains(new_worktree.trim_matches('`')),
-                "the page shown is the rewritten one"
+                rows.iter().any(|r| r[0] == key && r[1].contains(option)),
+                "{key} toggles {option}: {rows:?}"
             );
-            for tui in ["`Alt-w`", "`Alt-W`", "`Ctrl-Space`"] {
-                assert!(!page.contains(tui), "{tui} is the TUI's: {page}");
-            }
-            let bound = bound_spans(&km, &page);
-            assert!(!bound.is_empty());
-            for (span, action) in bound {
-                let show = format!("`{span}`");
-                assert!(
-                    s.chords
-                        .iter()
-                        .any(|c| c.show == show && UiAction::from_id(c.id) == Some(action.clone())),
-                    "{show} runs {action:?} here, not what the page says"
-                );
-            }
         }
+        let page = s.text_of(s.page);
+        assert!(page.contains("`Alt+s` selects AST mode"));
+        assert!(!page.contains("Ctrl+Alt+F9") && !page.contains("(terminal UI only)"));
+        // The chord that opens the surface is a global one.
+        let opens = key_for(&s, "open the Search & Replace surface");
+        let action = UiAction::from_id("search-replace-open").expect("a GUI action");
+        assert_eq!(press(&km, &opens), Some(action), "{opens}");
+    }
+
+    #[test]
+    fn quick_reference_follows_punctuation_chords() {
+        let open = |overrides: &[(&str, &str)]| {
+            let mut km = Keymap::new();
+            km.apply_overrides(overrides);
+            HelpState::open(&km, Some("quick-reference"))
+        };
+        let worktree = "Create a worktree, then choose what to run";
+        let s = open(&[("show-diff", "Ctrl Alt F9"), ("new-worktree", "Alt /")]);
+        assert_eq!(key_for(&s, "Open the git diff"), "Ctrl+Alt+F9");
+        assert_eq!(key_for(&s, worktree), "Alt+/");
+        let regions = "Bounce between the projects and terminals regions";
+        assert_eq!(key_for(&s, regions), "Alt+Backtick");
+        // Neither mark ends the cell it is shown in.
+        let s = open(&[("new-worktree", "Ctrl Alt ` |")]);
+        assert_eq!(key_for(&s, worktree), "Ctrl+Alt+Backtick Pipe");
     }
 
     #[test]

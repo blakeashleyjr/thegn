@@ -130,11 +130,18 @@ verbatim.
 ### Requirement: The native client's help names its own chords
 
 The native client SHALL show the authored pages with each inline-code chord that
-is a TUI default for an action replaced by its own binding for that action, under
-the keymap in force. An action with no binding SHALL be named and marked
-`(palette)`, and one the client lacks SHALL be marked `(terminal UI only)`.
-Fenced code, unmodified keys other than `F1`, and `Ctrl-C`-style control
-notation SHALL be left as authored.
+is a TUI default for an action replaced by a binding that runs that action under
+the keymap in force. An action that no binding reaches, including one whose only
+sequence starts with a chord that already runs something else, SHALL be named and
+marked `(palette)`, and one the client lacks SHALL be marked `(terminal UI only)`.
+A binding's characters SHALL NOT change the markup around it. Fenced code,
+unmodified keys other than `F1`, and `Ctrl-C`-style control notation SHALL be left
+as authored.
+
+Authored pages SHALL write a chord that names a global action with hyphens or
+spaces (`Alt-w`, `Alt-/`, `Alt w`). They SHALL write a key that belongs to one
+surface, or that stands for the key press itself, with plus signs (`Alt+w`), and
+the client SHALL leave that spelling as authored.
 
 #### Scenario: A page names a chord the client binds elsewhere
 
@@ -145,6 +152,18 @@ notation SHALL be left as authored.
 
 - **WHEN** a user override rebinds `new-worktree` and unbinds `new-project`
 - **THEN** pages show the new chord for the first and mark the second `(palette)`
+
+#### Scenario: A surface's own key shares a global chord
+
+- **WHEN** the user rebinds `new-worktree` and opens the Search & Replace page,
+  whose whole-word toggle is `Alt+w`
+- **THEN** the page still shows `Alt+w` for the toggle
+
+#### Scenario: Another binding shadows the action's sequence
+
+- **WHEN** `new-worktree` is bound to `leader w` and the leader chord itself is
+  bound to the palette
+- **THEN** pages mark `new-worktree` `(palette)` instead of showing the sequence
 
 ### Requirement: Docked Help exposes corpus search
 
