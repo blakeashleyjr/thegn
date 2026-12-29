@@ -1,0 +1,12 @@
+{
+  "change": "derive-builder-image",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2760",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Derive a stable builder image key from repository artefacts; SSH builder lifecycle integration remains open."
+}

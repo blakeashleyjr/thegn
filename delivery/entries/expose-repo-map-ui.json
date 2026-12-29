@@ -1,0 +1,13 @@
+{
+  "change": "expose-repo-map-ui",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2525",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "THE-2525 lane change.",
+  "delivered_at": "2026-12-01"
+}

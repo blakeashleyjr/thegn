@@ -12,15 +12,15 @@ where state lives, how the seal key reaches the server, and how nothing is reach
 
 ## Shape
 
-| Concern       | Choice                                                                                                 |
-| ------------- | ------------------------------------------------------------------------------------------------------ |
-| Compute       | One EC2 instance (Amazon Linux 2023, arm64 or x86_64 matching the image), Podman, systemd.             |
-| State         | One encrypted EBS gp3 volume, XFS, mounted at `/data` (the image's `HOME` and `XDG_STATE_HOME`).       |
-| Ingress       | None. The security group has no inbound rules; the control backend binds `127.0.0.1:5380`.            |
-| Access        | SSM Session Manager port forwarding to `127.0.0.1:5380` (needs only outbound HTTPS to SSM).            |
-| Seal key      | `aws-kms:/data/seal.key.kms` (KMS data key) or `aws-secretsmanager:<secret>`, via the instance role.   |
-| Snapshots     | Data Lifecycle Manager: daily EBS snapshots of the tagged volume, 7 retained, plus one before upgrade. |
-| Upgrade       | Change the pinned image tag in `/etc/thegn/server.env`, restart the unit.                              |
+| Concern   | Choice                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------ |
+| Compute   | One EC2 instance (Amazon Linux 2023, arm64 or x86_64 matching the image), Podman, systemd.             |
+| State     | One encrypted EBS gp3 volume, XFS, mounted at `/data` (the image's `HOME` and `XDG_STATE_HOME`).       |
+| Ingress   | None. The security group has no inbound rules; the control backend binds `127.0.0.1:5380`.             |
+| Access    | SSM Session Manager port forwarding to `127.0.0.1:5380` (needs only outbound HTTPS to SSM).            |
+| Seal key  | `aws-kms:/data/seal.key.kms` (KMS data key) or `aws-secretsmanager:<secret>`, via the instance role.   |
+| Snapshots | Data Lifecycle Manager: daily EBS snapshots of the tagged volume, 7 retained, plus one before upgrade. |
+| Upgrade   | Change the pinned image tag in `/etc/thegn/server.env`, restart the unit.                              |
 
 ECS on Fargate with EFS at `/data` also fits the image (task role credentials are picked up from
 `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`; set the EFS access point to uid/gid 1000 and mode 0700), but this recipe ships
@@ -62,10 +62,16 @@ Instance role policy (replace the ARNs; keep only the statement for the source y
 {
   "Version": "2012-10-17",
   "Statement": [
-    { "Effect": "Allow", "Action": ["kms:Decrypt", "kms:GenerateDataKeyWithoutPlaintext"],
-      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/KEY_ID" },
-    { "Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
-      "Resource": "arn:aws:secretsmanager:REGION:ACCOUNT:secret:thegn/seal-*" }
+    {
+      "Effect": "Allow",
+      "Action": ["kms:Decrypt", "kms:GenerateDataKeyWithoutPlaintext"],
+      "Resource": "arn:aws:kms:REGION:ACCOUNT:key/KEY_ID"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:REGION:ACCOUNT:secret:thegn/seal-*"
+    }
   ]
 }
 ```

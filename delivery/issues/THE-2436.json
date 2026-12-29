@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2436",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "add-bridge-range-reads"
+  ]
+}

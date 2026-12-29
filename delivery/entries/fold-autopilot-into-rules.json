@@ -1,0 +1,12 @@
+{
+  "change": "fold-autopilot-into-rules",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2196",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Config-only, review-capped autopilot.run on synthesized autopilot:<repo> rules; autopilot and Lead manual spawns count against shared budgets; an admission-time spawn-budget refusal retries on later refresh, max_attempts bounds recovery; help and Lead guidance describe the shared ceiling, live verification open."
+}

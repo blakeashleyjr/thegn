@@ -146,7 +146,7 @@ default, or local) without resolving a token or dispatching anything.
 #### Scenario: A refused project block fails closed
 
 - **WHEN** a project's trusted block is ambiguous or refused while `[jobs]
-  runner` is set and the operator passes no `--runner` (or only a blank one)
+runner` is set and the operator passes no `--runner` (or only a blank one)
 - **THEN** `job run` stops with the refusal reason and does not use the global
   `[jobs] runner`, while an explicit non-blank `--runner <env>` still selects
   that env

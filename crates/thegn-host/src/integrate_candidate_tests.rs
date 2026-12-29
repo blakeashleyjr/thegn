@@ -637,8 +637,7 @@ fn ui_fold_refuses_an_ambiguous_trusted_overlay_without_landing() {
 #[test]
 fn merge_queue_read_failure_is_reported_as_a_preparation_hold() {
     let f = Fixture::new();
-    f.db
-        .conn_for_test()
+    f.db.conn_for_test()
         .execute_batch("UPDATE merge_queue SET queued_at = 'not-an-integer'")
         .unwrap();
 
@@ -762,17 +761,23 @@ fn cli_land_lands_an_unregistered_linked_worktree_without_a_row() {
     assert_ne!(git(&f.repo, &["rev-parse", "main"]), target_before);
     let unregistered_head = git(&f.unqueued, &["rev-parse", "HEAD"]);
     assert!(
-        git(&f.repo, &["merge-base", "--is-ancestor", &unregistered_head, "main"]).is_empty(),
+        git(
+            &f.repo,
+            &["merge-base", "--is-ancestor", &unregistered_head, "main"]
+        )
+        .is_empty(),
         "landed worktree HEAD must be an ancestor of main"
     );
     let unq = f.unqueued.to_string_lossy();
     assert!(
-        f.db
-            .list_merge_queue()
+        f.db.list_merge_queue()
             .unwrap()
             .iter()
             .all(|row| row.worktree != unq),
         "no landed row is recorded for an unregistered worktree"
     );
-    assert!(f.db.worktrees().unwrap().is_empty(), "land must not register the worktree");
+    assert!(
+        f.db.worktrees().unwrap().is_empty(),
+        "land must not register the worktree"
+    );
 }

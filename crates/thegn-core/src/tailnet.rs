@@ -306,9 +306,7 @@ where
             let mut out: BTreeMap<String, RawPeer> = BTreeMap::new();
             while let Some(key) = map.next_key::<String>()? {
                 let retain = out.len() < MAX_PEERS
-                    || out
-                        .last_key_value()
-                        .is_some_and(|(last, _)| key <= *last);
+                    || out.last_key_value().is_some_and(|(last, _)| key <= *last);
                 let peer = map.next_value::<RawPeer>()?;
                 if retain {
                     out.insert(key, peer);
@@ -1000,7 +998,10 @@ mod tests {
         ));
         // Excessive nesting hits the recursion limit, as it did with `Value`.
         let deep = format!("{}{}", "[".repeat(150), "]".repeat(150));
-        assert!(matches!(parse_status_json(&wrap(&deep)), Err(TailnetParseError::Json(_))));
+        assert!(matches!(
+            parse_status_json(&wrap(&deep)),
+            Err(TailnetParseError::Json(_))
+        ));
         // A well-formed value still parses.
         assert!(parse_status_json(&wrap(r#"[{"a":[1,"x",null,true,1.5]}]"#)).is_ok());
     }

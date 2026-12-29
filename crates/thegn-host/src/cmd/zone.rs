@@ -187,7 +187,10 @@ mod tests {
         assert!(db.zone_of_workspace("/w/r").unwrap().is_none());
     }
 
-    #[expect(clippy::disallowed_methods, reason = "test fixture invokes git off the event loop")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture invokes git off the event loop"
+    )]
     fn init_home_repo(home: &Path) {
         let init = util::git_cmd(home)
             .args(["-c", "commit.gpgsign=false", "init", "-q"])

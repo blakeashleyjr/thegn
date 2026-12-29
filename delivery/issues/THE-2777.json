@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2777",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "update-available-notice"
+  ]
+}

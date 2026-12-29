@@ -1,5 +1,4 @@
-//! Plugin stream framing bench (WS10-P2-04). Decision record:
-//! `docs/audits/plugin-stream-framing-2026-11.md`.
+//! Plugin stream framing bench (WS10-P2-04).
 //!
 //! Measures NDJSON `stream.data`-shaped frames (base64 `data`) round-tripped
 //! through a child echo process, against a raw-pipe baseline (no JSON, no
@@ -106,7 +105,10 @@ impl ChildReaper {
     fn finish(&mut self) {
         if let Some(mut child) = self.0.take() {
             let status = child.wait().expect("reap echo child");
-            assert!(status.success(), "echo child exited unsuccessfully: {status}");
+            assert!(
+                status.success(),
+                "echo child exited unsuccessfully: {status}"
+            );
         }
     }
 }
@@ -121,8 +123,9 @@ impl Drop for ChildReaper {
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
                 Err(_) => {}
             }
-            // best-effort: kill may report InvalidInput if the child exited between operations.
-            let _ = child.wait();
+            if let Err(error) = child.wait() {
+                eprintln!("could not reap a benchmark child: {error}");
+            }
         }
     }
 }
@@ -303,7 +306,11 @@ fn pipeline_report(kind: Kind) {
     for size in SIZES {
         let payload = vec![b'a'; size.min(CHUNK)];
         let frames_per_burst = size.div_ceil(CHUNK);
-        let bursts = if size == CHUNK { 2000 } else { (2000 / frames_per_burst).max(1) };
+        let bursts = if size == CHUNK {
+            2000
+        } else {
+            (2000 / frames_per_burst).max(1)
+        };
         let mut peer = Peer::spawn(kind);
         let Peer { w, r, .. } = &mut peer;
         let start = Instant::now();
@@ -327,7 +334,11 @@ fn pipeline_report(kind: Kind) {
         let elapsed = start.elapsed().as_secs_f64();
         let mbps = (size * bursts) as f64 / elapsed / 1_000_000.0;
         peer.finish();
-        println!("PIPELINE label={} size={} mbps={mbps:.2}", kind.name(), size);
+        println!(
+            "PIPELINE label={} size={} mbps={mbps:.2}",
+            kind.name(),
+            size
+        );
     }
 }
 

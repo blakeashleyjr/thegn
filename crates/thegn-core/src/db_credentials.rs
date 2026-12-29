@@ -103,7 +103,9 @@ mod tests {
         assert_eq!(rows[0].action, "keep");
         let count: i64 = db
             .conn()
-            .query_row("SELECT count(*) FROM credential_audit", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM credential_audit", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(count, 1, "the expired row must be physically deleted");
     }

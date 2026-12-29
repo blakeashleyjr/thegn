@@ -47,7 +47,11 @@ pub(super) fn out_allow_empty(dir: &Path, args: &[&str]) -> Option<String> {
     reason = "fold paths run off the UI loop (CLI or spawn_blocking)"
 )]
 pub(super) fn out_with_env(dir: &Path, envs: &[(&str, &OsStr)], args: &[&str]) -> Option<String> {
-    let output = cmd(dir).envs(envs.iter().copied()).args(args).output().ok()?;
+    let output = cmd(dir)
+        .envs(envs.iter().copied())
+        .args(args)
+        .output()
+        .ok()?;
     output
         .status
         .success()

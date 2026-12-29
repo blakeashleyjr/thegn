@@ -33,9 +33,11 @@ server process SHALL run as uid 1000 and use `/data` as its XDG state home.
 The release train SHALL build the OCI archive from the immutable commit
 admitted for the release tag and retain it as an artifact. The artifact
 metadata SHALL bind its release tag, image version, archive digest, and commit
-to that admitted identity. The host-parameterized publication path SHALL
-consume that artifact and SHALL refuse a requested publication tag that does
-not match the artifact's admitted release tag.
+to that admitted identity. The release train SHALL run the image smoke before
+it retains the artifact and SHALL NOT retain an image whose smoke fails. The
+host-parameterized publication path SHALL consume that artifact and SHALL refuse
+a requested publication tag that does not match the artifact's admitted release
+tag.
 
 #### Scenario: Tagged release build
 
@@ -43,6 +45,11 @@ not match the artifact's admitted release tag.
   artifacts
 - **THEN** it also retains a versioned server image archive and metadata for
   that tag and admitted commit
+
+#### Scenario: Image smoke fails
+
+- **WHEN** the image smoke fails in the release workflow
+- **THEN** the job stops before the upload and retains no server image artifact
 
 #### Scenario: Host publication dry run
 
@@ -96,6 +103,25 @@ non-zero with a diagnostic when it cannot.
 - **THEN** it reaches the running serve daemon and does not start another
 - **AND** the image smoke confirms this by checking that the command succeeds
   and only one `thegn` serve or daemon process is running
+
+### Requirement: First-boot server configuration
+
+When the host sets `THEGN_CONFIG_SEED` and `/data/.config/thegn/config.toml`
+does not exist, the entrypoint SHALL write the seed text to that file as uid
+1000 before it starts the server. The entrypoint SHALL NOT overwrite or modify
+an existing config file. The Fly recipe SHALL supply a seed that sets
+`[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`, and
+`[secrets] key_source = "env:THEGN_SEAL_KEY"`.
+
+#### Scenario: Empty volume with the Fly seed
+
+- **WHEN** the container starts with an empty `/data` volume and the Fly seed
+- **THEN** `/health` and `/ready` answer 200 on port 8080
+
+#### Scenario: Restart over an edited config
+
+- **WHEN** an operator edits the seeded config and the container starts again
+- **THEN** the file is unchanged
 
 ### Requirement: Host-selected publication target
 
