@@ -293,11 +293,13 @@ mod tests {
             .expect("palette row");
         assert_eq!(palette.id.as_deref(), Some("palette"));
         assert!(
-            palette.tui && palette.keys.contains("Ctrl+Shift+P") && palette.keys.contains("F1")
+            palette.tui
+                && palette.keys.contains("Ctrl+Shift+P")
+                && palette.keys.contains("Ctrl+Space")
         );
         assert!(
             palette.yields,
-            "F1 and Ctrl+K are a program's while it is typing"
+            "Ctrl+Space is a program's while it is typing"
         );
         for ctx in ["Global", "Sidebar", "Command palette"] {
             assert!(s.rows.iter().any(|r| r.context == ctx), "{ctx}");

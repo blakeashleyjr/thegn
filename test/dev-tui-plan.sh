@@ -12,10 +12,10 @@ assert_isolated() {
   [[ $plan == *'"HOME=$base/home"'* && $plan == *'"THEGN_CONFIG_DIR=$base/config"'* &&
     $plan == *'"THEGN_DIR=$base/dir"'* && $plan == *'"XDG_STATE_HOME=$state"'* &&
     $plan == *'base="$HOME/.thegn-'* ]] || {
-    echo "$recipe must isolate HOME, THEGN_CONFIG_DIR, THEGN_DIR and XDG_STATE_HOME under ~/.thegn-<name>" >&2
-    echo "$plan" >&2
-    exit 1
-  }
+      echo "$recipe must isolate HOME, THEGN_CONFIG_DIR, THEGN_DIR and XDG_STATE_HOME under ~/.thegn-<name>" >&2
+      echo "$plan" >&2
+      exit 1
+    }
 }
 
 start_plan="$(just --dry-run start-term dev 2>&1)"

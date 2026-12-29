@@ -1730,10 +1730,11 @@ mod tests {
         );
     }
 
-    /// Distinct non-UTF-8 pathnames must not collapse onto the same lossy
-    /// replacement-character spelling (which would let an action or discard
-    /// target another file). Both the file-header-only and `---`/`+++` paths
-    /// keep them distinct and non-actionable.
+    /// A non-UTF-8 pathname must not collapse onto the lossy
+    /// replacement-character spelling, which is itself a valid name of another
+    /// file (an action or discard would target it). Both the file-header-only
+    /// and `---`/`+++` paths keep the undecodable name distinct and
+    /// non-actionable, while the real U+FFFD name decodes exactly.
     #[test]
     fn unified_diff_keeps_distinct_non_utf8_paths_non_actionable() {
         let raw = [
@@ -1768,23 +1769,22 @@ mod tests {
         assert_eq!(header_ff, body_ff);
         assert_eq!(header_replacement, body_replacement);
         assert_ne!(header_ff, header_replacement);
-        for path in [header_ff, header_replacement] {
-            assert_ne!(path, "bad\u{fffd}.rs");
-            assert!(path.starts_with('\0'), "non-actionable: {path:?}");
-        }
-        for file in &diff.files[2..] {
-            assert!(
-                file.old_path
-                    .as_deref()
-                    .is_some_and(|path| path.starts_with('\0')),
-                "{file:?}"
-            );
-        }
+        assert!(header_ff.starts_with('\0'), "non-actionable: {header_ff:?}");
+        assert_eq!(header_replacement, "bad\u{fffd}.rs");
+        assert!(
+            diff.files[2]
+                .old_path
+                .as_deref()
+                .is_some_and(|path| path.starts_with('\0')),
+            "{:?}",
+            diff.files[2]
+        );
+        assert_eq!(diff.files[3].old_path.as_deref(), Some("bad\u{fffd}.rs"));
         let ff = unquote_git_path(r#""a/bad\377.rs""#).unwrap();
         let replacement = unquote_git_path(r#""a/bad\357\277\275.rs""#).unwrap();
         assert_ne!(ff, replacement);
         assert!(ff.starts_with('\0'));
-        assert!(replacement.starts_with('\0'));
+        assert_eq!(replacement, "a/bad\u{fffd}.rs");
     }
 
     /// A hunk header at the top of the `u64` range must not overflow the line

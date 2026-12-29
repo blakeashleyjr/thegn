@@ -23,23 +23,44 @@ binary_explicit=false
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --binary) binary="$2"; binary_explicit=true; shift 2 ;;
-    --bind) bind="$2"; bind_explicit=true; shift 2 ;;
-    --keychain-account) account="$2"; account_explicit=true; shift 2 ;;
-    --allow-tailnet-plaintext) tailnet_flag=(--allow-tailnet-plaintext); shift ;;
-    --upgrade) mode=upgrade; shift ;;
-    --uninstall) mode=uninstall; shift ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
-    *) echo "install.sh: unknown option $1" >&2; exit 2 ;;
+  --binary)
+    binary="$2"
+    binary_explicit=true; shift 2
+    ;;
+  --bind)
+    bind="$2"
+    bind_explicit=true; shift 2
+    ;;
+  --keychain-account)
+    account="$2"
+    account_explicit=true; shift 2
+    ;;
+  --allow-tailnet-plaintext)
+    tailnet_flag=(--allow-tailnet-plaintext); shift
+    ;;
+  --upgrade)
+    mode=upgrade; shift
+    ;;
+  --uninstall)
+    mode=uninstall; shift
+    ;;
+  -h | --help)
+    sed -n '2,9p' "$0"; exit 0
+    ;;
+  *)
+    echo "install.sh: unknown option $1" >&2; exit 2
+    ;;
   esac
 done
 
-die() { echo "install.sh: $*" >&2; exit 1; }
+die() {
+  echo "install.sh: $*" >&2; exit 1
+}
 
 [ "$(uname -s)" = Darwin ] || die "this recipe targets macOS (launchd + login Keychain)"
 [ "$(id -u)" != 0 ] || die "run as the serving user, not root: the agent needs that user's login Keychain"
 case "$account" in
-  ''|*[!A-Za-z0-9._-]*) die "--keychain-account must match [A-Za-z0-9._-]+" ;;
+'' | *[!A-Za-z0-9._-]*) die "--keychain-account must match [A-Za-z0-9._-]+" ;;
 esac
 
 uid="$(id -u)"
@@ -80,8 +101,12 @@ chmod 0700 "$root" "$state_dir" "$config_dir" "$app_dir" "$runtime_dir" "$log_di
 have_key() {
   local output status
   output="$(security find-generic-password -s "$keychain_service" -a "$account" "$login_keychain" 2>&1 >/dev/null)" && status=0 || status=$?
-  if [ "$status" -eq 0 ]; then unset output; return 0; fi
-  if [ "$status" -eq 44 ]; then unset output; return 1; fi
+  if [ "$status" -eq 0 ]; then
+    unset output; return 0
+  fi
+  if [ "$status" -eq 44 ]; then
+    unset output; return 1
+  fi
   die "login Keychain lookup failed or was ambiguous for $keychain_service / $account: $output"
 }
 
@@ -107,15 +132,15 @@ if [ "$mode" = install ]; then
   rendered_config="$(mktemp)"
   rendered_plist="$(mktemp)"
   trap 'rm -f -- "$rendered_config" "$rendered_plist"' EXIT
-  python3 "$here/render.py" config --keychain-account "$account" --bind "$bind" >"$rendered_config" \
-    || die "cannot render config for requested bind; no Keychain item was changed"
+  python3 "$here/render.py" config --keychain-account "$account" --bind "$bind" >"$rendered_config" ||
+    die "cannot render config for requested bind; no Keychain item was changed"
   python3 "$here/render.py" plist --binary "$binary" --home "$HOME" --bind "$bind" \
     --state-dir "$state_dir" --config-dir "$config_dir" --app-dir "$app_dir" \
     --runtime-dir "$runtime_dir" --log-dir "$log_dir" \
-    "${tailnet_flag[@]+"${tailnet_flag[@]}"}" >"$rendered_plist" \
-    || die "cannot render launchd plist; no Keychain item was changed"
-  if [ -e "$config_dir/config.toml" ] \
-    && ! grep -q "key_source = \"keychain:$account\"" "$config_dir/config.toml"; then
+    "${tailnet_flag[@]+"${tailnet_flag[@]}"}" >"$rendered_plist" ||
+    die "cannot render launchd plist; no Keychain item was changed"
+  if [ -e "$config_dir/config.toml" ] &&
+    ! grep -q "key_source = \"keychain:$account\"" "$config_dir/config.toml"; then
     die "$config_dir/config.toml selects a different key source; repair it before installing this recipe"
   fi
   if have_key; then

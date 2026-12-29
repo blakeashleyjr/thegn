@@ -1,0 +1,17 @@
+{
+  "change": "authenticate-pr-agent-authorship",
+  "archive_path": "openspec/changes/archive/2026-10-21-authenticate-pr-agent-authorship/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-545",
+      "project": "Runtime Security & Host Architecture"
+    },
+    {
+      "issue": "THE-634",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Bind own-PR automation to fresh selected PR author, authenticated viewer, repository, head and verified local route."
+}

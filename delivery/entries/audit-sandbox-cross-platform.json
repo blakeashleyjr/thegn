@@ -1,0 +1,12 @@
+{
+  "change": "audit-sandbox-cross-platform",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-141",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "The isolation matrix shipped; smolvm verification is tracked by THE-2090 and WSL still needs real-host verification. THE-141's tracker transition remains with the lead."
+}

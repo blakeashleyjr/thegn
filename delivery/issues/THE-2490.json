@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2490",
+  "project": "Alpha Reliability & State Compatibility",
+  "changes": [
+    "fix-macos-process-group-drain"
+  ]
+}

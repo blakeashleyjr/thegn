@@ -52,13 +52,11 @@ const MAX_CANCELLABLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_BATCH_CMDS: usize = 5;
 /// Worst-case JSON size of one shrunk exec result: base64 stdout, stderr whose
 /// every byte JSON-escapes to `\u00XX` (six bytes), and the fixed field envelope.
-const WORST_RESULT_WIRE_BYTES: usize = MAX_CAPTURE_BYTES.div_ceil(3) * 4
-    + 6 * MAX_CAPTURE_BYTES
-    + 256;
+const WORST_RESULT_WIRE_BYTES: usize =
+    MAX_CAPTURE_BYTES.div_ceil(3) * 4 + 6 * MAX_CAPTURE_BYTES + 256;
 /// Largest frame the host accepts from an env agent, derived from its output
 /// caps and the `exec.batch` reply after `shrink_batch_for_frame`.
-pub(crate) const HOST_MAX_FRAME_LEN: usize =
-    MAX_BATCH_CMDS * WORST_RESULT_WIRE_BYTES + 64 * 1024;
+pub(crate) const HOST_MAX_FRAME_LEN: usize = MAX_BATCH_CMDS * WORST_RESULT_WIRE_BYTES + 64 * 1024;
 /// Pending filesystem events per watch. Consumers need a wake, so full queues
 /// drop new events instead of growing.
 const FS_EVENT_DEPTH: usize = 16;
@@ -2717,9 +2715,7 @@ fn batch_deadline(req: &Request) -> Instant {
             .and_then(serde_json::Value::as_u64),
         // serde_json also accepts a struct as a positional array: fields are
         // `[cmds, env, deadline_ms]` in declaration order.
-        serde_json::Value::Array(fields) => {
-            fields.get(2).and_then(serde_json::Value::as_u64)
-        }
+        serde_json::Value::Array(fields) => fields.get(2).and_then(serde_json::Value::as_u64),
         _ => None,
     };
     let budget = deadline_ms
@@ -2837,8 +2833,8 @@ where
 /// the display copy must be shed.
 fn shrink_batch_for_frame(response: &mut TypedResponse<Vec<ExecResult>>) {
     let mut counter = FrameSizeCounter { len: 0 };
-    let exceeds_frame = serde_json::to_writer(&mut counter, response).is_err()
-        || counter.len > HOST_MAX_FRAME_LEN;
+    let exceeds_frame =
+        serde_json::to_writer(&mut counter, response).is_err() || counter.len > HOST_MAX_FRAME_LEN;
     if exceeds_frame && let Some(results) = response.ok.as_mut() {
         for result in results {
             result.stdout.clear();
@@ -3886,7 +3882,10 @@ mod tests {
             fs_rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
-        assert!(matches!(proc_rx.try_recv(), Ok(ProcEvent::Exit { code: -1 })));
+        assert!(matches!(
+            proc_rx.try_recv(),
+            Ok(ProcEvent::Exit { code: -1 })
+        ));
         assert!(pending.lock().unwrap().is_empty());
         assert!(subs.lock().unwrap().is_empty());
         assert!(procs.lock().unwrap().is_empty());
@@ -5230,11 +5229,7 @@ mod tests {
         let req = Request {
             id: 1,
             method: "exec.batch".into(),
-            params: serde_json::json!([
-                [["touch", marker.to_string_lossy()]],
-                [],
-                0
-            ]),
+            params: serde_json::json!([[["touch", marker.to_string_lossy()]], [], 0]),
         };
         let started = Instant::now();
         let deadline = batch_deadline(&req);
@@ -5242,11 +5237,7 @@ mod tests {
             deadline.duration_since(started) < Duration::from_secs(2),
             "positional deadline_ms fell back to the 20s default"
         );
-        let response = exec_batch_response(
-            &req,
-            &Arc::new(AtomicBool::new(false)),
-            deadline,
-        );
+        let response = exec_batch_response(&req, &Arc::new(AtomicBool::new(false)), deadline);
         assert!(
             response
                 .err
@@ -6156,15 +6147,12 @@ mod tests {
         let procs: Procs = Arc::new(Mutex::new(HashMap::from([(1, tx)])));
         let closed = Arc::new(AtomicBool::new(false));
         let ((), counts) = measure(|| {
-            reader_loop(
-                std::io::Cursor::new(wire),
-                pending,
-                subs,
-                procs,
-                closed,
-            );
+            reader_loop(std::io::Cursor::new(wire), pending, subs, procs, closed);
         });
-        match rx.recv_timeout(Duration::from_secs(2)).expect("proc.out event") {
+        match rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("proc.out event")
+        {
             ProcEvent::Out { data, .. } => assert_eq!(data.len(), PAYLOAD_LEN),
             other => panic!("unexpected event: {other:?}"),
         }
@@ -6821,10 +6809,7 @@ mod tests {
     #[test]
     fn drain_capture_grows_amortized_instead_of_exact_fit_each_chunk() {
         let captured = Arc::new(Mutex::new(CapturedOutput::default()));
-        drain_capture(
-            std::io::Cursor::new(vec![b'x'; 3 * 8192]),
-            captured.clone(),
-        );
+        drain_capture(std::io::Cursor::new(vec![b'x'; 3 * 8192]), captured.clone());
         let output = captured.lock().unwrap();
         assert_eq!(output.bytes.len(), 3 * 8192);
         assert!(!output.truncated);

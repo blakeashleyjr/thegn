@@ -265,13 +265,12 @@ pub fn run(cfg: &Config, args: &IntegrateArgs) -> Result<()> {
                     .into(),
             ))
         })?;
-        let enqueued = integrate::enqueued_worktrees(&db, &target)
-            .map_err(|error| {
-                error.context(crate::PublicRefusal(
-                    "Merge queue database could not be read during preparation; integration held."
-                        .into(),
-                ))
-            })?;
+        let enqueued = integrate::enqueued_worktrees(&db, &target).map_err(|error| {
+            error.context(crate::PublicRefusal(
+                "Merge queue database could not be read during preparation; integration held."
+                    .into(),
+            ))
+        })?;
         let held = integrate::hold_unenqueued(&mut cands, &enqueued);
         if !held.is_empty() {
             outln!(

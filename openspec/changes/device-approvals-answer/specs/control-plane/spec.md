@@ -19,8 +19,7 @@ exposed over MCP. A device answer SHALL name a pending notification id. The
 service SHALL resolve that exact request only when its worktree is allowed by
 the device policy, and SHALL derive the approver from the authenticated
 pairing id. An existing request outside the allowlist SHALL return 403 and
-emit an audit record with outcome `device_policy`. An unknown id SHALL return
-404. Non-device callers SHALL receive 412.
+emit an audit record with outcome `device_policy`. An unknown id SHALL return 404. Non-device callers SHALL receive 412.
 
 The mobile app SHALL require biometric confirmation before sending an answer,
 regardless of its reply setting. The daemon cannot verify this client-side

@@ -16,7 +16,7 @@ use thegn_core::outln;
 use thegn_core::store::{ControlStore, PairingRow};
 use thegn_svc::control::auth;
 #[cfg(feature = "iroh")]
-use thegn_svc::control::direct_peer::ProfileRelay;
+use thegn_svc::control::direct_peer::{ProfileRelay, invitation_target};
 
 #[derive(clap::Subcommand, Clone)]
 pub enum PairAction {
@@ -45,7 +45,9 @@ pub enum PairAction {
         #[arg(long)]
         port: Option<u16>,
     },
-    /// Mint a phone pairing scoped to selected worktrees and workspaces.
+    /// Mint a phone invitation scoped to selected worktrees and workspaces, as
+    /// a terminal QR code or a file. The phone redeems it over Iroh.
+    #[cfg(feature = "iroh")]
     Phone {
         /// Worktree paths this phone may access (repeatable).
         #[arg(long = "worktree", required_unless_present = "workspace")]
@@ -63,12 +65,24 @@ pub enum PairAction {
         /// Code lifetime in minutes.
         #[arg(long, default_value_t = 15)]
         ttl_mins: i64,
-        /// Host to embed in the printed pairing URL.
+        /// Iroh control peer ID of the server (default: the running `thegn serve`).
         #[arg(long)]
-        host: Option<String>,
-        /// Port to embed in the printed pairing URL.
+        endpoint_id: Option<String>,
+        /// Concrete IP socket address the phone may dial (repeatable). Any
+        /// `--address` or `--relay-url` replaces the running server's paths.
+        #[arg(long = "address")]
+        addresses: Vec<String>,
+        /// Relay server URL the phone may dial through (https; repeatable).
+        #[arg(long = "relay-url")]
+        relay_urls: Vec<String>,
+        /// Write the invitation to this new owner-only file instead of
+        /// printing a QR code.
         #[arg(long)]
-        port: Option<u16>,
+        out: Option<std::path::PathBuf>,
+        /// Print the QR code even when `--out` is given (it holds the one-time
+        /// code: do not screenshot or share it).
+        #[arg(long)]
+        qr: bool,
     },
     /// List pairings (codes and tokens) with their state.
     List {
@@ -308,7 +322,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             for topic in &allow_topics {
                 if !is_user_view_topic_allowed(topic) {
                     anyhow::bail!(
-                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, plugins, calendar:<yyyy-mm>)"
+                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, plugins, lead, calendar:<yyyy-mm>)"
                     );
                 }
             }
@@ -351,14 +365,18 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             outln!("expires    : in {} min", ttl_mins.max(1));
             print_pairing_link(&url);
         }
+        #[cfg(feature = "iroh")]
         PairAction::Phone {
             worktree,
             workspace,
             approvals,
             label,
             ttl_mins,
-            host,
-            port,
+            endpoint_id,
+            addresses,
+            relay_urls,
+            out,
+            qr,
         } => {
             if worktree
                 .iter()
@@ -367,18 +385,11 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             {
                 anyhow::bail!("--worktree and --workspace values must not be empty");
             }
-            let mut effective_serve = cfg.serve.clone();
-            if let Some(host) = host {
-                effective_serve.advertise_host = host;
-            }
-            if let Some(port) = port {
-                effective_serve.advertise_port = port;
-            }
-            let transport = effective_serve
-                .resolve_transport(None, false)
-                .map_err(anyhow::Error::msg)?;
-            let scopes = ScopeSet::parse("read,write");
             let now = now_ms();
+            let endpoint = phone_endpoint(endpoint_id, addresses, relay_urls, || {
+                crate::daemon::iroh_advert::serving(&db, &crate::daemon::scope_key(), now)
+            })?;
+            let scopes = ScopeSet::parse("read,write");
             let delay_ms = u64::try_from(ttl_mins.max(1))
                 .ok()
                 .and_then(|minutes| minutes.checked_mul(60_000));
@@ -396,22 +407,38 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             minted.row.device_kind = Some("phone".into());
             let policy = thegn_core::device_policy::DevicePolicy::phone_default(worktree)
                 .with_workspaces(workspace);
-            let policy = if approvals { policy.with_approvals() } else { policy };
+            let policy = if approvals {
+                policy.with_approvals()
+            } else {
+                policy
+            };
             minted.row.device_policy = Some(policy.to_json()?);
-            db.put_pairing(&minted.row)?;
-            let url = pairing_url(
-                &transport.advertise_host,
-                transport.advertise_port(transport.bind.port()),
-                minted.token,
-                transport.http_scheme() == "https",
-            );
+            // Never an HTTP link: a phone code redeems only over Iroh.
+            let prepared =
+                PreparedInvitation::new(endpoint, minted.token, label, qr || out.is_none())?;
+            prepared.store(&db, &minted.row, out.as_deref())?;
             outln!("pairing id : {}", minted.row.pairing_id);
             outln!("scopes     : {}", minted.row.scope);
             outln!("worktrees  : {}", policy.worktrees.join(", "));
             outln!("workspaces : {}", policy.workspaces.join(", "));
             outln!("approvals  : {}", approvals);
             outln!("expires    : in {} min", ttl_mins.max(1));
-            print_pairing_link(&url);
+            outln!("peer       : {}", prepared.peer);
+            outln!(
+                "paths      : {} direct, {} relay",
+                prepared.addresses,
+                prepared.relays
+            );
+            if let Some(out) = &out {
+                let line = format!("invitation : {}", out.display());
+                outln!("{}", safe_terminal_text(&line));
+            }
+            outln!(
+                "(single-use; once the phone redeems it, find its token with `thegn pair list` and run `thegn pair approve <id>`)"
+            );
+            if let Some(block) = &prepared.qr {
+                print_qr(block);
+            }
         }
         PairAction::List { json } => {
             let rows = db.pairings()?;
@@ -503,11 +530,15 @@ fn profile_name(name: &str) -> Result<&str> {
 /// profile, so it can recognise the client across restarts.
 #[cfg(feature = "iroh")]
 fn client_identity(profile: &str) -> Result<[u8; 32]> {
-    client_identity_with(profile, crate::secret::resolve_stored_identity, |account, value| {
-        let secret_ref = crate::secret::store(account, value)
-            .context("persist Iroh client identity in keyring or owner-only secret file")?;
-        crate::secret::resolve(&secret_ref).context("verify persisted Iroh client identity")
-    })
+    client_identity_with(
+        profile,
+        crate::secret::resolve_stored_identity,
+        |account, value| {
+            let secret_ref = crate::secret::store(account, value)
+                .context("persist Iroh client identity in keyring or owner-only secret file")?;
+            crate::secret::resolve(&secret_ref).context("verify persisted Iroh client identity")
+        },
+    )
 }
 
 /// [`client_identity`] over an injected secret store. `save` returns the
@@ -671,6 +702,118 @@ fn ensure_invitation_parent(out: &std::path::Path) -> Result<()> {
     })
 }
 
+/// Where an invited peer dials: the server's Iroh peer ID and its paths.
+#[cfg(feature = "iroh")]
+#[derive(Debug, PartialEq, Eq)]
+struct InviteEndpoint {
+    endpoint_id: String,
+    addresses: Vec<String>,
+    relay_urls: Vec<String>,
+}
+
+/// Fill in what the operator left out from the running `thegn serve`. Paths
+/// given explicitly replace the server's own.
+#[cfg(feature = "iroh")]
+fn phone_endpoint(
+    endpoint_id: Option<String>,
+    addresses: Vec<String>,
+    relay_urls: Vec<String>,
+    serving: impl FnOnce() -> Result<Option<crate::daemon::iroh_advert::ServingIroh>>,
+) -> Result<InviteEndpoint> {
+    let has_path = !addresses.is_empty() || !relay_urls.is_empty();
+    let endpoint_id = match endpoint_id {
+        Some(endpoint_id) if has_path => {
+            return Ok(InviteEndpoint {
+                endpoint_id,
+                addresses,
+                relay_urls,
+            });
+        }
+        other => other,
+    };
+    let serving = serving()?.context(
+        "no running `thegn serve` with an Iroh listener; start `thegn serve --iroh-direct`, or give --endpoint-id with --address or --relay-url",
+    )?;
+    if let Some(given) = endpoint_id {
+        anyhow::ensure!(
+            given == serving.endpoint_id,
+            "--endpoint-id is not the running server's peer ID; also give --address or --relay-url"
+        );
+    }
+    let (addresses, relay_urls) = if has_path {
+        (addresses, relay_urls)
+    } else {
+        (serving.addresses, serving.relay_urls)
+    };
+    Ok(InviteEndpoint {
+        endpoint_id: serving.endpoint_id,
+        addresses,
+        relay_urls,
+    })
+}
+
+/// A validated, encoded invitation whose code is not stored yet. Building it
+/// first means a bad endpoint or a too-narrow terminal leaves no live code.
+#[cfg(feature = "iroh")]
+struct PreparedInvitation {
+    peer: iroh::EndpointId,
+    addresses: usize,
+    relays: usize,
+    encoded: String,
+    qr: Option<String>,
+}
+
+#[cfg(feature = "iroh")]
+impl PreparedInvitation {
+    fn new(endpoint: InviteEndpoint, code: String, label: String, qr: bool) -> Result<Self> {
+        let InviteEndpoint {
+            endpoint_id,
+            addresses,
+            relay_urls,
+        } = endpoint;
+        let peer = iroh::EndpointId::from_str(&endpoint_id)
+            .context("invalid direct control endpoint ID")?;
+        anyhow::ensure!(
+            !addresses.is_empty() || !relay_urls.is_empty(),
+            "give at least one --address or --relay-url"
+        );
+        ProfileRelay::from_urls(&relay_urls).context("validate --relay-url")?;
+        let (address_count, relays) = (addresses.len(), relay_urls.len());
+        let invitation = Invitation::new(peer.to_string(), addresses, relay_urls, code, label)
+            .map_err(anyhow::Error::msg)?;
+        let encoded = invitation.encode().map_err(anyhow::Error::msg)?;
+        let qr = if qr {
+            Some(crate::qr::render_for_width(
+                &invitation.qr_text().map_err(anyhow::Error::msg)?,
+                crate::qr::terminal_columns(),
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            peer,
+            addresses: address_count,
+            relays,
+            encoded,
+            qr,
+        })
+    }
+
+    /// Store the code's row, then write the invitation to `out` if given.
+    fn store(&self, db: &Db, row: &PairingRow, out: Option<&std::path::Path>) -> Result<()> {
+        // Before the row is stored, so a failure leaves no undelivered code.
+        if let Some(out) = out {
+            ensure_invitation_parent(out)?;
+        }
+        db.put_pairing(row)?;
+        if let Some(out) = out {
+            thegn_core::fsperm::write_owner_only_new(out, self.encoded.as_bytes())
+                .with_context(|| format!("create owner-only invitation {}", out.display()))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "iroh")]
 fn run_direct(action: DirectAction) -> Result<()> {
     use thegn_svc::control::client::{ControlAddr, ControlClient};
@@ -686,14 +829,6 @@ fn run_direct(action: DirectAction) -> Result<()> {
             out,
             qr,
         } => {
-            let id = iroh::EndpointId::from_str(&endpoint_id)
-                .context("invalid direct control endpoint ID")?;
-            anyhow::ensure!(
-                !addresses.is_empty() || !relay_urls.is_empty(),
-                "give at least one --address or --relay-url"
-            );
-            ProfileRelay::from_urls(&relay_urls).context("validate --relay-url")?;
-            let relay_count = relay_urls.len();
             let scopes = ScopeSet::parse(&scope);
             anyhow::ensure!(!scopes.is_empty(), "no valid scopes in {scope:?}");
             let now = now_ms();
@@ -711,44 +846,29 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 Some(expires),
                 now,
             );
-            let invitation =
-                Invitation::new(id.to_string(), addresses, relay_urls, minted.token, label)
-                    .map_err(anyhow::Error::msg)?;
-            let encoded = invitation.encode().map_err(anyhow::Error::msg)?;
-            let block = if qr {
-                Some(crate::qr::render_for_width(
-                    &invitation.qr_text().map_err(anyhow::Error::msg)?,
-                    crate::qr::terminal_columns(),
-                )?)
-            } else {
-                None
+            let endpoint = InviteEndpoint {
+                endpoint_id,
+                addresses,
+                relay_urls,
             };
-            // Before the row is stored, so a failure leaves no undelivered code.
-            if let Some(out) = &out {
-                ensure_invitation_parent(out)?;
-            }
-            Db::open()?.put_pairing(&minted.row)?;
-            if let Some(out) = &out {
-                thegn_core::fsperm::write_owner_only_new(out, encoded.as_bytes()).with_context(
-                    || format!("create owner-only direct invitation {}", out.display()),
-                )?;
-            }
+            let prepared = PreparedInvitation::new(endpoint, minted.token, label, qr)?;
+            prepared.store(&Db::open()?, &minted.row, out.as_deref())?;
             let line = format!(
                 "created direct invitation {} · peer {} · scopes [{}] · expires in {} min{}",
                 out.as_ref()
                     .map_or_else(|| "(QR only)".to_owned(), |out| out.display().to_string()),
-                id,
+                prepared.peer,
                 minted.row.scope,
                 ttl_mins.max(1),
-                if relay_count == 0 {
+                if prepared.relays == 0 {
                     String::new()
                 } else {
-                    format!(" · relays {relay_count}")
+                    format!(" · relays {}", prepared.relays)
                 }
             );
             outln!("{}", safe_terminal_text(&line));
-            if let Some(block) = block {
-                print_qr(&block);
+            if let Some(block) = &prepared.qr {
+                print_qr(block);
             }
         }
         DirectAction::Redeem {
@@ -757,48 +877,18 @@ fn run_direct(action: DirectAction) -> Result<()> {
         } => {
             let name = profile_name(&name)?;
             let invite = read_invitation(invitation_file)?;
-            let (endpoint, relay) = invitation_endpoint(&invite)?;
-            let client = ControlClient::new(ControlAddr::Iroh {
-                endpoint: endpoint.clone(),
-                relay: relay.policy()?,
-                token: String::new(),
-            })
-            .with_iroh_secret(&client_identity(name)?);
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let result = runtime.block_on(async {
-                let result = client.pair(&invite.code, &invite.label).await;
-                client.close_iroh_session().await;
-                result
-            })?;
-            let token = result
-                .get("token")
-                .and_then(serde_json::Value::as_str)
-                .context("pair response omitted token")?;
-            let pairing_id = result
-                .get("pairing_id")
-                .and_then(serde_json::Value::as_str)
-                .context("pair response omitted pairing id")?;
-            let scopes = result
-                .get("scopes")
-                .and_then(serde_json::Value::as_str)
-                .context("pair response omitted scopes")?;
-            validate_pair_token(token, pairing_id)?;
-            validate_pair_scopes(scopes)?;
-            let secret_name = format!("thegn-iroh-{pairing_id}");
-            let token_ref = crate::secret::store(&secret_name, token)
-                .context("store direct peer token in the OS keyring or owner-only secret file")?;
-            let profile = DirectProfile {
-                endpoint,
-                token_ref,
-                pairing_id: pairing_id.to_owned(),
-                scopes: scopes.to_owned(),
-                relay: Some(relay),
-                relay_urls: Vec::new(),
+            let pair = |addr: ControlAddr| -> Result<serde_json::Value> {
+                let client = ControlClient::new(addr).with_iroh_secret(&client_identity(name)?);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let result = client.pair(&invite.code, &invite.label).await;
+                    client.close_iroh_session().await;
+                    result
+                })
             };
-            let dir = profile_dir()?;
-            dir.write_owner_only_atomic(&format!("{name}.json"), &serde_json::to_vec(&profile)?)?;
+            let profile = redeem_profile(name, &invite, pair, crate::secret::store, profile_dir)?;
             let line = direct_redeem_line(name, &profile.endpoint.id.to_string(), &profile.scopes);
             let line = format!("{line} · {}", relay_label(profile.relay()?.urls().len()));
             outln!("{}", line);
@@ -806,7 +896,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
         DirectAction::Me { name, json } => {
             let (profile, addr) = load_peer(&name)?;
             let client = ControlClient::new(addr).with_iroh_secret(&client_identity(&name)?);
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let reply = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
                 .block_on(async {
@@ -830,6 +920,52 @@ fn run_direct(action: DirectAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Redeem `invite` and save the profile `name`. The dial, the secret store and
+/// the profile directory are injected so a test can run without a peer or a
+/// keyring.
+#[cfg(feature = "iroh")]
+fn redeem_profile(
+    name: &str,
+    invite: &Invitation,
+    pair: impl FnOnce(thegn_svc::control::client::ControlAddr) -> Result<serde_json::Value>,
+    store: impl FnOnce(&str, &str) -> Result<String>,
+    dir: impl FnOnce() -> Result<thegn_core::fsperm::PrivateDir>,
+) -> Result<DirectProfile> {
+    let (endpoint, relay) = invitation_target(invite)?;
+    let result = pair(thegn_svc::control::client::ControlAddr::Iroh {
+        endpoint: endpoint.clone(),
+        relay: relay.policy()?,
+        token: String::new(),
+    })?;
+    let token = result
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .context("pair response omitted token")?;
+    let pairing_id = result
+        .get("pairing_id")
+        .and_then(serde_json::Value::as_str)
+        .context("pair response omitted pairing id")?;
+    let scopes = result
+        .get("scopes")
+        .and_then(serde_json::Value::as_str)
+        .context("pair response omitted scopes")?;
+    validate_pair_token(token, pairing_id)?;
+    validate_pair_scopes(scopes)?;
+    let secret_name = format!("thegn-iroh-{pairing_id}");
+    let token_ref = store(&secret_name, token)
+        .context("store direct peer token in the OS keyring or owner-only secret file")?;
+    let profile = DirectProfile {
+        endpoint,
+        token_ref,
+        pairing_id: pairing_id.to_owned(),
+        scopes: scopes.to_owned(),
+        relay: Some(relay),
+        relay_urls: Vec::new(),
+    };
+    dir()?.write_owner_only_atomic(&format!("{name}.json"), &serde_json::to_vec(&profile)?)?;
+    Ok(profile)
 }
 
 /// The control address of the saved direct peer `name`: its Iroh endpoint,
@@ -888,8 +1024,8 @@ fn relay_label(relays: usize) -> String {
 
 #[cfg(feature = "iroh")]
 fn validate_pair_token(token: &str, pairing_id: &str) -> Result<()> {
-    let (kind, parts) = thegn_core::control::parse_token(token)
-        .context("pair response token is malformed")?;
+    let (kind, parts) =
+        thegn_core::control::parse_token(token).context("pair response token is malformed")?;
     anyhow::ensure!(
         kind == TokenKind::Control,
         "pair response token must be a control token"
@@ -918,7 +1054,9 @@ fn direct_redeem_line(name: &str, peer: &str, scopes: &str) -> String {
 
 #[cfg(feature = "iroh")]
 fn direct_peer_line(peer: &str, pairing_id: &str, scopes: &str) -> String {
-    safe_terminal_text(&format!("peer {peer} · pairing {pairing_id} · scopes [{scopes}]"))
+    safe_terminal_text(&format!(
+        "peer {peer} · pairing {pairing_id} · scopes [{scopes}]"
+    ))
 }
 
 #[cfg(feature = "iroh")]
@@ -1152,10 +1290,12 @@ mod direct_tests {
         assert_eq!(redacted["pairing_id"], "01234567");
         assert_eq!(redacted["scopes"], "read");
         assert!(!redacted["label"].as_str().unwrap().contains(&token));
-        assert!(redacted["label"]
-            .as_str()
-            .unwrap()
-            .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL));
+        assert!(
+            redacted["label"]
+                .as_str()
+                .unwrap()
+                .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL)
+        );
 
         let me_line = safe_terminal_text(
             &serde_json::to_string(&serde_json::json!({"label": format!("phone {token}")}))
@@ -1269,10 +1409,7 @@ mod direct_tests {
     fn typical_invitation() -> Invitation {
         Invitation::new(
             "0123456789abcdef".repeat(4),
-            vec![
-                "192.0.2.10:12345".into(),
-                "[2001:db8::7]:4567".into(),
-            ],
+            vec!["192.0.2.10:12345".into(), "[2001:db8::7]:4567".into()],
             vec!["https://relay.example.com/".into()],
             format!("tgp1_89abcdef_{}", "0123456789abcdef".repeat(4)),
             "my phone".into(),
@@ -1304,13 +1441,9 @@ mod direct_tests {
         assert_eq!(out, Some(std::path::PathBuf::from("x.json")));
         assert!(!qr);
 
-        let both = DirectCli::try_parse_from(
-            NEW_ARGV
-                .iter()
-                .copied()
-                .chain(["--out", "x.json", "--qr"]),
-        )
-        .unwrap();
+        let both =
+            DirectCli::try_parse_from(NEW_ARGV.iter().copied().chain(["--out", "x.json", "--qr"]))
+                .unwrap();
         let DirectAction::New { out, qr, .. } = both.action else {
             panic!("expected new");
         };
@@ -1357,6 +1490,44 @@ mod direct_tests {
         );
         let block = crate::qr::render_for_width(&text, 80).unwrap();
         assert!(block.lines().all(|line| line.chars().count() == 77));
+    }
+
+    #[test]
+    fn phone_endpoint_defaults_from_the_running_server() {
+        let serving = || {
+            Ok(Some(crate::daemon::iroh_advert::ServingIroh {
+                daemon_id: "d1".into(),
+                endpoint_id: "server".into(),
+                addresses: vec!["192.0.2.7:4567".into()],
+                relay_urls: vec!["https://relay.example.com/".into()],
+            }))
+        };
+        let defaulted = phone_endpoint(None, Vec::new(), Vec::new(), serving).unwrap();
+        assert_eq!(defaulted.endpoint_id, "server");
+        assert_eq!(defaulted.addresses, ["192.0.2.7:4567"]);
+        assert_eq!(defaulted.relay_urls, ["https://relay.example.com/"]);
+
+        // An explicit path replaces every advertised one.
+        let narrowed =
+            phone_endpoint(None, vec!["192.0.2.9:1".into()], Vec::new(), serving).unwrap();
+        assert_eq!(narrowed.endpoint_id, "server");
+        assert_eq!(narrowed.addresses, ["192.0.2.9:1"]);
+        assert!(narrowed.relay_urls.is_empty());
+
+        // Another server's ID never gets this server's paths.
+        assert!(phone_endpoint(Some("other".into()), Vec::new(), Vec::new(), serving).is_err());
+
+        let explicit = phone_endpoint(
+            Some("other".into()),
+            vec!["192.0.2.9:1".into()],
+            Vec::new(),
+            || panic!("explicit details need no running server"),
+        )
+        .unwrap();
+        assert_eq!(explicit.endpoint_id, "other");
+
+        let error = phone_endpoint(None, Vec::new(), Vec::new(), || Ok(None)).unwrap_err();
+        assert!(error.to_string().contains("--iroh-direct"), "{error}");
     }
 
     #[test]
@@ -1504,6 +1675,67 @@ mod direct_tests {
         assert!(!error.contains("secret"));
     }
 
+    /// THE-4601: the redeem path dials a relay-only invitation under its
+    /// relays and saves that policy, so `me` can dial the peer again.
+    #[test]
+    fn redeeming_a_relay_only_invitation_saves_its_relay_policy() {
+        use thegn_svc::control::client::ControlAddr;
+        use thegn_svc::control::iroh::RelayPolicy;
+
+        let url = "https://relay.example.com/";
+        let secret = "a".repeat(thegn_core::control::TOKEN_SECRET_HEX);
+        let token = format!("tgc1_01234567_{secret}");
+        let invite = Invitation::new(
+            relay_endpoint().id.to_string(),
+            Vec::new(),
+            vec![url.into()],
+            format!("tgp1_89abcdef_{secret}"),
+            "laptop".into(),
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("direct-peers");
+        let open = || -> Result<thegn_core::fsperm::PrivateDir> {
+            thegn_core::fsperm::ensure_private_dir(&path)?;
+            Ok(thegn_core::fsperm::open_private_dir(&path)?)
+        };
+
+        redeem_profile(
+            "home",
+            &invite,
+            |addr| {
+                let ControlAddr::Iroh { relay, .. } = addr else {
+                    panic!("redeem must dial over Iroh");
+                };
+                assert_eq!(
+                    relay,
+                    RelayPolicy::Custom(vec![iroh::RelayUrl::from_str(url).unwrap()])
+                );
+                Ok(serde_json::json!({
+                    "token": token,
+                    "pairing_id": "01234567",
+                    "scopes": "read"
+                }))
+            },
+            |_, _| Ok("keyring:thegn-iroh-01234567".into()),
+            open,
+        )
+        .unwrap();
+
+        let bytes = open()
+            .unwrap()
+            .read_regular("home.json", 16 * 1024)
+            .unwrap()
+            .unwrap();
+        let saved: DirectProfile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            saved.relay,
+            Some(ProfileRelay::Custom {
+                urls: vec![url.into()]
+            })
+        );
+    }
+
     #[test]
     fn redeem_summary_names_the_relay_policy() {
         assert_eq!(relay_label(0), "direct only");
@@ -1543,13 +1775,15 @@ mod tests {
         action: PairAction,
     }
 
+    #[cfg(feature = "iroh")]
     #[test]
     fn phone_workspace_flag_does_not_require_worktree() {
-        let parsed = PairCli::try_parse_from(["thegn", "phone", "--workspace", "/r"])
-            .unwrap();
+        let parsed = PairCli::try_parse_from(["thegn", "phone", "--workspace", "/r"]).unwrap();
         match parsed.action {
             PairAction::Phone {
-                workspace, worktree, ..
+                workspace,
+                worktree,
+                ..
             } => {
                 assert_eq!(workspace, vec!["/r".to_owned()]);
                 assert!(worktree.is_empty());
@@ -1565,8 +1799,8 @@ mod tests {
 
     #[test]
     fn phone_approvals_flag_adds_answer_caps() {
-        let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-            .with_approvals();
+        let policy =
+            thegn_core::device_policy::DevicePolicy::phone_default(["/work"]).with_approvals();
         assert_eq!(policy.capabilities.len(), 8);
         assert!(policy.capabilities.contains("approvals.list"));
         assert!(policy.capabilities.contains("approvals.answer"));
@@ -1659,7 +1893,7 @@ mod tests {
 fn is_user_view_topic_allowed(topic: &str) -> bool {
     matches!(
         topic,
-        "config" | "weather" | "usage" | "notifications" | "shares" | "plugins"
+        "config" | "weather" | "usage" | "notifications" | "shares" | "plugins" | "lead"
     ) || matches!(
         thegn_core::view::TopicId::parse(topic),
         thegn_core::view::TopicId::Calendar { .. }
@@ -1678,6 +1912,7 @@ mod view_topic_tests {
         assert!(is_user_view_topic_allowed("notifications"));
         assert!(is_user_view_topic_allowed("shares"));
         assert!(is_user_view_topic_allowed("plugins"));
+        assert!(is_user_view_topic_allowed("lead"));
         assert!(is_user_view_topic_allowed("calendar:2026-03"));
         for bad in [
             "calendar:2026-3",

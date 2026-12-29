@@ -1391,15 +1391,7 @@ mod tests {
         // quadratic here even though the worktree scan stays constant.
         let time = |n: u32| {
             let owners: Vec<PaneOwner> = (0..n)
-                .map(|i| {
-                    owner(
-                        i,
-                        &format!("ws-{i:06}"),
-                        &format!("wt-{i:06}"),
-                        "1",
-                        None,
-                    )
-                })
+                .map(|i| owner(i, &format!("ws-{i:06}"), &format!("wt-{i:06}"), "1", None))
                 .collect();
             let input = inputs(&owners, Some(&[]), &[]);
             best_of_three(|| {
@@ -1484,7 +1476,8 @@ mod tests {
                 .map(|i| proc_row(10_000 + i, "p", 1.0, 1, Owner::Pane(n)))
                 .collect();
             let last = format!("wt-{n:06}");
-            let input = inputs(&owners, None, &procs);
+            // Sampled totals (none live): without them the row reads "unsampled".
+            let input = inputs(&owners, Some(&[]), &procs);
             best_of_three(|| {
                 let tree = build_compact(&input, SortKey::Cpu, TOP_PER_PANE, TOP_WORKTREES);
                 find(&tree.rows, &last);

@@ -1,0 +1,12 @@
+{
+  "change": "gate-workspace-inputs",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-397",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "THE-397 lane change."
+}

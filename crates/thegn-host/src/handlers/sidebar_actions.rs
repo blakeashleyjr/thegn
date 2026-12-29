@@ -75,25 +75,23 @@ pub(crate) fn rename_folder(
         // means the deferred refresh visibly REVERTS the rename with no
         // explanation — log why.
         match thegn_core::db::Db::open() {
-            Ok(db) => {
-                match db.rename_folder_if_available(folder_id, &name) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::warn!(target: "thegn::sidebar", "folder rename no longer available; another folder claimed the name");
-                        report_folder_persisted(
-                            &refresh_tx,
-                            format!("Folder name \"{name}\" is no longer available"),
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted");
-                        report_folder_persisted(
-                            &refresh_tx,
-                            format!("Could not rename folder to \"{name}\""),
-                        );
-                    }
+            Ok(db) => match db.rename_folder_if_available(folder_id, &name) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(target: "thegn::sidebar", "folder rename no longer available; another folder claimed the name");
+                    report_folder_persisted(
+                        &refresh_tx,
+                        format!("Folder name \"{name}\" is no longer available"),
+                    );
                 }
-            }
+                Err(e) => {
+                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted");
+                    report_folder_persisted(
+                        &refresh_tx,
+                        format!("Could not rename folder to \"{name}\""),
+                    );
+                }
+            },
             Err(e) => {
                 tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted: DB unavailable");
                 report_folder_persisted(
@@ -302,38 +300,38 @@ pub(crate) fn delete_folder(
     let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-        // best-effort beyond the warn: a silent failure means the folder
-        // visibly REAPPEARS on the deferred refresh after the toast said
-        // it was deleted — log why. The view-key deletes stay silent
-        // (cache-only cosmetics).
-        match thegn_core::db::Db::open() {
-            Ok(db) => {
-                if let Err(e) = db.del_folder(folder_id) {
-                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder delete not persisted");
+            // best-effort beyond the warn: a silent failure means the folder
+            // visibly REAPPEARS on the deferred refresh after the toast said
+            // it was deleted — log why. The view-key deletes stay silent
+            // (cache-only cosmetics).
+            match thegn_core::db::Db::open() {
+                Ok(db) => {
+                    if let Err(e) = db.del_folder(folder_id) {
+                        tracing::warn!(target: "thegn::sidebar", error = %e, "folder delete not persisted");
+                    }
+                }
+                Err(e) => {
+                    warn_folder_delete_open_error(&e);
                 }
             }
-            Err(e) => {
-                warn_folder_delete_open_error(&e);
+            if let Some(key) = &key {
+                // Exact-key deletes — NOT a prefix delete. The key is
+                // `{slug}/folder:{id}` with no trailing delimiter, so
+                // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
+                // prefix delete would wipe those sibling folders' persisted
+                // collapse/pin state. toggle_collapse/toggle_pin unpersist
+                // these same keys exactly, so match that. These are client
+                // preferences: they go whether or not the workspace state opened.
+                crate::client_prefs::update(|prefs| {
+                    prefs.sidebar.clear_key(&format!("collapse:{key}"));
+                    prefs.sidebar.clear_key(&format!("pin:{key}"));
+                });
             }
-        }
-        if let Some(key) = &key {
-            // Exact-key deletes — NOT a prefix delete. The key is
-            // `{slug}/folder:{id}` with no trailing delimiter, so
-            // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
-            // prefix delete would wipe those sibling folders' persisted
-            // collapse/pin state. toggle_collapse/toggle_pin unpersist
-            // these same keys exactly, so match that. These are client
-            // preferences: they go whether or not the workspace state opened.
-            crate::client_prefs::update(|prefs| {
-                prefs.sidebar.clear_key(&format!("collapse:{key}"));
-                prefs.sidebar.clear_key(&format!("pin:{key}"));
-            });
-        }
-        if refresh_tx.send(RefreshKind::Model).is_ok()
-            && let Some(waker) = &waker
-        {
-            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-        }
+            if refresh_tx.send(RefreshKind::Model).is_ok()
+                && let Some(waker) = &waker
+            {
+                let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+            }
         });
     });
     if name.is_empty() {
@@ -427,13 +425,15 @@ mod tests {
         let session = crate::session::Session::default();
         let mut sidebar = crate::handlers::sidebar_persist::SidebarState::default();
         let mut model = crate::chrome::FrameModel::default();
-        model.sidebar_db_folders.push(thegn_core::models::FolderRow {
-            folder_id: -1,
-            repo_path: "/repo".into(),
-            name: "New folder".into(),
-            position: 0,
-            created_at: 1,
-        });
+        model
+            .sidebar_db_folders
+            .push(thegn_core::models::FolderRow {
+                folder_id: -1,
+                repo_path: "/repo".into(),
+                name: "New folder".into(),
+                position: 0,
+                created_at: 1,
+            });
         model.sidebar_db_worktrees.push(crate::sidebar::DbWorktree {
             slug: "repo".into(),
             branch: "feature".into(),
@@ -450,14 +450,7 @@ mod tests {
         });
         let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let message = delete_folder(
-            &session,
-            &mut sidebar,
-            &mut model,
-            "-1",
-            &refresh_tx,
-            None,
-        );
+        let message = delete_folder(&session, &mut sidebar, &mut model, "-1", &refresh_tx, None);
 
         assert!(message.contains("try deleting it again shortly"));
         assert_eq!(model.sidebar_db_folders.len(), 1);
@@ -495,11 +488,13 @@ mod tests {
 
         let blocked_state = tempfile::tempdir().unwrap();
         let state_file = blocked_state.path().join("state-is-a-file");
-        std::fs::write(&state_file, b"cannot create state directory beneath this file").unwrap();
-        let _env = crate::testenv::EnvVarGuard::set(&[(
-            "XDG_STATE_HOME",
-            state_file.to_str().unwrap(),
-        )]);
+        std::fs::write(
+            &state_file,
+            b"cannot create state directory beneath this file",
+        )
+        .unwrap();
+        let _env =
+            crate::testenv::EnvVarGuard::set(&[("XDG_STATE_HOME", state_file.to_str().unwrap())]);
         let capture = Capture(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
@@ -510,13 +505,15 @@ mod tests {
         let session = crate::session::Session::default();
         let mut sidebar = crate::handlers::sidebar_persist::SidebarState::default();
         let mut model = crate::chrome::FrameModel::default();
-        model.sidebar_db_folders.push(thegn_core::models::FolderRow {
-            folder_id: 1,
-            repo_path: "/repo".into(),
-            name: "folder".into(),
-            position: 0,
-            created_at: 1,
-        });
+        model
+            .sidebar_db_folders
+            .push(thegn_core::models::FolderRow {
+                folder_id: 1,
+                repo_path: "/repo".into(),
+                name: "folder".into(),
+                position: 0,
+                created_at: 1,
+            });
         let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
         tracing::subscriber::with_default(subscriber, || {
             delete_folder(&session, &mut sidebar, &mut model, "1", &refresh_tx, None)

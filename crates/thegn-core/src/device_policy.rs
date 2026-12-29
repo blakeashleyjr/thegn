@@ -260,8 +260,11 @@ impl DevicePolicy {
     /// Add approval listing and device answering to this phone policy.
     #[must_use]
     pub fn with_approvals(mut self) -> Self {
-        self.capabilities
-            .extend(PHONE_APPROVAL_CAPABILITIES.iter().map(|id| (*id).to_owned()));
+        self.capabilities.extend(
+            PHONE_APPROVAL_CAPABILITIES
+                .iter()
+                .map(|id| (*id).to_owned()),
+        );
         self
     }
 
@@ -664,8 +667,8 @@ mod tests {
 
     #[test]
     fn workspace_match_is_exact_never_prefix() {
-        let mut policy = DevicePolicy::phone_default(std::iter::empty::<&str>())
-            .with_workspaces(["/r/app"]);
+        let mut policy =
+            DevicePolicy::phone_default(std::iter::empty::<&str>()).with_workspaces(["/r/app"]);
         admit_workspace_worktrees(
             &mut policy,
             [
@@ -758,10 +761,12 @@ mod tests {
         let legacy = r#"{"capabilities":[],"worktrees":["/w"],"max_input_bytes":0,"input_agent_panes_only":false}"#;
         let parsed = DevicePolicy::from_json(legacy).unwrap();
         assert_eq!(parsed.workspaces, Vec::<String>::new());
-        assert!(!DevicePolicy::phone_default(["/w"])
-            .to_json()
-            .unwrap()
-            .contains("workspaces"));
+        assert!(
+            !DevicePolicy::phone_default(["/w"])
+                .to_json()
+                .unwrap()
+                .contains("workspaces")
+        );
         let policy = DevicePolicy::phone_default(["/w"]).with_workspaces(["/r"]);
         assert_eq!(
             DevicePolicy::from_json(&policy.to_json().unwrap()).unwrap(),

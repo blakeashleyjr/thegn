@@ -62,8 +62,8 @@ use thegn_core::store::{AutomationStore, LeadEventStore};
 use thegn_core::view::{
     CiRunView, CiView, FEATURE_CALENDAR_V1, FEATURE_VIEWS_V1, GitFileView, GitStatusView,
     MAX_TOPICS_PER_CONNECTION, PanelSection, PrView, Section, SessionsView, SidebarFolderView,
-    SidebarPrView, SidebarView, SidebarWorktreeView, StatusView, TopicId, VIEW_SCHEMA, ViewReply,
-    WorktreesView, encode_fitting,
+    SidebarPrView, SidebarView, SidebarWorkspaceView, SidebarWorktreeView, StatusView, TopicId,
+    VIEW_SCHEMA, ViewReply, WorktreesView, encode_fitting,
 };
 use thegn_svc::control::{ControlApi as _, ControlError, ViewControl, ViewSubscription};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -2221,9 +2221,7 @@ impl TopicBuilder for ServiceBuilder {
                             let runs = db
                                 .lead_automation_runs(20, now_secs)
                                 .map_err(|error| format!("{error:#}"));
-                            let events = db
-                                .lead_events(0, 1)
-                                .map_err(|error| format!("{error:#}"));
+                            let events = db.lead_events(0, 1).map_err(|error| format!("{error:#}"));
                             Ok((paused, usage, pending, runs, events))
                         })
                         .await;
@@ -2257,26 +2255,28 @@ impl TopicBuilder for ServiceBuilder {
                         thegn_core::lead_bar::in_flight_until(rows, run_bound_secs, now_secs)
                             .is_some_and(|until| until > now_secs)
                     });
-                    fitted(thegn_core::lead_bar::status_view(thegn_core::lead_bar::LeadFacts {
-                        configured: crate::lead::enabled(&cfg),
-                        login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
-                        listener: crate::lead::enabled(&cfg),
-                        paused,
-                        limits,
-                        automation_lanes: usage
-                            .as_ref()
-                            .map(|usage| usage.active_lanes)
-                            .map_err(|error| error.clone()),
-                        usage,
-                        pending,
-                        runs,
-                        events,
-                        tab_sessions,
-                        headless_running,
-                        run_bound_secs,
-                        token_ttl_secs: ttl_secs,
-                        now_secs,
-                    }))
+                    fitted(thegn_core::lead_bar::status_view(
+                        thegn_core::lead_bar::LeadFacts {
+                            configured: crate::lead::enabled(&cfg),
+                            login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
+                            listener: crate::lead::enabled(&cfg),
+                            paused,
+                            limits,
+                            automation_lanes: usage
+                                .as_ref()
+                                .map(|usage| usage.active_lanes)
+                                .map_err(|error| error.clone()),
+                            usage,
+                            pending,
+                            runs,
+                            events,
+                            tab_sessions,
+                            headless_running,
+                            run_bound_secs,
+                            token_ttl_secs: ttl_secs,
+                            now_secs,
+                        },
+                    ))
                 }
                 TopicId::Plugins => super::view_plugins::build(&svc).await,
                 TopicId::Panel(path) => build_panel(&svc, path, PanelSection::Git).await,
@@ -2301,9 +2301,7 @@ impl TopicBuilder for ServiceBuilder {
             TopicId::Metrics => {
                 super::view_metrics::next_refresh(&super::view_config::current(&svc).metrics)
             }
-            TopicId::Usage => {
-                super::view_usage::next_refresh(&super::view_config::current(&svc))
-            }
+            TopicId::Usage => super::view_usage::next_refresh(&super::view_config::current(&svc)),
             TopicId::Notifications | TopicId::Config => None,
             TopicId::Calendar { .. } => Some(Duration::from_secs(60)),
             TopicId::Lead => Some(Duration::from_secs(15)),
@@ -2395,10 +2393,13 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         let _reader = tokio::spawn(read_glyphs_in_background(
             svc.views.clone(),
             crate::git_handle::get(),
-            claimed.into_iter().map(|row| {
-                let generation = svc.views.glyph_generation(&row.worktree);
-                (row, generation)
-            }).collect(),
+            claimed
+                .into_iter()
+                .map(|row| {
+                    let generation = svc.views.glyph_generation(&row.worktree);
+                    (row, generation)
+                })
+                .collect(),
             GLYPH_READ_WORKERS,
         ));
     }
@@ -2450,6 +2451,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
     });
     let repo_roots: std::collections::BTreeSet<String> =
         rows.iter().map(|row| row.repo_root.clone()).collect();
+    let workspaces = sidebar_workspaces(&repo_roots, &workspace_labels);
     let folders = match svc
         .with_db(move |db| {
             let mut folders = Vec::new();
@@ -2526,20 +2528,16 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         worktrees.push(SidebarWorktreeView {
             id,
             path: row.worktree.clone(),
+            workspace: workspace_index(&workspaces, &row.repo_root),
             workspace_slug: row
                 .tab_name
                 .split_once('/')
                 .map(|(slug, _)| slug)
                 .unwrap_or_default()
                 .to_owned(),
-            workspace_name: workspace_labels
-                .get(&row.repo_root)
-                .map(|(name, _)| name.clone())
-                .unwrap_or_else(|| row.repo_root.clone()),
-            workspace_kind: workspace_labels
-                .get(&row.repo_root)
-                .map(|(_, kind)| kind.clone())
-                .unwrap_or_else(|| "repo".into()),
+            // Carried once per workspace by `workspaces`.
+            workspace_name: String::new(),
+            workspace_kind: String::new(),
             tab_name: row.tab_name.clone(),
             repo_root: row.repo_root.clone(),
             branch: branch_observations
@@ -2547,8 +2545,6 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
                 .and_then(|observation| observation.display_branch(&row.branch))
                 .unwrap_or("")
                 .to_owned(),
-            position: row.position,
-            created_at: row.created_at,
             location: row.location.clone(),
             env_name: row.env_name.clone(),
             // The sidebar displays what the last launch actually entered,
@@ -2583,11 +2579,43 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         })
         .collect();
     fitted(SidebarView {
+        workspaces,
         worktrees,
         folders,
         templates,
         truncated: false,
     })
+}
+
+/// The sidebar's workspace table, sorted by root. A root with no registry row
+/// is labelled by its path.
+fn sidebar_workspaces(
+    repo_roots: &std::collections::BTreeSet<String>,
+    labels: &HashMap<String, (String, String)>,
+) -> Vec<SidebarWorkspaceView> {
+    repo_roots
+        .iter()
+        .map(|root| {
+            let (name, kind) = labels
+                .get(root)
+                .cloned()
+                .unwrap_or_else(|| (root.clone(), "repo".into()));
+            SidebarWorkspaceView {
+                repo_root: root.clone(),
+                name,
+                kind,
+            }
+        })
+        .collect()
+}
+
+/// Where `repo_root` sits in a table built by `sidebar_workspaces`, which keeps
+/// it sorted by root.
+fn workspace_index(workspaces: &[SidebarWorkspaceView], repo_root: &str) -> Option<u32> {
+    let index = workspaces
+        .binary_search_by(|workspace| workspace.repo_root.as_str().cmp(repo_root))
+        .ok()?;
+    u32::try_from(index).ok()
 }
 
 const GLYPH_READ_WORKERS: usize = 4;
@@ -2632,14 +2660,16 @@ pub(crate) async fn read_glyphs_in_background(
         let queue = queue.clone();
         let hub = hub.clone();
         let git = git.clone();
-        handles.push(tokio::task::spawn_blocking(move || loop {
-            let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
-            let Some((row, generation)) = next else { break };
-            let mut guard = GlyphReadGuard::new(hub.clone(), row.worktree.clone(), generation);
-            let facts = read_one_glyph(&*git, &row);
-            hub.finish_glyph_read(&row.worktree, generation, Some(facts));
-            guard.disarm();
-            hub.poke(&TopicId::Sidebar);
+        handles.push(tokio::task::spawn_blocking(move || {
+            loop {
+                let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                let Some((row, generation)) = next else { break };
+                let mut guard = GlyphReadGuard::new(hub.clone(), row.worktree.clone(), generation);
+                let facts = read_one_glyph(&*git, &row);
+                hub.finish_glyph_read(&row.worktree, generation, Some(facts));
+                guard.disarm();
+                hub.poke(&TopicId::Sidebar);
+            }
         }));
     }
     for handle in handles {
@@ -2674,7 +2704,8 @@ impl GlyphReadGuard {
 impl Drop for GlyphReadGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.hub.finish_glyph_read(&self.path, self.generation, None);
+            self.hub
+                .finish_glyph_read(&self.path, self.generation, None);
         }
     }
 }

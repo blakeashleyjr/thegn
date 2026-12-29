@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2067",
+  "project": "Sandbox & Remote 01: Truth and fixes",
+  "changes": [
+    "fix-truth-in-reporting"
+  ]
+}

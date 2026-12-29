@@ -1969,7 +1969,11 @@ mod tests {
             w.move_focus(2); // → token
             typ(&mut w, "SECRET");
             w.move_focus(-10);
-            let back = if to > from { KeyCode::RightArrow } else { KeyCode::LeftArrow };
+            let back = if to > from {
+                KeyCode::RightArrow
+            } else {
+                KeyCode::LeftArrow
+            };
             w.handle_key(&back, NONE);
             assert_eq!(w.issues_sel, to);
             assert!(w.issues_token.is_empty());

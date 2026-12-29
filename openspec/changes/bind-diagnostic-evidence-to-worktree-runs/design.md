@@ -56,11 +56,11 @@ meaning.
 
 Represent Logs scope as three explicit modes:
 
-| Mode | Included evidence |
-| --- | --- |
-| This worktree | Exact repository ID, worktree ID, and generation for the active registered worktree; process-global rows are included and labeled global. |
-| This repo | Exact repository ID, including all worktree generations in that repository, repo-wide rows, and process-global rows; each category stays labeled. |
-| All | All rows, with global, repo, worktree, and unknown/legacy provenance visible. |
+| Mode          | Included evidence                                                                                                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This worktree | Exact repository ID, worktree ID, and generation for the active registered worktree; process-global rows are included and labeled global.         |
+| This repo     | Exact repository ID, including all worktree generations in that repository, repo-wide rows, and process-global rows; each category stays labeled. |
+| All           | All rows, with global, repo, worktree, and unknown/legacy provenance visible.                                                                     |
 
 Unknown/legacy rows are excluded from the first two modes. A selected mode
 without resolvable active identity fails closed: it shows only explicitly

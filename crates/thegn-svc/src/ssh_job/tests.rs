@@ -1193,9 +1193,16 @@ fn a_kill_without_ps_session_ids_still_stops_the_group_unix() {
         .unwrap();
     if !out.ok() {
         let pid_text = pid.to_string();
-        drop(std::process::Command::new("sh")
-            .args(["-c", "kill -KILL \"-$1\" 2>/dev/null || true", "t", &pid_text])
-            .status());
+        drop(
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "kill -KILL \"-$1\" 2>/dev/null || true",
+                    "t",
+                    &pid_text,
+                ])
+                .status(),
+        );
     }
     assert!(out.ok(), "{}", out.failure());
     let pid_text = pid.to_string();
