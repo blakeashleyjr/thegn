@@ -582,34 +582,10 @@ fn parse_invitation(bytes: &[u8]) -> Result<Invitation> {
 }
 
 #[cfg(feature = "iroh")]
-fn relay_policy(urls: &[String]) -> Result<thegn_svc::control::iroh::RelayPolicy> {
-    use thegn_svc::control::iroh::RelayPolicy;
-
-    if urls.is_empty() {
-        return Ok(RelayPolicy::Disabled);
-    }
-    let urls = urls
-        .iter()
-        .enumerate()
-        .map(|(index, url)| {
-            anyhow::ensure!(
-                thegn_core::control_invite::is_valid_relay_url(url),
-                "invalid relay URL at index {index}: expected HTTPS without credentials, query, or fragment"
-            );
-            iroh::RelayUrl::from_str(url)
-                .with_context(|| format!("invalid relay URL at index {index}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RelayPolicy::Custom(urls))
-}
-
-#[cfg(feature = "iroh")]
-fn invitation_endpoint(
-    invite: &Invitation,
-) -> Result<(iroh::EndpointAddr, thegn_svc::control::iroh::RelayPolicy)> {
+fn invitation_endpoint(invite: &Invitation) -> Result<(iroh::EndpointAddr, ProfileRelay)> {
     let id = iroh::EndpointId::from_str(&invite.endpoint_id)
         .context("invalid invitation endpoint ID")?;
-    let policy = relay_policy(&invite.relay_urls)?;
+    let relay = ProfileRelay::from_urls(&invite.relay_urls)?;
     let mut addrs = Vec::with_capacity(invite.addresses.len() + invite.relay_urls.len());
     for address in &invite.addresses {
         let socket = std::net::SocketAddr::from_str(address)
@@ -626,7 +602,7 @@ fn invitation_endpoint(
                 .with_context(|| format!("invalid relay URL at index {index}"))?,
         ));
     }
-    Ok((iroh::EndpointAddr::from_parts(id, addrs), policy))
+    Ok((iroh::EndpointAddr::from_parts(id, addrs), relay))
 }
 
 /// Print the one-line warning, then the QR block. On a terminal each line is
@@ -798,7 +774,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
         DirectAction::Me { name, json } => {
             let (profile, addr) = load_peer(&name)?;
             let client = ControlClient::new(addr).with_iroh_secret(&client_identity(&name)?);
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let reply = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
                 .block_on(async {
