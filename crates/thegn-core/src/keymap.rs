@@ -909,9 +909,9 @@ pub fn effective_with_keybind_layers(
             if let Some(r) = out.iter_mut().find(|r| r.id == id) {
                 match Chord::parse_loose(chord) {
                     Ok(c) => r.chords = vec![c],
-                    Err(e) => crate::msg::warn(&format!(
-                        "[keybinds] {id}: {e}; keeping previous binding"
-                    )),
+                    Err(e) => {
+                        crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding"))
+                    }
                 }
             }
         }

@@ -1,0 +1,12 @@
+{
+  "change": "fix-clean-remove-default",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2692",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "THE-2692 makes clean worktree removal non-destructive: the Alt-X menu pre-selects keep files, labels the delete row as keeping the branch, and its body says the branch and commits are kept."
+}

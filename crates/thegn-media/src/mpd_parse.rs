@@ -392,7 +392,10 @@ mod tests {
         ];
         for (repeat, single, expected) in cases {
             let status = pairs(&["state: play", repeat, single]);
-            assert_eq!(to_state(&status, &Pairs::default()).loop_mode, Some(expected));
+            assert_eq!(
+                to_state(&status, &Pairs::default()).loop_mode,
+                Some(expected)
+            );
         }
     }
 

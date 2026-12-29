@@ -1,0 +1,12 @@
+{
+  "change": "add-windows-native-compile",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-145",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Native compilation is partial; full Windows integration and waker behavior remain."
+}

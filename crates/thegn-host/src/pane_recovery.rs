@@ -78,6 +78,9 @@ pub(crate) struct Policy {
     pub attempt_timeout: Duration,
     pub budget: Duration,
     pub backoff: Duration,
+    /// Ignore `attempts` and `budget`: retry until the session attaches, is
+    /// proven absent, fails permanently, or the pane is closed.
+    pub persistent: bool,
 }
 
 impl Default for Policy {
@@ -87,8 +90,54 @@ impl Default for Policy {
             attempt_timeout: Duration::from_secs(8),
             budget: Duration::from_secs(30),
             backoff: Duration::from_millis(250),
+            persistent: false,
         }
     }
+}
+
+impl Policy {
+    /// The policy for a dropped session of a source that does, or does not,
+    /// outlive an outage (see `ExecSource::outlives_outage`).
+    pub(crate) fn for_outage(persistent: bool) -> Self {
+        Self {
+            persistent,
+            ..Self::default()
+        }
+    }
+
+    /// A short bounded try before a pane's first attach reports an outage.
+    pub(crate) fn probe() -> Self {
+        Self {
+            budget: Duration::from_secs(4),
+            ..Self::default()
+        }
+    }
+
+    /// Wait before retry number `retry` (1-based). An outage is retried for as
+    /// long as it lasts, so its wait is capped, and jittered so that the panes
+    /// of one peer do not all dial it at the same moment.
+    fn delay(&self, retry: u32, jitter: u32) -> Duration {
+        let doublings = retry.saturating_sub(1);
+        if self.persistent {
+            let delay = self.backoff.saturating_mul(1 << doublings.min(16));
+            crate::media_watch::jittered(delay.min(Duration::from_secs(10)), jitter)
+        } else {
+            self.backoff.saturating_mul(1 << doublings.min(4))
+        }
+    }
+
+    /// How often a wait checks whether the pane was closed. A long outage must
+    /// not keep waking the host at the short bounded-recovery rate.
+    fn cancel_poll(&self) -> Duration {
+        Duration::from_millis(if self.persistent { 250 } else { 25 })
+    }
+}
+
+/// An attach error that no retry can repair (a protocol mismatch).
+pub(crate) fn is_permanent(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<thegn_svc::control::client::BootstrapError>()
+        .is_some()
 }
 
 /// Controls remain in the existing bounded receiver, including resize ordering.
@@ -98,6 +147,14 @@ impl Default for Policy {
 pub(crate) async fn cancellable<T>(
     future: impl std::future::Future<Output = T>,
     controls: &mpsc::Receiver<ExecControl>,
+) -> Option<T> {
+    cancellable_every(future, controls, Policy::default().cancel_poll()).await
+}
+
+async fn cancellable_every<T>(
+    future: impl std::future::Future<Output = T>,
+    controls: &mpsc::Receiver<ExecControl>,
+    poll: Duration,
 ) -> Option<T> {
     tokio::pin!(future);
     loop {
@@ -110,7 +167,7 @@ pub(crate) async fn cancellable<T>(
                 // Cancellation wins before callers can start a replacement.
                 return if controls.is_closed() { None } else { Some(result) };
             },
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            _ = tokio::time::sleep(poll) => {}
         }
     }
 }
@@ -131,26 +188,36 @@ pub(crate) async fn recover(
 ) -> Recovery {
     let deadline = tokio::time::Instant::now() + policy.budget;
     let mut last_error = anyhow!("session recovery budget exhausted");
-    for attempt in 0..policy.attempts {
+    let time_left = || {
+        if policy.persistent {
+            Duration::MAX
+        } else {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        }
+    };
+    let mut attempt = 0u32;
+    while policy.persistent || attempt < policy.attempts {
         if attempt > 0 {
-            let delay = policy.backoff.saturating_mul(1 << (attempt - 1).min(4));
-            let delay = delay.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-            if !backoff(delay, controls).await {
+            let delay = policy
+                .delay(attempt, crate::media_watch::jitter_sample())
+                .min(time_left());
+            let wait = tokio::time::sleep(delay);
+            if cancellable_every(wait, controls, policy.cancel_poll())
+                .await
+                .is_none()
+            {
                 return Recovery::Cancelled;
             }
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        attempt = attempt.saturating_add(1);
+        let remaining = time_left();
         if remaining.is_zero() {
             break;
         }
         let operation = async {
             match source.attach(id, cols, rows).await {
                 Ok(session) => Ok(Recovery::Attached(session)),
-                Err(attach_error)
-                    if attach_error
-                        .downcast_ref::<thegn_svc::control::client::BootstrapError>()
-                        .is_some() =>
-                {
+                Err(attach_error) if is_permanent(&attach_error) => {
                     Ok(Recovery::Exhausted(attach_error))
                 }
                 Err(attach_error) => match source.session_absent(id).await {
@@ -163,7 +230,7 @@ pub(crate) async fn recover(
             }
         };
         let timed = tokio::time::timeout(policy.attempt_timeout.min(remaining), operation);
-        match cancellable(timed, controls).await {
+        match cancellable_every(timed, controls, policy.cancel_poll()).await {
             None => return Recovery::Cancelled,
             Some(Ok(Ok(recovered))) => return recovered,
             Some(Ok(Err(error))) => last_error = error,
@@ -285,7 +352,67 @@ mod tests {
             attempt_timeout: Duration::from_millis(25),
             budget: Duration::from_millis(150),
             backoff: Duration::from_millis(1),
+            persistent: false,
         }
+    }
+
+    fn persistent_policy() -> Policy {
+        Policy {
+            persistent: true,
+            ..policy()
+        }
+    }
+
+    #[test]
+    fn outage_backoff_is_jittered_and_capped() {
+        let policy = Policy::for_outage(true);
+        assert_eq!(policy.delay(1, u32::MAX), Duration::from_millis(250));
+        assert_eq!(policy.delay(1, 0), Duration::from_millis(125));
+        for retry in [7, 40, u32::MAX] {
+            assert_eq!(policy.delay(retry, u32::MAX), Duration::from_secs(10));
+            assert_eq!(policy.delay(retry, 0), Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_recovery_outlasts_attempts_and_budget() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut source = source(100);
+        // An unreachable roster is not proof that the session is gone.
+        source.query_error = true;
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            recover(&source, "same-id", 80, 24, &rx, persistent_policy()).await,
+            Recovery::Attached(_)
+        ));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 101);
+        assert!(start.elapsed() > policy().budget);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_recovery_still_stops_on_absence_mismatch_and_close() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut absent = source(100);
+        absent.absent = true;
+        assert!(matches!(
+            recover(&absent, "same-id", 80, 24, &rx, persistent_policy()).await,
+            Recovery::Absent
+        ));
+        let mut mismatch = source(0);
+        mismatch.bootstrap_error = true;
+        assert!(matches!(
+            recover(&mismatch, "same-id", 80, 24, &rx, persistent_policy()).await,
+            Recovery::Exhausted(_)
+        ));
+        let unreachable = source(u32::MAX);
+        let (recovery, ()) = tokio::join!(
+            recover(&unreachable, "same-id", 80, 24, &rx, persistent_policy()),
+            async {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                drop(tx);
+            },
+        );
+        assert!(matches!(recovery, Recovery::Cancelled));
     }
 
     #[tokio::test]

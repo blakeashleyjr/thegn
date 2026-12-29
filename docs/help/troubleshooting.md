@@ -125,6 +125,8 @@ backend and hard CPU caps.
 
 **Why:** Sprites can retry the same exec after its stream drops; the notice includes “exec stream dropped; reattaching
 in”. An observer can also drop while the remote session is still running.
+Panes attached to a selected remote thegn server keep retrying for the whole outage and reattach the same session when
+the server answers. A pane restored during the outage shows “remote host unreachable; retrying until it answers”.
 
 **Do this:** Run `thegn session list`; use `thegn session attach <id>` to observe a session that is still live.
 

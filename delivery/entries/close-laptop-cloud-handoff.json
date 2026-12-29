@@ -1,0 +1,12 @@
+{
+  "change": "close-laptop-cloud-handoff",
+  "lifecycle": "active",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-2723",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Design durable cloud handoff, reconnectable task status, notifications and revocable read-only sharing; implementation remains split into follow-up slices."
+}

@@ -1,0 +1,13 @@
+{
+  "change": "show-typed-branch-refs",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-787",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Show typed local, remote-tracking, and tag refs while preserving canonical identity and safe local actions.",
+  "delivered_at": "2026-12-11"
+}

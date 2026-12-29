@@ -1,0 +1,12 @@
+{
+  "change": "add-oci-runtime-tiers",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-120",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Runtime selection shipped; gVisor and libkrun graduation require live proof."
+}

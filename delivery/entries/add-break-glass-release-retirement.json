@@ -1,0 +1,12 @@
+{
+  "change": "add-break-glass-release-retirement",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-423",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Resumable, transaction-safe release creation and multi-target publication, with break-glass retirement of a bad release."
+}

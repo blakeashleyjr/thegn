@@ -1,0 +1,7 @@
+{
+  "issue": "THE-115",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "add-host-as-resource"
+  ]
+}

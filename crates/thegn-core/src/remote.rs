@@ -522,9 +522,8 @@ fn base64_encode(bytes: &[u8]) -> String {
         let second = chunk.get(1).copied();
         let third = chunk.get(2).copied();
         encoded.push(TABLE[usize::from(first >> 2)] as char);
-        encoded.push(
-            TABLE[usize::from(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4))] as char,
-        );
+        encoded
+            .push(TABLE[usize::from(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4))] as char);
         encoded.push(match second {
             Some(second) => {
                 TABLE[usize::from(((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6))] as char
@@ -2250,8 +2249,8 @@ mod tests {
         );
 
         let failed = fake_ssh(temp.path(), "ssh-failed", "echo denied >&2; exit 255");
-        let error = remote_home_probe(&target, failed.as_os_str(), Duration::from_secs(20))
-            .unwrap_err();
+        let error =
+            remote_home_probe(&target, failed.as_os_str(), Duration::from_secs(20)).unwrap_err();
         assert!(
             error.contains("status 255") && error.contains("denied"),
             "{error}"
@@ -3635,9 +3634,11 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert!(ssh_remote_command("\\';touch /tmp/pwn;#")
-            .bytes()
-            .all(|byte| byte.is_ascii()));
+        assert!(
+            ssh_remote_command("\\';touch /tmp/pwn;#")
+                .bytes()
+                .all(|byte| byte.is_ascii())
+        );
     }
 
     #[cfg(unix)]
@@ -3702,7 +3703,7 @@ mod tests {
                 util::sh_quote(&partial)
             ),
         )
-            .expect("write failing decoder");
+        .expect("write failing decoder");
         let mut permissions = std::fs::metadata(&fake_decoder)
             .expect("read decoder metadata")
             .permissions();
@@ -3717,7 +3718,10 @@ mod tests {
             .output()
             .expect("run wrapper with failing decoder");
         assert!(!output.status.success());
-        assert!(!sentinel.exists(), "partial decoder output must not be evaluated");
+        assert!(
+            !sentinel.exists(),
+            "partial decoder output must not be evaluated"
+        );
         assert!(output.stdout.is_empty());
     }
 

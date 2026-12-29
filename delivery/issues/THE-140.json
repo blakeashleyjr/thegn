@@ -1,0 +1,7 @@
+{
+  "issue": "THE-140",
+  "project": "Cross-Platform Support & Verification",
+  "changes": [
+    "add-windows-ci-distribution"
+  ]
+}

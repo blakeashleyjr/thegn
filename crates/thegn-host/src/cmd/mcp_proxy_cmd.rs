@@ -462,7 +462,7 @@ pub fn wire(cfg: &Config, agent: Option<&str>, all: bool, remove: bool) -> Resul
     Ok(())
 }
 
-const PI_EXTENSION_VERSION: &str = "1";
+const PI_EXTENSION_VERSION: &str = "2";
 const PI_EXTENSION_BODY: &str = include_str!("../../../../extensions/pi/thegn-agent-state.ts");
 const PI_EXTENSION_MARKER: &str = "// x-thegn-managed: version=";
 
@@ -1925,7 +1925,11 @@ mod wire_tests {
         }
         let counts = counts.into_inner();
         assert_eq!(counts.get("CODEX_HOME").copied(), Some(1), "{counts:?}");
-        assert_eq!(counts.get("HERMES_HOME").copied().unwrap_or(0), 0, "{counts:?}");
+        assert_eq!(
+            counts.get("HERMES_HOME").copied().unwrap_or(0),
+            0,
+            "{counts:?}"
+        );
         assert_eq!(
             counts.get("PI_CODING_AGENT_DIR").copied().unwrap_or(0),
             0,

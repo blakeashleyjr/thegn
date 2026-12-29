@@ -1699,8 +1699,10 @@ pub fn default_keymap() -> KeyMap {
     map.insert_all("Alt Shift S", Action::ShareWorktreePort)
         .unwrap();
     map.insert_all("Ctrl Alt c", Action::CopyPane).unwrap();
-    map.insert_all("Ctrl Shift c", Action::CopySelection).unwrap();
-    map.insert_all("Ctrl Alt Shift c", Action::CopySelection).unwrap();
+    map.insert_all("Ctrl Shift c", Action::CopySelection)
+        .unwrap();
+    map.insert_all("Ctrl Alt Shift c", Action::CopySelection)
+        .unwrap();
     map.insert_all("Ctrl Alt n", Action::SwitchMode(Mode::Normal))
         .unwrap();
     map.insert_all("Ctrl Alt v", Action::SwitchMode(Mode::VimNormal))
