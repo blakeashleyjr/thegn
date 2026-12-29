@@ -275,13 +275,15 @@ fn load_or_create_locked(
     let secret = dir.join("secret-key");
     let public = dir.join("public-key");
     if secret.exists() {
-        if public.exists() {
+        // The public half is derived data: an unreadable one (a crash while an
+        // earlier restore was writing it) is rebuilt from the secret.
+        if public.exists() && !public_key_is_damaged(&public)? {
             return load_pair(&secret, &public);
         }
         let key = load_secret(&secret)?;
         let public_line = converter(&key)?;
         validate_pair(&key, &public_line)?;
-        thegn_core::fsperm::write_owner_only_new(&public, public_line.as_bytes())
+        thegn_core::fsperm::write_owner_only_atomic(&public, public_line.as_bytes())
             .with_context(|| format!("restore Nix signing public key {}", public.display()))?;
         return load_pair(&secret, &public);
     }
@@ -391,6 +393,19 @@ fn load_secret(secret: &Path) -> anyhow::Result<String> {
         return Err(anyhow!("Nix signing secret has an invalid key line"));
     }
     Ok(secret_line.to_string())
+}
+
+/// Whether the regular file at `public` holds no public key line at all.
+/// Links and non-regular files are errors, so they are never replaced.
+fn public_key_is_damaged(public: &Path) -> anyhow::Result<bool> {
+    let mut contents = Vec::new();
+    thegn_core::fsperm::open_regular_file_nofollow(public)
+        .and_then(|mut file| file.read_to_end(&mut contents))
+        .with_context(|| format!("read Nix signing public key {}", public.display()))?;
+    Ok(std::str::from_utf8(&contents)
+        .ok()
+        .and_then(|line| parse_public_key(line.trim_end_matches(['\r', '\n'])))
+        .is_none())
 }
 
 fn load_public(public: &Path) -> anyhow::Result<String> {
@@ -520,11 +535,14 @@ fn trusted_key_conf_line(public: &str) -> String {
     format!("extra-trusted-public-keys = {public}")
 }
 
+/// Append the trust line to the sandbox user's nix.conf once. A file whose last
+/// line has no newline gets one first; otherwise both settings would merge into
+/// one corrupt line.
 pub(crate) fn trust_script(public: &str) -> String {
     let line = trusted_key_conf_line(public);
     let quoted = thegn_core::util::sh_quote(&line);
     format!(
-        "mkdir -p \"$HOME/.config/nix\"\nconfig=\"$HOME/.config/nix/nix.conf\"\n[ -f \"$config\" ] || : > \"$config\"\ngrep -qxF -- {quoted} \"$config\" || printf '%s\\n' {quoted} >> \"$config\"\n"
+        "mkdir -p \"$HOME/.config/nix\"\nconfig=\"$HOME/.config/nix/nix.conf\"\n[ -f \"$config\" ] || : > \"$config\"\ngrep -qxF -- {quoted} \"$config\" || {{\n  [ -z \"$(tail -c 1 \"$config\")\" ] || printf '\\n' >> \"$config\"\n  printf '%s\\n' {quoted} >> \"$config\"\n}}\n"
     )
 }
 
@@ -770,6 +788,20 @@ mod tests {
         let contents = std::fs::read_to_string(state.root().join(".config/nix/nix.conf")).unwrap();
         assert_eq!(contents.lines().count(), 1);
         assert_eq!(contents.trim(), trusted_key_conf_line(PUBLIC));
+
+        // Regression: an existing last line without a newline (a hand-written
+        // or partially written nix.conf) must not absorb the trust line.
+        let config = state.root().join(".config/nix/nix.conf");
+        std::fs::write(&config, "experimental-features = nix-command").unwrap();
+        run(&script);
+        run(&script);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            format!(
+                "experimental-features = nix-command\n{}\n",
+                trusted_key_conf_line(PUBLIC)
+            )
+        );
     }
 
     #[test]
@@ -980,6 +1012,51 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("public-key")).unwrap(),
             PUBLIC
+        );
+    }
+
+    /// Regression: a crash while restoring `public-key` beside a good secret
+    /// left it empty or zero-filled, and every later provision failed on it.
+    #[test]
+    fn damaged_public_key_is_rederived_from_its_secret() {
+        for damaged in [&b""[..], &[0_u8; 32][..], &[0xff_u8, 0xfe][..]] {
+            let state = thegn_core::testenv::IsolatedState::new();
+            let dir = state.root().join("keys");
+            write_pair(&dir);
+            let public = dir.join("public-key");
+            std::fs::write(&public, damaged).unwrap();
+            let actual = load_or_create_in(
+                &dir,
+                || panic!("a valid existing secret must not be regenerated"),
+                |secret| {
+                    assert_eq!(secret, SECRET);
+                    Ok(PUBLIC.into())
+                },
+            )
+            .unwrap();
+            assert_eq!(actual.public, PUBLIC);
+            assert_eq!(std::fs::read_to_string(&public).unwrap(), PUBLIC);
+        }
+    }
+
+    /// Only an unreadable public half is rebuilt: one that names another key
+    /// is still refused, and left as it was.
+    #[test]
+    fn mismatched_public_key_is_still_refused() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let dir = state.root().join("keys");
+        write_pair(&dir);
+        let other = "thegn-fedcba9876543210-1:cHVibGlj";
+        std::fs::write(dir.join("public-key"), other).unwrap();
+        let result = load_or_create_in(
+            &dir,
+            || panic!("a valid existing secret must not be regenerated"),
+            |_| panic!("a readable public key must not be rederived"),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("public-key")).unwrap(),
+            other
         );
     }
 

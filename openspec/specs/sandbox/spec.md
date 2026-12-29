@@ -4306,6 +4306,20 @@ cache metadata before registering the substituted path.
 - **THEN** Nix refuses that substitution before registering the path, while
   signature verification remains enabled
 
+#### Scenario: The signing key is temporarily unavailable
+
+- **WHEN** the host cache cannot load the installation signing key for a
+  narinfo or NAR request
+- **THEN** it answers with a retryable server error, not a missing-path
+  response that Nix would cache
+
+#### Scenario: A client stops reading a NAR
+
+- **WHEN** a sandbox suspends or its tunnel goes half-open during a NAR
+  transfer
+- **THEN** the host cache drops that dump after a bounded stall, so other NAR
+  requests keep being served
+
 ### Requirement: Persistent provider Nix state is bound to authenticated trust scope
 
 Provider Nix stores and checkpoints SHALL be reused only when their admitted

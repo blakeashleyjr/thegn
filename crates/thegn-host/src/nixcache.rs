@@ -47,6 +47,16 @@ static NAR_SEM: Semaphore = Semaphore::const_new(8);
 /// How long a dump may linger after closing stdout before the stream errors
 /// and the child is killed (dropped), freeing its `NAR_SEM` permit.
 const NAR_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a client may accept no NAR bytes before the dump is killed and its
+/// `NAR_SEM` permit freed. Well past the 30s `stalled-download-timeout` the
+/// sandbox nix.conf sets, so only a client that is already gone hits it.
+const NAR_CLIENT_STALL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Bound concurrent `nix path-info` admission probes. The capability lane they
+/// run on refuses (never queues) past its eight process-wide slots, while Nix
+/// sends dozens of narinfo queries at once; waiting here keeps a query burst
+/// from failing with 503s and leaves slots for the host's other probes.
+static ADMISSION_SEM: Semaphore = Semaphore::const_new(ADMISSION_PROBES);
+const ADMISSION_PROBES: usize = 6;
 
 #[derive(Default)]
 struct CacheTrust {
@@ -235,6 +245,14 @@ where
     Ok(None)
 }
 
+/// The signing key could not be loaded right now. This must not be a 404: Nix
+/// caches a missing narinfo on disk (an hour by default), so one failed load
+/// would hide the path long after the key load is retried. The sandbox
+/// nix.conf sets `fallback = true`, so a 503 still degrades to other sources.
+fn key_unavailable() -> Response {
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
 /// Root dispatch: `GET /nix-cache-info` or `GET /{hash}.narinfo`.
 async fn root_file(
     State(trust): State<std::sync::Arc<CacheTrust>>,
@@ -250,7 +268,7 @@ async fn root_file(
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(key_name) = trust.install_key_name().await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return key_unavailable();
     };
     let admission = match admitted_path(hash, &key_name).await {
         Ok(Some(admission)) => admission,
@@ -287,19 +305,14 @@ async fn narinfo_text_with_command(
     key_name: &str,
     command: std::process::Command,
 ) -> anyhow::Result<Option<String>> {
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(6),
-        tokio::task::spawn_blocking(move || {
-            crate::bounded_git_probe::capture_capability(
-                command,
-                std::time::Duration::from_secs(5),
-                1024 * 1024,
-            )
-        }),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("nix path-info probe queue timed out"))?
-    .map_err(anyhow::Error::from)??;
+    let out = admission_probe(move || {
+        crate::bounded_git_probe::capture_capability(
+            command,
+            std::time::Duration::from_secs(5),
+            1024 * 1024,
+        )
+    })
+    .await??;
     if !out.status.success() {
         return Ok(None);
     }
@@ -307,6 +320,24 @@ async fn narinfo_text_with_command(
         return Ok(None);
     };
     Ok(narinfo_for(&path, hash, &v, key_name).ok())
+}
+
+/// Run one blocking admission probe off the runtime, queueing for a slot. The
+/// probe itself owns the slot, so giving up on a slow one never frees it early.
+async fn admission_probe<T: Send + 'static>(
+    probe: impl FnOnce() -> T + Send + 'static,
+) -> anyhow::Result<T> {
+    let permit = ADMISSION_SEM.acquire().await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            probe()
+        }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("nix path-info probe queue timed out"))?
+    .map_err(anyhow::Error::from)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -402,7 +433,7 @@ async fn nar(
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(key_name) = trust.install_key_name().await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return key_unavailable();
     };
     let (path, _) = match admitted_path(hash, &key_name).await {
         Ok(Some(admission)) => admission,
@@ -435,7 +466,10 @@ async fn nar(
     };
     (
         [(header::CONTENT_TYPE, "application/x-nix-nar")],
-        Body::from_stream(nar_stream(stdout, child, permit, NAR_EXIT_WAIT)),
+        Body::from_stream(stall_bounded(
+            nar_stream(stdout, child, permit, NAR_EXIT_WAIT),
+            NAR_CLIENT_STALL,
+        )),
     )
         .into_response()
 }
@@ -477,6 +511,52 @@ fn nar_stream(
             }
         },
     )
+}
+
+/// Drive `stream` from its own task so it is dropped once the client accepts
+/// nothing for `stall`. A body is not polled while its socket is blocked, so a
+/// half-open tunnel (a sandbox suspended mid-download) would otherwise hold the
+/// dump and its `NAR_SEM` permit until eight of them wedge every later NAR.
+/// A stalled body ends in an error, never as a complete response.
+fn stall_bounded(
+    stream: impl Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    stall: std::time::Duration,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
+    use futures::StreamExt as _;
+    use tokio::sync::mpsc::error::SendTimeoutError;
+    // `None` marks a clean end; a channel closed without it was cut short.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Option<std::io::Result<Bytes>>>(1);
+    tokio::spawn(async move {
+        let mut stream = std::pin::pin!(stream);
+        loop {
+            let item = tokio::select! {
+                item = stream.next() => item,
+                () = tx.closed() => return,
+            };
+            let ended = item.is_none();
+            match tx.send_timeout(item, stall).await {
+                Ok(()) if !ended => {}
+                Ok(()) | Err(SendTimeoutError::Closed(_)) => return,
+                Err(SendTimeoutError::Timeout(_)) => {
+                    tracing::warn!(target: "thegn::nixcache", "client stopped reading a NAR; dropping the dump");
+                    return;
+                }
+            }
+        }
+    });
+    futures::stream::unfold(Some(rx), |rx| async move {
+        let mut rx = rx?;
+        match rx.recv().await {
+            Some(Some(item)) => Some((item, Some(rx))),
+            Some(None) => None,
+            None => Some((
+                Err(std::io::Error::other(
+                    "NAR transfer stalled and was dropped",
+                )),
+                None,
+            )),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -727,6 +807,90 @@ mod tests {
         );
     }
 
+    /// Regression: a failed key load answered 404, which Nix caches as "path
+    /// absent" for an hour, defeating the 250ms key-load retry.
+    #[tokio::test]
+    async fn an_unavailable_signing_key_is_a_retryable_error_not_a_miss() {
+        let trust = std::sync::Arc::new(CacheTrust::default());
+        // In cooldown after a failed load, so no real key is touched.
+        trust.install_key_name.lock().await.retry_after =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(600));
+        let hash = "0i6vphsl4f9i9zjy9p0gp2bgrza8b8gz";
+        let narinfo = root_file(
+            State(std::sync::Arc::clone(&trust)),
+            AxumPath(format!("{hash}.narinfo")),
+        )
+        .await;
+        assert_eq!(narinfo.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = nar(State(trust), AxumPath(format!("{hash}.nar"))).await;
+        assert_eq!(body.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Regression: admission probes ran unbounded into the eight-slot
+    /// capability lane, which refuses the ninth, so a normal Nix query burst
+    /// got 503s for paths the host has.
+    #[tokio::test]
+    async fn a_query_burst_queues_for_admission_probe_slots() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let probes = (0..24).map(|i| {
+            admission_probe(move || {
+                PEAK.fetch_max(ACTIVE.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                i
+            })
+        });
+        let done: Vec<i32> = futures::future::try_join_all(probes).await.unwrap();
+        assert_eq!(done, (0..24).collect::<Vec<_>>());
+        let peak = PEAK.load(Ordering::SeqCst);
+        assert!(peak <= ADMISSION_PROBES, "{peak} probes ran at once");
+    }
+
+    /// Regression: a client that stopped reading without closing pinned the
+    /// dump and its permit forever.
+    #[tokio::test]
+    async fn a_stalled_client_releases_the_dump_and_sees_an_error() {
+        use futures::StreamExt as _;
+        let held = std::sync::Arc::new(());
+        let guard = std::sync::Arc::clone(&held);
+        let endless = futures::stream::repeat_with(move || {
+            let _dump = &guard;
+            Ok(Bytes::from_static(b"nar"))
+        });
+        let body = stall_bounded(endless, std::time::Duration::from_millis(50));
+        // Never poll `body`: the socket is blocked.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::sync::Arc::strong_count(&held) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stalled stream is dropped");
+        let items: Vec<_> = body.collect().await;
+        assert!(items.last().expect("stream yields items").is_err());
+    }
+
+    /// The client going away drops an idle dump without waiting for the stall.
+    #[tokio::test]
+    async fn a_disconnected_client_releases_an_idle_dump() {
+        let held = std::sync::Arc::new(());
+        let guard = std::sync::Arc::clone(&held);
+        let idle = futures::stream::poll_fn(move |_| {
+            let _dump = &guard;
+            std::task::Poll::Pending
+        });
+        drop(stall_bounded(idle, std::time::Duration::from_secs(600)));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::sync::Arc::strong_count(&held) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the abandoned stream is dropped");
+    }
+
     #[cfg(unix)]
     async fn collect_nar(script: &str) -> Vec<std::io::Result<Bytes>> {
         collect_nar_with(script, NAR_EXIT_WAIT).await
@@ -747,7 +911,12 @@ mod tests {
             .unwrap();
         let stdout = child.stdout.take().unwrap();
         let permit = NAR_SEM.acquire().await.unwrap();
-        nar_stream(stdout, child, permit, exit_wait).collect().await
+        stall_bounded(
+            nar_stream(stdout, child, permit, exit_wait),
+            NAR_CLIENT_STALL,
+        )
+        .collect()
+        .await
     }
 
     /// Regression: the NAR body used to end cleanly at stdout EOF whatever the
