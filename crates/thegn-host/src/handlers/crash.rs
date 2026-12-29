@@ -66,9 +66,8 @@ pub(crate) fn respawn_action(crashes: u32, failed: bool) -> RespawnAction {
 /// - the scrollback snapshot is refreshed with the tail captured just before
 ///   the pane left the table, so the respawned pane repaints what the user
 ///   actually last saw instead of the last-persist snapshot (an empty tail —
-///   e.g. an instant crash with no output — keeps the richer persisted entry,
-///   and so does a transport loss whose only output is the relay's failure
-///   line: a retried attach must not replace real history with its own error).
+///   e.g. an instant crash with no output — keeps the richer persisted entry;
+///   the caller passes `None` for a pane that never reached its session).
 ///
 /// Deliberately does NOT touch `tab.center`: the dead id staying in the tree is
 /// what makes it a missing leaf for `panes.missing_leaves`.
@@ -89,13 +88,7 @@ pub(crate) fn prep_leaf_for_respawn(
     if !failed && !keep_cmd {
         tab.pane_cmds.remove(&id);
     }
-    let only_attach_error = |tail: &str| {
-        transport_loss
-            && tail
-                .trim_start()
-                .starts_with(crate::pane::NATIVE_EXEC_FAILED_PREFIX)
-    };
-    if let Some(tail) = scrollback_tail.filter(|t| !t.is_empty() && !only_attach_error(t)) {
+    if let Some(tail) = scrollback_tail.filter(|t| !t.is_empty()) {
         tab.pane_scrollback.insert(id, tail);
     }
 }
@@ -405,18 +398,6 @@ mod tests {
         assert!(
             tab.pane_sessions.contains_key(&7),
             "transport-loss exit must keep the session record for warm reattach"
-        );
-    }
-
-    #[test]
-    fn prep_leaf_for_respawn_failed_attach_keeps_persisted_snapshot() {
-        let mut tab = tab_with_dead_pane(7);
-        let error = "\n[native exec failed: transport unavailable]\n";
-        prep_leaf_for_respawn(&mut tab, 7, false, true, true, Some(error.into()));
-        assert_eq!(
-            tab.pane_scrollback.get(&7).map(String::as_str),
-            Some("persisted tail"),
-            "a failed reattach must not replace saved history with its error"
         );
     }
 

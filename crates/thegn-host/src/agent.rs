@@ -2640,6 +2640,10 @@ pub(crate) fn native_shell_exec_for_pane(cfg: &Config, worktree: &str) -> PaneNa
 
 pub(crate) enum PaneNativeExec {
     Ready(Box<NativeShell>),
+    /// Resolved, but the provider is in its `exec = "auto"` failure cooldown.
+    /// Only a leaf with a saved session in this sandbox may use it: any other
+    /// route would open a second shell beside that session.
+    Cooling(Box<NativeShell>),
     Unavailable,
     AccountReadRefused(String),
 }
@@ -2648,7 +2652,7 @@ impl PaneNativeExec {
     fn into_option(self) -> Option<NativeShell> {
         match self {
             Self::Ready(native) => Some(*native),
-            Self::Unavailable | Self::AccountReadRefused(_) => None,
+            Self::Cooling(_) | Self::Unavailable | Self::AccountReadRefused(_) => None,
         }
     }
 }
@@ -3311,11 +3315,9 @@ fn native_exec_for(
     if pc.exec == ProviderExecMode::Cli || !thegn_svc::provider::exec_api_by_name(&pc.provider) {
         return PaneNativeExec::Unavailable;
     }
-    // Auto backs off to the CLI pane during a provider's failure cooldown; api
-    // always tries native.
-    if pc.exec == ProviderExecMode::Auto && !native_exec_healthy(&pc.provider) {
-        return PaneNativeExec::Unavailable;
-    }
+    // Auto backs off to the CLI pane during a provider's failure cooldown,
+    // except to reattach a saved session; api always tries native.
+    let cooling = pc.exec == ProviderExecMode::Auto && !native_exec_healthy(&pc.provider);
     // Token missing ⇒ no provider built ⇒ fall back to the CLI path (which has
     // its own behavior when unconfigured); don't silently spawn a dead session.
     let Some(provider) = provider_for(pc) else {
@@ -3357,6 +3359,7 @@ fn native_exec_for(
         },
     ) {
         Ok(credentials) => credentials,
+        Err(_) if cooling => return PaneNativeExec::Unavailable,
         Err(reason) => return PaneNativeExec::AccountReadRefused(reason),
     };
     let inner = format!(
@@ -3405,14 +3408,19 @@ fn native_exec_for(
     // under the login user's home — see `provider_workdir`), so `cd {workdir}` lands
     // in the repo and not a nonexistent `/workspace`.
     let workdir = crate::provider_workdir::resolve(pc, &sandbox_id);
-    PaneNativeExec::Ready(Box::new(NativeShell {
+    let shell = Box::new(NativeShell {
         provider,
         provider_name: pc.provider.clone(),
         sandbox_id,
         inner,
         workdir,
         env,
-    }))
+    });
+    if cooling {
+        PaneNativeExec::Cooling(shell)
+    } else {
+        PaneNativeExec::Ready(shell)
+    }
 }
 
 /// Provider credential homes are host paths and cannot be inherited by a

@@ -16,10 +16,15 @@ type LiveEnds = (
     tokio::sync::mpsc::Receiver<ExecControl>,
 );
 
-/// A session host that refuses every attach until `reachable` is set.
+/// A session host that refuses every attach until `reachable` is set. Every
+/// `open` fails without saying whether it started a shell.
 #[derive(Default)]
 struct FlakySource {
     reachable: AtomicBool,
+    /// Report the session as authoritatively absent.
+    absent: AtomicBool,
+    /// What an attach replays; `replayed` when unset.
+    replay: Mutex<Option<Vec<u8>>>,
     opens: AtomicU32,
     attached: Mutex<Vec<String>>,
     health: Mutex<Vec<bool>>,
@@ -46,8 +51,11 @@ impl crate::pane_source::ExecSource for FlakySource {
             let (frames_tx, frames) = tokio::sync::mpsc::channel(8);
             let (control, control_rx) = tokio::sync::mpsc::channel(8);
             let (_, session_id) = tokio::sync::watch::channel(Some(session.to_string()));
+            let replay = self.replay.lock().unwrap().clone();
             frames_tx
-                .try_send(ExecFrame::Stdout(b"replayed".to_vec()))
+                .try_send(ExecFrame::Stdout(
+                    replay.unwrap_or_else(|| b"replayed".to_vec()),
+                ))
                 .unwrap();
             self.live.lock().unwrap().push((frames_tx, control_rx));
             Ok(ExecSession {
@@ -56,6 +64,10 @@ impl crate::pane_source::ExecSource for FlakySource {
                 session_id,
             })
         })
+    }
+
+    fn session_absent<'a>(&'a self, _: &'a str) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move { Ok(self.absent.load(Ordering::SeqCst)) })
     }
 
     fn report_health(&self, ok: bool) {
@@ -182,11 +194,69 @@ impl Harness {
         }
     }
 
-    fn handle_exit(&mut self, code: Option<i32>, age_secs: u64) -> bool {
+    /// Attach the reachable session and consume its replay.
+    async fn attach_live(&mut self) {
+        self.source.reachable.store(true, Ordering::SeqCst);
+        self.materialize();
+        match self.rx.recv().await.unwrap() {
+            PaneEvent::Output(LEAF, bytes) => {
+                self.panes.table.get_mut(&LEAF).unwrap().feed(&bytes);
+            }
+            other => panic!("expected the original session, got {other:?}"),
+        }
+    }
+
+    /// Drop the live session's transport and refuse every reattach.
+    fn cut_transport(&mut self) {
+        self.source.reachable.store(false, Ordering::SeqCst);
+        self.source.live.lock().unwrap().clear();
+    }
+
+    fn set_pane_age(&mut self, secs: u64) {
         let at = Instant::now()
-            .checked_sub(Duration::from_secs(age_secs))
+            .checked_sub(Duration::from_secs(secs))
             .expect("test machine uptime must exceed the pane age");
         self.panes.set_spawn_time_for_test(LEAF, at);
+    }
+
+    /// One startup-watchdog check on a LOCAL tab still showing the shell-wait
+    /// splash (8 s deadline). It must not fire.
+    fn watchdog_tick(&mut self) {
+        self.model.load_steps = vec![crate::chrome::LoadStep {
+            label: "shell".into(),
+            state: crate::chrome::StepState::Active,
+            detail: None,
+            kind: crate::chrome::StepKind::Shell,
+            started_at: None,
+            took: None,
+            progress: None,
+        }];
+        let mut fired = HashSet::new();
+        crate::handlers::startup_watchdog::tick(
+            &mut crate::handlers::startup_watchdog::StartupWatchdogCtx {
+                panes: &mut self.panes,
+                session: &mut self.session,
+                model: &mut self.model,
+                cfg: &thegn_core::config::Config::default(),
+                center: crate::layout::compute(160, 40, true, true).center,
+                loading_state: &mut Default::default(),
+                loading_remote: &mut HashMap::from([(("app/wt".to_string(), 0), false)]),
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut HashSet::new(),
+                degraded_at: &mut HashMap::new(),
+                center_dormant: &mut false,
+                need_relayout: &mut false,
+                dirty: &mut false,
+            },
+        );
+        assert!(fired.is_empty(), "the watchdog took a saved session's pane");
+        assert!(self.panes.table.contains_key(&LEAF));
+        let tab = &self.session.worktrees[0].tabs[0];
+        assert_eq!(tab.center.pane_ids(), vec![LEAF]);
+    }
+
+    fn handle_exit(&mut self, code: Option<i32>, age_secs: u64) -> bool {
+        self.set_pane_age(age_secs);
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
         let cfg = thegn_core::config::Config::default();
         let notify = crate::notify::NotifyState::new(
@@ -249,10 +319,13 @@ impl Harness {
         )
     }
 
-    /// The whole outage: a failed attach, then a retry once reachable.
+    /// The whole outage: a failed attach, then a retry once reachable. The
+    /// layout is saved while the attach is pending and after it gave up.
     async fn fail_then_recover(&mut self) {
         self.materialize();
+        crate::snapshot::capture_pane_state(&mut self.session, &self.panes);
         let code = self.relay_exit().await;
+        crate::snapshot::capture_pane_state(&mut self.session, &self.panes);
         assert!(self.handle_exit(code, 10), "the loop must retry the leaf");
         let tab = &self.session.worktrees[0].tabs[0];
         assert!(tab.center.pane_ids().contains(&LEAF), "the leaf stays");
@@ -329,12 +402,148 @@ async fn split_pane_refused_at_once_stops_retrying() {
     }
     let mut h = Harness::new(GroupKind::Branch);
     h.split();
-    assert!(h.handle_exit(None, 0));
-    assert!(h.handle_exit(None, 0));
-    assert!(!h.handle_exit(None, 0), "the third fast failure gives up");
+    for retry in [true, true, false] {
+        h.materialize();
+        let code = h.relay_exit().await;
+        assert_eq!(code, None);
+        assert_eq!(h.handle_exit(code, 0), retry, "the third failure gives up");
+    }
     assert!(h.materialize_failed.contains(&("app/wt".into(), 0)));
     let tab = &h.session.worktrees[0].tabs[0];
     assert_eq!(tab.pane_sessions[&LEAF].session, "warm-1");
+}
+
+/// The startup watchdog leaves a pending attach alone past its deadline, and
+/// also in the moment between the attach and its replay.
+#[tokio::test(start_paused = true)]
+async fn pending_attach_outlives_the_startup_watchdog() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let mut h = Harness::new(GroupKind::Branch);
+    h.materialize();
+    h.set_pane_age(9);
+    // Inside the relay's retries: the attach has neither landed nor given up.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        h.panes.table[&LEAF].session_reach(),
+        SessionReach::Attaching
+    );
+    h.watchdog_tick();
+
+    h.source.reachable.store(true, Ordering::SeqCst);
+    let event = h.rx.recv().await.unwrap();
+    h.watchdog_tick();
+    match event {
+        PaneEvent::Output(LEAF, bytes) => assert_eq!(bytes, b"replayed"),
+        other => panic!("expected the original session, got {other:?}"),
+    }
+    assert_eq!(*h.source.attached.lock().unwrap(), ["warm-1"]);
+    assert_eq!(h.source.opens.load(Ordering::SeqCst), 0);
+}
+
+/// The host proved the session absent, and the replacement's open failed
+/// without saying whether it started. Neither id is worth a retry.
+#[tokio::test(start_paused = true)]
+async fn absent_session_with_an_unknown_replacement_is_not_retained() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let mut h = Harness::new(GroupKind::Branch);
+    h.split();
+    h.attach_live().await;
+    h.source.absent.store(true, Ordering::SeqCst);
+    h.cut_transport();
+    let code = h.relay_exit().await;
+    assert_eq!(code, None);
+    assert_eq!(h.source.opens.load(Ordering::SeqCst), 1);
+    assert!(!h.handle_exit(code, 10), "nothing may be retried");
+    let tab = &h.session.worktrees[0].tabs[0];
+    assert_eq!(tab.center.pane_ids(), vec![SIBLING]);
+    assert!(tab.pane_sessions.is_empty());
+}
+
+/// Output of a session that was live is real history, even when it starts with
+/// the relay's own error text.
+#[tokio::test(start_paused = true)]
+async fn lost_session_keeps_history_that_starts_like_an_attach_error() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let mut h = Harness::new(GroupKind::Branch);
+    *h.source.replay.lock().unwrap() =
+        Some(b"[native exec failed: earlier]\r\nreal output\r\n".to_vec());
+    h.attach_live().await;
+    h.cut_transport();
+    let code = h.relay_exit().await;
+    assert_eq!(code, None);
+    assert!(h.handle_exit(code, 10));
+    let tab = &h.session.worktrees[0].tabs[0];
+    assert_eq!(tab.pane_sessions[&LEAF].session, "warm-1");
+    assert!(tab.pane_scrollback[&LEAF].contains("real output"));
+}
+
+/// Poll the dispatch row: the exit handler writes it on a blocking thread.
+fn wait_for_dispatch(
+    id: i64,
+    ready: impl Fn(&thegn_core::issue::AgentDispatch) -> bool,
+) -> thegn_core::issue::AgentDispatch {
+    for _ in 0..500 {
+        let row = isolated_test_db().get_dispatch(id).unwrap();
+        let row = row.expect("dispatch row");
+        if ready(&row) {
+            return row;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("dispatch row {id} never reached the expected state");
+}
+
+/// An outage neither ends the worktree session nor loses the pane's dispatch
+/// row; the real exit after the reattach does both jobs.
+#[tokio::test(start_paused = true)]
+async fn exit_after_recovery_stamps_the_dispatch_and_ends_the_session() {
+    use crate::worktree_lifecycle::{session_end_once, session_start_once};
+
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let mut h = Harness::new(GroupKind::Branch);
+    let worktree = h.worktree.path().to_path_buf();
+    let path = worktree.to_str().unwrap().to_string();
+    let cfg = thegn_core::config::Config::default();
+    let row = isolated_test_db()
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            "linear:THE-1",
+            &path,
+            "claude",
+        ))
+        .unwrap();
+    assert!(session_start_once(&cfg, &worktree, None).unwrap());
+
+    h.materialize();
+    h.panes.dispatch_panes.insert(LEAF, row);
+    let code = h.relay_exit().await;
+    assert!(h.handle_exit(code, 10));
+    let bound = wait_for_dispatch(row, |r| r.session_id.as_deref() == Some("warm-1"));
+    assert_eq!(bound.exited_at_ms, None, "an outage is not an exit");
+    assert!(
+        !session_start_once(&cfg, &worktree, None).unwrap(),
+        "the worktree session must still be open"
+    );
+
+    h.attach_live().await;
+    let frames = h.source.live.lock().unwrap()[0].0.clone();
+    frames.try_send(ExecFrame::Exit(0)).unwrap();
+    let code = h.relay_exit().await;
+    assert_eq!(code, Some(0));
+    h.handle_exit(code, 10);
+    let done = wait_for_dispatch(row, |r| r.exited_at_ms.is_some());
+    assert_eq!(done.exit_code, Some(0));
+    assert!(
+        !session_end_once(&cfg, &worktree, None).unwrap(),
+        "the real exit must already have ended the worktree session"
+    );
 }
 
 /// A real exit still forgets the session.
