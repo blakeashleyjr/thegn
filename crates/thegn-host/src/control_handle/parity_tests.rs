@@ -1273,6 +1273,135 @@ async fn a_tcp_selection_opens_a_remote_handle_and_passes_the_feature_check() {
     service.shutdown().await;
 }
 
+/// THE-4605: with a remote server selected, choosing an agent opens the
+/// server's agent. Both sides configure `worker`, each in its own home, and
+/// the pane shows the server's one: nothing of the client's command crosses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_agent_pane_runs_the_servers_agent_not_the_clients() {
+    use crate::pane::PaneEvent;
+    use thegn_core::store::{ControlStore, WorkspaceStore};
+
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let state = IsolatedState::new();
+    let side = |name: &str| {
+        let home = state.root().join(format!("{name}-home"));
+        std::fs::create_dir_all(&home).unwrap();
+        let script = home.join("agent.sh");
+        std::fs::write(&script, format!("echo ran-on-{name}\nsleep 30\n")).unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.agents = vec![thegn_core::config::NamedCommand {
+            name: "worker".into(),
+            command: format!("sh {}", script.display()),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
+        }];
+        (home, cfg)
+    };
+    let (server_home, server_cfg) = side("server");
+    let (_client_home, client_cfg) = side("client");
+    let worktree = server_home.join("wt");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let worktree = worktree.to_string_lossy().into_owned();
+
+    let mut seed = super::fixture::seed(&state, "remote-agent");
+    seed.config = Arc::new(server_cfg);
+    seed.db
+        .lock()
+        .unwrap()
+        .put_worktree("app/wt", "/x/app", &worktree, "tg/wt", None, None)
+        .unwrap();
+    let service = ControlHandle::in_process(seed, Arc::new(NoWake));
+    let Transport::InProcess(host) = &*service.transport else {
+        unreachable!("the hosted fixture starts in process");
+    };
+    let mut server_state = host.control_state();
+    server_state.local_admin = false;
+    let minted = thegn_svc::control::auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read,write,exec"),
+        "isolated remote pane fixture",
+        None,
+        None,
+        0,
+    );
+    server_state
+        .store
+        .lock()
+        .unwrap()
+        .put_pairing(&minted.row)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, thegn_svc::control::http::router(server_state))
+            .await
+            .unwrap();
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut panes = crate::panes::Panes::new(tx);
+    let mut daemon = client_cfg.daemon.clone();
+    daemon.enabled = true;
+    panes.set_daemon_config(daemon);
+    panes.set_control_addr(Some(ControlAddr::Tcp {
+        addr,
+        token: minted.token,
+    }));
+    let apply = crate::handlers::launch::server_launch(
+        &client_cfg,
+        "app/wt".into(),
+        &worktree,
+        crate::handlers::launch::LaunchRequest::Choice("worker".into()),
+        crate::perf_timing::PaneRequestId::next(),
+    );
+    let center = crate::compositor::Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 24,
+    };
+    panes
+        .spawn_spec(&apply.specs[0], None, None, center)
+        .expect("the agent pane opens");
+
+    let mut seen = String::new();
+    within("the server's agent output", async {
+        while !seen.contains("ran-on-server") {
+            match rx.recv().await {
+                Some(PaneEvent::Output(_, bytes)) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                Some(PaneEvent::Exit(_, code)) => panic!("the pane exited ({code:?}): {seen}"),
+                Some(_) => {}
+                None => panic!("the pane channel closed: {seen}"),
+            }
+        }
+    })
+    .await;
+    assert!(!seen.contains("ran-on-client"), "{seen}");
+    let sessions = service.sessions().await.unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].worktree.as_deref(), Some(worktree.as_str()));
+
+    drop(panes);
+    server.abort();
+    service.shutdown().await;
+}
+
 /// Wait for the service's durable exited roster row instead of the `wait`
 /// endpoint. Session teardown publishes the tombstone and exit event before it
 /// removes the live child entry; `wait` can observe that gap and answer

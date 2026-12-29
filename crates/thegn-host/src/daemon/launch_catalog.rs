@@ -193,6 +193,9 @@ impl DaemonService {
         for launch in apply.specs {
             let mut env = launch.env;
             env.extend(req.env.iter().cloned());
+            // The session owns the launch's credentials file from here: dropping
+            // it with `launch` would delete it before the sandbox reads it.
+            let secret_env_file = launch.secret_env_file;
             let spec = thegn_svc::control::OpenSpec {
                 argv: launch.argv,
                 cwd: launch.cwd.map(|path| path.to_string_lossy().into_owned()),
@@ -201,10 +204,18 @@ impl DaemonService {
                 cols: req.cols,
                 worktree: Some(req.worktree.clone()),
                 already_capped: true,
+                secret_env_file_path: secret_env_file
+                    .as_ref()
+                    .map(|owner| owner.path().to_string_lossy().into_owned()),
                 ..Default::default()
             };
             match thegn_svc::control::ControlApi::open(self, spec).await {
-                Ok(session) => sessions.push(session),
+                Ok(session) => {
+                    if let Some(owner) = secret_env_file {
+                        owner.disarm();
+                    }
+                    sessions.push(session);
+                }
                 Err(error) => {
                     for opened in &sessions {
                         if let Err(cleanup_error) =
@@ -264,7 +275,14 @@ fn request_for_id(
             .ok_or_else(|| ControlError::NotFound(format!("unknown launch catalog id `{id}`")));
     }
     if id == "shell" {
-        return Ok(LaunchRequest::Choice("shell".into()));
+        // Not a `Choice`: opening a shell pane is not a choice of agent, so it
+        // must not replace the one the worktree remembers.
+        return Ok(LaunchRequest::Preset(thegn_core::config::Preset {
+            name: "shell".into(),
+            commands: vec!["shell".into()],
+            mode: thegn_core::config::PresetMode::Tabs,
+            ..Default::default()
+        }));
     }
     Err(ControlError::NotFound(format!(
         "unknown launch catalog id `{id}`"
@@ -403,5 +421,21 @@ mod tests {
         }
         assert!(request_for_id(&config, "agent:codex").is_ok());
         assert!(request_for_id(&config, "shell").is_ok());
+    }
+
+    /// THE-4605: remote panes open the `shell` entry, so it must resolve to the
+    /// plain shell without recording a remembered agent (a `Choice` records).
+    #[test]
+    fn the_shell_entry_is_one_plain_shell_that_records_no_agent() {
+        use thegn_core::config_presets::PresetCommand;
+        let Ok(crate::handlers::launch::LaunchRequest::Preset(preset)) =
+            request_for_id(&Config::default(), "shell")
+        else {
+            panic!("the shell entry resolves as a non-recording preset");
+        };
+        assert_eq!(
+            preset.resolved_commands(&[], &[]),
+            vec![PresetCommand::Shell]
+        );
     }
 }

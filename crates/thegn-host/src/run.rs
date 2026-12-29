@@ -7515,6 +7515,10 @@ pub(crate) fn spawn_worktree_shell_pane(
     dir: Option<&std::path::Path>,
     center: Rect,
 ) -> Result<u32> {
+    // The server owns this worktree's hooks, env and sandbox.
+    if panes.remote_server_selected() {
+        return panes.spawn(cfg, dir, center);
+    }
     if let Some(dir) = dir
         && dir.is_dir()
     {
@@ -7589,6 +7593,12 @@ pub(crate) fn spawn_clean_shell_pane(
     dir: Option<&std::path::Path>,
     center: Rect,
 ) -> Result<u32> {
+    // The server's launch catalog has no rc-free shell, and one resolved here
+    // would run on the wrong machine.
+    anyhow::ensure!(
+        !panes.remote_server_selected(),
+        "a clean shell is not available on a remote server"
+    );
     if let Some(dir) = dir
         && dir.is_dir()
     {
@@ -12046,7 +12056,12 @@ async fn event_loop<T: Terminal>(
                     let (specs, attach) = crate::handlers::prewarm::resolve_automatic_with(
                         first_leaf,
                         || {
-                            if is_terminal && crate::lead::group::is_lead_group(&name) {
+                            if crate::cmd::session::selected_control_addr().is_some() {
+                                // Only a focused materialize opens a new pane on a
+                                // remote server; the attach below still adopts a
+                                // session that is already live there.
+                                Err(SpecError::PrewarmSkipped)
+                            } else if is_terminal && crate::lead::group::is_lead_group(&name) {
                                 // THE-2187: the Lead never pre-warms. Its spec is the
                                 // sandboxed agent (materialize builds it); a terminal
                                 // spec here would be a host shell.
@@ -31059,6 +31074,18 @@ async fn event_loop<T: Terminal>(
                                                         pane_cwd.as_deref(),
                                                         root.as_deref(),
                                                         &[],
+                                                        chrome.center,
+                                                    )
+                                                }
+                                                // The server resolves its own shell in
+                                                // its registered worktree root.
+                                                None if panes.remote_server_selected() => {
+                                                    let root = session
+                                                        .active_group()
+                                                        .map(|g| std::path::PathBuf::from(&g.path));
+                                                    panes.spawn(
+                                                        keymap.config(),
+                                                        root.as_deref(),
                                                         chrome.center,
                                                     )
                                                 }

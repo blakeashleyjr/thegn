@@ -113,6 +113,9 @@ are available. The catalog describes server-side launch facts only:
 bundled font faces and theme presets belong to the client, so thin clients
 implement font switching and the theme builder locally.
 
+The terminal UI opens every new pane on a selected remote server through `launch.open`, never `sessions.open`: the request carries the id, the server's worktree and the size, and no argv, environment, secret path or parent session.
+The `shell` entry opens the plain login shell without changing the agent the worktree remembers; an `agent:` entry does record its choice.
+
 `launch.open` requires `exec` because it runs a command the daemon's config
 names, chosen by id. A raw `sessions.open` takes a caller-supplied argv at
 `write` scope, which is strictly more power, so a `write` token already is
