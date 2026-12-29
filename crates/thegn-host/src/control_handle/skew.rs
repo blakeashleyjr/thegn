@@ -193,12 +193,12 @@ mod tests {
         .expect("missing features are refused");
         assert!(message.contains("views.v1"), "{message}");
         assert!(message.contains("sidebar.v1"), "{message}");
-        assert!(
-            message.contains(VIEW_FEATURE_SERVER_VERSION),
-            "{message}"
-        );
+        assert!(message.contains(VIEW_FEATURE_SERVER_VERSION), "{message}");
         let visible = crate::seg::take_cols(&message, 78);
-        assert_eq!(visible, message, "statusbar clipped the refusal at 80 columns");
+        assert_eq!(
+            visible, message,
+            "statusbar clipped the refusal at 80 columns"
+        );
         assert!(visible.contains("views.v1"), "{visible}");
         assert!(visible.contains("sidebar.v1"), "{visible}");
     }

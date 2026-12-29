@@ -1,0 +1,13 @@
+{
+  "change": "the-536d-macos-sandbox-exec",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-536",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "THE-536 lane change.",
+  "delivered_at": "2026-11-30"
+}

@@ -14,7 +14,8 @@
 #
 # The sealed-store key source is the Fly secret THEGN_SEAL_KEY, selected in
 # /data/.config/thegn/config.toml as [secrets] key_source =
-# "env:THEGN_SEAL_KEY".
+# "env:THEGN_SEAL_KEY". The THEGN_CONFIG_SEED below writes that file on first
+# boot.
 app = "thegn-server"
 primary_region = "iad"
 kill_signal = "SIGTERM"
@@ -22,6 +23,21 @@ kill_timeout = "30s"
 
 [build]
 image = "registry.fly.io/thegn-server:replace-with-release-tag"
+
+# The entrypoint writes this to /data/.config/thegn/config.toml only when that
+# file does not exist. Later edits on the volume win; changing the seed does not
+# update an existing file. Never put secrets here.
+[env]
+THEGN_CONFIG_SEED = """
+[daemon]
+idle_exit_secs = 0
+
+[serve]
+health_bind = "[::]:8080"
+
+[secrets]
+key_source = "env:THEGN_SEAL_KEY"
+"""
 
 [mounts]
 source = "thegn_data"

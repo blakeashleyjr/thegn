@@ -213,7 +213,7 @@ mod tests {
             move || {
                 let _guard = db.lock().unwrap();
                 locked_tx.send(()).unwrap();
-                release_rx.recv().ok();
+                release_rx.recv().unwrap();
             }
         });
         locked_rx.recv().unwrap();

@@ -1,0 +1,9 @@
+{
+  "change": "ship-release-bridge",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [],
+  "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
+  "summary": "Ship the static Linux musl resident bridge with every release archive and package so Sprites and Vercel panes work from a release install.",
+  "archive_path": "openspec/changes/archive/2026-12-02-ship-release-bridge/"
+}

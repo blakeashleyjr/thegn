@@ -19,4 +19,3 @@ plugin/platform/unix.rs
 plugin/platform/windows.rs
 plugin/proc.rs
 plugin/proc_tests.rs
-share/tests.rs

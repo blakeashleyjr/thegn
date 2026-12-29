@@ -137,7 +137,7 @@ footer lists their live chords (see [[panel]]).
   arrangements.
 - `Ctrl-Alt-z` — zoom the focused pane; cycles tiled → maximized → full-window
   → tiled (see Zoom below)
-- `Ctrl-Alt-y` — sync panes: broadcast typed input to every pane in the tab
+- `Ctrl-Alt-y` — sync panes: broadcast typed and pasted input to every pane in the tab
 
 Closing the focused pane (or its process exiting) moves focus to the pane you
 most recently used in that tab that is still open, so a close lands you back

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3149",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "device-token-peer-binding"
+  ]
+}

@@ -562,21 +562,18 @@ pub(crate) fn descendants_under(_pid: u32) -> Option<Vec<ProcSample>> {
 /// One reading of every process's current directory, so a scan over many
 /// directories enumerates the process table once.
 ///
-/// Enumerates `/proc`, so it only finds anything on Linux; elsewhere (no
-/// `/proc`) it returns an empty list — a documented limitation of
-/// `thegn wt prune`, which then cannot see processes parked in a worktree.
-/// Unreadable entries (other users' processes, pids that exited mid-scan) are
-/// skipped.
+/// Enumerates `/proc` on Linux and `proc_listallpids` on macOS, filtering each
+/// through `cwd_of`. Other platforms return an empty list, so `thegn wt prune`
+/// cannot see processes parked in a worktree there. Unreadable entries (other
+/// users' processes, pids that exited mid-scan) are skipped. On macOS that
+/// includes every other user's process: the kernel only reveals the cwd of
+/// same-user processes.
 pub(crate) struct CwdSnapshot(Vec<(u32, PathBuf)>);
 
 impl CwdSnapshot {
     pub(crate) fn capture() -> Self {
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return Self(Vec::new());
-        };
-        let mut cwds: Vec<(u32, PathBuf)> = dir
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        let mut cwds: Vec<(u32, PathBuf)> = all_pids()
+            .into_iter()
             .filter_map(|pid| Some((pid, cwd_of(pid)?)))
             .collect();
         cwds.sort_unstable();
@@ -597,6 +594,44 @@ impl CwdSnapshot {
 /// Pids whose current directory is `root` or inside it, read now.
 pub(crate) fn pids_with_cwd_under(root: &std::path::Path) -> Vec<u32> {
     CwdSnapshot::capture().pids_under(root)
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<u32> {
+    // SAFETY: a null buffer with size 0 is the documented sizing query for
+    // `proc_listallpids`.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let cap = (count as usize).saturating_add(64);
+    let mut pids: Vec<libc::pid_t> = vec![0; cap];
+    let bytes = (cap * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    // SAFETY: `pids` owns `cap` pid_t slots and `bytes` is their exact size.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    pids.truncate((n as usize).min(cap));
+    pids.into_iter()
+        .filter(|&pid| pid > 0)
+        .map(|pid| pid as u32)
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn all_pids() -> Vec<u32> {
+    Vec::new()
 }
 
 /// The process memory figures needed by allocator hygiene. Linux exposes both
@@ -1100,10 +1135,36 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn scan_finds_this_process_under_its_own_cwd() {
         let cwd = std::env::current_dir().unwrap();
         assert!(pids_with_cwd_under(&cwd).contains(&std::process::id()));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn scan_finds_a_child_parked_in_a_tempdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = KillOnDrop(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .current_dir(dir.path())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let found = loop {
+            if pids_with_cwd_under(dir.path()).contains(&pid) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(child);
+        assert!(found, "sleep's pid must be listed under its cwd");
     }
 
     #[test]

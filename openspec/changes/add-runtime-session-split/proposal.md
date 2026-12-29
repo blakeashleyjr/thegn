@@ -30,8 +30,8 @@ that each keep the render-decision invariants and the ~0%-idle contract green:
 3. **`RemoteSession`.** A socket-backed `SessionHandle` that sends structural
    mutations through `session.apply`; focus, zoom and shown group/tab selection
    stay local. Its relay task turns layout deltas into loop wakeups (waker pulse
-   + chrome damage → a full frame — the sanctioned repaint path). Session
-   persistence becomes daemon-owned (single writer; the DB stays a cache).
+   - chrome damage → a full frame — the sanctioned repaint path). Session
+     persistence becomes daemon-owned (single writer; the DB stays a cache).
 4. **Whole-session attach + headless owner.** `attach_session`/`detach_session`
    as an atomic unit over per-session-group relay leases; `RemoteSession` becomes
    the default so the daemon owns the session with zero clients attached and the

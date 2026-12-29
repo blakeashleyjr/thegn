@@ -13,13 +13,13 @@ insufficient to authorize daemon retries.
 ## What Changes
 
 - Decode supported harness failure events and prefer terminal limit evidence
-over earlier transport records.
+  over earlier transport records.
 - Request machine-readable output from headless Codex, Claude, and Pi launches.
 - Keep attempt timeout and process/session evidence distinct from text
-signatures, and fail closed when process status is unknown.
+  signatures, and fail closed when process status is unknown.
 - Retain existing quota retry behavior through the shared classifier.
 - Track the remaining integration and fixture requirements in this active
-change; Rust tests were added but not run in the constrained lane.
+  change; Rust tests were added but not run in the constrained lane.
 
 ## Out of scope
 

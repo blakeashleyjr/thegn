@@ -16,7 +16,9 @@ static BOUND: std::sync::Mutex<Option<std::net::SocketAddr>> = std::sync::Mutex:
 
 /// The bound Lead listener address, once [`spawn`] published it.
 pub(crate) fn bound_addr() -> Option<std::net::SocketAddr> {
-    *BOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    *BOUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The idle-invariant guard: the listener exists only with `[lead]` configured.
@@ -84,7 +86,9 @@ pub(crate) fn spawn(
         tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Lead listener: publish address failed");
         return;
     }
-    *BOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
+    *BOUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(addr);
     super::log::start(db);
     let app = thegn_svc::control::http::router(state);
     tokio::spawn(async move {

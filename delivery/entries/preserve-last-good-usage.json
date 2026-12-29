@@ -1,0 +1,13 @@
+{
+  "change": "preserve-last-good-usage",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2782",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Successful usage windows and fetch times survive failed polls and render as dim, aged last-good snapshots.",
+  "delivered_at": "2026-11-27"
+}

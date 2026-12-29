@@ -1,0 +1,13 @@
+{
+  "change": "fix-host-query-replies-and-renderer-binds",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3517",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Honor kitty reply suppression and DECOM cursor reports, track emulator region resets, and constrain home renderer binds to their intended subtrees.",
+  "delivered_at": "2026-12-14"
+}

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2723",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "close-laptop-cloud-handoff"
+  ]
+}

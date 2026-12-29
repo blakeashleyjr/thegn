@@ -14,7 +14,8 @@
 //! exactly as the MCP gate for `merge.add`.
 
 use axum::{
-    extract::State,
+    body::Bytes,
+    extract::{FromRequest, Request, State},
     response::{IntoResponse, Response},
 };
 use futures_util::future::BoxFuture;
@@ -37,6 +38,30 @@ use super::http::{
     ControlState, RequestAuth, authed_shaped, authed_target, bad_request, forbidden_topic_response,
 };
 use super::{ControlApi, ControlError, ControlResult, ProfileEnvCaller};
+
+/// A typed body that has to be a JSON object. `Json` alone also fills a struct
+/// from an array, by position, so `[]` would pass for a request whose fields
+/// are all optional.
+pub(super) struct JsonObject<T>(pub(super) T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonObject<T> {
+    /// The text of the `400` a handler answers once the caller is authorized.
+    type Rejection = String;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, String> {
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|rejection| rejection.body_text())?;
+        let array = bytes.trim_ascii_start().starts_with(b"[");
+        let request = Request::from_parts(parts, bytes.into());
+        match axum::Json::<T>::from_request(request, state).await {
+            Ok(_) if array => Err("the request body must be a JSON object".into()),
+            Ok(axum::Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(rejection.body_text()),
+        }
+    }
+}
 
 /// One Lead verb's trait method, as a plain function pointer (non-capturing
 /// closures coerce to it), so one helper serves every Lead route.
@@ -89,14 +114,14 @@ async fn lead_post<T>(
     state: &ControlState,
     headers: &RequestAuth,
     verb: Verb,
-    body: Result<axum::Json<T>, axum::extract::rejection::JsonRejection>,
+    body: Result<JsonObject<T>, String>,
     call: LeadCall,
 ) -> Response
 where
     T: DeserializeOwned + Serialize,
 {
     let (target, parsed, serialized) = match body {
-        Ok(axum::Json(request)) => {
+        Ok(JsonObject(request)) => {
             let value = serde_json::to_value(&request);
             let target = value
                 .as_ref()
@@ -132,7 +157,7 @@ where
     }
     match parsed {
         Ok(_) => {}
-        Err(rejection) => return bad_request(&rejection.body_text()),
+        Err(rejection) => return bad_request(&rejection),
     }
     let body = match serialized {
         Some(Ok(body)) => body,
@@ -202,7 +227,7 @@ macro_rules! lead_handlers {
             pub(super) async fn $handler(
                 State(state): State<ControlState>,
                 headers: RequestAuth,
-                body: Result<axum::Json<$request>, axum::extract::rejection::JsonRejection>,
+                body: Result<JsonObject<$request>, String>,
             ) -> Response {
                 lead_post(&state, &headers, Verb::$verb, body, |api, req| api.$method(req)).await
             }
@@ -213,24 +238,89 @@ macro_rules! lead_handlers {
 lead_handlers!(
     (overview_get, OverviewGet, overview_get, OverviewRequest),
     // b163: producer and inbox state (Read; the Lead may call it).
-    (producers_status, ProducersStatus, producers_status, super::EmptyRequest),
-    (notifications_list, NotificationsList, notifications_list, NotificationsListRequest),
-    (notifications_ack, NotificationsAck, notifications_ack, NotificationsAckRequest),
-    (automations_put, AutomationsPut, automations_put, LeadRulePut),
+    (
+        producers_status,
+        ProducersStatus,
+        producers_status,
+        super::EmptyRequest
+    ),
+    (
+        notifications_list,
+        NotificationsList,
+        notifications_list,
+        NotificationsListRequest
+    ),
+    (
+        notifications_ack,
+        NotificationsAck,
+        notifications_ack,
+        NotificationsAckRequest
+    ),
+    (
+        automations_put,
+        AutomationsPut,
+        automations_put,
+        LeadRulePut
+    ),
     (automations_rm, AutomationsRm, automations_rm, LeadRuleRm),
-    (automations_enable, AutomationsEnable, automations_enable, LeadRuleEnable),
-    (automations_runs, AutomationsRuns, automations_runs, AutomationRunsQuery),
-    (approvals_list, ApprovalsList, approvals_list, ApprovalsListRequest),
-    (approvals_request, ApprovalsRequest, approvals_request, ApprovalRequest),
-    (approvals_resolve, ApprovalsResolve, approvals_resolve, ApprovalResolve),
+    (
+        automations_enable,
+        AutomationsEnable,
+        automations_enable,
+        LeadRuleEnable
+    ),
+    (
+        automations_runs,
+        AutomationsRuns,
+        automations_runs,
+        AutomationRunsQuery
+    ),
+    (
+        approvals_list,
+        ApprovalsList,
+        approvals_list,
+        ApprovalsListRequest
+    ),
+    (
+        approvals_request,
+        ApprovalsRequest,
+        approvals_request,
+        ApprovalRequest
+    ),
+    (
+        approvals_resolve,
+        ApprovalsResolve,
+        approvals_resolve,
+        ApprovalResolve
+    ),
     (merge_drain, MergeDrain, merge_drain, MergeDrainRequest),
     // THE-2197 kill switch: pause is Write; resume is Admin (operator only).
-    (automations_pause, AutomationsPause, automations_pause, super::EmptyRequest),
-    (automations_resume, AutomationsResume, automations_resume, super::EmptyRequest),
+    (
+        automations_pause,
+        AutomationsPause,
+        automations_pause,
+        super::EmptyRequest
+    ),
+    (
+        automations_resume,
+        AutomationsResume,
+        automations_resume,
+        super::EmptyRequest
+    ),
     // b155: the phone's answer (Write; the Lead is refused) and the
     // operator's kill switch (Admin).
-    (approvals_redeem, ApprovalsRedeem, approvals_redeem, ApprovalRedeem),
-    (automations_halt, AutomationsHalt, automations_halt, HaltRequest),
+    (
+        approvals_redeem,
+        ApprovalsRedeem,
+        approvals_redeem,
+        ApprovalRedeem
+    ),
+    (
+        automations_halt,
+        AutomationsHalt,
+        automations_halt,
+        HaltRequest
+    ),
 );
 
 /// `approvals.answer` is restricted to paired devices and binds attribution
@@ -238,11 +328,16 @@ lead_handlers!(
 pub(super) async fn approvals_answer(
     State(state): State<ControlState>,
     headers: RequestAuth,
-    body: Result<axum::Json<ApprovalAnswer>, axum::extract::rejection::JsonRejection>,
+    body: Result<JsonObject<ApprovalAnswer>, String>,
 ) -> Response {
-    let parsed = body.as_ref().ok().map(|axum::Json(answer)| answer.notification_id);
-    let target = parsed
-        .map_or_else(|| "notification:unknown".into(), |id| format!("notification:{id}"));
+    let parsed = body
+        .as_ref()
+        .ok()
+        .map(|JsonObject(answer)| answer.notification_id);
+    let target = parsed.map_or_else(
+        || "notification:unknown".into(),
+        |id| format!("notification:{id}"),
+    );
     let ctx = match authed_target(&state, &headers, Verb::ApprovalsAnswer, &target).await {
         Ok(ctx) => ctx,
         Err(response) => return response,
@@ -252,12 +347,14 @@ pub(super) async fn approvals_answer(
     }
     let Some(device) = &ctx.device else {
         return ControlError::FailedPrecondition(
-            "approvals.answer is for paired devices; use approvals.resolve or the push inbox".into(),
-        ).into_response();
+            "approvals.answer is for paired devices; use approvals.resolve or the push inbox"
+                .into(),
+        )
+        .into_response();
     };
     let answer = match body {
-        Ok(axum::Json(answer)) => answer,
-        Err(rejection) => return bad_request(&rejection.body_text()),
+        Ok(JsonObject(answer)) => answer,
+        Err(rejection) => return bad_request(&rejection),
     };
     let pending = match state
         .api
@@ -284,7 +381,8 @@ pub(super) async fn approvals_answer(
         .into_response();
     };
     if row.description.is_empty() {
-        return ControlError::FailedPrecondition("approval request is unverified".into()).into_response();
+        return ControlError::FailedPrecondition("approval request is unverified".into())
+            .into_response();
     }
     let worktree = Some(row.worktree.as_str());
     let facts = thegn_core::device_policy::TargetFacts {
@@ -338,9 +436,9 @@ fn filter_approvals_for_device(
     limit: usize,
 ) -> thegn_core::approval_request::ApprovalsListReply {
     reply.approvals.clear();
-    reply.pending.retain(|row| {
-        thegn_core::device_policy::allows_worktree(policy, &row.worktree)
-    });
+    reply
+        .pending
+        .retain(|row| thegn_core::device_policy::allows_worktree(policy, &row.worktree));
     reply.pending.truncate(limit);
     reply
 }
@@ -352,7 +450,7 @@ fn filter_approvals_for_device(
 pub(super) async fn mcp_proxy_profile_env(
     State(state): State<ControlState>,
     headers: RequestAuth,
-    body: Result<axum::Json<ProfileEnvRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<JsonObject<ProfileEnvRequest>, String>,
 ) -> Response {
     let ctx = match authed_shaped(
         &state,
@@ -370,8 +468,8 @@ pub(super) async fn mcp_proxy_profile_env(
         return ControlError::FailedPrecondition("confined token".into()).into_response();
     }
     let body = match body {
-        Ok(axum::Json(body)) => body,
-        Err(rejection) => return bad_request(&rejection.body_text()),
+        Ok(JsonObject(body)) => body,
+        Err(rejection) => return bad_request(&rejection),
     };
     let caller = profile_env_caller(&ctx);
     let body = match serde_json::to_value(body) {
@@ -519,8 +617,8 @@ mod tests {
     #[test]
     fn filter_approvals_for_device_filters_trailing_slashes_before_limit() {
         let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work/"]);
-        let pending = |notification_id, worktree: &str| {
-            thegn_core::approval_request::PendingApproval {
+        let pending =
+            |notification_id, worktree: &str| thegn_core::approval_request::PendingApproval {
                 issue_id: format!("i{notification_id}"),
                 stage: "s".into(),
                 commit_sha: "c".into(),
@@ -529,11 +627,14 @@ mod tests {
                 notification_id,
                 message: String::new(),
                 description: String::new(),
-            }
-        };
+            };
         let reply = thegn_core::approval_request::ApprovalsListReply {
             approvals: Vec::new(),
-            pending: vec![pending(1, "/other"), pending(2, "/work"), pending(3, "/work/")],
+            pending: vec![
+                pending(1, "/other"),
+                pending(2, "/work"),
+                pending(3, "/work/"),
+            ],
         };
         let filtered = filter_approvals_for_device(&policy, reply, 1);
         assert!(filtered.approvals.is_empty());

@@ -1,0 +1,13 @@
+{
+  "change": "atomic-fold-outcomes",
+  "archive_path": "openspec/changes/archive/2026-10-19-atomic-fold-outcomes/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-591",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Publish observed final queue outcomes atomically without transient runnable state or stale-owner lifecycle."
+}

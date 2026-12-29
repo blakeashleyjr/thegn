@@ -114,8 +114,8 @@ cmd_setup() {
   cp "$repo/test/windows-vm/provision.ps1" "$vmdir/unattended/thegn-provision.ps1"
   cp "$state/id_ed25519.pub" "$vmdir/unattended/thegn-winvm.pub"
   case "${THEGN_WINVM_ENGINES:-}" in
-    '' | docker | podman) ;;
-    *) die "THEGN_WINVM_ENGINES must be docker or podman" ;;
+  '' | docker | podman) ;;
+  *) die "THEGN_WINVM_ENGINES must be docker or podman" ;;
   esac
   printf '{"wsl":%s,"engine":"%s"}\n' \
     "$([ "${THEGN_WINVM_WSL:-0}" = 1 ] && echo true || echo false)" \
@@ -145,9 +145,9 @@ nested_cpu_args_for() {
   local vendor="$1" nested="$2"
   [ "$nested" = 1 ] || return 0
   case "$vendor" in
-    GenuineIntel) printf '%s' '-cpu host,+hypervisor,+invtsc,l3-cache=on,migratable=no,hv_passthrough,+vmx' ;;
-    AuthenticAMD) printf '%s' '-cpu host,+hypervisor,+invtsc,l3-cache=on,migratable=no,hv_passthrough,+topoext,+svm' ;;
-    *) echo "windows-vm: KVM nested is enabled but CPU vendor '$vendor' is unknown; leaving guest CPU unchanged" >&2 ;;
+  GenuineIntel) printf '%s' '-cpu host,+hypervisor,+invtsc,l3-cache=on,migratable=no,hv_passthrough,+vmx' ;;
+  AuthenticAMD) printf '%s' '-cpu host,+hypervisor,+invtsc,l3-cache=on,migratable=no,hv_passthrough,+topoext,+svm' ;;
+  *) echo "windows-vm: KVM nested is enabled but CPU vendor '$vendor' is unknown; leaving guest CPU unchanged" >&2 ;;
   esac
 }
 
@@ -172,7 +172,7 @@ guest_build_ubr() {
 
 assert_supported_build_ubr() {
   local value="$1" build ubr
-  [[ "$value" =~ ^(26100|26200)\.([0-9]+)$ ]] || return 1
+  [[ $value =~ ^(26100|26200)\.([0-9]+)$ ]] || return 1
   build=${BASH_REMATCH[1]}
   ubr=${BASH_REMATCH[2]}
   [ "$ubr" -ge 9278 ]
@@ -207,7 +207,7 @@ cmd_up() {
   local marker
   marker=$(vssh powershell -NoProfile -NonInteractive -Command 'Get-Content C:\thegn-provision.done' </dev/null 2>/dev/null || true)
   marker=${marker//$'\r'/}
-  [[ "$marker" =~ ^(26100|26200)\.[0-9]+$ ]] ||
+  [[ $marker =~ ^(26100|26200)\.[0-9]+$ ]] ||
     die "guest has a legacy or invalid completion marker '$marker'; rebuild with windows-vm-destroy then windows-vm-setup"
   local actual_build
   actual_build=$(validate_guest_build)
@@ -295,15 +295,15 @@ cmd_device() {
   else
     local requested found
     for requested in "$@"; do
-      [[ "$requested" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid device script name: $requested"
+      [[ $requested =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid device script name: $requested"
       found="$repo/test/windows-device/$requested"
-      [[ "$found" == *.ps1 ]] || found="$found.ps1"
+      [[ $found == *.ps1 ]] || found="$found.ps1"
       selected+=("$found")
     done
   fi
   for script in "${selected[@]}"; do
     name=$(basename "$script" .ps1)
-    if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [ ! -f "$script" ] || [ -L "$script" ]; then
+    if [[ ! $name =~ ^[A-Za-z0-9._-]+$ ]] || [ ! -f "$script" ] || [ -L "$script" ]; then
       printf 'script=%s exit=invalid reason=unsafe-or-not-regular\n' "$name" >>"$out/summary.txt"
       failures=$((failures + 1))
       continue

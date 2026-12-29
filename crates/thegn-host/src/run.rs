@@ -534,6 +534,34 @@ pub(crate) fn paste_text_into_pane(
     pane.write_input_owned(crate::pane_writer::build_paste_bytes(text, bracketed))
 }
 
+/// The pane that receives forwarded keys and pastes: the corner/drawer PTY only
+/// while its zone owns focus (and it exists), otherwise the focused center pane.
+pub(crate) fn pty_target(
+    focus: &crate::focus::FocusState,
+    focused: u32,
+    drawer: Option<u32>,
+    corner: Option<u32>,
+) -> u32 {
+    if focus.corner() {
+        corner.unwrap_or(focused)
+    } else if focus.drawer() {
+        drawer.unwrap_or(focused)
+    } else {
+        focused
+    }
+}
+
+/// Sync-panes broadcast set: every center pane of the active tab when sync is on
+/// and no drawer is open (the rule typed input has always used); `None` means
+/// write only to the single target.
+pub(crate) fn sync_broadcast_ids(
+    sync_panes: bool,
+    drawer: Option<u32>,
+    center_ids: impl FnOnce() -> Vec<u32>,
+) -> Option<Vec<u32>> {
+    (sync_panes && drawer.is_none()).then(center_ids)
+}
+
 /// Kick the off-loop clipboard image-paste worker (THE-24) for the focused pane,
 /// honoring `[clipboard] image_paste`. The worker reads the clipboard image,
 /// size-gates it, drops it (local dir or streamed over the pane worktree's ssh
@@ -1360,10 +1388,9 @@ pub async fn main(
                     if matches!(outcome, crate::config_startup::ReloadOutcome::Published(_)) {
                         crate::lead::setup::FACTS.invalidate();
                     }
-                    let Some(update) = crate::config_startup::loop_update(
-                        outcome,
-                        crate::config_startup::display,
-                    ) else {
+                    let Some(update) =
+                        crate::config_startup::loop_update(outcome, crate::config_startup::display)
+                    else {
                         continue;
                     };
                     let new_cfg_res = update.map(|admitted| {
@@ -2809,6 +2836,15 @@ pub(crate) fn delete_groups_with_mode(
     mode: thegn_core::hooks::HookExecutionMode,
     waker: Option<termwiz::terminal::TerminalWaker>,
 ) -> (String, Vec<String>) {
+    // Connected to a remote service, the rows name that server's paths: send
+    // the delete there and never touch the same path on this machine.
+    let remote = crate::cmd::session::selected_control_addr();
+    if keep_files
+        && let Some(refusal) =
+            crate::worktree_lifecycle::remote_connection_refusal("Closing a worktree")
+    {
+        return (refusal, Vec::new());
+    }
     targets.sort_unstable_by(|a, b| b.cmp(a));
     targets.dedup();
     let (mut deleted, mut skipped, mut already_deleting) = (0usize, 0usize, 0usize);
@@ -2830,8 +2866,9 @@ pub(crate) fn delete_groups_with_mode(
             }
             let group_name = session.worktrees[gi].name.clone();
             // Delete-from-disk stops the group's pane programs first (THE-2736);
-            // the worker signals them after the vetoing pre-destroy hook.
-            if !keep_files {
+            // the worker signals them after the vetoing pre-destroy hook. A
+            // remote service ends the worktree's sessions itself.
+            if !keep_files && remote.is_none() {
                 let stops = session.worktrees[gi]
                     .tabs
                     .iter()
@@ -2840,14 +2877,24 @@ pub(crate) fn delete_groups_with_mode(
                     .collect();
                 crate::worktree_lifecycle::register_pane_stops(Path::new(&path), stops);
             }
-            if let Err(error) = crate::worktree_lifecycle::spawn_worktree_destroy(
-                PathBuf::from(&path),
-                group_name,
-                session.id.clone(),
-                keep_files,
-                mode,
-                waker.clone(),
-            ) {
+            let spawned = match &remote {
+                Some(addr) => crate::worktree_lifecycle::spawn_remote_worktree_destroy(
+                    addr.clone(),
+                    path.clone(),
+                    group_name,
+                    matches!(mode, thegn_core::hooks::HookExecutionMode::Force),
+                    waker.clone(),
+                ),
+                None => crate::worktree_lifecycle::spawn_worktree_destroy(
+                    PathBuf::from(&path),
+                    group_name,
+                    session.id.clone(),
+                    keep_files,
+                    mode,
+                    waker.clone(),
+                ),
+            };
+            if let Err(error) = spawned {
                 drop(crate::worktree_lifecycle::take_pane_stops(Path::new(&path)));
                 spawn_errors.push(format!("{path}: {error}"));
                 continue;
@@ -2858,7 +2905,12 @@ pub(crate) fn delete_groups_with_mode(
         // that pre_destroy and the requested disk operation both succeeded.
         deleted += 1;
     }
-    let mut status = format!("Deleting {deleted} worktree(s) from disk…");
+    let place = if remote.is_some() {
+        "on the remote server"
+    } else {
+        "from disk"
+    };
+    let mut status = format!("Deleting {deleted} worktree(s) {place}…");
     if skipped > 0 {
         status.push_str(" (home checkout skipped)");
     }
@@ -4618,6 +4670,12 @@ pub(crate) fn begin_worktree_preset(
     wizard_ui: &mut Option<wizard::NewWorktreeWizard>,
     model: &mut FrameModel,
 ) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Creating a worktree")
+    {
+        model.status = refusal;
+        return;
+    }
     // Headless creation is born committed (no modal form); only an open wizard
     // form blocks it. Concurrent presets each get their own generation.
     if wizard_ui.is_some() {
@@ -7544,6 +7602,10 @@ pub(crate) fn spawn_worktree_shell_pane(
     dir: Option<&std::path::Path>,
     center: Rect,
 ) -> Result<u32> {
+    // The server owns this worktree's hooks, env and sandbox.
+    if panes.remote_server_selected() {
+        return panes.spawn(cfg, dir, center);
+    }
     if let Some(dir) = dir
         && dir.is_dir()
     {
@@ -7618,6 +7680,12 @@ pub(crate) fn spawn_clean_shell_pane(
     dir: Option<&std::path::Path>,
     center: Rect,
 ) -> Result<u32> {
+    // The server's launch catalog has no rc-free shell, and one resolved here
+    // would run on the wrong machine.
+    anyhow::ensure!(
+        !panes.remote_server_selected(),
+        "a clean shell is not available on a remote server"
+    );
     if let Some(dir) = dir
         && dir.is_dir()
     {
@@ -10594,6 +10662,13 @@ async fn event_loop<T: Terminal>(
                     slug,
                     display,
                 } => {
+                    if let Some(refusal) =
+                        crate::worktree_lifecycle::remote_connection_refusal("Removing a project")
+                    {
+                        model.status = refusal;
+                        dirty = true;
+                        continue;
+                    }
                     // Same modal + path as Alt+Shift+X: the menu
                     // defaults to the SAFE "keep all files"; deleting
                     // from disk is the explicit danger arm. Resolved in
@@ -10814,6 +10889,13 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 SidebarOutcome::ForgetGoneRows { repo_path, paths } => {
+                    if let Some(refusal) = crate::worktree_lifecycle::remote_connection_refusal(
+                        "Forgetting a gone worktree",
+                    ) {
+                        model.status = refusal;
+                        dirty = true;
+                        continue;
+                    }
                     let count = paths.len();
                     let forget_config = current_config.clone();
                     let refresh = refresh_tx.clone();
@@ -10945,6 +11027,13 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 SidebarOutcome::PromptRename { gi, branch } => {
+                    if let Some(refusal) =
+                        crate::worktree_lifecycle::remote_connection_refusal("Renaming a worktree")
+                    {
+                        model.status = refusal;
+                        dirty = true;
+                        continue;
+                    }
                     if let Some(g) = session.worktrees.get(gi) {
                         let repo_root = crate::handlers::sidebar_keys::resolve_repo_root(
                             &model,
@@ -11439,16 +11528,20 @@ async fn event_loop<T: Terminal>(
             // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
             // reason: it stats worktrees and shells out to git. This is the sweep's
             // primary trigger — there is no timer, so an entry that comes due while
-            // thegn is closed (or idle) is collected at the next launch.
-            crate::merge_sweep::spawn(
-                current_config.clone(),
-                cwd.clone(),
-                crate::merge_sweep::SweepNotify {
-                    refresh_tx: refresh_tx.clone(),
-                    waker: waker.clone(),
-                    report_empty: false,
-                },
-            );
+            // thegn is closed (or idle) is collected at the next launch. A UI
+            // connected to a remote service leaves this machine's worktrees to
+            // the next local launch.
+            if crate::cmd::session::selected_control_addr().is_none() {
+                crate::merge_sweep::spawn(
+                    current_config.clone(),
+                    cwd.clone(),
+                    crate::merge_sweep::SweepNotify {
+                        refresh_tx: refresh_tx.clone(),
+                        waker: waker.clone(),
+                        report_empty: false,
+                    },
+                );
+            }
 
             // Check registered repos for interrupted rename journals off-thread.
             // This stats each repo and runs git only when a journal is present.
@@ -12073,7 +12166,12 @@ async fn event_loop<T: Terminal>(
                     let (specs, attach) = crate::handlers::prewarm::resolve_automatic_with(
                         first_leaf,
                         || {
-                            if is_terminal && crate::lead::group::is_lead_group(&name) {
+                            if crate::cmd::session::selected_control_addr().is_some() {
+                                // Only a focused materialize opens a new pane on a
+                                // remote server; the attach below still adopts a
+                                // session that is already live there.
+                                Err(SpecError::PrewarmSkipped)
+                            } else if is_terminal && crate::lead::group::is_lead_group(&name) {
                                 // THE-2187: the Lead never pre-warms. Its spec is the
                                 // sandboxed agent (materialize builds it); a terminal
                                 // spec here would be a host shell.
@@ -23209,6 +23307,7 @@ async fn event_loop<T: Terminal>(
                 if pending_paste_register {
                     pending_paste_register = false;
                     dirty = true;
+                    let paste_target = pty_target(&focus, focused, drawer, corner);
                     if let termwiz::input::KeyCode::Char(c) = k.key {
                         if c == thegn_core::registers::CLIPBOARD {
                             if !try_admit_clipboard_paste(&CLIPBOARD_PASTE_ADMITTED) {
@@ -23219,7 +23318,7 @@ async fn event_loop<T: Terminal>(
                                 continue;
                             }
                             spawn_text_paste(
-                                focused,
+                                paste_target,
                                 PasteSource::Clipboard,
                                 ClipboardPasteAdmissionGuard,
                                 paste_text_tx.clone(),
@@ -23230,7 +23329,7 @@ async fn event_loop<T: Terminal>(
                         let text = registers.get(c).map(str::to_string);
                         match text {
                             Some(t) if !t.is_empty() => {
-                                if let Some(p) = panes.table.get_mut(&focused) {
+                                if let Some(p) = panes.table.get_mut(&paste_target) {
                                     match paste_text_into_pane(p, &t) {
                                         Ok(()) => {}
                                         // Congestion-drop of a user-invoked paste
@@ -27286,11 +27385,7 @@ async fn event_loop<T: Terminal>(
                         dirty = true;
                         continue;
                     }
-                    let target_pane = if focus.corner() {
-                        corner.unwrap_or(focused)
-                    } else {
-                        drawer.unwrap_or(focused)
-                    };
+                    let target_pane = pty_target(&focus, focused, drawer, corner);
                     if let Some(p) = panes.table.get_mut(&target_pane) {
                         let app = p.emulator().application_cursor();
                         let ext = p.query_parser.extended_keys();
@@ -30843,11 +30938,11 @@ async fn event_loop<T: Terminal>(
                 let input_key = forced_which_key
                     .take()
                     .unwrap_or_else(|| crate::sequence::Key::modified(k.key, k.modifiers));
-                // The program running in the focused (or drawer) pane keys the
-                // per-program overlay + remap layers.
+                // The program running in the pane keys are routed to (see
+                // `pty_target`) keys the per-program overlay + remap layers.
                 let focused_program = panes
                     .table
-                    .get(&drawer.unwrap_or(focused))
+                    .get(&pty_target(&focus, focused, drawer, corner))
                     .map(|p| p.program().to_string())
                     .unwrap_or_default();
                 // Per-program host-action overlay intercepts before the mode
@@ -31102,6 +31197,18 @@ async fn event_loop<T: Terminal>(
                                                         pane_cwd.as_deref(),
                                                         root.as_deref(),
                                                         &[],
+                                                        chrome.center,
+                                                    )
+                                                }
+                                                // The server resolves its own shell in
+                                                // its registered worktree root.
+                                                None if panes.remote_server_selected() => {
+                                                    let root = session
+                                                        .active_group()
+                                                        .map(|g| std::path::PathBuf::from(&g.path));
+                                                    panes.spawn(
+                                                        keymap.config(),
+                                                        root.as_deref(),
                                                         chrome.center,
                                                     )
                                                 }
@@ -33660,6 +33767,15 @@ async fn event_loop<T: Terminal>(
                                 .replace("workspace", "project");
                             }
                             Action::DeleteWorkspace => {
+                                if let Some(refusal) =
+                                    crate::worktree_lifecycle::remote_connection_refusal(
+                                        "Removing a project",
+                                    )
+                                {
+                                    model.status = refusal;
+                                    dirty = true;
+                                    continue;
+                                }
                                 // With the sidebar focused, remove the project the
                                 // cursor is in (the one the user selected) through
                                 // the sidebar's own remove path; the palette keeps
@@ -34091,10 +34207,8 @@ async fn event_loop<T: Terminal>(
                                 // clipboard via OSC 52 (out-of-band to the outer term).
                                 if let Some(p) = panes.table.get(&focused) {
                                     let emu = p.emulator();
-                                    let selection = mouse_sel
-                                        .as_ref()
-                                        .or(cleared_mouse_sel.as_ref())
-                                        .copied();
+                                    let selection =
+                                        mouse_sel.as_ref().or(cleared_mouse_sel.as_ref()).copied();
                                     let saved_text = saved_mouse_selection_text
                                         .as_ref()
                                         .filter(|(id, _)| *id == focused)
@@ -34134,7 +34248,10 @@ async fn event_loop<T: Terminal>(
                                             );
                                         }
                                         Ok(None) => {
-                                            toasts.info("nothing selected", std::time::Instant::now());
+                                            toasts.info(
+                                                "nothing selected",
+                                                std::time::Instant::now(),
+                                            );
                                         }
                                         Ok(Some(text)) if text.trim().is_empty() => {
                                             if action == Action::CopySelection {
@@ -34159,7 +34276,8 @@ async fn event_loop<T: Terminal>(
                                             );
                                             match copy_result {
                                                 Ok(()) => {
-                                                    pending_copy = Some((osc52_admitted, copy_chars));
+                                                    pending_copy =
+                                                        Some((osc52_admitted, copy_chars));
                                                 }
                                                 Err(error) => {
                                                     // The refused copy superseded any in-flight one.
@@ -34761,18 +34879,12 @@ async fn event_loop<T: Terminal>(
                 }
                 // Route to the corner/drawer PTY only while it owns focus;
                 // otherwise the focused center pane gets the keys.
-                let pty_target = if focus.corner() {
-                    corner.unwrap_or(focused)
-                } else if focus.drawer() {
-                    drawer.unwrap_or(focused)
-                } else {
-                    focused
-                };
+                let key_target = pty_target(&focus, focused, drawer, corner);
                 // A pane offering a relaunch (resurrected with a remembered
                 // command, or a crashed husk) intercepts the next key: Enter
                 // runs the saved command, Esc dismisses, and any other key
                 // dismisses the overlay and is then delivered normally.
-                let relaunch_target = pty_target;
+                let relaunch_target = key_target;
                 if panes
                     .table
                     .get(&relaunch_target)
@@ -34829,7 +34941,7 @@ async fn event_loop<T: Terminal>(
                             .flatten()
                             .collect()
                     });
-                let target_pane = pty_target;
+                let target_pane = key_target;
                 let pane_modes = panes
                     .table
                     .get(&target_pane)
@@ -34877,11 +34989,12 @@ async fn event_loop<T: Terminal>(
                     // tab. The drawer is excluded (it's a transient overlay, not
                     // part of the tab layout); broadcasting only happens when
                     // typing into the center, not the drawer.
-                    if sync_panes && drawer.is_none() {
-                        let ids: Vec<u32> = session
+                    if let Some(ids) = sync_broadcast_ids(sync_panes, drawer, || {
+                        session
                             .active_tab()
                             .map(|t| t.center.pane_ids())
-                            .unwrap_or_default();
+                            .unwrap_or_default()
+                    }) {
                         for id in ids {
                             if let Some(p) = panes.table.get_mut(&id) {
                                 let _ = p.write_input(&batched); // best-effort: input write: the pane may be gone; a dropped paste is harmless
@@ -35050,14 +35163,43 @@ async fn event_loop<T: Terminal>(
                 // unambiguous "into the terminal" gesture and we only learn the
                 // focus zone, never the drop coordinates, so gating on
                 // `forwards_to_pane` would silently swallow drops onto chrome.
-                let target_pane = if focus.corner() {
-                    corner.unwrap_or(focused)
-                } else if focus.drawer() {
-                    drawer.unwrap_or(focused)
+                let target_pane = pty_target(&focus, focused, drawer, corner);
+                // Sync-panes broadcasts a paste exactly like typed input, but
+                // only when it targets the center pane (never drawer/corner).
+                let broadcast = if target_pane == focused {
+                    sync_broadcast_ids(sync_panes, drawer, || {
+                        session
+                            .active_tab()
+                            .map(|t| t.center.pane_ids())
+                            .unwrap_or_default()
+                    })
                 } else {
-                    focused
+                    None
                 };
-                if let Some(p) = panes.table.get_mut(&target_pane) {
+                if let Some(ids) = broadcast {
+                    // Each pane's bracketed-paste mode differs, so the bytes
+                    // are built per pane by `paste_text_into_pane`.
+                    let mut dropped = false;
+                    for id in ids {
+                        if let Some(p) = panes.table.get_mut(&id) {
+                            match paste_text_into_pane(p, &s) {
+                                Ok(()) => {}
+                                Err(crate::pane_writer::StdinSendError::Full) => dropped = true,
+                                Err(e) => {
+                                    tracing::debug!(target: "thegn::pane", pane = id, "terminal paste dropped (pane closing): {e}");
+                                }
+                            }
+                        }
+                    }
+                    if dropped {
+                        toasts.info(
+                            "pane isn't reading input — paste dropped",
+                            std::time::Instant::now(),
+                        );
+                        dirty = true;
+                    }
+                    keymap.reset();
+                } else if let Some(p) = panes.table.get_mut(&target_pane) {
                     // Honor bracketed paste when the app requested it, so
                     // editors don't auto-indent pasted blocks. The paste is
                     // queued as ONE chunk (embedded markers neutralized) and a
@@ -35436,8 +35578,7 @@ fn follow_held_selection<'a>(
         *text = None;
         return false;
     }
-    let Some((_, selected_text)) = text.as_ref().filter(|(text_id, _)| *text_id == id)
-    else {
+    let Some((_, selected_text)) = text.as_ref().filter(|(text_id, _)| *text_id == id) else {
         // A multi-click selection is live in the emulator before release and
         // has no cached copy text yet; it is moved with output by Alacritty.
         return false;
@@ -35618,8 +35759,7 @@ mod copy_pane_selection_tests {
                 ),
             ] {
                 let mut keymap = keymap::default_keymap();
-                let dispatch =
-                    keymap.dispatch(mode, Key::modified(KeyCode::Char('c'), modifiers));
+                let dispatch = keymap.dispatch(mode, Key::modified(KeyCode::Char('c'), modifiers));
                 assert_eq!(dispatch, MatchResult::Matched(expected));
             }
         }
@@ -35641,11 +35781,8 @@ mod copy_pane_selection_tests {
             ));
             let mut held_sel = mouse_sel;
             let mut cached_text = None;
-            let cleared_mouse_sel = super::dismiss_mouse_selection(
-                &mut mouse_sel,
-                &mut held_sel,
-                &mut cached_text,
-            );
+            let cleared_mouse_sel =
+                super::dismiss_mouse_selection(&mut mouse_sel, &mut held_sel, &mut cached_text);
             assert!(mouse_sel.is_none());
 
             let mut keymap = keymap::default_keymap();
@@ -35733,7 +35870,10 @@ mod copy_pane_selection_tests {
             .expect("copy action dispatch arm");
         let no_selection = arm
             .split_once("Ok(None) =>")
-            .and_then(|(_, rest)| rest.split_once("Ok(Some(text)) if").map(|(branch, _)| branch))
+            .and_then(|(_, rest)| {
+                rest.split_once("Ok(Some(text)) if")
+                    .map(|(branch, _)| branch)
+            })
             .expect("no-selection branch");
         assert!(!no_selection.contains("pending_clipboard_oob"));
         assert!(!no_selection.contains("store_yank"));
@@ -35892,8 +36032,7 @@ mod copy_pane_selection_tests {
             emu.advance(format!("line{i}{ending}").as_bytes());
         }
 
-        let text =
-            copy_pane_contents(&emu, 7, thegn_core::config::CopyPaneMode::Scrollback);
+        let text = copy_pane_contents(&emu, 7, thegn_core::config::CopyPaneMode::Scrollback);
         assert!(text.starts_with("line1\n"));
         assert!(text.ends_with("line30"));
         assert_eq!(
@@ -35945,16 +36084,31 @@ mod held_selection_tests {
         assert_eq!(mouse_sel, Some((7, drag)));
 
         // Nothing happened: no repaint. Output: the highlight moves along.
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(!follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         e.advance(b"\r\nmore\r\noutput");
-        assert!(follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         let (_, moved) = mouse_sel.expect("still highlighted");
         assert_eq!(moved.anchor, (-2, 0));
         assert_eq!(extract(&e, &moved), "selected");
 
         // The next key takes it, and following cannot bring it back.
         assert!(dismiss_mouse_selection(&mut mouse_sel, &mut held, &mut cached_text).is_some());
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(!follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         assert_eq!((mouse_sel, held), (None, None));
 
         // The loop's release arm keeps what `hold_released` returned.
@@ -35976,7 +36130,12 @@ mod held_selection_tests {
         let mark = Some((7, Selection::new((2, 4))));
         let mut mouse_sel = mark;
         let mut cached_text = Some((7, "selected".to_string()));
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(!follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         assert_eq!((mouse_sel, held), (mark, None));
     }
 
@@ -35985,13 +36144,21 @@ mod held_selection_tests {
         let mut e = AlacrittyEmulator::new(3, 20, 1);
         e.advance(b"alpha\r\nbeta\r\ngamma");
         mark_press(&mut e, 0, 0);
-        let sel = Selection { anchor: (0, 0), cursor: (0, 4) };
+        let sel = Selection {
+            anchor: (0, 0),
+            cursor: (0, 4),
+        };
         let held_sel = hold_released(&mut e, &sel, "alpha").expect("held highlight");
         let mut mouse_sel = Some((7, held_sel));
         let mut held = mouse_sel;
         let mut text = Some((7, "alpha".to_string()));
         e.advance(b"\r\none\r\ntwo\r\nthree");
-        assert!(follow_held_selection(&mut mouse_sel, &mut held, &mut text, |_| emu(&e)));
+        assert!(follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut text,
+            |_| emu(&e)
+        ));
         assert_eq!((mouse_sel, held, text), (None, None, None));
         assert!(!copy_pane_text(&e, 7, mouse_sel).contains("alpha"));
     }
@@ -36032,8 +36199,14 @@ mod held_selection_tests {
             middle_click_source(7, Some(&selected), true),
             PasteSource::PrimarySelection("new selection".to_string())
         );
-        assert_eq!(middle_click_source(7, Some(&selected), false), PasteSource::Primary);
-        assert_eq!(middle_click_source(8, Some(&selected), true), PasteSource::Primary);
+        assert_eq!(
+            middle_click_source(7, Some(&selected), false),
+            PasteSource::Primary
+        );
+        assert_eq!(
+            middle_click_source(8, Some(&selected), true),
+            PasteSource::Primary
+        );
     }
 
     #[test]
@@ -36492,10 +36665,12 @@ mod last_worktree_exit_tests {
             ..Default::default()
         };
         let pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
-        assert!(crate::handlers::workspace_remove::session_closed_last_worktree(
-            &session,
-            &pending_switch,
-        ));
+        assert!(
+            crate::handlers::workspace_remove::session_closed_last_worktree(
+                &session,
+                &pending_switch,
+            )
+        );
 
         let mut shares = crate::share::ShareSupervisor::default();
         exit_after_last_worktree_closed(&mut shares, &session, &pool, &panes);

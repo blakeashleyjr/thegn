@@ -26,11 +26,11 @@ touch "$receipts"
 leaked=$(env | grep -ciE '^(ANTHROPIC|CLAUDE|OPENAI|CODEX)[A-Z_]*=' || true)
 exec {lock_fd}>"$receipts.lock"
 flock "$lock_fd"
-if existing=$(jq -c --arg k "$key" 'select(.key==$k)' "$receipts" | head -n1) \
-  && [[ -n $existing ]]; then
+if existing=$(jq -c --arg k "$key" 'select(.key==$k)' "$receipts" | head -n1) &&
+  [[ -n $existing ]]; then
   printf '%s\n' "$existing"
   exit 0
 fi
 jq -cn --arg k "$key" --arg s "$shape" --arg c "$cmd" --argjson leaked "$leaked" \
-  '{receipt:("rcpt-"+$k), key:$k, shape:$s, command:$c, executed:false, delegate_env_credential_vars:$leaked}' \
-  | tee -a "$receipts"
+  '{receipt:("rcpt-"+$k), key:$k, shape:$s, command:$c, executed:false, delegate_env_credential_vars:$leaked}' |
+  tee -a "$receipts"

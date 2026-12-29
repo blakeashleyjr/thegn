@@ -1,0 +1,12 @@
+{
+  "change": "add-programme-features",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-2083",
+      "project": "Sandbox & Remote 00: Shared contracts"
+    }
+  ],
+  "summary": "Nine experimental programme release-channel features; stubs landed in W0, each filled by its owning item."
+}
