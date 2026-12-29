@@ -2638,6 +2638,13 @@ fn up_attested(
             blocked_env.join(", ")
         ));
     }
+    // Too much output is the repository's doing, not a missing tool: launching
+    // here would let an oversized config skip the protected-bind check.
+    if let ProcOutcome::OutputLimit(error) = &inspection {
+        return Err(anyhow::anyhow!(
+            "effective Compose config could not be verified: {error}"
+        ));
+    }
     let mut inspected_config = None;
     let verified = match status {
         Some((true, _)) => {
@@ -4580,6 +4587,11 @@ mod tests {
             ("printf 'not-json'".to_owned(), "could not be verified"),
             (
                 "head -c 1048577 /dev/zero".to_owned(),
+                "exceeded its byte cap",
+            ),
+            // Still running at the cap, so the runner ends it (`OutputLimit`).
+            (
+                "head -c 1048577 /dev/zero; sleep 5".to_owned(),
                 "exceeded its byte cap",
             ),
         ];
