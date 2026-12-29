@@ -101,8 +101,8 @@ pub struct ControlState {
     pub device_token_max_secs: u64,
 }
 
-/// Per-listener state shared by clones of one control listener: the event
-/// stream lifecycle counters (test-visible) and the listener's [`HostPolicy`].
+/// Per-listener state: the event stream lifecycle counters (test-visible) and
+/// pairing admission, shared by every clone, and the listener's [`HostPolicy`].
 ///
 /// The Host policy rides here rather than as a `ControlState` field because
 /// `ControlState` is built by struct literal in several external test rigs, so
@@ -110,13 +110,15 @@ pub struct ControlState {
 /// literal valid and means "no Host check", which is what the unix-socket
 /// listener wants.
 #[derive(Clone, Default)]
-pub struct EventStreamMetrics(Arc<EventStreamCounts>);
+pub struct EventStreamMetrics {
+    counts: Arc<EventStreamCounts>,
+    host_policy: Option<Arc<HostPolicy>>,
+}
 
 #[derive(Default)]
 struct EventStreamCounts {
     active: AtomicUsize,
     rejected: AtomicUsize,
-    host_policy: Option<HostPolicy>,
     pair: PairLimiter,
 }
 
@@ -183,42 +185,56 @@ impl EventStreamMetrics {
     /// Counters for a listener that refuses requests whose `Host` is not
     /// allowed by `policy` (DNS-rebinding defence for the TCP listener).
     pub fn with_host_policy(policy: HostPolicy) -> Self {
-        Self(Arc::new(EventStreamCounts {
-            host_policy: Some(policy),
-            ..Default::default()
-        }))
+        Self {
+            counts: Arc::default(),
+            host_policy: Some(Arc::new(policy)),
+        }
+    }
+
+    /// The same listener state for a sibling listener that also answers to
+    /// `name`. Counters and pairing admission stay shared, because both
+    /// listeners guard one credential store; every other foreign Host is still
+    /// refused. Without a policy there is nothing to widen.
+    pub fn admitting_host(&self, name: &str) -> Self {
+        Self {
+            counts: Arc::clone(&self.counts),
+            host_policy: self
+                .host_policy
+                .as_ref()
+                .map(|policy| Arc::new(policy.with_name(name))),
+        }
     }
 
     /// The Host policy this listener enforces, if any.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
-        self.0.host_policy.as_ref()
+        self.host_policy.as_deref()
     }
 
     /// Admission for one unauthenticated pairing redeem (THE-4122).
     /// `None` means refuse with 429.
     fn admit_pair_redeem(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.0.pair.try_admit()
+        self.counts.pair.try_admit()
     }
 
     pub fn active(&self) -> usize {
-        self.0.active.load(Ordering::Relaxed)
+        self.counts.active.load(Ordering::Relaxed)
     }
 
     pub fn rejected(&self) -> usize {
-        self.0.rejected.load(Ordering::Relaxed)
+        self.counts.rejected.load(Ordering::Relaxed)
     }
 
     fn try_admit(&self, ctx: &AuthCtx) -> Option<EventStreamGuard> {
         if ctx.is_local_owner() {
             return Some(EventStreamGuard(None));
         }
-        let mut active = self.0.active.load(Ordering::Relaxed);
+        let mut active = self.counts.active.load(Ordering::Relaxed);
         loop {
             if active >= EVENT_STREAM_CONNECTION_CAP {
-                self.0.rejected.fetch_add(1, Ordering::Relaxed);
+                self.counts.rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            match self.0.active.compare_exchange_weak(
+            match self.counts.active.compare_exchange_weak(
                 active,
                 active + 1,
                 Ordering::AcqRel,
@@ -240,7 +256,7 @@ struct EventStreamGuard(Option<EventStreamMetrics>);
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
         if let Some(metrics) = &self.0 {
-            metrics.0.active.fetch_sub(1, Ordering::AcqRel);
+            metrics.counts.active.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -6282,6 +6298,40 @@ mod tests {
         assert_eq!(metrics.rejected(), 1);
         drop(held);
         assert!(metrics.try_admit(&admitted).is_some());
+    }
+
+    /// THE-4630: the Iroh listener's copy of the TCP state gains one Host name
+    /// and nothing else.
+    #[test]
+    fn a_sibling_listener_host_keeps_pairing_admission_and_origin_checks() {
+        const NATIVE: &str = "thegn-iroh";
+        let tcp = EventStreamMetrics::with_host_policy(HostPolicy::default());
+        let sibling = tcp.admitting_host(NATIVE);
+
+        // One credential store, one limiter: TCP redeems use up the sibling's.
+        let held: Vec<_> = (0..PAIR_REDEEM_CONCURRENCY)
+            .map(|_| tcp.admit_pair_redeem().expect("under the cap"))
+            .collect();
+        assert!(sibling.admit_pair_redeem().is_none(), "a second limiter");
+        drop(held);
+        assert!(sibling.admit_pair_redeem().is_some());
+
+        let policy = sibling.host_policy().expect("the policy is kept");
+        assert!(policy.allows(Some(NATIVE)));
+        assert!(!policy.allows(Some("evil.example")));
+        // A rebound page agrees with its own Host, so only the policy stops it.
+        let page = Some("http://evil.example");
+        for host in ["evil.example", NATIVE] {
+            assert!(
+                !origin_allowed(page, Some(host), &[], Some(policy)),
+                "{host}"
+            );
+        }
+
+        let original = tcp.host_policy().expect("the TCP policy");
+        assert!(!original.allows(Some(NATIVE)), "TCP does not gain the name");
+        let open = EventStreamMetrics::default().admitting_host(NATIVE);
+        assert!(open.host_policy().is_none(), "no policy stays no policy");
     }
 
     #[test]
