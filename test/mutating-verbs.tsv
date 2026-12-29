@@ -12,7 +12,7 @@ AgentDispatch	yes	none:MCP-only, no HTTP route; the roster write happens in the 
 AgentRun	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	yes
 ApplyLayout	yes	none:main verb carried unchanged by the native-client rebase; no view topic is wired for it yet	none:main verb; no precondition field on its request	no	no	no
 ApprovalsList	no	none:read over POST, no state change	none:read over POST	naturally	no	no
-ApprovalsAnswer	yes	none:retires an approval notification; no view topic is wired for approval requests	pending notification id and live approval TTL are rechecked by the daemon	naturally	biometric gate in the companion app	no
+ApprovalsAnswer	yes	none:retires an approval notification; no view topic is wired for approval requests	pending notification id and live approval TTL are rechecked by the daemon	naturally	no	no
 ApprovalsRedeem	yes	none:answers an approval row; the notifications view is not poked by this verb	none:single-use push nonce; a replay is refused as used	naturally	no	no
 ApprovalsRequest	yes	none:files an unread attention notification row; the notifications view is not poked by this verb yet	none:a retry files a second request row (R8 P1: needs a key)	naturally	no	no
 ApprovalsResolve	yes	none:writes a pipeline_approvals row; no view carries approvals	none:the request must be pending; a second resolve is refused	naturally	no	no

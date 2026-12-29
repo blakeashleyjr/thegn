@@ -4,12 +4,12 @@ Run `thegn serve` on a Mac as a per-user launchd agent. The recipe sits on top o
 server: it adds nothing to the serve contract and passes the same options the server image does
 (`serve --no-pair-url --bind HOST:PORT`).
 
-| File                     | What it is                                                                 |
-| ------------------------ | -------------------------------------------------------------------------- |
-| `thegn-serve.plist.tmpl` | LaunchAgent template: `RunAtLoad`, `KeepAlive`, state dir, log paths       |
+| File                     | What it is                                                                   |
+| ------------------------ | ---------------------------------------------------------------------------- |
+| `thegn-serve.plist.tmpl` | LaunchAgent template: `RunAtLoad`, `KeepAlive`, state dir, log paths         |
 | `render.py`              | Renders the plist and a starter `config.toml`, and refuses off-tailnet binds |
-| `install.sh`             | Install, upgrade and uninstall                                             |
-| `smoke.sh`               | Checks the running agent on the Mac                                        |
+| `install.sh`             | Install, upgrade and uninstall                                               |
+| `smoke.sh`               | Checks the running agent on the Mac                                          |
 
 ## What it sets up
 

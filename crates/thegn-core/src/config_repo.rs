@@ -833,7 +833,10 @@ mod tests {
             errors[0].message.contains("syntax error at line 2, column"),
             "{errors:?}"
         );
-        assert!(!errors[0].to_string().contains("OVERLAY_SENTINEL"), "{errors:?}");
+        assert!(
+            !errors[0].to_string().contains("OVERLAY_SENTINEL"),
+            "{errors:?}"
+        );
     }
 
     #[test]

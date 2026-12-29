@@ -10,15 +10,15 @@ You can run a **stable** thegn for your daily work and a **dev** thegn built
 from a checkout, side by side, as one user on one machine. The dev instance
 can be rebuilt and restarted freely without touching the stable one.
 
-| Item        | stable                                            | dev                                        |
-| ----------- | ------------------------------------------------- | ------------------------------------------ |
-| Binary      | `~/.local/lib/thegn/thegn` (`just update stable`) | `~/.thegn-devel/bin/thegn` (`just live`)   |
-| Launch      | `thegn` or the app launcher                       | `thegn-dev` or `just live`                 |
-| Config dir  | `~/.config/thegn`                                 | `~/.config/thegn-dev` (`THEGN_CONFIG_DIR`) |
-| State       | the default state dir                             | `~/.thegn-devel/state` (`XDG_STATE_HOME`)  |
-| Runtime     | the login runtime dir (not overridden)            | the login runtime dir (not overridden)     |
-| `THEGN_DIR` | `~/.thegn`                                        | `~/.thegn-devel/home`                      |
-| Channel     | stable                                            | dev (`THEGN_CHANNEL=dev`)                  |
+| Item        | stable                                            | dev                                                                             |
+| ----------- | ------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Binary      | `~/.local/lib/thegn/thegn` (`just update stable`) | `~/.thegn-devel/bin/thegn` (`just live`) or `target/debug/thegn` (`just devel`) |
+| Launch      | `thegn` or the app launcher                       | `thegn-dev` or `just live` or `just devel`                                      |
+| Config dir  | `~/.config/thegn`                                 | `~/.config/thegn-dev` (`THEGN_CONFIG_DIR`)                                      |
+| State       | the default state dir                             | `~/.thegn-devel/state` (`XDG_STATE_HOME`)                                       |
+| Runtime     | the login runtime dir (not overridden)            | the login runtime dir (not overridden)                                          |
+| `THEGN_DIR` | `~/.thegn`                                        | `~/.thegn-devel/home`                                                           |
+| Channel     | stable, unless `channel` is set in its config     | dev (`THEGN_CHANNEL=dev`)                                                       |
 
 Each instance has its own daemon, database, worktrees and config.
 
@@ -29,7 +29,7 @@ The instance selector also sets `THEGN_STATE_DIR` to the instance's state root.
 It outranks `XDG_STATE_HOME`, so a shell that re-exports `XDG_STATE_HOME` cannot point the dev instance at the stable database or crash directory.
 The dev instance also sets `THEGN_CACHE_DIR` and `THEGN_DATA_DIR` under `~/.thegn-devel`, which outrank `XDG_CACHE_HOME` and `XDG_DATA_HOME` for thegn's own cache and data.
 
-`just start` and `just start-dev` remain throwaway instances with their own state but the shared config. `just start` has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
+`just start` runs a throwaway instance. It has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
 
 ## Set it up
 

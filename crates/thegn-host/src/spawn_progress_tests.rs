@@ -434,7 +434,10 @@ fn sampler_does_not_publish_for_retired_or_replaced_targets() {
         },
     );
     publish_sampled(&mut targets, 11, 100, payload);
-    assert!(targets[&11].latest.is_none(), "old pid samples are discarded");
+    assert!(
+        targets[&11].latest.is_none(),
+        "old pid samples are discarded"
+    );
 }
 
 /// Poll until `cond` holds (fixed sleeps flake on loaded machines); panics

@@ -1985,7 +1985,8 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
             .git
             .staging
             .as_ref()
-            .and_then(|staging| staging.search.as_ref()).is_none_or(|search| search.editing)
+            .and_then(|staging| staging.search.as_ref())
+            .is_none_or(|search| search.editing)
     {
         return None;
     }

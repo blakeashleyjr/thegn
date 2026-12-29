@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2119",
+  "project": "Sandbox & Remote 04",
+  "changes": [
+    "add-network-allowlist-fail-closed"
+  ]
+}

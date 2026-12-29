@@ -1,0 +1,12 @@
+{
+  "change": "fix-windows-backend-gates",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2065",
+      "project": "Sandbox & Remote 06: Windows"
+    }
+  ],
+  "summary": "WS06 ladder scaffold: the D5 order, the evidence tags, the claim register and the verified() rule; later WS06 items attach their deltas here."
+}

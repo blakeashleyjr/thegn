@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3137",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "the-3137-pair-direct-qr"
+  ]
+}

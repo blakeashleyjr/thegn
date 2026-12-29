@@ -215,9 +215,8 @@ fn validate_credential_reference(reference: &str) -> Result<()> {
 
 /// Whether an inherited credential names nothing once parsed by the broker.
 fn invalid_credential_reference(credential: Option<&str>) -> bool {
-    credential.is_some_and(|reference| {
-        !SecretRef::parse(reference, BareAs::EnvName).is_configured()
-    })
+    credential
+        .is_some_and(|reference| !SecretRef::parse(reference, BareAs::EnvName).is_configured())
 }
 
 /// Model used when `voice setup` gets no `--model`; `None` means prompt.
@@ -775,8 +774,7 @@ mod tests {
             || Ok(state.root().to_path_buf()),
         )
         .unwrap();
-        let saved: Config =
-            toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
         assert_eq!(saved.voice.model, "  ");
     }
 
@@ -803,8 +801,7 @@ mod tests {
             || Ok(state.root().to_path_buf()),
         )
         .unwrap();
-        let saved: Config =
-            toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
         assert_eq!(saved.voice.model, "");
         assert_eq!(saved.voice.model_path.as_deref(), model_file.to_str());
     }
@@ -1141,7 +1138,10 @@ mod tests {
         assert!(remove_model(&dir, "../ggml-tiny").is_err());
         assert!(remove_model(&dir, "unknown").is_err());
         assert!(installed.exists());
-        assert!(stale.exists(), "an unknown model name must not sweep the store");
+        assert!(
+            stale.exists(),
+            "an unknown model name must not sweep the store"
+        );
     }
 
     #[test]
@@ -1190,7 +1190,12 @@ mod tests {
             model: "server-model".into(),
             ..VoiceConfig::default()
         };
-        for credential in ["env:STT_TOKEN", "file:/tmp/token", "keyring:voice", "STT_TOKEN"] {
+        for credential in [
+            "env:STT_TOKEN",
+            "file:/tmp/token",
+            "keyring:voice",
+            "STT_TOKEN",
+        ] {
             cfg.credential = Some(credential.into());
             assert_eq!(
                 readiness(&cfg, &facts(true, true, false)),

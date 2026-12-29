@@ -302,7 +302,10 @@ fn format_row(r: &WorktreeView, tty: bool, accent: &str) -> String {
     };
     format!(
         "{} {} {} {} {} {}  {}",
-        c(theme::TEXT, &format!("{:<16.16}", display_cell(&r.workspace))),
+        c(
+            theme::TEXT,
+            &format!("{:<16.16}", display_cell(&r.workspace))
+        ),
         c(
             if r.folder_gone { theme::GHOST } else { accent },
             &format!("{:<26.26}", branch_label),

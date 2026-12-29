@@ -132,7 +132,9 @@ fn resume_into(
         &mut command,
         &Limits {
             stdout: Stream::Consume,
-            stderr: Stream::Tail { cap: STDERR_CAPTURE_LIMIT },
+            stderr: Stream::Tail {
+                cap: STDERR_CAPTURE_LIMIT,
+            },
             quiesce_after_leader: Some(Duration::ZERO),
             term_grace: Duration::from_millis(500),
             reader_grace: Duration::from_millis(250),
@@ -184,7 +186,8 @@ fn resume_into(
     if crate::plugin::platform::exit_was_sigint(&status) {
         return Ok(ResumeOutcome::Interrupted);
     }
-    let approval_diagnostic = format!("Cloud thread {thread_uuid} is waiting for approval or user input.");
+    let approval_diagnostic =
+        format!("Cloud thread {thread_uuid} is waiting for approval or user input.");
     if !status.success() && diagnostic.contains(&approval_diagnostic) {
         return Ok(ResumeOutcome::NeedsApprovalOrUserInput);
     }

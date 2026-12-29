@@ -23,13 +23,14 @@ TOP
 }
 
 darwin_top_rejects_missing_second_target_sample() {
-  if perf_darwin_top_cores 123 <<'TOP'; then
+  if perf_darwin_top_cores 123 <<'TOP'
 PID %CPU
 123 0.0
 
 PID %CPU
 456 0.0
 TOP
+  then
     echo 'idle-cpu-selftest: accepted a sample without the target PID' >&2
     return 1
   fi
@@ -44,18 +45,19 @@ PID %CPU
 PID %CPU
 123- 2.1
 TOP
-)"
+  )"
   [ "$cores" = 0.0210 ]
 }
 
 darwin_top_rejects_target_missing_from_first_sample() {
-  if perf_darwin_top_cores 123 <<'TOP'; then
+  if perf_darwin_top_cores 123 <<'TOP'
 PID %CPU
 456 0.0
 
 PID %CPU
 123* 0.0
 TOP
+  then
     echo 'idle-cpu-selftest: accepted target without a first-sample reading' >&2
     return 1
   fi
@@ -132,7 +134,10 @@ darwin_delayed_reader_rejects_post_deadline_sample() {
   tmp="$(mktemp -d)"
   start="$(perf_monotonic_seconds)"
   deadline="$(awk -v start="$start" 'BEGIN { printf "%.9f", start+0.15 }')"
-  perf_darwin_process_resources() { sleep 0.2; printf '3 10'; }
+  perf_darwin_process_resources() {
+    sleep 0.2
+    printf '3 10'
+  }
   perf_darwin_resource_sample_until 1234 "$deadline" "$tmp/samples" &
   sampler=$!
   wait "$sampler" || status=$?
@@ -155,7 +160,11 @@ rss_window_does_not_take_delayed_samples_past_deadline() {
   tmp="$(mktemp -d)"
   start="$(perf_monotonic_seconds)"
   deadline="$(awk -v start="$start" 'BEGIN { printf "%.9f", start+0.25 }')"
-  proc_rss_kb() { printf 'sample\n' >>"$tmp/calls"; sleep 0.3; printf '321'; }
+  proc_rss_kb() {
+    printf 'sample\n' >>"$tmp/calls"
+    sleep 0.3
+    printf '321'
+  }
   perf_rss_sample_until 123 "$deadline" "$tmp/peak" &
   sampler=$!
   wait "$sampler" || status=$?

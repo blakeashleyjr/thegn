@@ -1245,6 +1245,7 @@ pub(crate) fn session_identity_env(
         .filter(|(k, _)| {
             k != "THEGN_SESSION_ID"
                 && k != "THEGN_CONTROL_SOCKET"
+                && k != thegn_core::env_contract::CONTRACT_ENV
                 && k != super::stage_launch::STAGE_LAUNCH_ENV
                 && k != super::stage_launch::STAGE_RUN_GEN_ENV
                 && k != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
@@ -1252,6 +1253,10 @@ pub(crate) fn session_identity_env(
         .cloned()
         .collect();
     out.push(("THEGN_SESSION_ID".into(), id.to_string()));
+    out.push((
+        thegn_core::env_contract::CONTRACT_ENV.into(),
+        thegn_core::env_contract::CONTRACT_VERSION.into(),
+    ));
     // An unbound endpoint is not exported: a session must never be handed a
     // path nothing listens on (a `thegn` there would conclude the daemon is
     // gone and start a second one).
@@ -2007,10 +2012,7 @@ impl DaemonService {
                 // an evicted tombstone does not lose the code, then
                 // level-check (THE-3646).
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(out) = exit_result
-                        .as_deref()
-                        .and_then(Self::retained_exit)
-                    {
+                    if let Some(out) = exit_result.as_deref().and_then(Self::retained_exit) {
                         return out;
                     }
                     if let Some(out) = self.exit_level_check(session).await {
@@ -6169,7 +6171,12 @@ impl ControlApi for DaemonService {
         approver: String,
         allowed_worktrees: Vec<String>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::approvals::answer(self, req, approver, allowed_worktrees))
+        Box::pin(super::lead_caps::approvals::answer(
+            self,
+            req,
+            approver,
+            allowed_worktrees,
+        ))
     }
 
     fn merge_drain(
@@ -7983,21 +7990,24 @@ mod integration_tests {
                     "-c".into(),
                     format!("printf '{FORK_WRITER_MARKER}\\n'; while :; do sleep 1; done"),
                 ],
+                // Without a size the pane is one column and wraps the marker.
+                rows: 24,
+                cols: 80,
                 ..Default::default()
             })
             .await
             .expect("open fork history source");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            if let EventFrame::PaneSnapshot { bytes, .. } =
-                service.snapshot(&source.id).await.expect("source snapshot")
-                && String::from_utf8_lossy(&bytes).contains(FORK_WRITER_MARKER)
+            let frame = service.snapshot(&source.id).await.expect("source snapshot");
+            if let EventFrame::PaneSnapshot { bytes, .. } = &frame
+                && String::from_utf8_lossy(bytes).contains(FORK_WRITER_MARKER)
             {
                 return source;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "source history arrived"
+                "source history arrived; last frame: {frame:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -8035,7 +8045,7 @@ mod integration_tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn daemon_agent_open_reads_the_service_database() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let worktree = tempfile::tempdir().expect("isolated worktree");
         let mut config = thegn_core::config::Config::default();
         config.sandbox.enabled = false;
@@ -8332,7 +8342,7 @@ mod integration_tests {
 
     #[tokio::test]
     async fn tombstone_search_returns_a_locator_that_replays_at_the_match() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (svc, _) = service(0);
         let session = svc
             .open(OpenSpec {
@@ -9108,11 +9118,7 @@ mod integration_tests {
             .expect("runtime");
         let worker_stayed_free = runtime.block_on(async {
             let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
-            let lease = tokio::spawn(super::super::lease_loop(
-                Arc::clone(&svc),
-                idle_rx,
-                true,
-            ));
+            let lease = tokio::spawn(super::super::lease_loop(Arc::clone(&svc), idle_rx, true));
             let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
             let progress = tokio::spawn(async move {
                 tokio::task::yield_now().await;
@@ -9143,7 +9149,7 @@ mod integration_tests {
     async fn daemon_teardown_runs_when_post_bind_startup_fails() {
         use thegn_core::store::ControlStore as _;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (svc, _rx) = service(0);
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("control.sock");
@@ -9195,7 +9201,7 @@ mod integration_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_teardown_preserves_replacement_socket() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (svc, _rx) = service(0);
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("control.sock");
@@ -9216,6 +9222,78 @@ mod integration_tests {
         assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
         drop(replacement);
         drop(original);
+    }
+
+    /// THE-4620: a caller that disconnects mid-drain must not leave a daemon
+    /// that still serves its socket but refuses every open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn requested_shutdown_finishes_after_the_caller_disconnects() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("control.sock");
+        let listener = thegn_svc::ipc::IpcListener::Unix(
+            tokio::net::UnixListener::bind(&sock).expect("bound socket"),
+        );
+        let bound = super::super::BoundSocketFile::capture(&sock);
+
+        // A session that is slow to die: it exits only once released.
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+        let (kill_seen_tx, kill_seen_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let sessions = Arc::clone(&svc.sessions);
+        svc.actor_tasks.lock().await.push(tokio::spawn(async move {
+            assert!(matches!(msg_rx.recv().await, Some(SessionMsg::Kill)));
+            kill_seen_tx.send(()).expect("test observes the kill");
+            release_rx.await.expect("test releases the session");
+            sessions.lock().await.remove("s1");
+        }));
+
+        let app = thegn_svc::control::http::router(dispatch_put_http_state(svc.clone()));
+        let stop = svc.shutdown.clone();
+        let body = async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+            )
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+            .map_err(anyhow::Error::from)
+        };
+        let daemon = super::super::with_daemon_teardown(body, &svc, bound);
+        let caller = async {
+            let mut stream = tokio::net::UnixStream::connect(&sock)
+                .await
+                .expect("connect to the daemon");
+            stream
+                .write_all(b"POST /v1/daemon/shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("send the shutdown request");
+            kill_seen_rx.await.expect("the drain reached the session");
+            drop(stream);
+            // Let the server notice the disconnect while the drain is pending.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            release_tx.send(()).expect("the session is still draining");
+        };
+
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(daemon, caller)
+        })
+        .await
+        .expect("the daemon exits although the caller left");
+
+        result.expect("the daemon exits cleanly");
+        assert!(svc.shutdown.is_cancelled());
+        assert!(svc.sessions.lock().await.is_empty());
+        assert!(!sock.exists(), "socket file removed");
     }
 
     #[tokio::test(start_paused = true)]
@@ -10019,7 +10097,7 @@ mod integration_tests {
     /// reads as an empty queue, while the same repo once registered lists them.
     #[tokio::test]
     async fn merge_list_reads_only_registered_repos() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(false);
         let root_s = root.to_string_lossy().to_string();
         let nested = root.join("unregistered-queue-row");
@@ -10246,7 +10324,7 @@ mod integration_tests {
         use thegn_core::store::WorktreeAuxStore;
         use thegn_svc::control::ControlErrorCode;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(true);
         let svc = service_with_registered(&root, &root).await;
         let root_s = root.to_string_lossy().to_string();
@@ -10272,7 +10350,7 @@ mod integration_tests {
         use thegn_core::store::WorktreeAuxStore;
         use thegn_svc::control::ControlErrorCode;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(true);
         let svc = service_with_registered(&root, &root).await;
         let root_s = root.to_string_lossy().to_string();
@@ -10296,7 +10374,7 @@ mod integration_tests {
     async fn merge_control_door_clear_removes_an_unclaimed_row() {
         use thegn_core::store::WorktreeAuxStore;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(false);
         let svc = service_with_registered(&root, &root).await;
 
@@ -10309,7 +10387,7 @@ mod integration_tests {
     async fn merge_clear_refuses_remote_id_that_collides_with_local_checkout() {
         use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(false);
         let root_s = root.to_string_lossy().to_string();
         let (svc, _rx) = service(0);
@@ -10346,7 +10424,7 @@ mod integration_tests {
     async fn merge_control_door_clear_refuses_an_unregistered_worktree() {
         use thegn_core::store::WorktreeAuxStore;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (_dir, root) = claimed_queue_repo(false);
         // The queue row exists, but this service's registry does not know it.
         let (svc, _rx) = service(0);
@@ -10842,7 +10920,7 @@ mod integration_tests {
     async fn worktree_create_persists_the_selected_execution_env() {
         use thegn_core::store::WorkspaceStore;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let repo = tempfile::tempdir().unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
@@ -10895,7 +10973,7 @@ mod integration_tests {
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
     async fn worktree_create_rolls_back_when_registration_fails() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let output = thegn_core::util::git_cmd(repo.path())
@@ -12138,7 +12216,7 @@ esac
     async fn daemon_pty_owns_secret_through_child_exit_and_pre_exec_failure() {
         use std::os::unix::fs::PermissionsExt;
 
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let secret_dir = state.state_home().join("thegn/run/sandbox-env");
         std::fs::create_dir_all(&secret_dir).expect("create secret directory");
         std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
@@ -12289,8 +12367,8 @@ esac
         }
     }
 
-    fn isolated_state() -> crate::testenv::IsolatedState {
-        crate::testenv::IsolatedState::new()
+    fn isolated_state() -> crate::daemon::support::IsolatedState {
+        crate::daemon::support::IsolatedState::new()
     }
 
     fn staged_dispatch(db: &Db, stage: Option<&str>) -> i64 {
@@ -12577,7 +12655,9 @@ esac
             .expect("read the epoch before the periodic reaper");
         assert_eq!(epoch.as_deref(), Some(svc.daemon_id.as_str()));
 
-        svc.kill(&opened.id).await.expect("stop worker before restart");
+        svc.kill(&opened.id)
+            .await
+            .expect("stop worker before restart");
         let old_epoch = svc.daemon_id.clone();
         let result = svc
             .with_db(move |db| {
@@ -13205,7 +13285,7 @@ esac
         std::fs::create_dir(&template).unwrap();
         // Set and retain isolation before constructing any runtime or Git
         // worker. The implicit canonical-history Db::open is private too.
-        let _env = crate::testenv::IsolatedState::with_env(&[
+        let _env = crate::daemon::support::IsolatedState::with_env(&[
             ("THEGN_PROFILE", ""),
             ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
             ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -13259,6 +13339,7 @@ esac
                 "feat/transport"
             );
             let expected_query = thegn_core::util::sh_join(&[
+                "env".into(),
                 "git".into(),
                 "-C".into(),
                 remote_repo.to_str().unwrap().into(),
@@ -14145,10 +14226,14 @@ esac
             .await
             .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
         let actor_svc = Arc::clone(&svc);
+        // Stay alive until the wait is parked: dying on receipt can resolve it
+        // before `park_wait` ever observes its subscription.
+        let (die_tx, die_rx) = oneshot::channel::<()>();
         let actor = tokio::spawn(async move {
             let Some(SessionMsg::WatchOutput { reply, .. }) = msg_rx.recv().await else {
                 panic!("the wait must register a matcher");
             };
+            die_rx.await.expect("the test releases the actor");
             die_under_a_flood(&actor_svc, &mut msg_rx, "s1", Some(9), capacity * 4).await;
             drop(reply);
         });
@@ -14162,6 +14247,7 @@ esac
         )
         .await;
         assert!(!waiter.is_finished(), "the session is still live");
+        die_tx.send(()).expect("the actor waits for its release");
         actor.await.expect("actor drains the matcher");
 
         let out = waiter.await.expect("join").expect("wait resolves");
@@ -17007,7 +17093,7 @@ esac
     /// `open` refuses an oversized geometry before registering anything.
     #[tokio::test]
     async fn oversized_open_is_refused_before_registration() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (svc, _rx) = service(0);
         let result = svc
             .open(OpenSpec {
@@ -17428,7 +17514,7 @@ esac
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn sessions_opened_by_a_session_carry_and_follow_their_parent() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (svc, _events) = service(0);
         let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
         let spec = |parent: Option<&str>| OpenSpec {
@@ -17479,7 +17565,7 @@ esac
         use std::os::unix::fs::PermissionsExt;
         use thegn_core::store::IntentStore;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (svc, _events) = service(0);
         let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
         let script = "i=0; while [ $i -lt 2005 ]; do printf 'source-line-%s\\n' $i; i=$((i+1)); done; if [ -n \"$THEGN_FORKED_FROM\" ]; then printf 'forked=%s\\n' \"$THEGN_FORKED_FROM\"; printf 'scrollback-name=%s\\n' \"${THEGN_FORK_SCROLLBACK##*/}\"; printf 'scrollback-len=%s\\n' \"${#THEGN_FORK_SCROLLBACK}\"; printf 'fork-env-end\\n'; fi; while :; do sleep 1; done";
@@ -17666,7 +17752,7 @@ esac
             }
         }
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (service, _events) = service(0);
         let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
         let source = service
@@ -17722,7 +17808,7 @@ esac
     #[tokio::test(flavor = "current_thread")]
     async fn fork_request_schedules_handoff_off_current_thread_runtime() {
         let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (service, _events) = service(0);
         let service = Arc::new(service);
         let source = open_fork_history_source(&service).await;
@@ -17787,7 +17873,7 @@ esac
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_fork_cleans_handoff_after_writer_finishes() {
         let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let (service, _events) = service(0);
         let service = Arc::new(service);
         let source = open_fork_history_source(&service).await;
@@ -17842,7 +17928,7 @@ esac
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn agent_open_retains_the_provider_used_by_fresh_resolution() {
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let worktree = tempfile::tempdir().expect("isolated worktree");
         let config_dir = state.config_home().join("thegn");
         std::fs::create_dir_all(&config_dir).expect("config directory");
@@ -17946,7 +18032,7 @@ esac
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn sessions_open_preserves_identity_from_fresh_named_agent_config() {
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let worktree = tempfile::tempdir().expect("isolated worktree");
         let config_dir = state.config_home().join("thegn");
         std::fs::create_dir_all(&config_dir).expect("config directory");
@@ -18012,7 +18098,7 @@ esac
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .expect("private worktree");
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let config_dir = state.config_home().join("thegn");
         std::fs::create_dir_all(&config_dir).expect("config directory");
         std::fs::write(

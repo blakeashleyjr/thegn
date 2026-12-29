@@ -1,0 +1,13 @@
+{
+  "change": "the-2817",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2817",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "THE-2817 lane change.",
+  "delivered_at": "2026-11-30"
+}

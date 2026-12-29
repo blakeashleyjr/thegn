@@ -515,9 +515,7 @@ mod tests {
 
     fn read_request_head(stream: &mut TcpStream) -> Vec<u8> {
         stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(TEST_SERVER_TIMEOUT))
-            .unwrap();
+        stream.set_read_timeout(Some(TEST_SERVER_TIMEOUT)).unwrap();
         let mut request = Vec::new();
         let mut buffer = [0_u8; 1024];
         while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -534,9 +532,7 @@ mod tests {
 
     fn write_response(stream: &mut TcpStream, response: &str) {
         stream.set_nonblocking(false).unwrap();
-        stream
-            .set_write_timeout(Some(TEST_SERVER_TIMEOUT))
-            .unwrap();
+        stream.set_write_timeout(Some(TEST_SERVER_TIMEOUT)).unwrap();
         stream
             .write_all(response.as_bytes())
             .expect("test server could not write response");

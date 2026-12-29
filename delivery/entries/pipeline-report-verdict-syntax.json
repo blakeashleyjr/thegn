@@ -1,0 +1,13 @@
+{
+  "change": "pipeline-report-verdict-syntax",
+  "lifecycle": "delivered-awaiting-archive",
+  "delivered_at": "2026-12-14",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3509",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Specify first-line dispatch report verdict tokens and require colon or dash separators after an optional verdict label."
+}

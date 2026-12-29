@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2459",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-scm-workflow-customization"
+  ]
+}

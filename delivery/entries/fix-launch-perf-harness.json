@@ -1,0 +1,13 @@
+{
+  "change": "fix-launch-perf-harness",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2811",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Launch perf harness: flood gate diagnostics, enough switch samples, no leaked daemons, summary always written.",
+  "delivered_at": "2026-11-30"
+}

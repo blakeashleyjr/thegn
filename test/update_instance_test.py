@@ -78,9 +78,11 @@ class FakeCtx(upd.Ctx):
         # name -> `thegn instance env <name> --json` "set" map; an absent name makes the resolver fail.
         self.instance_env = {
             "stable": {"HOME": str(home), "THEGN_BIN": str(self.stable_bin), "PATH": f"{self.stable_bin.parent}:/usr/bin",
-                       "THEGN_CONFIG_DIR": str(home / ".config/thegn"), "XDG_STATE_HOME": str(home / ".local/state")},
+                       "THEGN_CONFIG_DIR": str(home / ".config/thegn"), "XDG_STATE_HOME": str(home / ".local/state"),
+                       "THEGN_STATE_DIR": str(home / ".local/state")},
             "dev": {"HOME": str(home), "THEGN_BIN": str(self.dev_bin), "PATH": f"{self.dev_bin.parent}:/usr/bin",
                     "XDG_STATE_HOME": str(home / ".thegn-devel/state"), "THEGN_DIR": str(home / ".thegn-devel/home"),
+                    "THEGN_STATE_DIR": str(home / ".thegn-devel/state"),
                     "THEGN_CONFIG_DIR": str(home / ".config/thegn-dev"), "THEGN_NO_MIGRATE": "1", "THEGN_CHANNEL": "dev"},
         }
         self.broken_resolvers = set()   # binary paths (str) whose `instance env` fails
@@ -941,6 +943,7 @@ class RestartTests(Base):
         for env in (stop_env, launch_env):
             self.assertEqual(env["HOME"], str(self.home))
             self.assertEqual(env["XDG_STATE_HOME"], str(self.home / ".local/state"))
+            self.assertEqual(env["THEGN_STATE_DIR"], str(self.home / ".local/state"))
             self.assertEqual(env["THEGN_CONFIG_DIR"], str(self.home / ".config/thegn"))
             self.assertEqual(env["THEGN_INSTANCE"], "stable")
             for key in ("THEGN_CHANNEL", "THEGN_DIR", "THEGN_PROFILE", "THEGN_DEVEL_BIN", "THEGN_NO_MIGRATE",

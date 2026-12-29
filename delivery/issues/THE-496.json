@@ -1,0 +1,7 @@
+{
+  "issue": "THE-496",
+  "project": "Cross-Platform Support & Verification",
+  "changes": [
+    "bound-smtc-operations"
+  ]
+}

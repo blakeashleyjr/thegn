@@ -1,0 +1,13 @@
+{
+  "change": "secure-macos-app-generation",
+  "archive_path": "openspec/changes/archive/2026-11-28-secure-macos-app-generation/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-416",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "THE-416 owns secure macOS app generation. The native focused fixture passed at 13f00217a with identical generator and fixture files."
+}

@@ -1,0 +1,12 @@
+{
+  "change": "harden-linux-confinement",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2089",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "THE-2089 lane change."
+}
