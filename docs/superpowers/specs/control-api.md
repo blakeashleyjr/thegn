@@ -1051,6 +1051,16 @@ that would still exceed the 1 MiB payload cap with `{"state":"truncated"}`
 rather than emit an oversize frame. Content larger than a frame is paged through a
 fetch capability, never inlined.
 
+The `sidebar` body stays small by sending each workspace's name and kind once,
+in `workspaces`, with every row naming its entry by index in `workspace`.
+`id`, `path`, `tab_name`, `repo_root` and `workspace_slug` are always sent, so a
+client that predates the table still builds the full tree.
+Every other row field is left out while it holds its default (empty, null,
+`false` or a zero count).
+Rows arrive in manual order within each repository.
+They no longer carry `position` or `created_at`: a reader that used them takes
+the order from the array and the creation time from the `worktrees` topic.
+
 ### Seat versus workspace: which masthead and statusbar data is a topic
 
 The deciding rule is the inventory's (`api-bypass-inventory.md` section 6): if

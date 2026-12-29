@@ -721,14 +721,42 @@ pub struct SidebarPrView {
     pub state: String,
 }
 
+/// One workspace that sidebar rows index into, sent once instead of repeating
+/// its labels on every row. A truncated body can keep entries whose rows were
+/// all cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SidebarWorkspaceView {
+    pub repo_root: String,
+    pub name: String,
+    pub kind: String,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 /// One row in the typed sidebar body, already in manual order.
+///
+/// Fields at their default are left off the wire so a large fleet fits one
+/// frame. `tab_name`, `repo_root` and `workspace_slug` stay on every row:
+/// clients that predate [`SidebarView::workspaces`] build the tree from them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SidebarWorktreeView {
     pub id: String,
     pub path: String,
+    /// Index into [`SidebarView::workspaces`]; absent from older daemons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<u32>,
     pub workspace_slug: String,
+    /// Sent only by older daemons; read it through
+    /// [`SidebarView::workspace_of`].
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub workspace_name: String,
+    /// Sent only by older daemons; read it through
+    /// [`SidebarView::workspace_of`].
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub workspace_kind: String,
     /// Persistent tab identity used to activate the worktree in an existing
     /// session, which can differ from `{workspace_slug}/{branch}` for legacy
@@ -737,28 +765,37 @@ pub struct SidebarWorktreeView {
     /// Owning workspace root and branch identity, used to place the row in
     /// the client-side tree and construct its existing activation target.
     pub repo_root: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub branch: String,
-    /// Persistent sibling order from the worktree registry.
-    pub position: i64,
-    pub created_at: i64,
     /// Remote-location descriptor; empty for a local worktree.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub location: String,
     /// Existing workspace environment selection and observed sandbox badge.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_profile: Option<String>,
     /// A provider environment pin that resolved to local content.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub env_degraded: bool,
     /// A local checkout outside thegn's managed roots and not filed by the user.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
+    #[serde(skip_serializing_if = "is_zero")]
     pub dirty: u32,
+    #[serde(skip_serializing_if = "is_zero")]
     pub ahead: u32,
+    #[serde(skip_serializing_if = "is_zero")]
     pub behind: u32,
     /// Dirty/ahead/behind are not read yet (cold cache); the zeros above mean
     /// "unknown", not "clean". A later frame clears it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<SidebarPrView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ci: Option<String>,
     /// Activity tier, omitted until the daemon has an authoritative value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -766,6 +803,7 @@ pub struct SidebarWorktreeView {
     /// Pins are per-client preferences and are not sent by the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
 }
 
@@ -783,11 +821,27 @@ pub struct SidebarFolderView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SidebarView {
+    /// Workspaces the rows index into. Empty from older daemons.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<SidebarWorkspaceView>,
     pub worktrees: Vec<SidebarWorktreeView>,
     pub folders: Vec<SidebarFolderView>,
     pub templates: Vec<String>,
     /// Rows were dropped to fit one wire frame.
     pub truncated: bool,
+}
+
+impl SidebarView {
+    /// The (display name, kind) of the workspace that owns `row`, from the
+    /// table or, for a body from an older daemon, from the row itself.
+    pub fn workspace_of<'a>(&'a self, row: &'a SidebarWorktreeView) -> (&'a str, &'a str) {
+        row.workspace
+            .and_then(|index| self.workspaces.get(index as usize))
+            .map_or(
+                (row.workspace_name.as_str(), row.workspace_kind.as_str()),
+                |workspace| (workspace.name.as_str(), workspace.kind.as_str()),
+            )
+    }
 }
 
 /// One forecast day of a [`WeatherReading`]. `hi`/`lo` are already in the
@@ -2508,23 +2562,23 @@ mod tests {
         // must update the wire contract fixture instead of silently relying
         // on `Default` or a partial sample.
         let sidebar_json = r#"{
+            "workspaces":[{"repo_root":"/repos/app","name":"Application","kind":"repo"}],
             "worktrees":[{
                 "id":"wt-1",
                 "path":"/repos/app/worktrees/fix",
+                "workspace":0,
                 "workspace_slug":"app",
                 "workspace_name":"Application",
                 "workspace_kind":"repo",
                 "tab_name":"app/fix/sidebar",
                 "repo_root":"/repos/app",
                 "branch":"fix/sidebar",
-                "position":7,
-                "created_at":1700000000,
                 "location":"ssh://builder/app",
                 "env_name":"dev",
                 "sandbox_backend":"container",
                 "sandbox_profile":"strict",
-                "env_degraded":false,
-                "external":false,
+                "env_degraded":true,
+                "external":true,
                 "dirty":2,
                 "ahead":3,
                 "behind":4,
@@ -2558,23 +2612,27 @@ mod tests {
         assert_eq!(
             sidebar,
             SidebarView {
+                workspaces: vec![SidebarWorkspaceView {
+                    repo_root: "/repos/app".into(),
+                    name: "Application".into(),
+                    kind: "repo".into(),
+                }],
                 worktrees: vec![SidebarWorktreeView {
                     id: "wt-1".into(),
                     path: "/repos/app/worktrees/fix".into(),
+                    workspace: Some(0),
                     workspace_slug: "app".into(),
                     workspace_name: "Application".into(),
                     workspace_kind: "repo".into(),
                     tab_name: "app/fix/sidebar".into(),
                     repo_root: "/repos/app".into(),
                     branch: "fix/sidebar".into(),
-                    position: 7,
-                    created_at: 1700000000,
                     location: "ssh://builder/app".into(),
                     env_name: Some("dev".into()),
                     sandbox_backend: Some("container".into()),
                     sandbox_profile: Some("strict".into()),
-                    env_degraded: false,
-                    external: false,
+                    env_degraded: true,
+                    external: true,
                     dirty: 2,
                     ahead: 3,
                     behind: 4,
@@ -2897,18 +2955,18 @@ mod tests {
         )
     }
 
+    /// Shaped like the daemon's rows: labels live in the workspace table, and
+    /// every launched worktree has an observed backend, plain `host` included.
     fn fleet_sidebar_row(i: usize) -> SidebarWorktreeView {
         SidebarWorktreeView {
             id: format!("wt_{i:016x}"),
             path: fleet_path(i),
+            workspace: Some((i % 10) as u32),
             workspace_slug: format!("repo-{:02}", i % 10),
-            workspace_name: format!("Repo {:02}", i % 10),
-            workspace_kind: "repo".into(),
             tab_name: format!("repo-{:02}/{}", i % 10, fleet_branch(i)),
             repo_root: fleet_repo_root(i),
             branch: fleet_branch(i),
-            position: i as i64,
-            created_at: 1_766_000_000 + i as i64,
+            sandbox_backend: Some("host".into()),
             dirty: 3,
             ahead: 2,
             behind: 1,
@@ -2958,9 +3016,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fails until PERF-05: a 2500-row sidebar body exceeds MAX_VIEW_BODY and is halved (THE-4533)"]
     fn sidebar_view_fits_an_owner_scale_fleet() {
         let view = SidebarView {
+            workspaces: (0..10)
+                .map(|i| SidebarWorkspaceView {
+                    repo_root: fleet_repo_root(i),
+                    name: format!("Repo {i:02}"),
+                    kind: "repo".into(),
+                })
+                .collect(),
             worktrees: (0..FLEET_ROWS).map(fleet_sidebar_row).collect(),
             ..SidebarView::default()
         };
@@ -3051,6 +3115,62 @@ mod tests {
         ));
         assert!(ViewData::parse(&TopicId::Sessions, b"not json").is_none());
         assert!(ViewData::parse(&TopicId::Sessions, b"[1]").is_none());
+    }
+
+    #[test]
+    fn sidebar_rows_leave_default_fields_off_the_wire() {
+        let row = SidebarWorktreeView {
+            id: "wt_1".into(),
+            path: "/r/w".into(),
+            workspace_slug: "r".into(),
+            tab_name: "r/w".into(),
+            repo_root: "/r".into(),
+            ..SidebarWorktreeView::default()
+        };
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "id": "wt_1",
+                "path": "/r/w",
+                "workspace_slug": "r",
+                "tab_name": "r/w",
+                "repo_root": "/r",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SidebarWorktreeView>(wire).unwrap(),
+            row
+        );
+    }
+
+    #[test]
+    fn sidebar_workspace_labels_read_from_the_table_or_an_older_row() {
+        let older: SidebarView = serde_json::from_str(
+            r#"{"worktrees":[{"id":"wt_1","path":"/r/w","workspace_slug":"app",
+                "workspace_name":"Application","workspace_kind":"repo","repo_root":"/r",
+                "position":3,"created_at":1700000000,
+                "location":"","env_name":null,"env_degraded":false,"dirty":0,"pr":null}],
+                "folders":[],"templates":[],"truncated":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            older.workspace_of(&older.worktrees[0]),
+            ("Application", "repo")
+        );
+
+        let current: SidebarView = serde_json::from_str(
+            r#"{"workspaces":[{"repo_root":"/a","name":"A","kind":"repo"},
+                {"repo_root":"/b","name":"B","kind":"dir"}],
+                "worktrees":[{"id":"wt_1","workspace":1},{"id":"wt_2","workspace":9}]}"#,
+        )
+        .unwrap();
+        assert_eq!(current.workspace_of(&current.worktrees[0]), ("B", "dir"));
+        assert_eq!(
+            current.workspace_of(&current.worktrees[1]),
+            ("", ""),
+            "an index past the table is not a panic"
+        );
     }
 
     #[test]
