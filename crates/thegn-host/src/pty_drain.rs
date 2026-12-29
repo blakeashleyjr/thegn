@@ -87,6 +87,9 @@ fn respawn_pin_after_exit(
 /// output-based detection would mis-classify them as normal exits.
 pub(crate) const CRASH_THRESHOLD: Duration = Duration::from_secs(2);
 
+/// Status line while a pane's saved session cannot be reached.
+const SESSION_UNREACHABLE: &str = "Saved session unreachable; reconnecting…";
+
 /// A fast pane failure whose provider-health report is already running off-loop.
 /// The stable leaf id fences the report to that respawn.
 #[derive(Debug)]
@@ -459,7 +462,7 @@ pub(crate) struct DrainSummary {
     /// its spawned `gh auth login` / agent-setup tab closing).
     pub exited: Vec<u32>,
     /// An active tab's pane died (its sole pane, or a split pane lost to an OOM
-    /// kill) and its dead leaf was left in the tree
+    /// kill or an unreachable session) and its dead leaf was left in the tree
     /// for the off-thread materialize pipeline. The loop's lazy-materialize
     /// block runs BEFORE the drain each turn, so the caller pulses the waker
     /// on this to kick the respawn on the next (immediate) turn instead of
@@ -1217,6 +1220,20 @@ fn apply_auto_exit_status(
     db.compare_and_set_dispatch_status_run(run, observed, status, None)
 }
 
+/// Whether a layout, active or parked, still records a session for pane `id`.
+fn has_session_record(
+    session: &crate::session::Session,
+    pool: &crate::workspace_pool::WorkspacePool,
+    id: u32,
+) -> bool {
+    session
+        .worktrees
+        .iter()
+        .chain(pool.resident_groups())
+        .flat_map(|group| &group.tabs)
+        .any(|tab| tab.pane_sessions.contains_key(&id) && tab.center.pane_ids().contains(&id))
+}
+
 /// A pane's PTY closed: drawer/pool/corner/pin routing, then the owning-tab
 /// respawn-or-remove logic with fast-crash detection and process-exit
 /// notification routing. Moved verbatim from the run.rs drain (`continue`s
@@ -1420,7 +1437,14 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         .iter_tabs()
         .find(|(_, _, t)| t.center.pane_ids().contains(&id))
         .map(|(gi, ti, t)| (gi, ti, t.center.pane_ids().len() == 1));
+    // The pane lost its transport while its layout still records the session:
+    // the process may be alive, so this is not an exit. The leaf and the record
+    // stay for a reattach, whatever kind of tab holds them.
+    let session_retained = !oom_restart
+        && exit_code.is_none()
+        && has_session_record(ctx.session, ctx.workspace_pool, id);
     if owner.is_none()
+        && !session_retained
         && let Some(exit) = ctx.workspace_pool.detach_exited_terminal_pane(
             id,
             &mut crate::handlers::tab_keys::NamedTabScopedState {
@@ -1489,7 +1513,11 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         // the crash/respawn/notification handling, which a terminal's empty
         // `path` skips anyway) so the `terminals` registry row + sidebar entry
         // are removed. The dead pane is already out of `panes.table` (top of fn).
-        if sole && ctx.session.worktrees[gi].kind == crate::session::GroupKind::Terminal {
+        // An unreachable session is not a dead shell: that terminal stays.
+        if sole
+            && !session_retained
+            && ctx.session.worktrees[gi].kind == crate::session::GroupKind::Terminal
+        {
             // Delete the `terminals` registry row ONLY on a genuine interactive
             // close (Ctrl-D on a live terminal). Keep it — so the terminal
             // survives to the next launch — when the exit is teardown or a
@@ -1546,7 +1574,9 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 });
             }
         }
-        {
+        // No exit was observed for a retained session, so there is nothing to
+        // notify, and its dispatch row must not be stamped as finished.
+        if !session_retained {
             let wt = ctx.session.worktrees[gi].path.clone();
             if !wt.is_empty() {
                 let program = exited_program.clone().unwrap_or_default();
@@ -1846,9 +1876,10 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 .is_some_and(|t| t.pane_cmds.contains_key(&id));
             if let Some(tab) = ctx.session.tab_mut(gi, ti) {
                 // `exit_code == None` is a transport-loss exit (the relay's
-                // reconnect ladder exhausted, pane.rs) — the daemon/provider
-                // session may still be alive. Keep its record so switch-back
-                // materialize can warm-reattach instead of orphaning it.
+                // reconnect ladder or initial attach exhausted, pane.rs) — the
+                // daemon/provider session may still be alive. Keep its record
+                // so switch-back materialize can warm-reattach instead of
+                // orphaning it.
                 let transport_loss = exit_code.is_none();
                 crate::handlers::crash::prep_leaf_for_respawn(
                     tab,
@@ -1858,7 +1889,8 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     // An agent's clean exit still keeps the remembered
                     // command: the respawned shell must arm the
                     // Enter-to-relaunch overlay the status line promises.
-                    daemon_agent_exit,
+                    // A retained session did not exit cleanly either.
+                    daemon_agent_exit || session_retained,
                     respawn_tail,
                 );
             }
@@ -1898,6 +1930,8 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         // the 3-crash give-up above.
                         ctx.model.status = if oom_restart && let Some(note) = oom_status.as_ref() {
                             note.to_string()
+                        } else if session_retained {
+                            SESSION_UNREACHABLE.into()
                         } else if daemon_agent_exit {
                             crate::handlers::crash::agent_exit_status(
                                 exited_program.as_deref().unwrap_or(""),
@@ -1924,8 +1958,39 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             }
         } else if let Some(tab) = ctx.session.tab_mut(gi, ti) {
             // Split-pane exits do not use the provider materialize respawn
-            // path for ordinary exits; OOM exits keep the leaf for materialize.
-            if oom_restart {
+            // path for ordinary exits; OOM exits and unreachable sessions keep
+            // the leaf for materialize.
+            if session_retained {
+                crate::handlers::crash::prep_leaf_for_respawn(
+                    tab,
+                    id,
+                    failed,
+                    true,
+                    true,
+                    respawn_tail,
+                );
+                ctx.pending_connect_failures.remove(&id);
+                match crate::handlers::crash::respawn_action(crashes, failed) {
+                    crate::handlers::crash::RespawnAction::GiveUp => {
+                        // An attach that is refused at once would retry in a
+                        // hot loop. Stop it for this tab only: `center_dormant`
+                        // would also cover the split's live panes.
+                        let key = (ctx.session.worktrees[gi].name.clone(), ti);
+                        ctx.materialize_failed.insert(key.clone());
+                        ctx.prewarm_failed.insert(key);
+                        if is_active_tab {
+                            ctx.model.status =
+                                crate::handlers::crash::keeps_crashing_status(&crash_tail);
+                        }
+                    }
+                    crate::handlers::crash::RespawnAction::LeaveForMaterialize { .. } => {
+                        left_for_materialize = is_active_tab;
+                        if is_active_tab {
+                            ctx.model.status = SESSION_UNREACHABLE.into();
+                        }
+                    }
+                }
+            } else if oom_restart {
                 // A pane in a split lost to an OOM kill: keep its leaf, exactly
                 // like a sole pane, so the materialize pipeline respawns it in
                 // place (same worktree, same layout slot). `mem_watch::
@@ -3662,3 +3727,7 @@ mod tests {
 #[cfg(test)]
 #[path = "pty_drain_flood_tests.rs"]
 mod flood_tests;
+
+#[cfg(test)]
+#[path = "pty_drain_reattach_tests.rs"]
+mod reattach_tests;

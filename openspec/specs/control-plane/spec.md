@@ -2494,6 +2494,16 @@ authorize replacement, and checking absence MUST NOT start another daemon.
 - **WHEN** attachment or roster access fails without authoritative absence
 - **THEN** no fresh shell is opened and recovery retains the exact session identity
 
+#### Scenario: The first attach after launch runs out of retries
+
+- **WHEN** a restored pane, in a sole, split or terminal tab, exhausts its attach budget without authoritative absence
+- **THEN** its layout slot, saved session record, remembered command and scrollback survive, no exit is recorded for it, and a later attach reaches the original session without a fresh open
+
+#### Scenario: A split pane's attach is refused immediately and repeatedly
+
+- **WHEN** a split pane's saved session is refused at once three times in a row
+- **THEN** automatic retries stop for that tab and the saved session record is kept
+
 ### Requirement: Session recovery is bounded and cancellation-aware
 
 After transport loss the relay SHALL retry the exact known session within a

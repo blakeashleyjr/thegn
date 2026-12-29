@@ -353,6 +353,10 @@ pub enum ExecFallback {
     ),
 }
 
+/// Opens the line a stream pane prints when its session could not be opened or
+/// reattached.
+pub(crate) const NATIVE_EXEC_FAILED_PREFIX: &str = "[native exec failed:";
+
 /// What a pane's reader thread emits (tagged with the pane id so one shared
 /// channel multiplexes every pane's output to the event loop).
 #[derive(Debug)]
@@ -362,7 +366,10 @@ pub enum PaneEvent {
     /// Pane `id`'s child exited (or the PTY closed); its reader thread is done.
     /// Carries the child's exit code when it could be reaped (`None` if the
     /// status was unavailable — e.g. a PTY read error), so the event loop can
-    /// distinguish a clean exit from a crash (item 524).
+    /// distinguish a clean exit from a crash (item 524). A stream pane whose
+    /// session could not be reached, on the first attach or after a drop, also
+    /// reports `None`: its process may still be alive, so the loop keeps the
+    /// saved session record.
     Exit(u32, Option<i32>),
     /// Pane `id`'s warm reattach found its persisted session gone (lease
     /// expired / daemon restarted — e.g. after a reboot) and degraded to a
@@ -1882,6 +1889,8 @@ async fn relay_exec_owned(
             }
         };
     let is_attach = initial_attach.is_some();
+    // The attach ran out of retries without proof that the session is gone.
+    let mut attach_exhausted = false;
     let bridge_started = request_id
         .filter(|_| crate::perf::enabled())
         .map(|_| Instant::now());
@@ -1962,6 +1971,7 @@ async fn relay_exec_owned(
             crate::pane_recovery::Recovery::Exhausted(error) => {
                 tracing::warn!(target: "thegn::sandbox", pane = id, session = %session, %error,
                     "session recovery exhausted without authoritative absence; refusing to open a duplicate shell");
+                attach_exhausted = true;
                 Err(error)
             }
         }
@@ -1983,7 +1993,12 @@ async fn relay_exec_owned(
         Err(e) => {
             // Mark the provider unhealthy so `exec=auto` panes fall back to the
             // CLI during the cooldown; surface the failure + a non-zero exit.
-            source.report_health(false);
+            // An exhausted attach reports neither: the CLI fallback would open
+            // a second shell beside a session that may be alive, and an exit
+            // code would make the loop forget that session's record.
+            if !attach_exhausted {
+                source.report_health(false);
+            }
             if !is_attach && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>().is_some() {
                 // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 let _ = tx
@@ -1996,11 +2011,12 @@ async fn relay_exec_owned(
             let _ = tx
                 .send(PaneEvent::Output(
                     id,
-                    format!("\r\n[native exec failed: {e}]\r\n").into_bytes(),
+                    format!("\r\n{NATIVE_EXEC_FAILED_PREFIX} {e}]\r\n").into_bytes(),
                 ))
                 .await;
             wake();
-            let _ = tx.send(PaneEvent::Exit(id, Some(1))).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            let code = (!attach_exhausted).then_some(1);
+            let _ = tx.send(PaneEvent::Exit(id, code)).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             wake();
             return;
         }
@@ -4004,10 +4020,7 @@ mod tests {
         assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(matches!(rx.blocking_recv(), Some(PaneEvent::Output(9, _))));
-        assert!(matches!(
-            rx.blocking_recv(),
-            Some(PaneEvent::Exit(9, Some(1)))
-        ));
+        assert!(matches!(rx.blocking_recv(), Some(PaneEvent::Exit(9, None))));
     }
 
     #[tokio::test]

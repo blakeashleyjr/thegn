@@ -1349,6 +1349,47 @@ impl Panes {
         id
     }
 
+    /// Insert a pane that attaches `session` through the real relay over
+    /// `source`, as the daemon route does.
+    #[cfg(test)]
+    pub(crate) fn insert_test_attach_pane(
+        &mut self,
+        source: std::sync::Arc<dyn crate::pane_source::ExecSource>,
+        session: String,
+    ) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let open = crate::pane::ExecOpen::Attach {
+            session,
+            cols: 80,
+            rows: 24,
+            fallback: crate::pane::ExecFallback::Prepared(thegn_svc::provider::ExecSpec {
+                argv: vec!["/bin/sh".into()],
+                tty: true,
+                cols: 80,
+                rows: 24,
+                env: Vec::new(),
+                cwd: None,
+            }),
+        };
+        let pane = PtyPane::spawn_stream(
+            id,
+            source,
+            "daemon".into(),
+            "local".into(),
+            open,
+            "sh".into(),
+            24,
+            80,
+            self.tx.clone(),
+            None,
+            &tokio::runtime::Handle::current(),
+            None,
+        );
+        self.table.insert(id, pane);
+        id
+    }
+
     pub(crate) fn with_waker(tx: tokio_mpsc::Sender<PaneEvent>, waker: TerminalWaker) -> Self {
         Self {
             table: std::collections::HashMap::new(),
