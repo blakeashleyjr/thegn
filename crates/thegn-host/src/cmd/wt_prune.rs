@@ -4,8 +4,9 @@
 //! facts (in the CLI process only) and applies the verdicts through the same
 //! worktree teardown used by `wt rm`.
 //!
-//! Limitations: the live-process check scans `/proc` (Linux only; elsewhere it
-//! sees nothing), and a worktree open in a running instance is not detected.
+//! Limitations: the live-process check scans `/proc` on Linux and
+//! `proc_listallpids` on macOS (elsewhere it sees nothing), and a worktree open
+//! in a running instance is not detected.
 //! Active dispatches, fleet lanes and merge-queue rows are checked. Facts are re-checked per worktree immediately before its
 //! removal, and a branch whose tip moved since planning is left alone.
 
@@ -3983,7 +3984,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let f = f.unwrap();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(f.live_cwd_pids.contains(&child.id()));
         }
         assert!(f.branch.is_none());
