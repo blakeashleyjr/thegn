@@ -1165,7 +1165,10 @@ mod tests {
         s.push('\r');
         let t = CsvTable::parse(&p("a.csv"), &s);
         assert_eq!(t.rows.len(), MAX_ROWS);
-        assert!(t.truncated, "the empty CR-delimited row past the cap truncates");
+        assert!(
+            t.truncated,
+            "the empty CR-delimited row past the cap truncates"
+        );
         // A row of data past the cap also truncates.
         let mut s = String::new();
         for i in 0..=MAX_ROWS {

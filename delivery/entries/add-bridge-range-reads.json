@@ -1,0 +1,12 @@
+{
+  "change": "add-bridge-range-reads",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2436",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "THE-2436 lane change."
+}

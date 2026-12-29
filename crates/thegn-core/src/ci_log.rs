@@ -166,7 +166,9 @@ pub fn bounded_tail(text: &str, max_lines: usize, max_bytes: usize) -> (String, 
         } else {
             end
         };
-        let start = text[..search_end].rfind('\n').map_or(0, |newline| newline + 1);
+        let start = text[..search_end]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
         let chunk = &text[start..end];
         if bytes + chunk.len() > max_bytes {
             break;

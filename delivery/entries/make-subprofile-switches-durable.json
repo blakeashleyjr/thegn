@@ -1,0 +1,12 @@
+{
+  "change": "make-subprofile-switches-durable",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-512",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Specify durable canonical ownership, recoverable transactional switching, generation fencing, and safe legacy claims for subprofile storage."
+}

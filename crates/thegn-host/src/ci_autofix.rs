@@ -10,9 +10,9 @@ use thegn_core::ci_log::CiLogEntry;
 use thegn_core::config::{CiAutofixMode, Config};
 use thegn_core::forge::{FetchedPr, Forge, PrRef};
 use thegn_core::pr_queue::{AgentAdmissionRefusal, Blocker, PrQueueFacts, PrqStatus};
-use thegn_core::store::{CacheStore, NotificationStore, WorktreeAuxStore};
 #[cfg(test)]
 use thegn_core::store::WorkspaceStore;
+use thegn_core::store::{CacheStore, NotificationStore, WorktreeAuxStore};
 
 /// Consider one newly cached failed-job log.  Missing or stale context is
 /// surfaced as a deduplicated notification; it is never treated as permission
@@ -98,9 +98,8 @@ fn authorize_with_forge(
     ) {
         Ok(loc) => loc,
         Err(error) => {
-            let status = format!(
-                "Could not read the worktree's location; agent dispatch refused: {error}"
-            );
+            let status =
+                format!("Could not read the worktree's location; agent dispatch refused: {error}");
             return match notify_candidate_location_held(db, candidate, &error) {
                 Ok(()) => Err(status),
                 Err(write_error) => Err(format!(
@@ -1442,7 +1441,14 @@ mod tests {
         let path = fixture.dir.path().to_str().unwrap();
         handoff
             .db
-            .put_worktree("fixture", path, path, "fixture", Some("broken metadata"), None)
+            .put_worktree(
+                "fixture",
+                path,
+                path,
+                "fixture",
+                Some("broken metadata"),
+                None,
+            )
             .unwrap();
         assert_eq!(
             handoff.db.location_for(path).unwrap().as_deref(),
@@ -1471,7 +1477,9 @@ mod tests {
                 .any(|notification| notification
                     .message
                     .contains("could not read the worktree's location")
-                    && notification.message.contains("unrecognised worktree location"))
+                    && notification
+                        .message
+                        .contains("unrecognised worktree location"))
         );
     }
 
@@ -1484,7 +1492,14 @@ mod tests {
         let path = fixture.dir.path().to_str().unwrap();
         handoff
             .db
-            .put_worktree("fixture", path, path, "fixture", Some("broken metadata"), None)
+            .put_worktree(
+                "fixture",
+                path,
+                path,
+                "fixture",
+                Some("broken metadata"),
+                None,
+            )
             .unwrap();
         let candidate = handoff.entry.candidate();
 

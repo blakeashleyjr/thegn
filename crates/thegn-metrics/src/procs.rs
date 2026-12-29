@@ -308,12 +308,8 @@ impl ProcSampler {
                 )
             })
             .collect::<Vec<_>>();
-        let summary = Self::portable_summary(
-            &readings,
-            self.self_pid,
-            self.daemon_pid,
-            &self.pane_pids,
-        );
+        let summary =
+            Self::portable_summary(&readings, self.self_pid, self.daemon_pid, &self.pane_pids);
 
         // Pass 2: keep the union of the two top-N sets, so the UI can re-sort
         // without waiting for a fresh sample under a new key.

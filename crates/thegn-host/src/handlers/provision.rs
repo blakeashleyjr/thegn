@@ -3709,7 +3709,10 @@ mod tests {
             .iter()
             .map(|item| item.choice.clone())
             .collect::<Vec<_>>();
-        assert!(choices.contains(&menu::MenuChoice::SandboxRetry), "{choices:?}");
+        assert!(
+            choices.contains(&menu::MenuChoice::SandboxRetry),
+            "{choices:?}"
+        );
         assert!(choices.contains(&menu::MenuChoice::Dismiss), "{choices:?}");
         assert!(
             !choices.contains(&menu::MenuChoice::SandboxRunOnHost),
@@ -3739,7 +3742,10 @@ mod tests {
             let body = overlay.body().unwrap_or_default();
             assert!(body.contains("fix the repo overlay"), "{body}");
             assert!(!body.contains("set its token"), "{body}");
-            assert!(!body.contains("install/start a container runtime"), "{body}");
+            assert!(
+                !body.contains("install/start a container runtime"),
+                "{body}"
+            );
             assert!(!body.contains("apt-get install mosh"), "{body}");
             assert_eq!(overlay.title, "⚠ provider unavailable", "{ask}");
             let has_host = overlay

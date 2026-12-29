@@ -27,18 +27,18 @@ cargo, so every version in it (iroh 1.6.0 included) matches the root;
 
 All calls are async methods on `spike_core::Client`:
 
-| Call                                                        | Route                                          |
-| ----------------------------------------------------------- | --------------------------------------------- |
-| `Client::new(invitation_text, secret_key, token)`           | binds the endpoint; no dial yet                |
+| Call                                                         | Route                                              |
+| ------------------------------------------------------------ | -------------------------------------------------- |
+| `Client::new(invitation_text, secret_key, token)`            | binds the endpoint; no dial yet                    |
 | `Client::new_relay_only(invitation_text, secret_key, token)` | binds with IP transports disabled for relay checks |
-| `pair(label) -> Paired { token, pairing_id, approved }`     | `POST /v1/pair {code, label}`                  |
-| `me() -> Value`                                             | `GET /v1/me`                                   |
-| `list_sessions() -> Vec<Value>`                             | `GET /v1/sessions`                             |
-| `snapshot_text(session) -> String`                          | `GET /v1/sessions/{s}/snapshot`, ANSI stripped |
-| `send_input(session, text, enter)`                          | `POST /v1/sessions/{s}/input {text, enter}`    |
-| `path() -> Path::{Direct{addr}, Relay{url}, None}`          | from `Connection::paths()`                     |
-| `network_change()`                                          | `Endpoint::network_change()`                   |
-| `close()`                                                   | closes the connection and the endpoint         |
+| `pair(label) -> Paired { token, pairing_id, approved }`      | `POST /v1/pair {code, label}`                      |
+| `me() -> Value`                                              | `GET /v1/me`                                       |
+| `list_sessions() -> Vec<Value>`                              | `GET /v1/sessions`                                 |
+| `snapshot_text(session) -> String`                           | `GET /v1/sessions/{s}/snapshot`, ANSI stripped     |
+| `send_input(session, text, enter)`                           | `POST /v1/sessions/{s}/input {text, enter}`        |
+| `path() -> Path::{Direct{addr}, Relay{url}, None}`           | from `Connection::paths()`                         |
+| `network_change()`                                           | `Endpoint::network_change()`                       |
+| `close()`                                                    | closes the connection and the endpoint             |
 
 The library writes nothing to disk. The iroh secret key
 (`secret_key_bytes()`) and the bearer token (`token()`) stay in memory and

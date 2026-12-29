@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3039",
+  "project": "Sandbox & Remote 01: Truth and fixes",
+  "changes": [
+    "configure-ssh-build-hosts"
+  ]
+}

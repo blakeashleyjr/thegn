@@ -3593,10 +3593,9 @@ pub(crate) fn panel_wheel_route(
     if ui.open.is_git_family() {
         let col = panel_column_at(model, ui, rect, x, y);
         let body = panel_body_rect(model, rect);
-        let has_detail_scroll = crate::panel::sections::scroll_extent(
-            ui.open, model, ui, body.cols, body.rows,
-        )
-        .is_some_and(|ext| !ext.owns_nav);
+        let has_detail_scroll =
+            crate::panel::sections::scroll_extent(ui.open, model, ui, body.cols, body.rows)
+                .is_some_and(|ext| !ext.owns_nav);
         return PanelWheelRoute::Git(ui.git.wheel_route(col, has_detail_scroll));
     }
     PanelWheelRoute::Legacy

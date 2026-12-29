@@ -15,6 +15,17 @@ use thegn_core::instance::{InstalledInstances, InstanceEnv};
 
 const INSTANCE_VARS: &[&str] = thegn_core::instance::INSTANCE_VARS;
 
+/// Set when the startup check found that this process belongs to no installed
+/// instance (`thegn_core::instance::roots_are_unmanaged`).
+static UNMANAGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Record that this process belongs to no installed instance, so its panes are
+/// not told that they do.
+pub(crate) fn mark_unmanaged() {
+    // Marking twice changes nothing.
+    UNMANAGED.get_or_init(|| ());
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Instance {
     Stable,
@@ -397,8 +408,48 @@ fn exports_with(
     out
 }
 
+/// The exports of a process that belongs to no installed instance: its own
+/// binary, roots and channel. Naming an instance would make the same binary
+/// check itself against an installation inside the pane and refuse to run.
+fn unmanaged_exports(
+    binary: &Path,
+    path: Option<&OsStr>,
+    [home, state, config, app_home]: [&Path; 4],
+    channel: thegn_core::channel::Channel,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = [
+        ("HOME", home),
+        ("THEGN_BIN", binary),
+        ("THEGN_CONFIG_DIR", config),
+        ("THEGN_DIR", app_home),
+        ("XDG_STATE_HOME", state),
+        ("THEGN_STATE_DIR", state),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned()))
+    .collect();
+    if let Some(path) = path {
+        out.push(("PATH".to_owned(), path.to_string_lossy().into_owned()));
+    }
+    out.push(("THEGN_CHANNEL".to_owned(), channel.as_str().to_owned()));
+    out
+}
+
 /// The exact environment a pane, agent or hook of the running instance gets.
 pub(crate) fn current_exports() -> Result<Vec<(String, String)>> {
+    if UNMANAGED.get().is_some() {
+        return Ok(unmanaged_exports(
+            &env::current_exe()?,
+            env::var_os("PATH").as_deref(),
+            [
+                &thegn_core::util::home(),
+                &thegn_core::util::xdg_state_home(),
+                &thegn_core::util::thegn_config_dir(),
+                &thegn_core::util::thegn_dir(),
+            ],
+            crate::channel_state::current(),
+        ));
+    }
     let instance = running_instance();
     let target = Target::resolve(instance)?;
     Ok(exports_with(instance, &target, &|key| env::var(key).ok()))
@@ -426,8 +477,9 @@ fn zsh_integration_dir() -> Option<PathBuf> {
         .join("zsh");
     std::fs::create_dir_all(&dir).ok()?;
     let file = dir.join(".zshenv");
-    let current = std::fs::read_to_string(&file).ok();
-    if current.as_deref() != Some(thegn_core::instance::ZSH_INTEGRATION_ZSHENV) {
+    // A missing or unreadable file is simply rewritten.
+    let current = std::fs::read(&file).unwrap_or_default();
+    if current != thegn_core::instance::ZSH_INTEGRATION_ZSHENV.as_bytes() {
         std::fs::write(&file, thegn_core::instance::ZSH_INTEGRATION_ZSHENV).ok()?;
     }
     Some(dir)
@@ -742,13 +794,7 @@ mod tests {
         assert_eq!(instance, Instance::Dev);
         assert_eq!(
             forwarded,
-            [
-                "--connect",
-                "https://daemon.example.invalid",
-                "api",
-                "call"
-            ]
-            .map(OsString::from)
+            ["--connect", "https://daemon.example.invalid", "api", "call"].map(OsString::from)
         );
     }
 
@@ -1077,7 +1123,10 @@ mod tests {
             (key == "XDG_STATE_HOME").then(|| own_state_text.clone())
         });
         assert_eq!(value(&exports, "THEGN_INSTANCE"), Some("dev"));
-        assert_eq!(value(&exports, "XDG_STATE_HOME"), Some(own_state_text.as_str()));
+        assert_eq!(
+            value(&exports, "XDG_STATE_HOME"),
+            Some(own_state_text.as_str())
+        );
         assert_eq!(value(&exports, "THEGN_CHANNEL"), Some("dev"));
         assert!(value(&exports, "HOME").is_some());
         assert!(Path::new(value(&exports, "THEGN_BIN").unwrap()).is_absolute());
@@ -1085,6 +1134,34 @@ mod tests {
         let stable = exports_with(Instance::Stable, &stable, &|_| None);
         assert_eq!(value(&stable, "THEGN_INSTANCE"), Some("stable"));
         assert_eq!(value(&stable, "THEGN_CHANNEL"), None);
+    }
+
+    #[test]
+    fn unmanaged_exports_carry_the_process_roots_and_name_no_instance() {
+        let root = fixture_home();
+        let [home, state, config, app] =
+            ["home", "state", "config", "app"].map(|name| root.join(name));
+        let binary = root.join("target/debug/thegn");
+        let exports = unmanaged_exports(
+            &binary,
+            Some(OsStr::new("/usr/bin")),
+            [&home, &state, &config, &app],
+            thegn_core::channel::Channel::Dev,
+        );
+        for (key, expected) in [
+            ("HOME", &home),
+            ("XDG_STATE_HOME", &state),
+            ("THEGN_STATE_DIR", &state),
+            ("THEGN_CONFIG_DIR", &config),
+            ("THEGN_DIR", &app),
+            ("THEGN_BIN", &binary),
+        ] {
+            assert_eq!(value(&exports, key), expected.to_str(), "{key}");
+        }
+        assert_eq!(value(&exports, "PATH"), Some("/usr/bin"));
+        assert_eq!(value(&exports, "THEGN_CHANNEL"), Some("dev"));
+        // A pane told that it is `dev` checks its roots against that install.
+        assert_eq!(value(&exports, "THEGN_INSTANCE"), None);
     }
 
     #[test]
@@ -1104,7 +1181,10 @@ mod tests {
             let target = Target::new(instance, &home, None).unwrap();
             let exports = exports_with(instance, &target, &|_| None);
             let inherited = thegn_core::util::filter_host_env(ambient.clone(), &[]);
-            let overlay = vec![pair("THEGN_SESSION_ID", "agent-1"), pair("THEGN_DIR", "/poison")];
+            let overlay = vec![
+                pair("THEGN_SESSION_ID", "agent-1"),
+                pair("THEGN_DIR", "/poison"),
+            ];
             let (argv, env) = compose_launch(
                 &["claude".to_owned(), "--print".to_owned()],
                 inherited,
@@ -1126,7 +1206,10 @@ mod tests {
                 assert_eq!(value(&env, gone), None, "{name}: {gone}");
             }
             let state = exports_with(instance, &target, &|_| None);
-            assert_eq!(value(&env, "XDG_STATE_HOME"), value(&state, "XDG_STATE_HOME"));
+            assert_eq!(
+                value(&env, "XDG_STATE_HOME"),
+                value(&state, "XDG_STATE_HOME")
+            );
             assert_eq!(value(&env, "THEGN_DIR"), value(&state, "THEGN_DIR"));
         }
     }
@@ -1189,7 +1272,7 @@ mod tests {
         // What a home-manager style rc does, followed by the first prompt's
         // hook (twice: it must be idempotent), under `set -u`.
         let script = format!(
-            "set -u; XDG_STATE_HOME='{stable}/.local/state'; PATH=/stable/bin:\"$PATH\"; \
+            "set -u; XDG_STATE_HOME='{stable}/.local/state'; PATH=/rc/bin:\"$PATH\"; \
              THEGN_ROUTE_TOKEN=stale; export XDG_STATE_HOME PATH THEGN_ROUTE_TOKEN; \
              eval \"${{THEGN_ENV_REASSERT-}}\"; eval \"${{THEGN_ENV_REASSERT-}}\"; \
              printf '%s|%s|%s|%s|%s' \"$XDG_STATE_HOME\" \"${{PATH%%:*}}\" \
@@ -1210,9 +1293,10 @@ mod tests {
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
             format!(
-                "{}|{}|unset|dev|unset",
+                // `thegn` on PATH stays stable's in a dev pane (dev is reached
+                // as `thegn-dev`), so the restored PATH is the inherited one.
+                "{}|/stable/bin|unset|dev|unset",
                 home.path().join(".thegn-devel/state").display(),
-                home.path().join(".thegn-devel/bin").display()
             )
         );
     }

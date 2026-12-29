@@ -111,13 +111,7 @@ fn submit(event: NewLeadEvent) {
 /// Note one audit record of a Lead-confined caller. Within a request the last
 /// note wins; outside one it is submitted as is. The idempotency layer answers
 /// before a request's scope exists and uses `refused_early` instead.
-pub(super) fn note(
-    pairing_id: &str,
-    label: &str,
-    verb: Verb,
-    target: &str,
-    outcome: AuditOutcome,
-) {
+pub(super) fn note(pairing_id: &str, label: &str, verb: Verb, target: &str, outcome: AuditOutcome) {
     let mut event = Some(new_event(pairing_id, label, verb, target, outcome));
     let scoped = CALL
         .try_with(|call| lock(call).event = event.take())
@@ -225,7 +219,12 @@ async fn error_message(response: Response) -> (Response, Option<String>) {
         .unwrap_or_default();
     let message = serde_json::from_slice::<Value>(&bytes)
         .ok()
-        .and_then(|reply| reply.get("error").and_then(Value::as_str).map(str::to_owned));
+        .and_then(|reply| {
+            reply
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
     (Response::from_parts(parts, Body::from(bytes)), message)
 }
 

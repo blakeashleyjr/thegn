@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2851",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "add-cloud-workers"
+  ]
+}

@@ -660,11 +660,8 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_workspace("/repo/with-\u{fffd}", "broken", "repo")
             .unwrap();
-        let error = autopilot_owns(
-            &db,
-            &AutopilotIssueKey::new("linear", "work", "THE-1"),
-        )
-        .expect_err("pipeline admission must not read an ambiguous legacy journal key");
+        let error = autopilot_owns(&db, &AutopilotIssueKey::new("linear", "work", "THE-1"))
+            .expect_err("pipeline admission must not read an ambiguous legacy journal key");
         assert!(error.to_string().contains("ambiguous autopilot key"));
     }
 

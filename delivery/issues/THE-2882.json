@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2882",
+  "project": "Thegn hosted execution — pools and recovery",
+  "changes": [
+    "add-cloud-workers"
+  ]
+}

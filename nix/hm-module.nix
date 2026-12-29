@@ -1305,7 +1305,7 @@ in {
     };
 
     clipboardCopyPane = lib.mkOption {
-      type = lib.types.nullOr (lib.types.enum [ "screen" "scrollback" ]);
+      type = lib.types.nullOr (lib.types.enum ["screen" "scrollback"]);
       default = null;
       description = "Copy visible screen or full retained scrollback history with copy-pane. Unset (null) = screen.";
     };

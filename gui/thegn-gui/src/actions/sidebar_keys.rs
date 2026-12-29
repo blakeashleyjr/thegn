@@ -2,8 +2,8 @@
 //!
 //! They live in their own table so the sidebar's vocabulary (the TUI's: `n`
 //! new worktree, `f` file, `r` rename, `p` pin, `d` close, `m` menu, `/`
-//! filter) reads in one place. (Rename is `r` only: the TUI's `F2` is the GUI's
-//! latency key.) They are bound in the sidebar context only, so
+//! filter) reads in one place. (Rename is `r` only.) They are bound in the
+//! sidebar context only, so
 //! none of them can reach a program; the two reorder chords the TUI binds
 //! globally (`Ctrl+Alt+Up/Down`) are global here too, but yield to a program
 //! that is being typed into.

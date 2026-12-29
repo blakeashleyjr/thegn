@@ -1,0 +1,6 @@
+{
+  "issue": "THE-2476",
+  "project": "Client API & Remote Access",
+  "changes": [],
+  "no_spec_rationale": "Test fix with no OpenSpec change: it corrects a live-check step to match existing behaviour, recorded in the changelog."
+}

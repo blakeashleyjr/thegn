@@ -3,8 +3,9 @@
 //! the **dev** channel.
 //!
 //! thegn ships as one binary; the [`Channel`] it runs in is resolved once at
-//! startup (host side: `THEGN_CHANNEL` env → the `dev` Cargo feature default)
-//! and installed into a lock-free holder. This module stays substrate-free and
+//! startup by [`ChannelInputs::resolve`] (the installed instance, its `channel`
+//! config key, `THEGN_CHANNEL`, the `dev` Cargo feature default) and installed
+//! into a lock-free holder by the host. This module stays substrate-free and
 //! pure so it can be reused everywhere and exhaustively unit-tested (it feeds
 //! the core's 95% coverage gate):
 //!
@@ -21,6 +22,9 @@
 //! "additive / always-fallback" architecture).
 
 use std::fmt;
+
+use crate::config::{config_enum, config_warn};
+use crate::instance::LocalInstance;
 
 /// The release channel a running thegn is operating in.
 ///
@@ -60,6 +64,86 @@ impl Channel {
 impl fmt::Display for Channel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+config_enum! {
+    /// `channel` in an instance's own `config.toml`: the release channel that
+    /// instance runs in, instead of its default.
+    pub enum ReleaseChannel: "channel" {
+        Stable = "stable" | "release",
+        Dev = "dev" | "experimental",
+    } default = Stable;
+}
+
+impl From<ReleaseChannel> for Channel {
+    fn from(value: ReleaseChannel) -> Self {
+        match value {
+            ReleaseChannel::Stable => Channel::Stable,
+            ReleaseChannel::Dev => Channel::Dev,
+        }
+    }
+}
+
+/// The `channel` key of a `config.toml` body. `None` when the key is absent or
+/// is not a known channel, or the body does not parse: config admission reports
+/// those, and an unreadable opt-in must never unlock the dev channel.
+pub fn configured_channel(body: &str) -> Option<Channel> {
+    let table: toml::Table = body.parse().ok()?;
+    ReleaseChannel::from_str_any(table.get("channel")?.as_str()?).map(Channel::from)
+}
+
+/// Everything the release channel is resolved from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelInputs {
+    /// The installed instance whose state this process uses; `None` for
+    /// throwaway roots (tests, `just start-dev`, `XDG_STATE_HOME=/tmp/x`).
+    pub instance: Option<LocalInstance>,
+    /// `channel` from that instance's own `config.toml`.
+    pub config: Option<Channel>,
+    /// `THEGN_CHANNEL`, when it names a channel.
+    pub env: Option<Channel>,
+    /// The channel this binary was compiled for.
+    pub compiled: Channel,
+}
+
+/// The outcome of [`ChannelInputs::resolve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelResolution {
+    pub channel: Channel,
+    /// The instance that fixed the channel; `None` when `THEGN_CHANNEL` was
+    /// free to choose it.
+    pub pinned_by: Option<LocalInstance>,
+    /// A `THEGN_CHANNEL` value that contradicted the instance and was ignored.
+    pub ignored_env: Option<Channel>,
+}
+
+impl ChannelInputs {
+    /// Resolve the channel. An installed instance decides its own: its
+    /// `channel` key, else its default (stable → stable, dev → dev). An
+    /// inherited `THEGN_CHANNEL` cannot change it, so a variable leaked from a
+    /// dev pane never enables dev features on stable data.
+    ///
+    /// Without an installed instance the order is `THEGN_CHANNEL`, the
+    /// `channel` key, the compiled default. The compiled default never
+    /// overrides an installed instance: a dev-feature binary on stable data
+    /// still runs stable unless that instance's config opts in.
+    pub fn resolve(self) -> ChannelResolution {
+        let Some(instance) = self.instance else {
+            return ChannelResolution {
+                channel: self.env.or(self.config).unwrap_or(self.compiled),
+                pinned_by: None,
+                ignored_env: None,
+            };
+        };
+        let channel = self.config.unwrap_or_else(|| instance.default_channel());
+        ChannelResolution {
+            channel,
+            pinned_by: Some(instance),
+            // Any disagreement is reported, including a variable that matches
+            // the instance default but not its configured channel.
+            ignored_env: self.env.filter(|env| *env != channel),
+        }
     }
 }
 
@@ -251,6 +335,83 @@ impl fmt::Display for Feature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inputs(
+        instance: Option<LocalInstance>,
+        config: Option<Channel>,
+        env: Option<Channel>,
+        compiled: Channel,
+    ) -> ChannelResolution {
+        ChannelInputs {
+            instance,
+            config,
+            env,
+            compiled,
+        }
+        .resolve()
+    }
+
+    #[test]
+    fn installed_instance_decides_its_channel_over_the_environment() {
+        use Channel::{Dev, Stable};
+        let stable = Some(LocalInstance::Stable);
+        let dev = Some(LocalInstance::Dev);
+        // (instance, config, env) -> (channel, ignored env)
+        for (instance, config, env, channel, ignored) in [
+            (stable, None, None, Stable, None),
+            (stable, None, Some(Stable), Stable, None),
+            (stable, None, Some(Dev), Stable, Some(Dev)),
+            (stable, Some(Dev), None, Dev, None),
+            (stable, Some(Dev), Some(Dev), Dev, None),
+            (stable, Some(Stable), Some(Dev), Stable, Some(Dev)),
+            (dev, None, None, Dev, None),
+            (dev, None, Some(Dev), Dev, None),
+            (dev, None, Some(Stable), Dev, Some(Stable)),
+            (dev, Some(Stable), Some(Dev), Stable, Some(Dev)),
+            (stable, Some(Dev), Some(Stable), Dev, Some(Stable)),
+        ] {
+            for compiled in [Stable, Dev] {
+                let got = inputs(instance, config, env, compiled);
+                assert_eq!(
+                    (got.channel, got.ignored_env, got.pinned_by),
+                    (channel, ignored, instance),
+                    "{instance:?} config={config:?} env={env:?} compiled={compiled:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unnamed_roots_keep_the_environment_override() {
+        use Channel::{Dev, Stable};
+        for (instance, compiled) in [(None, Stable), (None, Dev)] {
+            for env in [Stable, Dev] {
+                let got = inputs(instance, None, Some(env), compiled);
+                assert_eq!((got.channel, got.pinned_by), (env, None));
+                assert_eq!(got.ignored_env, None);
+            }
+            assert_eq!(inputs(instance, None, None, compiled).channel, compiled);
+            assert_eq!(inputs(instance, Some(Dev), None, compiled).channel, Dev);
+        }
+    }
+
+    #[test]
+    fn configured_channel_reads_only_a_valid_root_key() {
+        assert_eq!(configured_channel("channel = \"dev\""), Some(Channel::Dev));
+        assert_eq!(
+            configured_channel("channel = 'release'\n[ui]\n"),
+            Some(Channel::Stable)
+        );
+        for body in [
+            "",
+            "channel = \"nightly\"",
+            "channel = true",
+            "[update]\nchannel = \"dev\"",
+            "channel = \"dev\"\nbroken = ",
+        ] {
+            assert_eq!(configured_channel(body), None, "{body:?}");
+        }
+    }
 
     #[test]
     fn channel_roundtrips_and_aliases() {

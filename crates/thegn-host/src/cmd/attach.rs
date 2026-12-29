@@ -243,10 +243,7 @@ async fn pump<W: std::io::Write>(
 }
 
 /// The bytes for one decoded key in the attached program's cursor-key mode.
-fn key_bytes_for_modes(
-    k: &KeyEvent,
-    modes: &crate::sprite_bridge::RemoteModes,
-) -> Option<Vec<u8>> {
+fn key_bytes_for_modes(k: &KeyEvent, modes: &crate::sprite_bridge::RemoteModes) -> Option<Vec<u8>> {
     crate::input::key_bytes_mode(&k.key, k.modifiers, modes.app_cursor)
 }
 
@@ -458,19 +455,13 @@ mod tests {
         let (control, _control_rx) = tokio::sync::mpsc::channel(4);
         for _ in 0..256 {
             tty_tx
-                .try_send(FromTty::Key(key(
-                    KeyCode::Char('x'),
-                    Modifiers::NONE,
-                )))
+                .try_send(FromTty::Key(key(KeyCode::Char('x'), Modifiers::NONE)))
                 .expect("fill tty queue");
         }
         let restored = Arc::new(AtomicBool::new(false));
         let thread_restored = restored.clone();
         let input_thread = std::thread::spawn(move || {
-            let _ = tty_tx.blocking_send(FromTty::Key(key(
-                KeyCode::Char('y'),
-                Modifiers::NONE,
-            )));
+            let _ = tty_tx.blocking_send(FromTty::Key(key(KeyCode::Char('y'), Modifiers::NONE)));
             thread_restored.store(true, Ordering::SeqCst);
         });
         frame_tx.send(delta(b"hello")).await.expect("queue frame");

@@ -1,0 +1,9 @@
+{
+  "change": "redact-tailnet-identity-in-doctor",
+  "lifecycle": "delivered-awaiting-archive",
+  "delivered_at": "2026-11-25",
+  "disposition": "alpha-delivery",
+  "owners": [],
+  "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
+  "summary": "Doctor redacts the tailnet name and control URL by default (shared redaction placeholder, reveal note names the flag), with `thegn doctor --full` (alias `--unredacted`) printing them verbatim; `doctor bundle` archives the redacted view."
+}

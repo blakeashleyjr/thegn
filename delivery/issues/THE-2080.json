@@ -1,0 +1,8 @@
+{
+  "issue": "THE-2080",
+  "project": "Sandbox & Remote 00: Shared contracts",
+  "changes": [
+    "add-launch-admission",
+    "add-private-workspaces"
+  ]
+}

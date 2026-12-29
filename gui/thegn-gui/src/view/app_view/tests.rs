@@ -540,8 +540,7 @@ fn input_acts_only_on_the_view_that_was_drawn() {
     let off = view_of(
         r#"{"revision": 2, "root": {"kind": "actions", "id": "a", "actions": [{"id": "stop", "label": "Stop", "disabled": true}]}}"#,
     );
-    let gone =
-        view_of(r#"{"revision": 2, "root": {"kind": "actions", "id": "a", "actions": []}}"#);
+    let gone = view_of(r#"{"revision": 2, "root": {"kind": "actions", "id": "a", "actions": []}}"#);
     let mut h = Harness::new(1.0);
     let mut st = AppViewState::default();
     let trace = paint(&mut h, &on, &mut st, card());

@@ -8,7 +8,7 @@
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
 
-use counting_alloc::{measure, Counting};
+use counting_alloc::{Counting, measure};
 use std::fmt::Write as _;
 use thegn_core::blame::parse_blame_porcelain;
 
