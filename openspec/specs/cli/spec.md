@@ -627,6 +627,34 @@ include raw provider text in the diagnostic.
   otherwise, fenced on the run that opened it so a republished session or a
   supervisor verdict is never overwritten, and a timeout leaves the row running
 
+#### Scenario: A waited run outlives a lost stream
+
+- **WHEN** the attach stream of `thegn agent run --wait` ends while the session
+  is still live
+- **THEN** the command reattaches with bounded backoff until its original
+  deadline and reports the session's real exit code, including an exit that
+  happened while it was detached
+
+#### Scenario: The daemon dies under a waited run
+
+- **WHEN** the stream is lost and the local daemon has no listener, or the
+  daemon that answers does not know the session, for the whole grace period
+- **THEN** the command exits with the retryable code and states that the agent
+  did not finish; `--json` emits one object with `"error": "daemon_lost"`, the
+  session and the row
+- **AND** a tracked row closes `failed` under the same run fence, and `--pull`
+  and the machine stop run as after an exit
+
+#### Scenario: The daemon stays unreachable under a waited run
+
+- **WHEN** the stream is lost and the daemon can be neither reached nor proven
+  absent by the deadline, or it refuses the caller's credentials
+- **THEN** the command exits with the retryable code, says that the session may
+  still be running, and `--json` emits one object with
+  `"error": "daemon_unreachable"`, the session and the row
+- **AND** the row stays running and the stop for when the session exits is
+  recorded, as after a timeout
+
 #### Scenario: A pane that refused to start is a failed run
 
 - **WHEN** `thegn agent run --wait` observes its session exit and the last

@@ -399,13 +399,25 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   `session`, `row`, `dispatch_run`, `env`, `status`, `exit_code`,
   `output_tail` and `duration_ms`; `dispatch_run` identifies the issue,
   session, row and run generation when tracking is enabled, and `status` is
-  `exited` or `timeout`. With `--track`, the observed exit closes
+  `exited`, `timeout`, `unreachable` or `daemon_lost`. With `--track`, the observed exit closes
   the row too — `dispatch <row> done` after exit 0, `dispatch <row> failed`
   otherwise; a timeout leaves the row running with the session. The close is
   fenced on the run that opened it, so a republished session or a supervisor
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- If the observer loses its stream, `--wait` reattaches with a growing delay
+  (up to 5 seconds) until the same `--timeout`, so a brief drop does not change
+  the result. Two outcomes are left, both with exit code 2 and, under `--json`,
+  the usual object (`session` and `row` included) plus `error` and `message`:
+  - `"error": "daemon_lost"` (`status` `daemon_lost`): the local daemon is gone,
+    or a restarted one does not know the session, and stayed so for 10 seconds.
+    Sessions end with their daemon, so the agent did not finish. A tracked row
+    closes `failed`, and `--pull` and the machine stop still run.
+  - `"error": "daemon_unreachable"` (`status` `unreachable`): the daemon could
+    not be reached by the deadline, or refused the token. The session may still
+    be running, so this is handled like a timeout: the row stays running and
+    the machine is stopped once the session exits.
 - If the bounded tail contains a failed Codex command event with the complete
   bubblewrap capability bootstrap diagnostic, `--wait` prints a warning that
   task completion is unverified even when the harness exits 0. `--json` adds
