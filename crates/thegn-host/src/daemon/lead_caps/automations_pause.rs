@@ -17,6 +17,8 @@ async fn set(svc: &DaemonService, req: serde_json::Value, paused: bool) -> JsonR
     let thegn_core::automation_control::AutomationsPauseRequest {} = decode(req)?;
     svc.with_db(move |db| thegn_core::automation_control::set_paused(db, paused))
         .await?;
+    // A streamed `lead` view shows the flag; do not leave it to the slow timer.
+    svc.views.poke(&thegn_core::view::TopicId::Lead);
     tracing::info!(
         target: "thegn::automation",
         paused,
@@ -122,6 +124,49 @@ mod tests {
             json!({"paused": false})
         );
         assert!(!flag(&svc).await);
+    }
+
+    /// Wait for the streamed `lead` body (not a one-shot build) to show `want`.
+    /// The bound is well under the topic's 15 s refresh timer.
+    async fn streamed_flag_becomes(svc: &DaemonService, want: bool) {
+        let topic = thegn_core::view::TopicId::Lead;
+        let wait = async {
+            loop {
+                if let Ok(reply) = svc.views.get(&topic).await
+                    && reply.incarnation != 0
+                    && reply.body["paused"] == json!(want)
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(6), wait)
+            .await
+            .unwrap_or_else(|_| panic!("the streamed lead view never showed paused={want}"));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_lead_view_follows_every_flag_write() {
+        let state = crate::testenv::IsolatedState::new();
+        let svc = DaemonService::new_in_process(crate::daemon::in_process::InProcessSeed {
+            config: Arc::new(thegn_core::config::Config::default()),
+            db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),
+            socket: state.root().join("ctl").join("c.sock"),
+            profile_root: state.root().join("profile"),
+        });
+        let sub = svc.views.connect();
+        sub.control.subscribe(&[thegn_core::view::TopicId::Lead]);
+        streamed_flag_becomes(&svc, false).await;
+
+        crate::daemon::lead_caps::halt::halt(&svc, json!({"keep_sessions": true}))
+            .await
+            .unwrap();
+        streamed_flag_becomes(&svc, true).await;
+        resume(&svc, json!({})).await.unwrap();
+        streamed_flag_becomes(&svc, false).await;
+        pause(&svc, json!({})).await.unwrap();
+        streamed_flag_becomes(&svc, true).await;
     }
 
     #[tokio::test]

@@ -471,11 +471,7 @@ impl MprisZbus {
         let proxy = self.props_proxy(bus).await?;
         let iface = InterfaceName::try_from(PLAYER_IFACE)
             .map_err(|e| MediaError::Backend(e.to_string()))?;
-        dispatch_fenced_write(
-            proxy.set(iface, prop, value),
-            map_mutation_fdo_error,
-        )
-        .await
+        dispatch_fenced_write(proxy.set(iface, prop, value), map_mutation_fdo_error).await
     }
 
     /// Build a push watcher over MPRIS-relevant D-Bus signals.
@@ -1283,13 +1279,13 @@ where
     F: Future<Output = Result<T, E>>,
 {
     let mut future = std::pin::pin!(future);
-    std::future::poll_fn(|cx| {
-        match crate::mpv::dispatch_mutation(|| future.as_mut().poll(cx)) {
+    std::future::poll_fn(
+        |cx| match crate::mpv::dispatch_mutation(|| future.as_mut().poll(cx)) {
             Ok(Poll::Ready(result)) => Poll::Ready(result.map_err(&mut map_error)),
             Ok(Poll::Pending) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error)),
-        }
-    })
+        },
+    )
     .await
 }
 

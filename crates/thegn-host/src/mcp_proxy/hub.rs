@@ -758,23 +758,33 @@ mod tests {
         let list_request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let before = hub.handle(&list_request).expect("tools/list response");
 
-        let call = |id| json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name": "fx__echo", "arguments": {} },
-        });
+        let call = |id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "fx__echo", "arguments": {} },
+            })
+        };
         let first = hub.handle(&call(2)).expect("first call response");
         assert!(first.get("result").is_some(), "{first}");
         let second = hub.handle(&call(3)).expect("second call response");
         assert_eq!(second["error"]["code"], -32000);
         let third = hub.handle(&call(4)).expect("third call response");
-        assert!(third["error"]["message"].as_str().unwrap().contains("circuit breaker open"));
+        assert!(
+            third["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("circuit breaker open")
+        );
 
         std::thread::sleep(Duration::from_millis(550));
         let fourth = hub.handle(&call(5)).expect("respawned call response");
         assert!(fourth.get("result").is_some(), "{fourth}");
-        assert_eq!(hub.handle(&list_request).expect("tools/list response"), before);
+        assert_eq!(
+            hub.handle(&list_request).expect("tools/list response"),
+            before
+        );
         let report = hub.reports(super::super::now_ms());
         let upstream = report.iter().find(|r| r.name == "fx").expect("fx report");
         assert_eq!(upstream.breaker, "closed");

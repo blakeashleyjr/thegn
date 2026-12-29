@@ -150,7 +150,10 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
     let bind_deadline = Instant::now() + BIND_TIMEOUT;
     while !socket.exists() && Instant::now() < bind_deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            panic!("daemon exited before binding {} ({status})", socket.display());
+            panic!(
+                "daemon exited before binding {} ({status})",
+                socket.display()
+            );
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -205,7 +208,10 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
         {
             break (id.to_owned(), pid);
         }
-        assert!(Instant::now() < session_deadline, "session did not become live");
+        assert!(
+            Instant::now() < session_deadline,
+            "session did not become live"
+        );
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(!session_id.is_empty(), "live session has a stable id");
@@ -215,8 +221,8 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
     use thegn_core::store::ControlStore as _;
     assert_eq!(db.daemons().expect("daemon registry rows").len(), 1);
 
-    let mut sse = std::os::unix::net::UnixStream::connect(&socket)
-        .expect("connect local SSE client");
+    let mut sse =
+        std::os::unix::net::UnixStream::connect(&socket).expect("connect local SSE client");
     sse.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("bound SSE response-header read");
     sse.write_all(
@@ -267,7 +273,9 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
     );
     assert!(!socket.exists(), "daemon socket file must be removed");
     assert!(
-        db.daemons().expect("daemon registry rows after shutdown").is_empty(),
+        db.daemons()
+            .expect("daemon registry rows after shutdown")
+            .is_empty(),
         "daemon registry row must be retired"
     );
     let records = lifecycle_records(root.path());

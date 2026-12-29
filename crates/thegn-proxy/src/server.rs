@@ -166,14 +166,8 @@ async fn chat_completions(
     let parsed = parse_json(&body);
     let model = model_of(&parsed);
     let streaming = wants_stream(&parsed);
-    let Some(route) = resolve_route(
-        &state,
-        &model,
-        &headers,
-        &parsed,
-        body.len(),
-        streaming,
-    ) else {
+    let Some(route) = resolve_route(&state, &model, &headers, &parsed, body.len(), streaming)
+    else {
         return error_json(400, "no route for model", "invalid_request");
     };
 
@@ -223,14 +217,8 @@ async fn anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let Some(route) = resolve_route(
-        &state,
-        &model,
-        &headers,
-        &parsed_raw,
-        body.len(),
-        streaming,
-    ) else {
+    let Some(route) = resolve_route(&state, &model, &headers, &parsed_raw, body.len(), streaming)
+    else {
         return anthropic_error(400, "no route for model");
     };
 
@@ -617,7 +605,8 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         let escaped_counter_backend = "provider\\\"quoted\\\\name\\nnext";
-        let escaped_gauge_ident = "provider\\\"quoted\\\\name\\nnext:model";
+        // The identity escapes the provider's backslash, the label both again.
+        let escaped_gauge_ident = "provider\\\"quoted\\\\\\\\name\\nnext:model";
         assert!(body.contains(&format!(
             "model_proxy_backend_attempts_total{{backend=\"{escaped_counter_backend}\",outcome=\"network_error\"}} 1"
         )));
@@ -752,13 +741,13 @@ mod tests {
         // Yield so the handler polls and reaches the blocked database read.
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let _ = release_tx.send(());
+        let released = release_tx.send(()).is_ok();
         holder.join().unwrap();
 
         let response = stats_task.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
-            !auto_released.load(Ordering::SeqCst),
+            released && !auto_released.load(Ordering::SeqCst),
             "stats blocked the async runtime while its DB read waited"
         );
     }
@@ -998,13 +987,8 @@ mod tests {
         let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
         for endpoint in ["/v1/chat/completions", "/v1/messages"] {
             super::request_parse_probe::take();
-            let status = request_status(
-                &upstream,
-                endpoint,
-                Some(valid.clone()),
-                RefusalSetup::None,
-            )
-            .await;
+            let status =
+                request_status(&upstream, endpoint, Some(valid.clone()), RefusalSetup::None).await;
             assert_eq!(status, StatusCode::OK, "{endpoint}");
             assert_eq!(
                 super::request_parse_probe::take(),

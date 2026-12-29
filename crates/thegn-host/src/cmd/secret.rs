@@ -45,7 +45,8 @@ pub enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Seal existing plaintext entries in the managed 0600 file store.
+    /// Adopt pre-sidecar managed file entries, then seal plaintext entries in
+    /// the managed 0600 file store.
     Seal,
     /// Summarize configured refs with their backend and last resolution outcome
     /// (presence only, never a value).
@@ -105,6 +106,13 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
         Action::List { json } => list(cfg, json),
         Action::Migrate { dry_run } => migrate(cfg, &config_path, dry_run),
         Action::Seal => {
+            let adopted = secret::adopt_sidecarless_file_entries()?;
+            if adopted > 0 {
+                outln!("adopted {adopted} managed file secret(s) without an identity sidecar");
+            }
+            if adopted > 0 && !crate::secret_seal::enabled() {
+                return Ok(());
+            }
             let sealed = secret::seal_file_entries()?;
             outln!("sealed {sealed} managed file secret(s)");
             Ok(())

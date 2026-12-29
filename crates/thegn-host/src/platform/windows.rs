@@ -338,6 +338,13 @@ pub fn terminate_pid(pid: u32) {
     }
 }
 
+/// Terminate a child the calling test still owns. The result is best effort.
+#[cfg(test)]
+pub(crate) fn kill_test_child(pid: u32) -> bool {
+    terminate_pid(pid);
+    true
+}
+
 /// Create a fresh file for the recordings tee. Windows has no unix mode bits;
 /// the per-profile state dir already sits under the user's profile, so this is
 /// a plain create for now (ACL tightening is later hardening).

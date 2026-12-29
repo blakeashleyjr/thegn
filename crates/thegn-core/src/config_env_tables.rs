@@ -1649,7 +1649,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            uppercase.control_command_template().get(1).map(String::as_str),
+            uppercase
+                .control_command_template()
+                .get(1)
+                .map(String::as_str),
             Some("machine0-ssh")
         );
         // The NixOS provision_flake + a non-mosh transport participate in is_default().

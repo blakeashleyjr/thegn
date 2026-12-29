@@ -1053,32 +1053,50 @@ pub(crate) fn migrate_v69(conn: &Connection) -> Result<()> {
     let conn = &*tx;
     refuse_v69_rebuild_remnants(conn)?;
     let worktree_columns = table_columns(conn, "worktrees");
-    if !worktree_columns.iter().any(|name| name.as_str() == "instance_id") {
+    if !worktree_columns
+        .iter()
+        .any(|name| name.as_str() == "instance_id")
+    {
         conn.execute("ALTER TABLE worktrees ADD COLUMN instance_id BLOB", [])?;
     }
-    if !worktree_columns.iter().any(|name| name.as_str() == "identity_state") {
+    if !worktree_columns
+        .iter()
+        .any(|name| name.as_str() == "identity_state")
+    {
         conn.execute(
             "ALTER TABLE worktrees ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
             [],
         )?;
     }
-    if !worktree_columns.iter().any(|name| name.as_str() == "quarantine_reason") {
+    if !worktree_columns
+        .iter()
+        .any(|name| name.as_str() == "quarantine_reason")
+    {
         conn.execute(
             "ALTER TABLE worktrees ADD COLUMN quarantine_reason TEXT",
             [],
         )?;
     }
     let group_columns = table_columns(conn, "tab_groups");
-    if !group_columns.iter().any(|name| name.as_str() == "instance_id") {
+    if !group_columns
+        .iter()
+        .any(|name| name.as_str() == "instance_id")
+    {
         conn.execute("ALTER TABLE tab_groups ADD COLUMN instance_id BLOB", [])?;
     }
-    if !group_columns.iter().any(|name| name.as_str() == "identity_state") {
+    if !group_columns
+        .iter()
+        .any(|name| name.as_str() == "identity_state")
+    {
         conn.execute(
             "ALTER TABLE tab_groups ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
             [],
         )?;
     }
-    if !group_columns.iter().any(|name| name.as_str() == "quarantine_reason") {
+    if !group_columns
+        .iter()
+        .any(|name| name.as_str() == "quarantine_reason")
+    {
         conn.execute(
             "ALTER TABLE tab_groups ADD COLUMN quarantine_reason TEXT",
             [],
@@ -2479,9 +2497,7 @@ pub(crate) fn migrate_v102(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v102_schema(conn: &Connection) -> Result<()> {
-    if let Some(column) =
-        first_missing_column(conn, "issue_links", &["provider", "account"])
-    {
+    if let Some(column) = first_missing_column(conn, "issue_links", &["provider", "account"]) {
         bail!("schema v102 migration did not add issue_links.{column}");
     }
     Ok(())
@@ -4630,11 +4646,9 @@ pub(crate) fn verify_v63_schema(conn: &Connection) -> Result<()> {
     // This build's additive pair rides the same verifier: the exit columns and
     // the ownership lease. Losing either silently returns the supervisor to the
     // exited-vs-running conflation that caused the 2026-08-29 runaway.
-    if let Some(col) = first_missing_column(
-        conn,
-        "agent_dispatches",
-        &["exit_code", "exited_at_ms"],
-    ) {
+    if let Some(col) =
+        first_missing_column(conn, "agent_dispatches", &["exit_code", "exited_at_ms"])
+    {
         anyhow::bail!(
             "schema v63 incomplete: agent_dispatches.{col} is missing after the additive pass"
         );
@@ -6772,10 +6786,12 @@ mod tests {
             let mut stmt = conn
                 .prepare("SELECT id, dispatch_kind FROM agent_dispatches ORDER BY id")
                 .unwrap();
-            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
         };
         assert_eq!(
             rows,
@@ -6836,10 +6852,12 @@ mod tests {
             let mut stmt = conn
                 .prepare("SELECT id, dispatch_kind FROM agent_dispatches ORDER BY id")
                 .unwrap();
-            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
         };
         assert_eq!(
             kinds,
@@ -7688,8 +7706,11 @@ mod tests {
         )
         .unwrap();
         super::migrate_v73(&conn).unwrap();
-        conn.execute("UPDATE agent_dispatches SET status_changed_at_ms=1234 WHERE id=1", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_dispatches SET status_changed_at_ms=1234 WHERE id=1",
+            [],
+        )
+        .unwrap();
         conn.execute_batch(
             "CREATE TRIGGER block_v79_stamp_restore BEFORE UPDATE ON agent_dispatches
              WHEN NEW.status = OLD.status AND NEW.status_changed_at_ms = 1234

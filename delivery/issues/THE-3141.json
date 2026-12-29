@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3141",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "pairing-device-columns"
+  ]
+}

@@ -357,7 +357,7 @@ of any selected base. Branches classified `unique` or `unknown` remain
 ineligible. A clean branch whose tip equals the target is kept unless it is
 merged into a selected `--merged-into` base or `--cherry` is enabled and
 classifies it as `empty`. A worktree is also kept when it has uncommitted or
-untracked files, has a process running inside it (Linux only), is held by a
+untracked files, has a process running inside it (Linux and macOS), is held by a
 live session or dispatch, or is referenced by a queued or running fleet lane
 or a merge-queue row. Only with
 `--ignore-thegn-metadata` are untracked files under the worktree's root

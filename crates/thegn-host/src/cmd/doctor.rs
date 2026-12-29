@@ -2109,7 +2109,9 @@ fn daemon_channel_line(cli: thegn_core::channel::Channel, daemon: Option<Option<
         Some(None) => "unknown (older daemon)".to_string(),
         Some(Some(ch)) if ch == cli.as_str() => format!("{ch} (matches)"),
         Some(Some(ch)) if ch == Channel::Stable.as_str() && cli == Channel::Dev => {
-            format!("{ch} — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev")
+            format!(
+                "{ch} — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
+            )
         }
         Some(Some(ch)) => format!("{ch} (this CLI is {})", cli.as_str()),
     }
@@ -2162,7 +2164,10 @@ fn channel_report(cfg: &Config) {
     );
     if matches!(channel, thegn_core::channel::Channel::Stable) {
         outln!("  note             experimental features need the dev build (`nix run .#dev`)");
-        outln!("                   or THEGN_CHANNEL=dev. GitHub PR/issue viewing stays available.");
+        outln!(
+            "                   or {}. GitHub PR/issue viewing stays available.",
+            crate::channel_state::enable_hint()
+        );
     }
 }
 
@@ -3930,7 +3935,7 @@ mod worktree_cleanup_tests {
         assert!(run(&["config", "user.email", "semantic@example.invalid"]).success());
         assert!(run(&["commit", "-q", "--allow-empty", "-m", "seed"]).success());
 
-        let linked = dir.path().join("linked-worktree");
+        let linked = dir.path().join("2-linked-worktree");
         let linked_arg = linked.to_string_lossy().into_owned();
         assert!(run(&["worktree", "add", "-q", "-b", "feature", &linked_arg]).success());
         std::fs::remove_dir_all(&linked).unwrap();
@@ -3938,11 +3943,13 @@ mod worktree_cleanup_tests {
         let repo_path = repo.to_string_lossy().into_owned();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_workspace(&repo_path, "repo", "repo").unwrap();
-        for index in 0..3 {
+        // The newest row is read first, so the scan order is unlisted, listed,
+        // alias.
+        for index in (0..3).rev() {
             let path = match index {
-                0 => dir.path().join("removed-first"),
+                0 => dir.path().join("1-removed-first"),
                 1 => linked.clone(),
-                _ => dir.path().join("alias-feature"),
+                _ => dir.path().join("3-alias-feature"),
             };
             db.put_worktree(
                 &format!("repo/row-{index}"),
@@ -3956,7 +3963,7 @@ mod worktree_cleanup_tests {
         }
         let alias_arg = dir
             .path()
-            .join("alias-feature")
+            .join("3-alias-feature")
             .to_string_lossy()
             .into_owned();
 
@@ -3980,7 +3987,7 @@ mod worktree_cleanup_tests {
         let stale_paths: Vec<&str> = stale.iter().map(|row| row.worktree.as_str()).collect();
         let removed_first = dir
             .path()
-            .join("removed-first")
+            .join("1-removed-first")
             .to_string_lossy()
             .into_owned();
         assert_eq!(stale_paths.len(), 1, "only the unlisted row is stale");
@@ -4359,6 +4366,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
         &|path| path.exists(),
         &|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
     ))
+    .chain(crate::channel_state::ignored_env_note())
     .collect();
     InstanceInfo {
         binary,
@@ -5287,12 +5295,7 @@ pub fn run_cli(
     }
 }
 
-fn validate_cli_options(
-    fix: bool,
-    fix_terminal: bool,
-    json: bool,
-    has_action: bool,
-) -> Result<()> {
+fn validate_cli_options(fix: bool, fix_terminal: bool, json: bool, has_action: bool) -> Result<()> {
     if (fix || fix_terminal) && has_action {
         anyhow::bail!("doctor fix options cannot be combined with a subcommand");
     }
@@ -13115,6 +13118,7 @@ args = ["--verbose"]
                 "proven",
                 "provider_home",
                 "ready",
+                "reason",
                 "state",
                 "unsafe_full_access"
             ]
@@ -14365,7 +14369,7 @@ args = ["--verbose"]
         );
         assert_eq!(
             daemon_channel_line(Channel::Dev, Some(Some("stable"))),
-            "stable — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev"
+            "stable — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
         );
         assert_eq!(
             daemon_channel_line(Channel::Stable, Some(Some("dev"))),

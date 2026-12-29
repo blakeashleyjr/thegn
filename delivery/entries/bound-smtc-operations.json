@@ -1,0 +1,12 @@
+{
+  "change": "bound-smtc-operations",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-496",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Serialize and bound Windows SMTC COM operations, coalesce callbacks, and make subscription ownership safe across cancellation and teardown."
+}

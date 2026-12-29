@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2820",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "the-2820-client-scope-config"
+  ]
+}

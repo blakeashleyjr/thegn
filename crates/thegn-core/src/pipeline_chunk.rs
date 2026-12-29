@@ -722,10 +722,9 @@ pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
             continue;
         }
         if let Some(governing) = attempts.first() {
-            index.governing.insert(
-                name.clone(),
-                (governing.row, governing.status),
-            );
+            index
+                .governing
+                .insert(name.clone(), (governing.row, governing.status));
             if matches!(
                 governing.status,
                 crate::issue::AgentDispatchStatus::Done
@@ -1008,10 +1007,8 @@ mod tests {
 
     #[test]
     fn literal_brackets_and_hash_paths_stay_in_an_inline_list() {
-        let scope = parse_frontmatter(
-            "---\nfiles: [docs/Release [2026] #1.md, src/b.rs]\n---\n",
-        )
-        .unwrap();
+        let scope =
+            parse_frontmatter("---\nfiles: [docs/Release [2026] #1.md, src/b.rs]\n---\n").unwrap();
         assert_eq!(scope.files, s(&["docs/Release [2026] #1.md", "src/b.rs"]));
         assert!(matches!(
             verdict(&scope, &[active(1, "chunk-9", &["src/b.rs"])], &done(&[])),

@@ -117,9 +117,7 @@ pub fn redact_config_origin(origin: &mut crate::config_resolve::KeyOrigin) {
 pub fn redact_config_value(key: &str, value: &mut Value) {
     let segments: Vec<&str> = key.split('.').collect();
     let leaf = segments.last().copied().unwrap_or(key);
-    let sensitive_key = segments
-        .iter()
-        .find(|segment| is_sensitive(segment));
+    let sensitive_key = segments.iter().find(|segment| is_sensitive(segment));
     let wrapper_key = sensitive_key.copied().unwrap_or(leaf);
     let mut wrapped = json!({ wrapper_key: std::mem::take(value) });
     if sensitive_key.is_some() {

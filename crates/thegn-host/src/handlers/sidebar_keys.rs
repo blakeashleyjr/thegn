@@ -1161,12 +1161,8 @@ impl SidebarState {
         // path.
         let repo_root = Self::workspace_repo_path(model, &workspace_slug)
             .or_else(|| {
-                match model_repo_root_for_row(
-                    model,
-                    &path,
-                    &workspace_slug,
-                    Some(branch.as_str()),
-                ) {
+                match model_repo_root_for_row(model, &path, &workspace_slug, Some(branch.as_str()))
+                {
                     ModelRepoRoot::Git(root) => Some(root),
                     ModelRepoRoot::NotGit => None,
                     ModelRepoRoot::Unknown => {
@@ -2968,9 +2964,7 @@ mod tests {
             SidebarOutcome::Redraw
         ));
         assert_eq!(model.status, PLAIN_DIR_REFUSAL);
-        let menu = sb
-            .menu_for_cursor(&model, &session)
-            .expect("home row menu");
+        let menu = sb.menu_for_cursor(&model, &session).expect("home row menu");
         assert!(menu.entries.iter().any(|entry| entry.id == "fork"));
         assert!(matches!(
             sb.run_menu_action("fork", &mut model, &session),
@@ -2998,9 +2992,7 @@ mod tests {
             .iter()
             .filter(|row| row.visible)
             .position(|row| {
-                row.kind == RowKind::Worktree
-                    && row.workspace_slug == "repo"
-                    && row.label == "home"
+                row.kind == RowKind::Worktree && row.workspace_slug == "repo" && row.label == "home"
             })
             .expect("dormant Git home row");
         let mut model = FrameModel {

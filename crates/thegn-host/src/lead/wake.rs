@@ -35,10 +35,12 @@ const DEFAULT_TURN_SECS: u64 = 6 * 3_600;
 /// How much longer than its turn the lease lives: killing and reaping the
 /// process group after the turn deadline. The deadline itself covers lease
 /// acquisition, launch construction and the run, so nothing else is added.
+// mechanism: teardown margin of the turn lease
 const LEASE_GRACE_SECS: u64 = 60;
 /// How often a running turn re-checks that it still holds its lease. A wall
 /// clock that jumps forward can expire the lease while the monotonic turn
 /// deadline has not passed; the turn is cancelled within this interval.
+// mechanism: lease check pacing inside one turn
 const LEASE_POLL: Duration = Duration::from_secs(5);
 
 /// The enforced turn timeout: the lease and the bounded runner must agree on
@@ -190,7 +192,8 @@ impl LeaseWatch {
     {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let thread = std::thread::spawn(move || {
+        let thread = thegn_core::thread_name::spawn_named("thegn-leadlease", move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
             let tick = Duration::from_millis(20).min(interval);
             let mut waited = Duration::ZERO;
             while !flag.load(Ordering::Acquire) {
@@ -260,6 +263,7 @@ pub(crate) async fn run(
 }
 
 /// How long a headless escalation turn may run.
+// mechanism: bound of an internal headless turn
 const ESCALATION_TURN_SECS: u64 = 900;
 
 /// Escalation reason tokens a wake may name
@@ -393,13 +397,10 @@ async fn deliver(
         let deadline = turn_deadline(Instant::now(), turn_secs);
         let caller = new_caller();
         // Declared first, so it is released last: after the token is revoked.
-        let mut flight = Flight::acquire(
-            Db::open,
-            caller.clone(),
-            now_ms(),
-            turn_secs,
-            &|ended| crate::lead::mcp::revoke_wake_token(ended).map(|_| ()),
-        )?;
+        let mut flight =
+            Flight::acquire(Db::open, caller.clone(), now_ms(), turn_secs, &|ended| {
+                crate::lead::mcp::revoke_wake_token(ended).map(|_| ())
+            })?;
         let _watch = LeaseWatch::start(Db::open, caller.clone(), LEASE_POLL, cancel.clone());
         let budget = || launch_budget(deadline, flight.still_held(now_ms()));
         let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -511,7 +512,9 @@ fn cmd_from(spec: &crate::agent::LaunchSpec) -> anyhow::Result<std::process::Com
     // Built from scratch: curated host infrastructure, the selected instance
     // and the launch's own overlay; never the wake process's whole environment.
     cmd.env_clear();
-    cmd.envs(crate::cmd::instance::clean_command_env(&spec.argv, &spec.env));
+    cmd.envs(crate::cmd::instance::clean_command_env(
+        &spec.argv, &spec.env,
+    ));
     for var in thegn_core::util::GIT_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -579,14 +582,9 @@ mod tests {
     /// Mints a token and its file for `caller` the way a launch does.
     fn mint_for(db: &Db, state: &std::path::Path, caller: &str, now: i64) -> String {
         use thegn_core::control::{Scope, ScopeSet};
-        let minted = crate::lead::mcp::mint_lead_token(
-            db,
-            ScopeSet::of(&[Scope::Read]),
-            now,
-            caller,
-            0,
-        )
-        .unwrap();
+        let minted =
+            crate::lead::mcp::mint_lead_token(db, ScopeSet::of(&[Scope::Read]), now, caller, 0)
+                .unwrap();
         crate::lead::mcp::control_dir_in(state)
             .unwrap()
             .write_owner_only_atomic(&crate::lead::mcp::mcp_file_name(caller), b"{}")
@@ -596,7 +594,12 @@ mod tests {
 
     fn token_live(db: &Db, state: &std::path::Path, caller: &str, pairing: &str) -> bool {
         use thegn_core::store::ControlStore;
-        let live = db.pairing_by_id(pairing).unwrap().unwrap().revoked_at.is_none();
+        let live = db
+            .pairing_by_id(pairing)
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none();
         let file = state
             .join(crate::lead::mcp::CONTROL_DIR_REL)
             .join(crate::lead::mcp::mcp_file_name(caller));
@@ -715,7 +718,10 @@ mod tests {
             cancel.clone(),
         );
         std::thread::sleep(Duration::from_millis(150));
-        assert!(!cancel.load(Ordering::Acquire), "a held lease is left alone");
+        assert!(
+            !cancel.load(Ordering::Acquire),
+            "a held lease is left alone"
+        );
         // The lease lapses mid-turn (a forward clock jump, or a takeover).
         let db = open().unwrap();
         assert!(db.release_lead_turn(&caller, false).unwrap());
@@ -790,7 +796,12 @@ mod tests {
         }
         // Checks only that no explicit overlay adds a secret; it does not prove
         // `env_clear` ran (`get_envs` lists explicit entries only).
-        for secret in ["GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+        for secret in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
             assert!(
                 !envs.iter().any(|(k, v)| *k == secret && v.is_some()),
                 "{secret} must not reach the Lead"

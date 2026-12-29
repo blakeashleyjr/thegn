@@ -1,0 +1,7 @@
+{
+  "issue": "THE-502",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "harden-sandbox-image-publication"
+  ]
+}

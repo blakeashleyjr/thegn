@@ -1,0 +1,13 @@
+{
+  "change": "add-agent-model-env-selection",
+  "lifecycle": "archived",
+  "archive_path": "openspec/changes/archive/2026-10-19-add-agent-model-env-selection/",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-118",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Runtime model selection and pipeline-board presentation delivered; archive reconciliation remains."
+}

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2575",
+  "project": "Thegn hosted execution — pools and recovery",
+  "changes": [
+    "add-job-contract-v0"
+  ]
+}

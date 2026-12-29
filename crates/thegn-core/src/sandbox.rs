@@ -2437,11 +2437,7 @@ fn remote_ensure_real_dir(
 /// the worktree bind itself read-only. The placeholder `.claude/` is never
 /// removed, so an empty one stays behind (git ignores empty directories). Emit
 /// these AFTER the worktree bind so the sub-path override wins.
-fn host_exec_mounts(
-    mounts: &mut Vec<Mount>,
-    worktree: &std::path::Path,
-    profile: SandboxProfile,
-) {
+fn host_exec_mounts(mounts: &mut Vec<Mount>, worktree: &std::path::Path, profile: SandboxProfile) {
     use crate::host_exec_paths::HostExecPathFacts;
     if profile == SandboxProfile::Open {
         return;
@@ -8223,14 +8219,16 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         let mine = crate::sandbox_manage::gc_owned_list_argv(backend, &identity).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT).ok()
+            output_with_timeout(&command, PROBE_TIMEOUT)
+                .ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
         let labelled = crate::sandbox_manage::gc_labelled_list_argv(backend).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT).ok()
+            output_with_timeout(&command, PROBE_TIMEOUT)
+                .ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
@@ -8248,7 +8246,8 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             crate::sandbox_manage::refine_gc_plan(plan, db_worktrees, &mut |name| {
                 let mut command = backend_prefix(backend);
                 command.extend(crate::sandbox_manage::gc_label_probe_argv(name));
-                output_with_timeout(&command, PROBE_TIMEOUT).ok()
+                output_with_timeout(&command, PROBE_TIMEOUT)
+                    .ok()
                     .filter(|(ok, _)| *ok)
                     .map(|(_, stdout)| {
                         let mut lines = stdout.lines();

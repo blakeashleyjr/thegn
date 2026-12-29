@@ -921,6 +921,7 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
   naming `placement.max_monthly_spend` or the quoted
   `placement.price."<key>"` path, while a finite positive or explicit zero
   value is accepted
+
 #### Scenario: Relative placement target resolves to its Git worktree root
 
 - **WHEN** `placement plan` or `placement explain` receives an explicit relative

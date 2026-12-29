@@ -377,8 +377,8 @@ async fn test_fetch(
         crate::daemon::producers::inbox::fetch_timeout(account),
         backend.fetch("", account.max_items),
     )
-        .await
-        .unwrap_or(Err(thegn_svc::inbox::InboxError::Timeout))
+    .await
+    .unwrap_or(Err(thegn_svc::inbox::InboxError::Timeout))
 }
 
 /// Run one `thegn inbox` verb.
@@ -404,10 +404,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    rt.block_on(test_fetch(
-                        backend.as_ref(),
-                        acct,
-                    ))
+                    rt.block_on(test_fetch(backend.as_ref(), acct))
                 }
                 Err(e) => Err(e),
             };

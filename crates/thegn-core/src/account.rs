@@ -557,7 +557,10 @@ fn entry_stamp(path: &Path) -> std::io::Result<Option<EntryStamp>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(Some(entry_stamp_from_metadata(&meta, !meta.file_type().is_dir())))
+    Ok(Some(entry_stamp_from_metadata(
+        &meta,
+        !meta.file_type().is_dir(),
+    )))
 }
 
 #[cfg(unix)]
@@ -641,7 +644,9 @@ fn verify_managed_home_cached(
         cache.clear();
         cache
     });
-    if cfg!(unix) && let Some(cached) = cache.get(&key) {
+    if cfg!(unix)
+        && let Some(cached) = cache.get(&key)
+    {
         // Reopen the trusted anchor and walk every component with no-follow
         // directory opens. Path metadata alone cannot prove this boundary is
         // currently accessible or still points to the verified home inode.
@@ -654,7 +659,9 @@ fn verify_managed_home_cached(
                 .and_then(|file| file.metadata())
                 .is_ok_and(|meta| entry_stamp_from_metadata(&meta, true) == cached.manifest)
             && paths.get(4..).is_none_or(|legacy| {
-                legacy.iter().all(|path| entry_stamp(path).ok() == Some(None))
+                legacy
+                    .iter()
+                    .all(|path| entry_stamp(path).ok() == Some(None))
             })
         {
             return Ok(cached.verified.clone());
@@ -682,8 +689,7 @@ fn verify_managed_home_cached(
     // Confirm the canonical boundary still reaches the held directory and the
     // manifest entry still names the file whose metadata was captured.
     let current_matches = cfg!(unix)
-        && crate::fsperm::ensure_private_dir_beneath(&anchor, &rel)
-        .is_ok_and(|current| {
+        && crate::fsperm::ensure_private_dir_beneath(&anchor, &rel).is_ok_and(|current| {
             current
                 .identity_handle()
                 .is_ok_and(|id| id == home_identity)
@@ -695,7 +701,9 @@ fn verify_managed_home_cached(
     if current_matches
         && paths.get(2) == Some(&verified)
         && paths.get(4..).is_none_or(|legacy| {
-            legacy.iter().all(|path| entry_stamp(path).ok() == Some(None))
+            legacy
+                .iter()
+                .all(|path| entry_stamp(path).ok() == Some(None))
         })
     {
         if cache.len() >= 256 {
@@ -922,10 +930,12 @@ fn ensure_managed_home_in_private_with_stamp(
                 error: error.to_string(),
             })?;
             verified_stamp = Some(entry_stamp_from_metadata(
-                &file.metadata().map_err(|error| AccountHomeError::UnsafePath {
-                    path: path.join(OWNER_MANIFEST),
-                    error: error.to_string(),
-                })?,
+                &file
+                    .metadata()
+                    .map_err(|error| AccountHomeError::UnsafePath {
+                        path: path.join(OWNER_MANIFEST),
+                        error: error.to_string(),
+                    })?,
                 true,
             ));
             let mut bytes = Vec::new();
@@ -1006,10 +1016,12 @@ fn ensure_managed_home_in_private_with_stamp(
                 error: error.to_string(),
             })?;
             verified_stamp = Some(entry_stamp_from_metadata(
-                &file.metadata().map_err(|error| AccountHomeError::UnsafePath {
-                    path: path.join(OWNER_MANIFEST),
-                    error: error.to_string(),
-                })?,
+                &file
+                    .metadata()
+                    .map_err(|error| AccountHomeError::UnsafePath {
+                        path: path.join(OWNER_MANIFEST),
+                        error: error.to_string(),
+                    })?,
                 true,
             ));
         }
@@ -1551,8 +1563,8 @@ pub fn remove_login_checked(
     provider_id: &str,
     name: &str,
 ) -> anyhow::Result<bool> {
-    let provider = provider(provider_id)
-        .ok_or_else(|| anyhow::anyhow!("unknown coding-agent provider"))?;
+    let provider =
+        provider(provider_id).ok_or_else(|| anyhow::anyhow!("unknown coding-agent provider"))?;
     let dir = account_dir_checked(cfg, db, provider_id, name)?
         .ok_or_else(|| anyhow::anyhow!("coding-agent account is not registered"))?;
     let accounts = list_checked(cfg, db, provider_id)?;

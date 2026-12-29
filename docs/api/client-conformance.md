@@ -20,13 +20,13 @@ The script drives a client through these steps and records what it observed, one
 
 ## The five transports
 
-| Transport  | How the client reaches the daemon                                                    |
-| ---------- | ------------------------------------------------------------------------------------ |
-| in-process | The native transport over in-memory duplex streams; no socket.                       |
-| unix       | The daemon's unix socket (peer uid, no token).                                       |
-| tcp        | Loopback TCP with a bearer token (`Endpoint::Tcp`).                                  |
-| web origin | Loopback TCP named by an `http://host:port` origin and a bearer token (`Web`).       |
-| iroh       | A direct Iroh QUIC connection, with a device-bound token (`--features iroh`).        |
+| Transport  | How the client reaches the daemon                                              |
+| ---------- | ------------------------------------------------------------------------------ |
+| in-process | The native transport over in-memory duplex streams; no socket.                 |
+| unix       | The daemon's unix socket (peer uid, no token).                                 |
+| tcp        | Loopback TCP with a bearer token (`Endpoint::Tcp`).                            |
+| web origin | Loopback TCP named by an `http://host:port` origin and a bearer token (`Web`). |
+| iroh       | A direct Iroh QUIC connection, with a device-bound token (`--features iroh`).  |
 
 With `--features iroh-test-relay` the suite also runs Iroh through an in-process relay, dialed relay-only.
 The test `every_transport_produces_the_same_transcript` runs the script over each transport and fails if any transcript differs from the first.

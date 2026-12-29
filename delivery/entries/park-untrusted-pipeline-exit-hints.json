@@ -1,0 +1,12 @@
+{
+  "change": "park-untrusted-pipeline-exit-hints",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-239",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Screen-based retry authority is removed; authenticated typed exit categories and complete durable retry state remain open."
+}

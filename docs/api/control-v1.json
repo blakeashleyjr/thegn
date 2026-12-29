@@ -5,675 +5,1465 @@
     {
       "cap": "me",
       "method": "GET",
-      "path": "/v1/me"
+      "path": "/v1/me",
+      "req": null,
+      "reply": {
+        "inline": "{pairing_id, label, scopes, expires_at?, hard_expires_at?, device?}"
+      }
     },
     {
       "cap": "fleet.list",
       "method": "GET",
-      "path": "/v1/fleet"
+      "path": "/v1/fleet",
+      "req": null,
+      "reply": {
+        "inline": "{generated_ms, view, cost, agents}"
+      }
     },
     {
       "cap": "env.status",
       "method": "GET",
-      "path": "/v1/env/status"
+      "path": "/v1/env/status",
+      "req": {
+        "$ref": "#/types/WorktreeQuery"
+      },
+      "reply": {
+        "inline": "{generated_ms, worktree, env, provider, sandbox_id, state, cost, health}"
+      }
     },
     {
       "cap": "hello",
       "method": "GET",
-      "path": "/v1/hello"
+      "path": "/v1/hello",
+      "req": null,
+      "reply": {
+        "inline": "{proto, server, features, scopes}"
+      }
     },
     {
       "cap": "actions.list",
       "method": "GET",
-      "path": "/v1/actions"
+      "path": "/v1/actions",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/ActionsListReply"
+      }
     },
     {
       "cap": "actions.invoke",
       "method": "POST",
-      "path": "/v1/actions/invoke"
+      "path": "/v1/actions/invoke",
+      "req": {
+        "$ref": "#/types/ActionInvokeReq"
+      },
+      "reply": {
+        "$ref": "#/types/ActionInvokeReply"
+      }
     },
     {
       "cap": "auth.ws_ticket",
       "method": "POST",
-      "path": "/v1/auth/ws-ticket"
+      "path": "/v1/auth/ws-ticket",
+      "req": null,
+      "reply": {
+        "inline": "{ticket, protocols, expires_at}"
+      }
     },
     {
       "cap": "sessions.list",
       "method": "GET",
-      "path": "/v1/sessions"
+      "path": "/v1/sessions",
+      "req": null,
+      "reply": {
+        "inline": "{sessions:[SessionInfo]}"
+      }
     },
     {
       "cap": "sessions.search",
       "method": "GET",
-      "path": "/v1/sessions/search"
+      "path": "/v1/sessions/search",
+      "req": {
+        "$ref": "#/types/SessionSearchQuery"
+      },
+      "reply": {
+        "$ref": "#/types/SessionSearchReply"
+      }
     },
     {
       "cap": "sessions.open",
       "method": "POST",
-      "path": "/v1/sessions"
+      "path": "/v1/sessions",
+      "req": {
+        "$ref": "#/types/OpenSpec"
+      },
+      "reply": {
+        "$ref": "#/types/SessionInfo"
+      }
     },
     {
       "cap": "launch.catalog",
       "method": "GET",
-      "path": "/v1/launch/catalog"
+      "path": "/v1/launch/catalog",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/LaunchCatalogReply"
+      }
     },
     {
       "cap": "launch.open",
       "method": "POST",
-      "path": "/v1/launch/open"
+      "path": "/v1/launch/open",
+      "req": {
+        "$ref": "#/types/LaunchOpenReq"
+      },
+      "reply": {
+        "$ref": "#/types/LaunchOpenReply"
+      }
     },
     {
       "cap": "sessions.fork",
       "method": "POST",
-      "path": "/v1/sessions/fork"
+      "path": "/v1/sessions/fork",
+      "req": {
+        "$ref": "#/types/ForkSpec"
+      },
+      "reply": {
+        "$ref": "#/types/SessionInfo"
+      }
     },
     {
       "cap": "sessions.snapshot",
       "method": "GET",
-      "path": "/v1/sessions/{s}/snapshot"
+      "path": "/v1/sessions/{s}/snapshot",
+      "req": null,
+      "reply": {
+        "inline": "{session, seq, cols, rows, ansi_b64}"
+      }
     },
     {
       "cap": "sessions.layout",
       "method": "GET",
-      "path": "/v1/sessions/{s}/layout"
+      "path": "/v1/sessions/{s}/layout",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/LayoutSnapshot"
+      }
     },
     {
       "cap": "sessions.layout_update",
       "method": "POST",
-      "path": "/v1/sessions/{s}/layout"
+      "path": "/v1/sessions/{s}/layout",
+      "req": {
+        "$ref": "#/types/LayoutUpdate"
+      },
+      "reply": {
+        "$ref": "#/types/LayoutSnapshot"
+      }
     },
     {
       "cap": "session.model",
       "method": "GET",
-      "path": "/v1/sessions/{s}/model"
+      "path": "/v1/sessions/{s}/model",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/SessionModel"
+      }
     },
     {
       "cap": "session.apply_layout",
       "method": "POST",
-      "path": "/v1/sessions/{s}/layout/apply"
+      "path": "/v1/sessions/{s}/layout/apply",
+      "req": {
+        "$ref": "#/types/ApplyLayoutRequest"
+      },
+      "reply": {
+        "$ref": "#/types/LayoutApplyReply"
+      }
     },
     {
       "cap": "session.subscribe_layout",
       "method": "WS",
-      "path": "/v1/sessions/{s}/layout/subscribe"
+      "path": "/v1/sessions/{s}/layout/subscribe",
+      "req": null,
+      "reply": {
+        "inline": "{stream}"
+      }
     },
     {
       "cap": "sessions.input",
       "method": "POST",
-      "path": "/v1/sessions/{s}/input"
+      "path": "/v1/sessions/{s}/input",
+      "req": {
+        "$ref": "#/types/InputBody"
+      },
+      "reply": {
+        "inline": "{sent}"
+      }
     },
     {
       "cap": "sessions.resize",
       "method": "POST",
-      "path": "/v1/sessions/{s}/resize"
+      "path": "/v1/sessions/{s}/resize",
+      "req": {
+        "$ref": "#/types/ResizeBody"
+      },
+      "reply": {
+        "inline": "{resized}"
+      }
     },
     {
       "cap": "sessions.wait",
       "method": "POST",
-      "path": "/v1/sessions/{s}/wait"
+      "path": "/v1/sessions/{s}/wait",
+      "req": {
+        "$ref": "#/types/WaitBody"
+      },
+      "reply": {
+        "$ref": "#/types/WaitOutcome"
+      }
     },
     {
       "cap": "sessions.split",
       "method": "POST",
-      "path": "/v1/sessions/{s}/split"
+      "path": "/v1/sessions/{s}/split",
+      "req": {
+        "$ref": "#/types/SplitBody"
+      },
+      "reply": {
+        "$ref": "#/types/SessionInfo"
+      }
     },
     {
       "cap": "sessions.record",
       "method": "POST",
-      "path": "/v1/sessions/{s}/record"
+      "path": "/v1/sessions/{s}/record",
+      "req": {
+        "$ref": "#/types/RecordSpec"
+      },
+      "reply": {
+        "$ref": "#/types/RecordStatus"
+      }
     },
     {
       "cap": "sessions.detach",
       "method": "POST",
-      "path": "/v1/sessions/{s}/detach"
+      "path": "/v1/sessions/{s}/detach",
+      "req": {
+        "$ref": "#/types/DetachBody"
+      },
+      "reply": {
+        "inline": "{detached}"
+      }
     },
     {
       "cap": "sessions.attach",
       "method": "WS",
-      "path": "/v1/sessions/{s}/attach"
+      "path": "/v1/sessions/{s}/attach",
+      "req": {
+        "$ref": "#/types/AttachQuery"
+      },
+      "reply": {
+        "inline": "{stream}"
+      }
     },
     {
       "cap": "sessions.kill",
       "method": "DELETE",
-      "path": "/v1/sessions/{s}"
+      "path": "/v1/sessions/{s}",
+      "req": null,
+      "reply": {
+        "inline": "{killed}"
+      }
     },
     {
       "cap": "events.subscribe",
       "method": "WS",
-      "path": "/v1/events"
+      "path": "/v1/events",
+      "req": {
+        "$ref": "#/types/EventsQuery"
+      },
+      "reply": {
+        "inline": "{stream}"
+      }
     },
     {
       "cap": "views.subscribe",
       "method": "WS",
-      "path": "/v1/views"
+      "path": "/v1/views",
+      "req": {
+        "$ref": "#/types/ViewCommand"
+      },
+      "reply": {
+        "inline": "{stream}"
+      }
     },
     {
       "cap": "views.get",
       "method": "GET",
-      "path": "/v1/views/{topic}"
+      "path": "/v1/views/{topic}",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/ViewReply"
+      }
     },
     {
       "cap": "leases.list",
       "method": "GET",
-      "path": "/v1/leases"
+      "path": "/v1/leases",
+      "req": null,
+      "reply": {
+        "inline": "{leases:[{lease_id, session, kind, client, expires_at}]}"
+      }
     },
     {
       "cap": "worktrees.list",
       "method": "GET",
-      "path": "/v1/worktrees"
+      "path": "/v1/worktrees",
+      "req": null,
+      "reply": {
+        "inline": "{worktrees:[WorktreeInfo]}"
+      }
     },
     {
       "cap": "worktrees.create",
       "method": "POST",
-      "path": "/v1/worktrees"
+      "path": "/v1/worktrees",
+      "req": {
+        "$ref": "#/types/WorktreeCreateReq"
+      },
+      "reply": {
+        "$ref": "#/types/WorktreeInfo"
+      }
     },
     {
       "cap": "folders.assign",
       "method": "POST",
-      "path": "/v1/worktrees/folder"
+      "path": "/v1/worktrees/folder",
+      "req": {
+        "$ref": "#/types/FolderAssignReq"
+      },
+      "reply": {
+        "inline": "{ok}"
+      }
     },
     {
       "cap": "worktrees.sandbox_profile",
       "method": "GET",
-      "path": "/v1/worktrees/sandbox-profile"
+      "path": "/v1/worktrees/sandbox-profile",
+      "req": {
+        "$ref": "#/types/SandboxProfileQuery"
+      },
+      "reply": {
+        "$ref": "#/types/SandboxProfileReply"
+      }
     },
     {
       "cap": "worktrees.sandbox_profile_set",
       "method": "POST",
-      "path": "/v1/worktrees/sandbox-profile/set"
+      "path": "/v1/worktrees/sandbox-profile/set",
+      "req": {
+        "$ref": "#/types/SandboxProfileSetReq"
+      },
+      "reply": {
+        "$ref": "#/types/SandboxProfileReply"
+      }
     },
     {
       "cap": "zones.list",
       "method": "GET",
-      "path": "/v1/zones"
+      "path": "/v1/zones",
+      "req": {
+        "$ref": "#/types/ZoneListReq"
+      },
+      "reply": {
+        "$ref": "#/types/ZoneListReply"
+      }
     },
     {
       "cap": "zones.assign",
       "method": "POST",
-      "path": "/v1/zones/assign"
+      "path": "/v1/zones/assign",
+      "req": {
+        "$ref": "#/types/ZoneAssignReq"
+      },
+      "reply": {
+        "$ref": "#/types/ZoneAssignReply"
+      }
     },
     {
       "cap": "worktrees.open",
       "method": "POST",
-      "path": "/v1/worktrees/open"
+      "path": "/v1/worktrees/open",
+      "req": {
+        "$ref": "#/types/OpenWorktreeBody"
+      },
+      "reply": {
+        "inline": "{opened}"
+      }
     },
     {
       "cap": "skills.list",
       "method": "GET",
-      "path": "/v1/skills"
+      "path": "/v1/skills",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/SkillsList"
+      }
     },
     {
       "cap": "editor.open",
       "method": "POST",
-      "path": "/v1/editor/open"
+      "path": "/v1/editor/open",
+      "req": {
+        "$ref": "#/types/EditorOpenRequest"
+      },
+      "reply": {
+        "inline": "{queued}"
+      }
     },
     {
       "cap": "worktrees.remove",
       "method": "POST",
-      "path": "/v1/worktrees/remove"
+      "path": "/v1/worktrees/remove",
+      "req": {
+        "$ref": "#/types/WorktreeRemoveReq"
+      },
+      "reply": {
+        "$ref": "#/types/WorktreeRemoveReply"
+      }
     },
     {
       "cap": "worktrees.rename",
       "method": "POST",
-      "path": "/v1/worktrees/rename"
+      "path": "/v1/worktrees/rename",
+      "req": {
+        "$ref": "#/types/WorktreeRenameReq"
+      },
+      "reply": {
+        "$ref": "#/types/WorktreeInfo"
+      }
     },
     {
       "cap": "sidebar.reorder",
       "method": "POST",
-      "path": "/v1/sidebar/reorder"
+      "path": "/v1/sidebar/reorder",
+      "req": {
+        "$ref": "#/types/SidebarReorderReq"
+      },
+      "reply": {
+        "inline": "{ok}"
+      }
     },
     {
       "cap": "workspaces.list",
       "method": "GET",
-      "path": "/v1/workspaces"
+      "path": "/v1/workspaces",
+      "req": null,
+      "reply": {
+        "inline": "{workspaces:[WorkspaceInfo]}"
+      }
     },
     {
       "cap": "workspaces.add",
       "method": "POST",
-      "path": "/v1/workspaces"
+      "path": "/v1/workspaces",
+      "req": {
+        "$ref": "#/types/WorkspaceAddReq"
+      },
+      "reply": {
+        "$ref": "#/types/WorkspaceInfo"
+      }
     },
     {
       "cap": "workspaces.remove",
       "method": "POST",
-      "path": "/v1/workspaces/remove"
+      "path": "/v1/workspaces/remove",
+      "req": {
+        "$ref": "#/types/WorkspaceRemoveReq"
+      },
+      "reply": {
+        "$ref": "#/types/WorkspaceRemoveReply"
+      }
     },
     {
       "cap": "bindings.list",
       "method": "GET",
-      "path": "/v1/bindings"
+      "path": "/v1/bindings",
+      "req": {
+        "$ref": "#/types/BindingsQuery"
+      },
+      "reply": {
+        "$ref": "#/types/BindingsReply"
+      }
     },
     {
       "cap": "bindings.set",
       "method": "POST",
-      "path": "/v1/bindings"
+      "path": "/v1/bindings",
+      "req": {
+        "$ref": "#/types/BindingSetReq"
+      },
+      "reply": {
+        "$ref": "#/types/BindingsReply"
+      }
     },
     {
       "cap": "connections.act",
       "method": "POST",
-      "path": "/v1/connections/act"
+      "path": "/v1/connections/act",
+      "req": {
+        "$ref": "#/types/ConnectionActionReq"
+      },
+      "reply": {
+        "$ref": "#/types/BindingsReply"
+      }
     },
     {
       "cap": "pool.target_adjust",
       "method": "POST",
-      "path": "/v1/pool/target"
+      "path": "/v1/pool/target",
+      "req": {
+        "$ref": "#/types/PoolTargetReq"
+      },
+      "reply": {
+        "$ref": "#/types/PoolTargetReply"
+      }
     },
     {
       "cap": "notify.mark_read",
       "method": "POST",
-      "path": "/v1/notify/read"
+      "path": "/v1/notify/read",
+      "req": {
+        "$ref": "#/types/NotifyMarkReadReq"
+      },
+      "reply": {
+        "inline": "{ok}"
+      }
     },
     {
       "cap": "notify.mark_all_read",
       "method": "POST",
-      "path": "/v1/notify/read-all"
+      "path": "/v1/notify/read-all",
+      "req": {
+        "$ref": "#/types/NotifyMarkAllReadReq"
+      },
+      "reply": {
+        "inline": "{ok}"
+      }
     },
     {
       "cap": "git.sync",
       "method": "POST",
-      "path": "/v1/git/sync"
+      "path": "/v1/git/sync",
+      "req": {
+        "$ref": "#/types/GitSyncReq"
+      },
+      "reply": {
+        "$ref": "#/types/GitSyncReply"
+      }
     },
     {
       "cap": "git.diff",
       "method": "GET",
-      "path": "/v1/git/diff"
+      "path": "/v1/git/diff",
+      "req": {
+        "$ref": "#/types/GitDiffQuery"
+      },
+      "reply": {
+        "$ref": "#/types/GitDiffReply"
+      }
     },
     {
       "cap": "git.unstage",
       "method": "POST",
-      "path": "/v1/git/unstage"
+      "path": "/v1/git/unstage",
+      "req": {
+        "$ref": "#/types/GitUnstageReq"
+      },
+      "reply": {
+        "$ref": "#/types/GitUnstageReply"
+      }
     },
     {
       "cap": "git.discard",
       "method": "POST",
-      "path": "/v1/git/discard"
+      "path": "/v1/git/discard",
+      "req": {
+        "$ref": "#/types/GitDiscardReq"
+      },
+      "reply": {
+        "$ref": "#/types/GitDiscardReply"
+      }
     },
     {
       "cap": "git.stage_lines",
       "method": "POST",
-      "path": "/v1/git/stage-lines"
+      "path": "/v1/git/stage-lines",
+      "req": {
+        "$ref": "#/types/GitStageLinesReq"
+      },
+      "reply": {
+        "$ref": "#/types/GitStageLinesReply"
+      }
     },
     {
       "cap": "search.query",
       "method": "POST",
-      "path": "/v1/search/query"
+      "path": "/v1/search/query",
+      "req": {
+        "$ref": "#/types/SearchQueryReq"
+      },
+      "reply": {
+        "$ref": "#/types/SearchQueryReply"
+      }
     },
     {
       "cap": "search.replace",
       "method": "POST",
-      "path": "/v1/search/replace"
+      "path": "/v1/search/replace",
+      "req": {
+        "$ref": "#/types/SearchReplaceReq"
+      },
+      "reply": {
+        "$ref": "#/types/SearchReplaceReply"
+      }
     },
     {
       "cap": "issues.list",
       "method": "GET",
-      "path": "/v1/issues"
+      "path": "/v1/issues",
+      "req": {
+        "$ref": "#/types/IssuesQuery"
+      },
+      "reply": {
+        "inline": "{issues, cursor, complete, incomplete}"
+      }
     },
     {
       "cap": "issues.create",
       "method": "POST",
-      "path": "/v1/issues"
+      "path": "/v1/issues",
+      "req": {
+        "inline": "{IssueDraft}"
+      },
+      "reply": {
+        "inline": "{Issue}"
+      }
     },
     {
       "cap": "issues.get",
       "method": "GET",
-      "path": "/v1/issues/{id}"
+      "path": "/v1/issues/{id}",
+      "req": {
+        "$ref": "#/types/IssueRepoQuery"
+      },
+      "reply": {
+        "inline": "{IssueDetail}"
+      }
     },
     {
       "cap": "issues.update",
       "method": "POST",
-      "path": "/v1/issues/{id}"
+      "path": "/v1/issues/{id}",
+      "req": {
+        "inline": "{IssuePatch}"
+      },
+      "reply": {
+        "inline": "{Issue}"
+      }
     },
     {
       "cap": "issues.comment",
       "method": "POST",
-      "path": "/v1/issues/{id}/comment"
+      "path": "/v1/issues/{id}/comment",
+      "req": {
+        "$ref": "#/types/CommentBody"
+      },
+      "reply": {
+        "inline": "{commented}"
+      }
     },
     {
       "cap": "dispatches.list",
       "method": "GET",
-      "path": "/v1/dispatches"
+      "path": "/v1/dispatches",
+      "req": {
+        "$ref": "#/types/DispatchesQuery"
+      },
+      "reply": {
+        "inline": "{dispatches, truncated, next_before}"
+      }
     },
     {
       "cap": "dispatches.put",
       "method": "POST",
-      "path": "/v1/dispatches"
+      "path": "/v1/dispatches",
+      "req": {
+        "$ref": "#/types/DispatchPutReq"
+      },
+      "reply": {
+        "inline": "{AgentDispatch}"
+      }
     },
     {
       "cap": "dispatches.set_status",
       "method": "POST",
-      "path": "/v1/dispatches/{id}/status"
+      "path": "/v1/dispatches/{id}/status",
+      "req": {
+        "$ref": "#/types/DispatchStatusBody"
+      },
+      "reply": {
+        "inline": "{id, status}"
+      }
     },
     {
       "cap": "dispatches.report",
       "method": "POST",
-      "path": "/v1/dispatches/{id}/report"
+      "path": "/v1/dispatches/{id}/report",
+      "req": {
+        "inline": "{text, token}"
+      },
+      "reply": {
+        "inline": "{id, bytes, pass_without_gate_evidence}"
+      }
     },
     {
       "cap": "dispatches.note",
       "method": "POST",
-      "path": "/v1/dispatches/{id}/note"
+      "path": "/v1/dispatches/{id}/note",
+      "req": {
+        "inline": "{text, token}"
+      },
+      "reply": {
+        "inline": "{id, note_id, created_at_ms}"
+      }
     },
     {
       "cap": "preview.fetch",
       "method": "POST",
-      "path": "/v1/preview/fetch"
+      "path": "/v1/preview/fetch",
+      "req": {
+        "$ref": "#/types/PreviewFetchRequest"
+      },
+      "reply": {
+        "$ref": "#/types/PreviewFetchReply"
+      }
     },
     {
       "cap": "git.status",
       "method": "GET",
-      "path": "/v1/git/status"
+      "path": "/v1/git/status",
+      "req": {
+        "$ref": "#/types/WorktreeQuery"
+      },
+      "reply": {
+        "$ref": "#/types/GitStatusReply"
+      }
     },
     {
       "cap": "git.stage",
       "method": "POST",
-      "path": "/v1/git/stage"
+      "path": "/v1/git/stage",
+      "req": {
+        "$ref": "#/types/StageBody"
+      },
+      "reply": {
+        "inline": "{staged}"
+      }
     },
     {
       "cap": "git.commit",
       "method": "POST",
-      "path": "/v1/git/commit"
+      "path": "/v1/git/commit",
+      "req": {
+        "$ref": "#/types/CommitBody"
+      },
+      "reply": {
+        "inline": "{commit}"
+      }
     },
     {
       "cap": "merge.list",
       "method": "GET",
-      "path": "/v1/merge/list"
+      "path": "/v1/merge/list",
+      "req": {
+        "$ref": "#/types/WorktreeQuery"
+      },
+      "reply": {
+        "inline": "{queue}"
+      }
     },
     {
       "cap": "merge.add",
       "method": "POST",
-      "path": "/v1/merge/add"
+      "path": "/v1/merge/add",
+      "req": {
+        "$ref": "#/types/MergeBody"
+      },
+      "reply": {
+        "inline": "{queued, message}"
+      }
     },
     {
       "cap": "merge.clear",
       "method": "POST",
-      "path": "/v1/merge/clear"
+      "path": "/v1/merge/clear",
+      "req": {
+        "$ref": "#/types/MergeBody"
+      },
+      "reply": {
+        "inline": "{cleared}"
+      }
     },
     {
       "cap": "pr.status",
       "method": "GET",
-      "path": "/v1/pr/status"
+      "path": "/v1/pr/status",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/PrStatusReply"
+      }
     },
     {
       "cap": "pr_queue.list",
       "method": "GET",
-      "path": "/v1/pr_queue"
+      "path": "/v1/pr_queue",
+      "req": {
+        "$ref": "#/types/PrQueueQuery"
+      },
+      "reply": {
+        "$ref": "#/types/PrQueueListReply"
+      }
     },
     {
       "cap": "pr_queue.add",
       "method": "POST",
-      "path": "/v1/pr_queue/add"
+      "path": "/v1/pr_queue/add",
+      "req": {
+        "$ref": "#/types/PrQueueAddReq"
+      },
+      "reply": {
+        "$ref": "#/types/PrQueueAddReply"
+      }
     },
     {
       "cap": "pr_queue.refresh",
       "method": "POST",
-      "path": "/v1/pr_queue/refresh"
+      "path": "/v1/pr_queue/refresh",
+      "req": {
+        "$ref": "#/types/PrQueueRefreshReq"
+      },
+      "reply": {
+        "$ref": "#/types/PrQueueRefreshReply"
+      }
     },
     {
       "cap": "shares.start",
       "method": "POST",
-      "path": "/v1/shares/start"
+      "path": "/v1/shares/start",
+      "req": {
+        "$ref": "#/types/ShareStartReq"
+      },
+      "reply": {
+        "$ref": "#/types/ShareStartReply"
+      }
     },
     {
       "cap": "shares.stop",
       "method": "POST",
-      "path": "/v1/shares/stop"
+      "path": "/v1/shares/stop",
+      "req": {
+        "$ref": "#/types/ShareStopReq"
+      },
+      "reply": {
+        "$ref": "#/types/ShareStopReply"
+      }
     },
     {
       "cap": "forwards.add",
       "method": "POST",
-      "path": "/v1/forwards/add"
+      "path": "/v1/forwards/add",
+      "req": {
+        "$ref": "#/types/ForwardAddReq"
+      },
+      "reply": {
+        "$ref": "#/types/ForwardAddReply"
+      }
     },
     {
       "cap": "forwards.remove",
       "method": "POST",
-      "path": "/v1/forwards/remove"
+      "path": "/v1/forwards/remove",
+      "req": {
+        "$ref": "#/types/ForwardRemoveReq"
+      },
+      "reply": {
+        "$ref": "#/types/ForwardRemoveReply"
+      }
     },
     {
       "cap": "info.get",
       "method": "GET",
-      "path": "/v1/info"
+      "path": "/v1/info",
+      "req": {
+        "$ref": "#/types/InfoQuery"
+      },
+      "reply": {
+        "$ref": "#/types/InfoReply"
+      }
     },
     {
       "cap": "placement.inspect",
       "method": "POST",
-      "path": "/v1/placement/inspect"
+      "path": "/v1/placement/inspect",
+      "req": {
+        "$ref": "#/types/PlacementInspectQuery"
+      },
+      "reply": {
+        "$ref": "#/types/PlacementInspectReply"
+      }
     },
     {
       "cap": "ci.runs",
       "method": "GET",
-      "path": "/v1/ci/runs"
+      "path": "/v1/ci/runs",
+      "req": {
+        "$ref": "#/types/CiRunsQuery"
+      },
+      "reply": {
+        "$ref": "#/types/CiRunsReply"
+      }
     },
     {
       "cap": "ci.logs",
       "method": "GET",
-      "path": "/v1/ci/logs"
+      "path": "/v1/ci/logs",
+      "req": {
+        "inline": "{worktree, run, job, tail_lines}"
+      },
+      "reply": {
+        "$ref": "#/types/CiLogsReply"
+      }
     },
     {
       "cap": "ci.rerun",
       "method": "POST",
-      "path": "/v1/ci/rerun"
+      "path": "/v1/ci/rerun",
+      "req": {
+        "$ref": "#/types/CiRerunReq"
+      },
+      "reply": {
+        "$ref": "#/types/CiRerunReply"
+      }
     },
     {
       "cap": "ci.cancel",
       "method": "POST",
-      "path": "/v1/ci/cancel"
+      "path": "/v1/ci/cancel",
+      "req": {
+        "$ref": "#/types/CiCancelReq"
+      },
+      "reply": {
+        "$ref": "#/types/CiCancelReply"
+      }
     },
     {
       "cap": "ci.trigger",
       "method": "POST",
-      "path": "/v1/ci/trigger"
+      "path": "/v1/ci/trigger",
+      "req": {
+        "$ref": "#/types/CiTriggerReq"
+      },
+      "reply": {
+        "$ref": "#/types/CiTriggerReply"
+      }
     },
     {
       "cap": "agent.sessions",
       "method": "GET",
-      "path": "/v1/agent/sessions"
+      "path": "/v1/agent/sessions",
+      "req": {
+        "$ref": "#/types/AgentSessionsQuery"
+      },
+      "reply": {
+        "inline": "{sessions:[SessionRecord]}"
+      }
     },
     {
       "cap": "notify.push",
       "method": "POST",
-      "path": "/v1/notify"
+      "path": "/v1/notify",
+      "req": {
+        "$ref": "#/types/PushedNote"
+      },
+      "reply": {
+        "inline": "{id}"
+      }
     },
     {
       "cap": "automations.list",
       "method": "GET",
-      "path": "/v1/automations"
+      "path": "/v1/automations",
+      "req": null,
+      "reply": {
+        "inline": "{rules:[AutomationRuleInfo]}"
+      }
     },
     {
       "cap": "automations.test",
       "method": "POST",
-      "path": "/v1/automations/test"
+      "path": "/v1/automations/test",
+      "req": {
+        "$ref": "#/types/AutomationTestRequest"
+      },
+      "reply": {
+        "$ref": "#/types/AutomationTestReply"
+      }
     },
     {
       "cap": "tools.run",
       "method": "POST",
-      "path": "/v1/tools/run"
+      "path": "/v1/tools/run",
+      "req": {
+        "$ref": "#/types/ToolRunRequest"
+      },
+      "reply": {
+        "$ref": "#/types/SessionInfo"
+      }
     },
     {
       "cap": "overview.get",
       "method": "POST",
-      "path": "/v1/overview"
+      "path": "/v1/overview",
+      "req": {
+        "$ref": "#/types/OverviewRequest"
+      },
+      "reply": {
+        "$ref": "#/types/OverviewReply"
+      }
     },
     {
       "cap": "producers.status",
       "method": "POST",
-      "path": "/v1/producers/status"
+      "path": "/v1/producers/status",
+      "req": {
+        "$ref": "#/types/EmptyRequest"
+      },
+      "reply": {
+        "$ref": "#/types/ProducersStatusReply"
+      }
     },
     {
       "cap": "notifications.list",
       "method": "POST",
-      "path": "/v1/notifications/list"
+      "path": "/v1/notifications/list",
+      "req": {
+        "$ref": "#/types/NotificationsListRequest"
+      },
+      "reply": {
+        "$ref": "#/types/NotificationsListReply"
+      }
     },
     {
       "cap": "notifications.ack",
       "method": "POST",
-      "path": "/v1/notifications/ack"
+      "path": "/v1/notifications/ack",
+      "req": {
+        "$ref": "#/types/NotificationsAckRequest"
+      },
+      "reply": {
+        "$ref": "#/types/NotificationsAckReply"
+      }
     },
     {
       "cap": "automations.put",
       "method": "POST",
-      "path": "/v1/automations/put"
+      "path": "/v1/automations/put",
+      "req": {
+        "$ref": "#/types/LeadRulePut"
+      },
+      "reply": {
+        "$ref": "#/types/LeadRulePutReply"
+      }
     },
     {
       "cap": "automations.rm",
       "method": "POST",
-      "path": "/v1/automations/rm"
+      "path": "/v1/automations/rm",
+      "req": {
+        "$ref": "#/types/LeadRuleRm"
+      },
+      "reply": {
+        "$ref": "#/types/LeadRuleRmReply"
+      }
     },
     {
       "cap": "automations.enable",
       "method": "POST",
-      "path": "/v1/automations/enable"
+      "path": "/v1/automations/enable",
+      "req": {
+        "$ref": "#/types/LeadRuleEnable"
+      },
+      "reply": {
+        "$ref": "#/types/LeadRuleEnableReply"
+      }
     },
     {
       "cap": "automations.runs",
       "method": "POST",
-      "path": "/v1/automations/runs"
+      "path": "/v1/automations/runs",
+      "req": {
+        "$ref": "#/types/AutomationRunsQuery"
+      },
+      "reply": {
+        "$ref": "#/types/AutomationRunsReply"
+      }
     },
     {
       "cap": "approvals.list",
       "method": "POST",
-      "path": "/v1/approvals/list"
+      "path": "/v1/approvals/list",
+      "req": {
+        "$ref": "#/types/ApprovalsListRequest"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalsListReply"
+      }
     },
     {
       "cap": "approvals.request",
       "method": "POST",
-      "path": "/v1/approvals/request"
+      "path": "/v1/approvals/request",
+      "req": {
+        "$ref": "#/types/ApprovalRequest"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalsRequestReply"
+      }
     },
     {
       "cap": "approvals.resolve",
       "method": "POST",
-      "path": "/v1/approvals/resolve"
+      "path": "/v1/approvals/resolve",
+      "req": {
+        "$ref": "#/types/ApprovalResolve"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalResolvedReply"
+      }
     },
     {
       "cap": "merge.drain",
       "method": "POST",
-      "path": "/v1/merge/drain"
+      "path": "/v1/merge/drain",
+      "req": {
+        "$ref": "#/types/MergeDrainRequest"
+      },
+      "reply": {
+        "$ref": "#/types/MergeDrainReply"
+      }
     },
     {
       "cap": "automations.pause",
       "method": "POST",
-      "path": "/v1/automations/pause"
+      "path": "/v1/automations/pause",
+      "req": {
+        "$ref": "#/types/EmptyRequest"
+      },
+      "reply": {
+        "$ref": "#/types/AutomationsPauseReply"
+      }
     },
     {
       "cap": "automations.resume",
       "method": "POST",
-      "path": "/v1/automations/resume"
+      "path": "/v1/automations/resume",
+      "req": {
+        "$ref": "#/types/EmptyRequest"
+      },
+      "reply": {
+        "$ref": "#/types/AutomationsPauseReply"
+      }
     },
     {
       "cap": "approvals.redeem",
       "method": "POST",
-      "path": "/v1/approvals/redeem"
+      "path": "/v1/approvals/redeem",
+      "req": {
+        "$ref": "#/types/ApprovalRedeem"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalAnswerReply"
+      }
     },
     {
       "cap": "approvals.answer",
       "method": "POST",
-      "path": "/v1/approvals/answer"
+      "path": "/v1/approvals/answer",
+      "req": {
+        "$ref": "#/types/ApprovalAnswer"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalAnswerReply"
+      }
     },
     {
       "cap": "automations.halt",
       "method": "POST",
-      "path": "/v1/automations/halt"
+      "path": "/v1/automations/halt",
+      "req": {
+        "$ref": "#/types/HaltRequest"
+      },
+      "reply": {
+        "$ref": "#/types/HaltReply"
+      }
     },
     {
       "cap": "workers.spawn",
       "method": "POST",
-      "path": "/v1/workers/spawn"
+      "path": "/v1/workers/spawn",
+      "req": {
+        "$ref": "#/types/WorkerSpawnRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerSpawnReply"
+      }
     },
     {
       "cap": "workers.list",
       "method": "POST",
-      "path": "/v1/workers/list"
+      "path": "/v1/workers/list",
+      "req": {
+        "$ref": "#/types/WorkerListRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerListReply"
+      }
     },
     {
       "cap": "workers.status",
       "method": "POST",
-      "path": "/v1/workers/status"
+      "path": "/v1/workers/status",
+      "req": {
+        "$ref": "#/types/WorkerIdRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerStatusReply"
+      }
     },
     {
       "cap": "workers.transcript",
       "method": "POST",
-      "path": "/v1/workers/transcript"
+      "path": "/v1/workers/transcript",
+      "req": {
+        "$ref": "#/types/WorkerTranscriptRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerTranscriptReply"
+      }
     },
     {
       "cap": "workers.send",
       "method": "POST",
-      "path": "/v1/workers/send"
+      "path": "/v1/workers/send",
+      "req": {
+        "$ref": "#/types/WorkerSendRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerSendReply"
+      }
     },
     {
       "cap": "workers.interrupt",
       "method": "POST",
-      "path": "/v1/workers/interrupt"
+      "path": "/v1/workers/interrupt",
+      "req": {
+        "$ref": "#/types/WorkerIdRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerInterruptReply"
+      }
     },
     {
       "cap": "workers.collect",
       "method": "POST",
-      "path": "/v1/workers/collect"
+      "path": "/v1/workers/collect",
+      "req": {
+        "$ref": "#/types/WorkerIdRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerCollectReply"
+      }
     },
     {
       "cap": "workers.cancel",
       "method": "POST",
-      "path": "/v1/workers/cancel"
+      "path": "/v1/workers/cancel",
+      "req": {
+        "$ref": "#/types/WorkerIdRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerCancelReply"
+      }
     },
     {
       "cap": "workers.approve",
       "method": "POST",
-      "path": "/v1/workers/approve"
+      "path": "/v1/workers/approve",
+      "req": {
+        "$ref": "#/types/WorkerApproveRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerApproveReply"
+      }
     },
     {
       "cap": "mcp_proxy.profile_env",
       "method": "POST",
-      "path": "/v1/mcp_proxy/profile_env"
+      "path": "/v1/mcp_proxy/profile_env",
+      "req": {
+        "$ref": "#/types/ProfileEnvRequest"
+      },
+      "reply": {
+        "$ref": "#/types/ProfileEnvReply"
+      }
     },
     {
       "cap": "mcp_proxy.status",
       "method": "GET",
-      "path": "/v1/mcp_proxy/status"
+      "path": "/v1/mcp_proxy/status",
+      "req": null,
+      "reply": {
+        "inline": "{enabled, daemon_owned, upstreams}"
+      }
     },
     {
       "cap": "mcp_proxy.reload",
       "method": "POST",
-      "path": "/v1/mcp_proxy/reload"
+      "path": "/v1/mcp_proxy/reload",
+      "req": null,
+      "reply": {
+        "inline": "{actions, tools_changed}"
+      }
     },
     {
       "cap": "plugins.status",
       "method": "GET",
-      "path": "/v1/plugins/status"
+      "path": "/v1/plugins/status",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/PluginsStatusReply"
+      }
     },
     {
       "cap": "calendar.events",
       "method": "GET",
-      "path": "/v1/calendar/events"
+      "path": "/v1/calendar/events",
+      "req": {
+        "$ref": "#/types/CalendarQuery"
+      },
+      "reply": {
+        "inline": "{events, skipped_rows, incomplete}"
+      }
     },
     {
       "cap": "calendar.clocks",
       "method": "GET",
-      "path": "/v1/calendar/clocks"
+      "path": "/v1/calendar/clocks",
+      "req": null,
+      "reply": {
+        "inline": "{clocks}"
+      }
     },
     {
       "cap": "pairings.list",
       "method": "GET",
-      "path": "/v1/pairings"
+      "path": "/v1/pairings",
+      "req": null,
+      "reply": {
+        "inline": "{pairings}"
+      }
     },
     {
       "cap": "pairings.issue",
       "method": "POST",
-      "path": "/v1/pairings"
+      "path": "/v1/pairings",
+      "req": {
+        "$ref": "#/types/IssueBody"
+      },
+      "reply": {
+        "inline": "{pairing_id, code, scopes, expires_at}"
+      }
     },
     {
       "cap": "pairings.revoke",
       "method": "DELETE",
-      "path": "/v1/pairings/{id}"
+      "path": "/v1/pairings/{id}",
+      "req": null,
+      "reply": {
+        "inline": "{revoked}"
+      }
     },
     {
       "cap": "pairings.approve",
       "method": "POST",
-      "path": "/v1/pairings/{id}/approve"
+      "path": "/v1/pairings/{id}/approve",
+      "req": null,
+      "reply": {
+        "inline": "{approved}"
+      }
     },
     {
       "cap": "daemon.shutdown",
       "method": "POST",
-      "path": "/v1/daemon/shutdown"
+      "path": "/v1/daemon/shutdown",
+      "req": null,
+      "reply": {
+        "inline": "{shutdown}"
+      }
+    }
+  ],
+  "public": [
+    {
+      "method": "GET",
+      "path": "/health",
+      "req": null,
+      "reply": {
+        "inline": "{ok}"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/pair",
+      "req": null,
+      "reply": null
+    },
+    {
+      "method": "POST",
+      "path": "/v1/pair",
+      "req": {
+        "$ref": "#/types/PairBody"
+      },
+      "reply": {
+        "$ref": "#/types/PairReply"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/v1/events/sse",
+      "req": {
+        "$ref": "#/types/EventsQuery"
+      },
+      "reply": null
     }
   ],
   "types": {
+    "ApprovalAnswer": {
+      "$ref": "#/definitions/ApprovalAnswer"
+    },
+    "Decision": {
+      "$ref": "#/definitions/Decision"
+    },
     "ActionRouteKind": {
       "$ref": "#/definitions/ActionRouteKind"
     },
@@ -805,6 +1595,9 @@
     },
     "CiRunsReply": {
       "$ref": "#/definitions/CiRunsReply"
+    },
+    "EmptyRequest": {
+      "$ref": "#/definitions/EmptyRequest"
     },
     "CiLogsReply": {
       "$ref": "#/definitions/CiLogsReply"
@@ -1100,12 +1893,6 @@
     "ContainersView": {
       "$ref": "#/definitions/ContainersView"
     },
-    "LeadMeterView": {
-      "$ref": "#/definitions/LeadMeterView"
-    },
-    "LeadStatusView": {
-      "$ref": "#/definitions/LeadStatusView"
-    },
     "PluginCountersView": {
       "$ref": "#/definitions/PluginCountersView"
     },
@@ -1114,6 +1901,12 @@
     },
     "PluginsView": {
       "$ref": "#/definitions/PluginsView"
+    },
+    "LeadMeterView": {
+      "$ref": "#/definitions/LeadMeterView"
+    },
+    "LeadStatusView": {
+      "$ref": "#/definitions/LeadStatusView"
     },
     "ShareStartReq": {
       "$ref": "#/definitions/ShareStartReq"
@@ -1238,14 +2031,217 @@
     "WorkerApproveRequest": {
       "$ref": "#/definitions/WorkerApproveRequest"
     },
-    "ApprovalAnswer": {
-      "$ref": "#/definitions/ApprovalAnswer"
+    "OverviewRequest": {
+      "$ref": "#/definitions/OverviewRequest"
     },
-    "Decision": {
-      "$ref": "#/definitions/Decision"
+    "OverviewReply": {
+      "$ref": "#/definitions/OverviewReply"
+    },
+    "WorktreeView": {
+      "$ref": "#/definitions/WorktreeView"
+    },
+    "RosterView": {
+      "$ref": "#/definitions/RosterView"
+    },
+    "QueueView": {
+      "$ref": "#/definitions/QueueView"
+    },
+    "OverviewCiView": {
+      "$ref": "#/definitions/OverviewCiView"
+    },
+    "NotificationCounts": {
+      "$ref": "#/definitions/NotificationCounts"
+    },
+    "OverviewCalendarView": {
+      "$ref": "#/definitions/OverviewCalendarView"
+    },
+    "Notification": {
+      "$ref": "#/definitions/Notification"
+    },
+    "NotificationKind": {
+      "$ref": "#/definitions/NotificationKind"
+    },
+    "NotificationsListRequest": {
+      "$ref": "#/definitions/NotificationsListRequest"
+    },
+    "NotificationsAckRequest": {
+      "$ref": "#/definitions/NotificationsAckRequest"
+    },
+    "NotificationsListReply": {
+      "$ref": "#/definitions/NotificationsListReply"
+    },
+    "NotificationsAckReply": {
+      "$ref": "#/definitions/NotificationsAckReply"
+    },
+    "ApprovalView": {
+      "$ref": "#/definitions/ApprovalView"
+    },
+    "PendingApproval": {
+      "$ref": "#/definitions/PendingApproval"
+    },
+    "ApprovalRequest": {
+      "$ref": "#/definitions/ApprovalRequest"
+    },
+    "ApprovalResolve": {
+      "$ref": "#/definitions/ApprovalResolve"
+    },
+    "ApprovalRedeem": {
+      "$ref": "#/definitions/ApprovalRedeem"
+    },
+    "ApprovalsListRequest": {
+      "$ref": "#/definitions/ApprovalsListRequest"
+    },
+    "ApprovalsListReply": {
+      "$ref": "#/definitions/ApprovalsListReply"
+    },
+    "ApprovalsRequestReply": {
+      "$ref": "#/definitions/ApprovalsRequestReply"
+    },
+    "ApprovalResolvedReply": {
+      "$ref": "#/definitions/ApprovalResolvedReply"
+    },
+    "ApprovalAnswerReply": {
+      "$ref": "#/definitions/ApprovalAnswerReply"
+    },
+    "LeadRulePut": {
+      "$ref": "#/definitions/LeadRulePut"
+    },
+    "LeadRulePutReply": {
+      "$ref": "#/definitions/LeadRulePutReply"
+    },
+    "LeadRuleRm": {
+      "$ref": "#/definitions/LeadRuleRm"
+    },
+    "LeadRuleRmReply": {
+      "$ref": "#/definitions/LeadRuleRmReply"
+    },
+    "LeadRuleEnable": {
+      "$ref": "#/definitions/LeadRuleEnable"
+    },
+    "LeadRuleEnableReply": {
+      "$ref": "#/definitions/LeadRuleEnableReply"
+    },
+    "AutomationRunsQuery": {
+      "$ref": "#/definitions/AutomationRunsQuery"
+    },
+    "AutomationRunsReply": {
+      "$ref": "#/definitions/AutomationRunsReply"
+    },
+    "AutomationRunRow": {
+      "$ref": "#/definitions/AutomationRunRow"
+    },
+    "HaltRequest": {
+      "$ref": "#/definitions/HaltRequest"
+    },
+    "HaltReply": {
+      "$ref": "#/definitions/HaltReply"
+    },
+    "MergeDrainRequest": {
+      "$ref": "#/definitions/MergeDrainRequest"
+    },
+    "MergeDrainReply": {
+      "$ref": "#/definitions/MergeDrainReply"
+    },
+    "AutomationsPauseRequest": {
+      "$ref": "#/definitions/AutomationsPauseRequest"
+    },
+    "AutomationsPauseReply": {
+      "$ref": "#/definitions/AutomationsPauseReply"
+    },
+    "ProducersStatusReply": {
+      "$ref": "#/definitions/ProducersStatusReply"
+    },
+    "ProducerKindStatus": {
+      "$ref": "#/definitions/ProducerKindStatus"
+    },
+    "InboxAccountStatus": {
+      "$ref": "#/definitions/InboxAccountStatus"
+    },
+    "WorkerApprovalView": {
+      "$ref": "#/definitions/WorkerApprovalView"
+    },
+    "WorkerView": {
+      "$ref": "#/definitions/WorkerView"
+    },
+    "WorkerListReply": {
+      "$ref": "#/definitions/WorkerListReply"
+    },
+    "WorkerEventView": {
+      "$ref": "#/definitions/WorkerEventView"
+    },
+    "WorkerTranscriptReply": {
+      "$ref": "#/definitions/WorkerTranscriptReply"
+    },
+    "WorkerCollectReply": {
+      "$ref": "#/definitions/WorkerCollectReply"
+    },
+    "WorkerArtifactView": {
+      "$ref": "#/definitions/WorkerArtifactView"
+    },
+    "WorkerSpawnReply": {
+      "$ref": "#/definitions/WorkerSpawnReply"
+    },
+    "WorkerStatusReply": {
+      "$ref": "#/definitions/WorkerStatusReply"
+    },
+    "WorkerSendReply": {
+      "$ref": "#/definitions/WorkerSendReply"
+    },
+    "WorkerInterruptReply": {
+      "$ref": "#/definitions/WorkerInterruptReply"
+    },
+    "WorkerCancelReply": {
+      "$ref": "#/definitions/WorkerCancelReply"
+    },
+    "WorkerApproveReply": {
+      "$ref": "#/definitions/WorkerApproveReply"
+    },
+    "GitStatusReply": {
+      "$ref": "#/definitions/GitStatusReply"
+    },
+    "PrStatusReply": {
+      "$ref": "#/definitions/PrStatusReply"
+    },
+    "CiRunsQuery": {
+      "$ref": "#/definitions/CiRunsQuery"
+    },
+    "ProfileEnvRequest": {
+      "$ref": "#/definitions/ProfileEnvRequest"
+    },
+    "ProfileEnvReply": {
+      "$ref": "#/definitions/ProfileEnvReply"
+    },
+    "ProfileServerEnv": {
+      "$ref": "#/definitions/ProfileServerEnv"
     }
   },
   "definitions": {
+    "ApprovalAnswer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "notification_id": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "decision": {
+          "$ref": "#/definitions/Decision"
+        }
+      },
+      "required": [
+        "notification_id",
+        "decision"
+      ],
+      "description": "`approvals.answer`: answer one pending request named by its notification id."
+    },
+    "Decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "reject"
+      ],
+      "description": "What a human decided."
+    },
     "ActionRouteKind": {
       "oneOf": [
         {
@@ -2430,7 +3426,7 @@
         },
         "code": {
           "type": "string",
-          "description": "Porcelain-style two-letter code (`\"M \"`, `\" M\"`, `\"??\"`, …)."
+          "description": "Porcelain-style two-letter code."
         },
         "blob": {
           "type": "string",
@@ -2441,7 +3437,7 @@
         "path",
         "code"
       ],
-      "description": "One changed file in a worktree (the mobile stage/commit contract)."
+      "description": "One changed file in a worktree's git status response."
     },
     "PrStatusRow": {
       "type": "object",
@@ -2488,7 +3484,7 @@
         "url",
         "fetched_at"
       ],
-      "description": "One worktree's cached PR facts (the `pr.status` verb). Projected from the\ndaemon's `pr_cache` table — a TTL'd read-through cache of the forge's\nanswer, so `fetched_at` tells the client how stale the row is (the forge\nitself stays the source of truth)."
+      "description": "One worktree's cached PR facts."
     },
     "PrQueueChecks": {
       "type": "object",
@@ -3024,7 +4020,9 @@
         "worktree": {
           "type": "string"
         },
-        "runs": true,
+        "runs": {
+          "description": "Provider-neutral bounded CI rows."
+        },
         "discarded_rows": {
           "type": "integer",
           "format": "uint",
@@ -3095,6 +4093,11 @@
         }
       },
       "description": "Provider operations advertised to a CI view consumer."
+    },
+    "EmptyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Empty request body for routes that do not accept options."
     },
     "CiLogsReply": {
       "type": "object",
@@ -4777,6 +5780,120 @@
         }
       ]
     },
+    "ConnectionRow": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string",
+          "description": "The client that uses the account (`claude`, `linear`, `agents`)."
+        },
+        "owner_kind": {
+          "$ref": "#/definitions/ConnectionOwnerKind"
+        },
+        "owner": {
+          "type": "string",
+          "description": "Stable id of the owner that applies this row's actions."
+        },
+        "scope": {
+          "type": "string",
+          "description": "What the row's permission covers (`workspace thegn`, `issue tracker`)."
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The capabilities inside that scope.",
+          "default": []
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ConnectionActionState"
+          },
+          "description": "Every action, supported or explained.",
+          "default": []
+        }
+      },
+      "required": [
+        "provider",
+        "account",
+        "client",
+        "owner_kind",
+        "owner",
+        "scope"
+      ],
+      "description": "One account or agent-access target and its owner. It never carries a\ncredential value, a URL or a credential path."
+    },
+    "ConnectionOwnerKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "provider",
+          "description": "The configured provider that holds the account."
+        },
+        {
+          "type": "string",
+          "const": "policy",
+          "description": "The policy owner that decides which agents may use it."
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "An owner kind this build cannot name; its actions are refused."
+        }
+      ],
+      "description": "Who applies a Connections action."
+    },
+    "ConnectionActionState": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/ConnectionAction"
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the owner cannot do this here. Present when `supported` is false."
+        }
+      },
+      "required": [
+        "action",
+        "supported"
+      ],
+      "description": "Whether one action can be taken on a row, and why not when it cannot."
+    },
+    "ConnectionAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "reconnect",
+            "replace_credential",
+            "disconnect",
+            "grant",
+            "revoke"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "What an older peer reads for an action a newer one adds. Never\ndispatched: `connections.act` refuses it."
+        }
+      ],
+      "description": "An access control a Connections row can name."
+    },
     "BindingSetReq": {
       "type": "object",
       "additionalProperties": false,
@@ -4810,6 +5927,55 @@
         "kind"
       ],
       "description": "`bindings.set`: pin (`name`) or clear (no `name`) a binding. The scope is\nthe worktree's workspace, as in the TUI's pickers."
+    },
+    "ConnectionActionReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "$ref": "#/definitions/ConnectionOwnerKind"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "action": {
+          "$ref": "#/definitions/ConnectionAction"
+        }
+      },
+      "required": [
+        "worktree",
+        "provider",
+        "account",
+        "client",
+        "owner_kind",
+        "owner",
+        "scope",
+        "action"
+      ],
+      "description": "`connections.act`: apply one confirmed action to exactly the row the\nconfirmation showed. The daemon rebuilds its inventory and refuses when the\nidentity, owner or scope no longer match. There is no credential field:\nthe owner reads its own store."
     },
     "WorkspaceInfo": {
       "type": "object",
@@ -5622,65 +6788,65 @@
     },
     "TopicId": {
       "type": "string",
-      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `lead`, `containers`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
+      "description": "A view topic: `sessions`, `worktrees`, `status`, `config`, `weather`, `metrics`, `usage`, `notifications`, `pipeline`, `shares`, `containers`, `plugins`, `calendar:<yyyy-mm>` or `panel:<percent-encoded worktree path>`; any other string is an unknown topic."
     },
     "ViewReply": {
-    "type": "object",
-    "properties": {
-      "topic": {
-        "$ref": "#/definitions/TopicId"
+      "type": "object",
+      "properties": {
+        "topic": {
+          "$ref": "#/definitions/TopicId"
+        },
+        "epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The daemon instance this answer came from (the `epoch` of its frames).",
+          "default": 0
+        },
+        "incarnation": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The topic's incarnation when it is being streamed; `0` for a one-shot\nread of a topic nobody subscribes to.",
+          "default": 0
+        },
+        "rev": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The topic's revision when it is being streamed to a subscriber; `0` for\na one-shot read of a topic nobody subscribes to (there is no stream to\norder against).",
+          "default": 0
+        },
+        "schema": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "A persisted warm body that is being refreshed in the background.",
+          "default": false
+        },
+        "stale_since_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When that persisted body was written (Unix ms): present only with\n`stale`, and only when the writer recorded a time."
+        },
+        "body": {
+          "description": "The body, typed by the topic (see [`ViewData`]).",
+          "default": null
+        }
       },
-      "epoch": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0,
-        "description": "The daemon instance this answer came from (the `epoch` of its frames).",
-        "default": 0
-      },
-      "incarnation": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0,
-        "description": "The topic's incarnation when it is being streamed; `0` for a one-shot\nread of a topic nobody subscribes to.",
-        "default": 0
-      },
-      "rev": {
-        "type": "integer",
-        "format": "uint64",
-        "minimum": 0,
-        "description": "The topic's revision when it is being streamed to a subscriber; `0` for\na one-shot read of a topic nobody subscribes to (there is no stream to\norder against).",
-        "default": 0
-      },
-      "schema": {
-        "type": "integer",
-        "format": "uint32",
-        "minimum": 0,
-        "default": 0
-      },
-      "stale": {
-        "type": "boolean",
-        "description": "A persisted warm body that is being refreshed in the background.",
-        "default": false
-      },
-      "stale_since_ms": {
-        "type": [
-          "integer",
-          "null"
-        ],
-        "format": "uint64",
-        "minimum": 0,
-        "description": "When that persisted body was written (Unix ms): present only with\n`stale`, and only when the writer recorded a time."
-      },
-      "body": {
-        "description": "The body, typed by the topic (see [`ViewData`]).",
-        "default": null
-      }
+      "required": [
+        "topic"
+      ],
+      "description": "`GET /v1/views/{topic}`: the current body of one topic."
     },
-    "required": [
-      "topic"
-    ],
-    "description": "`GET /v1/views/{topic}`: the current body of one topic."
-  },
     "SessionsView": {
       "type": "object",
       "properties": {
@@ -6694,35 +7860,6 @@
       },
       "description": "Open ingress shares and port forwards. This is user-level because URLs may\ncontain credentials or private access tokens."
     },
-    "LeadMeterView": {
-      "type": "object",
-      "properties": {
-        "used": { "type": "integer", "format": "uint32", "minimum": 0, "default": 0 },
-        "limit": { "type": "integer", "format": "uint32", "minimum": 0, "default": 0 }
-      }
-    },
-    "LeadStatusView": {
-      "type": "object",
-      "properties": {
-        "configured": { "type": "boolean", "default": false },
-        "state": { "type": "string", "description": "LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.", "default": "" },
-        "paused": { "type": ["boolean", "null"], "default": null },
-        "tab_sessions": { "type": "integer", "format": "uint32", "minimum": 0, "default": 0 },
-        "headless_running": { "type": "boolean", "default": false },
-        "in_flight_until": { "type": ["integer", "null"], "format": "int64", "default": null },
-        "approvals": { "type": ["integer", "null"], "format": "uint32", "minimum": 0, "default": null },
-        "first_request": { "type": ["string", "null"], "default": null },
-        "lanes": { "anyOf": [{ "$ref": "#/definitions/LeadMeterView" }, { "type": "null" }], "default": null },
-        "automation_lanes": { "type": ["integer", "null"], "format": "uint32", "minimum": 0, "default": null },
-        "spawns": { "anyOf": [{ "$ref": "#/definitions/LeadMeterView" }, { "type": "null" }], "default": null },
-        "last": { "type": ["string", "null"], "default": null },
-        "last_at": { "type": ["integer", "null"], "format": "int64", "default": null },
-        "error": { "type": ["string", "null"], "description": "Daemon-side read failures, cleaned to ERROR_MAX_CHARS.", "default": null },
-        "token_ttl_secs": { "type": "integer", "format": "uint64", "minimum": 0, "default": 0 },
-        "truncated": { "type": "boolean", "default": false }
-      },
-      "description": "The daemon's current Lead status and bounded activity facts."
-    },
     "ContainerViewItem": {
       "type": "object",
       "properties": {
@@ -6768,6 +7905,482 @@
         }
       },
       "description": "`containers`: the containers running on the service host, thegn-owned\nfirst. Workspace data: it describes the machine the service runs on, so a\nremote client sees the service host's estate, never its own."
+    },
+    "PluginCountersView": {
+      "type": "object",
+      "properties": {
+        "plugin": {
+          "type": "string",
+          "default": ""
+        },
+        "in_flight": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "rejected": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "timed_out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "lost": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "queue_drops": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "coalesced": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "sched_skipped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "sched_overloaded": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "description": "One plugin's runtime counters, as the `plugins` topic carries them."
+    },
+    "PluginSegmentView": {
+      "type": "object",
+      "properties": {
+        "plugin": {
+          "type": "string",
+          "description": "The contributing plugin's id.",
+          "default": ""
+        },
+        "label": {
+          "type": "string",
+          "description": "The contribution's declared label.",
+          "default": ""
+        },
+        "text": {
+          "type": "string",
+          "description": "The segment's text, at most [`MAX_PLUGIN_SEGMENT_BYTES`] bytes.",
+          "default": ""
+        }
+      },
+      "description": "One plugin-contributed status-bar segment: the contribution's label and the\nplain text it currently shows."
+    },
+    "PluginsView": {
+      "type": "object",
+      "properties": {
+        "published": {
+          "type": "boolean",
+          "description": "Whether a plugin runtime has published anything.",
+          "default": false
+        },
+        "live": {
+          "type": "boolean",
+          "description": "Whether that runtime is still running. Segments of a runtime that is\ngone are dropped rather than shown stale.",
+          "default": false
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PluginCountersView"
+          },
+          "default": []
+        },
+        "segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PluginSegmentView"
+          },
+          "description": "In stable (plugin id, contribution) order.",
+          "default": []
+        },
+        "truncated": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "`plugins`: the plugin runtime's counters and status-bar segments."
+    },
+    "LeadMeterView": {
+      "type": "object",
+      "properties": {
+        "used": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "limit": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        }
+      }
+    },
+    "LeadStatusView": {
+      "type": "object",
+      "properties": {
+        "configured": {
+          "type": "boolean",
+          "default": false
+        },
+        "login": {
+          "type": "boolean",
+          "default": false
+        },
+        "listener": {
+          "type": "boolean",
+          "default": false
+        },
+        "state": {
+          "type": "string",
+          "description": "LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.",
+          "default": ""
+        },
+        "paused": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "tab_sessions": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "headless_running": {
+          "type": "boolean",
+          "default": false
+        },
+        "in_flight_until": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "approvals": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "first_request": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "lanes": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LeadMeterView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "automation_lanes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "spawns": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LeadMeterView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "last": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "last_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "token_ttl_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "truncated": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "The daemon's current Lead status and bounded activity facts."
+    },
+    "ShareStartReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The worktree-local TCP port to expose."
+        },
+        "reach": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Reach intent: `public`, `team` or `peer`. Omitted uses `[share] provider`."
+        }
+      },
+      "required": [
+        "worktree",
+        "port"
+      ],
+      "description": "`shares.start`: start an ingress share the service supervises."
+    },
+    "ShareStartReply": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "provider": {
+          "type": "string",
+          "description": "The provider that was selected (`bore`, `frp`, `tailscale`, `iroh`)."
+        },
+        "public": {
+          "type": "boolean",
+          "description": "Whether the share is reachable from the public internet."
+        }
+      },
+      "required": [
+        "worktree",
+        "port",
+        "provider",
+        "public"
+      ],
+      "description": "Reply of `shares.start`. The share is still coming up: its URL arrives on\nthe `shares` topic."
+    },
+    "ShareStopReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "One port; omitted stops every share on the worktree."
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "`shares.stop`: stop service-supervised shares on a worktree."
+    },
+    "ShareStopReply": {
+      "type": "object",
+      "properties": {
+        "stopped": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "description": "Ports whose share is gone and whose record was removed.",
+          "default": []
+        },
+        "stopping": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "description": "Ports whose tunnel is still tearing down; the `shares` topic reports\nthe end.",
+          "default": []
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "description": "Ports whose tunnel could not be stopped; stop again to retry.",
+          "default": []
+        },
+        "message": {
+          "type": "string",
+          "description": "One line for a status bar.",
+          "default": ""
+        }
+      },
+      "description": "Reply of `shares.stop`."
+    },
+    "ForwardAddReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree with a running sandbox."
+        },
+        "container_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The port inside the sandbox."
+        }
+      },
+      "required": [
+        "worktree",
+        "container_port"
+      ],
+      "description": "`forwards.add`: forward a sandbox port to a host port from the service."
+    },
+    "ForwardAddReply": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "container_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "host_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The host port that was bound."
+        },
+        "url": {
+          "type": "string"
+        },
+        "remapped": {
+          "type": "boolean",
+          "description": "Whether the host port differs from the container port."
+        }
+      },
+      "required": [
+        "worktree",
+        "container_port",
+        "host_port",
+        "url",
+        "remapped"
+      ],
+      "description": "Reply of `forwards.add`."
+    },
+    "ForwardRemoveReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "container_port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "worktree",
+        "container_port"
+      ],
+      "description": "`forwards.remove`: remove a service-supervised forward."
+    },
+    "ForwardRemoveReply": {
+      "type": "object",
+      "properties": {
+        "removed": {
+          "type": "boolean",
+          "description": "Whether a forward was running and was removed."
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "description": "Reply of `forwards.remove`."
     },
     "PairBody": {
       "type": "object",
@@ -7693,525 +9306,1807 @@
       ],
       "description": "`workers.approve` request (operator only)."
     },
-    "ConnectionRow": {
+    "OverviewRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workspace": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Restrict to one workspace (its repo root path).",
+          "default": null
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Rows per section; default 50, max 500.",
+          "default": null
+        }
+      },
+      "description": "The `overview.get` request."
+    },
+    "OverviewReply": {
       "type": "object",
       "properties": {
-        "provider": {
-          "type": "string"
+        "generated_at": {
+          "type": "integer",
+          "format": "int64"
         },
-        "account": {
-          "type": "string"
+        "worktrees": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WorktreeView"
+          }
         },
-        "client": {
-          "type": "string",
-          "description": "The client that uses the account (`claude`, `linear`, `agents`)."
+        "roster": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/RosterView"
+            }
+          },
+          "description": "Active dispatches grouped by pipeline stage."
         },
-        "owner_kind": {
-          "$ref": "#/definitions/ConnectionOwnerKind"
+        "merge_queue": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/QueueView"
+          }
         },
-        "owner": {
-          "type": "string",
-          "description": "Stable id of the owner that applies this row's actions."
+        "pr_queue": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/QueueView"
+          }
         },
-        "scope": {
-          "type": "string",
-          "description": "What the row's permission covers (`workspace thegn`, `issue tracker`)."
+        "ci_failing": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OverviewCiView"
+          }
         },
-        "capabilities": {
+        "approvals_pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PendingApproval"
+          }
+        },
+        "notifications": {
+          "$ref": "#/definitions/NotificationCounts"
+        },
+        "calendar_today": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OverviewCalendarView"
+          }
+        },
+        "partial": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "The capabilities inside that scope.",
-          "default": []
-        },
-        "actions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/ConnectionActionState"
-          },
-          "description": "Every action, supported or explained.",
-          "default": []
+          "description": "`\"section: reason\"` for every source that failed or was approximate."
         }
       },
       "required": [
-        "provider",
-        "account",
-        "client",
-        "owner_kind",
-        "owner",
-        "scope"
+        "generated_at",
+        "worktrees",
+        "roster",
+        "merge_queue",
+        "pr_queue",
+        "ci_failing",
+        "approvals_pending",
+        "notifications",
+        "calendar_today",
+        "partial"
       ],
-      "description": "One account or agent-access target and its owner. It never carries a\ncredential value, a URL or a credential path."
+      "description": "The `overview.get` reply."
     },
-    "ConnectionOwnerKind": {
+    "WorktreeView": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tier": {
+          "type": "string",
+          "description": "[`attention::AttentionTier`] lowercase."
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "unread": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "worktree",
+        "workspace",
+        "tier",
+        "unread"
+      ],
+      "description": "One worktree with its resolved attention."
+    },
+    "RosterView": {
+      "type": "object",
+      "properties": {
+        "issue_id": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "dispatched_at_ms": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Dispatch time, epoch ms."
+        }
+      },
+      "required": [
+        "issue_id",
+        "worktree",
+        "agent",
+        "status",
+        "dispatched_at_ms"
+      ],
+      "description": "One active roster (dispatch) row."
+    },
+    "QueueView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The queue row's identity: worktree path (merge queue) or PR key."
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headless_hold_code": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HeadlessCapabilityCode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updated_at": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "id",
+        "branch",
+        "status",
+        "updated_at"
+      ],
+      "description": "One merge-queue or PR-queue entry."
+    },
+    "HeadlessCapabilityCode": {
+      "type": "string",
+      "enum": [
+        "unsupported_headless_platform"
+      ],
+      "description": "Stable machine-readable reason for a headless capability refusal."
+    },
+    "OverviewCiView": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "worktree",
+        "branch",
+        "run"
+      ],
+      "description": "One failing CI run."
+    },
+    "PendingApproval": {
+      "type": "object",
+      "properties": {
+        "issue_id": {
+          "type": "string",
+          "description": "Tracker issue id (`\"<provider>:<key>\"`), the lane's identity."
+        },
+        "stage": {
+          "type": "string",
+          "description": "The stage whose output awaits approval."
+        },
+        "commit_sha": {
+          "type": "string",
+          "description": "The commit the approval would cover."
+        },
+        "worktree": {
+          "type": "string",
+          "description": "The worktree the stage runs in (empty when unknown)."
+        },
+        "requested_at": {
+          "type": "integer",
+          "format": "int64",
+          "description": "When the request was made (epoch ms)."
+        },
+        "notification_id": {
+          "type": "integer",
+          "format": "int64",
+          "description": "The `agent_attention` notification row that carries the request."
+        },
+        "message": {
+          "type": "string",
+          "description": "The human-readable request text."
+        },
+        "description": {
+          "type": "string",
+          "description": "Description derived from trusted daemon state, empty when unverified."
+        }
+      },
+      "required": [
+        "issue_id",
+        "stage",
+        "commit_sha",
+        "worktree",
+        "requested_at",
+        "notification_id",
+        "message",
+        "description"
+      ],
+      "description": "One outstanding approval request: a human has been asked to approve\n`stage` of `issue_id` at `commit_sha` and has not answered yet."
+    },
+    "NotificationCounts": {
+      "type": "object",
+      "properties": {
+        "unread": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "by_kind": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "unread",
+        "by_kind"
+      ],
+      "description": "Unread notification totals."
+    },
+    "OverviewCalendarView": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string"
+        },
+        "end": {
+          "type": "string"
+        },
+        "all_day": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "title",
+        "start",
+        "end",
+        "all_day"
+      ],
+      "description": "One event of today's calendar."
+    },
+    "Notification": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "int64",
+          "description": "DB row id (0 for unsaved)."
+        },
+        "kind": {
+          "$ref": "#/definitions/NotificationKind"
+        },
+        "issue_id": {
+          "type": "string",
+          "description": "The entity this notification references — an issue id like `\"linear:ABC-42\"`,\na PR reference like `\"pr:42\"`, a worktree path, or any opaque reference\nstring whose interpretation is determined by `kind`."
+        },
+        "message": {
+          "type": "string",
+          "description": "Human-readable summary shown in the inbox."
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "format": "int64",
+          "description": "Creation time, in Unix **seconds** (populated from [`crate::util::now`],\nwhich returns seconds). The `_ms` suffix is a legacy misnomer kept to\navoid a DB-column rename; feed it to [`crate::util::age`] for display,\nnever to a millisecond clock."
+        },
+        "read": {
+          "type": "boolean",
+          "description": "True once the user has seen/acknowledged this entry."
+        },
+        "worktree_path": {
+          "type": "string",
+          "description": "The worktree this notification is most relevant to (may be empty)."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "issue_id",
+        "message",
+        "created_at_ms",
+        "read",
+        "worktree_path"
+      ],
+      "description": "A single notification entry."
+    },
+    "NotificationKind": {
       "oneOf": [
         {
           "type": "string",
-          "const": "provider",
-          "description": "The configured provider that holds the account."
+          "const": "assigned",
+          "description": "An issue was (re-)assigned to me."
         },
         {
           "type": "string",
-          "const": "policy",
-          "description": "The policy owner that decides which agents may use it."
+          "const": "mentioned",
+          "description": "Someone @-mentioned me in a comment."
         },
         {
           "type": "string",
-          "const": "unknown",
-          "description": "An owner kind this build cannot name; its actions are refused."
+          "const": "status_changed",
+          "description": "An issue linked to the current worktree changed state."
+        },
+        {
+          "type": "string",
+          "const": "blocker_resolved",
+          "description": "A blocker of one of my issues was closed."
+        },
+        {
+          "type": "string",
+          "const": "pr_linked",
+          "description": "A PR was opened whose branch matches a worktree linked to this issue."
+        },
+        {
+          "type": "string",
+          "const": "overdue",
+          "description": "An issue is past its due date."
+        },
+        {
+          "type": "string",
+          "const": "pr_state_changed",
+          "description": "A PR's state changed (opened / merged / closed / checks failed)."
+        },
+        {
+          "type": "string",
+          "const": "agent_done",
+          "description": "An agent dispatch finished successfully."
+        },
+        {
+          "type": "string",
+          "const": "agent_failed",
+          "description": "An agent dispatch exited with a failure or crash."
+        },
+        {
+          "type": "string",
+          "const": "agent_attention",
+          "description": "An agent explicitly asked for human attention/input (MCP `request_human`)."
+        },
+        {
+          "type": "string",
+          "const": "test_failed",
+          "description": "A test run ended with one or more failures."
+        },
+        {
+          "type": "string",
+          "const": "worktree_created",
+          "description": "A new worktree was created."
+        },
+        {
+          "type": "string",
+          "const": "log_error",
+          "description": "One or more ERROR lines were detected in the thegn log."
+        },
+        {
+          "type": "string",
+          "const": "process_exited",
+          "description": "A non-agent pane's process exited cleanly (a task-like command finished)."
+        },
+        {
+          "type": "string",
+          "const": "process_failed",
+          "description": "A non-agent pane's process crashed or exited non-zero."
+        },
+        {
+          "type": "string",
+          "const": "queue_landed",
+          "description": "A merge-queue branch landed on the target (fold-actor)."
+        },
+        {
+          "type": "string",
+          "const": "queue_ready",
+          "description": "A merge-queue branch gated green and awaits a manual land."
+        },
+        {
+          "type": "string",
+          "const": "queue_needs_human",
+          "description": "The merge-queue agent gave up on a branch — human intervention needed."
+        },
+        {
+          "type": "string",
+          "const": "queue_held",
+          "description": "A merge-queue branch was deferred or failed its gate."
+        },
+        {
+          "type": "string",
+          "const": "pr_queue_merged",
+          "description": "A queued pull request merged (by thegn or by the forge's auto-merge)."
+        },
+        {
+          "type": "string",
+          "const": "pr_queue_ready",
+          "description": "A queued pull request is green and mergeable, awaiting a manual merge."
+        },
+        {
+          "type": "string",
+          "const": "pr_queue_needs_human",
+          "description": "The PR queue could not unblock a pull request — human intervention needed."
+        },
+        {
+          "type": "string",
+          "const": "ci_run_failed",
+          "description": "A CI run failed without queued PR context for autofix."
+        },
+        {
+          "type": "string",
+          "const": "pr_review_task_queued",
+          "description": "A watched PR produced a new or revised per-thread review task."
+        },
+        {
+          "type": "string",
+          "const": "pr_review_thread_resolved",
+          "description": "A watched PR review thread was successfully resolved."
+        },
+        {
+          "type": "string",
+          "const": "calendar_reminder",
+          "description": "A calendar event is about to start."
+        },
+        {
+          "type": "string",
+          "const": "calendar_changed",
+          "description": "A calendar event moved or was cancelled since the last sync."
+        },
+        {
+          "type": "string",
+          "const": "upstream_behind",
+          "description": "A background fetch found new upstream commits on a worktree's branch —\nthe branch is now behind its remote and can be pulled."
+        },
+        {
+          "type": "string",
+          "const": "resource_alert",
+          "description": "A system metric crossed a configured threshold (`[stats.alerts]`)."
+        },
+        {
+          "type": "string",
+          "const": "usage_limit",
+          "description": "An AI account is approaching (or past) a rate-limit threshold\n(`[usage.alerts]`)."
+        },
+        {
+          "type": "string",
+          "const": "automation",
+          "description": "A trusted automation action completed or emitted an informational result."
+        },
+        {
+          "type": "string",
+          "const": "automation_failed",
+          "description": "A trusted automation action failed or timed out."
+        },
+        {
+          "type": "string",
+          "const": "inbox_item",
+          "description": "A new item in a native inbox account (`[inbox]`, THE-2214). The\nmessage is `[<account>] <title>`, sanitized third-party content."
         }
       ],
-      "description": "Who applies a Connections action."
+      "description": "What triggered the notification."
     },
-    "ConnectionActionState": {
+    "NotificationsListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "unread": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "since": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "Keep rows created at or after this Unix-seconds instant.",
+          "default": null
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "description": "`notifications.list` request."
+    },
+    "NotificationsAckRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "default": null
+        },
+        "all": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "description": "`notifications.ack` request; exactly one selector."
+    },
+    "NotificationsListReply": {
       "type": "object",
       "properties": {
-        "action": {
-          "$ref": "#/definitions/ConnectionAction"
+        "notifications": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Notification"
+          }
         },
-        "supported": {
-          "type": "boolean"
+        "unread_total": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "notifications",
+        "unread_total"
+      ],
+      "description": "Rows returned by `notifications.list`."
+    },
+    "NotificationsAckReply": {
+      "type": "object",
+      "properties": {
+        "acked": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "acked"
+      ],
+      "description": "Result of `notifications.ack`."
+    },
+    "ApprovalView": {
+      "type": "object",
+      "properties": {
+        "issue_id": {
+          "type": "string",
+          "description": "Tracker issue id (`\"<provider>:<key>\"`), the lane's identity."
+        },
+        "stage": {
+          "type": "string",
+          "description": "The stage whose output this approves."
+        },
+        "commit_sha": {
+          "type": "string",
+          "description": "The commit the reviewer actually read. May be an abbreviated sha of at\nleast [`MIN_SHA_PREFIX`] characters."
+        },
+        "approver": {
+          "type": "string",
+          "description": "Who approved. Recorded for the audit trail, never interpreted."
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional free text — typically the scope the approval is conditional on."
+        },
+        "granted_at_ms": {
+          "type": "integer",
+          "format": "int64",
+          "description": "When it was granted (epoch ms)."
+        },
+        "expires_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "An explicit deadline set at grant time, independent of any configured\nTTL. `None` means \"no deadline of its own\"; the configured TTL still\napplies (see [`state_for`])."
+        },
+        "revoked_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64",
+          "description": "When it was revoked, if it was. A revoked approval is kept rather than\ndeleted: \"this was approved and then withdrawn\" is a different fact from\n\"this was never approved\", and the audit trail needs both."
+        },
+        "state": {
+          "type": "string",
+          "description": "`live`, `revoked`, `superseded`, `expired`, … as evaluated now."
+        }
+      },
+      "required": [
+        "issue_id",
+        "stage",
+        "commit_sha",
+        "approver",
+        "granted_at_ms",
+        "state"
+      ],
+      "description": "One recorded approval as `approvals.list` reports it: the record plus its\nevaluated state token ([`crate::pipeline_approval::ApprovalState::token`])."
+    },
+    "ApprovalRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "issue_id": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "commit_sha": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "reason": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Why the owner cannot do this here. Present when `supported` is false."
+          "default": null
         }
       },
       "required": [
-        "action",
-        "supported"
+        "issue_id",
+        "stage",
+        "commit_sha"
       ],
-      "description": "Whether one action can be taken on a row, and why not when it cannot."
+      "description": "`approvals.request`: ask a human to approve `stage` of `issue_id` at\n`commit_sha`."
     },
-    "ConnectionAction": {
-      "oneOf": [
-        {
-          "type": "string",
-          "enum": [
-            "reconnect",
-            "replace_credential",
-            "disconnect",
-            "grant",
-            "revoke"
-          ]
-        },
-        {
-          "type": "string",
-          "const": "unknown",
-          "description": "What an older peer reads for an action a newer one adds. Never\ndispatched: `connections.act` refuses it."
-        }
-      ],
-      "description": "An access control a Connections row can name."
-    },
-    "ConnectionActionReq": {
+    "ApprovalResolve": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "provider": {
+        "issue_id": {
           "type": "string"
         },
-        "account": {
+        "stage": {
           "type": "string"
         },
-        "client": {
+        "commit_sha": {
           "type": "string"
         },
-        "owner_kind": {
-          "$ref": "#/definitions/ConnectionOwnerKind"
+        "decision": {
+          "$ref": "#/definitions/Decision"
         },
-        "owner": {
+        "approver": {
           "type": "string"
-        },
-        "scope": {
-          "type": "string"
-        },
-        "capabilities": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
-        "action": {
-          "$ref": "#/definitions/ConnectionAction"
         }
       },
       "required": [
-        "worktree",
-        "provider",
-        "account",
-        "client",
-        "owner_kind",
-        "owner",
-        "scope",
-        "action"
+        "issue_id",
+        "stage",
+        "commit_sha",
+        "decision",
+        "approver"
       ],
-      "description": "`connections.act`: apply one confirmed action to exactly the row the\nconfirmation showed. The daemon rebuilds its inventory and refuses when the\nidentity, owner or scope no longer match. There is no credential field:\nthe owner reads its own store."
+      "description": "`approvals.resolve` (Admin; HTTP + CLI only): answer a request."
     },
-    "PluginCountersView": {
-      "type": "object",
-      "properties": {
-        "plugin": {
-          "type": "string",
-          "default": ""
-        },
-        "in_flight": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "rejected": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "timed_out": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "lost": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "queue_drops": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "coalesced": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "sched_skipped": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "sched_overloaded": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        }
-      },
-      "description": "One plugin's runtime counters, as the `plugins` topic carries them."
-    },
-    "PluginSegmentView": {
-      "type": "object",
-      "properties": {
-        "plugin": {
-          "type": "string",
-          "description": "The contributing plugin's id.",
-          "default": ""
-        },
-        "label": {
-          "type": "string",
-          "description": "The contribution's declared label.",
-          "default": ""
-        },
-        "text": {
-          "type": "string",
-          "description": "The segment's text, at most [`MAX_PLUGIN_SEGMENT_BYTES`] bytes.",
-          "default": ""
-        }
-      },
-      "description": "One plugin-contributed status-bar segment: the contribution's label and the\nplain text it currently shows."
-    },
-    "PluginsView": {
-      "type": "object",
-      "properties": {
-        "published": {
-          "type": "boolean",
-          "description": "Whether a plugin runtime has published anything.",
-          "default": false
-        },
-        "live": {
-          "type": "boolean",
-          "description": "Whether that runtime is still running. Segments of a runtime that is\ngone are dropped rather than shown stale.",
-          "default": false
-        },
-        "rows": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/PluginCountersView"
-          },
-          "default": []
-        },
-        "segments": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/PluginSegmentView"
-          },
-          "description": "In stable (plugin id, contribution) order.",
-          "default": []
-        },
-        "truncated": {
-          "type": "boolean",
-          "default": false
-        }
-      },
-      "description": "`plugins`: the plugin runtime's counters and status-bar segments."
-    },
-    "ShareStartReq": {
+    "ApprovalRedeem": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "The worktree-local TCP port to expose."
-        },
-        "reach": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Reach intent: `public`, `team` or `peer`. Omitted uses `[share] provider`."
-        }
-      },
-      "required": [
-        "worktree",
-        "port"
-      ],
-      "description": "`shares.start`: start an ingress share the service supervises."
-    },
-    "ShareStartReply": {
-      "type": "object",
-      "properties": {
-        "worktree": {
+        "nonce": {
           "type": "string"
-        },
-        "port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535
-        },
-        "provider": {
-          "type": "string",
-          "description": "The provider that was selected (`bore`, `frp`, `tailscale`, `iroh`)."
-        },
-        "public": {
-          "type": "boolean",
-          "description": "Whether the share is reachable from the public internet."
-        }
-      },
-      "required": [
-        "worktree",
-        "port",
-        "provider",
-        "public"
-      ],
-      "description": "Reply of `shares.start`. The share is still coming up: its URL arrives on\nthe `shares` topic."
-    },
-    "ShareStopReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "port": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "One port; omitted stops every share on the worktree."
-        }
-      },
-      "required": [
-        "worktree"
-      ],
-      "description": "`shares.stop`: stop service-supervised shares on a worktree."
-    },
-    "ShareStopReply": {
-      "type": "object",
-      "properties": {
-        "stopped": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0,
-            "maximum": 65535
-          },
-          "description": "Ports whose share is gone and whose record was removed.",
-          "default": []
-        },
-        "stopping": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0,
-            "maximum": 65535
-          },
-          "description": "Ports whose tunnel is still tearing down; the `shares` topic reports\nthe end.",
-          "default": []
-        },
-        "failed": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "uint16",
-            "minimum": 0,
-            "maximum": 65535
-          },
-          "description": "Ports whose tunnel could not be stopped; stop again to retry.",
-          "default": []
-        },
-        "message": {
-          "type": "string",
-          "description": "One line for a status bar.",
-          "default": ""
-        }
-      },
-      "description": "Reply of `shares.stop`."
-    },
-    "ForwardAddReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree with a running sandbox."
-        },
-        "container_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "The port inside the sandbox."
-        }
-      },
-      "required": [
-        "worktree",
-        "container_port"
-      ],
-      "description": "`forwards.add`: forward a sandbox port to a host port from the service."
-    },
-    "ForwardAddReply": {
-      "type": "object",
-      "properties": {
-        "worktree": {
-          "type": "string"
-        },
-        "container_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535
-        },
-        "host_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535,
-          "description": "The host port that was bound."
-        },
-        "url": {
-          "type": "string"
-        },
-        "remapped": {
-          "type": "boolean",
-          "description": "Whether the host port differs from the container port."
-        }
-      },
-      "required": [
-        "worktree",
-        "container_port",
-        "host_port",
-        "url",
-        "remapped"
-      ],
-      "description": "Reply of `forwards.add`."
-    },
-    "ForwardRemoveReq": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktree": {
-          "type": "string",
-          "description": "Absolute path of a registered worktree."
-        },
-        "container_port": {
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535
-        }
-      },
-      "required": [
-        "worktree",
-        "container_port"
-      ],
-      "description": "`forwards.remove`: remove a service-supervised forward."
-    },
-    "ForwardRemoveReply": {
-      "type": "object",
-      "properties": {
-        "removed": {
-          "type": "boolean",
-          "description": "Whether a forward was running and was removed."
-        }
-      },
-      "required": [
-        "removed"
-      ],
-      "description": "Reply of `forwards.remove`."
-    },
-    "Decision": {
-      "type": "string",
-      "enum": [
-        "approve",
-        "reject"
-      ]
-    },
-    "ApprovalAnswer": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "notification_id": {
-          "type": "integer",
-          "format": "int64"
         },
         "decision": {
           "$ref": "#/definitions/Decision"
         }
       },
       "required": [
-        "notification_id",
+        "nonce",
         "decision"
       ],
-      "description": "`approvals.answer`: answer one pending request named by its notification id."
+      "description": "`approvals.redeem` (Write; HTTP + CLI only; b155 6a): the phone's answer,\nbound to a request by the single-use push nonce it carried."
+    },
+    "ApprovalsListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        },
+        "issue_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "worktrees": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        }
+      },
+      "description": "`approvals.list` request."
+    },
+    "ApprovalsListReply": {
+      "type": "object",
+      "properties": {
+        "approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ApprovalView"
+          }
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PendingApproval"
+          }
+        }
+      },
+      "required": [
+        "approvals",
+        "pending"
+      ],
+      "description": "Rows returned by `approvals.list`."
+    },
+    "ApprovalsRequestReply": {
+      "type": "object",
+      "properties": {
+        "requested": {
+          "type": "boolean"
+        },
+        "notification_id": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "requested",
+        "notification_id"
+      ],
+      "description": "Result of recording an approval request."
+    },
+    "ApprovalResolvedReply": {
+      "type": "object",
+      "properties": {
+        "resolved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "resolved"
+      ],
+      "description": "Result of resolving a stored approval."
+    },
+    "ApprovalAnswerReply": {
+      "type": "object",
+      "properties": {
+        "resolved": {
+          "type": "boolean"
+        },
+        "issue_id": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "resolved",
+        "issue_id",
+        "stage"
+      ],
+      "description": "Result of answering a pending approval."
+    },
+    "LeadRulePut": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rule": true
+      },
+      "required": [
+        "rule"
+      ],
+      "description": "`automations.put` request."
+    },
+    "LeadRulePutReply": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "created": {
+          "type": "boolean"
+        },
+        "inert_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "created"
+      ],
+      "description": "`automations.put` reply."
+    },
+    "LeadRuleRm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "`automations.rm` request."
+    },
+    "LeadRuleRmReply": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "removed"
+      ],
+      "description": "`automations.rm` reply."
+    },
+    "LeadRuleEnable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "enabled"
+      ],
+      "description": "`automations.enable` request."
+    },
+    "LeadRuleEnableReply": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "enabled"
+      ],
+      "description": "`automations.enable` reply."
+    },
+    "AutomationRunsQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": null
+        }
+      },
+      "description": "`automations.runs` request."
+    },
+    "AutomationRunsReply": {
+      "type": "object",
+      "properties": {
+        "runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AutomationRunRow"
+          }
+        }
+      },
+      "required": [
+        "runs"
+      ],
+      "description": "`automations.runs` reply."
+    },
+    "AutomationRunRow": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "event_id": {
+          "type": "string"
+        },
+        "event_key": {
+          "type": "string"
+        },
+        "trigger_kind": {
+          "type": "string"
+        },
+        "event_summary": {
+          "type": "string"
+        },
+        "action_cap": {
+          "type": "string"
+        },
+        "action_summary": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "skip_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started_at": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "finished_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "autonomy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Effective autonomy recorded at admission (schema v112); NULL on rows\nwritten before v112 and on skips."
+        },
+        "headless_capability_code": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HeadlessCapabilityCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Typed headless capability refusal, recovered from the audit detail."
+        }
+      },
+      "required": [
+        "id",
+        "rule_id",
+        "event_id",
+        "event_key",
+        "trigger_kind",
+        "event_summary",
+        "action_cap",
+        "action_summary",
+        "outcome",
+        "started_at"
+      ]
+    },
+    "HaltRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keep_sessions": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "`automations.halt` (Admin; HTTP + CLI; b155 6f): kill every live\nautomation-started or Lead-opened session unless `keep_sessions`."
+    },
+    "HaltReply": {
+      "type": "object",
+      "properties": {
+        "paused": {
+          "type": "boolean"
+        },
+        "killed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Session ids killed, sorted."
+        },
+        "validations_cancelled": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "In-flight executor validations cancelled."
+        },
+        "kept_sessions": {
+          "type": "boolean",
+          "description": "Sessions skipped because of `keep_sessions`."
+        },
+        "headless_lead_turn": {
+          "type": "string"
+        },
+        "lanes_unreadable": {
+          "type": "boolean",
+          "description": "Omitted when false."
+        }
+      },
+      "required": [
+        "paused",
+        "killed",
+        "validations_cancelled",
+        "kept_sessions",
+        "headless_lead_turn",
+        "lanes_unreadable"
+      ],
+      "description": "Reply from `automations.halt`."
+    },
+    "MergeDrainRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "worktree"
+      ],
+      "description": "Request to start a merge queue drain for a worktree."
+    },
+    "MergeDrainReply": {
+      "type": "object",
+      "properties": {
+        "started": {
+          "type": "boolean"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "started",
+        "repo",
+        "pid"
+      ],
+      "description": "Result of starting a merge queue drain."
+    },
+    "AutomationsPauseRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Empty request body for the automation pause verbs."
+    },
+    "AutomationsPauseReply": {
+      "type": "object",
+      "properties": {
+        "paused": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "paused"
+      ],
+      "description": "Reply from `automations.pause` and `automations.resume`."
+    },
+    "ProducersStatusReply": {
+      "type": "object",
+      "properties": {
+        "installed": {
+          "type": "boolean",
+          "description": "The daemon's producer owner is installed (`headless_producers` on)."
+        },
+        "headless": {
+          "type": "boolean",
+          "description": "`[daemon] headless_producers`."
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProducerKindStatus"
+          },
+          "description": "One row per producer kind, in `ProducerKind::ALL` order."
+        },
+        "inbox": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/InboxAccountStatus"
+          },
+          "description": "One row per inbox account with stored state, ordered by account."
+        }
+      },
+      "required": [
+        "installed",
+        "headless",
+        "kinds",
+        "inbox"
+      ],
+      "description": "The whole reply."
+    },
+    "ProducerKindStatus": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "`ProducerKind::as_str`."
+        },
+        "armed": {
+          "type": "boolean",
+          "description": "The daemon runs this kind's task."
+        },
+        "holder": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The lease holder, when a lease row exists."
+        },
+        "holder_pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "expires_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "live": {
+          "type": "boolean",
+          "description": "The lease exists and has not expired."
+        }
+      },
+      "required": [
+        "kind",
+        "armed",
+        "live"
+      ],
+      "description": "One producer kind."
+    },
+    "InboxAccountStatus": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "last_poll_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "last_ok_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "last_error": {
+          "type": "string",
+          "description": "Scrubbed, at most 200 characters; empty after a success."
+        },
+        "item_count": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "baselined": {
+          "type": "boolean",
+          "description": "The account's baseline poll has happened."
+        }
+      },
+      "required": [
+        "account",
+        "kind",
+        "last_poll_ms",
+        "last_ok_ms",
+        "last_error",
+        "item_count",
+        "baselined"
+      ],
+      "description": "One inbox account's last poll."
+    },
+    "WorkerApprovalView": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "summary": {
+          "$ref": "#/definitions/UntrustedEnvelope"
+        }
+      },
+      "required": [
+        "request_id",
+        "summary"
+      ],
+      "description": "One open approval request on a worker."
+    },
+    "UntrustedEnvelope": {
+      "type": "object",
+      "properties": {
+        "untrusted": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "untrusted",
+        "text"
+      ],
+      "description": "Serialized provider text with a machine-readable untrusted marker and a\nhuman-visible delimiter. Secret-shaped values are redacted before wrapping."
+    },
+    "WorkerView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "env": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "terminal": {
+          "type": "boolean"
+        },
+        "waiting_approval": {
+          "type": "boolean"
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "base_sha": {
+          "type": "string"
+        },
+        "roster_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "cost_usd": {
+          "type": "number",
+          "format": "double"
+        },
+        "collected": {
+          "type": "boolean"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "created_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "updated_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UntrustedEnvelope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The provider's status note: untrusted data."
+        },
+        "approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WorkerApprovalView"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "env",
+        "provider",
+        "state",
+        "terminal",
+        "waiting_approval",
+        "worktree",
+        "base_sha",
+        "cost_usd",
+        "collected",
+        "archived",
+        "created_ms",
+        "updated_ms",
+        "approvals"
+      ],
+      "description": "One worker as every door reports it."
+    },
+    "WorkerListReply": {
+      "type": "object",
+      "properties": {
+        "workers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WorkerView"
+          }
+        }
+      },
+      "required": [
+        "workers"
+      ],
+      "description": "`workers.list` reply."
+    },
+    "WorkerEventView": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "at_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`state` and `cost` details are thegn-parsed values; everything else is\nprovider text inside an untrusted envelope."
+        },
+        "text": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UntrustedEnvelope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "seq",
+        "at_ms",
+        "kind"
+      ],
+      "description": "One transcript event. Text a provider wrote is enveloped."
+    },
+    "WorkerTranscriptReply": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WorkerEventView"
+          }
+        },
+        "next_after_seq": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "id",
+        "events",
+        "next_after_seq"
+      ],
+      "description": "`workers.transcript` reply. `next_after_seq` is the cursor for the next\npage; it equals the request's `after_seq` when nothing new was logged."
+    },
+    "WorkerCollectReply": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WorkerArtifactView"
+          }
+        },
+        "bundle": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The bundle reference the provider returned, if any."
+        },
+        "landed": {
+          "type": "boolean",
+          "description": "Whether the worker's commits were fast-forwarded into the worktree."
+        },
+        "landed_note": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why nothing landed (no bundle, not a local bundle, not a fast-forward)."
+        }
+      },
+      "required": [
+        "id",
+        "artifacts",
+        "landed"
+      ],
+      "description": "`workers.collect` reply."
+    },
+    "WorkerArtifactView": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "$ref": "#/definitions/UntrustedEnvelope"
+        },
+        "media_type": {
+          "type": "string"
+        },
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "media_type",
+        "uri"
+      ]
+    },
+    "WorkerSpawnReply": {
+      "type": "object",
+      "properties": {
+        "worker": {
+          "$ref": "#/definitions/WorkerView"
+        }
+      },
+      "required": [
+        "worker"
+      ],
+      "description": "Result of spawning a worker."
+    },
+    "WorkerStatusReply": {
+      "type": "object",
+      "properties": {
+        "worker": {
+          "$ref": "#/definitions/WorkerView"
+        }
+      },
+      "required": [
+        "worker"
+      ],
+      "description": "Result of reading one worker's status."
+    },
+    "WorkerSendReply": {
+      "type": "object",
+      "properties": {
+        "sent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sent"
+      ],
+      "description": "Result of sending a message to a worker."
+    },
+    "WorkerInterruptReply": {
+      "type": "object",
+      "properties": {
+        "interrupted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "interrupted"
+      ],
+      "description": "Result of interrupting a worker."
+    },
+    "WorkerCancelReply": {
+      "type": "object",
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        },
+        "worker": {
+          "$ref": "#/definitions/WorkerView"
+        }
+      },
+      "required": [
+        "cancelled",
+        "worker"
+      ],
+      "description": "Result of cancelling a worker."
+    },
+    "WorkerApproveReply": {
+      "type": "object",
+      "properties": {
+        "approved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "approved"
+      ],
+      "description": "Result of approving or denying a worker request."
+    },
+    "GitStatusReply": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GitFileStatus"
+          }
+        }
+      },
+      "required": [
+        "files"
+      ],
+      "description": "Reply from `git.status`."
+    },
+    "PrStatusReply": {
+      "type": "object",
+      "properties": {
+        "prs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PrStatusRow"
+          }
+        }
+      },
+      "required": [
+        "prs"
+      ],
+      "description": "Reply from `pr.status`."
+    },
+    "CiRunsQuery": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "default": ""
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "description": "Query parameters for `ci.runs`."
+    },
+    "ProfileEnvRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "profile"
+      ],
+      "description": "`mcp_proxy.profile_env` (Read; HTTP + CLI; b155 THE-2222): which\n`[mcp_proxy.profiles]` entry's resolved server env to return."
+    },
+    "ProfileEnvReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "servers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/ProfileServerEnv"
+          },
+          "default": {}
+        }
+      },
+      "description": "Resolved environment for every server in an MCP proxy profile."
+    },
+    "ProfileServerEnv": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "description": "One server's slot in an MCP profile reply."
     }
   }
 }

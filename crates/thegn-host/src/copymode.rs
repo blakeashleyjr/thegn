@@ -45,6 +45,7 @@ pub fn should_copy_mouse_release(is_click: bool, has_selection: bool) -> bool {
 
 /// Two presses count as a double click inside this window, on one cell. The
 /// native client uses the same rule (`gui/thegn-gui/src/app/selection.rs`).
+// mechanism: one click rule shared with the native client
 pub const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Counts rapid presses on one pane cell: 1 (cell), 2 (word), 3 (line), then
@@ -377,8 +378,7 @@ pub fn follow_held(emu: &dyn PaneEmulator, sel: &Selection, text: &str) -> Optio
     let (sr, sc, er, ec) = sel.bounds();
     let now = Selection::from(emu.selection_range()?);
     let (nsr, nsc, ner, nec) = now.bounds();
-    (ner - nsr == er - sr && (nsc, nec) == (sc, ec) && extract(emu, &now) == text)
-        .then_some(now)
+    (ner - nsr == er - sr && (nsc, nec) == (sc, ec) && extract(emu, &now) == text).then_some(now)
 }
 
 /// Standard base64 (with padding) — a tiny encoder so we don't pull a dep just
@@ -796,7 +796,10 @@ mod tests {
         let mut e = AlacrittyEmulator::new(3, 20, 0);
         e.advance(b"alpha");
         mark_press(&mut e, 0, 0);
-        let sel = Selection { anchor: (0, 0), cursor: (0, 4) };
+        let sel = Selection {
+            anchor: (0, 0),
+            cursor: (0, 4),
+        };
         let held = hold_released(&mut e, &sel, "alpha").expect("released highlight");
         e.advance(b"\rOTHER");
         assert_eq!(follow_held(&e, &held, "alpha"), None);

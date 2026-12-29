@@ -418,7 +418,7 @@ mod tests {
     /// listener goes — never a path nothing listens on.
     #[tokio::test]
     async fn sessions_are_handed_the_endpoint_only_while_it_is_bound() {
-        let state = crate::testenv::IsolatedState::new();
+        let state = crate::daemon::support::IsolatedState::new();
         let svc = DaemonService::new_in_process(InProcessSeed {
             config: Arc::new(thegn_core::config::Config::default()),
             db: Arc::new(Mutex::new(
@@ -428,7 +428,11 @@ mod tests {
             profile_root: state.root().join("profile"),
         });
         assert_eq!(svc.endpoint(), "", "nothing is bound yet");
-        assert_eq!(svc.dispatch_epoch(), None, "an unregistered host signs no run");
+        assert_eq!(
+            svc.dispatch_epoch(),
+            None,
+            "an unregistered host signs no run"
+        );
         let socket = state.root().join("ctl").join("tui-1-0.sock");
         thegn_svc::ipc::prepare_control_directory(socket.parent().unwrap(), true)
             .expect("private socket directory");
