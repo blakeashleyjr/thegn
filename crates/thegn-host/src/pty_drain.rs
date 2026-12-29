@@ -711,7 +711,6 @@ pub(crate) fn drain<T: Terminal>(
     let mut fallbacks: Vec<(u32, bool)> = Vec::new();
     let mut reattached: Vec<u32> = Vec::new();
     let mut daemon_failed: Vec<(u32, String)> = Vec::new();
-    let mut daemon_outage = None;
     while backlog.total < crate::loop_policy::BACKLOG_HIGH_WATER {
         match rx.try_recv() {
             Ok(PaneEvent::Output(id, chunk)) => {
@@ -783,7 +782,15 @@ pub(crate) fn drain<T: Terminal>(
                 backlog.barrier(id);
                 daemon_failed.push((id, reason));
             }
-            Ok(PaneEvent::DaemonOutage(outage)) => daemon_outage = Some(outage),
+            Ok(PaneEvent::DaemonOutage(id, outage)) => {
+                crate::handlers::daemon_lifecycle::apply_daemon_outage(
+                    ctx.panes,
+                    ctx.model,
+                    ctx.dirty,
+                    id,
+                    &outage,
+                );
+            }
             Err(tokio_mpsc::error::TryRecvError::Empty) => break,
             Err(tokio_mpsc::error::TryRecvError::Disconnected) => {
                 summary.disconnected = true;
@@ -813,12 +820,6 @@ pub(crate) fn drain<T: Terminal>(
     let discarded_clipboard = fallbacks.iter().any(|(_, discarded)| *discarded);
     for (id, _) in fallbacks {
         crate::handlers::daemon_lifecycle::handle_session_fallback(ctx, id);
-    }
-    // One notice for the whole outage, in place of the per-pane fallback
-    // wording: every pane it hit carries the same shared, current count.
-    if let Some(outage) = daemon_outage {
-        ctx.model.status = outage.message();
-        *ctx.dirty = true;
     }
     // Each fallback replaces the status, so append once after the whole batch
     // to retain the final pane's fresh-session/relaunch status.
@@ -1261,6 +1262,12 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     let exited_session = ctx.panes.table.get(&id).and_then(|p| p.session_id());
     // The row a tracker dispatch launched into this pane (THE-733), if any.
     let exited_dispatch = ctx.panes.dispatch_panes.remove(&id);
+    // Its session died with the local daemon and no new one opened.
+    let lost_to_outage = ctx
+        .panes
+        .table
+        .get(&id)
+        .is_some_and(crate::pane::PtyPane::lost_to_outage);
     // Grab the dying pane's last output BEFORE it leaves the table — a
     // sandbox/exec failure writes its error here, and a fast crash would
     // otherwise discard it (the pane just vanishes).
@@ -1904,19 +1911,24 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         // rule), not the forced plain shell the old inline
                         // path spawned — an agent crash loop stays bounded by
                         // the 3-crash give-up above.
-                        ctx.model.status = if oom_restart && let Some(note) = oom_status.as_ref() {
-                            note.to_string()
-                        } else if daemon_agent_exit {
+                        let agent_exit = daemon_agent_exit.then(|| {
                             crate::handlers::crash::agent_exit_status(
                                 exited_program.as_deref().unwrap_or(""),
                                 exit_code,
                                 relaunchable,
                             )
-                        } else if failed {
-                            "Pane crashed; restarting shell…".into()
-                        } else {
-                            "Pane exited; restarting shell…".into()
-                        };
+                        });
+                        if let Some(status) = respawn_status(
+                            oom_status
+                                .as_ref()
+                                .filter(|_| oom_restart)
+                                .map(|note| note.to_string()),
+                            lost_to_outage,
+                            agent_exit,
+                            failed,
+                        ) {
+                            ctx.model.status = status;
+                        }
                         left_for_materialize = true;
                         if let Some(failure) = pending_connect_failure.take() {
                             queue_fast_connect_failure(
@@ -1971,7 +1983,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 // the active tab's status line, never a silent vanish. No
                 // Enter/Esc hint: the leaf is gone — there is no respawned shell
                 // for the overlay to intercept in.
-                if daemon_agent_exit && is_active_tab {
+                if daemon_agent_exit && is_active_tab && !lost_to_outage {
                     ctx.model.status = crate::handlers::crash::agent_exit_status(
                         exited_program.as_deref().unwrap_or(""),
                         exit_code,
@@ -1989,6 +2001,30 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     }
     *ctx.dirty = true;
     left_for_materialize
+}
+
+/// The status for an exited pane whose shell is about to be respawned. `None`
+/// keeps the current one: a pane lost to a daemon outage is already named by
+/// the outage's status, and calling it crashed would hide the cause.
+fn respawn_status(
+    oom_note: Option<String>,
+    lost_to_outage: bool,
+    agent_exit: Option<String>,
+    failed: bool,
+) -> Option<String> {
+    if oom_note.is_some() {
+        return oom_note;
+    }
+    if lost_to_outage {
+        return None;
+    }
+    agent_exit.or_else(|| {
+        Some(if failed {
+            "Pane crashed; restarting shell…".into()
+        } else {
+            "Pane exited; restarting shell…".into()
+        })
+    })
 }
 
 /// A standalone terminal's last shell exited: tear the terminal down instead of
@@ -2187,6 +2223,23 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    /// A pane whose reopen failed after a daemon outage exits like a crash. The
+    /// outage's status must survive that; an OOM kill is a cause of its own.
+    #[test]
+    fn a_respawn_after_a_daemon_outage_keeps_the_outage_status() {
+        let agent = || Some("agent exited".to_string());
+        assert_eq!(respawn_status(None, true, agent(), true), None);
+        assert_eq!(
+            respawn_status(Some("oom".into()), true, None, true).as_deref(),
+            Some("oom")
+        );
+        assert_eq!(respawn_status(None, false, agent(), true), agent());
+        for (failed, expected) in [(true, "Pane crashed"), (false, "Pane exited")] {
+            let status = respawn_status(None, false, None, failed).unwrap();
+            assert!(status.starts_with(expected), "{status}");
+        }
+    }
 
     #[test]
     fn strip_and_corner_pin_respawn_failures_report_cause_and_stay_unregistered() {

@@ -43,6 +43,10 @@ pub(crate) trait ExecSource: Send + Sync {
     fn session_absent<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async { Ok(false) })
     }
+    /// The relay's cached session pid (0 = unknown). A source that learns that
+    /// the session's process is gone clears it at once, before any recovery it
+    /// waits for; the relay publishes the next pid itself. Default: ignored.
+    fn share_pid_cell(&self, _cell: &std::sync::Arc<std::sync::atomic::AtomicU32>) {}
     /// The daemon outage that ended this pane's session, once. The relay calls
     /// it when a session proved absent, so the loop can name the cause.
     fn take_daemon_outage(&self) -> Option<std::sync::Arc<crate::pane_recovery::DaemonOutage>> {

@@ -2501,13 +2501,21 @@ except when the local daemon itself is conclusively gone as described in
 When a pane's local daemon endpoint conclusively has no listener (the socket is
 missing or refuses connections), the compositor SHALL start at most one
 replacement daemon for that outage, shared by every pane of that daemon and by
-every other local daemon lookup in the process. A session the replacement does
-not hold SHALL be treated as absent, and its pane SHALL reopen in place through
-the session fallback, keeping its split leaf. The compositor SHALL show one
-status naming the daemon and the number of distinct sessions lost, with the
-daemon's exit status when this process started it. Timeouts, protocol errors and
-permission failures MUST NOT count as a missing listener. A selected or remote
-endpoint MUST NOT be restarted or replaced this way.
+every other local daemon lookup in the process, whichever socket path that
+lookup starts from. A replacement that failed to start MUST NOT be tried again
+until a local daemon has been verified. A session the replacement does not hold
+SHALL be treated as absent, and its pane SHALL reopen in place through the
+session fallback, keeping its split leaf. Timeouts, incomplete lookups, protocol
+errors and permission failures MUST NOT count as a missing listener. A selected
+or remote endpoint MUST NOT be restarted or replaced this way.
+
+The compositor SHALL show exactly one status for the outage, as soon as a pane's
+loss is confirmed. It SHALL name the daemon and the number of distinct sessions
+lost, with the exit reason when the lifecycle records hold one for that daemon
+process. The fallback or exit of a pane lost to the outage MUST NOT replace it.
+
+The process ids cached for the dead daemon's sessions SHALL be withdrawn before
+any pane waits for the replacement, so that nothing signals a reused id.
 
 #### Scenario: The daemon is killed under a split tab
 
@@ -2523,12 +2531,22 @@ endpoint MUST NOT be restarted or replaced this way.
 #### Scenario: The replacement cannot be started
 
 - **WHEN** the shared restart fails
-- **THEN** no pane repeats it, and a pane opened fresh by this process continues in-process in the same leaf
+- **THEN** neither a pane nor another lookup repeats it, and a pane opened fresh by this process continues in-process in the same leaf
+
+#### Scenario: The replacement refuses a session
+
+- **WHEN** the replacement daemon is up but rejects a pane's reopen
+- **THEN** the status line still shows the outage and does not report that pane as crashed
+
+#### Scenario: A lookup fails without proof
+
+- **WHEN** a lookup of the local daemon times out and a pane's session is then reaped by that same daemon
+- **THEN** no outage is shown and no daemon is started
 
 #### Scenario: The endpoint is remote
 
 - **WHEN** a selected control peer refuses connections
-- **THEN** no daemon is started and recovery stays within its existing retry budget
+- **THEN** no local daemon is started or restarted, and the pane follows the reconnect policy of its selected peer
 
 ### Requirement: Session recovery is bounded and cancellation-aware
 

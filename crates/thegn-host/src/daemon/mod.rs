@@ -30,6 +30,10 @@ pub(crate) mod inbox;
 pub(crate) mod info_rows;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
+// THE-4618's module, unchanged. Until its daemon-side writers land, only the
+// client's wait status is written and only the outage notice reads it.
+#[allow(dead_code)]
+pub(crate) mod lifecycle_record;
 pub(crate) mod native_actions;
 pub(crate) mod native_connections;
 pub(crate) mod native_rows;

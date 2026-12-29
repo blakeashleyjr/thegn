@@ -3,6 +3,7 @@
 //! Both leaves must stay and get fresh shells, from one replacement daemon,
 //! and the status line must name the daemon rather than a crashed pane.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,13 @@ const SETTLED: Duration = Duration::from_secs(1);
 const ROWS: u16 = 50;
 /// Wide enough that the status segment shows the whole notice.
 const COLS: u16 = 300;
+/// Log lines of the TUI for each daemon process it starts and for each outage
+/// status it publishes. They catch a losing launch that exits before `ps` looks
+/// and a status that another one replaces between two frames.
+const LAUNCHED: &str = "launched a pane daemon process";
+const PUBLISHED: &str = "showing the pane daemon outage";
+/// Statuses that must not stand in for the outage.
+const WRONG_STATUSES: [&str; 2] = ["Pane crashed", "Session died with the daemon"];
 
 /// The environment shared by the TUI and the CLI calls that inspect it.
 fn child_env(root: &Path, runtime: &Path) -> Vec<(String, String)> {
@@ -56,6 +64,8 @@ struct App {
     output: Arc<Mutex<Vec<u8>>>,
     emulator: AlacrittyEmulator,
     fed: usize,
+    /// The distinct loss counts and wrong statuses seen in any frame so far.
+    statuses: BTreeSet<String>,
     env: Vec<(String, String)>,
     cwd: PathBuf,
     runtime: PathBuf,
@@ -135,6 +145,7 @@ impl App {
             output,
             emulator: AlacrittyEmulator::new(ROWS, COLS, 0),
             fed: 0,
+            statuses: BTreeSet::new(),
             env,
             cwd,
             runtime,
@@ -159,13 +170,34 @@ impl App {
             self.emulator.advance(&bytes);
             self.fed += bytes.len();
         }
-        self.emulator
+        let frame = self
+            .emulator
             .grid_snapshot()
             .unwrap_or_default()
             .into_iter()
             .map(|row| row.into_iter().map(|cell| cell.text).collect::<String>())
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        for (_, rest) in frame
+            .lines()
+            .filter_map(|line| line.split_once("pane daemon stopped unexpectedly; "))
+        {
+            // A read can end in the middle of a repaint; skip a half-drawn line.
+            if let Some((lost, _)) = rest.split_once(" lost") {
+                self.statuses.insert(lost.to_owned());
+            }
+        }
+        for wrong in WRONG_STATUSES {
+            if frame.contains(wrong) {
+                self.statuses.insert(wrong.to_owned());
+            }
+        }
+        frame
+    }
+
+    /// How often the TUI has logged `message`.
+    fn logged(&self, message: &str) -> usize {
+        self.logs().matches(message).count()
     }
 
     fn wait<T>(&mut self, what: &str, probe: impl FnMut(&mut Self) -> Option<T>) -> T {
@@ -307,19 +339,16 @@ fn kill_daemon_and_check(app: &mut App, before: &[String]) {
         other => panic!("expected one daemon before the kill, got {other:?}"),
     };
 
-    let notice = format!(
-        "pane daemon stopped unexpectedly; {} sessions lost",
-        before.len()
-    );
+    let lost = format!("{} sessions", before.len());
+    let launched = app.logged(LAUNCHED);
+    assert!(launched >= 1, "the first launch is logged:\n{}", app.logs());
+    assert_eq!(app.logged(PUBLISHED), 0, "no outage before the kill");
+    app.statuses.clear();
     sigkill(old);
 
     app.wait("the outage notice", |app| {
-        let frame = app.frame();
-        assert!(
-            !frame.contains("Pane crashed"),
-            "the outage was blamed on a pane:\n{frame}"
-        );
-        frame.contains(&notice).then_some(())
+        app.frame();
+        app.statuses.contains(&lost).then_some(())
     });
     let after = app.wait("two fresh shells", |app| {
         app.frame();
@@ -346,6 +375,25 @@ fn kill_daemon_and_check(app: &mut App, before: &[String]) {
     app.wait("output from the fresh shell", |app| {
         app.frame().contains("fresh-42").then_some(())
     });
+
+    // Over the whole recovery, plus a while for stragglers to show themselves.
+    let recovered = Instant::now();
+    app.wait("a quiet second", |app| {
+        app.frame();
+        (recovered.elapsed() > SETTLED).then_some(())
+    });
+    assert_eq!(
+        app.statuses,
+        BTreeSet::from([lost]),
+        "every status frame named the same loss"
+    );
+    assert_eq!(app.logged(PUBLISHED), 1, "one status:\n{}", app.logs());
+    assert_eq!(
+        app.logged(LAUNCHED) - launched,
+        1,
+        "one launch, losers included:\n{}",
+        app.logs()
+    );
 }
 
 /// Two side-by-side pane boxes (ASCII borders under `LANG=C`).
