@@ -6650,6 +6650,16 @@ pub(crate) fn mention_poll_due(last: Option<i64>, now: i64) -> bool {
     last.is_none_or(|last| now.saturating_sub(last) >= MENTION_POLL_SECS)
 }
 
+/// [`mention_poll_due`] for `repo_root`'s stored stamp.
+pub(crate) fn mention_root_due(db: &thegn_core::db::Db, repo_root: &str, now: i64) -> bool {
+    let last = db
+        .get_ui_state("gh_mentions", repo_root)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok());
+    mention_poll_due(last, now)
+}
+
 /// Mentioned producer: poll GitHub's notifications API for @mentions in this
 /// repo (`reason == "mention"`). Throttled to one REST call per repo per 5
 /// minutes via a `gh_mentions` ui_state stamp shared by the UI and the daemon
@@ -6669,12 +6679,7 @@ fn mentions_poll(
     enabled: impl FnOnce() -> bool,
 ) -> usize {
     let now = thegn_core::util::now();
-    let last = db
-        .get_ui_state("gh_mentions", repo_root)
-        .ok()
-        .flatten()
-        .and_then(|v| v.parse::<i64>().ok());
-    if !mention_poll_due(last, now) {
+    if !mention_root_due(db, repo_root, now) {
         return 0;
     }
     if site == PrSite::Ui {
@@ -6700,6 +6705,8 @@ fn mentions_poll(
     let Ok(mentions) = forge.mentions(loc, &repo) else {
         return 0;
     };
+    // Reached the forge — online evidence for the app-wide holder.
+    thegn_core::connectivity::report_success();
     let n = mentions.len();
     for (source_ref, msg) in mentions {
         // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
@@ -7794,6 +7801,10 @@ fn across_from_rows(
 #[cfg(test)]
 #[path = "hydrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hydrate_mentions_tests.rs"]
+mod mentions_tests;
 
 #[cfg(test)]
 mod prefetch_slot_tests {

@@ -22,13 +22,17 @@
 //!   `message`); it never becomes argv, env, a path or a rule.
 //! - Paused automation stops inbox polling too: the owner skips every
 //!   producer's tick while paused.
-//! - Offline (connectivity gate), the tick does nothing.
+//! - Offline (connectivity gate), a tick polls at most one due network
+//!   account, and only when `connectivity::should_probe` allows it: the
+//!   recovery probe of a daemon with no UI (THE-4619). A successful fetch by a
+//!   network backend is online evidence; a `command` account's is not (its
+//!   child may be local), so it never probes. A skipped tick writes nothing.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use thegn_core::automation::AutomationEventKind;
-use thegn_core::config::InboxAccount;
+use thegn_core::config::{InboxAccount, InboxKind};
 use thegn_core::db::Db;
 use thegn_core::db_inbox::InboxAccountState;
 use thegn_core::inbox::{InboxPage, diff, facts, message, sanitize_item, source_ref};
@@ -67,12 +71,6 @@ pub(crate) type SubmitFact<'a> =
 
 /// One inbox tick. Blocking.
 pub(crate) fn tick(ctx: &TickCtx) -> TickOutcome {
-    if crate::connectivity_gate::should_skip_refresh(
-        &crate::hydrate::RefreshKind::Issues,
-        thegn_core::connectivity::current(),
-    ) {
-        return TickOutcome::Skipped("offline");
-    }
     tick_with(
         ctx,
         &thegn_svc::inbox::backend_for,
@@ -92,14 +90,18 @@ pub(crate) fn tick_with(
     if !inbox.enabled {
         return TickOutcome::Skipped("inbox disabled");
     }
+    let offline = crate::connectivity_gate::should_skip_refresh(
+        &crate::hydrate::RefreshKind::Issues,
+        thegn_core::connectivity::current(),
+    );
     let Ok(db) = Db::open() else {
         return TickOutcome::Skipped("database unavailable");
     };
     let accounts: Vec<&InboxAccount> = inbox.implemented_enabled().collect();
-    let keep: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
-    if let Err(error) = db.prune_inbox_states(&keep) {
-        tracing::warn!(target: "thegn::producers", %error, "inbox state prune failed");
-    }
+    let keep: Vec<&str> = inbox
+        .implemented_enabled()
+        .map(|a| a.name.as_str())
+        .collect();
     let mut due: Vec<(&InboxAccount, Option<InboxAccountState>)> = Vec::new();
     for account in accounts {
         let state = match db.inbox_state(&account.name) {
@@ -116,11 +118,33 @@ pub(crate) fn tick_with(
     }
     due.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     let names: Vec<&str> = due.iter().map(|(a, _)| a.name.as_str()).collect();
-    let start = {
+    // Only a network account's success can end the offline state. Claim the
+    // shared probe last, so a tick with none due leaves it to the others.
+    if offline
+        && (!due.iter().any(|(a, _)| reaches_network(a.kind))
+            || !thegn_core::connectivity::should_probe())
+    {
+        return TickOutcome::Skipped("offline");
+    }
+    // Never offline: a probe tick must not drop the cursor and seen-set of an
+    // account disabled for the outage.
+    if !offline && let Err(error) = db.prune_inbox_states(&keep) {
+        tracing::warn!(target: "thegn::producers", %error, "inbox state prune failed");
+    }
+    let mut start = {
         let cursor = CURSOR
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         rotation_start(&names, cursor.as_deref())
+    };
+    let limit = if offline {
+        start = (start..due.len())
+            .chain(0..start)
+            .find(|i| reaches_network(due[*i].0.kind))
+            .unwrap_or(start);
+        1
+    } else {
+        MAX_ACCOUNTS_PER_TICK
     };
     let started = Instant::now();
     let mut work = 0;
@@ -128,7 +152,7 @@ pub(crate) fn tick_with(
         .iter()
         .cycle()
         .skip(start)
-        .take(due.len().min(MAX_ACCOUNTS_PER_TICK))
+        .take(due.len().min(limit))
         .enumerate()
     {
         // The first account of a tick always runs: its timeout is capped at
@@ -147,6 +171,12 @@ pub(crate) fn tick_with(
 
 fn ms(secs: u64) -> i64 {
     i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX)
+}
+
+/// Whether a successful fetch of this kind proves the network is up. A
+/// `command` account runs an arbitrary child, which may be purely local.
+fn reaches_network(kind: InboxKind) -> bool {
+    kind != InboxKind::Command
 }
 
 /// Due when never polled, when the interval has passed, or when the stored
@@ -224,6 +254,9 @@ fn poll_account(
             return 0;
         }
     };
+    if reaches_network(account.kind) {
+        thegn_core::connectivity::report_success();
+    }
     let page = sanitize_page(page);
     let d = diff(&state.seen, state.baselined, digest_changed, &page);
     let kind = account.kind.as_str();
@@ -341,7 +374,7 @@ mod tests {
     use std::sync::Arc;
 
     use futures::future::BoxFuture;
-    use thegn_core::config::{Config, InboxKind};
+    use thegn_core::config::Config;
     use thegn_core::inbox::{InboxItem, PageMode};
     use thegn_svc::inbox::InboxCaps;
 
@@ -734,10 +767,8 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let token = "todoist-lane-token-2215";
-        let _state = crate::daemon::support::IsolatedState::with_env(&[(
-            "THE_2215_TODOIST_TOKEN",
-            token,
-        )]);
+        let _state =
+            crate::daemon::support::IsolatedState::with_env(&[("THE_2215_TODOIST_TOKEN", token)]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1226,5 +1257,100 @@ esac
             ..Default::default()
         });
         assert_eq!(long.cursor, None);
+    }
+
+    /// THE-4619: offline, one due network account is polled per probe and its
+    /// success ends the offline state; command accounts never take the probe.
+    #[test]
+    fn an_offline_daemon_recovers_through_one_inbox_probe() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::inbox::tests::an_offline_daemon_recovers_through_one_inbox_probe",
+        ) {
+            return;
+        }
+        use thegn_core::connectivity::{self, Connectivity};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let command_only = cfg(&["a", "b"]);
+        let mut mixed = (*cfg(&["a", "b", "c", "d"])).clone();
+        for account in &mut mixed.inbox.accounts[2..] {
+            account.kind = InboxKind::Todoist;
+        }
+        let polled = RefCell::new(Vec::new());
+        let tick = |cfg: &Arc<Config>, now_ms: i64| {
+            polled.borrow_mut().clear();
+            let outcome = tick_with(
+                &TickCtx {
+                    cfg: cfg.clone(),
+                    now_ms,
+                },
+                &|account| {
+                    polled.borrow_mut().push(account.name.clone());
+                    Ok(Box::new(Fake(Ok(page([0])))) as Box<dyn InboxBackend>)
+                },
+                &|_, _, _, _, _| {},
+            );
+            (outcome, polled.borrow().clone())
+        };
+        let skipped = (TickOutcome::Skipped("offline"), Vec::new());
+
+        connectivity::install_thresholds(3, 3_600_000);
+        for _ in 0..3 {
+            connectivity::report_failure();
+        }
+        assert_eq!(connectivity::current(), Connectivity::Offline);
+
+        // A command account proves nothing about the network: no poll, and
+        // the first probe stays available.
+        assert_eq!(tick(&command_only, 1_000_000), skipped);
+        let mixed = Arc::new(mixed);
+        connectivity::install_forced(Some(Connectivity::Offline));
+        assert_eq!(tick(&mixed, 1_000_000), skipped);
+        connectivity::install_forced(None);
+
+        // One account only, the network one.
+        let (_, names) = tick(&mixed, 1_000_000);
+        assert_eq!(names, ["c"]);
+        assert_eq!(connectivity::current(), Connectivity::Online);
+        let (_, names) = tick(&mixed, 1_000_000);
+        assert_eq!(names, ["d", "a", "b"], "every due account is polled again");
+    }
+
+    #[test]
+    fn a_skipped_offline_tick_keeps_a_disabled_accounts_baseline() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::inbox::tests::a_skipped_offline_tick_keeps_a_disabled_accounts_baseline",
+        ) {
+            return;
+        }
+        use thegn_core::connectivity::{self, Connectivity};
+
+        let _state = crate::testenv::IsolatedState::new();
+        run(&cfg(&["a", "b"]), 1_000_000, Ok(page([0])));
+        connectivity::install_forced(Some(Connectivity::Offline));
+        let (outcome, _) = run(&cfg(&["a"]), 2_000_000, Ok(page([0])));
+        assert_eq!(outcome, TickOutcome::Skipped("offline"));
+        let state = Db::open().unwrap().inbox_state("b").unwrap();
+        assert!(state.is_some_and(|s| s.baselined));
+    }
+
+    #[test]
+    fn an_offline_tick_with_nothing_due_leaves_the_probe_to_others() {
+        if !crate::daemon::producers::in_own_process(
+            "daemon::producers::inbox::tests::an_offline_tick_with_nothing_due_leaves_the_probe_to_others",
+        ) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let mut network = (*cfg(&["work"])).clone();
+        network.inbox.accounts[0].kind = InboxKind::Todoist;
+        let cfg = Arc::new(network);
+        run(&cfg, 1_000_000, Ok(page([0])));
+        for _ in 0..3 {
+            thegn_core::connectivity::report_failure();
+        }
+        let (outcome, _) = run(&cfg, 1_000_001, Ok(page([0])));
+        assert_eq!(outcome, TickOutcome::Skipped("offline"));
+        assert!(thegn_core::connectivity::should_probe(), "still unclaimed");
     }
 }

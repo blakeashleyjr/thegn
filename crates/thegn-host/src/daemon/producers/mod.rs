@@ -65,6 +65,34 @@ pub(crate) enum TickOutcome {
     Skipped(&'static str),
 }
 
+/// Run `test` (its full path) alone in a child process, for tests that drive
+/// the process-wide connectivity holder. Returns `true` in the child, where
+/// the body runs, and `false` in the parent once the child has passed.
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: the parent test waits for its child"
+)]
+pub(crate) fn in_own_process(test: &str) -> bool {
+    const MARKER: &str = "THEGN_CONNECTIVITY_TEST_CHILD";
+    if std::env::var(MARKER).as_deref() == Ok(test) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(MARKER, test)
+        .env("NO_PROXY", "*")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 /// The handles `install` stores; absent unless `headless_producers` is on.
 struct Installed {
     svc: Arc<DaemonService>,
