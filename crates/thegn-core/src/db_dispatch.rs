@@ -759,9 +759,7 @@ fn active_chunk_scopes(
         .map(|index| format!("?{index}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
-        "SELECT id, chunk_scope FROM agent_dispatches WHERE id IN ({placeholders})"
-    );
+    let sql = format!("SELECT id, chunk_scope FROM agent_dispatches WHERE id IN ({placeholders})");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter().copied()), |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
@@ -3173,9 +3171,8 @@ impl Db {
     /// whitespace-padded active statuses keep their worktree exempt.
     pub fn worktrees_with_active_dispatch(&self) -> Result<Vec<String>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT worktree_path, status FROM agent_dispatches",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT worktree_path, status FROM agent_dispatches")?;
         let mut rows = stmt.query([])?;
         let mut out: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -3542,10 +3539,7 @@ mod tests {
         (result, ops.load(Ordering::Relaxed))
     }
 
-    fn dispatch_columns_read<R>(
-        db: &mut Db,
-        run: impl FnOnce(&Db) -> R,
-    ) -> (R, Vec<String>) {
+    fn dispatch_columns_read<R>(db: &mut Db, run: impl FnOnce(&Db) -> R) -> (R, Vec<String>) {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::{Arc, Mutex};
         let reads = Arc::new(Mutex::new(Vec::new()));
@@ -10445,9 +10439,8 @@ mod tests {
         db.update_dispatch_status(baseline_id, AgentDispatchStatus::Done)
             .unwrap();
         seed_terminal_history(&db, "SCAN-HISTORY", 300);
-        let (spellings, scan_ops) = counted_db_ops(&mut db, |db| {
-            db.pipeline_issue_spellings().unwrap()
-        });
+        let (spellings, scan_ops) =
+            counted_db_ops(&mut db, |db| db.pipeline_issue_spellings().unwrap());
         assert!(spellings.len() > 300);
         let (history_id, history_ops) = counted_db_ops(&mut db, |db| {
             db.claim_dispatch_admitted(
@@ -10473,8 +10466,7 @@ mod tests {
         let mut db = Db::open_memory().unwrap();
         let worktree = "/wt/scope-plain";
         let prepared = admitted_chunk("existing.md", vec!["src/existing.rs".into()], vec![]);
-        let mut existing =
-            crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
+        let mut existing = crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
         existing.chunk_path = Some("existing.md");
         assert!(
             db.claim_dispatch_admitted(existing, 10, None, Some(&prepared), None)
@@ -10508,7 +10500,10 @@ mod tests {
             db.admission_rows("linear:SCOPE-OTHER", "/wt/scope-other")
                 .unwrap()
         });
-        assert_eq!(admitted.len(), 1);
+        // Every active row is an admission candidate; only the malformed
+        // snapshot must not matter.
+        assert_eq!(admitted.len(), 3);
+        assert!(admitted.iter().any(|row| row.id == unrelated));
         assert!(
             !admission_reads
                 .iter()
@@ -10516,8 +10511,7 @@ mod tests {
             "admission rows read chunk_scope: {admission_reads:?}"
         );
         let prepared = admitted_chunk("second.md", vec!["docs/second.md".into()], vec![]);
-        let mut second =
-            crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
+        let mut second = crate::issue::NewDispatch::new("linear:SCOPE-PLAIN", worktree, "claude");
         second.chunk_path = Some("second.md");
         assert!(
             db.claim_dispatch_admitted(second, 10, None, Some(&prepared), None)

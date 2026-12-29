@@ -1783,12 +1783,11 @@ mod recording_config_tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolved_dir_preserves_non_utf8_home_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/alice-\xff"));
+        let Some(home) = crate::testenv::path_from_bytes(b"/home/alice-\xff") else {
+            return;
+        };
         let fallback = std::path::PathBuf::from("/fallback/recordings");
         for (dir, want) in [("~", home.clone()), ("~/casts", home.join("casts"))] {
             let cfg = RecordingConfig {
@@ -9273,8 +9272,8 @@ mod usage_default_tests {
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
-        let omitted: Config = toml::from_str("profile = \"default\"\n")
-            .expect("config without a usage table parses");
+        let omitted: Config =
+            toml::from_str("profile = \"default\"\n").expect("config without a usage table parses");
         assert!(omitted.usage.enabled);
         assert!(omitted.usage.statusbar);
         assert!(!omitted.usage.allow_network);
@@ -9299,8 +9298,8 @@ mod usage_default_tests {
         );
         assert!(shipped.usage.enabled, "fresh installs gather local usage");
 
-        let opted_out: Config = toml::from_str("[usage]\nenabled = false\n")
-            .expect("usage opt-out parses");
+        let opted_out: Config =
+            toml::from_str("[usage]\nenabled = false\n").expect("usage opt-out parses");
         assert!(!opted_out.usage.enabled, "explicit opt-out disables usage");
     }
 

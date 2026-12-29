@@ -701,7 +701,9 @@ impl Harness for Claude {
         })
     }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
+        Some(
+            "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user",
+        )
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("--model {model}")
@@ -970,7 +972,12 @@ impl Harness for Antigravity {
 /// ellipsis. Never carries newlines, so a summary can never smuggle a second
 /// line into a listing.
 fn one_line(s: &str, max: usize) -> String {
-    let visible: String = s.chars().filter(|ch| !ch.is_control()).collect();
+    // Whitespace controls (newlines, tabs) separate words: keep them for the
+    // collapse below instead of gluing the words together.
+    let visible: String = s
+        .chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .collect();
     let collapsed = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     let collapsed = collapsed.trim();
     let redacted = crate::log_redact::redact_text_line(collapsed);
@@ -1160,7 +1167,10 @@ mod tests {
                 r#"codex exec -c='sandbox_mode="read-only"' pwd"#,
                 "read-only",
             ),
-            ("codex exec -sdanger-full-access pwd", "-sdanger-full-access"),
+            (
+                "codex exec -sdanger-full-access pwd",
+                "-sdanger-full-access",
+            ),
         ] {
             let rewritten = codex
                 .provider_sandbox_command(command)
@@ -1571,7 +1581,9 @@ mod tests {
     fn headless_templates_match_the_pre_seam_match_arms() {
         assert_eq!(
             harness("claude").unwrap().headless_template(),
-            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
+            Some(
+                "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
+            )
         );
         assert_eq!(
             harness("codex").unwrap().headless_template(),

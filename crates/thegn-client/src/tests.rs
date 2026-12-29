@@ -578,6 +578,13 @@ fn reconnect_resnapshots_without_history_and_discards_stale_deltas() {
     }
 }
 
+/// The sequenced envelope input rides in once Hello advertised input acks.
+fn acked_input(seq: u64, bytes: &[u8]) -> WsOutgoing {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    WsOutgoing::Text(serde_json::json!({ "type": "input", "b64": b64, "seq": seq }).to_string())
+}
+
 #[test]
 fn queued_and_unacked_input_is_dropped_after_a_suspend() {
     let _clock = crate::platform::test_clock::freeze();
@@ -590,7 +597,10 @@ fn queued_and_unacked_input_is_dropped_after_a_suspend() {
             .attach("s1", AttachKind::Interactive, 24, 80)
             .await
             .unwrap();
-        assert!(matches!(frame(s.next().await.unwrap()), EventFrame::Hello(_)));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
         assert!(matches!(
             frame(s.next().await.unwrap()),
             EventFrame::PaneSnapshot { seq: 1, .. }
@@ -603,7 +613,10 @@ fn queued_and_unacked_input_is_dropped_after_a_suspend() {
         s.sender().send_input(b"y".to_vec()).unwrap();
         crate::platform::test_clock::suspend(Duration::from_secs(3_600));
 
-        assert!(matches!(frame(s.next().await.unwrap()), EventFrame::Hello(_)));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
         assert_eq!(
             s.next().await.unwrap(),
             Some(StreamItem::Notice {
@@ -614,7 +627,7 @@ fn queued_and_unacked_input_is_dropped_after_a_suspend() {
     });
     assert_eq!(
         log.lock().unwrap().sent,
-        vec![WsOutgoing::Binary(b"make deploy\r".to_vec())]
+        vec![acked_input(1, b"make deploy\r")]
     );
 }
 
@@ -639,7 +652,10 @@ fn queued_input_without_a_suspend_is_replayed_after_reconnect() {
         ));
         s.sender().send_input(b"y".to_vec()).unwrap();
 
-        assert!(matches!(frame(s.next().await.unwrap()), EventFrame::Hello(_)));
+        assert!(matches!(
+            frame(s.next().await.unwrap()),
+            EventFrame::Hello(_)
+        ));
         assert!(matches!(
             frame(s.next().await.unwrap()),
             EventFrame::PaneSnapshot { seq: 2, .. }
@@ -652,9 +668,10 @@ fn queued_input_without_a_suspend_is_replayed_after_reconnect() {
     assert_eq!(
         log.lock().unwrap().sent,
         vec![
-            WsOutgoing::Binary(b"make deploy\r".to_vec()),
-            WsOutgoing::Binary(b"make deploy\r".to_vec()),
-            WsOutgoing::Binary(b"y".to_vec()),
+            // Unacknowledged, so it is replayed under its original number.
+            acked_input(1, b"make deploy\r"),
+            acked_input(1, b"make deploy\r"),
+            acked_input(2, b"y"),
         ]
     );
 }
@@ -1798,11 +1815,8 @@ fn an_unacknowledged_open_is_refused_and_its_session_killed() {
     let client = crate::Client::new(t);
     let refused = block_on(client.open_session(&guarded_spec())).unwrap_err();
     assert!(matches!(refused, ClientError::DaemonSkew(_)), "{refused}");
-    let generic = block_on(client.call_cap(
-        "sessions.open",
-        &guarded_spec(),
-        CallOptions::default(),
-    ));
+    let generic =
+        block_on(client.call_cap("sessions.open", &guarded_spec(), CallOptions::default()));
     assert!(matches!(generic, Err(ClientError::DaemonSkew(_))));
     let log = log.lock().unwrap();
     for kill in [&log.requests[1], &log.requests[3]] {
@@ -1812,7 +1826,6 @@ fn an_unacknowledged_open_is_refused_and_its_session_killed() {
         );
     }
 }
-
 
 fn hello_with_paste_limit(paste_bytes: Option<u64>) -> EventFrame {
     let EventFrame::Hello(mut greeting) = hello() else {
@@ -1851,7 +1864,10 @@ fn a_paste_over_the_advertised_limit_is_refused_locally() {
         assert_eq!(s.sender().send_paste("x".repeat(100_000)), Ok(()));
 
         let s = attach_with_paste_limits(&[Some(0)]).await;
-        assert!(matches!(s.sender().send_paste("x"), Err(ClientError::Oversized(_))));
+        assert!(matches!(
+            s.sender().send_paste("x"),
+            Err(ClientError::Oversized(_))
+        ));
     });
 }
 
@@ -1874,6 +1890,9 @@ fn a_reconnect_adopts_the_new_daemons_paste_limit() {
                 greetings += 1;
             }
         }
-        assert!(matches!(sender.send_paste("hello"), Err(ClientError::Oversized(_))));
+        assert!(matches!(
+            sender.send_paste("hello"),
+            Err(ClientError::Oversized(_))
+        ));
     });
 }

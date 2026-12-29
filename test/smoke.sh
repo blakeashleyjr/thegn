@@ -1061,7 +1061,7 @@ check "sweep leaves a worktree that is not yet due" \
 # branch; it is not a workaround for an installed runtime on the developer's
 # machine. The Docker shim below covers that installed-runtime branch.
 mkdir -p "$TMP/sweep-bin"
-for tool in git sh; do
+for tool in git sh od tr; do
   ln -s "$(command -v "$tool")" "$TMP/sweep-bin/$tool"
 done
 sweep_fixture() {
@@ -1176,7 +1176,7 @@ check "thegn land records the manual landed row" \
 # shellcheck disable=SC2034 # read by the check body below through eval
 manual_land_roster="$("$SZ" dispatch list --json)"
 check "manual land records exactly one dispatch roster row" \
-  "printf '%s' \"\$manual_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows) == 1, rows; assert rows[0][\"issue_id\"].startswith(\"local:tg-smoke-manual-land\"), rows'"
+  "printf '%s' \"\$manual_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows) == 1, rows; assert rows[0][\"issue_id\"].startswith(\"local:${LB//\//-}\"), rows'"
 LM_OID="$(git -C "$R" rev-parse main)"
 check "manual land records the exact fold OID and target" \
   "[[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || target_branch || '|' || result_oid FROM merge_queue WHERE branch='$LB'\") == 'landed|main|$LM_OID' ]]"
@@ -1212,12 +1212,14 @@ check "manual landed worktree is swept after the real TTL" \
 cat >"$TMP/sweep-bin/docker" <<'EOF'
 #!/bin/sh
 set -eu
+# The inspect format prints each mount source as hex (`%x`).
+hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
 case "$1" in
   ps) printf '%s\n' 0123456789abcdef ;;
   inspect)
     case "${THEGN_SMOKE_OCI_MODE:-garbage}" in
-      unrelated) printf 'mount:%s\nend\n' "${THEGN_SMOKE_OCI_UNRELATED:?}" ;;
-      owned) printf 'mount:%s/subdir\nend\n' "${THEGN_SMOKE_OCI_TARGET:?}" ;;
+      unrelated) printf 'mount:%s\nend\n' "$(hex "${THEGN_SMOKE_OCI_UNRELATED:?}")" ;;
+      owned) printf 'mount:%s\nend\n' "$(hex "${THEGN_SMOKE_OCI_TARGET:?}/subdir")" ;;
       nonzero) printf '%s\n' 'fake inspect failure' >&2; exit 42 ;;
       hang) /bin/sleep 6 ;;
       garbage) printf '%s\n' garbage ;;
@@ -1598,7 +1600,8 @@ else
   move_cli() {
     local root="$1"
     shift
-    env -u THEGN_PROFILE HOME="$root/home" \
+    # MOVE_EXEC=exec replaces the background subshell, so $! is thegn itself.
+    ${MOVE_EXEC:-} env -u THEGN_PROFILE HOME="$root/home" \
       XDG_CONFIG_HOME="$root/config" \
       XDG_STATE_HOME="$root/state" \
       XDG_RUNTIME_DIR="$root/run" \
@@ -1713,7 +1716,7 @@ SQL
     # Keep the Unix socket comfortably below platform sockaddr limits; the
     # profile root remains isolated even though the endpoint is a short path.
     KILL_SOCK="$TMP/thegn-move-kill.sock"
-    move_cli "$KILL" daemon --socket "$KILL_SOCK" &
+    MOVE_EXEC=exec move_cli "$KILL" daemon --socket "$KILL_SOCK" &
     KILL_PID=$!
     track_daemon "$KILL_PID" "$KILL_SOCK"
     for _ in $(seq 1 40); do
@@ -2688,12 +2691,15 @@ rm -rf "$MIG"
 
 # --- release channels (stable vs dev) -------------------------------------
 # The smoke run above is dev-channel; here we assert graduated host inventory,
-# the dev-only Lead refusal, and stable-channel config behavior.
+# a dev-only refusal, and stable-channel config behavior. The Lead kill switch
+# (`pause`/`resume`/`status`) works on every channel.
 echo "release channels:"
 check "stable channel allows the graduated host inventory" \
   "env THEGN_CHANNEL=stable \"\$SZ\" host list >/dev/null 2>&1"
-check "stable channel refuses the dev-only Lead command and names the channel" \
-  "set +e; out=\$(env THEGN_CHANNEL=stable \"\$SZ\" lead status 2>&1); rc=\$?; set -e; \
+check "stable channel keeps the Lead status command" \
+  "env THEGN_CHANNEL=stable \"\$SZ\" lead status >/dev/null 2>&1"
+check "stable channel refuses a dev-only command and names the channel" \
+  "set +e; out=\$(env THEGN_CHANNEL=stable \"\$SZ\" worker list 2>&1); rc=\$?; set -e; \
    [[ \$rc -eq 1 ]] && grep -q 'dev-channel feature' <<<\"\$out\""
 check "dev channel allows the Lead command" \
   "env THEGN_CHANNEL=dev \"\$SZ\" lead status >/dev/null 2>&1"
@@ -2744,7 +2750,7 @@ MT3_FOLD="$(git -C "$R" rev-parse main)"
 check "land with a closed stdout pipe records the landed row" \
   "[[ \$(sqlite3 \"\$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || result_oid FROM merge_queue WHERE branch='$MB3'\") == 'landed|$MT3_FOLD' ]]"
 check "land with a closed stdout pipe records one roster row" \
-  "printf '%s' \"\$pipe_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); hits=[row for row in rows if row[\"issue_id\"].startswith(\"local:tg-smoke-pipe-land\")]; assert len(hits) == 1, rows'"
+  "printf '%s' \"\$pipe_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); hits=[row for row in rows if row[\"issue_id\"].startswith(\"local:${MB3//\//-}\")]; assert len(hits) == 1, rows'"
 
 MP4="$("$SZ" wt new smoke-pipe-land-closed --repo "$R")"
 MB4="$(git -C "$MP4" symbolic-ref --short HEAD)"

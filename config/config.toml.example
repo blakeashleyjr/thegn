@@ -5615,7 +5615,7 @@ history_days = 14
 # [[usage.accounts]]
 # name = "codex-pipeline"
 # provider = "codex"
-# dir = "~/.superzej/codex-pipeline"
+# dir = "~/.codex-pipeline"
 
 # Warn as an account approaches its limit. Same knob vocabulary as
 # [stats.alerts] — sustain/repeat/clear_margin/notify_clear mean exactly what

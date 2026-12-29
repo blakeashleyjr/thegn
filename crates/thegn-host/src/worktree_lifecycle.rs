@@ -4652,7 +4652,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_files_delete_reports_why_the_worktree_could_not_be_detached() {
+    fn keep_files_delete_refuses_a_checkout_whose_registration_does_not_verify() {
         if !cfg!(unix) {
             return;
         }
@@ -4662,7 +4662,8 @@ mod tests {
         let _ = sleep.kill(); // best-effort: the program is not part of this test
         #[expect(clippy::disallowed_methods)]
         let _ = sleep.wait(); // best-effort: reap the killed sleep
-        // A `.git` marker the detach cannot unlink (a non-empty directory).
+        // Git still lists the checkout, but its `.git` marker is not the one Git
+        // wrote: nobody can say which instance owns it, so nothing is touched.
         let marker = worktree.join(".git");
         std::fs::remove_file(&marker).unwrap();
         std::fs::create_dir(&marker).unwrap();
@@ -4680,11 +4681,11 @@ mod tests {
             None,
         );
 
-        assert!(!success, "a failed detach must not report success");
+        assert!(!success, "an unverified checkout must not report success");
         assert!(
-            message.contains("could not detach kept worktree")
-                && message.contains("Is a directory"),
-            "the status must name the detach failure and its cause: {message}"
+            message.contains("could not verify the worktree registration")
+                && message.contains("Nothing was closed"),
+            "the status must name the cause and that nothing changed: {message}"
         );
         assert!(worktree.exists() && marker.join("keep").exists());
     }

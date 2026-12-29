@@ -115,7 +115,7 @@ name = "git_hot"
 harness = false
 
 # Plugin stream framing (NDJSON + base64 vs raw pipe, Rust and Python echo
-# children): decision record docs/audits/plugin-stream-framing-2026-11.md (WS10-P2-04).
+# children), WS10-P2-04.
 [[bench]]
 name = "plugin_framing"
 harness = false

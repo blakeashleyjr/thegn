@@ -24,6 +24,9 @@ pub(crate) struct Captured {
     bytes: Vec<u8>,
     truncated: bool,
     read_error: bool,
+    /// The pipe reached EOF. A holder that left the process group can keep it
+    /// open past the reader grace, which is not a read error.
+    eof: bool,
 }
 
 /// The complete set of outcomes from a bounded command.
@@ -60,6 +63,15 @@ impl ProcOutcome {
             | Self::Wait(_)
             | Self::Read { .. } => None,
         }
+    }
+
+    /// Whether stdout was read to its end. A caller that must see the whole
+    /// document checks this: a capture can stop early without a read error.
+    pub(crate) fn stdout_at_eof(&self) -> bool {
+        matches!(
+            self,
+            Self::Exited { stdout, .. } | Self::Read { stdout, .. } if stdout.eof
+        )
     }
 
     pub(crate) fn into_stdout_and_stderr(
@@ -202,6 +214,7 @@ fn captured(capture: thegn_proc::Capture) -> Captured {
         bytes: capture.bytes,
         truncated: capture.truncated,
         read_error: capture.read_error,
+        eof: capture.eof,
     }
 }
 
@@ -609,6 +622,7 @@ mod tests {
                     bytes: b"partial".to_vec(),
                     truncated: true,
                     read_error: false,
+                    eof: false,
                 },
                 thegn_proc::Which::Stderr,
             ),
@@ -622,6 +636,7 @@ mod tests {
                     bytes: b"partial".to_vec(),
                     truncated: false,
                     read_error: true,
+                    eof: false,
                 },
                 thegn_proc::Which::Stdout,
             ),
@@ -639,7 +654,9 @@ mod tests {
                 thegn_proc::Which::Stdout,
             ))
             .into_stdout(),
-            Err(thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stdout))
+            Err(thegn_proc::ProcError::OutputLimit(
+                thegn_proc::Which::Stdout
+            ))
         );
         assert_eq!(
             ProcOutcome::Wait(thegn_proc::ProcError::Reap {

@@ -2641,6 +2641,7 @@ fn every_nix_enum_matches_its_destination_enum() {
         ),
         ("weatherProvider", "weather.provider"),
         ("weatherUnits", "weather.units"),
+        ("clipboardCopyPane", "clipboard.copy_pane"),
     ];
     let enums = enum_lists(&module_src());
     let actual_names: BTreeSet<&str> = enums.iter().map(|(name, _)| name.as_str()).collect();

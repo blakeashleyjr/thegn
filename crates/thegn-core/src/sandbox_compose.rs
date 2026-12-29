@@ -2642,7 +2642,17 @@ fn up_attested(
     let verified = match status {
         Some((true, _)) => {
             let failure = inspection_failure(&inspection);
+            let complete = inspection.stdout_at_eof();
             match inspection.try_into_stdout() {
+                // A partial document may parse yet omit a protected bind.
+                Ok((true, _)) if !complete => {
+                    return Err(anyhow::anyhow!(
+                        "effective Compose config could not be verified: {}",
+                        thegn_proc::ProcError::Read {
+                            which: thegn_proc::Which::Stdout
+                        }
+                    ));
+                }
                 Ok((true, output)) => {
                     match protected_binds_with_classes(&output, &guard.protected, &guard.classes) {
                         Ok(Some(refusal)) => return Err(anyhow::Error::new(refusal)),
@@ -4588,8 +4598,15 @@ mod tests {
             .status()
             .is_ok_and(|status| status.success())
         {
+            // Exit only once the holder has left the process group; the group
+            // kill that follows would otherwise close the pipe and win.
+            let ready = root.path().join("holder-ready");
             cases.push((
-                "setsid sleep 5 & exit 0".to_owned(),
+                format!(
+                    "setsid sh -c ': > \"{0}\"; exec sleep 5' & \
+                     while [ ! -e '{0}' ]; do sleep 0.01; done; exit 0",
+                    ready.display()
+                ),
                 "could not read stdout to EOF",
             ));
         }

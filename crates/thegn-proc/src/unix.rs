@@ -674,7 +674,8 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
         let entry = entry.ok()?;
         let name = entry.file_name();
         if name
-            .to_str().is_none_or(|name| name.parse::<libc::pid_t>().is_err())
+            .to_str()
+            .is_none_or(|name| name.parse::<libc::pid_t>().is_err())
         {
             continue;
         }
@@ -802,11 +803,7 @@ fn proc_stat_live_in_session_group(
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     Some(
-        state != b'Z'
-            && state != b'X'
-            && state != b'x'
-            && pgrp == pid
-            && member_session == session,
+        state != b'Z' && state != b'X' && state != b'x' && pgrp == pid && member_session == session,
     )
 }
 
@@ -2073,10 +2070,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let pid = fixture_group_pid();
         fake_proc_process(root.path(), pid, &fake_proc_stat(pid, 'Z', pid), "");
-        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        // A live member would end the scan early, at a point that depends on
+        // the directory order.
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'Z', pid), "");
         PROC_READS.with(|reads| reads.set(0));
         let mut scan = LivenessScan::default();
-        assert!(reaped_group_live(root.path(), pid, &mut scan));
+        assert!(!reaped_group_live(root.path(), pid, &mut scan));
         // One directory listing plus the two fixture stat reads; the reaped
         // leader is not probed separately before the group scan.
         PROC_READS.with(|reads| assert_eq!(reads.get(), 3));

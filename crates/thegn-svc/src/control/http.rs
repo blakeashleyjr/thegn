@@ -122,8 +122,8 @@ struct EventStreamCounts {
 
 /// Unauthenticated `/v1/pair` admission (THE-4122): refill rate, burst, and
 /// concurrent redeems that may hold the control store at once.
-const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
-const PAIR_REDEEM_BURST: f64 = 20.0;
+pub(super) const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
+pub(super) const PAIR_REDEEM_BURST: f64 = 20.0;
 const PAIR_REDEEM_CONCURRENCY: usize = 2;
 
 struct PairBucket {
@@ -293,7 +293,10 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
-            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
+            iroh_promotion: parts
+                .extensions
+                .get::<super::promotion::IrohPromotion>()
+                .cloned(),
         })
     }
 }
@@ -1352,7 +1355,10 @@ async fn authed_with(
 }
 
 fn device_target_verb(verb: Verb) -> bool {
-    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer)
+    matches!(
+        verb,
+        Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer
+    )
 }
 
 fn device_refusal(
@@ -2075,25 +2081,28 @@ pub(super) async fn revoke_pairing(
         return r;
     }
     let pid = id.clone();
-    let res = match with_store(&state.store, move |store| -> anyhow::Result<Option<Vec<String>>> {
-        let rows = store.pairings()?;
-        let mut revoked = vec![pid.clone()];
-        if rows
-            .iter()
-            .any(|row| row.pairing_id == pid && row.kind == "code")
-        {
-            revoked.extend(
-                rows.iter()
-                    .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
-                    .map(|row| row.pairing_id.clone()),
-            );
-        }
-        // `Some(cascade)` when the row changed: the pairing and, for a code,
-        // the tokens redeemed from it, each announced on the feed.
-        store
-            .revoke_pairing(&pid, now_ms())
-            .map(|changed| changed.then_some(revoked))
-    })
+    let res = match with_store(
+        &state.store,
+        move |store| -> anyhow::Result<Option<Vec<String>>> {
+            let rows = store.pairings()?;
+            let mut revoked = vec![pid.clone()];
+            if rows
+                .iter()
+                .any(|row| row.pairing_id == pid && row.kind == "code")
+            {
+                revoked.extend(
+                    rows.iter()
+                        .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
+                        .map(|row| row.pairing_id.clone()),
+                );
+            }
+            // `Some(cascade)` when the row changed: the pairing and, for a code,
+            // the tokens redeemed from it, each announced on the feed.
+            store
+                .revoke_pairing(&pid, now_ms())
+                .map(|changed| changed.then_some(revoked))
+        },
+    )
     .await
     {
         Ok(res) => res,

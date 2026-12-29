@@ -2540,9 +2540,7 @@ pub(crate) fn provider_proxy_refusal(worktree: &str) -> String {
     match GitLoc::for_worktree_op_shared(Path::new(worktree), "provider proxy target") {
         Err(error) => format!("sprite-proxy: {error}"),
         Ok((_, Some(db))) => proxy_refusal_reason(worktree, read_env(&db)),
-        Ok((_, None)) => {
-            proxy_refusal_reason(worktree, Db::open().and_then(|db| read_env(&db)))
-        }
+        Ok((_, None)) => proxy_refusal_reason(worktree, Db::open().and_then(|db| read_env(&db))),
     }
 }
 
@@ -6827,8 +6825,8 @@ fn late_sandbox_selection(
         Ok(db) => db,
         Err(error) => {
             tracing::warn!(target: "thegn::provider", worktree, error = %format!("{error:#}"), "provider path refused: worktree sandbox selection unreadable");
-            let repo_root = repo::main_worktree(Path::new(worktree))
-                .unwrap_or_else(|| PathBuf::from(worktree));
+            let repo_root =
+                repo::main_worktree(Path::new(worktree)).unwrap_or_else(|| PathBuf::from(worktree));
             return (repo_root, None);
         }
     };
@@ -8000,9 +7998,9 @@ mod sync_journal_wire_tests {
         register_provider_sync(&path, "env-a", None);
 
         let first = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
-        assert!(first.contains("agent-only"), "{first}");
+        assert!(first.contains("cloud workers only"), "{first}");
         let second = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
-        assert!(second.contains("agent-only"), "{second}");
+        assert!(second.contains("cloud workers only"), "{second}");
         assert!(!second.contains("already in progress"), "{second}");
         forget_provider_sync(&path);
     }
@@ -8226,8 +8224,7 @@ fn compose_spec_resolved(
     } else if choice == "shell" {
         shell_inner(in_oci)
     } else {
-        resolve_command_with(cfg, choice, command_agent)
-            .map_err(|why| anyhow::anyhow!("{why}"))?
+        resolve_command_with(cfg, choice, command_agent).map_err(|why| anyhow::anyhow!("{why}"))?
     };
     let mut cmd = match extras.interactive_session_identity {
         Some(identity) if sb.is_remote => {
@@ -8357,7 +8354,10 @@ fn compose_spec_resolved(
         if let Some(agent_env) = agent_env {
             env.extend(provider_home_env_for_placement(!sb.is_remote, agent_env));
         } else if let Some(agent_env) = resolved_agent_env(cfg, choice, extras) {
-            env.extend(provider_home_env_for_placement(!sb.is_remote, agent_env.as_slice()));
+            env.extend(provider_home_env_for_placement(
+                !sb.is_remote,
+                agent_env.as_slice(),
+            ));
         }
     }
     let mut warnings = sb.warnings.clone();
@@ -9235,7 +9235,11 @@ fn launch_spec_full_with_db_impl(
     // Hand the resolved entry and its env to the composition: resolving them
     // again there would clone the entry config, re-read every `file:` secret
     // and repeat every warning (THE-3821).
-    let command_agent = if extras.stage.map(str::trim).filter(|s| !s.is_empty()).is_none()
+    let command_agent = if extras
+        .stage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
         && extras.permissions.is_empty()
     {
         // These are exactly `resolve_command`'s inputs (`effective_agent(cfg,

@@ -57,9 +57,8 @@ use crate::control_dto::{SessionInfo, WorktreeInfo};
 use crate::control_wire::{EventFrame, MAX_WIRE_PAYLOAD};
 
 pub use crate::features::{
-    FEATURE_CALENDAR_V1, FEATURE_CONTAINERS_V1, FEATURE_NOTIFICATIONS_V1,
-    FEATURE_PIPELINE_V1, FEATURE_PLUGINS_V1, FEATURE_REVIEW_V1, FEATURE_SHARES_V1,
-    FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1,
+    FEATURE_CALENDAR_V1, FEATURE_CONTAINERS_V1, FEATURE_NOTIFICATIONS_V1, FEATURE_PIPELINE_V1,
+    FEATURE_PLUGINS_V1, FEATURE_REVIEW_V1, FEATURE_SHARES_V1, FEATURE_SIDEBAR_V1, FEATURE_VIEWS_V1,
 };
 
 /// Body schema number carried by every snapshot. Bumped only when an existing
@@ -933,12 +932,16 @@ pub struct UsageWindowView {
     pub scope: Option<UsageWindowScopeView>,
 }
 
-/// Whether a usage window applies to every model or a scoped model.
+/// Whether a usage window applies to every model or a scoped model. A scope a
+/// newer daemon adds reads as [`UsageWindowScopeView::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageWindowScopeView {
     General,
     ModelScoped,
+    /// Not named by this build; consumers treat it like an absent scope.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Whether an account's usage is known. Unknown values from a newer daemon read
@@ -1659,7 +1662,9 @@ impl ViewBody for LeadStatusView {
     fn shrink(&mut self) -> bool {
         self.first_request.take().is_some() || self.last.take().is_some()
     }
-    fn mark_truncated(&mut self) { self.truncated = true; }
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
 }
 
 impl ViewBody for SharesView {
