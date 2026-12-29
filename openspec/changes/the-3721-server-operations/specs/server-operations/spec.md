@@ -63,7 +63,23 @@ an always-restart policy, top-level HTTP checks over 6PN for `/health` and
 `/ready`, and the Fly secret as the first sealed-store key source. CI SHALL run
 `fly config validate` against the recipe.
 
+The recipe SHALL enable exactly one remote listener, the Iroh relay listener,
+through a seed config that the server image copies to `/data` only when no
+config exists there, and SHALL select the dev channel while relay mode is
+dev-only.
+The control backend SHALL stay on loopback.
+
 #### Scenario: Validate the Fly recipe
 
 - **WHEN** CI validates `packaging/fly-server/fly.toml`
 - **THEN** `fly config validate` accepts the recipe
+
+#### Scenario: First boot on an empty volume
+
+- **WHEN** the machine boots the recipe with no config on `/data`
+- **THEN** the seed config is written there and `serve` starts the relay listener
+
+#### Scenario: Existing config
+
+- **WHEN** `/data/.config/thegn/config.toml` already exists
+- **THEN** the image leaves it unchanged
