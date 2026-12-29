@@ -1135,7 +1135,11 @@ pub struct AttemptReceipt {
     pub cleanup: Cleanup,
     pub sandbox_deleted: bool,
     pub outputs: BTreeMap<String, String>,
+    /// Declared outputs the provider answered 404 for.
     pub outputs_missing: Vec<String>,
+    /// Declared outputs that could not be read for any reason other than a 404,
+    /// keyed by path with the read error. Their presence is unknown.
+    pub outputs_unreadable: BTreeMap<String, String>,
     pub outputs_fenced: bool,
     pub files_transferred: usize,
     pub bytes_transferred: u64,
@@ -1147,6 +1151,22 @@ pub struct AttemptReceipt {
     pub elapsed_ms: u64,
     pub cost_micros: Option<u64>,
     pub cost_basis: String,
+}
+
+/// The declared outputs after a proven exit, split by what the reads showed.
+#[derive(Debug, Default)]
+struct HashedOutputs {
+    outputs: BTreeMap<String, String>,
+    missing: Vec<String>,
+    unreadable: BTreeMap<String, String>,
+}
+
+/// True when the provider retained an HTTP 404 for the failed fs read.
+/// Only the typed status counts: a `404` in a message or path must never read as absent.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+        .is_some_and(|status| status.status == reqwest::StatusCode::NOT_FOUND)
 }
 
 /// What one materialization moved.
@@ -1950,24 +1970,45 @@ impl VercelSelectedRunner {
         })
     }
 
-    /// Read and hash the declared outputs. Only ever called for an attempt that
-    /// proved a terminal exit.
-    async fn hash_outputs(
-        &self,
-        name: &str,
-        checkout: &str,
-    ) -> (BTreeMap<String, String>, Vec<String>) {
-        let mut outputs = BTreeMap::new();
-        let mut missing = Vec::new();
+    /// Read and hash the declared outputs after a proven exit. Only a provider
+    /// 404 counts as missing; any other read failure is retried once and then
+    /// reported as unreadable, with its error, so a transient provider fault is
+    /// never mistaken for a build that produced nothing.
+    async fn hash_outputs(&self, record: &AttemptRecord) -> HashedOutputs {
+        let mut hashed = HashedOutputs::default();
+        let home = self.binding.home(&record.key, &self.options.checkout_root);
         for path in &self.options.outputs {
-            match self.provider.read(name, &join_remote(checkout, path)).await {
+            // The launcher sets `CARGO_TARGET_DIR="$home/target"`, so a declared
+            // `target/...` output lives under the attempt's home, not the checkout.
+            let remote = if path.starts_with("target/") {
+                join_remote(&home, path)
+            } else {
+                join_remote(&record.checkout, path)
+            };
+            let mut read = self.provider.read(&record.sandbox, &remote).await;
+            if matches!(&read, Err(error) if !is_not_found(error)) {
+                read = self.provider.read(&record.sandbox, &remote).await;
+            }
+            match read {
                 Ok(bytes) => {
-                    outputs.insert(path.clone(), hex(Sha256::digest(&bytes)));
+                    hashed
+                        .outputs
+                        .insert(path.clone(), hex(Sha256::digest(&bytes)));
                 }
-                Err(_) => missing.push(path.clone()),
+                Err(error) if is_not_found(&error) => hashed.missing.push(path.clone()),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    tracing::warn!(
+                        target: "thegn::vercel::job",
+                        error = %message,
+                        output = %path,
+                        "cannot read a declared output"
+                    );
+                    hashed.unreadable.insert(path.clone(), message);
+                }
             }
         }
-        (outputs, missing)
+        hashed
     }
 
     /// Kill the recorded command (best effort; the teardown that follows is what
@@ -2053,10 +2094,10 @@ impl VercelSelectedRunner {
             SelectedCompletion::Exited(_) | SelectedCompletion::Signalled(_)
         );
         record.outputs_fenced = !matches!(completion, SelectedCompletion::Exited(_));
-        let (outputs, outputs_missing) = if record.outputs_fenced {
-            (BTreeMap::new(), Vec::new())
+        let hashed = if record.outputs_fenced {
+            HashedOutputs::default()
         } else {
-            self.hash_outputs(&record.sandbox, &record.checkout).await
+            self.hash_outputs(&record).await
         };
         // Anything short of a proven exit may still be running: stop it now
         // rather than letting it bill until the sandbox timeout.
@@ -2090,7 +2131,7 @@ impl VercelSelectedRunner {
         record.lease = None;
         // A sandbox that may still bill keeps its whole cap committed.
         record.spent_micros = if deleted { cost_micros } else { None };
-        record.outputs = outputs.clone();
+        record.outputs = hashed.outputs.clone();
         let written = match guard {
             None => self.persist(&record).await.map(|()| true),
             Some(expected) => self.persist_if_unchanged(expected, &record).await,
@@ -2130,8 +2171,9 @@ impl VercelSelectedRunner {
             signal: record.signal,
             cleanup: record.cleanup,
             sandbox_deleted: record.sandbox_deleted,
-            outputs,
-            outputs_missing,
+            outputs: hashed.outputs,
+            outputs_missing: hashed.missing,
+            outputs_unreadable: hashed.unreadable,
             outputs_fenced: record.outputs_fenced,
             files_transferred: transfer.transferred,
             bytes_transferred: transfer.bytes,
@@ -2635,6 +2677,25 @@ mod tests {
             options.transfer_budget,
             crate::sprites::job::DEFAULT_TRANSFER_BUDGET
         );
+    }
+
+    #[test]
+    fn is_not_found_only_matches_a_typed_404() {
+        assert!(is_not_found(
+            &crate::provider::ProviderHttpStatusError::new(
+                "x".to_owned(),
+                reqwest::StatusCode::NOT_FOUND,
+            )
+            .into()
+        ));
+        assert!(!is_not_found(
+            &crate::provider::ProviderHttpStatusError::new(
+                "x".to_owned(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .into()
+        ));
+        assert!(!is_not_found(&anyhow!("vercel: read file: 404 somewhere")));
     }
 
     #[test]
