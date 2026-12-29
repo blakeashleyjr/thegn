@@ -28,6 +28,12 @@ class FlyServerRecipeTests(unittest.TestCase):
         self.assertNotIn("services", self.fly)
         self.assertNotIn("http_service", self.fly)
 
+    def test_health_checks_probe_the_seeded_health_bind(self):
+        port = int(self.seed["serve"]["health_bind"].rsplit(":", 1)[1])
+        for name, check in self.fly["checks"].items():
+            with self.subTest(check=name):
+                self.assertEqual(port, check["port"])
+
     def test_recipe_selects_the_dev_channel_and_the_shipped_seed(self):
         env = self.fly["env"]
         self.assertEqual("dev", env["THEGN_CHANNEL"])

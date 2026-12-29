@@ -143,7 +143,7 @@ keeps no public IPs.
 
    ```sh
    '/bin/thegn-admin' --profile 'default' pair direct new \
-     --endpoint-id '<peer-id>' --relay-url '<relay-url>' \
+     --endpoint-id '<peer-id>' --address '<ip:port>' --relay-url '<relay-url>' \
      --scope read,write,git,exec --label desktop --ttl-mins 10 \
      --out /data/tmp/desktop.invite
    ```
@@ -184,7 +184,7 @@ The secrets checklist is:
   Secrets Manager (AWS), or systemd-creds or an owner-only 0600 file
   (`file:PATH`) on plain Linux. Keep the source available across restarts or
   sealed entries cannot be read.
-- Fly secrets carry `SPRITES_TOKEN`, and `THEGN_SEAL_KEY`.
+- Fly secrets carry `SPRITES_TOKEN` and `THEGN_SEAL_KEY`.
   GitHub and agent credentials live as files on `/data` or in the managed
   secret store.
 - Never put tokens in `fly.toml`, repository config, or shell history. Use
