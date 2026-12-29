@@ -91,13 +91,15 @@ pub mod opacity {
     pub const DISABLED: f32 = 0.40;
 }
 
-/// Touch gesture thresholds (physical pixels and monotonic milliseconds).
+/// Touch gesture thresholds (logical px, scaled by the recogniser, and
+/// monotonic milliseconds).
 pub mod touch {
     /// Movement smaller than this remains a tap or a stationary hold.
     pub const TAP_SLOP: f32 = 12.0;
     /// Minimum pair-distance change that is classified as pinch zoom.
     pub const PINCH_MIN_DELTA: f32 = 4.0;
-    /// Minimum two-finger centroid movement to emit a scroll update.
+    /// Minimum movement of one finger, or of two fingers' centroid, to emit a
+    /// scroll update.
     pub const MOVE_MIN_DELTA: f32 = 4.0;
     /// Hold duration that opens a context menu.
     pub const LONG_PRESS_MS: u64 = 500;

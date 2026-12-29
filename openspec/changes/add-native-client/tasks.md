@@ -389,6 +389,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       scrollback, pinch to resize text; safe-area insets.
       THE-2544 verifies the frontend-neutral tap, timeout long-press,
       two-finger scrollback and pinch input path with deterministic fixtures.
+      THE-4644 scales the touch thresholds by the window's scale factor, maps a
+      one-finger drag to scroll and a long press then drag to selection.
       Packaging, device qualification, soft-keyboard accessory keys and
       safe-area insets remain under THE-2494.
 - [ ] 8.3 Adaptive layout: one zone at a time on narrow screens.

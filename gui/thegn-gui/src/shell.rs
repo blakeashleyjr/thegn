@@ -601,6 +601,7 @@ impl Shell {
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     fn touch_event(&mut self, event: &winit::event::Touch, event_loop: &ActiveEventLoop) {
         use crate::platform_touch::TouchEvent;
+        self.touch.set_scale(self.app.scale);
         let at_ms = Instant::now()
             .duration_since(self.touch_epoch)
             .as_millis()
@@ -2228,11 +2229,13 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
+            if let Some(gesture) = self.touch.reset() {
+                self.handle_touch_gesture(gesture, _event_loop);
+            }
             // Mobile surfaces and GPU devices are not valid across an OS
             // background transition. Keep app and transport state, then
             // rebuild the surface and request a fresh snapshot on resume.
             self.gfx = None;
-            self.touch = crate::platform_touch::TouchRecognizer::default();
             self.keys.reset();
             self.app.set_mods(self.keys.mods());
             let _ = self.app.update(UiEvent::Focused(false));
@@ -2463,7 +2466,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.app.set_mods(self.keys.mods());
                     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                     {
-                        self.touch = crate::platform_touch::TouchRecognizer::default();
+                        if let Some(gesture) = self.touch.reset() {
+                            self.handle_touch_gesture(gesture, event_loop);
+                        }
                     }
                 }
                 if !self.core.pacer.hidden() {

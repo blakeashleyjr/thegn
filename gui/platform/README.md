@@ -3,8 +3,9 @@
 The mobile targets reuse `thegn-gui`'s winit shell and renderer. Both start in
 demo mode until a native pairing flow is available. `thegn-gui` handles mobile
 touch input with the same recognizer as the browser: taps, long-press context
-menus, two-finger scrollback, pinch zoom, and the Esc/Ctrl/Tab/arrow accessory
-row.
+menus, one- and two-finger scrollback, long-press then drag to select text or
+move a divider, pinch zoom, and the Esc/Ctrl/Tab/arrow accessory row. Gesture
+thresholds are logical pixels, scaled by the window's scale factor.
 
 The application handler releases its window and GPU state on mobile suspend,
 creates a fresh surface on resume, and asks the retained control client to
