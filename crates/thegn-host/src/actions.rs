@@ -31,6 +31,31 @@ fn split_pane_at(tab: &mut crate::session::Tab, pane: u32, new: u32) -> bool {
     tab.apply_op(&op)
 }
 
+/// Spawn `argv`, or tell the user why it did not open. The openers below return
+/// no reason, so a refusal (a selected remote server, for example) would
+/// otherwise look like a dead key.
+fn spawn_or_report(
+    session: &Session,
+    panes: &mut Panes,
+    argv: &[String],
+    cwd: Option<&std::path::Path>,
+    center: Rect,
+) -> Option<u32> {
+    match panes.spawn_argv(argv, cwd, center) {
+        Ok(id) => Some(id),
+        Err(error) => {
+            crate::launch_notice::post(
+                &active_tab_path(session).to_string_lossy(),
+                &format!(
+                    "pane launch failed: {}",
+                    crate::panes::spawn_failure_line(&error)
+                ),
+            );
+            None
+        }
+    }
+}
+
 /// Spawn `command` into a brand-new tab in the active group.
 pub(crate) fn open_command_tab(
     session: &mut Session,
@@ -62,9 +87,7 @@ pub(crate) fn open_argv_tab_id(
     cwd: Option<&std::path::Path>,
     center: Rect,
 ) -> Option<u32> {
-    let Ok(id) = panes.spawn_argv(argv, cwd, center) else {
-        return None;
-    };
+    let id = spawn_or_report(session, panes, argv, cwd, center)?;
     if let Some(group) = session.active_group_mut() {
         group.add_tab();
         if let Some(tab) = group.active_tab_mut() {
@@ -102,9 +125,7 @@ pub(crate) fn open_command_tab_id(
     center: Rect,
 ) -> Option<u32> {
     let argv = tool_drawer_argv(command);
-    let Ok(id) = panes.spawn_argv(&argv, cwd, center) else {
-        return None;
-    };
+    let id = spawn_or_report(session, panes, &argv, cwd, center)?;
     if let Some(g) = session.active_group_mut() {
         g.add_tab();
         if let Some(tab) = g.active_tab_mut() {
@@ -127,7 +148,7 @@ pub(crate) fn open_command_pane(
     center: Rect,
 ) {
     let argv = tool_drawer_argv(command);
-    let Ok(id) = panes.spawn_argv(&argv, cwd, center) else {
+    let Some(id) = spawn_or_report(session, panes, &argv, cwd, center) else {
         return;
     };
     if let Some(tab) = session.active_tab_mut()
@@ -147,7 +168,7 @@ pub(crate) fn open_argv_pane(
     cwd: Option<&std::path::Path>,
     center: Rect,
 ) -> bool {
-    let Ok(id) = panes.spawn_argv(argv, cwd, center) else {
+    let Some(id) = spawn_or_report(session, panes, argv, cwd, center) else {
         return false;
     };
     if let Some(tab) = session.active_tab_mut()
@@ -2710,6 +2731,69 @@ pub(crate) fn ci_cancel_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THE-4605: with a remote server selected a local command is refused, and
+    /// `open_command_pane` returns nothing, so the reason must reach the user.
+    #[test]
+    fn a_refused_command_pane_reports_the_reason() {
+        use crate::session::{GroupKind, WorktreeGroup};
+        use thegn_core::store::NotificationStore;
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let _isolated = crate::testenv::IsolatedState::new();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let state = crate::notify::NotifyState::new(
+            thegn_core::config::Config::default().notifications,
+            String::new(),
+            waker,
+        );
+        let (toast_tx, mut toast_rx) = tokio::sync::mpsc::unbounded_channel();
+        state.set_toast_tx(toast_tx);
+        let mut session = Session {
+            id: "s1".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "/srv/app")],
+            active: 0,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let mut panes = Panes::new(tx);
+        panes.set_control_addr(Some(thegn_svc::control::client::ControlAddr::Tcp {
+            addr: "127.0.0.1:9".into(),
+            token: "fixture".into(),
+        }));
+        let center = crate::layout::compute(160, 40, true, true).center;
+
+        thegn_core::msg::set_tui_active(true);
+        open_command_pane(&mut session, &mut panes, 0, "gdu .", None, center);
+        thegn_core::msg::set_tui_active(false);
+
+        assert!(panes.table.is_empty());
+        let mut statuses = Vec::new();
+        while let Ok(message) = toast_rx.try_recv() {
+            if let RefreshKind::PrActionStatus(text) = message {
+                statuses.push(text);
+            }
+        }
+        assert_eq!(statuses.len(), 1, "reported once: {statuses:?}");
+        assert!(statuses[0].contains("remote server"), "{statuses:?}");
+
+        // The inbox row is written on a worker thread. Wait for it, so the write
+        // lands while the state directory is still isolated.
+        let db = thegn_core::db::Db::open().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let recorded = loop {
+            let found = db
+                .get_all_notifications(64)
+                .unwrap()
+                .iter()
+                .any(|row| row.message.contains("remote server"));
+            if found || std::time::Instant::now() >= deadline {
+                break found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(recorded, "the reason is kept in the inbox");
+    }
 
     #[test]
     fn log_pager_argv_keeps_hostile_path_as_one_literal_argument() {

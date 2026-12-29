@@ -191,31 +191,8 @@ impl DaemonService {
         let split = apply.split;
         let mut sessions: Vec<SessionInfo> = Vec::with_capacity(apply.specs.len());
         for launch in apply.specs {
-            let mut env = launch.env;
-            env.extend(req.env.iter().cloned());
-            // The session owns the launch's credentials file from here: dropping
-            // it with `launch` would delete it before the sandbox reads it.
-            let secret_env_file = launch.secret_env_file;
-            let spec = thegn_svc::control::OpenSpec {
-                argv: launch.argv,
-                cwd: launch.cwd.map(|path| path.to_string_lossy().into_owned()),
-                env,
-                rows: req.rows,
-                cols: req.cols,
-                worktree: Some(req.worktree.clone()),
-                already_capped: true,
-                secret_env_file_path: secret_env_file
-                    .as_ref()
-                    .map(|owner| owner.path().to_string_lossy().into_owned()),
-                ..Default::default()
-            };
-            match thegn_svc::control::ControlApi::open(self, spec).await {
-                Ok(session) => {
-                    if let Some(owner) = secret_env_file {
-                        owner.disarm();
-                    }
-                    sessions.push(session);
-                }
+            match self.open_resolved_launch(launch, &req).await {
+                Ok(session) => sessions.push(session),
                 Err(error) => {
                     for opened in &sessions {
                         if let Err(cleanup_error) =
@@ -229,6 +206,37 @@ impl DaemonService {
             }
         }
         Ok(LaunchOpenReply { sessions, split })
+    }
+
+    /// Open one launch this daemon resolved. A credentials file the launch owns
+    /// passes to the session: dropping it with the launch would delete it before
+    /// the sandbox reads it. A failed open still deletes it.
+    async fn open_resolved_launch(
+        &self,
+        launch: crate::agent::LaunchSpec,
+        req: &LaunchOpenReq,
+    ) -> ControlResult<SessionInfo> {
+        let mut env = launch.env;
+        env.extend(req.env.iter().cloned());
+        let secret_env_file = launch.secret_env_file;
+        let spec = thegn_svc::control::OpenSpec {
+            argv: launch.argv,
+            cwd: launch.cwd.map(|path| path.to_string_lossy().into_owned()),
+            env,
+            rows: req.rows,
+            cols: req.cols,
+            worktree: Some(req.worktree.clone()),
+            already_capped: true,
+            secret_env_file_path: secret_env_file
+                .as_ref()
+                .map(|owner| owner.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let session = thegn_svc::control::ControlApi::open(self, spec).await?;
+        if let Some(owner) = secret_env_file {
+            owner.disarm();
+        }
+        Ok(session)
     }
 }
 
@@ -437,5 +445,83 @@ mod tests {
             preset.resolved_commands(&[], &[]),
             vec![PresetCommand::Shell]
         );
+    }
+
+    /// THE-4605: `launch.open` used to drop the credentials file with the launch,
+    /// deleting it as soon as the open returned. The session owns it now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_opened_launch_keeps_its_credentials_file_until_the_session_ends() {
+        use std::os::unix::fs::PermissionsExt;
+
+        async fn wait_until_gone(path: &std::path::Path) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while path.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        let state = crate::testenv::IsolatedState::new();
+        let secret_dir = state.state_home().join("thegn/run/sandbox-env");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The shape the resolver returns: the argv names the file and the spec
+        // carries its owner.
+        let launch = |name: &str, command: &[&str]| {
+            let path = secret_dir.join(name);
+            std::fs::write(&path, "API_KEY=fixture\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let owner = thegn_core::sandbox::SecretEnvFile::adopt_private_path(path.clone())
+                .expect("private fixture file");
+            let mut argv: Vec<String> = command.iter().map(|arg| (*arg).to_string()).collect();
+            argv.push(format!("EnvironmentFile={}", path.display()));
+            let spec = crate::agent::LaunchSpec {
+                argv,
+                cwd: None,
+                env: Vec::new(),
+                secret_env_file: Some(owner),
+                backend: "systemd".into(),
+                warnings: Vec::new(),
+                degraded: false,
+                remote: false,
+                provider_sandbox: false,
+            };
+            (path, spec)
+        };
+        let req = LaunchOpenReq {
+            id: "agent:worker".into(),
+            worktree: state.root().to_string_lossy().into_owned(),
+            rows: 24,
+            cols: 80,
+            env: Vec::new(),
+        };
+        let (svc, _events) =
+            crate::daemon::service::tests::service_with_config(0, Config::default());
+
+        // The child runs until the test releases it, so a file missing after the
+        // open was deleted by the open itself.
+        let release = state.root().join("release-child");
+        let script = format!(
+            "while [ ! -e '{}' ]; do sleep 0.02; done",
+            release.display()
+        );
+        let (path, spec) = launch("launch-live.env", &["/bin/sh", "-c", script.as_str()]);
+        let session = svc
+            .open_resolved_launch(spec, &req)
+            .await
+            .expect("the launch opens");
+        assert_eq!(session.honoured, vec!["secret_env_file_path"]);
+        assert!(path.exists(), "a live session keeps its credentials file");
+        std::fs::write(&release, "").unwrap();
+        wait_until_gone(&path).await;
+        assert!(!path.exists(), "the end of the session removes the file");
+
+        let (path, spec) = launch("launch-failed.env", &["/no/such/thegn-test-program"]);
+        svc.open_resolved_launch(spec, &req)
+            .await
+            .expect_err("a missing program fails the open");
+        wait_until_gone(&path).await;
+        assert!(!path.exists(), "a failed open removes the file");
+        svc.shutdown_sessions().await;
     }
 }
