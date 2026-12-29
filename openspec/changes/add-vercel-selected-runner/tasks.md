@@ -8,8 +8,8 @@
       project, bound spend by an envelope.
 - [x] 1.3 Create the sandbox with an admitted vCPU ceiling and a bounded
       lifetime through `VercelProvider::create_named`.
-- [x] 1.4 Materialize the snapshot, read every file back and compare the root
-      digest to the pinned source.
+- [x] 1.4 Materialize the snapshot in tar archives and compare a sandbox-side
+      file listing, sizes and hashes plus the root digest to the pinned source.
 - [x] 1.5 Persist the sandbox and command handles before trusting success.
 - [x] 1.6 Enforce the deadline: kill the command, stop and delete the sandbox,
       fence outputs.

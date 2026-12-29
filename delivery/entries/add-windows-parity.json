@@ -1,0 +1,12 @@
+{
+  "change": "add-windows-parity",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-145",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Activity and attention parity require on-machine Windows validation."
+}

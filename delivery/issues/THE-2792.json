@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2792",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "pipeline-stage-exec-env"
+  ]
+}

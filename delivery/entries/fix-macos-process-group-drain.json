@@ -1,0 +1,12 @@
+{
+  "change": "fix-macos-process-group-drain",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2490",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "THE-2490 owns the Darwin process-group drain repair; coordinator native tests and exact B192 fixture proof remain unchecked."
+}

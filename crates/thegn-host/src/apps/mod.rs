@@ -115,9 +115,10 @@ impl AppSlot {
 impl Drop for AppSlot {
     fn drop(&mut self) {
         if let SlotState::Running(tile) = &mut self.state
-            && let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tile.shutdown();
-            }))
+            && let Err(_panic) =
+                thegn_core::log_trace::contain_panic(std::panic::AssertUnwindSafe(|| {
+                    tile.shutdown();
+                }))
         {
             tracing::warn!(
                 target: "thegn::apps",
@@ -261,9 +262,7 @@ impl AppHost {
     /// True when `descriptors` would leave every slot binding untouched.
     fn plugins_unchanged(&self, descriptors: &[plugin::AppTabDescriptor]) -> bool {
         for slot in &self.slots {
-            if slot.id.starts_with("plugin:")
-                && !descriptors.iter().any(|d| d.id == slot.id)
-            {
+            if slot.id.starts_with("plugin:") && !descriptors.iter().any(|d| d.id == slot.id) {
                 return false;
             }
         }

@@ -254,7 +254,9 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             .unwrap_or_default()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let reading = crate::agent::block_on_provider(|| async {
-            sprites.usage_reading_since(sprites_usage_name(i), &since).await
+            sprites
+                .usage_reading_since(sprites_usage_name(i), &since)
+                .await
         });
         let reading = reading.unwrap_or_default();
         sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)

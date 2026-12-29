@@ -772,11 +772,7 @@ fn retire_locked(state: &mut QueueState, root: &Path, identity: &str, generation
     // Preserve the stored spelling of the root: `Path` equality accepts
     // equivalent separators (`/r` and `/r/`), but the byte accounting charges
     // the raw encoded path, so substituting the caller's spelling would drift.
-    let Some(stored_root) = state
-        .active
-        .get_key_value(root)
-        .map(|(key, _)| key.clone())
-    else {
+    let Some(stored_root) = state.active.get_key_value(root).map(|(key, _)| key.clone()) else {
         return false;
     };
     let Some(streams) = state.active.get_mut(&stored_root) else {
@@ -790,9 +786,10 @@ fn retire_locked(state: &mut QueueState, root: &Path, identity: &str, generation
     if last_on_root {
         state.active.remove(&stored_root);
     }
-    state.metadata_bytes = state
-        .metadata_bytes
-        .saturating_sub(stream_cost(&stored_root, identity, last_on_root));
+    state.metadata_bytes =
+        state
+            .metadata_bytes
+            .saturating_sub(stream_cost(&stored_root, identity, last_on_root));
     // When other streams remain on the root, the root's share of the cost
     // stays attributed to them (recompute attributes it to the first).
     if let Some((stored_root, mut queue)) = state.per_root.remove_entry(root) {
@@ -1649,7 +1646,10 @@ mod tests {
         );
         let stats = rx.queue_stats().unwrap();
         assert_eq!(stats.counters.purged_on_retire, half);
-        assert_eq!(stats.pending_documents, limits::MAX_QUEUE_DOCUMENTS - half as usize);
+        assert_eq!(
+            stats.pending_documents,
+            limits::MAX_QUEUE_DOCUMENTS - half as usize
+        );
         assert_conserved(&rx);
     }
 

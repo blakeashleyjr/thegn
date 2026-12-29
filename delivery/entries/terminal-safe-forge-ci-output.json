@@ -1,0 +1,12 @@
+{
+  "change": "terminal-safe-forge-ci-output",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2999",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Sanitize forge and CI text at terminal output boundaries while preserving provider identity and lossless JSON values."
+}

@@ -14,27 +14,31 @@ untyped JSON, direct or through a relay. M-SHIP-6 deletes this directory.
 
 Because the lockfile is separate, the repo's `cargo deny` and
 third-party-notices checks do not see this package's dependencies. That is
-accepted for a throwaway spike. The lockfile was pruned from the root
-`Cargo.lock`, so every version in it (iroh 1.6.0 included) matches the root.
-iroh's default features use the `ring` crypto backend, so the Android build
-needs no cmake.
+accepted for a throwaway spike. The lockfile is the root `Cargo.lock` pruned by
+cargo, so every version in it (iroh 1.6.0 included) matches the root;
+`just test-mobile-tools` checks that. To regenerate it, copy the root
+`Cargo.lock` to `mobile/spike/core/` and run
+`cargo metadata --manifest-path mobile/spike/core/Cargo.toml` (never
+`cargo update`). A workspace version bump needs the same regeneration, because
+`release prepare` updates only the root lock. iroh's default features use the
+`ring` crypto backend, so the Android build needs no cmake.
 
 ## API
 
 All calls are async methods on `spike_core::Client`:
 
-| Call                                                        | Route                                          |
-| ----------------------------------------------------------- | --------------------------------------------- |
-| `Client::new(invitation_text, secret_key, token)`           | binds the endpoint; no dial yet                |
+| Call                                                         | Route                                              |
+| ------------------------------------------------------------ | -------------------------------------------------- |
+| `Client::new(invitation_text, secret_key, token)`            | binds the endpoint; no dial yet                    |
 | `Client::new_relay_only(invitation_text, secret_key, token)` | binds with IP transports disabled for relay checks |
-| `pair(label) -> Paired { token, pairing_id, approved }`     | `POST /v1/pair {code, label}`                  |
-| `me() -> Value`                                             | `GET /v1/me`                                   |
-| `list_sessions() -> Vec<Value>`                             | `GET /v1/sessions`                             |
-| `snapshot_text(session) -> String`                          | `GET /v1/sessions/{s}/snapshot`, ANSI stripped |
-| `send_input(session, text, enter)`                          | `POST /v1/sessions/{s}/input {text, enter}`    |
-| `path() -> Path::{Direct{addr}, Relay{url}, None}`          | from `Connection::paths()`                     |
-| `network_change()`                                          | `Endpoint::network_change()`                   |
-| `close()`                                                   | closes the connection and the endpoint         |
+| `pair(label) -> Paired { token, pairing_id, approved }`      | `POST /v1/pair {code, label}`                      |
+| `me() -> Value`                                              | `GET /v1/me`                                       |
+| `list_sessions() -> Vec<Value>`                              | `GET /v1/sessions`                                 |
+| `snapshot_text(session) -> String`                           | `GET /v1/sessions/{s}/snapshot`, ANSI stripped     |
+| `send_input(session, text, enter)`                           | `POST /v1/sessions/{s}/input {text, enter}`        |
+| `path() -> Path::{Direct{addr}, Relay{url}, None}`           | from `Connection::paths()`                         |
+| `network_change()`                                           | `Endpoint::network_change()`                       |
+| `close()`                                                    | closes the connection and the endpoint             |
 
 The library writes nothing to disk. The iroh secret key
 (`secret_key_bytes()`) and the bearer token (`token()`) stay in memory and
@@ -108,6 +112,6 @@ transports from the client endpoint; a relay-only invite by itself can still
 upgrade to a direct path when IP transports are available. Keep the reported
 path as the observed result.
 
-The standalone package has 727 dependencies in its lockfile. Repository
+The standalone package lists 391 packages in its lockfile. Repository
 `cargo deny` and third-party-notices checks do not inspect this lockfile; that
 is accepted for this throwaway spike and M-SHIP-6 deletes the package.

@@ -246,7 +246,9 @@ fn sealed_bwrap_real_backend_enforces_the_claimed_controls() {
         "sealed-audit-bwrap",
         SandboxProfile::Sealed,
         Placement::Local,
-    ) else {
+    )
+    .ok()
+    .flatten() else {
         assert!(!thegn_core::testenv::require_or_skip(
             "a resolvable sealed bwrap spec",
             false,

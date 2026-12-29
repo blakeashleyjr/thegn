@@ -158,7 +158,7 @@ probe.
 unwritable mount or replaced binary. `NOT PROVEN` means the platform or
 backend is unsupported by this check; it is not a pass. `doctor --json` also
 includes the row as `stage_worker`, with `state`, `ready`, `proven`, `backend`,
-`provider_home` and `unsafe_full_access` fields. A statically classified
+`reason`, `provider_home` and `unsafe_full_access` fields. A statically classified
 `Ready` state currently reports `ready=true` and `proven=true`; dynamic
 containment evidence is not collected. The report describes the current
 worktree's sandbox composition, not a live agent run. The check supports

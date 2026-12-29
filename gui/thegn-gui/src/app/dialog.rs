@@ -1279,6 +1279,26 @@ impl Dialog {
         }
     }
 
+    /// Whether `k` presses a button or flips a field: Enter anywhere, a plain
+    /// Space on a button, toggle or choice. An autorepeat of it is ignored.
+    pub fn activated_by(&self, k: &KeyInput) -> bool {
+        let plain = !k.mods.contains(Mods::CTRL)
+            && !k.mods.contains(Mods::ALT)
+            && !k.mods.contains(Mods::SUPER);
+        match k.key {
+            Some(Key::Enter) => true,
+            Some(Key::Char(' ')) if plain => match self.focus {
+                Focus::Button(_) => true,
+                Focus::Field(i) => matches!(
+                    self.fields.get(i),
+                    Some(Field::Choice { .. } | Field::Toggle { .. })
+                ),
+                Focus::List => false,
+            },
+            _ => false,
+        }
+    }
+
     /// A key press. Escape cancels; Tab / Shift+Tab move focus; Enter presses
     /// the focused button, flips a toggle, or submits from a field; the arrows
     /// move through fields, the pick list and the buttons.
@@ -1809,6 +1829,26 @@ mod tests {
 
     fn projects() -> Vec<(String, String)> {
         vec![("/r/a".into(), "a".into()), ("/r/b".into(), "b".into())]
+    }
+
+    #[test]
+    fn activated_by_is_enter_anywhere_and_space_off_text_fields() {
+        let mut d = Dialog::new_worktree(&projects(), 1, None, true, None);
+        assert_eq!(d.focus, Focus::Field(0));
+        assert!(d.activated_by(&key(Key::Enter)));
+        assert!(!d.activated_by(&typed(' ')), "a space typed into a field");
+        assert!(!d.activated_by(&key(Key::Backspace)));
+        let choice = d
+            .fields
+            .iter()
+            .position(|f| matches!(f, Field::Choice { .. }))
+            .expect("the project is a choice");
+        for focus in [Focus::Field(choice), Focus::Button(0)] {
+            d.focus = focus;
+            assert!(d.activated_by(&typed(' ')));
+            assert!(d.activated_by(&key(Key::Enter)));
+            assert!(!d.activated_by(&key(Key::Right)), "arrows keep repeating");
+        }
     }
 
     #[test]

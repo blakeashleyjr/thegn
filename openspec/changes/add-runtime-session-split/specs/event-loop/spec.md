@@ -18,9 +18,9 @@ exactly as pane bytes and git operations already do.
 #### Scenario: A structural mutation goes through the handle
 
 - **WHEN** the loop handles a split, close, tab creation, or group creation
-action
+  action
 - **THEN** it calls the `SessionHandle` rather than editing the session tree
-directly, and the local implementation produces the same result as before
+  directly, and the local implementation produces the same result as before
 
 #### Scenario: Presentation changes stay local
 
@@ -32,12 +32,12 @@ directly, and the local implementation produces the same result as before
 
 - **WHEN** the handle is socket-backed and the loop issues a structural change
 - **THEN** the loop does not await the socket inline; the change is dispatched
-off-loop and its applied result arrives as a layout-delta frame with a waker
-pulse, and the loop re-renders only on that wake
+  off-loop and its applied result arrives as a layout-delta frame with a waker
+  pulse, and the loop re-renders only on that wake
 
 #### Scenario: Rendering from a streamed model preserves the render decision
 
 - **WHEN** a socket-backed client receives a structural layout delta
 - **THEN** the frame is classified as a full chrome repaint, pane-only output
-stays an incremental pane frame, and an idle wake still resolves to Skip — the
-render-decision invariants are unchanged by the split
+  stays an incremental pane frame, and an idle wake still resolves to Skip — the
+  render-decision invariants are unchanged by the split

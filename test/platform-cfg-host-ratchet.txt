@@ -315,3 +315,17 @@ monitor/tabs/cpu/cpu_view_tests.rs
 # legal Windows names. Production validation adds one cfg!(windows) rule
 # (backslash/drive-letter paths) evaluated as data, not a #[cfg] arm.
 repo_index.rs
+
+# TEST-ONLY `#[cfg(unix)]` code; production in each file is platform-free.
+# cmd/dispatch.rs (THE-4029 lane): a non-UTF-8 worktree name via OsStringExt.
+cmd/dispatch.rs
+# cmd/instance.rs: a real shell run of the pane environment.
+cmd/instance.rs
+# lead/setup.rs: a symlinked config refused by the real startup admission.
+lead/setup.rs
+# lead/skill.rs: a FIFO planted at the skill path (mkfifo).
+lead/skill.rs
+# resource_reader_tests.rs: a FIFO made with the platform syscall.
+resource_reader_tests.rs
+# secret_seal.rs: a stand-in `security` script (0700, /bin/sh).
+secret_seal.rs

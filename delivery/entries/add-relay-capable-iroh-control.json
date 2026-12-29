@@ -1,0 +1,20 @@
+{
+  "change": "add-relay-capable-iroh-control",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3131",
+      "project": "Client API & Remote Access"
+    },
+    {
+      "issue": "THE-3133",
+      "project": "Client API & Remote Access"
+    },
+    {
+      "issue": "THE-3139",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Relay-capable Iroh control listener and opt-in client dialing with direct mode preserved and address lookup cleared; daemon invitation wiring remains follow-up work."
+}

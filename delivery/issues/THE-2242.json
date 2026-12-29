@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2242",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "fix-exact-terminal-search-jumps"
+  ]
+}

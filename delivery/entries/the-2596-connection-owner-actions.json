@@ -1,0 +1,12 @@
+{
+  "change": "the-2596-connection-owner-actions",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-2596",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Value-free exact-target Connections action authorization is shipped; UI wiring and provider/policy owner adapters remain."
+}

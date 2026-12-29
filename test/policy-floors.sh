@@ -5,7 +5,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export LC_ALL=C
 
 update=0
-if [[ ${1:-} == --update ]]; then update=1; shift; fi
+if [[ ${1:-} == --update ]]; then
+  update=1; shift
+fi
 if [[ $# -lt 1 ]]; then
   echo "usage: test/policy-floors.sh [--update] <pathspec…>" >&2
   exit 2
@@ -64,7 +66,10 @@ for f in "${candidates[@]}"; do
         next
       }
       if (decl != "") {
-        decl = decl " " $0
+        code = $0
+        # The tag is reported as the reason, never as part of the value.
+        sub(/[[:space:]]*\/\/[[:space:]]*floor:.*$/, "", code)
+        decl = decl " " code
         if ($0 ~ /\/\/[[:space:]]*floor:[[:space:]]*[^[:space:]]/) {
           floor_reason = $0
           sub(/^.*\/\/[[:space:]]*floor:[[:space:]]*/, "", floor_reason)
@@ -94,14 +99,16 @@ done
 if ((${#rows[@]})); then
   mapfile -t rows < <(printf '%s\n' "${rows[@]}" | sort -t$'\t' -k1,1 -k2,2 | cut -f2-)
 fi
-if ((${#rows[@]} == 0)); then rows=("- None yet: no constant carries a \`// floor:\` tag."); fi
+if ((${#rows[@]} == 0)); then rows=('- None yet: no constant carries a `// floor:` tag.'); fi
 want="$(printf '%s\n' "$begin" "" "${rows[@]}" "" "$end")"
 if ! grep -qxF "$begin" "$doc" || ! grep -qxF "$end" "$doc"; then
   echo "ERROR: policy-floors: $doc is missing the policy-floors markers" >&2
   exit 1
 fi
 have="$(awk -v b="$begin" -v e="$end" '$0 == b { on = 1 } on { print } $0 == e { exit }' "$doc")"
-if [[ $have == "$want" ]]; then echo "policy-floors: $doc is current (${#rows[@]} rows)"; exit 0; fi
+if [[ $have == "$want" ]]; then
+  echo "policy-floors: $doc is current (${#rows[@]} rows)"; exit 0
+fi
 if [[ $update == 1 ]]; then
   tmp="$(mktemp)"
   WANT="$want" awk -v b="$begin" -v e="$end" '$0 == b { print ENVIRON["WANT"]; skip = 1; next } $0 == e { skip = 0; next } !skip { print }' "$doc" >"$tmp"

@@ -1,0 +1,16 @@
+{
+  "change": "add-job-contract-v0",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2945",
+      "project": "Agent & Workflow Platform"
+    },
+    {
+      "issue": "THE-2575",
+      "project": "Thegn hosted execution — pools and recovery"
+    }
+  ],
+  "summary": "Shared job contracts and durable, verified CAS pins are specified; durable queue and executor conformance remain open."
+}

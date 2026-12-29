@@ -1,0 +1,12 @@
+{
+  "change": "refactor-sandbox-backend-model",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2066",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "THE-2066 lane change."
+}

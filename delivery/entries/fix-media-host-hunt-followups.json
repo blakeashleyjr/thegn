@@ -1,0 +1,12 @@
+{
+  "change": "fix-media-host-hunt-followups",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3576",
+      "project": "Host Lifecycle & Reliability"
+    }
+  ],
+  "summary": "Keep Linux automatic media sources available when MPD credentials fail, resolve credentials off runtime workers, and reject additional special-purpose cover-art destinations."
+}

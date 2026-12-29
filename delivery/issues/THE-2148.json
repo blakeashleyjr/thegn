@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2148",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "pin-git-alternates-read-only"
+  ]
+}
