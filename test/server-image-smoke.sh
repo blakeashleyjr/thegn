@@ -236,12 +236,23 @@ done
   echo "backup smoke writer committed nothing" >&2
   exit 1
 }
-printf '%s\n' "$backup_block" |
+# Commit from inside the backup's read transaction, between its first read and
+# the copy, so a commit inside the backup window is certain and not a race.
+hooked_block="$(printf '%s\n' "$backup_block" |
+  sed 's|"\.backup |".shell /bin/sh /tmp/smoke-backup-hook" &|')"
+[ "$hooked_block" != "$backup_block" ] || {
+  echo "server-backup block has no .backup command to synchronize with" >&2
+  exit 1
+}
+podman exec --user 1000:1000 "$container" /bin/sh -c '
+  echo "sqlite3 -bail -cmd \".timeout 30000\" /data/thegn/thegn.db \
+    \"CREATE TABLE smoke_backup_window(i)\"" >/tmp/smoke-backup-hook
+'
+printf '%s\n' "$hooked_block" |
   timeout 60 podman exec --interactive "$container" /bin/sh || {
     echo "documented server backup failed during writes" >&2
     exit 1
   }
-after="$(server_sql "$live_db" 'SELECT count(*) FROM smoke_backup_a')"
 podman exec "$container" /bin/sh -c ': >/tmp/smoke-backup-stop'
 wait "$writer" || {
   echo "backup smoke writer failed" >&2
@@ -266,13 +277,21 @@ integrity="$(server_sql "$backup_dir/thegn.db" 'PRAGMA integrity_check')"
 }
 copied_a="$(server_sql "$backup_dir/thegn.db" 'SELECT count(*) FROM smoke_backup_a')"
 copied_b="$(server_sql "$backup_dir/thegn.db" 'SELECT count(*) FROM smoke_backup_b')"
-if [ "$copied_a" != "$copied_b" ] || [ "$copied_a" -lt "$before" ] ||
-  [ "$copied_a" -ge "$after" ]; then
+if [ "$copied_a" != "$copied_b" ] || [ "$copied_a" -lt "$before" ]; then
   echo "documented server backup is not one snapshot taken during writes:" \
-    "$copied_a/$copied_b rows, live $before to $after" >&2
+    "$copied_a/$copied_b rows, $before before the backup" >&2
   exit 1
 fi
-server_sql "$live_db" 'DROP TABLE smoke_backup_a; DROP TABLE smoke_backup_b;'
+window_sql="SELECT count(*) FROM sqlite_master WHERE name = 'smoke_backup_window'"
+committed="$(server_sql "$live_db" "$window_sql")"
+copied="$(server_sql "$backup_dir/thegn.db" "$window_sql")"
+if [ "$committed" != 1 ] || [ "$copied" != 0 ]; then
+  echo "no commit landed inside the backup window, or the backup saw it:" \
+    "live $committed, backup $copied" >&2
+  exit 1
+fi
+server_sql "$live_db" 'DROP TABLE smoke_backup_a; DROP TABLE smoke_backup_b;
+  DROP TABLE smoke_backup_window;'
 
 # stop waits for the supervisor to forward SIGTERM and reap the server cleanly.
 podman stop --time 10 "$container" >/dev/null

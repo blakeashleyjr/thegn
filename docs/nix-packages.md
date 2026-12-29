@@ -158,7 +158,14 @@ client:
 
 ### Back up the running server
 
-Open a root shell in the server (`fly ssh console --app thegn-server`, or
+On Fly, this runbook needs an app with exactly one Machine. Find it by its data
+volume: `fly volumes list --app thegn-server` shows the `thegn_data` volume, its
+ID and the attached Machine ID. If `fly machine list --app thegn-server` shows
+more than one Machine, stop here: a deploy changes all of them, and these steps
+back up and restore only one volume.
+
+Open a root shell in the server
+(`fly ssh console --app thegn-server --machine <machine-id>`, or
 `podman exec -it <container> /bin/sh`) and paste this block. The image includes
 `sqlite3`.
 
@@ -169,7 +176,7 @@ su-exec 1000:1000 sh -eu <<'EOF'
 umask 077
 backup="/data/backups/pre-upgrade-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$backup"
-sqlite3 /data/thegn/thegn.db ".timeout 5000" "BEGIN" "PRAGMA user_version" \
+sqlite3 -readonly /data/thegn/thegn.db ".timeout 5000" "BEGIN" "PRAGMA user_version" \
   ".backup '$backup/thegn.db'"
 sqlite3 "$backup/thegn.db" "PRAGMA integrity_check"
 if [ -e /data/.config/thegn/config.toml ]; then
@@ -210,8 +217,9 @@ Anything the server saved after that backup is lost.
 `thegn daemon stop` does not work for this. The machine's `policy = "always"`
 restarts the server, which opens the database again.
 
-1. Disconnect the clients, and find the machine ID with
-   `fly machine list --app thegn-server`.
+1. Disconnect the clients. Find the ID of the Machine attached to the
+   `thegn_data` volume with `fly volumes list --app thegn-server`, and confirm
+   that it is the app's only Machine.
 2. Replace the server process with an idle one. This stops `thegn serve` and
    keeps the machine and `/data` available:
 
@@ -222,43 +230,63 @@ restarts the server, which opens the database again.
 
    The health checks fail until step 5.
 
-3. Open `fly ssh console --app thegn-server`. Confirm that `ps -e` shows no
-   `thegn` process, then compare the live schema version with the one you
-   recorded before the upgrade:
+3. Open `fly ssh console --app thegn-server --machine <machine-id>`. Confirm
+   that `ps -e` shows no `thegn` process, then compare the live schema version
+   with the one you recorded before the upgrade:
 
    ```sh
-   su-exec 1000:1000 sqlite3 /data/thegn/thegn.db "PRAGMA user_version"
+   su-exec 1000:1000 sqlite3 -readonly /data/thegn/thegn.db "PRAGMA user_version"
    ls -l /data/thegn/thegn.db.pre-migrate-*.bak
    ```
 
    If the versions are the same, the old binary can open this database: go to
-   step 5. Otherwise pick the newest `pre-migrate` backup whose
-   `-v<old schema>` is the recorded version. If there is none (thegn migrates
-   even when that backup fails), use the `thegn.db` from your own backup
-   directory.
+   step 5. Otherwise restore the backup from the upgrade you are reverting. That
+   is the `pre-migrate` file whose `-v<old schema>` is the recorded version and
+   whose timestamp is later than the one in your own backup directory's name.
+   If several match, take the earliest. An older file is from an earlier
+   attempt. If none matches (thegn migrates even when that backup fails), use
+   the `thegn.db` from your own backup directory.
 
-4. Restore it. Set `restore` to the file you picked. The block changes nothing
-   if that file fails its integrity check, and it moves the migrated database
-   and its WAL aside instead of deleting them:
+4. Restore it. Set `restore` to the file you picked and `expected` to the
+   recorded schema version. The block copies the file next to the live database
+   and checks that copy before it moves anything. It then moves the migrated
+   database and its WAL aside, instead of deleting them, and installs the copy.
+   If a step fails, it puts the original files back:
 
    ```sh
    su-exec 1000:1000 sh -eu <<'EOF'
    umask 077
    restore="/data/thegn/REPLACE_WITH_BACKUP_NAME"
+   expected="REPLACE_WITH_RECORDED_VERSION"
+   stage=/data/thegn/thegn.db.restore
    [ -f "$restore" ]
-   [ "$(sqlite3 "$restore" "PRAGMA integrity_check")" = ok ]
+   rm -f "$stage" "$stage-wal" "$stage-shm"
+   cp "$restore" "$stage"
+   [ "$(sqlite3 "$stage" "PRAGMA integrity_check")" = ok ]
+   [ "$(sqlite3 "$stage" "PRAGMA user_version")" = "$expected" ]
    aside="/data/backups/rolled-back-$(date -u +%Y%m%dT%H%M%SZ)"
    mkdir -p "$aside"
+   put_back() {
+     for file in thegn.db thegn.db-wal thegn.db-shm; do
+       if [ -e "$aside/$file" ]; then mv "$aside/$file" "/data/thegn/$file"; fi
+     done
+   }
+   trap put_back EXIT
+   trap 'exit 1' HUP INT TERM
    for file in thegn.db thegn.db-wal thegn.db-shm; do
      if [ -e "/data/thegn/$file" ]; then mv "/data/thegn/$file" "$aside/"; fi
    done
-   cp "$restore" /data/thegn/thegn.db
-   sqlite3 /data/thegn/thegn.db "PRAGMA user_version"
+   mv "$stage" /data/thegn/thegn.db
+   trap - EXIT
+   echo restored
    EOF
    ```
 
-   It must print the recorded schema version. If you changed the config for the
-   new release, also copy `config.toml` back from your backup directory.
+   It must print `restored`. If it does not, do not go to step 5: fix the cause
+   (for example a full volume) and run the block again. If the shell was killed
+   partway, first move any files in the newest `/data/backups/rolled-back-*`
+   directory back to `/data/thegn`. If you changed the config for the new
+   release, also copy `config.toml` back from your backup directory.
 
 5. Deploy the previous tag. This also puts back the image's own entrypoint and
    the `always` restart policy from `fly.toml`:
@@ -271,9 +299,25 @@ restarts the server, which opens the database again.
 6. Wait for `/health` and `/ready`, then check `thegn-admin doctor`. Return any
    upgraded client to the previous release before it connects.
 
-If neither database copy is usable, create a new volume from the snapshot with
-`fly volumes create --snapshot-id <snapshot-id>`. An existing machine cannot
-switch volumes, so this needs a replacement machine.
+If neither database copy is usable, restore the volume snapshot you took before
+the upgrade. An existing Machine cannot switch volumes, so create a new volume,
+clone the idle Machine onto it, and destroy the old Machine. The new volume must
+be at least as large as the old one (40 GB in this recipe) and in the same app
+and region:
+
+```sh
+fly volumes snapshots list <old-volume-id> --app thegn-server
+fly volumes create thegn_data --snapshot-id <snapshot-id> \
+  --region iad --size 40 --snapshot-retention 14 --app thegn-server
+fly machine clone <old-machine-id> --region iad \
+  --attach-volume <new-volume-id>:/data --app thegn-server
+fly machine destroy <old-machine-id> --force --app thegn-server
+```
+
+Confirm with `fly volumes list --app thegn-server` that the new Machine is
+attached to the new volume, then continue from step 5. Keep the old volume until
+the rollback is verified. See
+[Fly's snapshot restore guide](https://fly.io/docs/volumes/snapshots/#restore-a-volume-from-a-snapshot).
 
 ## Run without installing
 
