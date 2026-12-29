@@ -1896,6 +1896,9 @@ async fn relay_exec_owned(
     );
     let mut fell_back = false;
     let persistent = source.outlives_outage();
+    // The exit reported when the start fails. It has no code when the session
+    // may still be running, so that the pane's leaf and record are kept.
+    let mut failed_exit = Some(1);
     let opened = if let Some(spec) = initial_open {
         source.open(&spec).await
     } else if let Some(session) = initial_attach {
@@ -1992,6 +1995,9 @@ async fn relay_exec_owned(
             crate::pane_recovery::Recovery::Exhausted(error) => {
                 tracing::warn!(target: "thegn::sandbox", pane = id, session = %session, %error,
                     "session recovery exhausted without authoritative absence; refusing to open a duplicate shell");
+                if persistent {
+                    failed_exit = None;
+                }
                 Err(error)
             }
         }
@@ -2012,7 +2018,7 @@ async fn relay_exec_owned(
         }
         Err(e) => {
             // Mark the provider unhealthy so `exec=auto` panes fall back to the
-            // CLI during the cooldown; surface the failure + a non-zero exit.
+            // CLI during the cooldown; surface the failure + the exit.
             source.report_health(false);
             if !is_attach && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>().is_some() {
                 // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
@@ -2030,7 +2036,7 @@ async fn relay_exec_owned(
                 ))
                 .await;
             wake();
-            let _ = tx.send(PaneEvent::Exit(id, Some(1))).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            let _ = tx.send(PaneEvent::Exit(id, failed_exit)).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             wake();
             return;
         }
@@ -4164,6 +4170,70 @@ mod tests {
             panic!("expected one notice, then the live session: {events:?}");
         };
         assert!(String::from_utf8_lossy(notice).contains("remote host unreachable"));
+    }
+
+    /// A selected remote peer that now speaks another control protocol.
+    struct MismatchedPeerSource;
+
+    impl crate::pane_source::ExecSource for MismatchedPeerSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { panic!("a protocol mismatch must never open a second shell") })
+        }
+        fn attach<'a>(
+            &'a self,
+            _session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async {
+                Err(anyhow::Error::new(
+                    thegn_svc::control::client::BootstrapError::VersionSkew {
+                        server: "test daemon".into(),
+                        daemon_proto: 2,
+                        client_proto: 1,
+                    },
+                ))
+            })
+        }
+        fn outlives_outage(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_protocol_mismatch_on_attach_exits_without_a_code() {
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(8);
+        let (_controls, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(1);
+        relay_exec(
+            9,
+            Arc::new(MismatchedPeerSource),
+            "daemon".into(),
+            "remote".into(),
+            ExecOpen::Attach {
+                session: "agent-sid".into(),
+                cols: 80,
+                rows: 24,
+                fallback: ExecFallback::Prepared(sh_spec()),
+            },
+            tx,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await;
+
+        let Some(PaneEvent::Output(9, error)) = rx.recv().await else {
+            panic!("the mismatch is shown in the pane");
+        };
+        assert!(String::from_utf8_lossy(&error).contains("control protocol v2"));
+        // No exit code: the session may still run, so its leaf must be kept.
+        assert!(matches!(rx.recv().await, Some(PaneEvent::Exit(9, None))));
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]

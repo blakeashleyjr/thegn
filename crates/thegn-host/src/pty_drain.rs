@@ -1944,7 +1944,9 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 }
                 // Same brake as the sole pane: a leaf that keeps dying at
                 // startup stays in the layout but is not respawned again until
-                // the user presses a key or clicks the center.
+                // the user presses a key or clicks the center. The flag is not
+                // per leaf: until then, the live sibling panes also ignore
+                // middle-click paste and file drops.
                 let give_up = !oom_restart
                     && crate::handlers::crash::respawn_action(crashes, failed)
                         == crate::handlers::crash::RespawnAction::GiveUp;

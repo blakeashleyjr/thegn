@@ -509,6 +509,13 @@ others, so that the pane can reattach in place.
 - **WHEN** a pane that shares its tab with others ends without an exit code
 - **THEN** its leaf and session record stay in the tab
 
+#### Scenario: A remote peer returns with another protocol version
+
+- **WHEN** a pane attaches to a session on a selected remote peer and the peer
+  reports a permanent protocol mismatch
+- **THEN** the pane shows the error and ends without an exit code, and no fresh
+  shell is opened
+
 #### Scenario: A split pane's process exits
 
 - **WHEN** a pane that shares its tab with others reports an exit code and was
