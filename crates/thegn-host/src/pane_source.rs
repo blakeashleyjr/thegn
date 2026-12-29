@@ -43,6 +43,11 @@ pub(crate) trait ExecSource: Send + Sync {
     fn session_absent<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async { Ok(false) })
     }
+    /// The daemon outage that ended this pane's session, once. The relay calls
+    /// it when a session proved absent, so the loop can name the cause.
+    fn take_daemon_outage(&self) -> Option<std::sync::Arc<crate::pane_recovery::DaemonOutage>> {
+        None
+    }
     /// Health feedback after an open/attach outcome (e.g. flips `exec=auto`
     /// panes to the CLI fallback during a cooldown). Default: no-op.
     fn report_health(&self, _ok: bool) {}

@@ -33,6 +33,7 @@ pub(crate) mod lead_caps;
 pub(crate) mod native_actions;
 pub(crate) mod native_connections;
 pub(crate) mod native_rows;
+pub(crate) mod outage;
 pub(crate) mod pipeline_reaper;
 pub(crate) mod pipeline_retry;
 pub(crate) mod plugins_status;

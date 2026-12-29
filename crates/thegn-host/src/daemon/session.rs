@@ -668,7 +668,8 @@ impl SessionActor {
                     Some(
                         PaneEvent::SessionFallback(_)
                         | PaneEvent::Reattached(_)
-                        | PaneEvent::DaemonOpenFailed(..),
+                        | PaneEvent::DaemonOpenFailed(..)
+                        | PaneEvent::DaemonOutage(..),
                     ) => {}
                     None => break (None, true), // reader gone ⇒ child already EOF'd
                 },

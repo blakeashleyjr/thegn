@@ -711,6 +711,7 @@ pub(crate) fn drain<T: Terminal>(
     let mut fallbacks: Vec<(u32, bool)> = Vec::new();
     let mut reattached: Vec<u32> = Vec::new();
     let mut daemon_failed: Vec<(u32, String)> = Vec::new();
+    let mut daemon_outage = None;
     while backlog.total < crate::loop_policy::BACKLOG_HIGH_WATER {
         match rx.try_recv() {
             Ok(PaneEvent::Output(id, chunk)) => {
@@ -782,6 +783,7 @@ pub(crate) fn drain<T: Terminal>(
                 backlog.barrier(id);
                 daemon_failed.push((id, reason));
             }
+            Ok(PaneEvent::DaemonOutage(outage)) => daemon_outage = Some(outage),
             Err(tokio_mpsc::error::TryRecvError::Empty) => break,
             Err(tokio_mpsc::error::TryRecvError::Disconnected) => {
                 summary.disconnected = true;
@@ -811,6 +813,12 @@ pub(crate) fn drain<T: Terminal>(
     let discarded_clipboard = fallbacks.iter().any(|(_, discarded)| *discarded);
     for (id, _) in fallbacks {
         crate::handlers::daemon_lifecycle::handle_session_fallback(ctx, id);
+    }
+    // One notice for the whole outage, in place of the per-pane fallback
+    // wording: every pane it hit carries the same shared, current count.
+    if let Some(outage) = daemon_outage {
+        ctx.model.status = outage.message();
+        *ctx.dirty = true;
     }
     // Each fallback replaces the status, so append once after the whole batch
     // to retain the final pane's fresh-session/relaunch status.

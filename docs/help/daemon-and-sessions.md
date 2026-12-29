@@ -26,6 +26,13 @@ names the redacted reason and says it will not survive closing thegn. If a
 saved pane session cannot be reattached, a fresh pane opens and the notice
 says its previous process and scrollback were not restored. Each kind of
 notice is posted once per run, while the compositor is active.
+If the local pane daemon itself dies while thegn is open, thegn starts one
+replacement and every affected pane reopens in place with a fresh shell; splits
+keep their layout. The processes in the old sessions are gone. The status line
+says so once, for example "pane daemon stopped unexpectedly; 2 sessions lost",
+with the daemon's exit status when this thegn started it. If no replacement can
+be started, panes opened in this run continue in-process. A remote daemon is
+never restarted this way.
 On the dev channel, a restored remote pane whose SSH-over-WebSocket or
 provider exec attach fails and takes another launch path also gets a notice
 once per kind per run. It says the pane may not be connected to the remote

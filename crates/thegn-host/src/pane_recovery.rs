@@ -14,6 +14,47 @@ pub(crate) enum Recovery {
     Exhausted(anyhow::Error),
 }
 
+/// One unexpected stop of the local pane daemon, shared by every pane whose
+/// session died with it so the loop shows a single, current count.
+#[derive(Debug)]
+pub struct DaemonOutage {
+    /// Ids, not a counter: two panes can show one session.
+    lost: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    reason: Option<String>,
+}
+
+impl DaemonOutage {
+    pub(crate) fn new(reason: Option<String>) -> Self {
+        Self {
+            lost: Default::default(),
+            reason,
+        }
+    }
+
+    pub(crate) fn add_lost_session(&self, session: &str) {
+        self.lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session.to_owned());
+    }
+
+    /// The status line for the outage as it stands now.
+    pub(crate) fn message(&self) -> String {
+        let lost = self
+            .lost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let sessions = if lost == 1 { "session" } else { "sessions" };
+        let reason = self
+            .reason
+            .as_ref()
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        format!("pane daemon stopped unexpectedly; {lost} {sessions} lost{reason}")
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Policy {
     pub attempts: u32,
