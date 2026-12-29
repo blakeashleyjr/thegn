@@ -57,6 +57,33 @@ be refused. Panes and the view stream MUST use the same resolved selection.
   `sidebar.v1`
 - **THEN** the TUI refuses the view stream with a message naming each missing
   feature and the thegn version the server needs
+- **AND** it checks again on a 30 second timer, so it connects once the server
+  offers the features
+
+### Requirement: The terminal UI reports an ended view stream
+
+While any view topic is wanted, the terminal UI SHALL show a status-bar banner
+whenever its view stream has ended, and SHALL clear it when a new stream is
+connected. A lost transport or a sequence gap MUST reconnect at once and say so.
+Any other end MUST be retried on a 30 second timer, except a close for a
+revoked or expired credential, which MUST NOT be retried automatically.
+
+#### Scenario: The service closes the stream
+
+- **WHEN** the service ends the view stream with a normal or going-away close
+- **THEN** the TUI keeps the last data, shows that the views are disconnected,
+  and retries on the timer
+
+#### Scenario: The connection is lost
+
+- **WHEN** the view stream's transport drops
+- **THEN** the TUI shows that it is reconnecting before the first attempt ends
+
+#### Scenario: The credential is revoked
+
+- **WHEN** the service closes the view stream because the pairing was revoked or
+  expired
+- **THEN** the TUI says that access was revoked and to re-pair
 
 ### Requirement: The graphical client is a paired thin client
 

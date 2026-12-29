@@ -60,13 +60,18 @@ use crate::control_handle::{
     open_for_tui, remote_feature_refusal,
 };
 
-/// Connection attempts before the feed gives up until something asks again (a
-/// config reload that changes what is wanted). With [`reconnect_delay`] this
-/// spans about fifteen seconds; a daemon that cannot start in that time is
-/// reported and the widgets stay as they were, rather than a retry loop that
-/// never ends.
+/// Connection attempts in one burst. With [`reconnect_delay`] this spans about
+/// fifteen seconds; a daemon that cannot start in that time is reported, the
+/// widgets stay as they were, and the next burst waits [`RETRY_INTERVAL`].
 const MAX_CONNECT_ATTEMPTS: u32 = 5;
-const VIEW_OFFLINE_BANNER: &str = "views offline; retrying automatically";
+/// Wait before a feed that is not connected tries again on its own: after
+/// exhausted attempts, a version-skew refusal, or a stream end that an
+/// immediate reconnect would not fix.
+// mechanism: reconnect pacing for a feed that heals itself; nothing to tune
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const VIEW_RECONNECTING_BANNER: &str = "views disconnected; reconnecting";
+const VIEW_ENDED_BANNER: &str = "views disconnected by the service; retrying automatically";
+const VIEW_REVOKED_BANNER: &str = "access revoked; re-pair, then restart thegn";
 const VIEW_CONNECT_ERROR_PREFIX: &str = "views connection failed; retrying automatically: ";
 const REQUIRED_VIEW_FEATURES: &[&str] = &[FEATURE_VIEWS_V1, FEATURE_SIDEBAR_V1];
 
@@ -226,7 +231,8 @@ enum Msg {
     Connected(Box<Connected>),
     Refused(String),
     GaveUp(String),
-    Retry,
+    /// The timer armed as this `retry_seq` ran out.
+    Retry(u64),
 }
 
 enum Link {
@@ -235,14 +241,21 @@ enum Link {
     /// A connect task is running; its answer arrives on the inbox.
     Connecting,
     Live(Box<Live>),
-    /// The connect task exhausted its attempts. A bounded-delay retry is
-    /// armed while topics remain wanted.
+    /// Not connected, with no connect task running: the attempts ran out, the
+    /// service was refused for version skew, or the stream ended. A
+    /// bounded-delay retry is armed while topics remain wanted, except after a
+    /// revocation, where the same credential cannot succeed.
     GaveUp,
 }
 
 struct Live {
     _service: ControlHandle,
     stream: ControlStream,
+}
+
+struct ShownBanner {
+    text: String,
+    displaced: Option<String>,
 }
 
 /// The loop's end of the view stream. See the module docs.
@@ -260,9 +273,14 @@ pub(crate) struct ViewFeed {
     subscribed: HashSet<TopicId>,
     tx: Sender<Msg>,
     inbox: Receiver<Msg>,
-    restart_banner: Option<String>,
-    offline: bool,
-    offline_reason: Option<String>,
+    /// Why the widgets are not updating, for the status bar. Set whenever the
+    /// feed loses or fails to get a connection, cleared by the next one.
+    banner: Option<String>,
+    /// The banner this feed last put in the model, and the one it displaced.
+    shown: Option<ShownBanner>,
+    retry_interval: Duration,
+    /// Names the newest retry timer, so a superseded one does nothing.
+    retry_seq: u64,
     degraded_logged: bool,
 }
 
@@ -292,9 +310,10 @@ impl ViewFeed {
             subscribed: HashSet::new(),
             tx,
             inbox,
-            restart_banner: None,
-            offline: false,
-            offline_reason: None,
+            banner: None,
+            shown: None,
+            retry_interval: RETRY_INTERVAL,
+            retry_seq: 0,
             degraded_logged: false,
         };
         feed.set_wanted(wanted_topics(cfg));
@@ -323,12 +342,13 @@ impl ViewFeed {
         self.wanted = topics;
         match self.link {
             Link::Idle | Link::GaveUp if !self.wanted.is_empty() => self.connect(),
-            Link::Live(_) | Link::Connecting if self.wanted.is_empty() => {
+            _ if self.wanted.is_empty() => {
                 // Nothing left to draw: release the service (and with it every
                 // topic task and, in-process, the hosted service itself).
                 self.link = Link::Idle;
                 self.subscribed.clear();
                 self.cache.clear();
+                self.banner = None;
             }
             _ => {}
         }
@@ -370,13 +390,16 @@ impl ViewFeed {
         });
     }
 
-    /// Retry an exhausted connection while this feed still has consumers.
-    fn arm_retry(&self) {
+    /// Try again after [`RETRY_INTERVAL`] if the feed is still not connected.
+    fn arm_retry(&mut self) {
+        self.retry_seq += 1;
+        let seq = self.retry_seq;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let interval = self.retry_interval;
         self.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            send(&tx, &waker, Msg::Retry);
+            tokio::time::sleep(interval).await;
+            send(&tx, &waker, Msg::Retry(seq));
         });
     }
 
@@ -481,28 +504,8 @@ impl ViewFeed {
     pub(crate) fn apply_pending(&mut self, model: &mut crate::chrome::FrameModel) -> Applied {
         let mut applied = Applied::default();
         let updated = self.drain().updated;
-        let offline_banner = self
-            .offline_reason
-            .as_deref()
-            .map(|reason| format!("{VIEW_CONNECT_ERROR_PREFIX}{reason}"));
-        let banner = self
-            .restart_banner
-            .as_deref()
-            .or(offline_banner.as_deref())
-            .or_else(|| self.offline.then_some(VIEW_OFFLINE_BANNER));
-        match banner {
-            Some(message) if model.config_banner.as_deref() != Some(message) => {
-                model.config_banner = Some(message.to_string());
-                applied.raise(Channel::Statusbar);
-            }
-            None if model.config_banner.as_deref().is_some_and(|banner| {
-                banner == VIEW_OFFLINE_BANNER || banner.starts_with(VIEW_CONNECT_ERROR_PREFIX)
-            }) =>
-            {
-                model.config_banner = None;
-                applied.raise(Channel::Statusbar);
-            }
-            _ => {}
+        if self.show_banner(&mut model.config_banner) {
+            applied.raise(Channel::Statusbar);
         }
         if model.view_remote != self.remote {
             model.view_remote = self.remote;
@@ -595,7 +598,9 @@ impl ViewFeed {
         }
         let lead = model.sidebar_status.lead_local.as_ref().map(|local| {
             thegn_core::lead_bar::bar_from_view(
-                self.cache.lead(), local, thegn_core::util::now_ms() / 1000,
+                self.cache.lead(),
+                local,
+                thegn_core::util::now_ms() / 1000,
             )
         });
         if model.sidebar_status.lead != lead {
@@ -603,6 +608,39 @@ impl ViewFeed {
             applied.raise(Channel::Chrome);
         }
         applied
+    }
+
+    /// Bring the model's banner in line with the feed's. Returns whether it
+    /// changed. A banner this feed displaced comes back once the feed recovers,
+    /// and one written over the feed's own is left alone.
+    fn show_banner(&mut self, slot: &mut Option<String>) -> bool {
+        let ours = self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| slot.as_ref() == Some(&shown.text));
+        match &self.banner {
+            Some(text) if slot.as_ref() != Some(text) => {
+                let current = slot.replace(text.clone());
+                let displaced = if ours {
+                    self.shown.take().and_then(|shown| shown.displaced)
+                } else {
+                    current
+                };
+                self.shown = Some(ShownBanner {
+                    text: text.clone(),
+                    displaced,
+                });
+                true
+            }
+            Some(_) => false,
+            None => match self.shown.take() {
+                Some(shown) if ours => {
+                    *slot = shown.displaced;
+                    true
+                }
+                _ => false,
+            },
+        }
     }
 
     /// Apply daemon-owned provider fields after the controller has rebuilt the
@@ -661,31 +699,33 @@ impl ViewFeed {
                     }
                     self.cache.clear();
                     self.subscribed.clear();
-                    self.offline = false;
-                    self.offline_reason = None;
-                    self.restart_banner = None;
+                    self.banner = None;
                     self.link = Link::Live(Box::new(Live {
                         _service: handle,
                         stream,
                     }));
                 }
                 Ok(Msg::Refused(message)) => {
-                    tracing::warn!(target: "thegn::views", %message, "view stream unavailable due to version skew");
-                    self.restart_banner = Some(message);
-                    self.link = Link::GaveUp;
+                    if matches!(self.link, Link::Connecting) {
+                        tracing::warn!(target: "thegn::views", %message, "view stream unavailable due to version skew");
+                        // The service may be upgraded while this UI runs.
+                        self.link = Link::GaveUp;
+                        self.banner = Some(message);
+                        self.arm_retry();
+                    }
                 }
                 Ok(Msg::GaveUp(reason)) => {
                     if matches!(self.link, Link::Connecting) {
                         self.link = Link::GaveUp;
-                        self.offline = true;
-                        self.offline_reason = Some(reason);
-                        if !self.wanted.is_empty() {
-                            self.arm_retry();
-                        }
+                        self.banner = Some(format!("{VIEW_CONNECT_ERROR_PREFIX}{reason}"));
+                        self.arm_retry();
                     }
                 }
-                Ok(Msg::Retry) => {
-                    if matches!(self.link, Link::GaveUp) && !self.wanted.is_empty() {
+                Ok(Msg::Retry(seq)) => {
+                    if seq == self.retry_seq
+                        && matches!(self.link, Link::GaveUp)
+                        && !self.wanted.is_empty()
+                    {
                         self.connect();
                     }
                 }
@@ -697,9 +737,24 @@ impl ViewFeed {
     fn on_ended(&mut self, why: &StreamEnded) {
         tracing::debug!(target: "thegn::views", ?why, "view stream ended");
         self.subscribed.clear();
-        self.link = Link::Idle;
-        if why.reconnects() && !self.wanted.is_empty() {
+        if self.wanted.is_empty() {
+            self.link = Link::Idle;
+            return;
+        }
+        // The widgets keep their last data, so every end says so.
+        if why.reconnects() {
+            self.banner = Some(VIEW_RECONNECTING_BANNER.into());
             self.connect();
+        } else if why.access_revoked() {
+            // The same credential is refused every time: do not retry it, not
+            // even from a timer armed earlier.
+            self.retry_seq += 1;
+            self.link = Link::GaveUp;
+            self.banner = Some(VIEW_REVOKED_BANNER.into());
+        } else {
+            self.link = Link::GaveUp;
+            self.banner = Some(VIEW_ENDED_BANNER.into());
+            self.arm_retry();
         }
     }
 }

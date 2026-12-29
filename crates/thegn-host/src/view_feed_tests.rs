@@ -995,3 +995,120 @@ fn a_containers_body_replaces_the_listing_and_tracks_active_health() {
     assert!(apply_containers(&mut model, &empty, "default"));
     assert!(model.containers.is_empty() && model.containers_listed);
 }
+
+// --- a stream that ends -------------------------------------------------------
+
+/// A feed connected to a real in-process service, with a short retry interval.
+async fn live_feed(model: &mut crate::chrome::FrameModel) -> ViewFeed {
+    let wakes = Arc::new(Counting::default());
+    let mut feed = ViewFeed::new(&bare_cfg(), wakes, tokio::runtime::Handle::current(), None);
+    feed.retry_interval = Duration::from_millis(50);
+    until_live(&mut feed, model).await;
+    feed
+}
+
+async fn until_live(feed: &mut ViewFeed, model: &mut crate::chrome::FrameModel) {
+    for _ in 0..1500 {
+        feed.apply_pending(model);
+        if matches!(feed.link, Link::Live(_)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the feed never connected: {:?}", model.config_banner);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_end_shows_a_banner_and_retries() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel {
+        config_banner: Some("config degraded".into()),
+        ..Default::default()
+    };
+    let mut feed = live_feed(&mut model).await;
+    assert_eq!(model.config_banner.as_deref(), Some("config degraded"));
+
+    feed.on_ended(&StreamEnded::Clean);
+    assert!(matches!(feed.link, Link::GaveUp));
+    assert!(feed.apply_pending(&mut model).statusbar);
+    assert_eq!(model.config_banner.as_deref(), Some(VIEW_ENDED_BANNER));
+
+    // The armed retry reconnects, and the banner it displaced comes back.
+    until_live(&mut feed, &mut model).await;
+    assert_eq!(model.config_banner.as_deref(), Some("config degraded"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_stream_says_reconnecting_at_once() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+
+    feed.on_ended(&StreamEnded::TransportLost("reset".into()));
+    assert!(matches!(feed.link, Link::Connecting));
+    assert_eq!(feed.banner.as_deref(), Some(VIEW_RECONNECTING_BANNER));
+
+    until_live(&mut feed, &mut model).await;
+    assert_eq!(model.config_banner, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revocation_shows_its_own_message_and_is_not_retried() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+
+    feed.on_ended(&StreamEnded::Protocol(
+        "daemon closed the stream (close code 1008): pairing revoked or expired".into(),
+    ));
+    // Well past the retry interval, still waiting for the person.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    feed.apply_pending(&mut model);
+    assert!(matches!(feed.link, Link::GaveUp));
+    let banner = model.config_banner.as_deref().unwrap_or_default();
+    assert!(banner.starts_with("access revoked; re-pair"), "{banner}");
+
+    // Any other policy close is an ordinary end, and is retried.
+    feed.on_ended(&StreamEnded::Protocol(
+        "daemon closed the stream (close code 1008): rate_limited".into(),
+    ));
+    feed.apply_pending(&mut model);
+    assert_eq!(model.config_banner.as_deref(), Some(VIEW_ENDED_BANNER));
+    until_live(&mut feed, &mut model).await;
+    assert_eq!(model.config_banner, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skew_refusal_recovers_when_the_service_offers_the_features() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+
+    // A connect attempt met a service without the features...
+    let refusal = restart_daemon_status(&["views.v1".into()]);
+    feed.link = Link::Connecting;
+    feed.tx.send(Msg::Refused(refusal.clone())).unwrap();
+    feed.apply_pending(&mut model);
+    assert!(matches!(feed.link, Link::GaveUp));
+    assert_eq!(model.config_banner.as_deref(), Some(refusal.as_str()));
+
+    // ...and the retry meets one that has them (the real in-process service).
+    until_live(&mut feed, &mut model).await;
+    assert_eq!(model.config_banner, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_stream_with_nothing_wanted_leaves_no_banner() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+    feed.on_ended(&StreamEnded::Clean);
+    feed.apply_pending(&mut model);
+    assert!(model.config_banner.is_some());
+
+    feed.set_wanted(Vec::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    feed.apply_pending(&mut model);
+    assert!(matches!(feed.link, Link::Idle));
+    assert_eq!(model.config_banner, None);
+}

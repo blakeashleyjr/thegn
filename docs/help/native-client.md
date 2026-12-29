@@ -66,7 +66,13 @@ profile, not from `THEGN_CONNECT_TOKEN`. A profile whose token reference is an
 protected file. `peer:` needs a build with the Iroh transport. If the remote
 service is too old to offer the views the UI needs (`views.v1`,
 `sidebar.v1`), the status bar names the missing feature and the thegn version
-the server needs. Mint a token with the scopes needed by the UI, for
+the server needs, and the UI checks again every 30 seconds, so upgrading the
+server is enough. When the view stream ends, the sidebar keeps its last data and
+the status bar says so: `views disconnected; reconnecting` after a lost
+connection, or `views disconnected by the service; retrying automatically`
+(every 30 seconds) after the service closed it. `access revoked; re-pair, then
+restart thegn` means the token was revoked or has expired; the UI does not retry
+it. Mint a token with the scopes needed by the UI, for
 example `thegn pair new --scope read,write`, and revoke it with
 `thegn pair revoke ID` when it is no longer needed.
 

@@ -62,7 +62,9 @@ pub(crate) enum StreamEnded {
     TransportLost(String),
     /// A delta skipped ahead; reconnect for a resnapshot.
     SequenceGap { expected: u64, got: u64 },
-    /// The peer broke the stream contract. Reconnecting will not help.
+    /// The peer broke the stream contract, or closed the stream with a policy
+    /// code. Reconnecting at once will not help; see also
+    /// [`StreamEnded::access_revoked`].
     Protocol(String),
 }
 
@@ -70,6 +72,18 @@ impl StreamEnded {
     /// Whether opening the stream again can help.
     pub(crate) fn reconnects(&self) -> bool {
         matches!(self, Self::TransportLost(_) | Self::SequenceGap { .. })
+    }
+
+    /// Whether the service ended the stream because the credential was revoked,
+    /// expired or un-approved. The service sends a policy (1008) close with one
+    /// of these fixed reasons, which the client passes on as the end of its
+    /// description; other policy closes (a connection cap, say) are not this.
+    pub(crate) fn access_revoked(&self) -> bool {
+        const REASONS: [&str; 2] = [
+            "(close code 1008): pairing revoked or expired",
+            "(close code 1008): credential revoked",
+        ];
+        matches!(self, Self::Protocol(why) if REASONS.iter().any(|reason| why.ends_with(reason)))
     }
 }
 

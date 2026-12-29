@@ -699,3 +699,23 @@ async fn send_waits_for_room_instead_of_failing() {
     .expect("room returns once the pump drains")
     .expect("accepted");
 }
+
+#[test]
+fn only_a_credential_close_reads_as_revoked() {
+    let end = |why: &str| StreamEnded::from(StreamEnd::Protocol(why.into()));
+    for reason in ["pairing revoked or expired", "credential revoked"] {
+        let ended = end(&format!(
+            "daemon closed the stream (close code 1008): {reason}"
+        ));
+        assert!(ended.access_revoked(), "{ended:?}");
+        assert!(!ended.reconnects(), "{ended:?}");
+    }
+    for ended in [
+        end("daemon closed the stream (close code 1008): rate_limited"),
+        end("duplicate Hello"),
+        StreamEnded::TransportLost("credential revoked".into()),
+        StreamEnded::from(StreamEnd::CleanClose),
+    ] {
+        assert!(!ended.access_revoked(), "{ended:?}");
+    }
+}
