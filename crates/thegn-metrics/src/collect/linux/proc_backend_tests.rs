@@ -520,7 +520,11 @@ fn native_owner_totals_include_processes_beyond_the_display_cap() {
         &mut primed,
     );
     assert!(successful);
-    assert_eq!(first.procs.len(), 64, "the visible process list stays capped");
+    assert_eq!(
+        first.procs.len(),
+        64,
+        "the visible process list stays capped"
+    );
     let summary = first.summary.as_ref().expect("native summary");
     assert_eq!(summary.owners.other.count, 100);
     assert_eq!(summary.owners.other.rss_bytes, Some(5050 * 4096));
@@ -710,14 +714,19 @@ fn native_pane_totals_include_descendants_outside_the_display_union() {
     };
     let mut primed = false;
     let sample_time = Instant::now();
-    let (first, successful) =
-        sample_with(&mut native, request(), sample_time, 20, &mut primed);
+    let (first, successful) = sample_with(&mut native, request(), sample_time, 20, &mut primed);
     assert!(successful);
-    assert_eq!(first.procs.len(), 64, "the visible process list stays capped");
-    assert!(first
-        .procs
-        .iter()
-        .all(|process| process.owner != crate::procs::ProcOwner::Pane(7)));
+    assert_eq!(
+        first.procs.len(),
+        64,
+        "the visible process list stays capped"
+    );
+    assert!(
+        first
+            .procs
+            .iter()
+            .all(|process| process.owner != crate::procs::ProcOwner::Pane(7))
+    );
     let first_summary = first.summary.as_ref().expect("native summary");
     assert_eq!(first_summary.pane_totals[0].1.count, 2);
     assert_eq!(first_summary.pane_totals[0].1.rss_bytes, Some(3 * 4096));

@@ -299,7 +299,6 @@ the product, and the refresh rate adapts to the display.
 - Where the web bundle is built and published, given the GUI is not in the
   default flake output.
 
-
 ## Landing programme (2026-12-12)
 
 The parity reference is `tg/native-client-parity` at `cf3435a3d2`. It is

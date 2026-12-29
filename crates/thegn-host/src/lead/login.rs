@@ -422,7 +422,10 @@ mod tests {
 
         let error = agent_login(&cfg).err().expect("assignment is refused");
 
-        assert!(error.to_string().contains("environment assignment"), "{error}");
+        assert!(
+            error.to_string().contains("environment assignment"),
+            "{error}"
+        );
     }
 
     fn tty() -> LoginEnv {

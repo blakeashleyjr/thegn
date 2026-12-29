@@ -235,12 +235,7 @@ fn read_cache_for_config(
             .chars()
             .filter(|c| !c.is_control())
             .collect();
-        let legacy_key = format!(
-            "{}|{}|{}",
-            cfg.provider.as_str(),
-            location,
-            units.as_str()
-        );
+        let legacy_key = format!("{}|{}|{}", cfg.provider.as_str(), location, units.as_str());
         (legacy_key != key)
             .then(|| read_cache(db, &legacy_key))
             .flatten()

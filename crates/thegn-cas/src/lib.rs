@@ -229,7 +229,10 @@ impl ObjectStore {
         #[cfg(test)]
         injected_object_read_failure(&path)?;
         let path_metadata = fs::symlink_metadata(&path)?;
-        ensure!(path_metadata.is_file(), "stored object is not a regular file");
+        ensure!(
+            path_metadata.is_file(),
+            "stored object is not a regular file"
+        );
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -373,12 +376,10 @@ impl ObjectStore {
         };
         // Stage outside `pins/` so collection never parses a partial manifest.
         let temporary = self.stage(manifest.as_bytes(), write)?;
-        let published = self.publish(&temporary, &pin, replace, || {
-            match fs::read(&pin) {
-                Ok(existing) => Ok(existing == manifest.as_bytes()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error.into()),
-            }
+        let published = self.publish(&temporary, &pin, replace, || match fs::read(&pin) {
+            Ok(existing) => Ok(existing == manifest.as_bytes()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
         });
         let cleanup = remove_staging(&temporary);
         published?;
@@ -758,9 +759,7 @@ mod tests {
 
         let parent = tempfile::tempdir().unwrap();
         let _store = ObjectStore::open(parent.path()).unwrap();
-        let staging = parent
-            .path()
-            .join(format!(".tmp-{}-0", std::process::id()));
+        let staging = parent.path().join(format!(".tmp-{}-0", std::process::id()));
         fs::write(&staging, b"writer still active").unwrap();
         // Model a writer in another PID namespace whose reported PID happens
         // to equal this collector's PID. Its shared store lock proves liveness.
@@ -782,7 +781,10 @@ mod tests {
         drop(writer_lock);
         assert_eq!(finished_rx.recv().unwrap(), 0);
         thread.join().unwrap();
-        assert!(!staging.exists(), "staging file is swept after writer exits");
+        assert!(
+            !staging.exists(),
+            "staging file is swept after writer exits"
+        );
     }
 
     #[cfg(unix)]
@@ -964,11 +966,7 @@ fn inject_directory_sync_failure(path: &Path, occurrence: usize) {
 fn inject_directory_sync_permission_denied(path: &Path) {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     FAIL_DIRECTORY_SYNC.with(|fault| {
-        *fault.borrow_mut() = Some((
-            path,
-            1,
-            Some(std::io::ErrorKind::PermissionDenied),
-        ));
+        *fault.borrow_mut() = Some((path, 1, Some(std::io::ErrorKind::PermissionDenied)));
     });
 }
 

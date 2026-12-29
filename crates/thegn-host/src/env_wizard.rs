@@ -821,8 +821,14 @@ mod tests {
             let mut model = crate::chrome::FrameModel::default();
             let mut statusbar_dirty = false;
             crate::run::apply_pr_action_status(&mut model, &mut statusbar_dirty, status);
-            assert_eq!(model.status, "env create failed: controlled config write failure");
-            assert!(statusbar_dirty, "an idle event loop must repaint the statusbar");
+            assert_eq!(
+                model.status,
+                "env create failed: controlled config write failure"
+            );
+            assert!(
+                statusbar_dirty,
+                "an idle event loop must repaint the statusbar"
+            );
         });
     }
 

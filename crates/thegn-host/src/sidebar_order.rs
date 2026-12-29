@@ -594,13 +594,7 @@ mod tests {
         let mut home_second = tree();
         home_second.swap(1, 2);
         assert_eq!(
-            place_at(
-                &home_second,
-                "r",
-                "/w/b",
-                None,
-                Landing::Slot("/w/home")
-            ),
+            place_at(&home_second, "r", "/w/b", None, Landing::Slot("/w/home")),
             None,
             "home remains fixed when a loose worktree precedes it"
         );

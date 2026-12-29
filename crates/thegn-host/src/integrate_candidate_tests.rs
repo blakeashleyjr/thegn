@@ -637,8 +637,7 @@ fn ui_fold_refuses_an_ambiguous_trusted_overlay_without_landing() {
 #[test]
 fn merge_queue_read_failure_is_reported_as_a_preparation_hold() {
     let f = Fixture::new();
-    f.db
-        .conn_for_test()
+    f.db.conn_for_test()
         .execute_batch("UPDATE merge_queue SET queued_at = 'not-an-integer'")
         .unwrap();
 

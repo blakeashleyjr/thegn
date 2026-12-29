@@ -131,9 +131,12 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         // The crawler's marker is deliberately distinct from the graph
         // builder's completion marker: the crawler does not query LSP. It can
         // still skip rows already completed by the builder for the same text.
-        if db.file_source_hash(&abs_s).ok().flatten().is_some_and(|stored| {
-            stored == hash || stored == graph_hash
-        }) {
+        if db
+            .file_source_hash(&abs_s)
+            .ok()
+            .flatten()
+            .is_some_and(|stored| stored == hash || stored == graph_hash)
+        {
             continue;
         }
         let entities = semantic::parse_entities(&src, lang);

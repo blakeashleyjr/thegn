@@ -454,7 +454,14 @@ fn production_admit_with_state(
 ) -> Result<CapturedConfig, CaptureFailure> {
     seed.admit_staged(
         &crate::platform::config_file_capture::startup_reader(),
-        |cfg| Ok(capture_hosts_from_store(cfg, actor, install_policy, read_only_state)),
+        |cfg| {
+            Ok(capture_hosts_from_store(
+                cfg,
+                actor,
+                install_policy,
+                read_only_state,
+            ))
+        },
     )
 }
 
@@ -480,16 +487,15 @@ pub(crate) fn admit_process(
         overrides: inputs.overrides,
     })?;
     let read_only_state = inputs.read_only_state;
-    let admit = |seed: &ConfigCaptureSeed,
-                 actor: thegn_core::db::MigrationActor,
-                 install_policy: bool| {
-        production_admit_with_state(
-            seed,
-            actor,
-            install_policy && !read_only_state,
-            read_only_state,
-        )
-    };
+    let admit =
+        |seed: &ConfigCaptureSeed, actor: thegn_core::db::MigrationActor, install_policy: bool| {
+            production_admit_with_state(
+                seed,
+                actor,
+                install_policy && !read_only_state,
+                read_only_state,
+            )
+        };
     let (process, published) = ProcessAdmission::admit_initial(seed, inputs.actor, &admit)?;
     let hosts_note = process.notes().hosts_unavailable.clone();
     if PROCESS.set(process).is_err() {

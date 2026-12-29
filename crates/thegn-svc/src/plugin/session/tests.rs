@@ -637,7 +637,13 @@ fn nonblocking_release_admission_observes_replacement_after_probe() {
         "admission must recheck the entry that currently owns the key"
     );
 
-    supervisor.0.registry.lock().unwrap().entries.remove("changing");
+    supervisor
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .entries
+        .remove("changing");
 }
 
 #[test]

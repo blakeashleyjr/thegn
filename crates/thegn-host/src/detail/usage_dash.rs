@@ -159,14 +159,32 @@ pub(crate) fn open_usage(
 ) -> (DetailOverlay, bool) {
     if !cfg.enabled {
         return (
-            usage_overlay(accounts, history, tokens, proxy_spend, cfg, show_hidden, cols, rows),
+            usage_overlay(
+                accounts,
+                history,
+                tokens,
+                proxy_spend,
+                cfg,
+                show_hidden,
+                cols,
+                rows,
+            ),
             false,
         );
     }
     let overlay = if accounts.is_empty() && proxy_spend.is_none() {
         usage_loading(cols, rows)
     } else {
-        usage_overlay(accounts, history, tokens, proxy_spend, cfg, show_hidden, cols, rows)
+        usage_overlay(
+            accounts,
+            history,
+            tokens,
+            proxy_spend,
+            cfg,
+            show_hidden,
+            cols,
+            rows,
+        )
     };
     (overlay, true)
 }

@@ -471,14 +471,11 @@ fn host_plan(
         } else {
             thegn_core::sandbox::parse_podman_ps(&out)
         };
-        for c in rows
-            .iter()
-            .filter(|c| {
-                c.ours
-                    && !manage::container_running(&c.status)
-                    && manage::container_health(&c.status) != manage::Health::Paused
-            })
-        {
+        for c in rows.iter().filter(|c| {
+            c.ours
+                && !manage::container_running(&c.status)
+                && manage::container_health(&c.status) != manage::Health::Paused
+        }) {
             rep.containers.push(c.name.clone());
         }
     }
@@ -607,13 +604,19 @@ mod tests {
         assert!(msg.contains("host images listing failed"), "{msg}");
         assert!(!msg.contains("database is locked"), "{msg}");
         let rendered = crate::user_error_message(&err);
-        assert!(rendered.contains("host images listing failed"), "{rendered}");
+        assert!(
+            rendered.contains("host images listing failed"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("database is locked"), "{rendered}");
 
         // Transport failure is an error too.
         let unreachable = |_cmd: &str| -> HostExecResult { Err("ssh: connect refused".into()) };
         let err = host_plan(&unreachable, Backend::Podman, PruneKinds::all()).unwrap_err();
-        assert!(format!("{err:#}").contains("host transport failed"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("host transport failed"),
+            "{err:#}"
+        );
         let rendered = crate::user_error_message(&err);
         assert!(rendered.contains("host transport failed"), "{rendered}");
     }

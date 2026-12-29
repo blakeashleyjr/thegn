@@ -4694,9 +4694,11 @@ timeout_secs = 5
                 .with_grants([Capability::new("surface", "unknown")])
                 .negotiate_spec(&spec)
                 .unwrap();
-            assert!(negotiated
-                .granted
-                .contains(&Capability::new("surface", "unknown")));
+            assert!(
+                negotiated
+                    .granted
+                    .contains(&Capability::new("surface", "unknown"))
+            );
             let surface = spec.manifest.contributions[0].surface.clone().unwrap();
             let mut runtime = PluginRuntime::new(negotiated);
 

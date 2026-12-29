@@ -480,5 +480,4 @@ mod tests {
         );
         drop(_channel_guard);
     }
-
 }

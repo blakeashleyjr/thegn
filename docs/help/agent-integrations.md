@@ -99,15 +99,15 @@ tables carry a `# x-thegn-managed` comment.
 
 ## Per agent
 
-| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`                     | Remote install |
-| ----------------------- | -------------------- | ----------------- | ------------------------------------ | -------------- |
-| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`                     | yes            |
-| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`               | yes            |
+| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`                                   | Remote install |
+| ----------------------- | -------------------- | ----------------- | -------------------------------------------------- | -------------- |
+| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`                                   | yes            |
+| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`                             | yes            |
 | pi                      | yes                  | `.pi/skills/`     | managed extension; `~/.pi/agent/mcp.json` (1.8.0+) | yes            |
-| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml`              | yes            |
-| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                                  | no             |
-| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                                  | no             |
-| Aider                   | yes                  | no                | no                                   | no             |
+| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml`                            | yes            |
+| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                                                | no             |
+| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                                                | no             |
+| Aider                   | yes                  | no                | no                                                 | no             |
 
 Every agent, named or not, gets the same activity tracking in the [[sidebar]]
 (working, waiting, finished), the automatic build route for a project with

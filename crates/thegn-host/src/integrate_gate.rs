@@ -1945,7 +1945,11 @@ fn capture_verdict_inner(
             GateVerdict::Error {
                 reason,
                 log,
-                phase: if setup { GatePhase::Setup } else { GatePhase::Gate },
+                phase: if setup {
+                    GatePhase::Setup
+                } else {
+                    GatePhase::Gate
+                },
                 class: GateErrorClass::Cancelled,
             },
             true,

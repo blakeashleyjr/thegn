@@ -130,9 +130,9 @@ fn tidy_json_keeps_native_backup_names_and_newest_subsecond_copy() {
     let same_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     for (path, nanos) in [(&old_path, 100), (&newer_path, 200)] {
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(
-            same_second + Duration::from_nanos(nanos),
-        ))
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(same_second + Duration::from_nanos(nanos)),
+        )
         .unwrap();
     }
 

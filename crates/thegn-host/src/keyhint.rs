@@ -603,10 +603,8 @@ mod tests {
 
     #[test]
     fn cheatsheet_uses_workspace_keybind_overrides() {
-        let cfg: thegn_core::config::Config = toml::from_str(
-            "[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Alt w\"\n",
-        )
-        .unwrap();
+        let cfg: thegn_core::config::Config =
+            toml::from_str("[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Alt w\"\n").unwrap();
         let layers = cfg.effective_keybinds(None, Some("myrepo"));
         let groups = cheatsheet_groups_with_layers(&cfg, &layers);
         let row = groups

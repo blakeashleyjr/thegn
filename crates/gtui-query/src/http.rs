@@ -47,9 +47,7 @@ pub(crate) async fn status_error(response: reqwest::Response, label: &str) -> Qu
             };
         if let Some((category, message)) = detail {
             return match (status.as_u16(), category.as_deref()) {
-                (400, Some("bad_data" | "parse")) | (400, None) => {
-                    QueryError::Syntax(message)
-                }
+                (400, Some("bad_data" | "parse")) | (400, None) => QueryError::Syntax(message),
                 _ => QueryError::Other(format!("{label} HTTP status {status}: {message}")),
             };
         }

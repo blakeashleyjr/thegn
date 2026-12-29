@@ -209,11 +209,10 @@ fn is_mise_conf_d_file(path: &str, env: &str) -> bool {
         return false;
     };
     match name.split_once('/') {
-        Some((fragment, file)) if !file.contains('/') && safe_conf_d_fragment(fragment) => {
-            file.strip_prefix("mise.")
-                .and_then(profile_suffix)
-                .is_some_and(|profile| profile == env)
-        }
+        Some((fragment, file)) if !file.contains('/') && safe_conf_d_fragment(fragment) => file
+            .strip_prefix("mise.")
+            .and_then(profile_suffix)
+            .is_some_and(|profile| profile == env),
         Some(_) => false,
         None => single_conf_d_profile(name).is_some_and(|profile| profile == env),
     }
@@ -322,15 +321,16 @@ fn is_config_name(path: &str) -> bool {
         return ["mise/conf.d/", ".mise/conf.d/", ".config/mise/conf.d/"]
             .iter()
             .filter_map(|root| path.strip_prefix(root))
-            .any(|name| {
-                match name.split_once('/') {
-                    Some((fragment, file)) if !file.contains('/') => {
-                        safe_conf_d_fragment(fragment)
-                            && file.strip_prefix("mise.").and_then(profile_suffix).is_some()
-                    }
-                    Some(_) => false,
-                    None => single_conf_d_profile(name).is_some(),
+            .any(|name| match name.split_once('/') {
+                Some((fragment, file)) if !file.contains('/') => {
+                    safe_conf_d_fragment(fragment)
+                        && file
+                            .strip_prefix("mise.")
+                            .and_then(profile_suffix)
+                            .is_some()
                 }
+                Some(_) => false,
+                None => single_conf_d_profile(name).is_some(),
             });
     }
     path.strip_prefix("mise.")
@@ -348,17 +348,22 @@ fn is_config_name(path: &str) -> bool {
             .strip_prefix(".mise.")
             .and_then(|name| name.strip_suffix(".local.toml"))
             .is_some_and(safe_env_name)
-        || ["mise/config.", ".mise/config.", ".config/mise.", ".config/mise/config."]
-            .iter()
-            .any(|prefix| {
-                path.strip_prefix(prefix)
-                    .and_then(|name| name.strip_suffix(".toml"))
+        || [
+            "mise/config.",
+            ".mise/config.",
+            ".config/mise.",
+            ".config/mise/config.",
+        ]
+        .iter()
+        .any(|prefix| {
+            path.strip_prefix(prefix)
+                .and_then(|name| name.strip_suffix(".toml"))
+                .is_some_and(safe_env_name)
+                || path
+                    .strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(".local.toml"))
                     .is_some_and(safe_env_name)
-                    || path
-                        .strip_prefix(prefix)
-                        .and_then(|name| name.strip_suffix(".local.toml"))
-                        .is_some_and(safe_env_name)
-            })
+        })
 }
 
 fn safe_leaf_toml(name: &str) -> bool {
@@ -932,7 +937,11 @@ mod tests {
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         assert_eq!(
-            detected.config_files().iter().cloned().collect::<BTreeSet<_>>(),
+            detected
+                .config_files()
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
             expected
         );
         let before = config_set_identity("repo/worktree", dir.path(), &detected).unwrap();

@@ -973,7 +973,12 @@ mod tests {
             Wire::OpenAi,
         );
         let response = OpenAiCompatUpstream
-            .dispatch(&thegn_svc::reqwest_client(), &backend, b"{}", quick_deadlines())
+            .dispatch(
+                &thegn_svc::reqwest_client(),
+                &backend,
+                b"{}",
+                quick_deadlines(),
+            )
             .await
             .expect("an oversized error body is truncated for classification");
         assert_eq!(response.status, 500);

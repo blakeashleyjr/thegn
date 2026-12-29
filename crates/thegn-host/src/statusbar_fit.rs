@@ -134,7 +134,9 @@ pub fn fit(mut items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemI
     // At the smallest useful widths keep both persistent affordances visible:
     // shorten LOCKED to its lock glyph while retaining its padded chip.
     if cluster_width(&items) > avail
-        && items.iter().any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist))
+        && items
+            .iter()
+            .any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist))
         && let Some((_, segs)) = items
             .iter_mut()
             .find(|(id, _)| *id == BarItemId::Badge(BarBadge::Lock))
@@ -419,27 +421,24 @@ mod tests {
 
     #[test]
     fn status_ellipsis_drops_padding_and_never_splits_a_wide_glyph() {
-        crate::caps::test_override::with_unicode(
-            thegn_core::termcaps::UnicodeLevel::Full,
-            || {
-                let text = "123456789012345678界 你好后续文本";
-                let status_at_23 = fit(vec![widget("status", text)], 23);
-                let rendered: String = status_at_23[0]
-                    .1
-                    .iter()
-                    .map(|seg| seg.text.as_str())
-                    .collect();
-                assert_eq!(rendered, "123456789012345678界…");
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Full, || {
+            let text = "123456789012345678界 你好后续文本";
+            let status_at_23 = fit(vec![widget("status", text)], 23);
+            let rendered: String = status_at_23[0]
+                .1
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect();
+            assert_eq!(rendered, "123456789012345678界…");
 
-                let status_at_21 = fit(vec![widget("status", text)], 21);
-                let rendered: String = status_at_21[0]
-                    .1
-                    .iter()
-                    .map(|seg| seg.text.as_str())
-                    .collect();
-                assert_eq!(rendered, "123456789012345678…");
-            },
-        );
+            let status_at_21 = fit(vec![widget("status", text)], 21);
+            let rendered: String = status_at_21[0]
+                .1
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect();
+            assert_eq!(rendered, "123456789012345678…");
+        });
     }
 
     #[test]
@@ -452,7 +451,10 @@ mod tests {
         let fitted = fit(items, 9);
         assert_eq!(
             ids(&fitted),
-            [BarItemId::Badge(BarBadge::Lock), BarItemId::Badge(BarBadge::Persist)]
+            [
+                BarItemId::Badge(BarBadge::Lock),
+                BarItemId::Badge(BarBadge::Persist)
+            ]
         );
         assert_eq!(fitted[0].1[0].text, " ⌁ ");
         assert_eq!(cluster_width(&fitted), 9);

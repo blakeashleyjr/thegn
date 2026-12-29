@@ -1038,7 +1038,9 @@ mod tests {
             .insert("claude-managed".into(), FleetBudget::default());
         let warnings = pl.fleet_budget_warnings();
         assert!(
-            warnings.iter().any(|warning| warning.contains("claude-managed")),
+            warnings
+                .iter()
+                .any(|warning| warning.contains("claude-managed")),
             "{warnings:?}"
         );
     }

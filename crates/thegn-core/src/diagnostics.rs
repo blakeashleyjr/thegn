@@ -406,7 +406,10 @@ fn report_suffix_for_base(name: &str, base: &str) -> Option<usize> {
         return Some(0);
     }
     let stem = base.strip_suffix(".txt")?;
-    let suffix = name.strip_prefix(stem)?.strip_prefix('-')?.strip_suffix(".txt")?;
+    let suffix = name
+        .strip_prefix(stem)?
+        .strip_prefix('-')?
+        .strip_suffix(".txt")?;
     suffix.parse().ok()
 }
 
@@ -844,7 +847,10 @@ mod tests {
         );
 
         let second = write_crash_report_at(&dir, &sample_report(), 1, now).expect("second report");
-        assert!(second.exists(), "second returned report must survive pruning");
+        assert!(
+            second.exists(),
+            "second returned report must survive pruning"
+        );
         assert_eq!(
             second.file_name().unwrap().to_str().unwrap(),
             "20260102T030405000-hx7f3a-1.txt"

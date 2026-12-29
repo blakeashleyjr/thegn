@@ -2695,7 +2695,10 @@ fn notification_drill_uses_resized_screen_clamp() {
             rows: 24,
         })
         .unwrap();
-    assert_eq!(viewport.rows, ov.rows, "viewport matches the current drill size");
+    assert_eq!(
+        viewport.rows, ov.rows,
+        "viewport matches the current drill size"
+    );
     assert!(ov.sel >= ov.scroll && ov.sel < ov.scroll + viewport.rows);
 }
 
@@ -2877,15 +2880,18 @@ fn promoted_worktree_notification_stays_live_in_overlay_and_chip() {
     // Older and omit it from the chip despite the hydrated Alert override.
     let now = thegn_core::util::now();
     let mut model = FrameModel::default();
-    model.panel.notifications.push(thegn_core::notification::Notification {
-        id: 7,
-        kind: thegn_core::notification::NotificationKind::WorktreeCreated,
-        source_ref: "worktree".into(),
-        message: "promoted ready worktree".into(),
-        created_at_ms: now - 90_000,
-        read: false,
-        worktree_path: String::new(),
-    });
+    model
+        .panel
+        .notifications
+        .push(thegn_core::notification::Notification {
+            id: 7,
+            kind: thegn_core::notification::NotificationKind::WorktreeCreated,
+            source_ref: "worktree".into(),
+            message: "promoted ready worktree".into(),
+            created_at_ms: now - 90_000,
+            read: false,
+            worktree_path: String::new(),
+        });
     model.panel.notification_priority.insert(
         "worktree_created",
         thegn_core::notification::Priority::Alert,
@@ -2893,8 +2899,15 @@ fn promoted_worktree_notification_stays_live_in_overlay_and_chip() {
 
     assert_eq!(crate::handlers::attention::rollup(&model).count(), 1);
     let texts = list_texts(&open_notifications(&model));
-    assert!(texts.iter().any(|text| text.contains("promoted ready worktree")));
-    assert!(!texts.iter().any(|text| text.starts_with("Older")), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("promoted ready worktree"))
+    );
+    assert!(
+        !texts.iter().any(|text| text.starts_with("Older")),
+        "{texts:?}"
+    );
 }
 
 #[test]
@@ -2978,8 +2991,9 @@ fn actionable_list_cursor_stays_visible_when_the_box_is_clamped() {
 fn wheel_scroll_keeps_actionable_list_cursor_with_the_painted_window() {
     let rows: Vec<DetailRow> = (0..30)
         .map(|i| {
-            DetailRow::new(Tok::Slot(S::Text), "·", format!("run-{i:02}"))
-                .on_enter(DetailAction::OpenUrl(format!("https://example.invalid/{i}")))
+            DetailRow::new(Tok::Slot(S::Text), "·", format!("run-{i:02}")).on_enter(
+                DetailAction::OpenUrl(format!("https://example.invalid/{i}")),
+            )
         })
         .collect();
     let mut ov = list("CI runs", rows, "", 60, 14);
@@ -3011,7 +3025,10 @@ fn wheel_scroll_unpins_log_cursor_from_the_tail() {
     ov.render(&mut surface, screen);
     let text = painted_text(&mut surface);
     assert!(text.contains("err-12"), "wheel-up row not drawn:\n{text}");
-    assert!(!text.contains("err-29"), "tail pin overrode wheel-up:\n{text}");
+    assert!(
+        !text.contains("err-29"),
+        "tail pin overrode wheel-up:\n{text}"
+    );
 }
 
 #[test]

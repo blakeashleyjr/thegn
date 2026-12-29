@@ -98,7 +98,12 @@ pub(crate) trait SessionHandle {
     ) -> bool;
 
     /// Swap or anchor panes in the active tab.
-    fn rearrange_panes(&mut self, dragged: u32, target: u32, anchor: Option<crate::center::Side>) -> bool;
+    fn rearrange_panes(
+        &mut self,
+        dragged: u32,
+        target: u32,
+        anchor: Option<crate::center::Side>,
+    ) -> bool;
 
     /// Read the active tab without allocating a semantic snapshot.
     fn active_tab_view(&self) -> Option<&crate::session::Tab>;
@@ -193,7 +198,11 @@ impl SessionHandle for LocalSession {
         dir: Dir,
         new: u32,
     ) -> bool {
-        let Some(group_index) = self.session.worktrees.iter().position(|item| item.name == group)
+        let Some(group_index) = self
+            .session
+            .worktrees
+            .iter()
+            .position(|item| item.name == group)
         else {
             return false;
         };
@@ -209,10 +218,12 @@ impl SessionHandle for LocalSession {
         target: u32,
         anchor: Option<crate::center::Side>,
     ) -> bool {
-        self.session.active_tab_mut().is_some_and(|tab| match anchor {
-            Some(side) => tab.center.anchor(dragged, target, side),
-            None => tab.center.swap(dragged, target),
-        })
+        self.session
+            .active_tab_mut()
+            .is_some_and(|tab| match anchor {
+                Some(side) => tab.center.anchor(dragged, target, side),
+                None => tab.center.swap(dragged, target),
+            })
     }
 
     fn active_tab_view(&self) -> Option<&crate::session::Tab> {

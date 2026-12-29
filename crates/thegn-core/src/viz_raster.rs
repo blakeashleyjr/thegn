@@ -436,8 +436,8 @@ pub fn band(lo: &[f32], hi: &[f32], table: &RasterTable, buf: &mut CellBuf) {
     } else {
         buf.reset(buf.w, buf.h);
         for c in 0..buf.w {
-            let sampled = aligned_sample(lo, c, buf.w).is_some()
-                || aligned_sample(hi, c, buf.w).is_some();
+            let sampled =
+                aligned_sample(lo, c, buf.w).is_some() || aligned_sample(hi, c, buf.w).is_some();
             if !sampled {
                 continue;
             }

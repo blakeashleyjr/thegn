@@ -37,12 +37,7 @@ fn scope_hint(all: bool) -> &'static str {
 
 /// Add a short path hint when a display label belongs to multiple worktrees,
 /// keeping the distinguishing suffix visible in the Full view's clipped list.
-fn group_label(
-    agg: &Aggregation,
-    label: &str,
-    worktree: &str,
-    width: Option<usize>,
-) -> String {
+fn group_label(agg: &Aggregation, label: &str, worktree: &str, width: Option<usize>) -> String {
     if !agg
         .excerpts()
         .iter()

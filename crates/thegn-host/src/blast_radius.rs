@@ -20,11 +20,11 @@ use std::path::Path;
 use thegn_core::db::Db;
 use thegn_core::remote::GitLoc;
 use thegn_core::semantic::{self, Entity, EntitySummary, Lang};
+#[cfg(test)]
+use thegn_core::semantic_graph::entity_id;
 use thegn_core::semantic_graph::{
     BlastRadius, CallerRef, ChangedEntity, compute_blast_radius, entity_id_at, is_test_entity,
 };
-#[cfg(test)]
-use thegn_core::semantic_graph::entity_id;
 use thegn_core::store::{SemEdgeRow, SemEntityRow, SemanticStore};
 use thegn_svc::lsp::{CancelToken, LspError, Position, path_to_uri_os};
 
@@ -237,9 +237,7 @@ fn build_graph_with_loc_and_file_persist_hook(
         // The prefix invalidates hashes written before outgoing edges were
         // reconciled. Those entries must pass through reconciliation once.
         let completed_hash = format!("semantic-graph-v4:{hash}");
-        if db.file_source_hash(&abs_s).ok().flatten().as_deref()
-            == Some(completed_hash.as_str())
-        {
+        if db.file_source_hash(&abs_s).ok().flatten().as_deref() == Some(completed_hash.as_str()) {
             continue;
         }
 
@@ -463,7 +461,12 @@ fn prune_edge_rows(
     let lines: Vec<&str> = src.lines().collect();
     let by_id: HashMap<String, &Entity> = entities
         .iter()
-        .map(|e| (entity_id_at(root, abs_file, &e.name, e.kind, e.start_line), e))
+        .map(|e| {
+            (
+                entity_id_at(root, abs_file, &e.name, e.kind, e.start_line),
+                e,
+            )
+        })
         .collect();
     let stale: Vec<(String, String)> = edges
         .into_iter()
@@ -1030,7 +1033,13 @@ mod tests {
             &entity_rows(&root_s, &b, &b_entities, &source_hash(b_src)),
         )
         .unwrap();
-        let g = entity_id_at(&root_s, &b, "g", thegn_core::semantic::EntityKind::Function, 1);
+        let g = entity_id_at(
+            &root_s,
+            &b,
+            "g",
+            thegn_core::semantic::EntityKind::Function,
+            1,
+        );
         let keeps = entity_id_at(
             &root_s,
             &a,

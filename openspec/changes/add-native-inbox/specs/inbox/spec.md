@@ -141,7 +141,7 @@ its address or display name.
 #### Scenario: Endless pagination
 
 - **WHEN** a Todoist server keeps returning a next cursor and `thegn inbox
-  test` runs against it
+test` runs against it
 - **THEN** timed backend I/O fails with a timeout no later than the account's
   `timeout_secs`, including all pagination
 

@@ -694,8 +694,14 @@ fn mine_global_worktree_path_is_ambiguous_when_accounts_share_an_issue_id() {
         account: Some("home".into()),
         ..work.clone()
     };
-    assert!(mine_issue_id_has_multiple_accounts(&[work.clone(), home], "linear:ENG-1"));
-    assert!(!mine_issue_id_has_multiple_accounts(&[work], "linear:ENG-1"));
+    assert!(mine_issue_id_has_multiple_accounts(
+        &[work.clone(), home],
+        "linear:ENG-1"
+    ));
+    assert!(!mine_issue_id_has_multiple_accounts(
+        &[work],
+        "linear:ENG-1"
+    ));
 }
 
 fn seed() -> IssueAgentContext {
@@ -791,7 +797,8 @@ fn repeated_start_for_the_same_account_issue_is_rejected_while_pending() {
         "linear:ENG-42",
         Some(&issue_ref)
     ));
-    let other_account = thegn_core::issue::IssueRef::new("linear", "home", "linear:ENG-42").unwrap();
+    let other_account =
+        thegn_core::issue::IssueRef::new("linear", "home", "linear:ENG-42").unwrap();
     assert!(!issue_start_is_pending(
         &by_generation,
         "linear:ENG-42",
@@ -859,7 +866,10 @@ fn branch_from_issue_resolves_a_linked_checkout_to_its_main_worktree() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
 
-    #[expect(clippy::disallowed_methods, reason = "test fixture creates an isolated git repo")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates an isolated git repo"
+    )]
     let run_git = |args: &[&str]| {
         assert!(
             thegn_core::util::git_cmd(&root)

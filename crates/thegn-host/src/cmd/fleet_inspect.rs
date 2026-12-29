@@ -284,12 +284,8 @@ fn sprites_health_report(
         .and_then(|scope| thegn_svc::sprites::ledger::scoped_record(scope, name).ok())
         .flatten()
         .map(|record| record.created_at);
-    let lifetime_left_secs = lifetime_left_secs(
-        api_created_at,
-        recorded_secs,
-        max_lifetime_secs,
-        now_ms,
-    );
+    let lifetime_left_secs =
+        lifetime_left_secs(api_created_at, recorded_secs, max_lifetime_secs, now_ms);
     probe(lifetime_left_secs)
 }
 

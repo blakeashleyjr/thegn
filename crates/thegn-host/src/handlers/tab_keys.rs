@@ -146,7 +146,6 @@ impl TabScopedState<'_> {
         }
         .on_tab_closed(group, closed);
     }
-
 }
 
 /// Group-name-keyed loop state for PTY exits in a parked workspace.

@@ -940,14 +940,11 @@ mod tests {
         let mut validation_then_ungated = chart();
         validation_then_ungated.stages[1].requires.clear();
         let artifact_only_chart = Pipeline {
-            stages: vec![
-                stage("code", Some("review")),
-                {
-                    let mut review = stage("review", None);
-                    review.requires = vec!["parent_artifact".into()];
-                    review
-                },
-            ],
+            stages: vec![stage("code", Some("review")), {
+                let mut review = stage("review", None);
+                review.requires = vec!["parent_artifact".into()];
+                review
+            }],
             ..Default::default()
         };
 
@@ -1189,8 +1186,7 @@ mod tests {
                 expected: SuperviseAction::Advance {
                     row: 677,
                     next_stage: "review".into(),
-                    authorized_by:
-                        vec![Requirement::ParentArtifact, Requirement::Approval].into(),
+                    authorized_by: vec![Requirement::ParentArtifact, Requirement::Approval].into(),
                 },
             },
             LegacyGolden {
@@ -1204,7 +1200,9 @@ mod tests {
                 now_ms: NOW,
                 expected: SuperviseAction::Escalate {
                     row: 677,
-                    why: EscalationReason::ValidationNotPermitted { stage: "code".into() },
+                    why: EscalationReason::ValidationNotPermitted {
+                        stage: "code".into(),
+                    },
                 },
             },
             LegacyGolden {
@@ -1245,7 +1243,9 @@ mod tests {
                 now_ms: NOW,
                 expected: SuperviseAction::Escalate {
                     row: 677,
-                    why: EscalationReason::ValidationNotPermitted { stage: "code".into() },
+                    why: EscalationReason::ValidationNotPermitted {
+                        stage: "code".into(),
+                    },
                 },
             },
             LegacyGolden {

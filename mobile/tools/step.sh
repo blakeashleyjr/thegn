@@ -49,7 +49,7 @@ doctor() {
   jdk_version=$(java -version 2>&1 | head -n 1) || jdk_version=""
   sdk_version="$(printf '%s\n' "${platforms[@]##*/}" "${build_tools[@]##*/}" | sed '/^$/d' | paste -sd ', ' -)"
   ndk_version=$(sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' "$ANDROID_NDK_ROOT/source.properties" | head -n 1)
-  if [ -z "$rustc_version" ] || [ -z "$cargo_ndk_version" ] || [ -z "$jdk_version" ] || \
+  if [ -z "$rustc_version" ] || [ -z "$cargo_ndk_version" ] || [ -z "$jdk_version" ] ||
     [ -z "$sdk_version" ] || [ -z "$ndk_version" ]; then
     echo "step.sh: doctor could not read every tool version" >&2
     exit 1
@@ -71,7 +71,9 @@ rust-check)
     echo "step.sh: rust-check manifest path must be a relative path without '.' or '..' segments" >&2
     exit 2
   fi
-  [ -f "$1" ] || { echo "step.sh: manifest not found: $1" >&2; exit 1; }
+  [ -f "$1" ] || {
+    echo "step.sh: manifest not found: $1" >&2; exit 1
+  }
   exec cargo ndk -t arm64-v8a check --manifest-path "$1"
   ;;
 esac

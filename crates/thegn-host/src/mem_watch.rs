@@ -364,8 +364,7 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
         // This is the earliest possible time an `oom_kill` increment could
         // have happened since the previous successful counter read. Capture it
         // before any filesystem read can deschedule the sampler.
-        let Some((sample, sampled_at)) =
-            timestamped_sample(Instant::now, || read_sample(&dir))
+        let Some((sample, sampled_at)) = timestamped_sample(Instant::now, || read_sample(&dir))
         else {
             // The scope ended or moved: re-resolve on the next round.
             watch.dir = None;

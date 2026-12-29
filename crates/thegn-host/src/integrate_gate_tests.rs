@@ -15,7 +15,10 @@ fn post_leader_cancellation_keeps_the_gate_held_and_classified_as_cancelled() {
         true,
         false,
     );
-    assert!(keep, "unresolved descendants must keep the workspace quarantined");
+    assert!(
+        keep,
+        "unresolved descendants must keep the workspace quarantined"
+    );
     assert!(matches!(
         verdict,
         GateVerdict::Error {

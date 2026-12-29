@@ -74,7 +74,10 @@ impl std::fmt::Display for TreeManifestError {
             }
             Self::TooLarge => f.write_str("worktree snapshot exceeds its capture budget"),
             Self::InvalidCommit => f.write_str("claimed commit must be a full object id"),
-            Self::CommitMismatch { requested, resolved } => write!(
+            Self::CommitMismatch {
+                requested,
+                resolved,
+            } => write!(
                 f,
                 "claimed commit {requested} resolved to a different object {resolved}"
             ),
@@ -647,10 +650,12 @@ mod tests {
         let manifest = super::collect_commit(dir.path(), &commit).unwrap();
         assert_eq!(manifest.entries.len(), 2);
         assert!(manifest.entries.iter().any(|entry| entry.path == ".envrc"));
-        assert!(manifest
-            .entries
-            .iter()
-            .any(|entry| entry.path == ".claude/settings.json"));
+        assert!(
+            manifest
+                .entries
+                .iter()
+                .any(|entry| entry.path == ".claude/settings.json")
+        );
 
         fs::create_dir(dir.path().join(".ssh")).unwrap();
         fs::write(dir.path().join(".ssh/id_ed25519"), "private key\n").unwrap();

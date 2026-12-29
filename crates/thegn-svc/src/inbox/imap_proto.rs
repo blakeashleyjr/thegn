@@ -765,8 +765,7 @@ fn q_decode(text: &str) -> Option<Vec<u8>> {
 /// several mailboxes (`a <a@x>, b <b@y>`) only the first is shown.
 pub fn sender_display(raw_from: &str) -> String {
     let v = first_mailbox(raw_from.trim()).trim();
-    if let Some((lt, gt)) = mailbox_angle_range(v)
-    {
+    if let Some((lt, gt)) = mailbox_angle_range(v) {
         let addr = v[lt + 1..gt].trim();
         let name = unquote(decode_words(strip_comments(&v[..lt]).trim()).trim());
         return if name.is_empty() {
@@ -1002,11 +1001,13 @@ pub fn cmd_login(tag: &str, user: &str, pass: &str) -> Result<Vec<Zeroizing<Vec<
     let prefix_len = tag.len() + b" LOGIN ".len();
     let user_literal = !user.is_ascii();
     let pass_literal = !pass.is_ascii();
-    let first_capacity = prefix_len + user_wire_len + if user_literal {
-        0
-    } else {
-        1 + pass_wire_len + if pass_literal { 0 } else { 2 }
-    };
+    let first_capacity = prefix_len
+        + user_wire_len
+        + if user_literal {
+            0
+        } else {
+            1 + pass_wire_len + if pass_literal { 0 } else { 2 }
+        };
     let mut first = Zeroizing::new(Vec::with_capacity(first_capacity));
     first.extend_from_slice(tag.as_bytes());
     first.extend_from_slice(b" LOGIN ");

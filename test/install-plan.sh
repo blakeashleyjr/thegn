@@ -848,10 +848,10 @@ PY
     "$tmp/no-attestation/bin" >"$tmp/no-attestation.out" 2>&1 || absent_attestation_status=$?
   [[ $absent_attestation_status == 2 && $(<"$tmp/no-attestation.out") == *"requires --release-metadata"* &&
     ! -e $tmp/no-attestation/bin && ! -e $tmp/no-attestation-home/.local/share ]] || {
-    echo "verified-binary install accepted a missing attestation metadata handoff" >&2
-    cat "$tmp/no-attestation.out" >&2
-    exit 1
-  }
+      echo "verified-binary install accepted a missing attestation metadata handoff" >&2
+      cat "$tmp/no-attestation.out" >&2
+      exit 1
+    }
   cp "$tmp/release-metadata.json" "$tmp/tampered-release-metadata.json"
   sed -i 's/[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
     "$tmp/tampered-release-metadata.json"
@@ -862,10 +862,10 @@ PY
     >"$tmp/tampered-metadata.out" 2>&1 || tampered_metadata_status=$?
   [[ $tampered_metadata_status == 1 && $(<"$tmp/tampered-metadata.out") == *"mismatched metadata" &&
     ! -e $tmp/tampered/bin && ! -e $tmp/tampered-home/.local/share ]] || {
-    echo "verified-binary install did not refuse mismatched metadata before file replacement" >&2
-    cat "$tmp/tampered-metadata.out" >&2
-    exit 1
-  }
+      echo "verified-binary install did not refuse mismatched metadata before file replacement" >&2
+      cat "$tmp/tampered-metadata.out" >&2
+      exit 1
+    }
   mkdir -p "$tmp/verified-bin"
   cat >"$tmp/verified-bin/cargo" <<'EOF'
 #!/usr/bin/env sh
@@ -890,9 +890,9 @@ EOF
   }
   [[ -f $tmp/verified-data/thegn/release-metadata.json &&
     $(<"$tmp/verified-data/thegn/release-metadata.json") == *'"binary_sha256"'* ]] || {
-    echo "verified-binary install did not persist release metadata for doctor" >&2
-    exit 1
-  }
+      echo "verified-binary install did not persist release metadata for doctor" >&2
+      exit 1
+    }
 
   # batteries: digest mismatch refuses and rolls back
   PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/mismatch-config" XDG_DATA_HOME="$tmp/mismatch-data" \
@@ -997,10 +997,10 @@ EOF
   cmp -s "$tmp/batteries-alacritty-config.before" "$tmp/config/thegn/alacritty.toml" && [[
     $(<"$tmp/bin/tg") == *"--config-file $tmp/config/thegn/alacritty.toml"* &&
     $(<"$tmp/data/thegn/batteries/marker") == *"alacritty_config=$tmp/config/thegn/alacritty.toml"* ]] || {
-    echo "batteries install replaced an existing user Alacritty config" >&2
-    cat "$tmp/batteries-kept.out" >&2
-    exit 1
-  }
+      echo "batteries install replaced an existing user Alacritty config" >&2
+      cat "$tmp/batteries-kept.out" >&2
+      exit 1
+    }
 
 # batteries: non-Linux refusal path is present
 fi

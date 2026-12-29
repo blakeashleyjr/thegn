@@ -303,9 +303,7 @@ fn parse_line(line: &str) -> Result<MediaState, MediaError> {
             .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8),
         can_go_next: true,
         can_go_previous: true,
-        art_url: (!art.is_empty()
-            && !f[10].truncated
-            && !art_raw.chars().any(char::is_control))
+        art_url: (!art.is_empty() && !f[10].truncated && !art_raw.chars().any(char::is_control))
             .then(|| art.to_string()),
         kind: MediaKind::from_hints(&player, None, (!url.is_empty()).then_some(url)),
         // Only tracks with a reported length offer seeking; streams and tracks

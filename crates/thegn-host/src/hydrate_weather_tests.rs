@@ -152,10 +152,11 @@ fn an_old_cache_key_still_serves_the_snapshot_offline() {
     db.set_ui_state(CACHE_SCOPE, old_key, &json)
         .expect("legacy cache row saves");
 
-    assert!(db
-        .get_ui_state(CACHE_SCOPE, &key)
-        .expect("canonical row reads")
-        .is_none());
+    assert!(
+        db.get_ui_state(CACHE_SCOPE, &key)
+            .expect("canonical row reads")
+            .is_none()
+    );
     let cached = read_cache_for_config(&db, &cfg, &key, units);
     assert_eq!(cached, Some(snap));
     assert!(!should_fetch(

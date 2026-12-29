@@ -187,12 +187,7 @@ mod tests {
         for (index, path) in paths.iter().enumerate() {
             cache.put(path, key, reads(index));
         }
-        let hash_selected = cache
-            .entries
-            .keys()
-            .next()
-            .cloned()
-            .unwrap();
+        let hash_selected = cache.entries.keys().next().cloned().unwrap();
         assert!(cache.get(&hash_selected, key).is_some());
         let oldest = cache.lru.front().cloned().unwrap();
         let newest = PathBuf::from("/tmp/tg-panel-git-cache/lru-new");

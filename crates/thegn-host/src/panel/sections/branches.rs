@@ -43,7 +43,11 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         )])));
     }
     let indices = super::filtered_indices(ui, GitView::Branches, data.branches.len(), |i| {
-        format!("{} {}", data.branches[i].kind.label(), data.branches[i].name)
+        format!(
+            "{} {}",
+            data.branches[i].kind.label(),
+            data.branches[i].name
+        )
     });
     for (display, &i) in indices.iter().enumerate() {
         let b = &data.branches[i];
@@ -136,7 +140,11 @@ mod tests {
                         "refs/remotes/origin/release",
                         "origin/release",
                     ),
-                    row(thegn_svc::git::BranchRefKind::Tag, "refs/tags/release", "release"),
+                    row(
+                        thegn_svc::git::BranchRefKind::Tag,
+                        "refs/tags/release",
+                        "release",
+                    ),
                 ],
                 branches_load: DocLoad::Ready,
                 ..Default::default()

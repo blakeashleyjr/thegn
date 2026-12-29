@@ -127,7 +127,10 @@ pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
 
 /// Evict the last-known panel values synchronously when a worktree closes.
 pub(crate) fn remove_worktree(path: &str) {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
     list_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -539,7 +542,9 @@ mod tests {
             cache.touch(&hash_selected);
             let oldest = cache.lru.front().cloned().unwrap();
             cache.evict_for(&format!("{prefix}/new"));
-            cache.entries.insert(format!("{prefix}/new"), CACHE_CAPACITY);
+            cache
+                .entries
+                .insert(format!("{prefix}/new"), CACHE_CAPACITY);
             cache.touch(&format!("{prefix}/new"));
 
             assert!(cache.entries.contains_key(&hash_selected));
@@ -584,11 +589,13 @@ mod tests {
 
         retain_registered_worktrees(&HashSet::from(["/panel-registry/kept".to_string()]));
 
-        assert!(cache()
-            .lock()
-            .unwrap()
-            .entries
-            .contains_key("/panel-registry/kept"));
+        assert!(
+            cache()
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key("/panel-registry/kept")
+        );
         assert!(
             !cache()
                 .lock()

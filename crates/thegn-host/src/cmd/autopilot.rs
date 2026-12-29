@@ -28,10 +28,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 /// The policy and journal key `status` reports for `root`. The journal is
 /// UTF-8 keyed, so reject unsupported native paths before either lookup.
 pub(crate) fn status_target(cfg: &Config, root: &Path) -> Result<(AutopilotConfig, String)> {
-    let key = crate::autopilot_driver::autopilot_repo_key(root)
-        .ok_or_else(|| {
-            anyhow::anyhow!("autopilot requires an unambiguous UTF-8 repository path")
-        })?;
+    let key = crate::autopilot_driver::autopilot_repo_key(root).ok_or_else(|| {
+        anyhow::anyhow!("autopilot requires an unambiguous UTF-8 repository path")
+    })?;
     Ok((cfg.repo_autopilot(root), key))
 }
 

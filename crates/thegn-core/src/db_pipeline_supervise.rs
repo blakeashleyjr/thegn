@@ -437,7 +437,11 @@ mod tests {
         assert_eq!(write.attempts, 2);
         assert!(write.replaced);
         let got = db.validations_for_dispatch(7).unwrap();
-        assert_eq!(got.len(), 1, "legacy and normalized rows were not reconciled");
+        assert_eq!(
+            got.len(),
+            1,
+            "legacy and normalized rows were not reconciled"
+        );
         assert_eq!(got[0].commit_sha, HEAD);
         assert_eq!(got[0].attempts, 2);
     }

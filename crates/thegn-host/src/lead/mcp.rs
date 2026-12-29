@@ -637,13 +637,28 @@ mod tests {
         let mut cfg = lead_cfg("claude");
         cfg.lead = None;
         assert!(
-            prepare_in(&cfg, notes.path(), "lead", state.path(), &no_store, &no_revoke).is_err()
+            prepare_in(
+                &cfg,
+                notes.path(),
+                "lead",
+                state.path(),
+                &no_store,
+                &no_revoke
+            )
+            .is_err()
         );
 
         let mut cfg = lead_cfg("claude");
         cfg.daemon.enabled = false;
-        let err =
-            prepare_in(&cfg, notes.path(), "lead", state.path(), &no_store, &no_revoke).unwrap_err();
+        let err = prepare_in(
+            &cfg,
+            notes.path(),
+            "lead",
+            state.path(),
+            &no_store,
+            &no_revoke,
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), DAEMON_DISABLED);
         assert!(
             err.to_string().contains("then `thegn daemon stop`"),
@@ -671,16 +686,15 @@ mod tests {
     fn prepare_refuses_a_notes_dir_overlapping_the_control_dir() {
         let state = tempfile::tempdir().unwrap();
         let notes = state.path().join("thegn");
-        let err =
-            prepare_in(
-                &lead_cfg("claude"),
-                &notes,
-                "lead",
-                state.path(),
-                &no_store,
-                &no_revoke,
-            )
-            .unwrap_err();
+        let err = prepare_in(
+            &lead_cfg("claude"),
+            &notes,
+            "lead",
+            state.path(),
+            &no_store,
+            &no_revoke,
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("overlaps the Lead control dir"),
             "{err}"
@@ -787,8 +801,8 @@ mod tests {
             })
         };
 
-        let error = prepare_in(&cfg, notes.path(), "lead", state.path(), &mint, &revoke)
-            .unwrap_err();
+        let error =
+            prepare_in(&cfg, notes.path(), "lead", state.path(), &mint, &revoke).unwrap_err();
 
         assert!(error.to_string().contains("write "), "{error}");
         let pairings = db.pairings().unwrap();
@@ -822,8 +836,8 @@ mod tests {
             .join(mcp_file_name("lead"));
         std::fs::create_dir(&path).unwrap();
 
-        let error = prepare_in(&cfg, notes.path(), "lead", state.path(), &mint, &revoke)
-            .unwrap_err();
+        let error =
+            prepare_in(&cfg, notes.path(), "lead", state.path(), &mint, &revoke).unwrap_err();
         assert!(error.to_string().contains("write "), "{error}");
         let rows = db.pairings().unwrap();
         assert_eq!(rows.len(), 2);

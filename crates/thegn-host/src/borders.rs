@@ -363,7 +363,10 @@ mod tests {
         );
         let top = row_text(&mut s, 0);
         assert!(top.contains("provider evil branch · שלום"), "{top:?}");
-        assert!(!top.contains('\u{202e}') && !top.contains('\u{2066}'), "{top:?}");
+        assert!(
+            !top.contains('\u{202e}') && !top.contains('\u{2066}'),
+            "{top:?}"
+        );
     }
 
     #[test]
