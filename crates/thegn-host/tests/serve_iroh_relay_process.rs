@@ -639,13 +639,19 @@ async fn bound_peer_remains_usable_over_iroh_http() {
 
 impl Fixture {
     fn serve_relay(&self, relay_url: &str) -> Command {
+        self.serve_with_health(
+            "--iroh-relay",
+            &format!("\n[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [{relay_url:?}]\n"),
+        )
+    }
+
+    /// `serve` with a health listener, in the Iroh mode `iroh_flag` selects.
+    fn serve_with_health(&self, iroh_flag: &str, extra_config: &str) -> Command {
         let config_dir = self.path.join("config/thegn");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
             config_dir.join("config.toml"),
-            format!(
-                "[serve]\nhealth_bind = \"127.0.0.1:0\"\n\n[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [{relay_url:?}]\n"
-            ),
+            format!("[serve]\nhealth_bind = \"127.0.0.1:0\"\n{extra_config}"),
         )
         .unwrap();
         let stderr = std::fs::File::create(self.stderr_path()).unwrap();
@@ -655,7 +661,7 @@ impl Fixture {
                 "serve",
                 "--bind",
                 "127.0.0.1:0",
-                "--iroh-relay",
+                iroh_flag,
                 "--no-pair-url",
             ])
             .stdout(Stdio::piped())
@@ -682,25 +688,12 @@ impl Fixture {
     }
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "integration test runs and reaps the real binary"
-)]
-#[tokio::test(flavor = "multi_thread")]
-async fn serve_stays_up_degraded_when_the_relay_is_unreachable_at_startup() {
-    // A bound port that never accepts: the relay handshake cannot complete, and
-    // no other process can take the port while the test runs.
-    let dead_relay = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let relay_url = format!("https://{}", dead_relay.local_addr().unwrap());
-    let fixture = Fixture::new();
-    let mut child = ServerChild {
-        child: fixture.serve_relay(&relay_url).spawn().unwrap(),
-        finished: false,
-    };
+/// Forward serve's stdout lines until it closes.
+fn read_lines(child: &mut ServerChild) -> (mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
     let stdout = child.child.stdout.take().expect("serve stdout is piped");
     let (line_tx, line_rx) = mpsc::channel();
     let reader = std::thread::Builder::new()
-        .name("thegn-t-relayout".into())
+        .name("thegn-t-lines".into())
         .spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -710,57 +703,124 @@ async fn serve_stays_up_degraded_when_the_relay_is_unreachable_at_startup() {
             }
         })
         .unwrap();
+    (line_rx, reader)
+}
 
+/// Read startup output into `lines` until a line contains `needle`; return it.
+fn read_until(
+    line_rx: &mpsc::Receiver<String>,
+    lines: &mut Vec<String>,
+    needle: &str,
+    fixture: &Fixture,
+) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut lines = Vec::<String>::new();
-    while Instant::now() < deadline
-        && !lines
-            .iter()
-            .any(|line| line.starts_with("thegn control backend listening on "))
-    {
-        match line_rx.recv_timeout(Duration::from_secs(1)) {
+    loop {
+        if let Some(line) = lines.iter().find(|line| line.contains(needle)) {
+            return line.clone();
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match line_rx.recv_timeout(remaining) {
             Ok(line) => lines.push(line),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(error) => panic!(
+                "no {needle:?} ({error}) in {lines:#?}\n{}",
+                fixture.stderr()
+            ),
         }
     }
-    let position = |needle: &str| {
-        lines
-            .iter()
-            .position(|line| line.contains(needle))
-            .unwrap_or_else(|| panic!("no {needle:?} in {lines:#?}\n{}", fixture.stderr()))
-    };
-    position("thegn control backend listening on ");
-    let warning = position("did not reach a home relay");
-    assert!(lines[warning].contains(&relay_url), "{}", lines[warning]);
-    let health_line = position("health probe listening on ");
-    assert!(
-        health_line < warning,
-        "the health listener starts before the relay wait: {lines:#?}"
-    );
-    let health: SocketAddr = lines[health_line]
-        .split_once("listening on ")
+}
+
+fn health_address(line: &str) -> SocketAddr {
+    line.split_once("listening on ")
         .and_then(|(_, rest)| rest.split_once(" ("))
         .map(|(addr, _)| addr.parse().unwrap())
-        .expect("health line contains a bound address");
+        .expect("health line contains a bound address")
+}
 
+async fn probe(http: &reqwest::Client, health: SocketAddr, path: &str) -> (u16, serde_json::Value) {
+    let response = http
+        .get(format!("http://{health}{path}"))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_stays_up_degraded_when_the_relay_is_unreachable_at_startup() {
+    const TIMEOUT_WARNING: &str = "did not reach a home relay";
+    // A bound port that never accepts: the relay handshake cannot complete, and
+    // no other process can take the port while the test runs.
+    let dead_relay = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let relay_addr = dead_relay.local_addr().unwrap();
+    let relay_url = format!("https://{relay_addr}");
+    let relay_reason = format!("configured Iroh relay is not connected ({relay_addr})");
+    let fixture = Fixture::new();
+    let mut child = ServerChild {
+        child: fixture.serve_relay(&relay_url).spawn().unwrap(),
+        finished: false,
+    };
+    let (line_rx, reader) = read_lines(&mut child);
+    let mut lines = Vec::<String>::new();
+
+    // Probe during the relay wait: both answers must arrive before serve gives
+    // up on the relay.
+    let health_line = read_until(
+        &line_rx,
+        &mut lines,
+        "health probe listening on ",
+        &fixture,
+    );
+    let health = health_address(&health_line);
     let http = http_client();
-    let live = http
-        .get(format!("http://{health}/health"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(live.status().as_u16(), 200);
-    let ready = http
-        .get(format!("http://{health}/ready"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ready.status().as_u16(), 503);
-    let ready: serde_json::Value = ready.json().await.unwrap();
+    let (live, _) = probe(&http, health, "/health").await;
+    let (status, ready) = probe(&http, health, "/ready").await;
+    lines.extend(line_rx.try_iter());
+    assert!(
+        !lines.iter().any(|line| line.contains(TIMEOUT_WARNING)),
+        "probes answer during the relay wait: {lines:#?}"
+    );
+    assert_eq!(live, 200);
+    assert_eq!(status, 503, "{ready}");
+    assert_eq!(
+        ready["checks"]["relay"]["reason"],
+        relay_reason.as_str(),
+        "{ready}"
+    );
+    assert_eq!(
+        ready["checks"]["daemon"]["reason"], "control listeners are still starting",
+        "{ready}"
+    );
+
+    let warning = read_until(&line_rx, &mut lines, TIMEOUT_WARNING, &fixture);
+    assert!(warning.contains(&relay_url), "{warning}");
+    read_until(
+        &line_rx,
+        &mut lines,
+        "thegn control backend listening on ",
+        &fixture,
+    );
+
+    let (live, _) = probe(&http, health, "/health").await;
+    assert_eq!(live, 200);
+    // The last startup steps run after that line, so wait for the daemon check.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (status, ready) = loop {
+        let (status, ready) = probe(&http, health, "/ready").await;
+        if ready["checks"]["daemon"]["ready"] == true || Instant::now() >= deadline {
+            break (status, ready);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status, 503, "{ready}");
     assert_eq!(ready["checks"]["relay"]["ready"], false, "{ready}");
     assert_eq!(
-        ready["checks"]["relay"]["reason"], "configured Iroh relay is not connected",
+        ready["checks"]["relay"]["reason"],
+        relay_reason.as_str(),
         "{ready}"
     );
     assert_eq!(ready["checks"]["db"]["ready"], true, "{ready}");
@@ -786,6 +846,71 @@ async fn serve_stays_up_degraded_when_the_relay_is_unreachable_at_startup() {
     reader.join().unwrap();
 }
 
+/// Direct mode disables the relay check, so only the daemon check can report
+/// that the control listeners are not up yet. Holding the secrets lock keeps
+/// serve waiting for its Iroh identity, and then makes startup fail.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ready_stays_503_in_direct_mode_when_the_iroh_identity_fails_to_load() {
+    use thegn_core::fsperm;
+
+    let fixture = Fixture::new();
+    let secrets = fixture.path.join("config/thegn/secrets");
+    fsperm::ensure_private_dir(&secrets).unwrap();
+    let lock = fsperm::create_owner_only_exclusive(&secrets.join("secrets.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let mut child = ServerChild {
+        child: fixture
+            .serve_with_health("--iroh-direct", "")
+            .spawn()
+            .unwrap(),
+        finished: false,
+    };
+    let (line_rx, reader) = read_lines(&mut child);
+    let mut lines = Vec::<String>::new();
+    let health_line = read_until(
+        &line_rx,
+        &mut lines,
+        "health probe listening on ",
+        &fixture,
+    );
+    let health = health_address(&health_line);
+    let http = http_client();
+    let (status, ready) = probe(&http, health, "/ready").await;
+    assert_eq!(status, 503, "{ready}");
+    assert_eq!(ready["checks"]["relay"]["ready"], true, "{ready}");
+    assert_eq!(
+        ready["checks"]["daemon"]["reason"], "control listeners are still starting",
+        "{ready}"
+    );
+
+    // No answer up to the failed exit may claim readiness.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.child.try_wait().unwrap() {
+            child.finished = true;
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve must give up on the locked secrets store\n{}",
+            fixture.stderr()
+        );
+        // A refused or reset connection only means serve is exiting.
+        if let Ok(response) = http.get(format!("http://{health}/ready")).send().await {
+            assert_eq!(response.status().as_u16(), 503);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(!status.success(), "{status}");
+    drop(lock);
+    reader.join().unwrap();
+}
+
 #[test]
 fn serve_with_an_invalid_relay_url_fails_startup() {
     let fixture = Fixture::new();
@@ -794,11 +919,11 @@ fn serve_with_an_invalid_relay_url_fails_startup() {
             .serve_relay("http://relay.example.com")
             // Prints the refusal's cause instead of only the generic message.
             .env("THEGN_LOG", "warn")
-            .stdout(Stdio::null())
             .spawn()
             .unwrap(),
         finished: false,
     };
+    let (line_rx, reader) = read_lines(&mut child);
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(status) = child.child.try_wait().unwrap() {
@@ -815,4 +940,14 @@ fn serve_with_an_invalid_relay_url_fails_startup() {
     assert!(!status.success(), "{status}");
     let stderr = fixture.stderr();
     assert!(stderr.contains("configuration refused"), "{stderr}");
+    assert!(
+        stderr.contains("serve.iroh.relay_urls[0] must use https"),
+        "{stderr}"
+    );
+    reader.join().unwrap();
+    let lines: Vec<String> = line_rx.try_iter().collect();
+    assert!(
+        !lines.iter().any(|line| line.contains("listening on ")),
+        "no listener starts: {lines:#?}"
+    );
 }

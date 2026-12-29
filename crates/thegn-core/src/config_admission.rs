@@ -799,6 +799,11 @@ fn safe_validation_diagnostic(message: &str) -> String {
         .split_once("; ")
         .filter(|(prefix, _)| prefix.starts_with("config would be rejected on load"))
         .map_or(message, |(_, detail)| detail);
+    // Relay URL refusals hold only the entry's index and a fixed reason, never
+    // the URL, so the reason (for example "must use https") is safe to keep.
+    if message.starts_with("serve.iroh.relay_urls[") {
+        return message.to_string();
+    }
     let key =
         config_validate::split_diagnostic_path(message).map_or("configuration", |(key, _)| key);
     let key = key

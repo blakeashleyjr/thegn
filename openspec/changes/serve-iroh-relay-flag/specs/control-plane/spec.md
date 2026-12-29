@@ -38,10 +38,12 @@ defined by the direct Iroh pairing requirement.
 - **WHEN** relay mode starts with a valid relay URL whose server is unreachable
 - **THEN** `thegn serve` stays running, its control socket answers, `/health`
   returns HTTP 200 and `/ready` returns HTTP 503 with the relay marked not ready
+  and a reason that names the host and port of each configured custom relay
 - **WHEN** the relay becomes reachable later
 - **THEN** `thegn serve` prints the peer ID and relay URL without a restart
 
 #### Scenario: Invalid relay URL
 
 - **WHEN** relay mode starts with an invalid entry in `serve.iroh.relay_urls`
-- **THEN** startup is refused before any listener starts
+- **THEN** startup is refused before any listener starts, and the logged cause
+  names the entry's index and why it is invalid, without repeating the URL

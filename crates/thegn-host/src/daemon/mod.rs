@@ -1571,6 +1571,31 @@ fn relay_policy_from_config(
     }
 }
 
+/// The `/ready` reason while no configured relay is connected. It names each
+/// custom relay by host and port only: the health listener is unauthenticated,
+/// and config validation already refuses URLs that carry credentials.
+#[cfg(feature = "iroh")]
+fn relay_not_connected_reason(policy: &thegn_svc::control::iroh::RelayPolicy) -> String {
+    use thegn_svc::control::iroh::RelayPolicy;
+
+    let relays = match policy {
+        RelayPolicy::Custom(urls) => urls
+            .iter()
+            .map(|url| {
+                format!(
+                    "{}:{}",
+                    url.host_str().unwrap_or("unknown"),
+                    url.port_or_known_default().unwrap_or(443)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        RelayPolicy::N0 => "n0 public relays".to_string(),
+        RelayPolicy::Disabled => "relays disabled".to_string(),
+    };
+    format!("configured Iroh relay is not connected ({relays})")
+}
+
 fn registry_control_origin(
     transport: &thegn_core::config_daemon::ServeTransportPolicy,
     actual_bind_port: u16,
@@ -2320,6 +2345,10 @@ async fn run(
         ));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
+        // The health listener starts before the control listeners, so `/ready`
+        // stays 503 until the end of startup sets this.
+        let control_serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE,
         // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
         // is plaintext: direct mode is loopback-only; declared TLS termination and
@@ -2393,15 +2422,16 @@ async fn run(
             let relay_endpoint = Arc::new(std::sync::OnceLock::<iroh::Endpoint>::new());
             #[cfg(feature = "iroh")]
             let relay_probe = {
-                let relay_configured = iroh_policy.as_ref().is_some_and(|policy| {
-                    *policy != thegn_svc::control::iroh::RelayPolicy::Disabled
-                });
+                let not_connected = iroh_policy
+                    .as_ref()
+                    .filter(|policy| **policy != thegn_svc::control::iroh::RelayPolicy::Disabled)
+                    .map(relay_not_connected_reason);
                 let relay_endpoint = relay_endpoint.clone();
                 health::probe(move || {
                     use iroh::Watcher as _;
-                    if !relay_configured {
+                    let Some(not_connected) = &not_connected else {
                         return health::Check::disabled();
-                    }
+                    };
                     let connected = relay_endpoint.get().is_some_and(|endpoint| {
                         let mut watcher = endpoint.home_relay_status();
                         watcher.get().iter().any(|status| status.is_connected())
@@ -2409,7 +2439,7 @@ async fn run(
                     if connected {
                         health::Check::ready()
                     } else {
-                        health::Check::failed("configured Iroh relay is not connected")
+                        health::Check::failed(not_connected.as_str())
                     }
                 })
             };
@@ -2420,9 +2450,13 @@ async fn run(
                 let daemon_probe = {
                     let svc = svc.clone();
                     let shutdown = shutdown.clone();
+                    let control_serving = control_serving.clone();
                     health::probe(move || {
                         if shutdown.is_cancelled() {
                             return health::Check::failed("serve is shutting down");
+                        }
+                        if !control_serving.load(std::sync::atomic::Ordering::Acquire) {
+                            return health::Check::failed("control listeners are still starting");
                         }
                         if !svc.accepting.load(std::sync::atomic::Ordering::Acquire) {
                             return health::Check::failed("daemon is not accepting sessions");
@@ -2601,6 +2635,8 @@ async fn run(
         )
         .with_graceful_shutdown(shutdown.clone().cancelled_owned());
         let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(serve));
+        // Every startup step that can fail is done, and every control socket is bound.
+        control_serving.store(true, std::sync::atomic::Ordering::Release);
         // The drain deadline starts at shutdown, not at startup: serving runs
         // until cancellation, then open control connections get
         // CONTROL_DRAIN_DEADLINE to finish.
@@ -3816,6 +3852,22 @@ mod tests {
         let error =
             super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");
         assert!(error.to_string().contains("relay_urls"), "{error}");
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn relay_not_connected_reason_names_every_custom_relay_host_and_port() {
+        use thegn_svc::control::iroh::RelayPolicy;
+
+        let policy = RelayPolicy::Custom(vec![
+            "https://relay-a.example.test".parse().unwrap(),
+            "https://relay-b.example.test:3340".parse().unwrap(),
+        ]);
+        let reason = super::relay_not_connected_reason(&policy);
+        assert!(
+            reason.ends_with("(relay-a.example.test:443, relay-b.example.test:3340)"),
+            "{reason}"
+        );
     }
 
     #[cfg(unix)]
