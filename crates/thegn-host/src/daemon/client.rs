@@ -18,7 +18,7 @@ use thegn_core::db::Db;
 use thegn_svc::control::client::{
     AttachControl, AttachStream, ByteBudget, ControlAddr, ControlClient, StreamEnd,
 };
-use thegn_svc::control::{OpenSpec, SessionInfo};
+use thegn_svc::control::{LaunchOpenReq, OpenSpec, SessionInfo};
 use thegn_svc::provider::{ExecControl, ExecFrame, ExecSession, ExecSpec};
 
 use crate::pane_source::ExecSource;
@@ -948,6 +948,8 @@ pub(crate) struct DaemonSource {
     pub pane_request_id: Option<u64>,
     pub secret_env_file_path: Option<String>,
     pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    /// See `LazyDaemonSource::server_launch`.
+    pub server_launch: Option<String>,
     /// Shared with the `LazyDaemonSource` that built this (see `HistoryOnce`).
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
@@ -1086,9 +1088,9 @@ impl Drop for HistoryClaim {
 }
 
 impl DaemonSource {
-    async fn open_and_attach(&self, spec: &ExecSpec) -> Result<ExecSession> {
-        let info: SessionInfo = self
-            .client
+    /// Open the launch this client resolved: its argv, cwd and env as given.
+    async fn open_resolved(&self, spec: &ExecSpec) -> Result<SessionInfo> {
+        self.client
             .open(&OpenSpec {
                 argv: spec.argv.clone(),
                 cwd: spec.cwd.clone(),
@@ -1110,7 +1112,67 @@ impl DaemonSource {
                     .filter(|id| !id.is_empty()),
                 ..Default::default()
             })
-            .await?;
+            .await
+    }
+
+    /// Ask the server to resolve and open catalog entry `id` in its own
+    /// worktree. Only the size crosses from `spec`: the server composes the
+    /// argv, environment, sandbox, credentials and CPU cap.
+    async fn open_server_launch(&self, id: &str, spec: &ExecSpec) -> Result<SessionInfo> {
+        let worktree = self
+            .worktree
+            .clone()
+            .ok_or_else(|| anyhow!("a pane on the remote server needs a worktree"))?;
+        let handle = crate::control_handle::ControlHandle::socket(
+            self.client.clone(),
+            std::sync::Arc::new(crate::control_handle::NoWake),
+        );
+        let sessions = handle
+            .launch_open(LaunchOpenReq {
+                id: id.to_string(),
+                worktree,
+                rows: spec.rows,
+                cols: spec.cols,
+                env: Vec::new(),
+            })
+            .await
+            .map_err(|error| anyhow!("the remote server could not open `{id}`: {error}"))?
+            .sessions;
+        if let [only] = sessions.as_slice() {
+            return Ok(only.clone());
+        }
+        for session in &sessions {
+            self.kill_orphan(&session.id).await;
+        }
+        Err(anyhow!(
+            "the remote server opened {} sessions for `{id}`; a pane shows exactly one",
+            sessions.len()
+        ))
+    }
+
+    /// Kill a session this pane opened but can never show, so nothing is left
+    /// running that no pane would reattach or reap.
+    async fn kill_orphan(&self, session: &str) {
+        match tokio::time::timeout(ORPHAN_CLEANUP_TIMEOUT, self.client.kill(session)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(kill_error)) => tracing::warn!(
+                target: "thegn::daemon",
+                %session,
+                "the orphaned session could not be killed: {kill_error:#}"
+            ),
+            Err(_) => tracing::warn!(
+                target: "thegn::daemon",
+                %session,
+                "orphan cleanup exceeded its deadline"
+            ),
+        }
+    }
+
+    async fn open_and_attach(&self, spec: &ExecSpec) -> Result<ExecSession> {
+        let info = match self.server_launch.as_deref() {
+            Some(id) => self.open_server_launch(id, spec).await?,
+            None => self.open_resolved(spec).await?,
+        };
         if let Some(owner) = self.secret_env_file.clone() {
             owner.disarm();
         }
@@ -1124,20 +1186,7 @@ impl DaemonSource {
             Err(error) => {
                 // The pane fails with no session id to resume, so nothing
                 // would ever reattach or reap the shell just opened.
-                match tokio::time::timeout(ORPHAN_CLEANUP_TIMEOUT, self.client.kill(&info.id)).await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(kill_error)) => tracing::warn!(
-                        target: "thegn::daemon",
-                        session = %info.id,
-                        "attach after open failed and the orphaned session could not be killed: {kill_error:#}"
-                    ),
-                    Err(_) => tracing::warn!(
-                        target: "thegn::daemon",
-                        session = %info.id,
-                        "attach after open failed and orphan cleanup exceeded its deadline"
-                    ),
-                }
+                self.kill_orphan(&info.id).await;
                 return Err(error);
             }
         };
@@ -1480,6 +1529,10 @@ pub(crate) struct LazyDaemonSource {
     pub admission_root: Option<std::path::PathBuf>,
     pub secret_env_file_path: Option<String>,
     pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    /// The launch-catalog id a selected remote server resolves. When set, a
+    /// fresh open is `launch.open` with this id and `worktree`, and the
+    /// `ExecSpec` contributes only its size.
+    pub server_launch: Option<String>,
     /// This pane's history-tail cell — see `HistoryOnce`. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
@@ -1527,6 +1580,7 @@ impl LazyDaemonSource {
             pane_request_id: self.pane_request_id,
             secret_env_file_path: self.secret_env_file_path.clone(),
             secret_env_file: self.secret_env_file.clone(),
+            server_launch: self.server_launch.clone(),
             // Cloned, not fresh: `source()` runs per open/attach, so a
             // per-`DaemonSource` cell would read as "first attach" every time
             // and replay the tail on every reconnect.
@@ -1552,6 +1606,7 @@ impl LazyDaemonSource {
             pane_request_id: self.pane_request_id,
             secret_env_file_path: self.secret_env_file_path.clone(),
             secret_env_file: self.secret_env_file.clone(),
+            server_launch: self.server_launch.clone(),
             attached_once: self.attached_once.clone(),
             gap_tracker: GapTracker::new(
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
@@ -1578,6 +1633,13 @@ impl ExecSource for LazyDaemonSource {
                 },
             );
             let source = self.source().await?;
+            // The argv, env and paths in `spec` were resolved on this machine;
+            // none of them may reach another one.
+            if self.control_addr.is_some() && self.server_launch.is_none() {
+                return Err(anyhow!(
+                    "a remote server opens only its own configured launches"
+                ));
+            }
             let result = source.open_and_attach(spec).await;
             phase.finish();
             result
@@ -1658,6 +1720,7 @@ mod tests {
             pane_request_id: None,
             secret_env_file_path: None,
             secret_env_file: None,
+            server_launch: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2927,6 +2990,7 @@ mod tests {
                 admission_root: None,
                 secret_env_file_path: None,
                 secret_env_file: None,
+                server_launch: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
@@ -2950,6 +3014,7 @@ mod tests {
             admission_root: None,
             secret_env_file_path: None,
             secret_env_file: None,
+            server_launch: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -3005,6 +3070,7 @@ mod tests {
             pane_request_id: None,
             secret_env_file_path: None,
             secret_env_file: None,
+            server_launch: None,
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
@@ -3067,6 +3133,7 @@ mod tests {
             pane_request_id: None,
             secret_env_file_path: None,
             secret_env_file: None,
+            server_launch: None,
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
@@ -3095,6 +3162,118 @@ mod tests {
             tokio::time::Instant::now() - started < ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1)
         );
         assert_eq!(*deleted.lock().unwrap(), vec!["opened".to_string()]);
+        server.abort();
+    }
+
+    /// THE-4605: a pane on a selected server posts only the catalog id, the
+    /// server's worktree and the size, whatever its `ExecSpec` holds; a launch
+    /// that opened several sessions is refused with none left running; and a
+    /// source without a catalog id posts nothing at all.
+    #[tokio::test]
+    async fn a_remote_pane_opens_a_server_launch_and_sends_nothing_resolved_here() {
+        use axum::{
+            Router,
+            routing::{delete, get, post},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let raw_opens = std::sync::Arc::new(AtomicUsize::new(0));
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (seen_body, seen_raw, seen_kill) = (bodies.clone(), raw_opens.clone(), killed.clone());
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/v1/launch/open",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let seen = seen_body.clone();
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        let session = |id: &str| SessionInfo {
+                            id: id.into(),
+                            ..Default::default()
+                        };
+                        axum::Json(thegn_svc::control::LaunchOpenReply {
+                            sessions: vec![session("one"), session("two")],
+                            split: true,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions",
+                post(move || {
+                    let seen = seen_raw.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(SessionInfo::default())
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let seen = seen_kill.clone();
+                        async move {
+                            seen.lock().unwrap().push(id);
+                            axum::Json(serde_json::json!({"ok": true}))
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = |server_launch: Option<&str>| LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: Some(ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture".into(),
+            }),
+            worktree: Some("/srv/app/wt".into()),
+            pane_request_id: Some(7),
+            admission_root: None,
+            secret_env_file_path: Some("/client/state/pane.env".into()),
+            secret_env_file: None,
+            server_launch: server_launch.map(str::to_string),
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: Default::default(),
+            client_id: pane_client_id(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["/client/bin/zsh".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: vec![("CLIENT_ONLY".into(), "value".into())],
+            cwd: Some("/client/home".into()),
+        };
+
+        let Err(error) = source(None).open(&spec).await else {
+            panic!("a launch resolved here must not open on the server");
+        };
+        assert!(error.to_string().contains("configured launches"), "{error}");
+        assert!(bodies.lock().unwrap().is_empty());
+
+        let Err(error) = source(Some("agent:worker")).open(&spec).await else {
+            panic!("two sessions do not fit one pane");
+        };
+        assert!(error.to_string().contains("2 sessions"), "{error}");
+        assert_eq!(
+            *bodies.lock().unwrap(),
+            vec![serde_json::json!({
+                "id": "agent:worker",
+                "worktree": "/srv/app/wt",
+                "rows": 24,
+                "cols": 80,
+            })]
+        );
+        assert_eq!(*killed.lock().unwrap(), ["one", "two"]);
+        assert_eq!(raw_opens.load(Ordering::SeqCst), 0);
         server.abort();
     }
 
@@ -3148,6 +3327,7 @@ mod tests {
             admission_root: None,
             secret_env_file_path: None,
             secret_env_file: None,
+            server_launch: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -3201,6 +3381,7 @@ mod tests {
             pane_request_id: None,
             secret_env_file_path: None,
             secret_env_file: None,
+            server_launch: None,
             admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),

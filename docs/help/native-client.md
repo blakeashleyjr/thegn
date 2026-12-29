@@ -85,8 +85,14 @@ protected file. `peer:` needs a build with the Iroh transport. If the remote
 service is too old to offer the views the UI needs (`views.v1`,
 `sidebar.v1`), the status bar names the missing feature and the thegn version
 the server needs. Mint a token with the scopes needed by the UI, for
-example `thegn pair new --scope read,write`, and revoke it with
+example `thegn pair new --scope read,write,exec`, and revoke it with
 `thegn pair revoke ID` when it is no longer needed.
+
+The server resolves every new pane from its own config: the shell, the agent or tool command, the sandbox, the credentials and the CPU cap.
+This machine sends only the launch-menu entry, the server's worktree and the pane size, so an agent must be configured on the server to open there.
+Opening a pane needs the `exec` scope; a `read,write` token can still attach to sessions that are already running.
+If the server cannot resolve a launch without a warning, the pane shows the reason and nothing opens on this machine instead.
+Terminal tabs, the agent pane of the new-worktree wizard, presets with several panes, and panes that run a command built on this machine (such as a key binding, a log pager or the disk inspector) are not available on a remote server yet; thegn shows the reason instead.
 
 ## Pair a browser
 

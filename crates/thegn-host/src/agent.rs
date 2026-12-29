@@ -243,7 +243,36 @@ pub struct LaunchSpec {
     pub provider_sandbox: bool,
 }
 
+/// `LaunchSpec::backend` of a launch the selected remote server resolves.
+const SERVER_LAUNCH_BACKEND: &str = "server";
+
 impl LaunchSpec {
+    /// A launch the selected remote server resolves (`launch.open`): the only
+    /// facts are the catalog id and the server's worktree path. Nothing from
+    /// this machine's config, environment or credentials is in it, and
+    /// `Panes::spawn_spec` is the only way to open it.
+    pub(crate) fn for_server(id: &str, worktree: &str) -> Self {
+        Self {
+            argv: vec![id.to_string()],
+            cwd: Some(PathBuf::from(worktree)),
+            env: Vec::new(),
+            secret_env_file: None,
+            backend: SERVER_LAUNCH_BACKEND.to_string(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: true,
+            provider_sandbox: false,
+        }
+    }
+
+    /// The catalog id of a `for_server` launch; `None` for one resolved here.
+    pub(crate) fn server_launch_id(&self) -> Option<&str> {
+        if self.backend != SERVER_LAUNCH_BACKEND {
+            return None;
+        }
+        self.argv.first().map(String::as_str)
+    }
+
     pub fn warning_summary(&self) -> Option<String> {
         (!self.warnings.is_empty()).then(|| self.warnings.join("; "))
     }
