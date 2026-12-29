@@ -33,7 +33,8 @@
 //! The daemon as a whole now has exactly one narrow exception, in
 //! `pipeline_reaper`: it may close a row on `CloseDone`, which fires
 //! only when the artifact is committed, git-tracked, AND a report is filed —
-//! the same gate `dispatch set-status done` enforces. That is arithmetic on
+//! the same gate `dispatch set-status done` enforces — or when a plain tracked
+//! run, which promises no artifact, exited 0. That is arithmetic on
 //! recorded facts rather than inference, which is precisely what separates it
 //! from this module. Everything else there is still parked, never failed.
 //!

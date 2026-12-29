@@ -22,7 +22,9 @@
 //!   recorded facts, not a judgement about whether the work was any good, so
 //!   there is nothing here for a human to decide differently. Refusing to
 //!   apply it would not protect anything; it would only mean the row keeps
-//!   lying about being live.
+//!   lying about being live. A plain run (`agent run --track`, no stage and no
+//!   artifact) gets the same verdict from exit code 0 alone, because it promised
+//!   no handoff: that is how `--wait` closes the same row.
 //! - **`MarkFailed` → `waiting_human` + a note.** Parked, never failed. The
 //!   CLI writes `failed` here because a supervisor is present and owns the
 //!   verdict; the daemon has no such standing, and "the worker vanished leaving
@@ -357,18 +359,19 @@ fn reap_running(
                     continue;
                 };
                 if matches!(
-                    db.compare_and_set_dispatch_status_run_fenced(
+                    crate::cmd::dispatch::apply_close_done(
+                        &db,
                         run,
                         r.observed_status,
                         fence,
-                        None,
+                        "reaped (daemon)",
                     ),
                     Ok(true)
                 ) {
                     tracing::info!(
                         target: "thegn::pipeline",
                         row = r.id,
-                        "reaped: artifact committed and report filed — closing done"
+                        "reaped: closing done (gated handoff, or a plain run that exited 0)"
                     );
                     // b155: the stage executor re-plans the lane.
                     super::stage_executor::kick_row(r.id);
@@ -810,6 +813,43 @@ mod tests {
                 .status,
             AgentDispatchStatus::Done
         );
+    }
+
+    /// THE-4638: nothing but the reaper closes a tracked run started without
+    /// `--wait`, and it used to park every one for a missing artifact.
+    #[test]
+    fn tracked_runs_without_wait_are_closed_by_their_exit_code() {
+        for (exit_code, want, note) in [
+            (Some(0), AgentDispatchStatus::Done, "exited 0"),
+            (Some(1), AgentDispatchStatus::WaitingHuman, "non-zero"),
+            (None, AgentDispatchStatus::WaitingHuman, "restarted"),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+            let wt = dir.path().join("wt");
+            observed_worktree(&wt);
+            // The roster writes `agent run --track` makes around its open.
+            let id = crate::cmd::session_track::reserve_track(
+                &db,
+                "linear:THE-4638",
+                wt.to_str().unwrap(),
+                "worker",
+                false,
+            )
+            .unwrap()
+            .id;
+            crate::cmd::session_track::publish_reserved(&db, id, "tracked-session").unwrap();
+            let run = db.dispatch_run_ref(id).unwrap().unwrap();
+            db.stamp_dispatch_exit(&run, exit_code).unwrap();
+            let shared = Arc::new(Mutex::new(db));
+
+            reap_pass_with_in_flight(&shared, &[], &HashSet::<i64>::new, &|| Some(Vec::new()));
+            assert_eq!(status_of(&shared, id), want, "{exit_code:?}");
+            let notes = shared.lock().unwrap().dispatch_notes(id, None, 0).unwrap();
+            let last = &notes.last().unwrap().text;
+            assert!(last.starts_with("reaped (daemon): "), "{last}");
+            assert!(last.contains(note), "{exit_code:?}: {last}");
+        }
     }
 
     #[test]

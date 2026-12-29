@@ -3004,16 +3004,20 @@ fn reap_worker_liveness(
 
 /// Whether `pipeline_reap::classify` reads the artifact, report or worktree
 /// facts for this row. It does so only for a spawning or running row whose
-/// worker has positively exited; a live or unknown worker, and every other
-/// status, is decided from the row and its liveness alone, so gathering the
-/// facts for those rows would spend about ten `git` subprocesses on a result
-/// nobody reads.
+/// worker has positively exited; a live or unknown worker, every other status,
+/// and a running plain run (decided by its exit code) need only the row and
+/// its liveness, so gathering the facts for those rows would spend about ten
+/// `git` subprocesses on a result nobody reads.
 fn reap_reads_artifact_facts(row: &AgentDispatch, worker: pipeline_reap::WorkerLiveness) -> bool {
     worker == pipeline_reap::WorkerLiveness::Exited
-        && matches!(
-            row.status,
-            AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
-        )
+        && match row.status {
+            AgentDispatchStatus::Spawning => true,
+            AgentDispatchStatus::Running => !pipeline_reap::is_plain_run(
+                row.stage.as_deref(),
+                row.artifact_path.as_deref(),
+            ),
+            _ => false,
+        }
 }
 
 /// Plan from a caller-owned row snapshot. The periodic daemon uses this form
@@ -3107,15 +3111,45 @@ pub(crate) fn reap_plan_rows(
         if reap.verdict != pipeline_reap::ReapVerdict::CloseDone {
             continue;
         }
-        let binding = bindings
-            .get(&row.id)
-            .copied()
-            .unwrap_or(pipeline_run::ReportCommitBinding::Unknown);
+        let binding = if pipeline_reap::is_plain_run(
+            row.stage.as_deref(),
+            row.artifact_path.as_deref(),
+        ) {
+            // No artifact commit for a report to bind to; the kind check stays.
+            pipeline_run::ReportCommitBinding::Unbound
+        } else {
+            bindings
+                .get(&row.id)
+                .copied()
+                .unwrap_or(pipeline_run::ReportCommitBinding::Unknown)
+        };
         if let Some(verdict) = reap_close_done_override(row, evidence.get(&row.id), binding) {
             reap.verdict = verdict;
         }
     }
     plan
+}
+
+/// Apply a `CloseDone` verdict. A row with a handoff is fenced on the exact
+/// done-gate evidence the plan read. A plain run has none, so like
+/// `agent run --track --wait` it is fenced on the run and status alone, and its
+/// note (`by` names the writer) records the exit that closed it.
+pub(crate) fn apply_close_done(
+    db: &Db,
+    run: &thegn_core::issue::DispatchRunRef,
+    expected: AgentDispatchStatus,
+    fence: &thegn_core::db::DoneFence,
+    by: &str,
+) -> Result<bool> {
+    if pipeline_reap::is_plain_run(fence.stage.as_deref(), fence.artifact_path.as_deref()) {
+        return db.compare_and_set_dispatch_status_run(
+            run,
+            expected,
+            AgentDispatchStatus::Done,
+            Some(&format!("{by}: plain worker exited 0")),
+        );
+    }
+    db.compare_and_set_dispatch_status_run_fenced(run, expected, fence, None)
 }
 
 /// Printed by a human-mode `dispatch reap` when the daemon cannot be reached.
@@ -3223,8 +3257,8 @@ fn apply_reap_plan_with_output(
     for r in plan {
         match &r.verdict {
             pipeline_reap::ReapVerdict::CloseDone => {
-                // Plain, gated `done`: it passes unforced precisely because the
-                // artifact is committed and a report exists.
+                // Unforced `done`: the artifact is committed and a report
+                // exists, or a plain run exited 0.
                 let Some(run) = run_refs.get(&r.id) else {
                     say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
@@ -3240,12 +3274,7 @@ fn apply_reap_plan_with_output(
                     ));
                     continue;
                 };
-                if db.compare_and_set_dispatch_status_run_fenced(
-                    run,
-                    r.observed_status,
-                    fence,
-                    None,
-                )? {
+                if apply_close_done(db, run, r.observed_status, fence, "reaped")? {
                     say(format!("dispatch {} → done", r.id));
                 } else {
                     say(format!(
@@ -7080,6 +7109,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reap_apply_closes_a_cleanly_exited_plain_run_done() {
+        let (_dir, db) = db("reap-plain-exit-0");
+        let row = put(
+            &db,
+            NewDispatch {
+                session_id: Some("gone-session"),
+                ..NewDispatch::new("linear:THE-4638", "/unused", "worker")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(row.id, AgentDispatchStatus::Running)
+            .unwrap();
+        let run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(0)).unwrap();
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan[0].verdict, pipeline_reap::ReapVerdict::CloseDone);
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Done
+        );
+        let notes = db.dispatch_notes(row.id, None, 0).unwrap();
+        assert_eq!(notes.last().unwrap().text, "reaped: plain worker exited 0");
+    }
+
     /// A live or unknown worker is decided without the artifact facts, so the
     /// plan must not shell out to git for it: only the exited row is verified.
     #[test]
@@ -7195,6 +7251,13 @@ mod tests {
         assert!(reap_reads_artifact_facts(&row, WorkerLiveness::Exited));
         assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Live));
         assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Unknown));
+        // A running plain run is decided by its exit code.
+        let mut plain = row.clone();
+        plain.status = AgentDispatchStatus::Running;
+        plain.stage = None;
+        assert!(reap_reads_artifact_facts(&plain, WorkerLiveness::Exited));
+        plain.artifact_path = None;
+        assert!(!reap_reads_artifact_facts(&plain, WorkerLiveness::Exited));
         // A parked plain row is failed or kept on liveness alone.
         row.status = AgentDispatchStatus::WaitingHuman;
         row.stage = None;

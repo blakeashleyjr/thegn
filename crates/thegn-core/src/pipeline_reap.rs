@@ -124,6 +124,9 @@ pub enum ReapVerdict {
     Closed,
     /// Worker gone, artifact committed, report filed, and the trusted gate
     /// attestation satisfies current HEAD. `set-status done` will pass unforced.
+    ///
+    /// Also a [plain run](is_plain_run) whose worker exited 0: it promised no
+    /// handoff, so its exit code is the whole result.
     CloseDone,
     /// Worker gone and the artifact was never committed. There is no handoff,
     /// so the stage did not complete. Safe to record as failed with a reason.
@@ -186,6 +189,15 @@ pub fn spawning_is_stale(changed_at_ms: i64, now_ms: i64, stale_ms: i64) -> bool
     now_ms.saturating_sub(changed_at_ms) > stale_ms
 }
 
+/// Whether a row with this stage and artifact path is a plain run
+/// (`agent run --track`, `session open --track`): it belongs to no pipeline
+/// stage and promised no artifact, so there is no handoff to verify. A
+/// stageless row that does name an artifact still owes that handoff.
+pub fn is_plain_run(stage: Option<&str>, artifact_path: Option<&str>) -> bool {
+    let blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
+    blank(stage) && blank(artifact_path)
+}
+
 /// Classify one row.
 ///
 /// Order matters: a terminal row is never reaped, a live or unknown worker is
@@ -228,6 +240,22 @@ pub fn classify(row: &AgentDispatch, facts: &ReapFacts) -> ReapVerdict {
             };
         }
         WorkerLiveness::Exited => {}
+    }
+    // THE-4638: a running plain run has no artifact to look for, so its exit
+    // code decides it, on the same line `agent run --track --wait` draws. A
+    // spawning row is excluded: its stamp belongs to an earlier run.
+    if row.status == crate::issue::AgentDispatchStatus::Running
+        && is_plain_run(row.stage.as_deref(), row.artifact_path.as_deref())
+    {
+        return match row.exit_code {
+            Some(0) => ReapVerdict::CloseDone,
+            Some(_) => ReapVerdict::MarkFailed {
+                why: "plain worker exited with a non-zero code",
+            },
+            None => ReapVerdict::MarkFailed {
+                why: "plain worker is gone and its exit code was never observed (the daemon hosting it may have restarted)",
+            },
+        };
     }
     match (
         facts.artifact_tracked,
@@ -497,6 +525,66 @@ mod tests {
             ),
             ReapVerdict::Unknown { .. }
         ));
+    }
+
+    /// Nothing observed in git: what the host supplies for a plain run.
+    const GONE_NO_ARTIFACT: ReapFacts = ReapFacts {
+        artifact_exists: false,
+        artifact_tracked: false,
+        artifact_ok: false,
+        report_present: false,
+        report_verdict: crate::pipeline_report::Verdict::None,
+        report_gate_valid: false,
+        trusted_gate_ok: false,
+        ..GONE_COMMITTED_REPORTED
+    };
+
+    #[test]
+    fn exited_plain_running_row_is_decided_by_its_exit_code() {
+        for (exit_code, token, reason) in [
+            (Some(0), "close-done", ""),
+            (Some(1), "mark-failed", "non-zero"),
+            (None, "mark-failed", "restarted"),
+        ] {
+            let mut plain = row(1, S::Running);
+            plain.stage = None;
+            plain.artifact_path = None;
+            plain.exit_code = exit_code;
+            plain.exited_at_ms = Some(2);
+            let verdict = classify(&plain, &GONE_NO_ARTIFACT);
+            assert_eq!(verdict.token(), token, "{exit_code:?}");
+            if let ReapVerdict::MarkFailed { why } = verdict {
+                assert!(why.contains(reason), "{exit_code:?}: {why}");
+                assert!(!why.contains("artifact"), "{exit_code:?}: {why}");
+            }
+            // The exit code never outranks a live or unknown worker.
+            for (worker, token) in [
+                (WorkerLiveness::Live, "live"),
+                (WorkerLiveness::Unknown, "unknown"),
+            ] {
+                let facts = ReapFacts {
+                    worker,
+                    ..GONE_NO_ARTIFACT
+                };
+                assert_eq!(classify(&plain, &facts).token(), token, "{exit_code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_exit_does_not_close_a_row_that_owes_a_handoff() {
+        let mut staged = row(1, S::Running);
+        staged.exit_code = Some(0);
+        let mut stageless_with_artifact = staged.clone();
+        stageless_with_artifact.stage = None;
+        let mut spawning = staged.clone();
+        spawning.stage = None;
+        spawning.artifact_path = None;
+        spawning.status = S::Spawning;
+        for row in [staged, stageless_with_artifact, spawning] {
+            let verdict = classify(&row, &GONE_NO_ARTIFACT);
+            assert_eq!(verdict.token(), "mark-failed", "{row:?}");
+        }
     }
 
     #[test]

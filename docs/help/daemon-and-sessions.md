@@ -421,7 +421,11 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
 ### Reading a run you did not wait for
 
 Without `--wait`, `agent run` returns the session id and (with `--track`) the
-dispatch row. Two commands finish the job later:
+dispatch row. After the agent exits, the daemon's periodic reap (every five
+minutes) closes that row `done` on exit 0. Any other exit, or one whose code was
+lost to a daemon restart, parks it in `waiting_human` for you to decide;
+`thegn dispatch reap --apply` closes an exit-0 row without the wait. Two
+commands finish the job later:
 
 - `thegn dispatch wait --row <row>` **blocks** until the run exits.
 - `thegn agent result --row <row>` (or `--session <id>`) **reports now**: it
