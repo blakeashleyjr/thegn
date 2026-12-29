@@ -185,6 +185,196 @@ where
     }
 }
 
+/// The dispatch row a tracked `--wait` run owns, and the session it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedRun {
+    row: i64,
+    /// The session the row was last published to by this run.
+    session: String,
+    /// The status this run left the row in: `running` while it names a live
+    /// session, `spawning` while a quota retry is being opened.
+    held: AgentDispatchStatus,
+}
+
+/// Run a roster read/write off the async runtime.
+async fn with_roster<T, F>(f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Db) -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(&Db::open()?))
+        .await
+        .map_err(|e| anyhow::anyhow!("agent run dispatch task failed: {e}"))?
+}
+
+/// Reserve a tracked row for a quota retry: `spawning` is the state the daemon
+/// reaper reads as "a relaunch is in progress", so the dead first session's
+/// exit stamp no longer parks the row. Fenced on the exact run whose exit is
+/// being handled. A park of that same run (the daemon may have seen the exit
+/// first) is taken back; a terminal verdict or another run is not, and returns
+/// `false`.
+fn reserve_tracked_retry(db: &Db, row: i64, session: &str, note: &str) -> Result<bool> {
+    let Some(run) = db.dispatch_run_ref(row)? else {
+        return Ok(false);
+    };
+    if run.session_id != session {
+        return Ok(false);
+    }
+    for expected in [
+        AgentDispatchStatus::Running,
+        AgentDispatchStatus::WaitingHuman,
+    ] {
+        if db.compare_and_set_dispatch_status_run(
+            &run,
+            expected,
+            AgentDispatchStatus::Spawning,
+            Some(note),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Publish the retry session on the reserved row: `running`, a new run
+/// generation, and no exit stamp from the first session.
+fn publish_tracked_retry(
+    db: &Db,
+    row: i64,
+    first_session: &str,
+    retry_session: &str,
+) -> Result<thegn_core::issue::DispatchRunRef> {
+    let still_ours = db
+        .dispatch_run_ref(row)?
+        .is_some_and(|run| run.session_id == first_session);
+    let artifact = db
+        .get_dispatch(row)?
+        .and_then(|stored| stored.artifact_path)
+        .unwrap_or_default();
+    if !still_ours
+        || !db.compare_and_set_dispatch_retry_run(
+            row,
+            AgentDispatchStatus::Spawning,
+            retry_session,
+            &artifact,
+        )?
+    {
+        anyhow::bail!("dispatch {row} changed while the quota retry was opening");
+    }
+    db.dispatch_run_ref(row)?
+        .ok_or_else(|| anyhow::anyhow!("no dispatch with id {row}"))
+}
+
+/// Open the quota retry and move the tracked row onto it. The row is reserved
+/// before `open` and rebound after it, and `tracked` always describes what
+/// this run left in the roster, so the caller can close the row after an
+/// error. A session opened for a row that changed meanwhile has no roster
+/// owner and is killed.
+async fn open_quota_retry<O, K, KF>(
+    tracked: Option<&mut TrackedRun>,
+    note: String,
+    open: O,
+    kill: K,
+) -> Result<(
+    thegn_svc::control::SessionInfo,
+    Option<thegn_core::issue::DispatchRunRef>,
+)>
+where
+    O: std::future::Future<Output = Result<thegn_svc::control::SessionInfo>>,
+    K: FnOnce(String) -> KF,
+    KF: std::future::Future<Output = Result<()>>,
+{
+    let Some(tracked) = tracked else {
+        return Ok((open.await?, None));
+    };
+    let (row, first) = (tracked.row, tracked.session.clone());
+    let reserved = {
+        let first = first.clone();
+        with_roster(move |db| reserve_tracked_retry(db, row, &first, &note)).await?
+    };
+    anyhow::ensure!(
+        reserved,
+        "a newer verdict owns dispatch {row}, so the quota retry was not started"
+    );
+    tracked.held = AgentDispatchStatus::Spawning;
+    let info = open.await?;
+    let retry = info.id.clone();
+    let published = with_roster(move |db| publish_tracked_retry(db, row, &first, &retry)).await;
+    match published {
+        Ok(run) => {
+            tracked.session = info.id.clone();
+            tracked.held = AgentDispatchStatus::Running;
+            Ok((info, Some(run)))
+        }
+        Err(error) => {
+            let session = display_cell(&info.id);
+            Err(match kill(info.id.clone()).await {
+                Ok(()) => error.context(format!("quota retry session {session} was stopped")),
+                Err(kill) => error.context(format!(
+                    "quota retry session {session} could not be stopped and may still be running: {kill:#}"
+                )),
+            })
+        }
+    }
+}
+
+/// Pure: whether `session` can still be running after its observer failed. A
+/// roster that could not be read proves nothing, so it counts as live.
+fn may_be_live(roster: Result<Vec<thegn_svc::control::SessionInfo>>, session: &str) -> bool {
+    roster.map_or(true, |sessions| {
+        sessions
+            .iter()
+            .any(|s| s.id == session && s.exited_at_ms.is_none())
+    })
+}
+
+/// What a run did once its session had exited.
+#[derive(Debug, Default)]
+struct PostExit {
+    row_close: Option<RowCloseOutcome>,
+    pull: Option<PullOutcome>,
+    stop: Option<StopOutcome>,
+}
+
+/// The one finalizer every exited run goes through, whether or not a quota
+/// retry replaced its first session: close the tracked row, then `pull`, then
+/// `stop` (told whether the pull completed). None of it changes the agent's
+/// exit code.
+async fn finish_exited_run<P, S, SF>(
+    tracked: Option<TrackedRun>,
+    code: Option<i32>,
+    pull: Option<P>,
+    stop: Option<S>,
+) -> PostExit
+where
+    P: std::future::Future<Output = PullOutcome>,
+    S: FnOnce(bool) -> SF,
+    SF: std::future::Future<Output = Option<StopOutcome>>,
+{
+    let row_close = match tracked {
+        Some(tracked) => Some(close_result(
+            with_roster(move |db| {
+                close_tracked_row(db, tracked.row, &tracked.session, tracked.held, code)
+            })
+            .await,
+        )),
+        None => None,
+    };
+    let pull = match pull {
+        Some(pull) => Some(pull.await),
+        None => None,
+    };
+    let stop = match stop {
+        Some(stop) => stop(pull_completed_for_stop(pull.as_ref())).await,
+        None => None,
+    };
+    PostExit {
+        row_close,
+        pull,
+        stop,
+    }
+}
+
 /// The per-project model-credential answer remembered for `wt`'s project and
 /// `provider`. A failed read is logged and treated as no answer, so the
 /// refusal stands (fail closed).
@@ -1187,7 +1377,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(error);
         }
     };
-    let dispatch_run = match row {
+    let mut dispatch_run = match row {
         Some(row) => Db::open()?.dispatch_run_ref(row)?,
         None => None,
     };
@@ -1242,7 +1432,14 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Ok(crate::cmd::EXIT_OK);
     }
-    let tracked_session = info.id.clone();
+    let mut tracked = row.map(|row| TrackedRun {
+        row,
+        session: info.id.clone(),
+        held: AgentDispatchStatus::Running,
+    });
+    // Why a wanted quota retry did not run to an observed exit. The first
+    // session is over by then, so the run still finishes below.
+    let mut retry_error: Option<String> = None;
     let mut observed = match observe_until_exit(
         &client,
         &info.id,
@@ -1283,7 +1480,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 )
             })
             .await
-            .map_err(|e| anyhow::anyhow!("agent quota cooldown task failed: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("agent quota cooldown task failed: {e}"))
+            .and_then(|r| r);
             if let Err(error) = cooldown {
                 tracing::warn!(%error, "could not persist agent backend quota cooldown");
             }
@@ -1299,7 +1497,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 )
             })
             .await
-            .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
+            .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))
+            .and_then(|r| r)
+            .unwrap_or_else(|error| {
+                retry_error = Some(sanitize(&format!("{error:#}")));
+                None
+            });
             // The retry may start a different harness (pi → claude): run the
             // Sprites credential refusal for it, and skip the retry rather
             // than start it logged out.
@@ -1323,45 +1526,82 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 thegn_core::msg::info(&format!(
                     "agent run: quota limit on backend {current}; retrying once on {next_backend}"
                 ));
-                let retry_open = crate::cmd::session::open_plain(
-                    cfg,
-                    &client,
-                    crate::cmd::session::PlainOpen {
-                        agent: Some(agent.clone()),
-                        backend: Some(next_backend.clone()),
-                        stage: None,
-                        worktree: Some(worktree),
-                        prompt,
-                        headless: true,
-                        bind: true,
-                        adopt: false,
-                        track: None,
-                        supersede: false,
-                        permissions: Vec::new(),
-                        widen_permissions: false,
-                    },
-                )
-                .await;
-                let (retry_info, _) = match retry_open {
-                    Ok(opened) => opened,
-                    Err(error) => return emit_wait_failure(json, &error),
+                let note = format!(
+                    "agent run --wait: quota limit on backend {current}; retrying on {next_backend}"
+                );
+                let open = async {
+                    crate::cmd::session::open_plain(
+                        cfg,
+                        &client,
+                        crate::cmd::session::PlainOpen {
+                            agent: Some(agent.clone()),
+                            backend: Some(next_backend.clone()),
+                            stage: None,
+                            worktree: Some(worktree),
+                            prompt,
+                            headless: true,
+                            bind: true,
+                            adopt: false,
+                            // The row already exists: `open_quota_retry` moves
+                            // it onto the new session.
+                            track: None,
+                            supersede: false,
+                            permissions: Vec::new(),
+                            widen_permissions: false,
+                        },
+                    )
+                    .await
+                    .map(|(info, _)| info)
                 };
-                info = retry_info;
-                backend = Some(next_backend);
-                provider_sandbox = provider_sandbox_summary(&info);
-                observed = match observe_until_exit(
-                    &client,
-                    &info.id,
-                    Duration::from_secs(timeout_secs),
-                    std::io::IsTerminal::is_terminal(&std::io::stderr()),
-                )
-                .await
-                {
-                    Ok(observed) => observed,
-                    Err(error) => return emit_wait_failure(json, &error),
+                let kill = |session: String| {
+                    let client = &client;
+                    async move { client.kill(&session).await }
                 };
+                match open_quota_retry(tracked.as_mut(), note, open, kill).await {
+                    Err(error) => retry_error = Some(sanitize(&format!("{error:#}"))),
+                    Ok((retry_info, retry_run)) => {
+                        info = retry_info;
+                        if retry_run.is_some() {
+                            dispatch_run = retry_run;
+                        }
+                        backend = Some(next_backend);
+                        provider_sandbox = provider_sandbox_summary(&info);
+                        observed = match observe_until_exit(
+                            &client,
+                            &info.id,
+                            Duration::from_secs(timeout_secs),
+                            std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                        )
+                        .await
+                        {
+                            Ok(observed) => observed,
+                            Err(error) if may_be_live(client.sessions().await, &info.id) => {
+                                // Like a timeout: the row names the retry
+                                // session, which may still be working, so leave
+                                // both alone and stop the machine once it exits.
+                                if !keep_running
+                                    && let Some(StopAfterExit::Failed(stop)) =
+                                        record_stop_after_exit(cfg, &client, &wt, &info.id).await
+                                {
+                                    msg::warn(&format!(
+                                        "agent run: could not record the stop for session {}: {stop}",
+                                        display_cell(&info.id)
+                                    ));
+                                }
+                                return emit_wait_failure(json, &error);
+                            }
+                            Err(error) => {
+                                retry_error = Some(sanitize(&format!("{error:#}")));
+                                (WaitStatus::Exited(None), Vec::new())
+                            }
+                        };
+                    }
+                }
             }
         }
+    }
+    if let Some(error) = &retry_error {
+        msg::warn(&format!("agent run: the quota retry failed: {error}"));
     }
     let (status, raw) = observed;
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
@@ -1399,45 +1639,36 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     // watching, and `--wait` is watching). A timed-out run leaves the row
     // alone, exactly like the session. A close failure never changes the
     // agent's exit code.
-    let row_close = match (row, status) {
-        (Some(row), WaitStatus::Exited(code)) => {
-            let session = tracked_session.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let db = Db::open()?;
-                close_tracked_row(&db, row, &session, code)
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("agent run dispatch close task failed: {e}"))
-            .and_then(|r| r);
-            Some(close_result(res))
-        }
-        _ => None,
-    };
+    //
     // `--pull`: only once the agent actually exited (a timed-out session is
     // still running); a failure never changes the agent's exit code.
-    let pull_outcome = if pull && matches!(status, WaitStatus::Exited(_)) {
-        let cfg = cfg.clone();
-        let wt = wt.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            crate::provider_git::pull_back_if_provider(&cfg, &wt)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("agent run pull task failed: {e}"))
-        .and_then(|r| r);
-        Some(pull_result(res.map(|r| r.map(|rep| rep.summary()))))
-    } else {
-        None
-    };
+    //
     // Fly / machine0: a started machine bills until stopped, so once the run
     // has exited (and after a completed `--pull`) park it, unless
     // `--keep-running` or another live session still uses the worktree. A
     // failed pull leaves the safety pull to `stop_after_run` (and refuses the
     // stop if it still fails). A failure never changes the agent's exit code.
-    let pull_completed = pull_completed_for_stop(pull_outcome.as_ref());
-    let stop_outcome = if matches!(status, WaitStatus::Exited(_)) && !keep_running {
-        stop_after_run(cfg, &client, &wt, &info.id, pull_completed).await
-    } else {
-        None
+    let PostExit {
+        row_close,
+        pull: pull_outcome,
+        stop: stop_outcome,
+    } = match status {
+        WaitStatus::Exited(code) => {
+            let pull = pull.then(|| async {
+                let (cfg, wt) = (cfg.clone(), wt.clone());
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::provider_git::pull_back_if_provider(&cfg, &wt)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("agent run pull task failed: {e}"))
+                .and_then(|r| r);
+                pull_result(res.map(|r| r.map(|rep| rep.summary())))
+            });
+            let stop = (!keep_running)
+                .then_some(|pulled| stop_after_run(cfg, &client, &wt, &info.id, pulled));
+            finish_exited_run(tracked, code, pull, stop).await
+        }
+        WaitStatus::Timeout => PostExit::default(),
     };
     // A timed-out run leaves the session (and its machine) running: record a
     // durable stop for when that session exits (THE-4128). Never changes the
@@ -1475,6 +1706,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     }
     if let (Some(s), Some(map)) = (&stop_outcome, obj.as_object_mut()) {
         map.insert("stopped".to_string(), s.json());
+    }
+    if let (Some(e), Some(map)) = (&retry_error, obj.as_object_mut()) {
+        map.insert("retry_error".to_string(), serde_json::json!(e));
     }
     if let (Some(c), Some(map)) = (&row_close, obj.as_object_mut()) {
         map.insert("row_close".to_string(), c.json());
@@ -1725,6 +1959,8 @@ fn tracked_exit_note(code: Option<i32>) -> String {
 /// exit, fenced on the run recorded at the open: a row whose session was
 /// republished (a transport-retry relaunch) or whose status moved (a
 /// human's `dispatch finish/fail/abandon`) matches nothing and is preserved.
+/// `held` is the status this run left the row in: `Running`, or `Spawning`
+/// when a quota retry reserved it and never published a session.
 /// `Kept` carries the row's current status so the report can say what won.
 /// Blocking (roster read/write): call from `spawn_blocking`, or pass an
 /// isolated `Db` in tests.
@@ -1732,6 +1968,7 @@ pub(crate) fn close_tracked_row(
     db: &Db,
     row: i64,
     session: &str,
+    held: AgentDispatchStatus,
     code: Option<i32>,
 ) -> Result<TrackedClose> {
     let run = db
@@ -1741,12 +1978,8 @@ pub(crate) fn close_tracked_row(
         return Ok(TrackedClose::Kept(kept_status(db, row)?));
     }
     let target = tracked_exit_status(code);
-    let closed = db.compare_and_set_dispatch_status_run(
-        &run,
-        AgentDispatchStatus::Running,
-        target,
-        Some(&tracked_exit_note(code)),
-    )?;
+    let closed =
+        db.compare_and_set_dispatch_status_run(&run, held, target, Some(&tracked_exit_note(code)))?;
     Ok(if closed {
         TrackedClose::Closed(target)
     } else {
@@ -1890,9 +2123,8 @@ pub(crate) fn park_target_blocking(
 ) -> Result<()> {
     let StopTarget { provider, name, .. } = target;
     if !pulled {
-        crate::provider_git::pull_back_if_provider(cfg, wt).map_err(|e| {
-            anyhow::anyhow!("left running: the pull before the stop failed: {e:#}")
-        })?;
+        crate::provider_git::pull_back_if_provider(cfg, wt)
+            .map_err(|e| anyhow::anyhow!("left running: the pull before the stop failed: {e:#}"))?;
     }
     let Some(api) = crate::provider_factory::provider_for_named(&provider, &name) else {
         anyhow::bail!(
@@ -2472,19 +2704,18 @@ fn exited_session_observation(
 mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY,
-        STOP_AFTER_EXIT_SCOPE, TAIL_BYTES,
-        TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_program,
-        claim_stop_after_exit, cli_check_argv, cli_check_outcome, cli_missing_warning,
-        close_result, close_tracked_row,
+        STOP_AFTER_EXIT_SCOPE, TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, WaitStatus,
+        add_pane_refusal_json, agent_program, claim_stop_after_exit, cli_check_argv,
+        cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
         credential_refusal, credential_refusal_blocking, effective_agent_program,
         emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
         local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
         pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
-        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop, pull_result,
-        quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
-        sandbox_launch_warning, should_record_stop_after_exit,
-        should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status, wait_deadline, wait_failure_json,
+        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop,
+        pull_result, quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
+        sandbox_launch_warning, should_record_stop_after_exit, should_stop_after_run,
+        ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines, tracked_exit_status,
+        wait_deadline, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -3332,8 +3563,7 @@ mod tests {
             )
         );
         assert!(argv[2].starts_with(thegn_core::remote::REMOTE_PATH_PRELUDE));
-        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE)
-            < argv[2].find("command -v"));
+        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE) < argv[2].find("command -v"));
     }
 
     #[test]
@@ -4241,7 +4471,8 @@ mod tests {
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "session-1");
         assert_eq!(
-            close_tracked_row(&db, row, "session-1", Some(0)).expect("close"),
+            close_tracked_row(&db, row, "session-1", AgentDispatchStatus::Running, Some(0))
+                .expect("close"),
             TrackedClose::Closed(AgentDispatchStatus::Done)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
@@ -4279,7 +4510,8 @@ mod tests {
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "session-1");
         assert_eq!(
-            close_tracked_row(&db, row, "session-1", Some(3)).expect("close"),
+            close_tracked_row(&db, row, "session-1", AgentDispatchStatus::Running, Some(3))
+                .expect("close"),
             TrackedClose::Closed(AgentDispatchStatus::Failed)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
@@ -4308,7 +4540,8 @@ mod tests {
         )
         .expect("park");
         assert_eq!(
-            close_tracked_row(&db, row, "session-1", Some(0)).expect("close"),
+            close_tracked_row(&db, row, "session-1", AgentDispatchStatus::Running, Some(0))
+                .expect("close"),
             TrackedClose::Kept(AgentDispatchStatus::WaitingHuman)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
@@ -4322,7 +4555,8 @@ mod tests {
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "session-2");
         assert_eq!(
-            close_tracked_row(&db, row, "session-1", Some(0)).expect("close"),
+            close_tracked_row(&db, row, "session-1", AgentDispatchStatus::Running, Some(0))
+                .expect("close"),
             TrackedClose::Kept(AgentDispatchStatus::Running)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
@@ -4333,7 +4567,7 @@ mod tests {
     fn close_tracked_row_names_a_missing_row() {
         let _state = IsolatedState::new();
         let db = Db::open_memory().expect("db");
-        let error = close_tracked_row(&db, 99, "session-1", Some(0))
+        let error = close_tracked_row(&db, 99, "session-1", AgentDispatchStatus::Running, Some(0))
             .expect_err("a row that does not exist is an error, not a silent no-op");
         assert!(format!("{error:#}").contains("no dispatch with id 99"));
     }
@@ -4365,5 +4599,408 @@ mod tests {
             failed.line(759),
             "[agent run: dispatch 759 left untouched: database locked]"
         );
+    }
+
+    #[cfg(unix)]
+    mod quota_retry {
+        use super::super::{
+            PullOutcome, StopOutcome, TrackedRun, finish_exited_run, may_be_live, open_quota_retry,
+            reserve_tracked_retry, run_async,
+        };
+        use super::*;
+        use std::sync::{Arc, Mutex};
+        use thegn_core::store::NotificationStore;
+        use thegn_svc::control::SessionInfo;
+
+        const ISSUE: &str = "linear:THE-4636";
+
+        /// What the fake daemon does with the second (retry) open.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Retry {
+            OpenFails,
+            Exits(i32),
+            /// The session vanishes from the roster before it can be observed.
+            Vanishes,
+            /// The row is abandoned while the retry opens.
+            RowAbandoned,
+        }
+
+        #[derive(Default)]
+        struct Seen {
+            opens: usize,
+            killed: Vec<String>,
+            /// Roster reads since the retry was opened.
+            retry_reads: usize,
+            /// `(status, session)` of the row after a reaper pass during the
+            /// retry open, then after one once the retry was published.
+            reaped: Vec<(AgentDispatchStatus, String)>,
+        }
+
+        fn the_row() -> thegn_core::issue::AgentDispatch {
+            Db::open()
+                .expect("db")
+                .get_dispatch(1)
+                .expect("read")
+                .expect("tracked row")
+        }
+
+        fn stamp_exit(code: i64) {
+            let db = Db::open().expect("db");
+            let run = db.dispatch_run_ref(1).expect("read").expect("run");
+            db.stamp_dispatch_exit(&run, Some(code)).expect("stamp");
+        }
+
+        fn reap(live: &[&str]) -> (AgentDispatchStatus, String) {
+            let live: Vec<String> = live.iter().map(|id| (*id).to_string()).collect();
+            crate::daemon::pipeline_reaper::reap_pass_for_test(&live);
+            let row = the_row();
+            (row.status, row.session_id.unwrap_or_default())
+        }
+
+        /// A daemon whose first session dies on a quota error and whose second
+        /// open behaves as `retry` says. Attaches are refused, so the run reads
+        /// both exits from the roster.
+        fn fake_daemon(retry: Retry, seen: Arc<Mutex<Seen>>) -> axum::Router {
+            use axum::http::StatusCode;
+            use axum::routing::{delete, get};
+            use axum::{Json, extract::Path};
+            use base64::Engine as _;
+            let session = |id: &str, exit: Option<i32>| SessionInfo {
+                id: id.into(),
+                exited_at_ms: exit.map(|_| 1),
+                exit_code: exit,
+                honoured: vec!["env_scrub".into(), "egress_lease".into(), "shell".into()],
+                ..SessionInfo::default()
+            };
+            let (open_seen, list_seen, kill_seen) = (seen.clone(), seen.clone(), seen);
+            let open = move || {
+                let seen = open_seen.clone();
+                async move {
+                    let mut seen = seen.lock().unwrap();
+                    seen.opens += 1;
+                    if seen.opens == 1 {
+                        return Ok(Json(session("session-1", None)));
+                    }
+                    // The daemon saw the first session exit, and its reaper
+                    // ticks while the retry is still opening.
+                    stamp_exit(1);
+                    let reaped = reap(&[]);
+                    seen.reaped.push(reaped);
+                    match retry {
+                        Retry::OpenFails => {
+                            return Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"error": "no capacity"})),
+                            ));
+                        }
+                        Retry::RowAbandoned => {
+                            Db::open()
+                                .expect("db")
+                                .update_dispatch_status(1, AgentDispatchStatus::Abandoned)
+                                .expect("abandon");
+                        }
+                        Retry::Exits(_) | Retry::Vanishes => {}
+                    }
+                    Ok(Json(session("session-2", None)))
+                }
+            };
+            let list = move || {
+                let seen = list_seen.clone();
+                async move {
+                    let mut seen = seen.lock().unwrap();
+                    let mut sessions = vec![session("session-1", Some(1))];
+                    if seen.opens > 1 && retry != Retry::OpenFails {
+                        seen.retry_reads += 1;
+                        // Read 1 confirms the open; the later ones come after
+                        // the row was published to the retry.
+                        if seen.retry_reads == 2 {
+                            let reaped = reap(&["session-2"]);
+                            seen.reaped.push(reaped);
+                        }
+                        match retry {
+                            Retry::Exits(code) => sessions.push(session("session-2", Some(code))),
+                            _ if seen.retry_reads == 1 => {
+                                sessions.push(session("session-2", None));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Json(serde_json::json!({ "sessions": sessions }))
+                }
+            };
+            let snapshot = |Path(id): Path<String>| async move {
+                let text = if id == "session-1" {
+                    "You've hit your usage limit. quota exceeded"
+                } else {
+                    "all done"
+                };
+                let ansi = base64::engine::general_purpose::STANDARD.encode(text);
+                Json(serde_json::json!({
+                    "session": id, "seq": 1, "rows": 24, "cols": 80, "ansi_b64": ansi,
+                }))
+            };
+            let kill = move |Path(id): Path<String>| {
+                kill_seen.lock().unwrap().killed.push(id);
+                async { Json(serde_json::json!({})) }
+            };
+            axum::Router::new()
+                .route(
+                    "/health",
+                    get(|| async { Json(serde_json::json!({"ok": true})) }),
+                )
+                .route(
+                    "/daemon/scope",
+                    get(|| async {
+                        Json(serde_json::json!({"scope": crate::daemon::scope_key()}))
+                    }),
+                )
+                .route("/v1/sessions", get(list).post(open))
+                .route("/v1/sessions/{id}", delete(kill))
+                .route("/v1/sessions/{id}/snapshot", get(snapshot))
+        }
+
+        /// Drive a whole tracked `agent run --wait` against `fake_daemon`.
+        async fn run_with(retry: Retry) -> (anyhow::Result<i32>, Seen, IsolatedState) {
+            let state = IsolatedState::new();
+            let worktree = state.root().join("repo");
+            std::fs::create_dir_all(&worktree).expect("repo dir");
+            for args in [
+                &["init", "-q"][..],
+                &["config", "user.email", "test@example.com"],
+                &["config", "user.name", "Test"],
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ],
+            ] {
+                assert!(thegn_core::util::git_ok(&worktree, args), "git {args:?}");
+            }
+            // Two codex accounts with a fresh usage snapshot below the limit.
+            let now = thegn_core::util::now();
+            let home = |name: &str| {
+                let home = state.root().join(name);
+                let sessions = home.join("sessions");
+                std::fs::create_dir_all(&sessions).expect("codex home");
+                std::fs::write(
+                    sessions.join("rollout-1.jsonl"),
+                    serde_json::json!({
+                        "timestamp": now,
+                        "payload": {
+                            "type": "token_count",
+                            "rate_limits": {"primary": {
+                                "used_percent": 12.5,
+                                "window_minutes": 300,
+                                "resets_at": now + 3600,
+                            }},
+                        },
+                    })
+                    .to_string(),
+                )
+                .expect("usage snapshot");
+                home.to_string_lossy().into_owned()
+            };
+            let socket = state.root().join("quota-control.sock");
+            let mut cfg: Config = toml::from_str(&format!(
+                "[usage]\nallow_network = false\ndiscover_profiles = false\n\
+                 providers = [\"codex\"]\n\
+                 [[agents]]\nname = \"coder\"\nharness = \"codex\"\ncommand = \"codex\"\n\
+                 [[agents.backends]]\nname = \"first\"\nharness = \"codex\"\naccount = {:?}\n\
+                 [[agents.backends]]\nname = \"second\"\nharness = \"codex\"\naccount = {:?}\n",
+                home("codex-a"),
+                home("codex-b"),
+            ))
+            .expect("config parses");
+            cfg.daemon.socket = socket.to_string_lossy().into_owned();
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let app = fake_daemon(retry, seen.clone());
+            let listener = thegn_svc::ipc::IpcListener::Unix(
+                tokio::net::UnixListener::bind(&socket).expect("bind fake control daemon"),
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+                )
+                .await
+                .expect("serve fake control daemon");
+            });
+            let result = run_async(
+                &cfg,
+                super::super::RunArgs {
+                    agent: "coder".into(),
+                    backend: None,
+                    worktree: worktree.to_string_lossy().into_owned(),
+                    env: None,
+                    brief_file: None,
+                    prompt: Some("task".into()),
+                    vars: Vec::new(),
+                    track: Some(ISSUE.into()),
+                    supersede: false,
+                    wait: true,
+                    pull: false,
+                    keep_running: false,
+                    timeout_secs: 30,
+                    json: true,
+                },
+            )
+            .await;
+            server.abort();
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            (result, seen, state)
+        }
+
+        #[tokio::test]
+        async fn a_failed_retry_open_closes_the_tracked_row() {
+            let (result, seen, _state) = run_with(Retry::OpenFails).await;
+            assert_eq!(
+                result.expect("the run still reports"),
+                crate::cmd::EXIT_ERROR
+            );
+            assert_eq!(seen.opens, 2, "the quota exit is retried once");
+            let row = the_row();
+            assert_eq!(row.status, AgentDispatchStatus::Failed);
+            assert_eq!(row.session_id.as_deref(), Some("session-1"));
+        }
+
+        #[tokio::test]
+        async fn a_reaper_pass_during_the_retry_leaves_the_row_alone() {
+            let (result, seen, _state) = run_with(Retry::Exits(0)).await;
+            assert_eq!(result.expect("run"), crate::cmd::EXIT_OK);
+            assert_eq!(
+                seen.reaped,
+                [
+                    (AgentDispatchStatus::Spawning, "session-1".to_string()),
+                    (AgentDispatchStatus::Running, "session-2".to_string()),
+                ]
+            );
+            let row = the_row();
+            assert_eq!(row.status, AgentDispatchStatus::Done);
+            assert_eq!(row.session_id.as_deref(), Some("session-2"));
+            assert_eq!(row.exit_code, None, "the first session's exit is cleared");
+        }
+
+        #[tokio::test]
+        async fn a_retry_that_cannot_be_observed_closes_its_row() {
+            let (result, _seen, _state) = run_with(Retry::Vanishes).await;
+            assert_eq!(
+                result.expect("the run still reports"),
+                crate::cmd::EXIT_ERROR
+            );
+            let row = the_row();
+            assert_eq!(row.status, AgentDispatchStatus::Failed);
+            assert_eq!(row.session_id.as_deref(), Some("session-2"));
+        }
+
+        #[tokio::test]
+        async fn a_row_abandoned_during_the_retry_open_kills_the_retry() {
+            let (result, seen, _state) = run_with(Retry::RowAbandoned).await;
+            assert_eq!(
+                result.expect("the run still reports"),
+                crate::cmd::EXIT_ERROR
+            );
+            assert_eq!(seen.killed, ["session-2"]);
+            assert_eq!(the_row().status, AgentDispatchStatus::Abandoned);
+        }
+
+        /// A tracked row on disk whose first session has exited.
+        fn exited_first_run(wt: &str) -> TrackedRun {
+            let db = Db::open().expect("db");
+            let row = db
+                .put_agent_dispatch(thegn_core::issue::NewDispatch::new(ISSUE, wt, "coder"))
+                .expect("row");
+            assert!(db.bind_dispatch_session(row, "session-1").expect("bind"));
+            db.update_dispatch_status(row, AgentDispatchStatus::Running)
+                .expect("running");
+            let run = db.dispatch_run_ref(row).expect("read").expect("run");
+            db.stamp_dispatch_exit(&run, Some(1)).expect("stamp");
+            TrackedRun {
+                row,
+                session: "session-1".into(),
+                held: AgentDispatchStatus::Running,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_retry_open_still_pulls_and_stops() {
+            let _state = IsolatedState::new();
+            let mut tracked = exited_first_run("/wt/quota");
+            let error = open_quota_retry(
+                Some(&mut tracked),
+                "retrying".into(),
+                async { Err(anyhow::anyhow!("no capacity")) },
+                |_| async { panic!("nothing was opened, so nothing is killed") },
+            )
+            .await
+            .expect_err("the open failed");
+            assert!(error.to_string().contains("no capacity"));
+
+            let stopped = Arc::new(Mutex::new(Vec::new()));
+            let stop_calls = stopped.clone();
+            let post = finish_exited_run(
+                Some(tracked.clone()),
+                Some(1),
+                Some(async {
+                    PullOutcome {
+                        ok: true,
+                        reference: None,
+                        error: None,
+                    }
+                }),
+                Some(move |pulled| {
+                    stop_calls.lock().unwrap().push(pulled);
+                    async {
+                        Some(StopOutcome {
+                            ok: true,
+                            name: "m0-wt".into(),
+                            error: None,
+                        })
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(post.row_close.expect("row close").status, Some("failed"));
+            assert!(post.pull.expect("pull").ok);
+            assert!(post.stop.expect("stop").ok);
+            assert_eq!(*stopped.lock().unwrap(), [true], "one stop, after the pull");
+            assert_eq!(the_row().status, AgentDispatchStatus::Failed);
+        }
+
+        #[test]
+        fn a_retry_reclaims_a_park_of_its_own_run_but_not_a_verdict() {
+            let _state = IsolatedState::new();
+            let tracked = exited_first_run("/wt/quota");
+            let db = Db::open().expect("db");
+            let reserve = |session| reserve_tracked_retry(&db, tracked.row, session, "retrying");
+            assert!(!reserve("session-0").expect("another run is not ours"));
+            db.update_dispatch_status(tracked.row, AgentDispatchStatus::WaitingHuman)
+                .expect("park");
+            assert!(reserve("session-1").expect("reserve"));
+            assert_eq!(the_row().status, AgentDispatchStatus::Spawning);
+            db.update_dispatch_status(tracked.row, AgentDispatchStatus::Abandoned)
+                .expect("abandon");
+            assert!(!reserve("session-1").expect("verdict stands"));
+            assert_eq!(the_row().status, AgentDispatchStatus::Abandoned);
+        }
+
+        #[test]
+        fn only_a_roster_that_proves_the_exit_ends_an_unobserved_session() {
+            let session = |exited_at_ms| SessionInfo {
+                id: "session-2".into(),
+                exited_at_ms,
+                ..SessionInfo::default()
+            };
+            assert!(may_be_live(Ok(vec![session(None)]), "session-2"));
+            assert!(may_be_live(
+                Err(anyhow::anyhow!("daemon gone")),
+                "session-2"
+            ));
+            assert!(!may_be_live(Ok(vec![session(Some(5))]), "session-2"));
+            assert!(!may_be_live(Ok(Vec::new()), "session-2"));
+        }
     }
 }

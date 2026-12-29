@@ -172,6 +172,18 @@ fn reap_pass(
     reap_pass_with_in_flight(db, live_ids, in_flight, fresh_live);
 }
 
+/// One real pass over the on-disk roster, for tests of code that must survive
+/// a reaper tick.
+#[cfg(test)]
+pub(crate) fn reap_pass_for_test(live_ids: &[String]) {
+    let db = Arc::new(std::sync::Mutex::new(
+        thegn_core::db::Db::open().expect("isolated state database"),
+    ));
+    reap_pass_with_in_flight(&db, live_ids, &std::collections::HashSet::new, &|| {
+        Some(live_ids.to_vec())
+    });
+}
+
 /// Snapshot the in-process relaunch guard set. A poisoned mutex still holds
 /// the ids of relaunches in progress (a panicking holder does not clear them),
 /// so recover the data like the other daemon locks: reading it as empty would

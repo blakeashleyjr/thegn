@@ -406,6 +406,14 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- When a quota exit is retried on another backend, the tracked row follows the
+  retry: it reads `spawning` while the new session opens, then `running` under
+  the new session and run generation, and the retry's exit closes it. If the
+  retry cannot be started, the run still finishes as usual: the row is closed
+  `failed`, and `--pull` and the machine stop still happen. The output then
+  reports the first session, and `--json` adds `retry_error`. If the retry
+  session cannot be observed but may still be running, the row stays with it
+  and the machine is stopped once it exits.
 - If the bounded tail contains a failed Codex command event with the complete
   bubblewrap capability bootstrap diagnostic, `--wait` prints a warning that
   task completion is unverified even when the harness exits 0. `--json` adds

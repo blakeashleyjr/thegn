@@ -1394,6 +1394,29 @@ future reset among matching provider usage windows and omit expired resets.
 - THEN later automatic runs skip that backend until the reset time, while a
   named `--backend` pin can still select it
 
+#### Scenario: A tracked row follows the quota retry
+
+- WHEN a tracked waited run retries on another backend after a quota exit
+- THEN its dispatch row is reserved as `spawning` while the retry opens and is
+  then republished as `running` with the retry session, a new run generation
+  and no exit stamp
+- AND a daemon reaper pass during the retry leaves the row unchanged
+- AND the retry's exit closes the row
+
+#### Scenario: A quota retry that cannot start still finishes the run
+
+- WHEN choosing or opening the retry backend fails after the first session has
+  exited
+- THEN the run reports the first session's result with a `retry_error`, closes
+  the tracked row `failed`, and still performs the requested pull and the
+  post-exit stop
+
+#### Scenario: A row that moved on is not retried under
+
+- WHEN another writer gives the tracked row a terminal verdict or another
+  session before the retry is published
+- THEN that verdict is preserved and no retry session is left running for it
+
 #### Scenario: Backend status ignores expired usage resets
 
 - WHEN matching provider usage windows include both expired and future resets
