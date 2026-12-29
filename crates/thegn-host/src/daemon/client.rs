@@ -533,12 +533,26 @@ fn own_spawned_daemon(child: std::process::Child) {
     reason = "blocking wait on a dedicated waiter thread, never the UI loop"
 )]
 fn reap_spawned_daemon(mut child: std::process::Child) {
+    let pid = child.id();
     match child.wait() {
-        Ok(status) => tracing::debug!(
+        Ok(status) if status.success() => tracing::debug!(
             target: "thegn::daemon",
             %status,
             "spawned pane daemon exited"
         ),
+        Ok(status) => {
+            tracing::warn!(
+                target: "thegn::daemon",
+                pid,
+                %status,
+                "spawned pane daemon exited abnormally"
+            );
+            super::lifecycle_record::append(&super::lifecycle_record::Record::wait_status(
+                pid,
+                status.to_string(),
+                now_ms(),
+            ));
+        }
         Err(error) => tracing::debug!(
             target: "thegn::daemon",
             %error,

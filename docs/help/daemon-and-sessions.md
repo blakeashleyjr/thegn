@@ -62,6 +62,14 @@ rows among the checked batch and checks again. If rows remain unchecked, it
 refuses to start and asks you to retry so the next batch can be swept; stop
 any old daemon that is still running.
 
+Every daemon records its start and its exit in
+`daemon-lifecycle.jsonl` in the state directory, whatever `[log]` says.
+An exit record gives the reason (`rpc`, `idle`, `sigterm`, `sigint` or `error`), the live session count and the uptime.
+When a start finds a registered daemon whose process is gone, it records that the daemon vanished without teardown, with its last heartbeat.
+If a client is still running when the daemon it spawned exits non-zero or on a signal, it records that status too.
+The file is rotated to one backup at 64 KiB.
+`thegn doctor` prints the most recent exit as `last exit`.
+
 After starting a pane daemon, thegn waits up to 3 seconds for it to answer and
 reports an error if it does not. A daemon that cannot acquire its control-socket
 lock gives up after 5 seconds instead of waiting indefinitely.

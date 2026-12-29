@@ -2174,15 +2174,15 @@ pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::
 
 /// Register daemon termination signals synchronously, before the socket bind.
 /// Tokio buffers signals received before the returned future is polled.
-pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Send {
+pub fn register_shutdown_signal() -> impl std::future::Future<Output = &'static str> + Send {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("install SIGTERM handler");
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .expect("install SIGINT handler");
     async move {
         tokio::select! {
-            _ = term.recv() => {}
-            _ = interrupt.recv() => {}
+            _ = term.recv() => "sigterm",
+            _ = interrupt.recv() => "sigint",
         }
     }
 }

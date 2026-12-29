@@ -540,6 +540,8 @@ pub(crate) struct DaemonService {
     /// Shares and forwards the service supervises, so they outlive every
     /// client (THE-3715).
     pub shares: super::share_service::ShareService,
+    /// Why this daemon is stopping, for its lifecycle record (THE-4618).
+    pub lifecycle: super::lifecycle_record::ExitNote,
 }
 
 impl DaemonService {
@@ -968,6 +970,7 @@ impl DaemonService {
         let sessions = self.sessions.lock().await;
         let ids = sessions.keys().cloned().collect::<Vec<_>>();
         let n = ids.len();
+        self.lifecycle.sessions(n);
         tracing::info!(target: "thegn::daemon", live = n, ids = ?ids, "daemon stopping; these session ids become unknown to the next daemon");
         let senders = sessions
             .values()
@@ -7761,6 +7764,7 @@ impl ControlApi for DaemonService {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            self.lifecycle.cause(super::lifecycle_record::Reason::Rpc);
             self.shutdown_sessions().await;
             // Blocking file writes: not on the runtime's worker threads.
             let views = self.views.clone();
@@ -9186,6 +9190,27 @@ pub(crate) mod tests {
         assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
         assert!(svc.shutdown.is_cancelled());
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn an_rpc_stop_leaves_an_exit_record_naming_rpc() {
+        use super::super::lifecycle_record::{self, Event, Reason};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bound = super::super::BoundSocketFile::capture(&dir.path().join("control.sock"));
+
+        svc.shutdown().await;
+        super::super::with_daemon_teardown(async { Ok(()) }, &svc, bound)
+            .await
+            .expect("teardown succeeds");
+
+        let exit = lifecycle_record::last_exit(&lifecycle_record::read()).expect("exit record");
+        assert_eq!(exit.event, Event::Exit);
+        assert_eq!(exit.reason, Some(Reason::Rpc));
+        assert_eq!(exit.daemon_id.as_deref(), Some(svc.daemon_id.as_str()));
     }
 
     #[cfg(unix)]
@@ -12269,6 +12294,7 @@ esac
             endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
             shares: Default::default(),
+            lifecycle: Default::default(),
         };
         (svc, rx)
     }
