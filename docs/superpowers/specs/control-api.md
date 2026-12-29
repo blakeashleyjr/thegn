@@ -215,7 +215,9 @@ in a deployment-specific CSP header or build; do not use a generic `https:` or
   `capability_ids` and `worktree_count` summarize the inherited policy;
   ordinary replies omit both device fields. A phone token is always parked
   (`approved: false`) until `thegn pair approve <id>` / an in-app approval;
-  ordinary tokens follow `[serve] require_approval`. Redeems are
+  ordinary tokens follow `[serve] require_approval`. A live phone code sent
+  with its correct secret over HTTP or the Unix socket gets a 401 whose message
+  says it must be redeemed over Iroh, and is not consumed. Redeems are
   rate-limited (10/s, burst 20, 2 concurrent); excess requests get 429 with
   `Retry-After`.
 - Device callers' snapshot, wait and input requests are limited to the policy's

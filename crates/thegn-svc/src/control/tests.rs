@@ -7450,6 +7450,12 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
         .await
         .unwrap();
     assert_eq!(tcp_response.status(), StatusCode::UNAUTHORIZED);
+    let refusal: serde_json::Value = tcp_response.json().await.unwrap();
+    assert_eq!(refusal["code"], "unauthorized");
+    assert!(
+        refusal["error"].as_str().unwrap().contains("over Iroh"),
+        "{refusal}"
+    );
     assert_eq!(
         r.db.lock()
             .unwrap()

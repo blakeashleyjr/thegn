@@ -3182,6 +3182,18 @@
       "summary": "THE-2486 direct Iroh control pairing and protocol coverage are implemented; same-LAN Apple-silicon macOS-to-Linux acceptance evidence remains open."
     },
     {
+      "change": "pair-phone-iroh-invitation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4617",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Issue phone pairings as Iroh invitations (QR or file) addressed from the running server instead of unusable HTTP links."
+    },
+    {
       "change": "pairing-device-columns",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
