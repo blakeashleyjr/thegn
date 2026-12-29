@@ -279,6 +279,39 @@ bearer is never printed; legitimate metadata keeps its parsed value.
 - **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
 - **THEN** the process exits with code 3
 
+### Requirement: Lead kill-switch verbs act on the selected server
+
+`thegn lead pause`, `thegn lead resume` and `thegn lead status` SHALL act on the
+remote server selected by `THEGN_CONNECT`, or by `THEGN_CONTROL_ADDR` with
+`THEGN_CONTROL_TOKEN`, and on the local machine only when neither selects one.
+They SHALL name the server they addressed. With a remote server selected they
+SHALL NOT read or write the local pause flag, budgets or lanes, and SHALL exit
+non-zero when the selection cannot be resolved or the server cannot be reached.
+Remote `status` SHALL need the pairing's `lead` topic grant
+(`thegn pair new --allow-topic lead`), which no scope implies. When the server
+refuses the topic, the error SHALL name that grant.
+
+#### Scenario: Pause reaches the selected server only
+
+- **WHEN** `THEGN_CONNECT` names a reachable server, with an admin token for it,
+  and the user runs `thegn lead pause`
+- **THEN** the pause flag is set on that server
+- **AND** the local pause flag is unchanged
+
+#### Scenario: An unreachable server is not reported as paused
+
+- **WHEN** `THEGN_CONNECT` names a server that cannot be reached and the user runs
+  `thegn lead pause`
+- **THEN** the command exits non-zero and names the server
+- **AND** the local pause flag is unchanged
+
+#### Scenario: Status without the topic grant explains the fix
+
+- **WHEN** the token for the selected server has the admin scope but no `lead`
+  topic grant and the user runs `thegn lead status`
+- **THEN** the command exits non-zero and says to pair again with
+  `--allow-topic lead`
+
 ### Requirement: Human CLI output neutralizes repository and container text
 
 Human-readable output that quotes untrusted repository or container text —
