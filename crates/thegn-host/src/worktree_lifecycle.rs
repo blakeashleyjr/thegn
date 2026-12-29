@@ -837,6 +837,23 @@ pub(crate) fn remote_connection_refusal(action: &str) -> Option<String> {
         .then(|| format!("{action} is not available on a remote connection"))
 }
 
+/// The status text for a failed remote delete. The service allows a removal
+/// more time than the client waits, so a request timeout is not a failure of
+/// the delete itself.
+fn remote_delete_error(error: &crate::control_handle::HandleError) -> String {
+    use thegn_svc::control::client::ControlBoundError;
+
+    if let crate::control_handle::HandleError::Transport(cause) = error
+        && matches!(
+            cause.downcast_ref::<ControlBoundError>(),
+            Some(ControlBoundError::RequestTimeout)
+        )
+    {
+        return "no answer yet; the server may still be deleting it".to_string();
+    }
+    crate::merge_sweep::safe_display(&error.to_string())
+}
+
 /// Delete a worktree on the remote service this UI is connected to
 /// (`worktrees.remove`). Nothing on this machine is read or removed: the
 /// service owns the checkout, its hooks and its rows. The caller holds the
@@ -867,7 +884,7 @@ pub(crate) fn spawn_remote_worktree_destroy(
                     .await;
                 let (success, message) = match removed {
                     Ok(_) => (true, "deleted on the remote server".to_string()),
-                    Err(error) => (false, crate::merge_sweep::safe_display(&error.to_string())),
+                    Err(error) => (false, remote_delete_error(&error)),
                 };
                 complete(
                     LifecycleCompletion::WorktreeDelete {
@@ -3325,6 +3342,25 @@ mod tests {
     use super::*;
 
     type DestroyResult = Result<crate::agent_teardown::Teardown, String>;
+
+    #[test]
+    fn remote_delete_timeout_says_the_server_may_still_be_deleting() {
+        use crate::control_handle::HandleError;
+        use thegn_svc::control::client::ControlBoundError;
+
+        let shown = |bound: ControlBoundError| {
+            remote_delete_error(&HandleError::Transport(anyhow::Error::new(bound)))
+        };
+        assert_eq!(
+            shown(ControlBoundError::RequestTimeout),
+            "no answer yet; the server may still be deleting it"
+        );
+        // The request never reached the server, so nothing can be running.
+        assert_eq!(
+            shown(ControlBoundError::ConnectTimeout),
+            "control connection timed out"
+        );
+    }
 
     fn provider_placement() -> thegn_core::placement::Placement {
         thegn_core::placement::Placement::Provider(thegn_core::placement::ProviderPlacement {

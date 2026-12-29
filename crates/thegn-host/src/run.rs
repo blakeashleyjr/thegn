@@ -10825,6 +10825,13 @@ async fn event_loop<T: Terminal>(
                     continue;
                 }
                 SidebarOutcome::ForgetGoneRows { repo_path, paths } => {
+                    if let Some(refusal) = crate::worktree_lifecycle::remote_connection_refusal(
+                        "Forgetting a gone worktree",
+                    ) {
+                        model.status = refusal;
+                        dirty = true;
+                        continue;
+                    }
                     let count = paths.len();
                     let forget_config = current_config.clone();
                     let refresh = refresh_tx.clone();
@@ -11457,16 +11464,20 @@ async fn event_loop<T: Terminal>(
             // (`on_landed = "expire"`). Off-thread like the GC below, and for the same
             // reason: it stats worktrees and shells out to git. This is the sweep's
             // primary trigger — there is no timer, so an entry that comes due while
-            // thegn is closed (or idle) is collected at the next launch.
-            crate::merge_sweep::spawn(
-                current_config.clone(),
-                cwd.clone(),
-                crate::merge_sweep::SweepNotify {
-                    refresh_tx: refresh_tx.clone(),
-                    waker: waker.clone(),
-                    report_empty: false,
-                },
-            );
+            // thegn is closed (or idle) is collected at the next launch. A UI
+            // connected to a remote service leaves this machine's worktrees to
+            // the next local launch.
+            if crate::cmd::session::selected_control_addr().is_none() {
+                crate::merge_sweep::spawn(
+                    current_config.clone(),
+                    cwd.clone(),
+                    crate::merge_sweep::SweepNotify {
+                        refresh_tx: refresh_tx.clone(),
+                        waker: waker.clone(),
+                        report_empty: false,
+                    },
+                );
+            }
 
             // Check registered repos for interrupted rename journals off-thread.
             // This stats each repo and runs git only when a journal is present.

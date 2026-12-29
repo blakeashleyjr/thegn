@@ -222,6 +222,62 @@ mod tests {
     use super::known_workspace_slug;
     use std::path::Path;
 
+    /// No tokio runtime runs here, so a create worker that still started would
+    /// panic.
+    #[test]
+    fn remote_connection_refuses_to_create_a_worktree() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+        ]);
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (create_tx, _create_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = thegn_core::config::Config::default();
+        let mut create_gen = 0;
+        let mut inflight = crate::handlers::creating::InFlight::default();
+        let mut wizard_cmd_tx = None;
+        let mut wizard_ui = None;
+        let mut model = crate::chrome::FrameModel::default();
+        let refusal = "Creating a worktree is not available on a remote connection";
+
+        super::begin_worktree_wizard(
+            "/srv/app".into(),
+            None,
+            None,
+            &cfg,
+            &mut create_gen,
+            &create_tx,
+            &waker,
+            &mut inflight,
+            &mut wizard_cmd_tx,
+            &mut wizard_ui,
+            &mut model,
+        );
+        assert_eq!(model.status, refusal);
+        model.status.clear();
+        crate::run::begin_worktree_preset(
+            "/srv/app".into(),
+            crate::keymap::NameSpec::Random,
+            None,
+            None,
+            None,
+            &cfg,
+            &mut create_gen,
+            &create_tx,
+            &waker,
+            &mut inflight,
+            &mut wizard_ui,
+            &mut model,
+        );
+        assert_eq!(model.status, refusal);
+        assert_eq!(create_gen, 0);
+        assert!(wizard_ui.is_none());
+        assert!(inflight.progress.is_empty());
+    }
+
     /// HUNT-host-80: extra words are refused in the shared parser before
     /// either UI entry point can enqueue host persistence.
     #[test]
