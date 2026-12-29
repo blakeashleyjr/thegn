@@ -1005,6 +1005,24 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     if prompt.trim().is_empty() {
         anyhow::bail!("agent run needs a task: give a non-empty --prompt or --brief-file");
     }
+    // A remote daemon has its own dispatch rows, env selections and sandboxes,
+    // so the steps that use this host's copies are refused or skipped for it.
+    let remote = crate::cmd::session::env_remote_daemon();
+    if let Some(remote) = remote.as_deref() {
+        let flags = remote_refused_flags(track.is_some(), env.is_some(), pull);
+        if !flags.is_empty() {
+            let refusal = crate::cmd::session::remote_daemon_refusal(&flags, remote);
+            if json {
+                crate::cmd::emit_json(&remote_refusal_json(&refusal))?;
+            }
+            return Err(refusal);
+        }
+        msg::info(&format!(
+            "agent run: using the remote daemon at {remote}; it selects the environment, and this host provisions and stops nothing"
+        ));
+    }
+    // The machine to stop is looked up in this host's state, too.
+    let keep_running = keep_running || remote.is_some();
     let pinned_backend = backend.clone();
     let mut backend = {
         let (cfg, agent) = (cfg.clone(), agent.clone());
@@ -1030,7 +1048,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         .into_owned();
     // Pin the env before provisioning, so provisioning and the open both see
     // it. Off the runtime: the stable-daemon probe blocks on its own runtime.
-    let pin_result = {
+    let pin_result = if remote.is_some() {
+        Ok(None)
+    } else {
         let cfg = cfg.clone();
         let wt = wt.clone();
         tokio::task::spawn_blocking(move || pin_env_blocking(&cfg, &wt, env.as_deref()))
@@ -1043,8 +1063,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         Err(error) if json => return emit_wait_failure(true, &error),
         Err(error) => return Err(error),
     };
-    if let Some(error) =
-        credential_refusal(cfg, &wt, run_harness(cfg, &agent, backend.as_deref())).await?
+    if remote.is_none()
+        && let Some(error) =
+            credential_refusal(cfg, &wt, run_harness(cfg, &agent, backend.as_deref())).await?
     {
         if json {
             crate::cmd::emit_json(&error.json())?;
@@ -1062,13 +1083,20 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     };
     let selected_env = match pinned.clone() {
         Some(env) => env,
+        // Not known here: the remote daemon resolves it.
+        None if remote.is_some() => String::new(),
         None => match resolved_env_for_run(cfg, &wt).await {
             Ok(env) => env,
             Err(error) => return emit_wait_failure(json, &error),
         },
     };
     let mut fallback_notice: Option<(String, String, String)> = None;
-    let provision = match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
+    let provisioned = if remote.is_some() {
+        Ok(crate::cmd::env::HeadlessProvision::None)
+    } else {
+        crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await
+    };
+    let provision = match provisioned {
         Ok(provision) => provision,
         Err(error) => {
             let failed_env = selected_env.clone();
@@ -1116,7 +1144,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             }
         }
     };
-    let ssh_cli_error = {
+    let ssh_cli_error = if remote.is_some() {
+        None
+    } else {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         let backend = backend.clone();
         tokio::task::spawn_blocking(move || {
@@ -1136,7 +1166,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Err(error.into());
     }
-    let warn = {
+    let warn = if remote.is_some() {
+        None
+    } else {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
             .await
@@ -1313,7 +1345,13 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                         observed.0,
                         &output_tail(&observed.1),
                         pinned_backend.is_some(),
-                        credential_refusal(cfg, &wt, next_harness),
+                        async {
+                            if remote.is_some() {
+                                Ok(None)
+                            } else {
+                                credential_refusal(cfg, &wt, next_harness).await
+                            }
+                        },
                     )
                     .await
                 }
@@ -1574,6 +1612,25 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
     }
     Ok(process_code)
+}
+
+/// The given `agent run` flags that act on this host's state directory, so
+/// they cannot apply to a run on a remote daemon.
+fn remote_refused_flags(track: bool, env: bool, pull: bool) -> Vec<&'static str> {
+    [(track, "--track"), (env, "--env"), (pull, "--pull")]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
+}
+
+fn remote_refusal_json(refusal: &anyhow::Error) -> serde_json::Value {
+    serde_json::json!({
+        "status": "refused",
+        "refused": {
+            "reason": "remote_daemon",
+            "message": refusal.to_string(),
+        },
+    })
 }
 
 fn add_pane_refusal_json(obj: &mut serde_json::Value, refusal: Option<&str>) {
@@ -2927,6 +2984,147 @@ mod tests {
         );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    fn remote_run_args(worktree: &str) -> super::RunArgs {
+        super::RunArgs {
+            agent: "worker".into(),
+            backend: None,
+            worktree: worktree.into(),
+            env: None,
+            brief_file: None,
+            prompt: Some("task".into()),
+            vars: Vec::new(),
+            track: None,
+            supersede: false,
+            wait: false,
+            pull: false,
+            keep_running: false,
+            timeout_secs: 30,
+            json: true,
+        }
+    }
+
+    /// Two state dirs that each hold dispatch row 1 for a different issue: a
+    /// tracked run against the remote daemon is refused before it connects, and
+    /// neither row changes.
+    #[tokio::test]
+    async fn remote_tracked_run_is_refused_and_both_row_ones_are_unchanged() {
+        use thegn_core::store::NotificationStore;
+        let state = IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:1"),
+            ("THEGN_CONTROL_TOKEN", "test-token"),
+        ]);
+        let worktree_path = state.root().join("remote-tracked-repo");
+        std::fs::create_dir_all(&worktree_path).expect("create repo");
+        assert!(thegn_core::util::git_ok(&worktree_path, &["init", "-q"]));
+        let worktree = worktree_path.to_string_lossy().into_owned();
+        let client_db = Db::open().expect("client database");
+        let server_db =
+            Db::open_at(&state.root().join("server").join("thegn.db")).expect("server database");
+        for (db, issue) in [(&client_db, "linear:THE-1"), (&server_db, "linear:THE-2")] {
+            let row =
+                crate::cmd::session_track::reserve_track(db, issue, &worktree, "worker", false)
+                    .expect("reserve row");
+            assert_eq!(row.id, 1);
+        }
+        let client_before = client_db.list_dispatches().expect("client rows");
+        let server_before = server_db.list_dispatches().expect("server rows");
+
+        let mut args = remote_run_args(&worktree);
+        args.track = Some("linear:THE-3".into());
+        let error = super::run_async(&Config::default(), args)
+            .await
+            .expect_err("a remote tracked run is refused");
+        assert!(
+            error.to_string().starts_with("--track cannot be used"),
+            "{error:#}"
+        );
+        assert_eq!(
+            super::remote_refusal_json(&error)["refused"]["reason"],
+            "remote_daemon"
+        );
+        assert_eq!(
+            client_db.list_dispatches().expect("client rows"),
+            client_before
+        );
+        assert_eq!(
+            server_db.list_dispatches().expect("server rows"),
+            server_before
+        );
+
+        let mut args = remote_run_args(&worktree);
+        args.env = Some("host".into());
+        args.wait = true;
+        args.pull = true;
+        let error = super::run_async(&cfg_with_envs(), args)
+            .await
+            .expect_err("remote --env and --pull are refused");
+        assert!(
+            error
+                .to_string()
+                .starts_with("--env, --pull cannot be used"),
+            "{error:#}"
+        );
+        assert_eq!(client_db.worktree_env(&worktree).expect("read env"), None);
+    }
+
+    /// A plain remote run opens the session, carries no dispatch row id, and
+    /// leaves this host's env selection alone.
+    #[tokio::test]
+    async fn plain_remote_run_sends_no_dispatch_row_and_pins_no_env() {
+        use thegn_core::store::NotificationStore;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake remote daemon");
+        let addr = listener.local_addr().expect("address").to_string();
+        let (opened, mut specs) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        let session = || {
+            serde_json::to_value(thegn_svc::control::SessionInfo {
+                id: "remote-session".into(),
+                ..Default::default()
+            })
+            .expect("session json")
+        };
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/v1/sessions",
+                axum::routing::get(move || async move {
+                    axum::Json(serde_json::json!({"sessions": [session()]}))
+                })
+                .post(
+                    move |axum::Json(spec): axum::Json<serde_json::Value>| async move {
+                        opened.send(spec).expect("record the open");
+                        axum::Json(session())
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve fake remote daemon");
+        });
+        let state = IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", addr.as_str()),
+            ("THEGN_CONTROL_TOKEN", "test-token"),
+        ]);
+        let (wt, _root) = worktree_fixture(&state);
+
+        // `[env.pipeline]` is defined, so a local run would pin it.
+        let code = super::run_async(&cfg_with_envs(), remote_run_args(&wt))
+            .await
+            .expect("a plain remote run opens");
+        assert_eq!(code, crate::cmd::EXIT_OK);
+        let spec = specs.try_recv().expect("one open request");
+        assert_eq!(spec["env"], serde_json::json!([]));
+        let db = Db::open().expect("client database");
+        assert_eq!(db.worktree_env(&wt).expect("read env"), None);
+        assert!(db.list_dispatches().expect("rows").is_empty());
+        server.abort();
     }
 
     #[test]

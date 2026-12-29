@@ -384,6 +384,12 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   `dispatch list` and the sidebar see the run. It is optional: ad-hoc runs
   have no issue, and an issue that already has an active dispatch row is
   refused before the session is opened.
+- When `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` point at another host's
+  daemon (including through a local tunnel), `--track`, `--env` and `--pull` are
+  refused: they act on this host's thegn state, which that daemon does not use.
+  Run the command on the daemon's host instead. A run without them still opens
+  there, but this host does not provision the sandbox or stop its machine.
+  `session open --track` is refused the same way.
 - Without `--wait`, the command prints the session id (and
   `dispatch <row> tracked`) and returns. `--json` includes `session`, `row`,
   `dispatch_run` and `env`; `dispatch_run` identifies the issue, session, row
