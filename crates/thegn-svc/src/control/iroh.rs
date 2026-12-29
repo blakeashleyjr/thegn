@@ -244,6 +244,8 @@ async fn serve_with_header_timeout(
     header_read_timeout: Duration,
     preauth_timeout: Duration,
 ) -> Result<()> {
+    use axum::serve::Listener as _;
+
     state.local_admin = false;
     state.daemon_euid = None;
     let store = Arc::clone(&state.store);
