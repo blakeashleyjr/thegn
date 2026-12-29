@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result};
 use iroh::endpoint::{Connection, RecvStream, RelayMode, SendStream};
 
-use super::client::{ControlPath, selected_control_path};
+use super::client::{ControlBoundError, ControlPath, selected_control_path};
 use super::iroh::{CONTROL_ALPN, RelayPolicy};
 
 /// How far the wall clock may run ahead of the monotonic clock between two
@@ -21,6 +21,12 @@ use super::iroh::{CONTROL_ALPN, RelayPolicy};
 /// machine sleeps and the wall clock does not, so a larger gap means that the
 /// peer has very likely timed the connection out.
 const WAKE_SLACK: Duration = Duration::from_secs(5);
+
+/// How long one dial may take. It must stay below the bounds that callers put
+/// around a whole open (the connect timeout, and the 8 s of one pane recovery
+/// attempt): a caller that gives up first drops the dial, and then the stale
+/// endpoint would be kept for the next one.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a control stream carries, which decides its send priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +87,8 @@ pub(super) struct IrohSession {
     live: tokio::sync::Mutex<Option<Live>>,
     handshakes: AtomicU64,
     last_use: Mutex<Option<ClockMark>>,
+    /// [`DIAL_TIMEOUT`], except in tests.
+    dial_timeout: Duration,
 }
 
 impl IrohSession {
@@ -101,6 +109,7 @@ impl IrohSession {
             live: tokio::sync::Mutex::new(None),
             handshakes: AtomicU64::new(0),
             last_use: Mutex::new(None),
+            dial_timeout: DIAL_TIMEOUT,
         }
     }
 
@@ -204,7 +213,13 @@ impl IrohSession {
                 endpoint
             }
         };
-        match endpoint.connect(addr.clone(), CONTROL_ALPN).await {
+        let dial = endpoint.connect(addr.clone(), CONTROL_ALPN);
+        let dialed = match tokio::time::timeout(self.dial_timeout, dial).await {
+            Ok(dialed) => dialed.context("connect to Iroh control endpoint"),
+            // The same error a caller's own connect bound reports.
+            Err(_) => Err(ControlBoundError::ConnectTimeout.into()),
+        };
+        match dialed {
             Ok(connection) => {
                 self.handshakes.fetch_add(1, Ordering::Relaxed);
                 if let Some(live) = live.as_mut() {
@@ -217,7 +232,7 @@ impl IrohSession {
                 // itself is stale, and the key keeps the endpoint ID stable.
                 *live = None;
                 tokio::spawn(async move { endpoint.close().await });
-                Err(error).context("connect to Iroh control endpoint")
+                Err(error)
             }
         }
     }
@@ -322,6 +337,81 @@ mod tests {
         assert!(woke_between(second, second * 2 + WAKE_SLACK));
         // A wall clock that ran slow is not a wake.
         assert!(!woke_between(second * 60, second));
+    }
+
+    #[test]
+    fn a_dial_expires_before_its_callers_give_up() {
+        assert!(DIAL_TIMEOUT < super::super::client::DEFAULT_CONNECT_TIMEOUT);
+        // One pane recovery attempt in thegn-host.
+        assert!(DIAL_TIMEOUT < Duration::from_secs(8));
+    }
+
+    /// THE-4624: packets that vanish give no dial error, so the dial has to
+    /// expire inside the session for the stale endpoint to be replaced.
+    #[tokio::test]
+    async fn an_expired_dial_rebinds_with_the_same_endpoint_id() {
+        let server = super::super::iroh::bind_direct([41; 32]).await.unwrap();
+        let reachable = super::super::iroh::direct_address(&server).unwrap();
+        let accept = server.clone();
+        let accepting = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(incoming) = accept.accept().await {
+                if let Ok(connection) = incoming.await {
+                    held.push(connection);
+                }
+            }
+        });
+        // A bound socket that nobody reads: packets vanish without an error.
+        let black_hole = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let unreachable = iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[42; 32]).public())
+            .with_ip_addr(black_hole.local_addr().unwrap());
+
+        let policy = RelayPolicy::Disabled;
+        let mut session = IrohSession::ephemeral();
+
+        session
+            .connection(&reachable, &policy, RelayMode::Disabled)
+            .await
+            .unwrap();
+        let stale = session.live.lock().await.as_ref().unwrap().endpoint.clone();
+        session.discard(None, b"test").await;
+
+        session.dial_timeout = Duration::from_millis(200);
+        let dial = session.connection(&unreachable, &policy, RelayMode::Disabled);
+        // The outer bound stands for a caller; it must not be what ends the dial.
+        let error = tokio::time::timeout(Duration::from_secs(5), dial)
+            .await
+            .expect("the dial must expire before its caller gives up")
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ControlBoundError>(),
+            Some(&ControlBoundError::ConnectTimeout)
+        );
+        assert!(
+            session.live.lock().await.is_none(),
+            "an expired dial must not keep its endpoint"
+        );
+        tokio::time::timeout(Duration::from_secs(10), stale.closed())
+            .await
+            .expect("the stale endpoint must be closed");
+
+        session.dial_timeout = Duration::from_secs(10);
+        let (connection, fresh) = session
+            .connection(&reachable, &policy, RelayMode::Disabled)
+            .await
+            .unwrap();
+        assert!(fresh);
+        assert!(connection.close_reason().is_none());
+        let rebound = session.live.lock().await.as_ref().unwrap().endpoint.clone();
+        assert!(
+            !rebound.is_closed(),
+            "the next dial must bind a new endpoint"
+        );
+        assert_eq!(rebound.id(), stale.id());
+
+        session.shutdown().await;
+        accepting.abort();
+        server.close().await;
     }
 
     #[test]
