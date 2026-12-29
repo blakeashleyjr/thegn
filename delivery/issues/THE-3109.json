@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3109",
+  "project": "Sandbox & Remote 00: Shared contracts",
+  "changes": [
+    "remember-sandbox-backend-hints"
+  ]
+}

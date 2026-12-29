@@ -181,9 +181,7 @@ fn spawn_watchdog(watchdog: Arc<Watchdog>) -> std::io::Result<std::thread::JoinH
             return Err(std::io::Error::other("injected watchdog spawn failure"));
         }
     }
-    thegn_core::thread_name::try_spawn_named("thegn-git-dl", move || {
-        run_watchdog(watchdog)
-    })
+    thegn_core::thread_name::try_spawn_named("thegn-git-dl", move || run_watchdog(watchdog))
 }
 
 fn watchdog() -> Option<Arc<Watchdog>> {
@@ -263,9 +261,9 @@ pub(super) fn with_read_deadline<T>(
     let Some(timeout) = timeout else {
         return f(&flag);
     };
-    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
-        anyhow::anyhow!("git read deadline exceeds the supported instant range")
-    })?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| anyhow::anyhow!("git read deadline exceeds the supported instant range"))?;
     let watchdog = watchdog().ok_or_else(|| {
         anyhow::anyhow!("git read deadline watchdog is unavailable; refusing an unbounded read")
     })?;
@@ -311,8 +309,8 @@ mod tests {
     use super::{
         PARALLELISM_PROBE_COUNT, ReadPriority, WATCHDOG_SPAWN_COUNT, WATCHDOG_SPAWN_FAILURES,
         Watchdog, current_read_priority, foreground_parallelism, registration_count,
-        reset_watchdog, run_watchdog, status_parallelism, status_thread_limit,
-        with_read_deadline, with_read_priority,
+        reset_watchdog, run_watchdog, status_parallelism, status_thread_limit, with_read_deadline,
+        with_read_priority,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};

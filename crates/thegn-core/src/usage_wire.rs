@@ -24,8 +24,8 @@ use crate::usage::{
 use crate::usage_tokens::{TokenRollup, TranscriptTokens};
 use crate::view::{
     ProxyAggView, ProxyNamedAggView, ProxySpendView, TranscriptTokensView, UsageAccountView,
-    UsageReasonView, UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView, UsageView,
-    UsageWindowScopeView, UsageWindowView,
+    UsageReasonView, UsageSamplePoint, UsageStateView, UsageTokenTotalsView, UsageTokensView,
+    UsageView, UsageWindowScopeView, UsageWindowView,
 };
 
 /// Recent samples per window, oldest first, keyed `<account key>#<label>`.
@@ -210,17 +210,16 @@ pub fn to_view(snapshot: &UsageSnapshot) -> UsageView {
 }
 
 fn window_back(w: &UsageWindowView) -> UsageWindow {
-    let mut window = UsageWindow::with_len(
-        &w.label,
-        w.used_percent,
-        w.resets_at,
-        w.window_minutes,
-    );
-    if let Some(scope) = w.scope {
-        window = window.with_scope(match scope {
-            UsageWindowScopeView::General => UsageWindowScope::General,
-            UsageWindowScopeView::ModelScoped => UsageWindowScope::ModelScoped,
-        });
+    let mut window = UsageWindow::with_len(&w.label, w.used_percent, w.resets_at, w.window_minutes);
+    match w.scope {
+        Some(UsageWindowScopeView::General) => {
+            window = window.with_scope(UsageWindowScope::General);
+        }
+        Some(UsageWindowScopeView::ModelScoped) => {
+            window = window.with_scope(UsageWindowScope::ModelScoped);
+        }
+        // Keep the scope read from the label.
+        Some(UsageWindowScopeView::Unknown) | None => {}
     }
     window
 }

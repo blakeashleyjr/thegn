@@ -1,0 +1,12 @@
+{
+  "change": "slack-socket-mode-intake",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2734",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "An opt-in Slack Socket Mode adapter acknowledges and normalizes allowed-workspace mentions and thread replies without starting runs."
+}

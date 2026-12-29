@@ -1986,10 +1986,8 @@ mod tests {
     #[test]
     fn pending_approval_predicate_matches_the_request_prefix() {
         assert!(
-            PENDING_APPROVAL_ROW.contains(&format!(
-                "'{}%'",
-                crate::approval_request::SOURCE_PREFIX
-            ))
+            PENDING_APPROVAL_ROW
+                .contains(&format!("'{}%'", crate::approval_request::SOURCE_PREFIX))
         );
     }
 
@@ -2153,13 +2151,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone").to_string_lossy().into_owned();
         for index in 0..3 {
-            db.put_notification(
-                "agent_attention",
-                &format!("orphan-{index}"),
-                "lost",
-                &gone,
-            )
-            .unwrap();
+            db.put_notification("agent_attention", &format!("orphan-{index}"), "lost", &gone)
+                .unwrap();
         }
         db.put_notification("agent_failed", "", "boom", &gone)
             .unwrap();
@@ -2305,10 +2298,7 @@ mod tests {
         let lock_owner = rusqlite::Connection::open(&path).unwrap();
         lock_owner.execute_batch("BEGIN IMMEDIATE").unwrap();
         lock_owner
-            .execute(
-                "UPDATE notifications SET read=1 WHERE id=?1",
-                params![id],
-            )
+            .execute("UPDATE notifications SET read=1 WHERE id=?1", params![id])
             .unwrap();
         BUSY_SEEN.store(false, Ordering::Release);
         db.conn_mut().busy_handler(Some(note_busy)).unwrap();
@@ -2528,9 +2518,7 @@ mod tests {
         db.put_notification("inbox_item", "inbox", "msg", "/wt")
             .unwrap();
 
-        let (rows, _) = db
-            .list_notifications(None, false, None, None, 10)
-            .unwrap();
+        let (rows, _) = db.list_notifications(None, false, None, None, 10).unwrap();
         let kind_for = |rows: &[crate::notification::Notification], source: &str| {
             rows.iter()
                 .find(|row| row.source_ref == source)

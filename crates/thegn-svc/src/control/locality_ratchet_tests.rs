@@ -12,7 +12,8 @@
 //! `thegn-host` (`control_handle*`) and the host daemon (the push inbox lives
 //! there and must never dispatch as the owner). Inline `mod tests {` blocks (and
 //! any `#[cfg(test)] mod x {` block) are skipped by indentation, never the rest
-//! of the file; a `mod tests;` declaration skips nothing.
+//! of the file; a `mod tests;` declaration skips nothing. Test files are skipped
+//! by name (`tests.rs`, `*_tests.rs`) or by living in a `tests/` directory.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,7 +46,10 @@ fn scanned_files() -> Vec<PathBuf> {
     files.push(crates.join("thegn-host/src/control_handle.rs"));
     files.retain(|path| {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        name != "tests.rs" && !name.ends_with("_tests.rs") && path.exists()
+        let in_tests_dir = path
+            .strip_prefix(&crates)
+            .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == "tests"));
+        name != "tests.rs" && !name.ends_with("_tests.rs") && !in_tests_dir && path.exists()
     });
     files.sort();
     files
@@ -296,6 +300,12 @@ fn the_local_pairing_id_constant_stays_in_auth() {
 /// The scanner finds what it is supposed to find, and skips only test blocks.
 #[test]
 fn the_scanner_sees_the_known_sites_and_skips_only_test_blocks() {
+    // A test module split into a `tests/` directory is not production code.
+    assert!(
+        !scanned_files()
+            .iter()
+            .any(|path| path.ends_with("control/tests/mod.rs"))
+    );
     let found = found_uses();
     assert!(
         found

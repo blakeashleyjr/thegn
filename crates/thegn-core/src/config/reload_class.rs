@@ -146,6 +146,8 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("window_margin", Restart, H::None),
     ("branch_prefix", NextUse, H::None),
     ("default_folder", NextUse, H::None),
+    // Resolved once at startup, before config admission.
+    ("channel", Restart, H::None),
     ("picker", NextUse, H::None),
     ("worktree_mode", NextUse, H::None),
     ("name_scheme", NextUse, H::None),

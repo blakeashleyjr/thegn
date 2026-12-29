@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -26,8 +26,9 @@ use thegn_core::vercel::api::Scope;
 use thegn_job_spec::{Recipe, RunnerRefusal, SelectedCompletion};
 use thegn_svc::vercel::job::{
     AttemptOptions, AttemptReceipt, AttemptRecord, AttemptState, AttemptStore, CancelToken,
-    Cleanup, DEFAULT_CHECKOUT_ROOT, DEFAULT_TRANSFER_BUDGET, JobBinding, OwnerLease, ReconcileOutcome, Reconciled,
-    ReserveRefusal, ReserveRequest, SnapshotContent, SnapshotSource, VercelSelectedRunner,
+    Cleanup, DEFAULT_CHECKOUT_ROOT, DEFAULT_TRANSFER_BUDGET, JobBinding, OwnerLease,
+    ReconcileOutcome, Reconciled, ReserveRefusal, ReserveRequest, SnapshotContent, SnapshotSource,
+    VercelSelectedRunner,
 };
 use thegn_svc::vercel::{VercelProvider, VercelSpec, VercelToken};
 
@@ -36,6 +37,7 @@ const TEAM: &str = "team_sentinel1";
 const OTHER_TEAM: &str = "team_other1";
 const PROJECT: &str = "prj_sentinel1";
 const OUTPUT: &str = "out/result.txt";
+const TARGET_OUTPUT: &str = "target/release/x";
 const DEADLINE: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------- the fixture
@@ -182,9 +184,7 @@ fn detached_starts(mock: &Mock) -> usize {
     mock.requests()
         .iter()
         .filter(|req| {
-            req.method == "POST"
-                && req.path().ends_with("/cmd")
-                && req.json()["wait"] == false
+            req.method == "POST" && req.path().ends_with("/cmd") && req.json()["wait"] == false
         })
         .count()
 }
@@ -365,7 +365,11 @@ fn untar_all(targz: &[u8]) -> Vec<(String, u64, Vec<u8>)> {
         };
         let size = usize::try_from(octal(&header[124..136])).unwrap();
         let start = offset + 512;
-        entries.push((name, octal(&header[100..108]), tar[start..start + size].to_vec()));
+        entries.push((
+            name,
+            octal(&header[100..108]),
+            tar[start..start + size].to_vec(),
+        ));
         offset = start + size.div_ceil(512) * 512;
     }
     entries
@@ -488,10 +492,7 @@ fn router(
                             .files
                             .keys()
                             .filter(|path| {
-                                path.starts_with(&format!(
-                                    "{}/",
-                                    checkout.trim_end_matches('/')
-                                ))
+                                path.starts_with(&format!("{}/", checkout.trim_end_matches('/')))
                             })
                             .cloned()
                             .collect();
@@ -769,6 +770,198 @@ async fn a_pinned_attempt_runs_on_a_fresh_sandbox_and_reports_exit_and_digest() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transient_output_read_failure_is_retried_and_hashed() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let base = router(
+        Arc::new(Mutex::new(State::default())),
+        script(vec![stdout_line("built\n"), exit_line(0)]),
+        b"built",
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = reads.clone();
+    let mock = Mock::start(move |req| {
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
+        if req.method == "POST"
+            && req.path().ends_with("/fs/read")
+            && path.ends_with(&format!("/{OUTPUT}"))
+            && seen_reads.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return Reply::json(
+                "503 Service Unavailable",
+                serde_json::json!({"error": {"code": "unavailable"}}),
+            );
+        }
+        base(req)
+    });
+    let (_dir, store) = store();
+    let runner = runner(&mock, store);
+    let content = content();
+
+    let receipt = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        receipt.outputs.get(OUTPUT),
+        Some(&thegn_core::util::hex_lower(Sha256::digest(b"built")))
+    );
+    assert!(receipt.outputs_missing.is_empty());
+    assert!(receipt.outputs_unreadable.is_empty());
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persistent_output_read_failure_is_unreadable_not_missing() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let base = router(
+        Arc::new(Mutex::new(State::default())),
+        script(vec![stdout_line("built\n"), exit_line(0)]),
+        b"built",
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = reads.clone();
+    let mock = Mock::start(move |req| {
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
+        if req.method == "POST"
+            && req.path().ends_with("/fs/read")
+            && path.ends_with(&format!("/{OUTPUT}"))
+        {
+            seen_reads.fetch_add(1, Ordering::SeqCst);
+            return Reply::json(
+                "503 Service Unavailable",
+                serde_json::json!({"error": {"code": "unavailable"}}),
+            );
+        }
+        base(req)
+    });
+    let (_dir, store) = store();
+    let runner = runner(&mock, store);
+    let content = content();
+
+    let receipt = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+
+    assert!(receipt.outputs_missing.is_empty());
+    assert!(receipt.outputs_unreadable.contains_key(OUTPUT));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_output_is_missing_not_unreadable() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let base = router(
+        Arc::new(Mutex::new(State::default())),
+        script(vec![stdout_line("built\n"), exit_line(0)]),
+        b"built",
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = reads.clone();
+    let mock = Mock::start(move |req| {
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
+        if req.method == "POST"
+            && req.path().ends_with("/fs/read")
+            && path.ends_with(&format!("/{OUTPUT}"))
+        {
+            seen_reads.fetch_add(1, Ordering::SeqCst);
+            return Reply::not_found();
+        }
+        base(req)
+    });
+    let (_dir, store) = store();
+    let runner = runner(&mock, store);
+    let content = content();
+
+    let receipt = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.outputs_missing, vec![OUTPUT]);
+    assert!(receipt.outputs_unreadable.is_empty());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_output_is_read_from_the_home_target_dir() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let base = router(
+        Arc::new(Mutex::new(State::default())),
+        script(vec![stdout_line("built\n"), exit_line(0)]),
+        b"built",
+    );
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let seen_paths = paths.clone();
+    let mock = Mock::start(move |req| {
+        let body = req.json();
+        let path = body["path"].as_str().unwrap_or("");
+        if req.method == "POST"
+            && req.path().ends_with("/fs/read")
+            && path.ends_with(&format!("/{TARGET_OUTPUT}"))
+        {
+            seen_paths.lock().unwrap().push(path.to_owned());
+            return if path.contains("/home/") {
+                Reply {
+                    status: "200 OK",
+                    ctype: "application/octet-stream",
+                    body: b"bin".to_vec(),
+                    no_length: false,
+                    incomplete: false,
+                    hold: Duration::ZERO,
+                }
+            } else {
+                Reply::not_found()
+            };
+        }
+        base(req)
+    });
+    let (_dir, store) = store();
+    let mut job_options = options();
+    job_options.outputs = vec![TARGET_OUTPUT.to_owned()];
+    let runner = runner_with(&mock, store.clone(), job_options);
+    let content = content();
+
+    let receipt = runner
+        .run(
+            Recipe::CargoBuild,
+            &content.digest().unwrap(),
+            &content,
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        receipt.outputs.get(TARGET_OUTPUT),
+        Some(&thegn_core::util::hex_lower(Sha256::digest(b"bin")))
+    );
+    let record = store.read(1).unwrap().unwrap();
+    let read_path = paths.lock().unwrap()[0].clone();
+    assert!(!read_path.contains("/co/"));
+    assert!(read_path.ends_with(&format!("/home/{}/target/release/x", record.key)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thousand_file_snapshot_uploads_in_one_write() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let (mock, _fs) = start(script(vec![exit_line(0)]));
@@ -797,23 +990,22 @@ async fn a_thousand_file_snapshot_uploads_in_one_write() {
         mock.requests()
             .iter()
             .filter(|req| {
-                req.method == "POST"
-                    && req.path().ends_with("/cmd")
-                    && req.json()["wait"] == true
+                req.method == "POST" && req.path().ends_with("/cmd") && req.json()["wait"] == true
             })
             .count(),
         2,
         "mkdir and verification execs"
     );
-    assert!(mock
-        .requests()
-        .iter()
-        .filter(|req| req.path().ends_with("/fs/read"))
-        .all(|req| {
-            req.json()["path"]
-                .as_str()
-                .is_some_and(|path| path.ends_with(&format!("/{OUTPUT}")))
-        }));
+    assert!(
+        mock.requests()
+            .iter()
+            .filter(|req| req.path().ends_with("/fs/read"))
+            .all(|req| {
+                req.json()["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(&format!("/{OUTPUT}")))
+            })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -867,9 +1059,7 @@ async fn the_command_carries_only_the_recipe_and_no_environment() {
     let commands: Vec<&Recorded> = requests
         .iter()
         .filter(|req| {
-            req.method == "POST"
-                && req.path().ends_with("/cmd")
-                && req.json()["wait"] == false
+            req.method == "POST" && req.path().ends_with("/cmd") && req.json()["wait"] == false
         })
         .collect();
     assert_eq!(commands.len(), 1, "one dispatch per attempt");

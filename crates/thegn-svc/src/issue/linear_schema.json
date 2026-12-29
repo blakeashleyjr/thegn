@@ -1,7 +1,10 @@
 {
-  "_provenance": "Linear GraphQL API (api.linear.app/graphql), recorded 2026-08-27 for THE-72; Attachment and AttachmentConnection were added from the THE-3040 selection. AttachmentConnection.pageInfo, Team.states and WorkflowStateConnection were added for THE-3448 (Relay connections; every Linear connection carries pageInfo). Refresh from a live introspection when Linear changes; the tests here are the drift alarm.",
+  "_provenance": "Linear GraphQL API (api.linear.app/graphql), recorded 2026-08-27 for THE-72; Attachment and AttachmentConnection were added from the THE-3040 selection. AttachmentConnection.pageInfo, Team.states and WorkflowStateConnection were added for THE-3448 (Relay connections; every Linear connection carries pageInfo). Mutation, CommentPayload and CommentCreateInput were added for THE-4597 from the published @linear/sdk 104.3.0 types, limited to the fields used here. Refresh from a live introspection when Linear changes; the tests here are the drift alarm.",
   "types": {
     "Query": { "viewer": "User" },
+    "Mutation": { "commentCreate": "CommentPayload" },
+    "CommentPayload": { "success": "Boolean", "comment": "Comment", "lastSyncId": "Float" },
+    "CommentCreateInput": { "issueId": "String", "body": "String" },
     "Issue": {
       "id": "String",
       "identifier": "String",

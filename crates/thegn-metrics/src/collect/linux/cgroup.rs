@@ -111,7 +111,10 @@ impl RealFs {
 }
 
 fn fd_exhausted(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE))
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE) | Some(libc::ENFILE)
+    )
 }
 
 impl CgroupFs for RealFs {
@@ -797,7 +800,10 @@ mod tests {
         assert_eq!(collector.fs.held.len(), GROUP_FILES.len());
 
         std::fs::remove_file(temp.path().join("cgroup.controllers")).unwrap();
-        assert_eq!(collector.discover(&env), Health::Absent(Absent::NotOnThisOs));
+        assert_eq!(
+            collector.discover(&env),
+            Health::Absent(Absent::NotOnThisOs)
+        );
         assert!(collector.fs.held.is_empty());
     }
 

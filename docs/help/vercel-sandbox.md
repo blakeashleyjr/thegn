@@ -190,6 +190,13 @@ logins through `[sandbox.home] agents`.
 
 `thegn doctor` prints the mode in effect and what leaves the machine; the env wizard only notes the default `none`.
 
+`thegn agent run` refuses, before it provisions anything, when the agent would
+start logged out: any known agent while `model_credentials` is omitted, and any
+agent other than claude and codex under `upload`. Two things lift the refusal: a
+model API key the agent can use in the `env` of an active `[bundle.<name>]`
+(that key enters the sandbox), or an explicit `model_credentials = "none"`,
+which launches without credentials.
+
 ### Upload
 
 - Only claude and codex. claude: the host `.credentials.json` plus a

@@ -1,0 +1,12 @@
+{
+  "change": "fix-relaunch-duplicate-panes",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2683",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "THE-2683 restores each recorded daemon session exactly once on relaunch: the drain drops attach targets a live-leaf daemon record names in both the materialize and prewarm-skip paths, so a quit-relaunch tab keeps its pane shape while headless targets still land; coordinator build and live repro remain unchecked."
+}

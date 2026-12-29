@@ -121,7 +121,12 @@ fn bearer_token(state: &ControlState) -> String {
         None,
         1_000,
     );
-    state.store.lock().unwrap().put_pairing(&minted.row).unwrap();
+    state
+        .store
+        .lock()
+        .unwrap()
+        .put_pairing(&minted.row)
+        .unwrap();
     minted.token
 }
 
@@ -290,9 +295,7 @@ async fn serve_iroh_relay(state: ControlState, dir: tempfile::TempDir) -> Served
         .bind()
         .await
         .unwrap();
-    let address = svc_iroh::control_address(&endpoint, &policy)
-        .await
-        .unwrap();
+    let address = svc_iroh::control_address(&endpoint, &policy).await.unwrap();
     let addr = ::iroh::EndpointAddr::from_parts(
         address.id,
         address
@@ -300,7 +303,11 @@ async fn serve_iroh_relay(state: ControlState, dir: tempfile::TempDir) -> Served
             .cloned()
             .map(::iroh::TransportAddr::Relay),
     );
-    assert_eq!(addr.ip_addrs().count(), 0, "the client must dial relay-only");
+    assert_eq!(
+        addr.ip_addrs().count(),
+        0,
+        "the client must dial relay-only"
+    );
     assert_eq!(addr.relay_urls().count(), 1);
     let server = tokio::spawn(async move {
         if let Err(e) = svc_iroh::serve(endpoint, state).await {
@@ -321,7 +328,9 @@ async fn serve_iroh_relay(state: ControlState, dir: tempfile::TempDir) -> Served
             );
             transport
         }),
-        relay_accepts: Some(Box::new(move || relay_server.metrics().server.accepts.get())),
+        relay_accepts: Some(Box::new(move || {
+            relay_server.metrics().server.accepts.get()
+        })),
         server,
         _dir: dir,
     }

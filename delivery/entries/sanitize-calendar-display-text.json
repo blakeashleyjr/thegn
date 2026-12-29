@@ -1,0 +1,13 @@
+{
+  "change": "sanitize-calendar-display-text",
+  "archive_path": "openspec/changes/archive/2026-10-21-sanitize-calendar-display-text/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-471",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Project bounded calendar text consistently at display and measurement sinks."
+}
