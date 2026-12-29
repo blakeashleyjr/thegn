@@ -570,9 +570,7 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
             Some(Ok(None)) | None => "build failed".to_string(),
             Some(Err(error)) => format!("build failed (stderr read failed: {error})"),
         };
-        crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed {
-            err: last.clone(),
-        });
+        crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed { err: last.clone() });
         anyhow::bail!("{rt} build of {tag} failed: {last}");
     }
     crate::progress::emit(crate::progress::SandboxPhase::PhaseDone);

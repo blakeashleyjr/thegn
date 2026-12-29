@@ -1,0 +1,12 @@
+{
+  "change": "stop-owned-work",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2975",
+      "project": "Host Lifecycle & Reliability"
+    }
+  ],
+  "summary": "Ownership planning now uses registered project worktree membership and the CLI reports legacy rows as refused; durable process identities, bounded termination and provider/control workflows remain open."
+}

@@ -16,6 +16,13 @@ daemon	search.v1
 daemon	launch.v1
 daemon	input-ack.v1
 daemon	idempotency.v1
+daemon	containers.v1
+daemon	observer-readonly
+daemon	attach-paste
+daemon	attach-keep-size
+daemon	error-pending-approval
+daemon	session-program-tui
+daemon	session-parent
 gui	views.v1
 gui	sidebar.v1
 gui	ci-control.v1
@@ -30,3 +37,5 @@ gui	calendar.v1
 gui	plugins.v1
 gui	launch.v1
 gui	idempotency.v1
+gui	observer-readonly
+gui	session-program-tui

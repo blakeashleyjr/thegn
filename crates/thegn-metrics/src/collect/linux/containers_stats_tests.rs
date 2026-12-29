@@ -405,7 +405,14 @@ fn invalid_scope_paths_do_not_displace_valid_remainder_rotation() {
 fn invalid_scope_path_drops_previously_sampled_baseline() {
     let mut fs = FakeFs::default();
     let target_path = PathBuf::from("target-group");
-    set_group(&mut fs, &root().join(&target_path), 1_000_000, 100, 200, 4096);
+    set_group(
+        &mut fs,
+        &root().join(&target_path),
+        1_000_000,
+        100,
+        200,
+        4096,
+    );
     let mut sampler = ContainerStatsSampler::new(fs, filter(), root());
     let start = Instant::now();
     let valid_target = [scope("container-a", target_path.clone())];

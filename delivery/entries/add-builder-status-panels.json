@@ -1,0 +1,12 @@
+{
+  "change": "add-builder-status-panels",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2758",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Show stored host headroom, heartbeat age and image state in the Hosts panel."
+}

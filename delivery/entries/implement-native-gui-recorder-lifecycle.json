@@ -1,0 +1,8 @@
+{
+  "change": "implement-native-gui-recorder-lifecycle",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [],
+  "untracked_rationale": "Native client programme slice carried from the pre-rewrite history; no Linear issue was supplied for the recorder lifecycle.",
+  "summary": "Make the native GUI toggle-recorder start, write and finalize a playable asciicast with reported failures and a separate recording per start."
+}

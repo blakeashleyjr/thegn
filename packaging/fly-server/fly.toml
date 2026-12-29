@@ -16,7 +16,8 @@
 # The sealed-store key source is the Fly secret THEGN_SEAL_KEY, selected in
 # /data/.config/thegn/config.toml as [secrets] key_source =
 # "env:THEGN_SEAL_KEY". The image writes that file from config.toml on the first
-# boot (THEGN_SERVER_SEED_CONFIG below).
+# boot (THEGN_SERVER_SEED_CONFIG below); THEGN_CONFIG_SEED is a matching inline
+# fallback for hosts that configure the image directly.
 app = "thegn-server"
 primary_region = "iad"
 kill_signal = "SIGTERM"
@@ -30,6 +31,25 @@ image = "registry.fly.io/thegn-server:replace-with-release-tag"
 THEGN_CHANNEL = "dev"
 # packaging/fly-server/config.toml as built into the server image.
 THEGN_SERVER_SEED_CONFIG = "/etc/thegn/fly-server.toml"
+# Full matching fallback seed for hosts that do not use the image's packaged
+# file seed. It is written only when the config file is absent. Never put
+# secrets here.
+THEGN_CONFIG_SEED = """
+projects_dir = "/data/repos"
+
+[daemon]
+idle_exit_secs = 0
+
+[serve]
+health_bind = "[::]:8080"
+
+[secrets]
+key_source = "env:THEGN_SEAL_KEY"
+
+[serve.iroh]
+listen = "relay"
+relay = "n0"
+"""
 
 [mounts]
 source = "thegn_data"

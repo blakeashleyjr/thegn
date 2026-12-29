@@ -557,7 +557,10 @@ mod tests {
         let round_revision = gate.revision();
 
         gate.kick();
-        assert!(gate.take_kick(), "the admitted kick pump consumes its latch");
+        assert!(
+            gate.take_kick(),
+            "the admitted kick pump consumes its latch"
+        );
         gate.arm(Some(10_000), fp, round_revision);
 
         assert!(
@@ -658,47 +661,35 @@ mod lane_tests {
     fn lane_submit_retries_startup_after_backoff_and_runs_the_job() {
         let lane = Lane::new("thegn-msr-inj");
         let attempts = AtomicU64::new(0);
-        let first = lane.submit_with(
-            Box::new(|| {}),
-            10,
-            |_| {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                Err(std::io::Error::other("simulated thread limit"))
-            },
-        );
+        let first = lane.submit_with(Box::new(|| {}), 10, |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("simulated thread limit"))
+        });
         assert_eq!(first, crate::sched::Admission::Unavailable);
 
-        let early = lane.submit_with(
-            Box::new(|| {}),
-            10,
-            |_| {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                Err(std::io::Error::other("must be suppressed during backoff"))
-            },
-        );
+        let early = lane.submit_with(Box::new(|| {}), 10, |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("must be suppressed during backoff"))
+        });
         assert_eq!(early, crate::sched::Admission::Unavailable);
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
         let (done_tx, done_rx) = mpsc::channel();
-        let admitted = lane.submit_with(
-            Box::new(move || done_tx.send(()).unwrap()),
-            11,
-            |_| {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                let (tx, rx) = mpsc::sync_channel::<Job>(1);
-                let thread = std::thread::Builder::new()
-                    .name("thegn-msr-inj".into())
-                    .spawn(move || {
-                        while let Ok(job) = rx.recv() {
-                            job();
-                        }
-                    })?;
-                Ok(LaneHandle {
-                    tx,
-                    _thread: thread,
-                })
-            },
-        );
+        let admitted = lane.submit_with(Box::new(move || done_tx.send(()).unwrap()), 11, |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::sync_channel::<Job>(1);
+            let thread = std::thread::Builder::new()
+                .name("thegn-msr-inj".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                })?;
+            Ok(LaneHandle {
+                tx,
+                _thread: thread,
+            })
+        });
         assert_eq!(admitted, crate::sched::Admission::Admitted);
         done_rx
             .recv_timeout(Duration::from_secs(5))

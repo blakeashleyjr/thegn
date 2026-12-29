@@ -53,11 +53,7 @@ const STDERR_TAIL_CAP: u64 = 8 * 1024;
 /// exposes only the low eight bits, so an out-of-range code could otherwise
 /// turn into success (for example, 256 becomes 0).
 fn process_exit_code(code: i32) -> i32 {
-    if (0..=255).contains(&code) {
-        code
-    } else {
-        1
-    }
+    if (0..=255).contains(&code) { code } else { 1 }
 }
 
 /// Pass the normalized status to the process exit function. Keeping the exit
@@ -1353,7 +1349,9 @@ mod tests {
                 pending: &mut pending,
                 delivered: &mut delivered,
             };
-            stream_session(&mut frames, &mut io, &mut output).await.unwrap()
+            stream_session(&mut frames, &mut io, &mut output)
+                .await
+                .unwrap()
         };
 
         let local_status = super::exit_with_status(remote_code, |status| status);
@@ -1364,7 +1362,12 @@ mod tests {
     fn finished_status_bridge_exits_nonzero_for_remote_code_256() {
         use thegn_svc::provider::ExecSessionState as S;
 
-        let (line, remote_code) = super::status_line("7", S::Finished { exit_code: Some(256) });
+        let (line, remote_code) = super::status_line(
+            "7",
+            S::Finished {
+                exit_code: Some(256),
+            },
+        );
         assert_eq!(line, "session 7 finished exit 256");
         let local_status = super::exit_with_status(remote_code, |status| status);
 

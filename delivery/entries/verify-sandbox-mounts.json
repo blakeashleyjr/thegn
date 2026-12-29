@@ -1,0 +1,13 @@
+{
+  "change": "verify-sandbox-mounts",
+  "archive_path": "openspec/changes/archive/2026-10-21-verify-sandbox-mounts/",
+  "lifecycle": "archived",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-124",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Preflight and remedies shipped; Docker Desktop and WSL binds are excluded/best-effort (THE-124)."
+}

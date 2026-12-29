@@ -353,6 +353,10 @@ jobs:
               "archive": archive,
           }, sort_keys=True) + "\n")
           PY
+      # The smoke resolves the same flake output, so it loads the archive staged
+      # above. A failure stops the job before the upload retains anything.
+      - name: Smoke the server image
+        run: bash test/server-image-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-image-${{ needs.admit.outputs.tag }}

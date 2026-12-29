@@ -110,11 +110,7 @@ impl WorkerPane {
 
     /// Apply an asynchronous runtime response. Draft text and sent echoes are
     /// updated only after the provider accepts the operation.
-    pub(crate) fn command_result(
-        &mut self,
-        command: &WorkerCommand,
-        result: Result<(), String>,
-    ) {
+    pub(crate) fn command_result(&mut self, command: &WorkerCommand, result: Result<(), String>) {
         match result {
             Ok(()) => match command {
                 WorkerCommand::Send { message, .. } => {
@@ -129,7 +125,9 @@ impl WorkerPane {
                 }
                 _ => self.status = Some(format!("{} complete", command_name(command))),
             },
-            Err(reason) => self.status = Some(format!("{} failed: {reason}", command_name(command))),
+            Err(reason) => {
+                self.status = Some(format!("{} failed: {reason}", command_name(command)))
+            }
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "change": "the-2612-docs-help-audit",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2612",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Help pages audited against the current CLI, keys and config keys for launch."
+}

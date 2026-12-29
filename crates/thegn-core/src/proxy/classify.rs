@@ -381,9 +381,7 @@ fn contains_availability_keyword(haystack: &str, keyword: &str) -> bool {
         match bytes.get(end) {
             None => true,
             Some(&byte) if !is_identifier(byte) => true,
-            Some(&b's') => bytes
-                .get(end + 1)
-                .is_none_or(|&next| !is_identifier(next)),
+            Some(&b's') => bytes.get(end + 1).is_none_or(|&next| !is_identifier(next)),
             Some(_) => false,
         }
     })
@@ -626,9 +624,18 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         let deep_body = format!(r#"{{"pad":{deep},"error":"insufficient credits"}}"#);
         let bodies: [(&str, &[u8]); 4] = [
-            ("invalid utf-8", &b"{\"pad\":\"\xff\",\"error\":\"insufficient credits\"}"[..]),
-            ("lone surrogate", &br#"{"pad":"\uD800","error":"insufficient credits"}"#[..]),
-            ("number out of range", &br#"{"pad":1e400,"error":"insufficient credits"}"#[..]),
+            (
+                "invalid utf-8",
+                &b"{\"pad\":\"\xff\",\"error\":\"insufficient credits\"}"[..],
+            ),
+            (
+                "lone surrogate",
+                &br#"{"pad":"\uD800","error":"insufficient credits"}"#[..],
+            ),
+            (
+                "number out of range",
+                &br#"{"pad":1e400,"error":"insufficient credits"}"#[..],
+            ),
             ("excessive nesting", deep_body.as_bytes()),
         ];
         for (name, body) in bodies {

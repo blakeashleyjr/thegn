@@ -194,7 +194,7 @@ PY
     sleep 0.1
   done
   provider_port="$(cat "$provider_port_file" 2>/dev/null || true)"
-  if ! [[ "$provider_port" =~ ^[0-9]+$ ]]; then
+  if ! [[ $provider_port =~ ^[0-9]+$ ]]; then
     echo 'FAIL: loopback provider stand-in did not start' >&2
     return 1
   fi

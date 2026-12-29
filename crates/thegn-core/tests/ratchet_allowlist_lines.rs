@@ -28,9 +28,8 @@ fn ratchet_allowlists_have_no_duplicate_lines() {
         .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()));
     let mut files_found = 0;
     for entry in entries {
-        let entry = entry.unwrap_or_else(|error| {
-            panic!("read entry in {}: {error}", directory.display())
-        });
+        let entry =
+            entry.unwrap_or_else(|error| panic!("read entry in {}: {error}", directory.display()));
         let name = entry.file_name();
         if !name.to_string_lossy().ends_with("-ratchet.txt") {
             continue;

@@ -143,9 +143,9 @@ pub fn provider_base(name: &str) -> &str {
 pub fn split_keys(raw: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for k in raw.split(|character: char| {
-        character.is_whitespace() || matches!(character, ',' | ';')
-    }) {
+    for k in
+        raw.split(|character: char| character.is_whitespace() || matches!(character, ',' | ';'))
+    {
         let k = k.trim();
         if k.is_empty() || !seen.insert(k.to_string()) {
             continue;

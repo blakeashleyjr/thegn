@@ -1,0 +1,12 @@
+{
+  "change": "add-batteries-included-bundles",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-15",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Complete reproducible batteries-included platform bundles and clean-host proof."
+}

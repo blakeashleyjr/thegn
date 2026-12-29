@@ -1,0 +1,12 @@
+{
+  "change": "add-viewers-and-quick-open",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-135",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Viewer and ranking foundations shipped; external PDF and Mermaid rendering requires usable containment and reports safe refusal fallbacks; drag targets remain."
+}

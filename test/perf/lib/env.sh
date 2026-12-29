@@ -269,7 +269,7 @@ perf_cleanup() {
     if [ -n "${PERF_OWNED_DAEMON_PIDFILE:-}" ]; then
       local daemon_pid daemon_tick daemon_owner
       daemon_pid="$(cat "$PERF_OWNED_DAEMON_PIDFILE" 2>/dev/null || true)"
-      if [[ "$daemon_pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$daemon_pid" ] &&
+      if [[ $daemon_pid =~ ^[0-9]+$ ]] && [ -d "/proc/$daemon_pid" ] &&
         tr '\0' ' ' <"/proc/$daemon_pid/cmdline" 2>/dev/null | grep -Fq -- "${PERF_OWNED_DAEMON_SOCKET:-}"; then
         kill -TERM "$daemon_pid" 2>/dev/null || true
         for ((daemon_tick = 0; daemon_tick < 50; daemon_tick++)); do
@@ -348,7 +348,6 @@ PERF_COLLECTORS=()
 perf_register_collector() {
   PERF_COLLECTORS+=("$1")
 }
-
 
 # Kill only pause processes whose environment belongs to this fixture. The
 # first cleanup pass waits briefly for the namespace mount to be released;

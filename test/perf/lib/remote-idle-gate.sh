@@ -8,14 +8,14 @@ perf_remote_idle_gate() {
     echo "FAIL: remote-idle fixture component state is $fixture_state, expected ready" >&2
     failed=1
   fi
-  if [ "$trace_status" != measured ] || ! [[ "$spawn_count" =~ ^[0-9]+$ ]]; then
+  if [ "$trace_status" != measured ] || ! [[ $spawn_count =~ ^[0-9]+$ ]]; then
     echo "FAIL: remote-idle spawn trace is unavailable (status=$trace_status count=$spawn_count)" >&2
     failed=1
   elif [ "$spawn_count" -ne 0 ]; then
     echo "FAIL: remote-idle counted $spawn_count process spawns in the measured window" >&2
     failed=1
   fi
-  if ! [[ "$wake_rate" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! [[ "$wake_ceiling" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  if ! [[ $wake_rate =~ ^[0-9]+([.][0-9]+)?$ ]] || ! [[ $wake_ceiling =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     echo "FAIL: remote-idle wake sample is unavailable (rate=$wake_rate ceiling=$wake_ceiling)" >&2
     failed=1
   elif awk -v rate="$wake_rate" -v ceiling="$wake_ceiling" 'BEGIN { exit !(rate > ceiling) }'; then

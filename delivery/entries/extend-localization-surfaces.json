@@ -1,0 +1,12 @@
+{
+  "change": "extend-localization-surfaces",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-51",
+      "project": "Plugin UI Platform"
+    }
+  ],
+  "summary": "Complete runtime TUI localization and define plugin-visible string participation."
+}

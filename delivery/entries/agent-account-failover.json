@@ -1,0 +1,13 @@
+{
+  "change": "agent-account-failover",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2769",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Route agent-run roles through ordered harness/account/model backends using per-account usage headroom, quota cooldowns and dispatch attribution.",
+  "delivered_at": "2026-11-26"
+}

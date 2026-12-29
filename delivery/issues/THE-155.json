@@ -1,0 +1,7 @@
+{
+  "issue": "THE-155",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "harden-remote-exec-and-sync-journal"
+  ]
+}

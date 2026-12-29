@@ -694,8 +694,14 @@ fn mine_global_worktree_path_is_ambiguous_when_accounts_share_an_issue_id() {
         account: Some("home".into()),
         ..work.clone()
     };
-    assert!(mine_issue_id_has_multiple_accounts(&[work.clone(), home], "linear:ENG-1"));
-    assert!(!mine_issue_id_has_multiple_accounts(&[work], "linear:ENG-1"));
+    assert!(mine_issue_id_has_multiple_accounts(
+        &[work.clone(), home],
+        "linear:ENG-1"
+    ));
+    assert!(!mine_issue_id_has_multiple_accounts(
+        &[work],
+        "linear:ENG-1"
+    ));
 }
 
 fn seed() -> IssueAgentContext {
@@ -791,7 +797,8 @@ fn repeated_start_for_the_same_account_issue_is_rejected_while_pending() {
         "linear:ENG-42",
         Some(&issue_ref)
     ));
-    let other_account = thegn_core::issue::IssueRef::new("linear", "home", "linear:ENG-42").unwrap();
+    let other_account =
+        thegn_core::issue::IssueRef::new("linear", "home", "linear:ENG-42").unwrap();
     assert!(!issue_start_is_pending(
         &by_generation,
         "linear:ENG-42",
@@ -883,11 +890,7 @@ fn start_from_issue_roots_at_the_workspace_not_the_focused_branch_checkout() {
     let legacy = crate::session::Session {
         id: "default".into(),
         worktrees: vec![
-            crate::session::WorktreeGroup::new(
-                "repo/home",
-                crate::session::GroupKind::Home,
-                "",
-            ),
+            crate::session::WorktreeGroup::new("repo/home", crate::session::GroupKind::Home, ""),
             crate::session::WorktreeGroup::new(
                 "repo/feat",
                 crate::session::GroupKind::Branch,
@@ -911,7 +914,10 @@ fn branch_from_issue_resolves_a_linked_checkout_to_its_main_worktree() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
 
-    #[expect(clippy::disallowed_methods, reason = "test fixture creates an isolated git repo")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates an isolated git repo"
+    )]
     let run_git = |args: &[&str]| {
         assert!(
             thegn_core::util::git_cmd(&root)
@@ -945,7 +951,10 @@ fn start_root_resolves_linked_checkout_and_subdirectory_to_main_worktree() {
     std::fs::create_dir_all(&subdir).unwrap();
     std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
 
-    #[expect(clippy::disallowed_methods, reason = "test fixture creates an isolated git repo")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates an isolated git repo"
+    )]
     let run_git = |args: &[&str]| {
         assert!(
             thegn_core::util::git_cmd(&root)
@@ -1006,7 +1015,10 @@ fn failing_dispatch_fixture() -> FailingDispatchFixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("main");
     std::fs::create_dir_all(&root).unwrap();
-    #[expect(clippy::disallowed_methods, reason = "test fixture creates an isolated git repo")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates an isolated git repo"
+    )]
     let run_git = |args: &[&str]| {
         assert!(
             thegn_core::util::git_cmd(&root)
@@ -1025,7 +1037,14 @@ fn failing_dispatch_fixture() -> FailingDispatchFixture {
     let wt = root.join(".worktrees").join(FAILED_DISPATCH_BRANCH);
     std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
     let wt_arg = wt.to_string_lossy().into_owned();
-    run_git(&["worktree", "add", "-q", "-b", FAILED_DISPATCH_BRANCH, &wt_arg]);
+    run_git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        FAILED_DISPATCH_BRANCH,
+        &wt_arg,
+    ]);
     let mut cfg = Config::default();
     cfg.hooks.post_create = vec![thegn_core::hooks::HookEntry::Spec(
         thegn_core::hooks::HookEntrySpec {
@@ -1070,9 +1089,7 @@ fn failed_waiting_post_create_rolls_back_a_dispatch_and_its_new_link() {
     .unwrap();
     let id = db
         .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
-            issue_id,
-            &wt_str,
-            "claude",
+            issue_id, &wt_str, "claude",
         ))
         .unwrap();
     let link_inserted = db.link_issue_if_absent(&wt_str, issue_id).unwrap();
@@ -1139,14 +1156,15 @@ fn pre_existing_scoped_issue_link_survives_a_failed_dispatch() {
     .unwrap();
     let id = db
         .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
-            issue_id,
-            &wt_str,
-            "claude",
+            issue_id, &wt_str, "claude",
         ))
         .unwrap();
     db.link_issue_ref(&wt_str, &scoped).unwrap();
     let link_inserted = db.link_issue_if_absent(&wt_str, issue_id).unwrap();
-    assert!(!link_inserted, "the dispatch must not claim the existing link");
+    assert!(
+        !link_inserted,
+        "the dispatch must not claim the existing link"
+    );
     let report = crate::worktree_lifecycle::schedule_post_create(
         &cfg,
         &root,
@@ -1190,9 +1208,7 @@ fn rolled_back_dispatch_retires_only_its_newly_inserted_link() {
     let wt = "/wt/dispatch-rollback";
     let issue_id = "linear:ENG-9";
     let id = db
-        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
-            issue_id, wt, "claude",
-        ))
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(issue_id, wt, "claude"))
         .unwrap();
     let link_inserted = db.link_issue_if_absent(wt, issue_id).unwrap();
     assert!(link_inserted);
@@ -1212,9 +1228,7 @@ fn rolled_back_dispatch_preserves_a_concurrent_status_verdict() {
     let wt = "/wt/dispatch-concurrent";
     let issue_id = "linear:ENG-9";
     let id = db
-        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
-            issue_id, wt, "claude",
-        ))
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(issue_id, wt, "claude"))
         .unwrap();
     let link_inserted = db.link_issue_if_absent(wt, issue_id).unwrap();
     assert!(link_inserted);
