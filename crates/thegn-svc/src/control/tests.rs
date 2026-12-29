@@ -7282,7 +7282,61 @@ async fn relay_policy_custom_unreachable_relay_times_out_naming_url() {
         message.contains(relay_url.as_str()),
         "error must name the relay URL: {message}"
     );
+    assert!(
+        err.is::<super::iroh::RelayUnreachable>(),
+        "callers tell a relay timeout from a fatal error by type"
+    );
     endpoint.close().await;
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn control_address_when_online_resolves_after_late_relay() {
+    use super::iroh::{
+        RelayPolicy, RelayUnreachable, bind_control, control_address, control_address_when_online,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let (_map, upstream, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let upstream_port = upstream.port().unwrap();
+        // A front for the relay that drops every connection until `up` is set:
+        // a relay outage that ends while the endpoint is running.
+        let front = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = front.local_addr().unwrap().port();
+        let up = std::sync::Arc::new(AtomicBool::new(false));
+        let gate = up.clone();
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut client, _)) = front.accept().await {
+                if !gate.load(Ordering::Acquire) {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut relay = tokio::net::TcpStream::connect(("127.0.0.1", upstream_port))
+                        .await
+                        .unwrap();
+                    drop(tokio::io::copy_bidirectional(&mut client, &mut relay).await);
+                });
+            }
+        });
+        let relay_url: iroh::RelayUrl = format!("https://127.0.0.1:{port}").parse().unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let endpoint = bind_control([8; 32], &policy).await.unwrap();
+        let err = control_address(&endpoint, &policy).await.unwrap_err();
+        assert!(err.is::<RelayUnreachable>(), "{err:#}");
+
+        up.store(true, Ordering::Release);
+        let address = control_address_when_online(&endpoint, &policy)
+            .await
+            .unwrap();
+        assert_eq!(address.relay_urls().next(), Some(&relay_url));
+        endpoint.close().await;
+        proxy.abort();
+    })
+    .await
+    .expect("the endpoint reaches a relay that comes up late");
 }
 
 #[cfg(feature = "iroh")]

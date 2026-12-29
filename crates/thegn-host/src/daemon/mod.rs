@@ -1634,6 +1634,41 @@ fn shell_quote_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Print the peer id, addresses and invitation command of the Iroh listener.
+#[cfg(feature = "iroh")]
+fn announce_iroh_control(
+    address: &iroh::EndpointAddr,
+    policy: &thegn_svc::control::iroh::RelayPolicy,
+) -> Result<()> {
+    let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
+    let relay_urls: Vec<String> = address.relay_urls().map(ToString::to_string).collect();
+    if *policy == thegn_svc::control::iroh::RelayPolicy::Disabled {
+        thegn_core::outln!("direct Iroh control peer: {}", address.id);
+    } else {
+        thegn_core::outln!("Iroh control peer: {} (relay mode)", address.id);
+    }
+    for address in &addresses {
+        thegn_core::outln!("  direct address: {address}");
+    }
+    for relay_url in &relay_urls {
+        thegn_core::outln!("  relay URL: {relay_url}");
+    }
+    if !addresses.is_empty() || !relay_urls.is_empty() {
+        thegn_core::outln!(
+            "create a protected direct invitation: {}",
+            direct_invitation_command(
+                &std::env::current_exe().context("resolve current CLI executable")?,
+                &thegn_core::profile::name(),
+                &address.id.to_string(),
+                &addresses,
+                &relay_urls,
+                admin_wrapper_from_env().as_deref(),
+            )
+        );
+    }
+    Ok(())
+}
+
 /// `[lead] token_ttl_secs` for a listener's sliding Lead-token refresh; `0`
 /// (no slide) without a configured Lead.
 fn lead_token_ttl_secs(cfg: &Config) -> u64 {
@@ -2351,74 +2386,35 @@ async fn run(
             let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
             let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
+            // The health listener starts before the Iroh setup, so `/ready` can
+            // report a relay that is down at boot. The probe reads "not
+            // connected" until the endpoint below is bound.
             #[cfg(feature = "iroh")]
-            let mut relay_probe = health::probe(health::Check::disabled);
-            #[cfg(not(feature = "iroh"))]
-            let relay_probe = health::probe(health::Check::disabled);
+            let relay_endpoint = Arc::new(std::sync::OnceLock::<iroh::Endpoint>::new());
             #[cfg(feature = "iroh")]
-            if let Some(policy) = iroh_policy {
-                let endpoint =
-                    thegn_svc::control::iroh::bind_control(direct_control_secret()?, &policy)
-                        .await?;
-                let relay_configured = policy != thegn_svc::control::iroh::RelayPolicy::Disabled;
-                let health_endpoint = endpoint.clone();
-                relay_probe = health::probe(move || {
+            let relay_probe = {
+                let relay_configured = iroh_policy.as_ref().is_some_and(|policy| {
+                    *policy != thegn_svc::control::iroh::RelayPolicy::Disabled
+                });
+                let relay_endpoint = relay_endpoint.clone();
+                health::probe(move || {
+                    use iroh::Watcher as _;
                     if !relay_configured {
                         return health::Check::disabled();
                     }
-                    use iroh::Watcher as _;
-                    let mut watcher = health_endpoint.home_relay_status();
-                    if watcher.get().iter().any(|status| status.is_connected()) {
+                    let connected = relay_endpoint.get().is_some_and(|endpoint| {
+                        let mut watcher = endpoint.home_relay_status();
+                        watcher.get().iter().any(|status| status.is_connected())
+                    });
+                    if connected {
                         health::Check::ready()
                     } else {
                         health::Check::failed("configured Iroh relay is not connected")
                     }
-                });
-                let address = thegn_svc::control::iroh::control_address(&endpoint, &policy).await?;
-                let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
-                let relay_urls: Vec<String> =
-                    address.relay_urls().map(ToString::to_string).collect();
-                if policy == thegn_svc::control::iroh::RelayPolicy::Disabled {
-                    thegn_core::outln!("direct Iroh control peer: {}", address.id);
-                } else {
-                    thegn_core::outln!("Iroh control peer: {} (relay mode)", address.id);
-                }
-                for address in &addresses {
-                    thegn_core::outln!("  direct address: {address}");
-                }
-                for relay_url in &relay_urls {
-                    thegn_core::outln!("  relay URL: {relay_url}");
-                }
-                if policy == thegn_svc::control::iroh::RelayPolicy::N0 {
-                    thegn_core::outln!(
-                        "WARNING: serve.iroh.relay = \"n0\" uses n0's public third-party relays; they see connection metadata (IP addresses, timing, volume) but not content"
-                    );
-                }
-                if !addresses.is_empty() || !relay_urls.is_empty() {
-                    thegn_core::outln!(
-                        "create a protected direct invitation: {}",
-                        direct_invitation_command(
-                            &std::env::current_exe().context("resolve current CLI executable")?,
-                            &thegn_core::profile::name(),
-                            &address.id.to_string(),
-                            &addresses,
-                            &relay_urls,
-                            admin_wrapper_from_env().as_deref(),
-                        )
-                    );
-                }
-                let shutdown_direct = shutdown.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = shutdown_direct.cancelled_owned() => {}
-                        result = thegn_svc::control::iroh::serve(endpoint, direct_state) => {
-                            if let Err(error) = result {
-                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
-                            }
-                        }
-                    }
-                });
-            }
+                })
+            };
+            #[cfg(not(feature = "iroh"))]
+            let relay_probe = health::probe(health::Check::disabled);
             if let Some(health_bind) = health_bind {
                 let db_probe = health::db_probe(db.clone());
                 let daemon_probe = {
@@ -2457,6 +2453,61 @@ async fn run(
                 thegn_core::outln!(
                     "health probe listening on {health_actual} (GET /health, /ready)"
                 );
+            }
+            #[cfg(feature = "iroh")]
+            if let Some(policy) = iroh_policy {
+                use thegn_svc::control::iroh as control_iroh;
+
+                let endpoint =
+                    control_iroh::bind_control(direct_control_secret()?, &policy).await?;
+                relay_endpoint.get_or_init(|| endpoint.clone());
+                if policy == control_iroh::RelayPolicy::N0 {
+                    thegn_core::outln!(
+                        "WARNING: serve.iroh.relay = \"n0\" uses n0's public third-party relays; they see connection metadata (IP addresses, timing, volume) but not content"
+                    );
+                }
+                match control_iroh::control_address(&endpoint, &policy).await {
+                    Ok(address) => announce_iroh_control(&address, &policy)?,
+                    // A relay outage degrades serve instead of ending it: local
+                    // admin, TCP and direct peers keep working, and the endpoint
+                    // keeps dialing the relay.
+                    Err(error) if error.is::<control_iroh::RelayUnreachable>() => {
+                        tracing::warn!(target: "thegn::daemon", %error, "Iroh relay unreachable at startup; serving without it");
+                        thegn_core::outln!(
+                            "WARNING: {error}; serving without the relay until it connects"
+                        );
+                        let endpoint = endpoint.clone();
+                        let shutdown = shutdown.clone();
+                        tokio::spawn(async move {
+                            let announced = tokio::select! {
+                                () = shutdown.cancelled_owned() => return,
+                                address = control_iroh::control_address_when_online(&endpoint, &policy) => {
+                                    address.and_then(|address| announce_iroh_control(&address, &policy))
+                                }
+                            };
+                            match announced {
+                                Ok(()) => {
+                                    tracing::info!(target: "thegn::daemon", "Iroh relay connected after startup");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "could not announce the Iroh control address");
+                                }
+                            }
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+                let shutdown_direct = shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = shutdown_direct.cancelled_owned() => {}
+                        result = control_iroh::serve(endpoint, direct_state) => {
+                            if let Err(error) = result {
+                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
+                            }
+                        }
+                    }
+                });
             }
             let shutdown_tcp = shutdown.clone();
             tokio::spawn(async move {

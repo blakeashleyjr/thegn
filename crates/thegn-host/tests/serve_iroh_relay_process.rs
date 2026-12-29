@@ -10,6 +10,9 @@
 //! is the same for both listeners. They share one `ControlState` and router.
 //! The test dials Iroh itself with fixed secret keys, because
 //! `ControlClient`'s Iroh path binds a fresh random key per request.
+//!
+//! The last tests do run `serve --iroh-relay`, with a relay that is down
+//! (THE-4609): that must degrade serve, and only a bad config may end it.
 #![cfg(all(target_os = "linux", feature = "iroh"))]
 
 use std::io::{BufRead, BufReader};
@@ -123,6 +126,19 @@ impl Fixture {
         for name in ["cwd", "config", "state", "cache", "local", "home"] {
             std::fs::create_dir(path.join(name)).unwrap();
         }
+        // An isolated instance: `serve` refuses roots without matching markers.
+        for root in ["state/thegn", "config/thegn", "app"] {
+            let root = path.join(root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("instance"),
+                "dev 00000000-0000-5000-8000-000000004609\n",
+            )
+            .unwrap();
+        }
+        // Created up front: serve's own first launch on an empty state root
+        // leaves a half-initialised database behind and refuses to start.
+        drop(thegn_core::db::Db::open_at(&path.join("state/thegn/thegn.db")).unwrap());
         Self {
             _root: root,
             runtime,
@@ -139,6 +155,7 @@ impl Fixture {
             .env("HOME", self.path.join("home"))
             .env("THEGN_DIR", self.path.join("app"))
             .env("THEGN_CHANNEL", "dev")
+            .env("THEGN_INSTANCE", "dev")
             .env("XDG_CONFIG_HOME", self.path.join("config"))
             .env("XDG_STATE_HOME", self.path.join("state"))
             .env("XDG_CACHE_HOME", self.path.join("cache"))
@@ -618,4 +635,184 @@ async fn bound_peer_remains_usable_over_iroh_http() {
         "bound peer GET /v1/sessions over Iroh HTTP: {body}"
     );
     paired.finish();
+}
+
+impl Fixture {
+    fn serve_relay(&self, relay_url: &str) -> Command {
+        let config_dir = self.path.join("config/thegn");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[serve]\nhealth_bind = \"127.0.0.1:0\"\n\n[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [{relay_url:?}]\n"
+            ),
+        )
+        .unwrap();
+        let stderr = std::fs::File::create(self.stderr_path()).unwrap();
+        let mut command = self.base();
+        command
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1:0",
+                "--iroh-relay",
+                "--no-pair-url",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(stderr);
+        command
+    }
+
+    fn socket_path(&self) -> PathBuf {
+        fn find(dir: &Path) -> Option<PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.file_name().is_some_and(|name| name == "daemon.sock") {
+                    return Some(path);
+                }
+                if path.is_dir()
+                    && let Some(found) = find(&path)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        find(self.runtime.path()).expect("serve creates its Unix socket under XDG_RUNTIME_DIR")
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_stays_up_degraded_when_the_relay_is_unreachable_at_startup() {
+    // A bound port that never accepts: the relay handshake cannot complete, and
+    // no other process can take the port while the test runs.
+    let dead_relay = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let relay_url = format!("https://{}", dead_relay.local_addr().unwrap());
+    let fixture = Fixture::new();
+    let mut child = ServerChild {
+        child: fixture.serve_relay(&relay_url).spawn().unwrap(),
+        finished: false,
+    };
+    let stdout = child.child.stdout.take().expect("serve stdout is piped");
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("thegn-t-relayout".into())
+        .spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut lines = Vec::<String>::new();
+    while Instant::now() < deadline
+        && !lines
+            .iter()
+            .any(|line| line.starts_with("thegn control backend listening on "))
+    {
+        match line_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(line) => lines.push(line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let position = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?} in {lines:#?}\n{}", fixture.stderr()))
+    };
+    position("thegn control backend listening on ");
+    let warning = position("did not reach a home relay");
+    assert!(lines[warning].contains(&relay_url), "{}", lines[warning]);
+    let health_line = position("health probe listening on ");
+    assert!(
+        health_line < warning,
+        "the health listener starts before the relay wait: {lines:#?}"
+    );
+    let health: SocketAddr = lines[health_line]
+        .split_once("listening on ")
+        .and_then(|(_, rest)| rest.split_once(" ("))
+        .map(|(addr, _)| addr.parse().unwrap())
+        .expect("health line contains a bound address");
+
+    let http = http_client();
+    let live = http
+        .get(format!("http://{health}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.status().as_u16(), 200);
+    let ready = http
+        .get(format!("http://{health}/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status().as_u16(), 503);
+    let ready: serde_json::Value = ready.json().await.unwrap();
+    assert_eq!(ready["checks"]["relay"]["ready"], false, "{ready}");
+    assert_eq!(
+        ready["checks"]["relay"]["reason"], "configured Iroh relay is not connected",
+        "{ready}"
+    );
+    assert_eq!(ready["checks"]["db"]["ready"], true, "{ready}");
+    assert_eq!(ready["checks"]["daemon"]["ready"], true, "{ready}");
+
+    let local = thegn_svc::control::client::ControlClient::new(
+        thegn_svc::control::client::ControlAddr::Unix(fixture.socket_path()),
+    );
+    tokio::time::timeout(Duration::from_secs(10), local.me())
+        .await
+        .expect("control socket answers within 10s")
+        .expect("local admin works without the relay");
+
+    assert!(
+        child.child.try_wait().unwrap().is_none(),
+        "serve is still running"
+    );
+    let status = child
+        .terminate()
+        .expect("normal SIGTERM exit within five seconds");
+    assert!(status.success(), "serve exits cleanly on SIGTERM: {status}");
+    drop(line_rx);
+    reader.join().unwrap();
+}
+
+#[test]
+fn serve_with_an_invalid_relay_url_fails_startup() {
+    let fixture = Fixture::new();
+    let mut child = ServerChild {
+        child: fixture
+            .serve_relay("http://relay.example.com")
+            // Prints the refusal's cause instead of only the generic message.
+            .env("THEGN_LOG", "warn")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+        finished: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.child.try_wait().unwrap() {
+            child.finished = true;
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve must refuse an invalid relay URL\n{}",
+            fixture.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success(), "{status}");
+    let stderr = fixture.stderr();
+    assert!(stderr.contains("configuration refused"), "{stderr}");
 }

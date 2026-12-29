@@ -510,7 +510,10 @@ control listener with the `[serve.iroh]` relay policy: `custom` uses
 `relay_urls`, `n0` uses n0's public relays (startup warns that they see
 connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
-relay URL. This mode cannot be combined with `--iroh-direct` and is available
+relay URL. If no relay answers within 5 seconds, `serve` warns and keeps
+running: local admin, TCP and direct peers still work, `/ready` returns 503,
+and the relay details are printed once it connects. An invalid relay URL still
+fails startup. This mode cannot be combined with `--iroh-direct` and is available
 on the dev channel only. Supply at least one `--address` or `--relay-url`.
 Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
