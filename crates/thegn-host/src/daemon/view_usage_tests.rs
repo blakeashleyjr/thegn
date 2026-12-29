@@ -10,7 +10,7 @@ use thegn_core::view::UsageView;
 
 use super::*;
 use crate::daemon::in_process::InProcessSeed;
-use crate::testenv::IsolatedState;
+use crate::daemon::support::IsolatedState;
 
 fn service(state: &IsolatedState, config: Config) -> Arc<DaemonService> {
     DaemonService::new_in_process(InProcessSeed {

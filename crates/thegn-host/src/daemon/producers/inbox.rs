@@ -434,7 +434,7 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = cfg(&["work"]);
         let (outcome, submitted) = run(&cfg, 1_000_000, Ok(page(0..30)));
         assert_eq!(outcome, TickOutcome::Done { work: 0 });
@@ -478,7 +478,7 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = cfg(&["work", "personal", "empty"]);
         let empty = InboxPage::default();
         let outcome = tick_with(
@@ -511,7 +511,7 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = cfg(&["work", "personal", "empty"]);
         let empty = InboxPage::default();
         tick_with(
@@ -686,7 +686,7 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = cfg(&["work"]);
         run(&cfg, 0, Ok(page(0..2)));
         let db = Db::open().unwrap();
@@ -734,7 +734,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let token = "todoist-lane-token-2215";
-        let _state = crate::testenv::IsolatedState::with_env(&[("THE_2215_TODOIST_TOKEN", token)]);
+        let _state = crate::daemon::support::IsolatedState::with_env(&[(
+            "THE_2215_TODOIST_TOKEN",
+            token,
+        )]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -864,7 +867,7 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = cfg(&["work"]);
         run(&cfg, 0, Ok(page(0..3)));
         let db = Db::open().unwrap();
@@ -895,7 +898,7 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg = cfg(&["work"]);
         run(&cfg, 0, Ok(page(0..1)));
         run(&cfg, 300_000, Err(InboxError::Auth("expired token".into())));
@@ -921,7 +924,7 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         *CURSOR
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1112,7 +1115,7 @@ esac
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         run(&cfg(&["a", "b"]), 0, Ok(page(0..1)));
         let db = Db::open().unwrap();
         assert_eq!(db.inbox_states().unwrap().len(), 2);
@@ -1133,7 +1136,7 @@ esac
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let cfg1 = cfg(&["work"]);
         run(&cfg1, 0, Ok(page(0..2)));
         let mut changed = (*cfg1).clone();
@@ -1150,7 +1153,7 @@ esac
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         *CURSOR
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
