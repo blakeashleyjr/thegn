@@ -866,7 +866,9 @@ fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u6
         // Keyed by pid, not summed: main tracks the live process SET so a
         // pane that exited stops contributing (see the linux arm).
         if let Some(jiffies) = macos_cpu_jiffies(pid) {
-            out.entry(wt.clone()).or_default().insert(pid as u32, jiffies);
+            out.entry(wt.clone())
+                .or_default()
+                .insert(pid as u32, jiffies);
         }
     }
     out
@@ -994,7 +996,9 @@ fn attribute_sysinfo_rows<'a>(
         // (CLK_TCK = 100, i.e. 10ms each). Convert ms → jiffy-equivalents so the
         // same threshold means the same fraction of a core on both platforms;
         // otherwise Windows would flip 'busy' at 1/10th the intended CPU.
-        out.entry(wt.clone()).or_default().insert(row.pid, row.cpu_ms / 10);
+        out.entry(wt.clone())
+            .or_default()
+            .insert(row.pid, row.cpu_ms / 10);
     }
     out
 }
@@ -1492,10 +1496,11 @@ fn save_refresh(path: &Path, snap: &Snapshot) -> bool {
         .and_then(|json| {
             let (tmp, tag) = write_synced_tmp_bytes(path, &json)?;
             if !backup_is_current(path, snap)
-                && let Err(error) = publish_backup_bytes(path, &tag, &json) {
-                    let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
-                    return Err(error);
-                }
+                && let Err(error) = publish_backup_bytes(path, &tag, &json)
+            {
+                let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
+                return Err(error);
+            }
             crate::fsperm::rename_replace(&tmp, path).inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
             })
@@ -1526,9 +1531,10 @@ fn backup_is_current(path: &Path, snap: &Snapshot) -> bool {
             return true;
         }
         let fresh_at = e.last_active_at.unwrap_or(snap.polled_at);
-        backup.worktrees.get(wt).is_some_and(|b| {
-            b.last_active_at.unwrap_or(backup.polled_at) == fresh_at
-        })
+        backup
+            .worktrees
+            .get(wt)
+            .is_some_and(|b| b.last_active_at.unwrap_or(backup.polled_at) == fresh_at)
     })
 }
 
@@ -3395,10 +3401,7 @@ mod tests {
             1000.0,
             |targets| {
                 if targets.iter().any(|(_, name)| name == &worktree) {
-                    BTreeMap::from([(
-                        worktree.clone(),
-                        BTreeMap::from([(7_u32, 100_u64)]),
-                    )])
+                    BTreeMap::from([(worktree.clone(), BTreeMap::from([(7_u32, 100_u64)]))])
                 } else {
                     BTreeMap::new()
                 }
@@ -3412,10 +3415,7 @@ mod tests {
             1001.0,
             |targets| {
                 if targets.iter().any(|(_, name)| name == &worktree) {
-                    BTreeMap::from([(
-                        worktree.clone(),
-                        BTreeMap::from([(7_u32, 200_u64)]),
-                    )])
+                    BTreeMap::from([(worktree.clone(), BTreeMap::from([(7_u32, 200_u64)]))])
                 } else {
                     BTreeMap::new()
                 }

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2773",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "bound-idle-worktree-refresh"
+  ]
+}

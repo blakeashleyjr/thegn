@@ -767,7 +767,12 @@ mod tests {
         stdin_resume_tx.send(()).unwrap();
         stdout_resume_tx.send(()).unwrap();
         process.stdin.as_mut().unwrap().worker.cancel_error_override = None;
-        process.stdout.as_mut().unwrap().worker.cancel_error_override = None;
+        process
+            .stdout
+            .as_mut()
+            .unwrap()
+            .worker
+            .cancel_error_override = None;
         process.leader.terminate().unwrap();
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())

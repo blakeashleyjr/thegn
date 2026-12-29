@@ -5,10 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thegn_metrics::collect::{
-    Collector, TickCtx,
-    env::Env,
-    frame::MonitorFrame,
-    health::Health,
+    Collector, TickCtx, env::Env, frame::MonitorFrame, health::Health,
     linux::uptime::UptimeCollector,
 };
 

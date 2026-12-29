@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2833",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "classify-agent-attempt-failures"
+  ]
+}

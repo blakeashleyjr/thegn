@@ -1,0 +1,48 @@
+{
+  "change": "add-cloud-workers",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2851",
+      "project": "Client API & Remote Access"
+    },
+    {
+      "issue": "THE-2874",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2876",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2877",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2880",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2881",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2882",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2868",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2875",
+      "project": "Thegn hosted execution — pools and recovery"
+    },
+    {
+      "issue": "THE-2887",
+      "project": "Thegn hosted execution — pools and recovery"
+    }
+  ],
+  "summary": "Substrate-free worker contract and routing policy, with Codex Cloud and OpenAI Agents kind registration, config, admission, and channel gating; provider adapters and transport verification remain open."
+}

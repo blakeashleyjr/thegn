@@ -1,0 +1,6 @@
+{
+  "issue": "THE-1675",
+  "project": "Plugin UI Platform",
+  "changes": [],
+  "no_spec_rationale": "Not started: its proposal follows the add-plugin-app-tabs landing (THE-1673)."
+}

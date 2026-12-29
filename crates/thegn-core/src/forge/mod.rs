@@ -445,6 +445,13 @@ pub trait Forge: Probe + Send + Sync {
 
     // --- misc -----------------------------------------------------------------
 
+    /// Whether [`mentions`](Forge::mentions) for `loc` would send a request
+    /// now. Local checks only: false for a forge without mentions, an origin it
+    /// refuses, or a transport that is holding requests.
+    fn mentions_ready(&self, _loc: &GitLoc) -> bool {
+        false
+    }
+
     /// Mentions of the caller in `repo` (`(title, url)`), newest first.
     fn mentions(&self, _loc: &GitLoc, _repo: &RepoRef) -> Result<Vec<Mention>, ForgeError> {
         unsupported!("mentions")

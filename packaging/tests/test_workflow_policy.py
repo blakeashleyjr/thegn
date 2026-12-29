@@ -336,6 +336,30 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual("${{ needs.admit.outputs.sha }}", steps[source_index]["with"]["ref"])
                 self.assertIn("gh-retry.sh", steps[stage_index]["run"])
 
+    def test_server_image_smoke_gates_artifact_retention(self) -> None:
+        steps = read_workflow("release.yml")["jobs"]["server-image"]["steps"]
+        build_index = next(
+            index for index, step in enumerate(steps) if step.get("name") == "Build versioned OCI archive"
+        )
+        smoke_indexes = [
+            index
+            for index, step in enumerate(steps)
+            if step.get("run", "").strip() == "bash test/server-image-smoke.sh"
+        ]
+        upload_indexes = [
+            index
+            for index, step in enumerate(steps)
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        self.assertEqual(1, len(smoke_indexes))
+        self.assertEqual(1, len(upload_indexes))
+        self.assertLess(build_index, smoke_indexes[0])
+        self.assertLess(smoke_indexes[0], upload_indexes[0])
+        # A failing smoke stops the upload only while neither step opts out.
+        for index in (smoke_indexes[0], upload_indexes[0]):
+            self.assertNotIn("continue-on-error", steps[index])
+            self.assertNotIn("if", steps[index])
+
     def test_external_publication_uses_trusted_workflow_checkout(self) -> None:
         workflow = read_workflow("release.yml")
         for job_name in ("publish-homebrew", "publish-aur", "aur-srcinfo"):

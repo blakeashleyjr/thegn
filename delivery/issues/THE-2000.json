@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2000",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "optimize-pane-damage"
+  ]
+}

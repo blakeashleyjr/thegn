@@ -15,11 +15,15 @@ All notable changes to **thegn** are documented here. The format follows
 
 - Opening the state database no longer re-reads every page on each open. The integrity check runs once per process for each database file, and again after a schema change or file replacement.
 - GUI: control requests are built from typed `thegn-client` routes.
+- The release gate now typechecks `thegn-host` for both macOS and Windows, and fails when it cannot check one of them.
 - `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
 
 ### Fixed
 
+- `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
+
 - `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
+- The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
 - A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 - The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.

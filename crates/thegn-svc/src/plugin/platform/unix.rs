@@ -362,12 +362,19 @@ pub(crate) fn merge_tracked(into: &mut Vec<(libc::pid_t, u64)>, fresh: Vec<(libc
     // snapshot checks membership directly instead of hashing the whole set on
     // every refresh; large snapshots, or ones that would grow the set a lot,
     // still get O(n + m) merge accounting.
-    let use_hash = fresh.len().saturating_mul(into.len().saturating_add(fresh.len())) > 16_384;
+    let use_hash = fresh
+        .len()
+        .saturating_mul(into.len().saturating_add(fresh.len()))
+        > 16_384;
     #[cfg(all(test, target_os = "linux"))]
     if use_hash {
         MERGE_HASH_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     }
-    let mut seen = use_hash.then(|| into.iter().copied().collect::<std::collections::HashSet<_>>());
+    let mut seen = use_hash.then(|| {
+        into.iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+    });
     for entry in fresh {
         if into.len() >= MAX_TRACKED_DESCENDANTS {
             break;
@@ -415,10 +422,7 @@ fn merge_descendant_roots(
 /// cap. Fresh shutdown targets must still be signalled and retained for the
 /// descendant wait even when earlier tracking has filled the set, alongside
 /// identities already retained there.
-fn merge_shutdown_tracked(
-    into: &mut Vec<(libc::pid_t, u64)>,
-    fresh: Vec<(libc::pid_t, u64)>,
-) {
+fn merge_shutdown_tracked(into: &mut Vec<(libc::pid_t, u64)>, fresh: Vec<(libc::pid_t, u64)>) {
     let mut seen = into
         .iter()
         .copied()
@@ -1388,12 +1392,7 @@ mod tests {
             &fake_proc_stat(second, leader, 12),
             &child.to_string(),
         );
-        fake_proc_process(
-            root.path(),
-            child,
-            &fake_proc_stat(child, second, 13),
-            "",
-        );
+        fake_proc_process(root.path(), child, &fake_proc_stat(child, second, 13), "");
 
         assert_eq!(
             linux_descendants_subtree(root.path(), leader).unwrap(),

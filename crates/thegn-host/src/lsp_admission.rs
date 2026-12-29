@@ -348,9 +348,8 @@ mod tests {
         let thread_admission = admission.clone();
         let thread_root = root.clone();
         let thread_token = token.clone();
-        let waiter = thread::spawn(move || {
-            thread_admission.admit(&thread_root, Some(&thread_token))
-        });
+        let waiter =
+            thread::spawn(move || thread_admission.admit(&thread_root, Some(&thread_token)));
         while admission.state.lock().unwrap().roots[&root]
             .queue
             .is_empty()

@@ -276,6 +276,18 @@ pub trait Harness: Send + Sync {
     /// harness with no per-account home (`aider` keeps no login; Antigravity's
     /// token is at a fixed path).
     fn home(&self) -> Option<HomeSpec>;
+    /// Whether a headless run needs a model login or key inside the sandbox it
+    /// runs in. True unless a harness that works without one overrides it.
+    fn needs_login(&self) -> bool {
+        true
+    }
+    /// Whether env var `key` supplies a model credential this harness can use
+    /// in place of its login files. The default suits a multi-provider harness:
+    /// any provider's API key.
+    fn accepts_login_env(&self, key: &str) -> bool {
+        key.ends_with("_API_KEY")
+            || crate::provider_credentials::MODEL_CREDENTIAL_ENV.contains(&key)
+    }
     /// The headless (non-interactive) command template with a `{prompt}`
     /// placeholder (`"claude -p {prompt} --output-format stream-json --verbose ..."`), or
     /// `None` when the harness has no headless form thegn knows.
@@ -465,6 +477,9 @@ impl Harness for Codex {
             auth_marker: "auth.json",
             auth_files: &["auth.json"],
         })
+    }
+    fn accepts_login_env(&self, key: &str) -> bool {
+        matches!(key, "OPENAI_API_KEY" | "CODEX_API_KEY")
     }
     fn headless_template(&self) -> Option<&'static str> {
         Some("codex exec --json {prompt}")
@@ -700,8 +715,16 @@ impl Harness for Claude {
             auth_files: &[".credentials.json", ".claude.json"],
         })
     }
+    fn accepts_login_env(&self, key: &str) -> bool {
+        matches!(
+            key,
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN"
+        )
+    }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
+        Some(
+            "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user",
+        )
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("--model {model}")
@@ -970,7 +993,12 @@ impl Harness for Antigravity {
 /// ellipsis. Never carries newlines, so a summary can never smuggle a second
 /// line into a listing.
 fn one_line(s: &str, max: usize) -> String {
-    let visible: String = s.chars().filter(|ch| !ch.is_control()).collect();
+    // Whitespace controls (newlines, tabs) separate words: keep them for the
+    // collapse below instead of gluing the words together.
+    let visible: String = s
+        .chars()
+        .filter(|ch| !ch.is_control() || ch.is_whitespace())
+        .collect();
     let collapsed = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     let collapsed = collapsed.trim();
     let redacted = crate::log_redact::redact_text_line(collapsed);
@@ -1160,7 +1188,10 @@ mod tests {
                 r#"codex exec -c='sandbox_mode="read-only"' pwd"#,
                 "read-only",
             ),
-            ("codex exec -sdanger-full-access pwd", "-sdanger-full-access"),
+            (
+                "codex exec -sdanger-full-access pwd",
+                "-sdanger-full-access",
+            ),
         ] {
             let rewritten = codex
                 .provider_sandbox_command(command)
@@ -1568,10 +1599,35 @@ mod tests {
     }
 
     #[test]
+    fn login_env_is_vendor_scoped_and_every_harness_needs_a_login() {
+        for h in HARNESSES {
+            assert!(h.needs_login(), "{}", h.id());
+            assert!(!h.accepts_login_env("GH_TOKEN"), "{}", h.id());
+        }
+        for (id, key, want) in [
+            ("claude", "ANTHROPIC_API_KEY", true),
+            ("claude", "CLAUDE_CODE_OAUTH_TOKEN", true),
+            ("claude", "OPENAI_API_KEY", false),
+            ("codex", "OPENAI_API_KEY", true),
+            ("codex", "ANTHROPIC_API_KEY", false),
+            ("pi", "ANTHROPIC_AUTH_TOKEN", true),
+            ("pi", "DEEPSEEK_API_KEY", true),
+        ] {
+            assert_eq!(
+                harness(id).unwrap().accepts_login_env(key),
+                want,
+                "{id} {key}"
+            );
+        }
+    }
+
+    #[test]
     fn headless_templates_match_the_pre_seam_match_arms() {
         assert_eq!(
             harness("claude").unwrap().headless_template(),
-            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
+            Some(
+                "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
+            )
         );
         assert_eq!(
             harness("codex").unwrap().headless_template(),

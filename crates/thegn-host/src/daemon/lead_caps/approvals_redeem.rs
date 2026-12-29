@@ -85,8 +85,8 @@ pub(crate) async fn redeem(svc: &DaemonService, req: serde_json::Value) -> JsonR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::approval_request::Decision;
     use serde_json::json;
+    use thegn_core::approval_request::Decision;
 
     const SHA: &str = "4babb0901f2c3d4e5f60718293a4b5c6d7e8f901";
     const NONCE: &str = "00112233445566778899aabbccddeeff";

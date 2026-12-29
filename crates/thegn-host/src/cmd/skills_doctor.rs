@@ -210,9 +210,7 @@ mod tests {
             assert!(!line.contains('\u{202e}'), "{line:?}");
         }
         assert!(
-            rendered
-                .iter()
-                .any(|line| line.contains("bad\u{fffd}row")),
+            rendered.iter().any(|line| line.contains("bad\u{fffd}row")),
             "{rendered:?}"
         );
     }

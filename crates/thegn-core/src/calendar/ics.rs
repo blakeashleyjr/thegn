@@ -111,8 +111,8 @@ const RECURRENCE_KEY_BYTES: usize = 32;
 
 /// Conservative retained bytes of one temporary index entry: the key's owned
 /// strings plus hash-map/set slot overhead.
-const INDEX_ENTRY_BYTES: usize = 2 * (std::mem::size_of::<String>() + ENTRY_OVERHEAD)
-    + RECURRENCE_KEY_BYTES;
+const INDEX_ENTRY_BYTES: usize =
+    2 * (std::mem::size_of::<String>() + ENTRY_OVERHEAD) + RECURRENCE_KEY_BYTES;
 
 fn index_entry_bytes(uid: &str) -> Result<usize, AdmissionError> {
     uid.len()
@@ -828,7 +828,11 @@ pub fn parse_ics_window_reported(
                         let revision_bytes = revision_bytes
                             .checked_mul(2)
                             .ok_or(AdmissionError::new(AdmissionLimit::Arithmetic))?;
-                        scratch.reserve(0, revision_bytes)?;
+                        if let Err(error) = scratch.reserve(0, revision_bytes) {
+                            // The ended event will not be retained either.
+                            meter.abandon_event();
+                            return Err(error);
+                        }
                         revisions.push(ComponentRevision {
                             cancellation: IcsCancellation {
                                 uid: builder.uid.clone(),
@@ -853,8 +857,9 @@ pub fn parse_ics_window_reported(
                             meter.abandon_event();
                         }
                         Some(b)
-                            if window
-                                .is_some_and(|w| !b.may_occur_in(w, default_zone, &master_spans)) =>
+                            if window.is_some_and(|w| {
+                                !b.may_occur_in(w, default_zone, &master_spans)
+                            }) =>
                         {
                             meter.abandon_event();
                         }
@@ -1146,9 +1151,7 @@ fn prescan_timezones(
             && event_span_depth == Some(stack.len())
         {
             match line.name.as_str() {
-                "UID" if span.uid.is_none()
-                    && line.value.len() <= MAX_MASTER_SPAN_UID_BYTES =>
-                {
+                "UID" if span.uid.is_none() && line.value.len() <= MAX_MASTER_SPAN_UID_BYTES => {
                     span.uid = Some(line.value.clone());
                 }
                 "DTSTART" if span.start.is_none() => {
@@ -1482,21 +1485,19 @@ impl Builder {
         // instance back at the time named by its RECURRENCE-ID. The original
         // instance can be as long as its master, not just the moved override.
         let master_days = master_spans.get(&self.uid).copied().unwrap_or(0);
-        let master_span =
-            chrono::Duration::try_days(master_days).unwrap_or(chrono::Duration::MAX);
-        let suppression_span = if master_span > span { master_span } else { span };
-        if self
-            .recurrence_id
-            .as_ref()
-            .map(day_of)
-            .is_some_and(|slot| {
-                slot <= hi
-                    && slot
-                        .checked_add_signed(suppression_span)
-                        .unwrap_or(NaiveDate::MAX)
-                        >= lo
-            })
-        {
+        let master_span = chrono::Duration::try_days(master_days).unwrap_or(chrono::Duration::MAX);
+        let suppression_span = if master_span > span {
+            master_span
+        } else {
+            span
+        };
+        if self.recurrence_id.as_ref().map(day_of).is_some_and(|slot| {
+            slot <= hi
+                && slot
+                    .checked_add_signed(suppression_span)
+                    .unwrap_or(NaiveDate::MAX)
+                    >= lo
+        }) {
             return true;
         }
         if self.rrules.is_empty() || start > hi {

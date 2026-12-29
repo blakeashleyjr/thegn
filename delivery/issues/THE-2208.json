@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2208",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-lead-headless-producers"
+  ]
+}

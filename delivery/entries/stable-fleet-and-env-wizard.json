@@ -1,0 +1,9 @@
+{
+  "change": "stable-fleet-and-env-wizard",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [],
+  "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
+  "summary": "Stable-channel fleet list/cost/inspect for Sprites and Vercel, and a new-environment wizard that offers only channel-allowed providers.",
+  "archive_path": "openspec/changes/archive/2026-12-02-stable-fleet-and-env-wizard/"
+}

@@ -1256,10 +1256,7 @@ mod tests {
             entry("ccc3", "commit: two"),
         ];
         let persisted = marks(&["ppp0"]);
-        assert_eq!(
-            plan_undo(&entries, &persisted),
-            hard_reset("ccc3", finish)
-        );
+        assert_eq!(plan_undo(&entries, &persisted), hard_reset("ccc3", finish));
         assert_eq!(plan_redo(&entries, &persisted), UndoPlan::Nothing);
     }
 

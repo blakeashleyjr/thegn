@@ -1,0 +1,7 @@
+{
+  "issue": "THE-498",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "gate-unverified-mediaremote-transport"
+  ]
+}

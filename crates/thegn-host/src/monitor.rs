@@ -1551,10 +1551,8 @@ impl MonitorOverlay {
                                 ));
                             }
                             tabs::procs::TreePlan::ContainsThegn => {
-                                self.status = Some(format!(
-                                    "{label}: {}",
-                                    tabs::procs::THEGN_REFUSAL
-                                ));
+                                self.status =
+                                    Some(format!("{label}: {}", tabs::procs::THEGN_REFUSAL));
                             }
                             tabs::procs::TreePlan::Ready {
                                 truncated,

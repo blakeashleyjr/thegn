@@ -134,6 +134,12 @@ Every `Action` variant's `key()` id SHALL have an `ActionSpec` (label, hint, def
 - **WHEN** a spec declares a default chord the default keymap binds to a different action
 - **THEN** `declared_default_chords_actually_dispatch` fails
 
+#### Scenario: GUI default disagrees with the TUI without an exception
+
+- **WHEN** a GUI default chord fires a different action from the TUI default
+  and the pair has no allow-list entry
+- **THEN** `the_gui_defaults_match_the_tui_defaults_or_are_allow_listed` fails
+
 ### Requirement: Keyboard diagnostics omit input and action payloads
 
 Keyboard diagnostics SHALL omit character values and arbitrary action payloads

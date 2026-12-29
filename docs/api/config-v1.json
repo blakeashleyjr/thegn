@@ -1429,7 +1429,9 @@
     "jobs": {
       "default": {
         "runner": "",
-        "admission_timeout_secs": 30
+        "admission_timeout_secs": 30,
+        "attempt_deadline_secs": 1800,
+        "transfer_budget_secs": 900
       },
       "description": "`[jobs]` — the explicitly selected build/test runner (`thegn job run`):\nan `[env.<name>]` whose provider is `sprites` or `vercel`.",
       "allOf": [
@@ -1543,6 +1545,7 @@
     },
     "clipboard": {
       "default": {
+        "copy_pane": "screen",
         "image_paste": true,
         "max_image_bytes": 10485760,
         "remote_dir": "~/.cache/thegn/paste",
@@ -1657,6 +1660,7 @@
       "default": {
         "enabled": false,
         "listen": "127.0.0.1:8383",
+        "allow_non_loopback": false,
         "routing": "sequential",
         "usage_aware": false,
         "last_resort": false,
@@ -1847,7 +1851,10 @@
           "secret_key": "env:AWS_SECRET_ACCESS_KEY",
           "server_side_encryption": true,
           "conditional_create": true
-        }
+        },
+        "reaper_interval_secs": 300,
+        "stale_create_secs": 3600,
+        "hibernate_retry_secs": 1800
       },
       "description": "`[lifecycle]` — budget-governed warm/suspend policy for managed-provider\nsandboxes (keep recently-used ones warm for fast resume; let idle ones\nsuspend; provision ahead of focus). Budget-safe defaults.",
       "allOf": [
@@ -1973,7 +1980,6 @@
     "mcp_proxy": {
       "default": {
         "enabled": true,
-        "health_interval_secs": 30,
         "failure_threshold": 3,
         "cooldown_secs": 30,
         "request_timeout_secs": 30
@@ -2163,7 +2169,7 @@
         },
         "resume": {
           "type": "boolean",
-          "description": "Resume this agent's most recent session on session resurrection, when its\nharness supports resume, instead of launching it cold. Off by default; if\nno session can be discovered for the worktree, resurrection falls back to\na cold launch. See [`crate::harness`]."
+          "description": "Resume this agent's most recent session on session resurrection, when its\nharness supports resume, instead of launching it cold. Off unless set; the\nbuilt-in `claude` entry and the agents the welcome tour writes turn it on. If\nno session can be discovered for the worktree, resurrection falls back to\na cold launch. See [`crate::harness`]."
         },
         "route_via_proxy": {
           "type": "boolean",
@@ -11079,6 +11085,22 @@
           "minimum": 0,
           "description": "Seconds a routed job waits for the runner to admit it before failing\nclosed (a runner that is transiently unavailable). 0 = do not wait.",
           "default": 30
+        },
+        "attempt_deadline_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 60,
+          "description": "Longest wall clock one Sprites or Vercel job attempt may run, in seconds\n(floor 60). A ceiling: a job's own `--deadline` is clamped to it. A\nnonzero `[env.<name>.provider] job_attempt_deadline_secs` wins.",
+          "maximum": 315360000,
+          "default": 1800
+        },
+        "transfer_budget_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 30,
+          "description": "Budget for moving a job's snapshot onto a Sprites or Vercel runner, in\nseconds (floor 30). It never counts against the attempt deadline. A\nnonzero `[env.<name>.provider] job_transfer_budget_secs` wins.",
+          "maximum": 315360000,
+          "default": 900
         }
       }
     },
@@ -11284,6 +11306,11 @@
             "$ref": "#/definitions/AgentFailoverTrigger"
           },
           "description": "Stage-level failover trigger override. Setting this replaces the role\ntrigger list, including explicit opt-in to `timeout`."
+        },
+        "entry": {
+          "type": "boolean",
+          "description": "Marks this stage as an entry point: work may start here without any\n`next` edge reaching it (for example a chain the supervisor advances by\nrouting). The first named stage is always an entry; `entry = true` adds\nmore, so the unreachable-stage warning stays quiet for them.",
+          "default": false
         }
       },
       "description": "One `[[pipeline.stages]]` entry — a step in the org chart.\n\nCarries no provider/sandbox semantics of its own: `agent` names an\n`[[agents]]`/`[[tools]]` entry (or a bare harness id), and *that* entry\nbrings the command, provisioning and proxy routing."
@@ -11536,6 +11563,15 @@
     "ClipboardConfig": {
       "type": "object",
       "properties": {
+        "copy_pane": {
+          "default": "screen",
+          "description": "Text included by the `copy-pane` action: the visible screen or full\nretained scrollback history. Scrollback copies use the clipboard payload cap.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CopyPaneMode"
+            }
+          ]
+        },
         "image_paste": {
           "type": "boolean",
           "description": "Master switch for image paste. `false` ⇒ `paste-image` is inert and the\n`\"+` register never falls back to an image read. Text paste is unchanged.",
@@ -11582,6 +11618,18 @@
         }
       },
       "description": "`[clipboard]` — explicit-action clipboard **image** paste (THE-24). Copy a\nscreenshot, invoke `paste-image` (or the `\"+` register when the clipboard\nholds no text), and thegn reads the image **once**, size-gates it, drops it\nas a generated-name PNG — locally, or streamed over the pane worktree's\nexisting ssh control channel for a remote pane — then pastes the file's\nabsolute path. The clipboard is read ONLY inside the explicit action: there\nis no watcher, no timer, no read at startup/focus (a clipboard is a\ncross-app secrets channel; silent reads are the exfil primitive). Text paste\nis unaffected and always wins when both text and an image are present."
+    },
+    "CopyPaneMode": {
+      "type": "string",
+      "enum": [
+        "screen",
+        "scrollback"
+      ],
+      "x-thegn-enum": {
+        "kind": "copy pane mode",
+        "aliases": [],
+        "reserved": []
+      }
     },
     "MediaConfig": {
       "type": "object",
@@ -12127,8 +12175,13 @@
         },
         "listen": {
           "type": "string",
-          "description": "Listen address. Loopback default; a non-loopback bind draws a warning.",
+          "description": "Listen address. Loopback default; a non-loopback bind is refused unless\n`allow_non_loopback` is set.",
           "default": "127.0.0.1:8383"
+        },
+        "allow_non_loopback": {
+          "type": "boolean",
+          "description": "Permit a non-loopback `listen`. Off by default: the proxy meters real spend\nand its auxiliary routes trust only the host token, so exposing it must be\ndeliberate.",
+          "default": false
         },
         "routing": {
           "default": "sequential",
@@ -12320,7 +12373,7 @@
         "input_usd_per_mtok": {
           "type": "number",
           "format": "double",
-          "description": "Price per 1M input tokens (USD). Non-zero (and not `subscription`) marks\nthe provider cost-bearing.",
+          "description": "Price per 1M input tokens (USD). Required for hard cost caps on routed\nnon-subscription lanes; without rates or `subscription = true`, cost is\nunknown and the lane sorts last under `cost_aware`.",
           "default": 0.0
         },
         "output_usd_per_mtok": {
@@ -12331,7 +12384,7 @@
         },
         "subscription": {
           "type": "boolean",
-          "description": "Flat-rate subscription/OAuth lane — accounts every request at $0 marginal.",
+          "description": "Flat-rate subscription/OAuth lane — accounts every request at $0 marginal.\nWithout this or a usable price, cost is unknown and `cost_aware` sorts last.",
           "default": false
         },
         "defaults": {
@@ -13280,6 +13333,30 @@
               "$ref": "#/definitions/SnapshotStoreConfig"
             }
           ]
+        },
+        "reaper_interval_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Seconds between provider reaper passes (worker, VPS, Vercel, Sprites,\nFly) and the daemon maintenance tick. Values under 60 are raised to 60.",
+          "maximum": 315360000,
+          "default": 300
+        },
+        "stale_create_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Seconds a `creating` record may stay unfinished before the reapers judge\nthe create crashed and reap it (one key for every provider). Values\nunder 600 are raised to 600.",
+          "maximum": 315360000,
+          "default": 3600
+        },
+        "hibernate_retry_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Seconds to wait before retrying a failed hibernate for the same\nworktree. Values under 60 are raised to 60.",
+          "maximum": 315360000,
+          "default": 1800
         }
       },
       "description": "`[lifecycle]` — budget-governed warm/suspend policy for managed-provider\nsandboxes. The defaults are budget-safe: thegn's background sidebar/activity\npolling never wakes a suspended sandbox, and idle sandboxes suspend after the\nTTL while the few most-recently-used (and any busy/pane-held) stay warm."
@@ -16257,6 +16334,22 @@
           "maximum": 315360000,
           "default": 0
         },
+        "job_attempt_deadline_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Sprites and Vercel job runners: this env's override of `[jobs]\nattempt_deadline_secs` (floor 60). `0` ⇒ inherit.",
+          "maximum": 315360000,
+          "default": 0
+        },
+        "job_transfer_budget_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Sprites and Vercel job runners: this env's override of `[jobs]\ntransfer_budget_secs` (floor 30). `0` ⇒ inherit.",
+          "maximum": 315360000,
+          "default": 0
+        },
         "hibernate": {
           "default": "auto",
           "description": "Hibernation (snapshot-then-destroy on idle) for this env's claimed\nsandboxes: `auto` (default — on for commodity VPS, off for\nscale-to-zero providers), `on`, or `off`. See `[lifecycle]`\n`hibernate_after_secs` and `[lifecycle.snapshot]`.",
@@ -16284,9 +16377,19 @@
           "description": "Vercel only: the project id (`prj_…`). Not secrets.",
           "default": ""
         },
+        "org": {
+          "type": "string",
+          "description": "Fly only: the organization slug apps are created in. Empty ⇒ `personal`.",
+          "default": ""
+        },
+        "graphql_url": {
+          "type": "string",
+          "description": "Fly only: the GraphQL endpoint used for IP allocation. Empty ⇒\n`https://api.fly.io/graphql`. Receives the Fly API token, so it must use\nhttps (plain http only for a loopback host).",
+          "default": ""
+        },
         "model_credentials": {
           "default": "none",
-          "description": "Vercel and Sprites: which model credential reaches the sandbox; default\nnone. `upload` copies the claude/codex login into the sandbox's tmpfs;\n`proxy`/`inject` are refused. Only the user's own config table may set it.",
+          "description": "Vercel and Sprites: which model credential reaches the sandbox; default\nnone. `upload` copies the claude/codex login into the sandbox's tmpfs;\n`proxy`/`inject` are refused. Other providers accept only `none`, which\nwithholds model API keys and agent logins when set explicitly. Only the\nuser's own config table may set it.",
           "allOf": [
             {
               "$ref": "#/definitions/ModelCredentials"
@@ -17025,14 +17128,6 @@
           "description": "Master switch for the hub. On by default, but default-deny filtering\nmeans it still exposes nothing until a server declares `proxy.tools`.",
           "default": true
         },
-        "health_interval_secs": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "description": "Seconds between upstream health checks (the daemon's reconcile/health\ntick cadence). `0` disables active health-checking (breakers still trip\non real call failures).",
-          "maximum": 2678400,
-          "default": 30
-        },
         "failure_threshold": {
           "type": "integer",
           "format": "uint32",
@@ -17067,7 +17162,7 @@
           "description": "Named profiles: servers listed in a profile are exposed ONLY by\n`thegn mcp proxy --profile <name>`, never by the default proxy."
         }
       },
-      "description": "`[mcp_proxy]` — the aggregation hub itself (health/breaker tuning).\nAdditive: the proxy does nothing until at least one `[mcp_servers.<name>]`\nopts in via its `proxy.tools` list, so this table is inert by default."
+      "description": "`[mcp_proxy]` — the aggregation hub itself (breaker tuning).\nAdditive: the proxy does nothing until at least one `[mcp_servers.<name>]`\nopts in via its `proxy.tools` list, so this table is inert by default."
     },
     "LeadConfig": {
       "type": "object",
@@ -17196,7 +17291,7 @@
             "string",
             "null"
           ],
-          "description": "Optional managed-store key source (`env:NAME`, `file:PATH` or\n`keychain:ACCOUNT`). Environment sources are removed from the host\nprocess after startup reads them; file sources must be owner-only;\nkeychain sources read the macOS login Keychain item `thegn-seal`."
+          "description": "Optional managed-store key source: `env:NAME`, `file:PATH`,\n`systemd-creds:NAME`, `aws-secretsmanager:SECRET_ID` or `aws-kms:PATH`.\nEnvironment sources are removed from the host process after startup\nreads them; file and systemd credential sources must be owner-only.\nOptional managed-store key source (`env:NAME` or `file:PATH`).\nEnvironment sources are removed from the host process after startup\nreads them; file sources must be owner-only.\nOptional managed-store key source (`env:NAME`, `file:PATH` or\n`keychain:ACCOUNT`). Environment sources are removed from the host\nprocess after startup reads them; file sources must be owner-only;\nkeychain sources read the macOS login Keychain item `thegn-seal`."
         }
       },
       "description": "`[secrets.resolvers]` — pluggable external secret-resolver commands, keyed by\nscheme. A bundle value like `ANTHROPIC_API_KEY = \"pass:work/anthropic\"` runs\nthe `pass` resolver at launch, off the event loop; values are never persisted.\nThe command template may contain `{ref}` (the part after `<scheme>:`),\n`{key}` and `{file}` (for `sops`-style refs). See [`crate::bundle`]."
