@@ -8926,6 +8926,7 @@ pub(crate) mod tests {
     async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
         let (svc, _rx) = service(0);
         let svc = Arc::new(svc);
+        svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
         let shutdown = tokio_util::sync::CancellationToken::new();
         let window = std::time::Duration::from_secs(30);
         let janitor = tokio::spawn(super::super::idle_exit_loop(
@@ -8982,6 +8983,11 @@ pub(crate) mod tests {
         assert!(shutdown.is_cancelled(), "idle-exit still fires afterwards");
         assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
         janitor.await.expect("idle-exit loop ends after cancelling");
+        let exit = svc.lifecycle.exit(now_ms()).expect("exit record");
+        assert_eq!(
+            exit.reason,
+            Some(super::super::lifecycle_record::Reason::Idle)
+        );
     }
 
     /// THE-3423: admission and the final idle check contend on the production

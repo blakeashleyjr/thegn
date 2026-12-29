@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use thegn_core::store::DaemonRow;
 
 /// Size at which the record file is rotated to its single backup.
+// mechanism: rotation size of the always-on evidence file
 const CAP_BYTES: u64 = 64 * 1024;
 /// Read bound per file: the cap plus room for appends that raced a rotation.
+// mechanism: read bound, the cap plus room for appends that raced a rotation
 const READ_BYTES: u64 = 4 * CAP_BYTES;
 
 /// Why a daemon exited.
@@ -181,7 +183,8 @@ fn backup(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Append to this state directory's record file. A failure is only logged: the
+/// Append to this state directory's record file. A failure is logged (which
+/// reaches nothing unless a log sink is configured) and otherwise ignored: the
 /// record is evidence, never a reason to keep a daemon from starting or exiting.
 pub(crate) fn append(record: &Record) {
     if let Err(error) = append_to(&path(), record) {
@@ -230,7 +233,7 @@ fn read_from(path: &Path) -> Vec<Record> {
 }
 
 /// Record each dead registry row that has neither an exit nor a vanished
-/// record yet.
+/// record yet, oldest heartbeat first, so the newest is the last exit.
 pub(crate) fn record_vanished(rows: &[DaemonRow], at_ms: i64) {
     record_vanished_to(&path(), rows, at_ms);
 }
@@ -244,6 +247,8 @@ fn record_vanished_to(path: &Path, rows: &[DaemonRow], at_ms: i64) {
         .filter(|r| matches!(r.event, Event::Exit | Event::Vanished))
         .filter_map(|r| r.daemon_id)
         .collect();
+    let mut rows: Vec<&DaemonRow> = rows.iter().collect();
+    rows.sort_by_key(|row| row.heartbeat_at);
     for row in rows {
         if !known.insert(row.daemon_id.clone()) {
             continue;
@@ -402,6 +407,22 @@ mod tests {
         assert_eq!(last.daemon_id.as_deref(), Some("killed"));
         assert_eq!(last.last_heartbeat_ms, Some(5_000));
         assert!(describe(&last).contains("vanished without teardown"));
+    }
+
+    #[test]
+    fn the_newest_of_several_vanished_daemons_is_the_last_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("life.jsonl");
+        let newer = DaemonRow {
+            heartbeat_at: 8_000,
+            ..row("newer", 7)
+        };
+
+        // The registry lists rows newest heartbeat first.
+        record_vanished_to(&file, &[newer, row("older", 8)], 9_000);
+
+        let last = last_exit(&read_from(&file)).expect("last exit");
+        assert_eq!(last.daemon_id.as_deref(), Some("newer"));
     }
 
     #[test]

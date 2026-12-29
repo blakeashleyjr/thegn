@@ -2746,18 +2746,25 @@ fn dead_scope_rows(
     pid_alive: impl Fn(i64) -> bool,
 ) -> Vec<DaemonRow> {
     let cutoff = now_ms().saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
-    let mut rows = scoped_registry_rows(store, scope, legacy_scope)
-        .map(|registry| registry.rows)
-        .unwrap_or_default();
+    // A failed read loses the vanished evidence, never the start.
+    let unreadable = |error: &dyn std::fmt::Display| {
+        tracing::debug!(target: "thegn::daemon", %error, "could not read dead daemon rows");
+    };
+    let mut rows = match scoped_registry_rows(store, scope, legacy_scope) {
+        Ok(registry) => registry.rows,
+        Err(error) => {
+            unreadable(&error);
+            Vec::new()
+        }
+    };
     for candidate in [Some(scope), legacy_scope.filter(|legacy| *legacy != scope)]
         .into_iter()
         .flatten()
     {
-        rows.extend(
-            store
-                .expired_daemons_in_scope(candidate, cutoff, MAX_SCOPE_REGISTRY_ROWS)
-                .unwrap_or_default(),
-        );
+        match store.expired_daemons_in_scope(candidate, cutoff, MAX_SCOPE_REGISTRY_ROWS) {
+            Ok(expired) => rows.extend(expired),
+            Err(error) => unreadable(&error),
+        }
     }
     rows.retain(|row| !pid_alive(row.pid));
     rows
