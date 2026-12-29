@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2420",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "qualify-stock-session-park-gate"
+  ]
+}

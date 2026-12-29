@@ -355,7 +355,8 @@ pub(crate) fn apply_config_explain(
     screen: crate::compositor::Rect,
 ) -> bool {
     if slot
-        .as_ref().is_none_or(|open| open.title() != payload.title)
+        .as_ref()
+        .is_none_or(|open| open.title() != payload.title)
     {
         return false;
     }

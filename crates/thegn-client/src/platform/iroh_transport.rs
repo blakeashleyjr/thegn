@@ -213,10 +213,9 @@ impl IrohTransport {
                 .open_bi()
                 .await
                 .map_err(|e| ClientError::Connect(format!("open Iroh control stream: {e}")))?;
-            send.set_priority(priority)
-                .map_err(|_| {
-                    ClientError::Connect("set Iroh stream priority on a closed stream".into())
-                })?;
+            send.set_priority(priority).map_err(|_| {
+                ClientError::Connect("set Iroh stream priority on a closed stream".into())
+            })?;
             Ok((Box::new(tokio::io::join(recv, send)) as BoxIo, connection))
         };
         tokio::time::timeout(self.connect_timeout, open)
@@ -320,7 +319,9 @@ pub fn iroh_transport(
     relay: IrohRelay,
     secret_key: iroh::SecretKey,
 ) -> Result<Arc<dyn Transport>, ClientError> {
-    Ok(Arc::new(IrohTransport::new(addr, token, relay, secret_key)?))
+    Ok(Arc::new(IrohTransport::new(
+        addr, token, relay, secret_key,
+    )?))
 }
 
 /// Refuse an address the transport could not, or must not, dial: an
@@ -581,11 +582,17 @@ mod tests {
     async fn deadline_expiring_while_waiting_for_session_keeps_the_live_connection() {
         let host = host().await;
         let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
-        let t = Arc::new(
-            IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap(),
-        );
+        let t =
+            Arc::new(IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap());
         assert_eq!(t.request(get()).await.unwrap().status, 200);
-        let old_id = t.session.lock().await.connection.as_ref().unwrap().stable_id();
+        let old_id = t
+            .session
+            .lock()
+            .await
+            .connection
+            .as_ref()
+            .unwrap()
+            .stable_id();
         let guard = t.session.lock().await;
         let mut req = get();
         req.timeout = Some(Duration::from_millis(20));
@@ -595,7 +602,13 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(100));
         drop(guard);
         assert_eq!(
-            t.session.lock().await.connection.as_ref().unwrap().stable_id(),
+            t.session
+                .lock()
+                .await
+                .connection
+                .as_ref()
+                .unwrap()
+                .stable_id(),
             old_id,
             "a request that never acquired the session must not clear its connection"
         );
@@ -612,10 +625,23 @@ mod tests {
         let old = t.session.lock().await.connection.as_ref().unwrap().clone();
         t.session.lock().await.connection = None;
         assert_eq!(t.request(get()).await.unwrap().status, 200);
-        let replacement_id = t.session.lock().await.connection.as_ref().unwrap().stable_id();
+        let replacement_id = t
+            .session
+            .lock()
+            .await
+            .connection
+            .as_ref()
+            .unwrap()
+            .stable_id();
         t.forget(&old);
         assert_eq!(
-            t.session.lock().await.connection.as_ref().unwrap().stable_id(),
+            t.session
+                .lock()
+                .await
+                .connection
+                .as_ref()
+                .unwrap()
+                .stable_id(),
             replacement_id
         );
         host.task.abort();
@@ -663,9 +689,10 @@ mod tests {
                                 })
                                 .unwrap_or("")
                                 .trim();
-                            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                                key.as_bytes(),
-                            );
+                            let accept =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                    key.as_bytes(),
+                                );
                             let response = format!(
                                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                             );

@@ -157,7 +157,9 @@ pub fn agent_invoke_refusal(
     door_admits: impl Fn(&'static capability::HostCapability) -> Option<String>,
 ) -> Option<String> {
     let Ok(need) = action_requirements(id) else {
-        return Some(format!("action {id} maps to a capability that does not exist"));
+        return Some(format!(
+            "action {id} maps to a capability that does not exist"
+        ));
     };
     if let Some(row) = route(id)
         && row.route == "Catalog"
@@ -385,15 +387,16 @@ mod tests {
 
     #[test]
     fn merge_drain_and_zone_assign_audit_the_target_dispatch_acts_on() {
-        let req = |id: &str, worktree: Option<&str>, path: Option<&str>, args: serde_json::Value| {
-            ActionInvokeReq {
-                id: id.into(),
-                worktree: worktree.map(Into::into),
-                session: None,
-                path: path.map(Into::into),
-                args,
-            }
-        };
+        let req =
+            |id: &str, worktree: Option<&str>, path: Option<&str>, args: serde_json::Value| {
+                ActionInvokeReq {
+                    id: id.into(),
+                    worktree: worktree.map(Into::into),
+                    session: None,
+                    path: path.map(Into::into),
+                    args,
+                }
+            };
         let drain_args = serde_json::json!({ "worktree": "/b" });
         assert_eq!(
             invoke_resource(&req("merge-drain", None, None, drain_args.clone())),
@@ -404,7 +407,12 @@ mod tests {
             "/b"
         );
         assert_eq!(
-            invoke_resource(&req("merge-drain", Some("/a"), None, serde_json::Value::Null)),
+            invoke_resource(&req(
+                "merge-drain",
+                Some("/a"),
+                None,
+                serde_json::Value::Null
+            )),
             "/a"
         );
         let zone_args = serde_json::json!({ "repo": "/r" });
@@ -417,11 +425,21 @@ mod tests {
             "/r"
         );
         assert_eq!(
-            invoke_resource(&req("zone-assign", Some("/w"), Some("/p"), serde_json::Value::Null)),
+            invoke_resource(&req(
+                "zone-assign",
+                Some("/w"),
+                Some("/p"),
+                serde_json::Value::Null
+            )),
             "/p"
         );
         assert_eq!(
-            invoke_resource(&req("zone-assign", Some("/w"), None, serde_json::Value::Null)),
+            invoke_resource(&req(
+                "zone-assign",
+                Some("/w"),
+                None,
+                serde_json::Value::Null
+            )),
             "/w"
         );
     }

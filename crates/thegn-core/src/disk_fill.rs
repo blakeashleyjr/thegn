@@ -215,9 +215,7 @@ mod tests {
             .collect();
         assert!(project(&wild_x).is_none());
 
-        let huge_free: Vec<(f64, f64)> = (0..=8)
-            .map(|i| (i as f64 * 100.0, 1.0e308))
-            .collect();
+        let huge_free: Vec<(f64, f64)> = (0..=8).map(|i| (i as f64 * 100.0, 1.0e308)).collect();
         assert!(project(&huge_free).is_none());
     }
 

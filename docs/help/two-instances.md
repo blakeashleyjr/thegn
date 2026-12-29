@@ -10,15 +10,15 @@ You can run a **stable** thegn for your daily work and a **dev** thegn built
 from a checkout, side by side, as one user on one machine. The dev instance
 can be rebuilt and restarted freely without touching the stable one.
 
-| Item        | stable                                            | dev                                        |
-| ----------- | ------------------------------------------------- | ------------------------------------------ |
-| Binary      | `~/.local/lib/thegn/thegn` (`just update stable`) | `~/.thegn-devel/bin/thegn` (`just live`)   |
-| Launch      | `thegn` or the app launcher                       | `thegn-dev` or `just live`                 |
-| Config dir  | `~/.config/thegn`                                 | `~/.config/thegn-dev` (`THEGN_CONFIG_DIR`) |
-| State       | the default state dir                             | `~/.thegn-devel/state` (`XDG_STATE_HOME`)  |
-| Runtime     | the login runtime dir (not overridden)            | the login runtime dir (not overridden)     |
-| `THEGN_DIR` | `~/.thegn`                                        | `~/.thegn-devel/home`                      |
-| Channel     | stable                                            | dev (`THEGN_CHANNEL=dev`)                  |
+| Item        | stable                                            | dev                                                                             |
+| ----------- | ------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Binary      | `~/.local/lib/thegn/thegn` (`just update stable`) | `~/.thegn-devel/bin/thegn` (`just live`) or `target/debug/thegn` (`just devel`) |
+| Launch      | `thegn` or the app launcher                       | `thegn-dev` or `just live` or `just devel`                                      |
+| Config dir  | `~/.config/thegn`                                 | `~/.config/thegn-dev` (`THEGN_CONFIG_DIR`)                                      |
+| State       | the default state dir                             | `~/.thegn-devel/state` (`XDG_STATE_HOME`)                                       |
+| Runtime     | the login runtime dir (not overridden)            | the login runtime dir (not overridden)                                          |
+| `THEGN_DIR` | `~/.thegn`                                        | `~/.thegn-devel/home`                                                           |
+| Channel     | stable, unless `channel` is set in its config     | dev (`THEGN_CHANNEL=dev`)                                                       |
 
 Each instance has its own daemon, database, worktrees and config.
 
@@ -29,7 +29,7 @@ The instance selector also sets `THEGN_STATE_DIR` to the instance's state root.
 It outranks `XDG_STATE_HOME`, so a shell that re-exports `XDG_STATE_HOME` cannot point the dev instance at the stable database or crash directory.
 The dev instance also sets `THEGN_CACHE_DIR` and `THEGN_DATA_DIR` under `~/.thegn-devel`, which outrank `XDG_CACHE_HOME` and `XDG_DATA_HOME` for thegn's own cache and data.
 
-`just start` and `just start-dev` remain throwaway instances with their own state but the shared config. `just start` has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
+`just start` runs a throwaway instance. It has its own home, config and state under `~/.thegn-<name>` and never reads the stable config.
 
 ## Set it up
 
@@ -181,6 +181,38 @@ rather than deleted, so their history stays. Repo trust decisions are kept, so
 they follow the repo to whichever instance opens it. A `--keep` path that
 matches no registered project is refused, because it would forget everything.
 `--json` prints `{ "applied", "backup", "forgotten", "kept" }`.
+
+## Worktrees and branches
+
+Both instances may open the same repo. Each worktree records the instance that
+created it, in the worktree's Git admin directory, and an instance leaves the
+other's alone:
+
+- `thegn wt prune` skips it and reports `owned by dev (state ...)`.
+- `wt rm`, the sidebar's delete and merge-queue cleanup refuse it. Its branch is
+  kept too.
+- Discovery does not add it to the sidebar, and `wt reopen` refuses it.
+
+Profiles have their own database, so each profile counts as its own instance.
+A worktree with no recorded owner (made by plain Git, or by an older thegn)
+behaves as before. Record owners for existing worktrees once per instance:
+
+```
+thegn wt claim            # every unowned local worktree in this instance's database
+thegn wt claim <path>...  # these worktrees, even when another instance owns them
+```
+
+If both databases list the same worktree, the first instance to run `wt claim`
+gets it. Use `wt claim <path>` in the other instance to hand it over, and after
+moving an instance's state directory, which is what identifies the owner.
+
+The instances must not share a worktree store. The dev instance refuses to load
+a config whose `worktrees_dir` is stable's (from `~/.config/thegn/config.toml`,
+or `~/.thegn/worktrees` when unset); any other instance refuses dev's default
+store. Remove `worktrees_dir` from the dev config to use `THEGN_DIR/worktrees`.
+Seeding the dev config leaves out stable's `worktrees_dir` and `branch_prefix`.
+With `THEGN_CHANNEL=dev`, `branch_prefix` defaults to `tgd/` instead of `tg/`,
+and `sandbox.git.push_refs` also allows `refs/heads/tgd/*`.
 
 ## Config and secrets
 

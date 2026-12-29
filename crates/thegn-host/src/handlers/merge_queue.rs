@@ -358,6 +358,10 @@ pub(crate) fn record_overlay_refusal(root: &Path, refusal: &impl std::fmt::Displ
 /// reintroduction files a fresh unread row. **Blocking**; best-effort.
 pub(crate) fn clear_overlay_refusal(root: &Path) {
     use thegn_core::store::NotificationStore as _;
+    // No database yet means no row to resolve: do not create one for that.
+    if !thegn_core::db::state_db_path().exists() {
+        return;
+    }
     let Ok(db) = Db::open() else {
         return;
     };
@@ -374,11 +378,29 @@ pub(crate) fn clear_overlay_refusal(root: &Path) {
 // Action dispatch (the loop's Integrate / DrainMergeQueue arms)
 // ---------------------------------------------------------------------------
 
-/// Guards shared by both fold-actor dispatches: the master switch and the
-/// single inflight flag (batch fold and queue drain mutate the same target
-/// ref, so they are mutually exclusive by construction). Returns whether the
-/// caller may proceed (the flag is already set when it does).
+/// Toast why `action` cannot run on a remote connection, where the active path
+/// is the server's and must not be resolved on this machine. Returns whether it
+/// was refused.
+fn refuse_remote(toasts: &mut Toasts, action: &str) -> bool {
+    let Some(refusal) = crate::worktree_lifecycle::remote_connection_refusal(action) else {
+        return false;
+    };
+    toasts.info_ttl(
+        refusal,
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(6),
+    );
+    true
+}
+
+/// Guards shared by both fold-actor dispatches: a remote connection, the master
+/// switch and the single inflight flag (batch fold and queue drain mutate the
+/// same target ref, so they are mutually exclusive by construction). Returns
+/// whether the caller may proceed (the flag is already set when it does).
 fn arm_fold(enabled: bool, fold_inflight: &mut bool, toasts: &mut Toasts, verb: &str) -> bool {
+    if refuse_remote(toasts, verb) {
+        return false;
+    }
     let now = std::time::Instant::now();
     if !enabled {
         toasts.info_ttl(
@@ -412,6 +434,9 @@ pub(crate) fn dispatch_sweep_merged(
     any_path: PathBuf,
     notify: crate::merge_sweep::SweepNotify,
 ) {
+    if refuse_remote(toasts, "Sweeping merged worktrees") {
+        return;
+    }
     let now = std::time::Instant::now();
     if !enabled {
         toasts.info_ttl(
@@ -1175,6 +1200,13 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             return true;
         }
     };
+    // Every action below changes this machine's queue, registry or checkouts.
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Changing the merge queue")
+    {
+        ctx.model.status = refusal;
+        return true;
+    }
     if !ctx.cfg.merge_queue.enabled {
         ctx.model.status = "Merge queue disabled — set [merge_queue] enabled = true".into();
         return true;
@@ -1416,6 +1448,12 @@ pub enum SidebarMq {
 /// Every mutation runs on `spawn_blocking`, reports via [`NoteWire`] (toast +
 /// model refresh), and — for Land/Drain — respects the shared `fold_inflight`.
 pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
+    if let Some(refusal) =
+        crate::worktree_lifecycle::remote_connection_refusal("Changing the merge queue")
+    {
+        ctx.model.status = refusal;
+        return;
+    }
     if !ctx.cfg.merge_queue.enabled {
         ctx.model.status = "Merge queue disabled — set [merge_queue] enabled = true".into();
         return;
@@ -1569,7 +1607,10 @@ fn add_worktree(cfg: &Config, wt: &Path) -> String {
             root.display()
         );
     }
-    let target = integrate::resolve_target(mq, &root);
+    let target = match integrate::resolve_target_checked(mq, &root) {
+        Ok(target) => target,
+        Err(error) => return format!("Add failed: merge target unavailable: {error}"),
+    };
     let branch = match crate::merge_ops::branch_of(wt) {
         Ok(Some(branch)) => branch,
         Ok(None) => return "Add failed: not on a branch (detached HEAD?)".into(),
@@ -1608,7 +1649,10 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
             root.display()
         );
     }
-    let target = integrate::resolve_target(mq, &root);
+    let target = match integrate::resolve_target_checked(mq, &root) {
+        Ok(target) => target,
+        Err(error) => return format!("Add failed: merge target unavailable: {error}"),
+    };
     let cands = match integrate::candidate_branches(mq, &root, &target) {
         Ok(c) => c,
         Err(e) => return format!("Add failed: {e}"),
@@ -2051,8 +2095,8 @@ fn clear_landed_by_repo_policy(
     selected: &[MergeQueueRow],
 ) -> (anyhow::Result<usize>, crate::merge_sweep::SweepReport) {
     let repo_mq = cfg.repo_merge_queue(repo_root);
-    let expire = repo_mq.on_landed == thegn_core::config::OnLanded::Expire
-        && repo_mq.merged_ttl_secs != 0;
+    let expire =
+        repo_mq.on_landed == thegn_core::config::OnLanded::Expire && repo_mq.merged_ttl_secs != 0;
     if expire {
         let swept = crate::merge_sweep::sweep(cfg, repo_root, true);
         // Only successful collector writes are ours to report; a concurrently
@@ -2759,8 +2803,16 @@ mod tests {
             exited_at_ms: None,
         }];
         model.dispatches.lanes = crate::sidebar_pipeline::lanes(&model.dispatches.rows);
-        let keys: Vec<String> = model.dispatches.lanes.iter().map(|l| l.key.clone()).collect();
-        assert!(crate::panel::scope::set_pipeline_lane(Some("THE-ISO-1"), &keys));
+        let keys: Vec<String> = model
+            .dispatches
+            .lanes
+            .iter()
+            .map(|l| l.key.clone())
+            .collect();
+        assert!(crate::panel::scope::set_pipeline_lane(
+            Some("THE-ISO-1"),
+            &keys
+        ));
 
         let mut cfg = Config::default();
         cfg.merge_queue.enabled = true;
@@ -2791,6 +2843,140 @@ mod tests {
             model.status,
             "Merge queue: only a ready (gated green) branch can be landed"
         );
+    }
+
+    /// On a remote connection the paths are the server's. There is no tokio
+    /// runtime here, so any entry point that still spawned local work panics.
+    #[test]
+    fn remote_connection_refuses_every_queue_mutation_before_local_work() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+        ]);
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        let (refresh_tx, _refresh_rx) = tokio_mpsc::unbounded_channel();
+        let (drive_tx, _drive_rx) = tokio_mpsc::unbounded_channel();
+        let (fold_tx, _fold_rx) = tokio_mpsc::unbounded_channel();
+        let path = PathBuf::from("/wt/a");
+        let mut fold_inflight = false;
+
+        let mut toasts = Toasts::default();
+        dispatch_sweep_merged(
+            true,
+            &mut toasts,
+            cfg.clone(),
+            path.clone(),
+            crate::merge_sweep::SweepNotify {
+                refresh_tx: refresh_tx.clone(),
+                waker: waker.clone(),
+                report_empty: true,
+            },
+        );
+        dispatch_integrate(
+            true,
+            &mut fold_inflight,
+            &mut toasts,
+            &fold_tx,
+            &waker,
+            cfg.clone(),
+            path.clone(),
+        );
+        dispatch_drain(
+            true,
+            &mut fold_inflight,
+            &mut toasts,
+            &drive_tx,
+            &waker,
+            cfg.clone(),
+            path.clone(),
+        );
+        assert!(!fold_inflight);
+        let lines = toasts.lines();
+        assert_eq!(lines.len(), 3);
+        for (line, action) in lines.iter().zip([
+            "Sweeping merged worktrees",
+            "Integrating",
+            "Draining merge queue",
+        ]) {
+            let shown = format!("{line:?}");
+            let refusal = format!("{action} is not available on a remote connection");
+            assert!(shown.contains(&refusal), "{shown}");
+        }
+
+        let refusal = "Changing the merge queue is not available on a remote connection";
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.merge_queue = vec![row("/wt/a", "ready"), row("/wt/b", "gate_failed")];
+        let mut toasts = Toasts::default();
+        let mut guard = crate::panel::confirm::TwoPress::default();
+        for (key, cursor) in [
+            ('a', 0),
+            ('A', 0),
+            ('x', 0),
+            ('l', 0),
+            ('r', 1),
+            ('c', 0),
+            ('D', 0),
+        ] {
+            model.status.clear();
+            assert!(section_key(
+                key,
+                cursor,
+                MqKeyCtx {
+                    model: &mut model,
+                    cfg: &cfg,
+                    active_wt: path.clone(),
+                    refresh_tx: &refresh_tx,
+                    waker: &waker,
+                    drive_tx: &drive_tx,
+                    fold_inflight: &mut fold_inflight,
+                    toasts: &mut toasts,
+                    guard: &mut guard,
+                    now: Instant::now(),
+                },
+            ));
+            assert_eq!(model.status, refusal, "panel key {key}");
+        }
+        for action in [
+            SidebarMq::Add,
+            SidebarMq::Remove,
+            SidebarMq::Land,
+            SidebarMq::Retry,
+            SidebarMq::AddAll,
+            SidebarMq::Clear,
+            SidebarMq::Drain,
+        ] {
+            model.status.clear();
+            sidebar_action(
+                action,
+                MqKeyCtx {
+                    model: &mut model,
+                    cfg: &cfg,
+                    active_wt: path.clone(),
+                    refresh_tx: &refresh_tx,
+                    waker: &waker,
+                    drive_tx: &drive_tx,
+                    fold_inflight: &mut fold_inflight,
+                    toasts: &mut toasts,
+                    guard: &mut guard,
+                    now: Instant::now(),
+                },
+            );
+            assert_eq!(model.status, refusal, "sidebar {action:?}");
+        }
+        assert!(!fold_inflight);
+        assert!(toasts.is_empty());
+        let statuses: Vec<&str> = model
+            .panel
+            .merge_queue
+            .iter()
+            .map(|r| r.status.as_str())
+            .collect();
+        assert_eq!(statuses, ["ready", "gate_failed"]);
     }
 
     #[test]

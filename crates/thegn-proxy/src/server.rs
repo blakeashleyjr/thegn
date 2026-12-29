@@ -1,13 +1,15 @@
 //! axum HTTP surface. Endpoints mirror the pre-alpha proxy: the OpenAI
 //! `/v1/chat/completions` (streaming + non-streaming), the Anthropic
 //! `/v1/messages` (+ `count_tokens`), plus `/v1/models`, `/healthz`, `/metrics`,
-//! `/resolved`, and `/stats`.
+//! `/resolved`, and `/stats`. `/metrics`, `/resolved`, and `/stats` require the
+//! host usage-push token.
 
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Query, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -25,16 +27,21 @@ use crate::state::SharedState;
 
 /// Builds the axum router with all endpoints bound to `state`.
 pub fn app(state: SharedState) -> Router {
+    // These expose routing, health, and spend for every caller, and a sandbox
+    // can reach the listener, so only the host may read them.
+    let host_only_routes = Router::new()
+        .route("/metrics", get(metrics))
+        .route("/resolved", get(resolved))
+        .route("/stats", get(stats))
+        .route_layer(axum::middleware::from_fn(host_only));
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/models", get(models))
         .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics))
-        .route("/resolved", get(resolved))
-        .route("/stats", get(stats))
         .route("/usage", post(push_usage))
+        .merge(host_only_routes)
         .with_state(state)
 }
 
@@ -175,14 +182,8 @@ async fn chat_completions(
     };
     let model = model_of(&parsed);
     let streaming = wants_stream(&parsed);
-    let Some(route) = resolve_route(
-        &state,
-        &model,
-        &headers,
-        &parsed,
-        body.len(),
-        streaming,
-    ) else {
+    let Some(route) = resolve_route(&state, &model, &headers, &parsed, body.len(), streaming)
+    else {
         return error_json(400, "no route for model", "invalid_request");
     };
 
@@ -237,14 +238,8 @@ async fn anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let Some(route) = resolve_route(
-        &state,
-        &model,
-        &headers,
-        &parsed_raw,
-        body.len(),
-        streaming,
-    ) else {
+    let Some(route) = resolve_route(&state, &model, &headers, &parsed_raw, body.len(), streaming)
+    else {
         return anthropic_error(400, "no route for model");
     };
 
@@ -417,24 +412,42 @@ async fn resolved(State(state): State<SharedState>) -> Response {
     )
 }
 
+/// Admits only the host usage-push token. A missing or invalid credential is a
+/// 401; a valid agent attribution key is a 403 with `forbidden` as the message.
+// The refusal is the response itself, returned to the caller unchanged.
+#[allow(clippy::result_large_err)]
+fn require_host_token(headers: &HeaderMap, forbidden: &str) -> Result<(), Response> {
+    match crate::budget::authorize_usage_push(virtual_key(headers).as_deref()) {
+        Ok(()) => Ok(()),
+        Err(UsagePushRefusal::Unauthenticated(reason)) => {
+            Err(error_json(401, reason, "authentication_error"))
+        }
+        Err(UsagePushRefusal::NotHost) => Err(error_json(403, forbidden, "permission_error")),
+    }
+}
+
+/// Middleware for the read routes that only the host may call.
+async fn host_only(request: Request, next: Next) -> Response {
+    match require_host_token(
+        request.headers(),
+        "this endpoint accepts only the host usage push token",
+    ) {
+        Ok(()) => next.run(request).await,
+        Err(refusal) => refusal,
+    }
+}
+
 /// Receives a `[usage]` headroom snapshot from the shell (the proxy never fetches
 /// quota itself); feeds usage-aware lane ordering. The push replaces the whole
 /// snapshot that orders lanes for every caller, so it requires the host-only
 /// usage-push token. An inference virtual key is refused: each routed agent
 /// holds one, and none of them may steer the others' lane ordering.
 async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
-    match crate::budget::authorize_usage_push(virtual_key(&headers).as_deref()) {
-        Ok(()) => {}
-        Err(UsagePushRefusal::Unauthenticated(reason)) => {
-            return error_json(401, reason, "authentication_error");
-        }
-        Err(UsagePushRefusal::NotHost) => {
-            return error_json(
-                403,
-                "usage snapshots accept only the host usage push token",
-                "permission_error",
-            );
-        }
+    if let Err(refusal) = require_host_token(
+        &headers,
+        "usage snapshots accept only the host usage push token",
+    ) {
+        return refusal;
     }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
@@ -616,7 +629,8 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         let escaped_counter_backend = "provider\\\"quoted\\\\name\\nnext";
-        let escaped_gauge_ident = "provider\\\"quoted\\\\name\\nnext:model";
+        // The identity escapes the provider's backslash, the label both again.
+        let escaped_gauge_ident = "provider\\\"quoted\\\\\\\\name\\nnext:model";
         assert!(body.contains(&format!(
             "model_proxy_backend_attempts_total{{backend=\"{escaped_counter_backend}\",outcome=\"network_error\"}} 1"
         )));
@@ -751,13 +765,13 @@ mod tests {
         // Yield so the handler polls and reaches the blocked database read.
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        release_tx.send(()).unwrap();
+        let released = release_tx.send(()).is_ok();
         holder.join().unwrap();
 
         let response = stats_task.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
-            !auto_released.load(Ordering::SeqCst),
+            released && !auto_released.load(Ordering::SeqCst),
             "stats blocked the async runtime while its DB read waited"
         );
     }
@@ -1040,13 +1054,8 @@ mod tests {
         let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
         for endpoint in ["/v1/chat/completions", "/v1/messages"] {
             super::request_parse_probe::take();
-            let status = request_status(
-                &upstream,
-                endpoint,
-                Some(valid.clone()),
-                RefusalSetup::None,
-            )
-            .await;
+            let status =
+                request_status(&upstream, endpoint, Some(valid.clone()), RefusalSetup::None).await;
             assert_eq!(status, StatusCode::OK, "{endpoint}");
             assert_eq!(
                 super::request_parse_probe::take(),
@@ -1185,6 +1194,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn read_routes_require_the_host_usage_push_token() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = bare_state();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(state)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        let expiry = crate::shared::now_ms() + 60_000;
+        for path in ["/metrics", "/resolved", "/stats"] {
+            for (key, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (
+                    Some(test_key(b"another-test-secret", expiry)),
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    Some(test_key(TEST_ATTRIBUTION_SECRET, expiry)),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    Some(attribution::usage_push_token(TEST_ATTRIBUTION_SECRET)),
+                    StatusCode::OK,
+                ),
+            ] {
+                let mut request = client.get(format!("http://{address}{path}"));
+                if let Some(key) = &key {
+                    request = request.bearer_auth(key);
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), expected, "{path} with {key:?}");
+            }
+        }
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn open_routes_need_no_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = bare_state();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(state)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        for path in ["/healthz", "/v1/models"] {
+            let response = client
+                .get(format!("http://{address}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
         service.abort();
     }
 

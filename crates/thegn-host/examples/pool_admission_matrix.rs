@@ -310,7 +310,10 @@ mod tests {
         while !workers[0].is_finished() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(workers[0].is_finished(), "idle worker did not exit after shutdown");
+        assert!(
+            workers[0].is_finished(),
+            "idle worker did not exit after shutdown"
+        );
         for worker in workers {
             worker.join().expect("scan worker panicked");
         }
@@ -772,7 +775,12 @@ fn main() -> std::io::Result<()> {
             l.scan_refused.load(Ordering::Relaxed),
             l.scan_done.load(Ordering::Relaxed),
             l.direct_submitted.load(Ordering::Relaxed),
-            dist(r.samples.iter().map(|s| s.queued_at_submit as u64).collect()),
+            dist(
+                r.samples
+                    .iter()
+                    .map(|s| s.queued_at_submit as u64)
+                    .collect()
+            ),
             dist(r.samples.iter().map(|s| s.arrival_us).collect()),
             r.wall_ms,
         );

@@ -19,11 +19,7 @@ struct WorkerThreads {
 
 impl WorkerThreads {
     fn load() -> Self {
-        Self::from_provider(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .ok()
-        })
+        Self::from_provider(|| std::thread::available_parallelism().map(|n| n.get()).ok())
     }
 
     fn from_provider(available: impl FnOnce() -> Option<usize>) -> Self {

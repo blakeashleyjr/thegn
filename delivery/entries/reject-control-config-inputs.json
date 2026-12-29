@@ -1,0 +1,12 @@
+{
+  "change": "reject-control-config-inputs",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2798",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Config validation rejects control characters in paths and SSH destinations, and SSH usernames starting with '-'."
+}

@@ -588,8 +588,10 @@ fn launch_spec_with(
                 "--dir".to_string(),
                 runtime_dir.to_string_lossy().into_owned(),
             ];
+            // Same set as `bwrap_argv`: includes the forge token names.
             for key in UNSET_ENV
                 .iter()
+                .chain(thegn_core::config_sandbox::GIT_TOKEN_ENV)
                 .map(|key| (*key).to_owned())
                 .chain(plan.unset_env.iter().cloned())
             {
@@ -2547,7 +2549,10 @@ mod tests {
         let mask = pos(&["--tmpfs", &thegn_home_s]);
         let ro = pos(&["--ro-bind", &repo_s, &repo_s]);
         let remask = pos(&["--tmpfs", &config_s]);
-        assert!(mask < ro, "the repo is re-exposed after the outer state mask");
+        assert!(
+            mask < ro,
+            "the repo is re-exposed after the outer state mask"
+        );
         assert!(
             ro < remask,
             "the nested config dir is masked again after the repo re-bind"

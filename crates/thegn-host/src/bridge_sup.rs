@@ -230,6 +230,7 @@ impl BridgeSupervisor {
                     // Ends when the client drops or its stream closes (Sender
                     // gone → recv errs).
                     while rx.recv().is_ok() {
+                        while rx.try_recv().is_ok() {} // coalesce a burst into one refresh
                         (on_event)();
                     }
                     // Still held by the registry ⇒ nobody disconnected it: the
@@ -1681,7 +1682,10 @@ mod tests {
         death.join().unwrap();
         reconnect.join().unwrap();
 
-        assert!(sup.is_connected(&loc), "the reconnect was removed by the close");
+        assert!(
+            sup.is_connected(&loc),
+            "the reconnect was removed by the close"
+        );
         assert!(
             bridge::for_loc(&loc).is_some_and(|current| Arc::ptr_eq(&current, &replacement)),
             "the closing worktree's cleanup dropped the replacement bridge"

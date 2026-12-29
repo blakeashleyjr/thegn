@@ -65,8 +65,8 @@ assert_supported_build_ubr 26200.9278 || fail 'rejected exact 26200 minimum'
 [ -z "$(nested_cpu_args_for AuthenticAMD 0)" ] || fail 'AMD override emitted with nesting disabled'
 intel=$(nested_cpu_args_for GenuineIntel 1)
 amd=$(nested_cpu_args_for AuthenticAMD 1)
-[[ "$intel" == *+vmx* && "$intel" == *hv_passthrough* ]] || fail 'Intel CPU override lost Windows flags or VMX'
-[[ "$amd" == *+svm* && "$amd" == *hv_passthrough* && "$amd" == *+topoext* ]] || fail 'AMD CPU override lost Windows flags or SVM'
+[[ $intel == *+vmx* && $intel == *hv_passthrough* ]] || fail 'Intel CPU override lost Windows flags or VMX'
+[[ $amd == *+svm* && $amd == *hv_passthrough* && $amd == *+topoext* ]] || fail 'AMD CPU override lost Windows flags or SVM'
 grep -Fq "Type='Software'" "$source_repo/test/windows-vm/provision.ps1" || fail 'Windows Update criteria does not quote Software'
 grep -Fq 'return [bool]($LASTEXITCODE -eq 0)' "$source_repo/test/windows-vm/provision.ps1" || fail 'Winget-Install does not return a scalar Boolean'
 grep -Fq "Remove-Item -Force 'C:\\thegn-provision.done'" "$source_repo/test/windows-vm/provision.ps1" || fail 'reprovisioning does not invalidate the old marker'

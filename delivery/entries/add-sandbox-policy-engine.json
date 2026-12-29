@@ -1,0 +1,12 @@
+{
+  "change": "add-sandbox-policy-engine",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-113",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "An ordered operation policy in front of `tools.run` and launch admission is specified and unstarted; WS02-P5-12 implements it."
+}

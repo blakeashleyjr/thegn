@@ -194,7 +194,10 @@ fn wake_advance(
     now_secs: i64,
     anchor: i64,
 ) -> (Vec<String>, BTreeMap<String, i64>) {
-    (due_rules(next, now_secs), compute_next(rules, now_secs, anchor))
+    (
+        due_rules(next, now_secs),
+        compute_next(rules, now_secs, anchor),
+    )
 }
 
 async fn run() {
@@ -327,10 +330,7 @@ mod tests {
     fn early_capped_wake_keeps_the_due_slot_until_the_wake_that_fires_it() {
         let anchor = 1_700_000_000_i64;
         let due = anchor + 60;
-        let rules = vec![(
-            "every-minute".to_string(),
-            Schedule::Every { secs: 60 },
-        )];
+        let rules = vec![("every-minute".to_string(), Schedule::Every { secs: 60 })];
         let next = compute_next(&rules, due - 1, anchor);
         assert_eq!(next.get("every-minute"), Some(&due));
 

@@ -402,7 +402,8 @@ pub fn compose_identity_env(
     forked_from: &str,
     scrollback_path: Option<&str>,
 ) -> Vec<(String, String)> {
-    const IDENTITY_KEYS: [&str; 4] = [
+    const IDENTITY_KEYS: [&str; 5] = [
+        crate::env_contract::CONTRACT_ENV,
         "THEGN_SESSION_ID",
         "THEGN_CONTROL_SOCKET",
         "THEGN_FORKED_FROM",
@@ -416,6 +417,10 @@ pub fn compose_identity_env(
     env.push(("THEGN_SESSION_ID".into(), child_id.into()));
     env.push(("THEGN_CONTROL_SOCKET".into(), control_socket.into()));
     env.push(("THEGN_FORKED_FROM".into(), forked_from.into()));
+    env.push((
+        crate::env_contract::CONTRACT_ENV.into(),
+        crate::env_contract::CONTRACT_VERSION.into(),
+    ));
     if let Some(path) = scrollback_path {
         env.push(("THEGN_FORK_SCROLLBACK".into(), path.into()));
     }
@@ -537,6 +542,7 @@ mod tests {
                 ("THEGN_SESSION_ID".into(), "child-1".into()),
                 ("THEGN_CONTROL_SOCKET".into(), "sock".into()),
                 ("THEGN_FORKED_FROM".into(), "daemon-1".into()),
+                ("THEGN_CONTRACT".into(), "1".into()),
             ]
         );
     }
@@ -631,6 +637,7 @@ mod tests {
                 ("KEEP".into(), "yes".into()),
                 ("THEGN_SESSION_ID".into(), "old".into()),
                 ("THEGN_FORK_SCROLLBACK".into(), "stale".into()),
+                ("THEGN_CONTRACT".into(), "spoofed".into()),
             ],
             "child-1",
             "/run/thegn.sock",
@@ -644,6 +651,7 @@ mod tests {
                 ("THEGN_SESSION_ID".into(), "child-1".into()),
                 ("THEGN_CONTROL_SOCKET".into(), "/run/thegn.sock".into()),
                 ("THEGN_FORKED_FROM".into(), "daemon-1".into()),
+                ("THEGN_CONTRACT".into(), "1".into()),
                 (
                     "THEGN_FORK_SCROLLBACK".into(),
                     "/state/forks/child-1.txt".into()

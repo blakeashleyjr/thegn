@@ -466,8 +466,9 @@ the reference documents the example's values rather than promising code-default
 parity. Trusted configuration is TOML-only: built-in defaults →
 `$XDG_CONFIG_HOME/thegn/config.toml` (or `--config`, which changes the path but
 not the parser) → the active external profile's
-`profiles/<name>/config.toml` → `THEGN_<SECTION>_<KEY>` value overlays →
-`--set` values/fragments.
+`profiles/<name>/config.toml` → frozen `THEGN_<SECTION>_<KEY>` value overlays →
+the generic `THEGN__SECTION__KEY` layer (`env_contract.rs`) → `--set`
+values/fragments.
 
 A repo-local overlay is the deliberate untrusted exception and may be
 `.thegn.toml`, `.thegn.yaml`, `.thegn.yml`, or `.thegn.json`, in that precedence
@@ -530,8 +531,9 @@ Windows paths are compiled-only from Linux CI.
 
 **Gate:** `tests/config_example.rs` (every key documented; example parses and
 validates clean, and the generated reference retains the documented key set),
-`tests/env_overlay_coverage.rs` (every shallow key has an env knob or is
-pinned in `test/env-overlay-ratchet.txt`; every knob is exercised),
+`tests/env_overlay_coverage.rs` (every key is settable through the generic env
+layer or on its deny list; the hand-written overlay is frozen and exercised),
+`tests/env_contract_coverage.rs` (every `THEGN_*` name is registered),
 `tests/hm_module_drift.rs` (the home-manager module renders only real keys and
 offers only accepted enum values), the `config_enum` pinned count, and the
 format-specific repo-overlay unit tests. No JSON/YAML reader is added to the

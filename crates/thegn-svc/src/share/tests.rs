@@ -712,7 +712,10 @@ fn start_expands_statedir_token_with_non_utf8_path_bytes() {
     );
     let running = start(&plan, &statedir, Duration::from_secs(3))
         .expect("provider must find its materialized file under a non-UTF-8 state dir");
-    assert!(ready.is_file(), "provider must announce after checking the file");
+    assert!(
+        ready.is_file(),
+        "provider must announce after checking the file"
+    );
     running.stop();
 }
 
@@ -3781,6 +3784,7 @@ fn share_secret_never_reaches_a_rendered_crash_report() {
         panic_line: format!("thread 'main' panicked at share: {error:?} BORE_SECRET={canary}"),
         backtrace: "0: share_frame".into(),
         ring_tail,
+        contained: false,
     };
     let rendered = report.render();
 

@@ -195,7 +195,9 @@ pub fn relay_mode_for(inv: &Invitation) -> Result<iroh::endpoint::RelayMode, Inv
             Err(_) => return reject("invalid relay URL"),
         }
     }
-    Ok(RelayMode::Custom(urls.into_iter().collect::<iroh::RelayMap>()))
+    Ok(RelayMode::Custom(
+        urls.into_iter().collect::<iroh::RelayMap>(),
+    ))
 }
 
 /// Dial target: the invitation's IP addresses plus its relay URLs.
@@ -340,9 +342,8 @@ mod tests {
     #[test]
     fn errors_never_expose_secrets_from_malformed_input() {
         let id = endpoint_id();
-        let with = |fields: &str| {
-            format!(r#"{{"endpoint_id":"{id}","code":"pair-secret",{fields}}}"#)
-        };
+        let with =
+            |fields: &str| format!(r#"{{"endpoint_id":"{id}","code":"pair-secret",{fields}}}"#);
         for text in [
             with(r#""v":2,"relay_urls":"https://user:secret@relay.example/""#),
             with(r#""v":2,"relay_urls":[1]"#),

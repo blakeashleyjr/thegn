@@ -45,7 +45,7 @@ fn conn_chip(p: &Painter<'_>, c: &ConnState) -> (&'static str, Tone) {
 
 /// The chord the "Commands" chip advertises: one that **works where the
 /// keyboard is now**. With an interactive pane focused, bindings that yield to
-/// the program (F1, Ctrl+K) go to it instead, so the chip shows the leader
+/// the program (F1, Ctrl+Space) go to it instead, so the chip shows the leader
 /// sequence; elsewhere the first binding for this target (browser-safe first in
 /// a browser). Empty when nothing is bound.
 pub(crate) fn palette_hint(app: &App) -> String {

@@ -59,15 +59,16 @@ fn startup_request(
         }
         Err(error) => Err(error),
     };
-    let request = match line.and_then(|line| serde_json::from_str::<Request>(&line).map_err(Into::into)) {
-        Ok(request) => request,
-        Err(_error) => {
-            // Serde diagnostics can include the offending request value, which
-            // carries the HTTP credential. Keep startup failures bounded and redacted.
-            emit_failure(Event::Failed("malformed voice worker request".into()))?;
-            return Ok(None);
-        }
-    };
+    let request =
+        match line.and_then(|line| serde_json::from_str::<Request>(&line).map_err(Into::into)) {
+            Ok(request) => request,
+            Err(_error) => {
+                // Serde diagnostics can include the offending request value, which
+                // carries the HTTP credential. Keep startup failures bounded and redacted.
+                emit_failure(Event::Failed("malformed voice worker request".into()))?;
+                return Ok(None);
+            }
+        };
     if !request.cfg.enabled {
         emit_failure(Event::Failed("voice is disabled".into()))?;
         return Ok(None);
@@ -332,7 +333,10 @@ mod tests {
             b"{\"cfg\":{\"enabled\":\"wrong\"},\"token\":\"secret-canary\"}\n";
         for (input, expected) in [
             (&b""[..], Some("missing voice worker request")),
-            (malformed_with_secret.as_slice(), Some("malformed voice worker request")),
+            (
+                malformed_with_secret.as_slice(),
+                Some("malformed voice worker request"),
+            ),
             (disabled.as_slice(), Some("voice is disabled")),
         ] {
             let mut events = Vec::new();

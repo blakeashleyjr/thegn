@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2456",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-agent-harness-seam"
+  ]
+}

@@ -779,7 +779,9 @@ fn deprovision(
         if !yes {
             let prompt = destroy_all_prompt(ids.len());
             if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
+                return Err(crate::public_refusal(format!(
+                    "{prompt} refusing without a TTY — pass --yes to confirm"
+                )));
             }
             if !super::confirm(&prompt) {
                 outln!("aborted");
@@ -2725,10 +2727,14 @@ fn set_with_sinks(
         if affected > 0 && !yes {
             use std::io::IsTerminal;
             if !std::io::stdin().is_terminal() {
-                anyhow::bail!("{message}; refusing without a TTY — pass --yes to confirm");
+                return Err(crate::public_refusal(format!(
+                    "{message}; refusing without a TTY — pass --yes to confirm"
+                )));
             }
             if !super::confirm(&format!("{message}. Continue?")) {
-                anyhow::bail!("workspace environment selection cancelled");
+                return Err(crate::public_refusal(
+                    "workspace environment selection cancelled",
+                ));
             }
         }
         db.set_workspace_env(&repo_s, name)?;
@@ -4692,7 +4698,7 @@ mod set_location_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ssh_down_tests {
     use super::down_ssh;
     use std::path::Path;
@@ -4768,6 +4774,7 @@ mod ssh_down_tests {
         (local, remote.to_path_buf())
     }
 
+    #[cfg(unix)]
     fn fake_ssh(root: &Path) -> String {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = root.join("bin");
@@ -5913,11 +5920,7 @@ mod env_rm_token_tests {
     }
 
     fn write_profile(name: &str, text: &str) {
-        let dir = Config::path()
-            .parent()
-            .unwrap()
-            .join("profiles")
-            .join(name);
+        let dir = Config::path().parent().unwrap().join("profiles").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), text).unwrap();
     }

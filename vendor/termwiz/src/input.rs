@@ -845,7 +845,7 @@ mod windows {
             {
                 buttons |= MouseButtons::LEFT_RELEASE;
             }
-            self.last_mouse_buttons = buttons
+            self.last_mouse_buttons = buttons.clone()
                 & (MouseButtons::LEFT | MouseButtons::RIGHT | MouseButtons::MIDDLE);
 
             let modifiers = modifiers_from_ctrl_key_state(event.dwControlKeyState);
