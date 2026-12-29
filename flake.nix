@@ -395,10 +395,12 @@
       thegnWeb = pkgs.callPackage ./nix/thegn-web.nix {
         inherit rustToolchain;
         wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_130;
-        src = import ./nix/gui-source.nix {
-          inherit (pkgs) lib;
-          withWeb = true;
-        } ./.;
+        src =
+          import ./nix/gui-source.nix {
+            inherit (pkgs) lib;
+            withWeb = true;
+          }
+          ./.;
         version = cargoVersion;
       };
 
@@ -1060,10 +1062,12 @@
         # THEGN_DEVSHELL=sandbox) has a real login shell — the pane's shell probe
         # finds it instead of dropping to a bare `/bin/sh`.
         packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu thegnDebug];
-        shellHook = devShellHook + ''
-          echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
-          echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
-        '';
+        shellHook =
+          devShellHook
+          + ''
+            echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
+            echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
+          '';
       };
 
       # Lean shell for the macOS build/test and release flood gates.

@@ -3,7 +3,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 for dependency in bash jq flock; do
-  command -v "$dependency" >/dev/null || { echo "missing dependency: $dependency" >&2; exit 2; }
+  command -v "$dependency" >/dev/null || {
+    echo "missing dependency: $dependency" >&2; exit 2
+  }
 done
 trace_dir=$(mktemp -d)
 trap 'rm -rf -- "$trace_dir"' EXIT

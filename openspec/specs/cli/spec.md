@@ -1252,7 +1252,7 @@ so `thegn` on `PATH` never names the dev binary.
 #### Scenario: Global options may precede the selector
 
 - **WHEN** a caller runs `thegn --connect <origin> --config <path> --instance dev
-  api call issues.list`
+api call issues.list`
 - **THEN** the selector is accepted after the global options, no option value
   is treated as the command, and the global options and command are forwarded
   unchanged

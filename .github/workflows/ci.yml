@@ -469,8 +469,7 @@ jobs:
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just build
       - run: >-
-          nix develop --command bash -c
-          'THEGN_E2E_BINARY="$PWD/${CARGO_TARGET_DIR:-target}/debug/thegn" just e2e ${{ matrix.specs }}'
+          nix develop --command bash -c 'THEGN_E2E_BINARY="$PWD/${CARGO_TARGET_DIR:-target}/debug/thegn" just e2e ${{ matrix.specs }}'
       - name: Upload e2e failure artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

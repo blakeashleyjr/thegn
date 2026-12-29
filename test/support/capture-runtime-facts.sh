@@ -259,7 +259,7 @@ PY
     cat "$raw_file"
     printf '\n[rc=%s json-object=%s]\n' "$rc" "$valid"
   } >"$capture_raw"
-  redact <"$capture_raw" >"$dir/machine-inspect-$((machine_index+=1)).txt"
+  redact <"$capture_raw" >"$dir/machine-inspect-$((machine_index += 1)).txt"
   if [ "$rc" -ne 0 ] || [ "$valid" -ne 1 ]; then
     printf 'ERROR: named Podman machine inspect did not produce a JSON object with state, rootful, and connection info\n' >&2
   fi
@@ -372,7 +372,7 @@ capture_event_stream() {
   : >"$events_raw"
   : >"$events_stderr"
   : >"$capture_raw"
-  if [ "$create_rc" -ne 0 ] || [ "$remove_rc" -ne 0 ] || \
+  if [ "$create_rc" -ne 0 ] || [ "$remove_rc" -ne 0 ] ||
     { [ "$stream_rc" -ne 0 ] && [ "$stream_rc" -ne 143 ] && [ "$stream_rc" -ne 130 ]; }; then
     return 1
   fi
@@ -388,7 +388,7 @@ capture_event_stream() {
 run_id="$(date +%s)-$$-${RANDOM:-0}"
 
 if command -v docker >/dev/null 2>&1; then
-  client_output="$(timed --stdout-only "$timeout_secs" docker --version 2>/dev/null)" || \
+  client_output="$(timed --stdout-only "$timeout_secs" docker --version 2>/dev/null)" ||
     client_output=""
   client_version="$(printf '%s\n' "$client_output" | awk '{print $3}' | tr -d ',')"
   : >"$contexts_file"
@@ -421,7 +421,7 @@ if command -v docker >/dev/null 2>&1; then
 fi
 
 if command -v podman >/dev/null 2>&1; then
-  podman_output="$(timed --stdout-only "$timeout_secs" podman --version 2>/dev/null)" || \
+  podman_output="$(timed --stdout-only "$timeout_secs" podman --version 2>/dev/null)" ||
     podman_output=""
   podman_version="$(printf '%s\n' "$podman_output" | awk '{print $3}')"
   rootless="$(timed --stdout-only "$timeout_secs" podman info --format '{{.Host.Security.Rootless}}' \
@@ -460,14 +460,14 @@ PY
       printf 'machine inspect skipped: machine list failed\n' | redact >"$dir/machine-inspect.txt"
     fi
   else
-    printf '%s\n' 'machine list and inspect skipped: Podman may create runtime, config, and image-cache directories; set SPIKE_PODMAN_MACHINE_DIRS_SAFE=yes only after confirming all such directories for every supported provider already exist.' \
-      | redact >"$dir/machine-probes-skipped.txt"
+    printf '%s\n' 'machine list and inspect skipped: Podman may create runtime, config, and image-cache directories; set SPIKE_PODMAN_MACHINE_DIRS_SAFE=yes only after confirming all such directories for every supported provider already exist.' |
+      redact >"$dir/machine-probes-skipped.txt"
   fi
   socket_capture "$dir"
 fi
 
 if command -v nerdctl >/dev/null 2>&1; then
-  nerdctl_output="$(timed --stdout-only "$timeout_secs" nerdctl --version 2>/dev/null)" || \
+  nerdctl_output="$(timed --stdout-only "$timeout_secs" nerdctl --version 2>/dev/null)" ||
     nerdctl_output=""
   nerdctl_version="$(printf '%s\n' "$nerdctl_output" | awk '{print $3}')"
   dir="$(version_dir nerdctl "$nerdctl_version")"
@@ -476,7 +476,7 @@ if command -v nerdctl >/dev/null 2>&1; then
 fi
 
 if command -v finch >/dev/null 2>&1; then
-  finch_output="$(timed --stdout-only "$timeout_secs" finch --version 2>/dev/null)" || \
+  finch_output="$(timed --stdout-only "$timeout_secs" finch --version 2>/dev/null)" ||
     finch_output=""
   finch_version="$(printf '%s\n' "$finch_output" | awk '{print $NF}')"
   dir="$(version_dir finch "$finch_version")"

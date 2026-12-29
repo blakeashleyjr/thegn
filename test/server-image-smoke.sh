@@ -142,7 +142,8 @@ ENVIRONMENT
 '
 
 podman exec "$container" thegn-admin session list --json >/dev/null || {
-  echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1; }
+  echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1
+}
 if podman exec "$container" thegn-admin info 2>&1 | grep -q 'no daemon?'; then
   echo "thegn-admin info did not reach the serve daemon" >&2
   exit 1
@@ -165,7 +166,8 @@ count="$(podman exec "$container" /bin/sh -c '
   echo "$count"
 ')"
 [ "$count" = 1 ] || {
-  echo "admin command started another thegn daemon" >&2; exit 1; }
+  echo "admin command started another thegn daemon" >&2; exit 1
+}
 
 # stop waits for the supervisor to forward SIGTERM and reap the server cleanly.
 podman stop --time 10 "$container" >/dev/null
@@ -181,7 +183,8 @@ podman kill --signal KILL "$container" >/dev/null
 podman start "$container" >/dev/null
 wait_ready "$container" "server image did not restart over a leftover control socket" 2
 podman exec "$container" thegn-admin session list --json >/dev/null || {
-  echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1; }
+  echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1
+}
 
 # A second boot over the same /data must not overlap the first daemon.
 podman stop --time 10 "$container" >/dev/null

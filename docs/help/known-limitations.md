@@ -47,7 +47,7 @@ detail; if the two differ, `KNOWN_ISSUES.md` is newer.
   `thegn doctor` shows `multiplexing off` for such a host. A host reached
   through a jump host (`-J`) never shares a connection. A host whose extra ssh
   args set `-S` uses your control socket, which thegn never checks or removes.
-  The shared connection is chosen by the config and key *paths*, not their
+  The shared connection is chosen by the config and key _paths_, not their
   contents, so after you edit one of those files the running connection is
   reused until it closes. Sharing is also off under a
   `THEGN_DIR` that holds whitespace, a quote, a backslash, `%`, `~`, `$`, or a
