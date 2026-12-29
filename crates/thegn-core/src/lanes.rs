@@ -67,8 +67,7 @@ pub fn validate_lane_verdict(mut verdict: LaneVerdict) -> Result<LaneVerdict, St
                 crate::pipeline_report::REPORT_MAX_CHARS
             ));
         }
-        crate::pipeline_report::report_text(value)
-            .map_err(|error| format!("{field}: {error}"))
+        crate::pipeline_report::report_text(value).map_err(|error| format!("{field}: {error}"))
     }
 
     verdict.summary = clean("summary", &verdict.summary)?;
@@ -213,7 +212,10 @@ mod tests {
         };
         let encoded = serde_json::to_string(&verdict).unwrap();
         assert!(encoded.contains(r#""verdict":"fixed""#));
-        assert_eq!(serde_json::from_str::<LaneVerdict>(&encoded).unwrap(), verdict);
+        assert_eq!(
+            serde_json::from_str::<LaneVerdict>(&encoded).unwrap(),
+            verdict
+        );
         assert!(serde_json::from_str::<LaneVerdict>(
             r#"{"verdict":"ok","defects":[],"tests_added":[],"already_done":true,"summary":"done","extra":true}"#
         )
@@ -281,9 +283,11 @@ mod tests {
             already_done: false,
             summary: "valid summary".to_owned(),
         };
-        assert!(validate_lane_verdict(verdict)
-            .unwrap_err()
-            .contains("verdict report"));
+        assert!(
+            validate_lane_verdict(verdict)
+                .unwrap_err()
+                .contains("verdict report")
+        );
     }
 
     #[test]
@@ -318,8 +322,12 @@ mod tests {
         };
         assert!(!verdict_is_autoland_eligible(None));
         assert!(verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Ok))));
-        assert!(verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Fixed))));
-        assert!(!verdict_is_autoland_eligible(Some(&make(ReviewVerdict::Rejected))));
+        assert!(verdict_is_autoland_eligible(Some(&make(
+            ReviewVerdict::Fixed
+        ))));
+        assert!(!verdict_is_autoland_eligible(Some(&make(
+            ReviewVerdict::Rejected
+        ))));
     }
 
     #[test]

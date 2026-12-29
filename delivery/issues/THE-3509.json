@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3509",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "pipeline-report-verdict-syntax"
+  ]
+}

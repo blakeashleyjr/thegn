@@ -1,0 +1,12 @@
+{
+  "change": "add-plugin-app-tabs",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-1673",
+      "project": "Plugin UI Platform"
+    }
+  ],
+  "summary": "Resident plugin app tabs: API 0.4 AppView contract, shared widget UI, and a host adapter on the resident runtime, dev-channel only."
+}

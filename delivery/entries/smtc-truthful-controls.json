@@ -1,0 +1,12 @@
+{
+  "change": "smtc-truthful-controls",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-145",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "THE-145 lane change."
+}

@@ -8,7 +8,7 @@
 #[path = "support/counting_alloc.rs"]
 mod counting_alloc;
 
-use counting_alloc::{peak_growth, Counting};
+use counting_alloc::{Counting, peak_growth};
 use thegn_core::brief_render::render_brief;
 
 #[global_allocator]

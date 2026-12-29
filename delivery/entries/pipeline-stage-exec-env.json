@@ -1,0 +1,13 @@
+{
+  "change": "pipeline-stage-exec-env",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2792",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Pipeline lanes get an explicit execution environment: pipeline default plus per-stage override through the wt new --env placement path.",
+  "delivered_at": "2026-11-30"
+}

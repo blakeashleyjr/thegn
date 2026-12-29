@@ -373,12 +373,7 @@ mod tests {
     fn table_renders_non_finite_percentages_as_unknown_and_clamps_range() {
         let accounts = vec![
             AccountUsage::ok("claude", "nan", None, vec![raw_window("5h", f32::NAN)]),
-            AccountUsage::ok(
-                "claude",
-                "pos",
-                None,
-                vec![raw_window("5h", f32::INFINITY)],
-            ),
+            AccountUsage::ok("claude", "pos", None, vec![raw_window("5h", f32::INFINITY)]),
             AccountUsage::ok(
                 "claude",
                 "neg",

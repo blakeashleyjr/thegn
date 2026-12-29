@@ -68,7 +68,7 @@ mkdir -p "$tmp/home/.config/thegn-dev" "$tmp/bin" "$tmp/stub"
 cat >"$tmp/stub/thegn" <<'EOF'
 #!/bin/sh
 env >"$STUB_OUT"
-if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT"; fi
+if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT" || :; fi
 EOF
 chmod +x "$tmp/stub/thegn"
 cat >"$tmp/bin/getent" <<'EOF'
@@ -162,7 +162,12 @@ mkdir -p "$tmp/co/scripts"
 cp "$launcher" "$tmp/co/scripts/devel-launch.sh"
 # The launcher reads instance-layout.txt from its checkout root (THE-3087 class: fixtures must carry it).
 cp "$(dirname "$launcher")/../instance-layout.txt" "$tmp/co/instance-layout.txt"
+# It also sources its pidfile lifecycle helper from there.
+mkdir -p "$tmp/co/test/lib"
+cp "$repo/test/lib/instance.sh" "$tmp/co/test/lib/instance.sh"
 chmod +x "$tmp/co/scripts/devel-launch.sh"
+# The stable `thegn` that must win once the managed debug entry is off PATH.
+cp "$tmp/stub/thegn" "$tmp/bin/thegn"
 mkdir -p "$tmp/co/target/debug"
 cat >"$tmp/co/target/debug/thegn" <<'EOF'
 #!/bin/sh

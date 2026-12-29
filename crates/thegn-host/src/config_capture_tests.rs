@@ -160,6 +160,15 @@ fn host_capture_resolves_captured_home_binding_before_overlay_lookup() {
     ));
 }
 
+/// The frozen environment only answers for names the capture probed, so the
+/// daemon and compositor see a generic variable only because of that probe.
+#[test]
+fn generic_env_names_survive_the_frozen_environment() {
+    let seed = seed(&[("THEGN__THEME__ACCENT", "cyan")], &[]);
+    let admitted = load_empty(&seed, &Sources::empty()).unwrap();
+    assert_eq!(admitted.config().theme.accent, "cyan");
+}
+
 #[test]
 fn frozen_profile_environment_paths_and_cli_are_not_reread() {
     let cwd = std::env::temp_dir().join("thegn-capture-frozen-cwd");
@@ -515,11 +524,9 @@ fn pre_resolved_legacy_capped_profile_is_bound_through_startup_marker() {
     let cwd = std::env::temp_dir().join("thegn-capture-profile-legacy-marker");
     let keys = crate::platform::config_file_capture::native_path_keys();
     let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
-    let legacy = thegn_core::profile::legacy_cap_name(
-        &long,
-        thegn_core::profile::MAX_NEW_PROFILE_NAME,
-    )
-    .expect("cut follows a dash");
+    let legacy =
+        thegn_core::profile::legacy_cap_name(&long, thegn_core::profile::MAX_NEW_PROFILE_NAME)
+            .expect("cut follows a dash");
     let selected_root = cwd.join("app/profiles").join(&legacy);
     let vars = BTreeMap::from([
         (keys.home.to_owned(), OsString::from(cwd.join("home"))),
@@ -556,11 +563,9 @@ fn pre_resolved_legacy_capped_profile_is_bound_for_full_cli_selector() {
     let cwd = std::env::temp_dir().join("thegn-capture-profile-legacy-cli");
     let keys = crate::platform::config_file_capture::native_path_keys();
     let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
-    let legacy = thegn_core::profile::legacy_cap_name(
-        &long,
-        thegn_core::profile::MAX_NEW_PROFILE_NAME,
-    )
-    .expect("cut follows a dash");
+    let legacy =
+        thegn_core::profile::legacy_cap_name(&long, thegn_core::profile::MAX_NEW_PROFILE_NAME)
+            .expect("cut follows a dash");
     let selected_root = cwd.join("app/profiles").join(&legacy);
     let vars = BTreeMap::from([
         (keys.home.to_owned(), OsString::from(cwd.join("home"))),

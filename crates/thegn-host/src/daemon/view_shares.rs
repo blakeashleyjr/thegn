@@ -185,13 +185,17 @@ mod tests {
 
     #[test]
     fn recorded_rows_carry_state_provider_and_service_ownership() {
+        // The supervised share is live: a view without a URL is still starting
+        // and overrides the stored row.
+        let mut live = service_view("/wt/a", 3000);
+        live.url = Some("https://share.invalid/a".into());
         let (items, truncated) = items(
             vec![
                 share_row("/wt/a", 3000, "up"),
                 share_row("/wt/b", 3001, "up"),
             ],
             Vec::new(),
-            &[service_view("/wt/a", 3000)],
+            &[live],
             &[],
         );
         assert!(!truncated);

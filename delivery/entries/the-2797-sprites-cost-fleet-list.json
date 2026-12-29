@@ -1,0 +1,12 @@
+{
+  "change": "the-2797-sprites-cost-fleet-list",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2797",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Sprites cost keeps the listed price when usage is unavailable; fleet list hides never-provisioned rows."
+}

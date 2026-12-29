@@ -95,14 +95,15 @@ pub fn run(_cfg: &thegn_core::config::Config, args: Args) -> Result<()> {
     }
     for lane in db.lanes(None)? {
         if let Some(worktree) = lane.worktree.filter(|path| membership.contains(path))
-            && lane.pgid.is_some() {
-                entries.push(PlannedOwner {
-                    owner: format!("lane:{}", lane.id),
-                    worktree,
-                    outcome: "refused",
-                    reason: "lane row has no verifiable process identity",
-                });
-            }
+            && lane.pgid.is_some()
+        {
+            entries.push(PlannedOwner {
+                owner: format!("lane:{}", lane.id),
+                worktree,
+                outcome: "refused",
+                reason: "lane row has no verifiable process identity",
+            });
+        }
     }
     let report = PlanReport {
         target,

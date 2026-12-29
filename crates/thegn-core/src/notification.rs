@@ -5,8 +5,8 @@
 //! in their own caches; notifications only store a kind, source reference, and
 //! a pre-formatted message string.
 
-use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// A single notification entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

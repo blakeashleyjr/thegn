@@ -1,0 +1,13 @@
+{
+  "change": "sidebar-finished-pipelines-age-out",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2741",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "One Pipelines section per project, one-row lanes without the local: prefix, and finished pipelines that fold into Finished and age out of the sidebar.",
+  "delivered_at": "2026-11-25"
+}

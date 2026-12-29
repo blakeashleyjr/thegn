@@ -30,13 +30,26 @@ class AgentWorkflowTests(unittest.TestCase):
     def test_issue_context_reports_external_and_legacy_handoffs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / "issues").write_text(json.dumps({"issues": [
-                {"issue": "THE-2", "project": "test", "no_spec_rationale": "Parent only."}
-            ]}))
-            (root / "index").write_text(json.dumps({"entries": [
-                {"change": "old", "owners": [{"issue": "THE-1"}], "lifecycle": "archived",
-                 "summary": "Historical behavior.", "archive_path": "openspec/changes/archive/old/"}
-            ]}))
+            delivery_state.write_ledgers(
+                root,
+                {
+                    "schema_version": 1,
+                    "projects": ["test"],
+                    "entries": [{
+                        "change": "old", "owners": [{"issue": "THE-1"}],
+                        "lifecycle": "archived", "summary": "Historical behavior.",
+                        "archive_path": "openspec/changes/archive/old/",
+                    }],
+                },
+                {
+                    "schema_version": 1,
+                    "scope": "Synthetic issue inventory.",
+                    "issues": [{
+                        "issue": "THE-2", "project": "test",
+                        "no_spec_rationale": "Parent only.",
+                    }],
+                },
+            )
             (root / ".thegn/pipeline/THE-1").mkdir(parents=True)
             legacy_change = root / "openspec/changes/archive/old/handoff.md"
             legacy_change.parent.mkdir(parents=True)
@@ -44,7 +57,7 @@ class AgentWorkflowTests(unittest.TestCase):
             state_home = root.parent / "state-home"
             for issue, expected in [("the-1", "openspec/changes/archive/old/"), ("THE-2", "Parent only."),
                                     ("THE-3", "Outside the reviewed active inventory")]:
-                args = argparse.Namespace(root=root, index="index", issues="issues", issue=issue)
+                args = argparse.Namespace(root=root, issue=issue)
                 out = io.StringIO()
                 with patch.dict("os.environ", {"XDG_STATE_HOME": str(state_home)}):
                     with contextlib.redirect_stdout(out):
@@ -147,6 +160,95 @@ class AgentWorkflowTests(unittest.TestCase):
             self.assertEqual(22, agent_metrics.codex_inputs([path]))
             with self.assertRaises(ValueError):
                 agent_metrics.codex_inputs([path, path])
+
+
+class DeliveryLedgerLayoutTest(unittest.TestCase):
+    def test_write_then_load_round_trips(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            index = {
+                "schema_version": 1,
+                "projects": ["test"],
+                "entries": [
+                    {"change": "z-change", "summary": "A—B"},
+                    {"change": "a-change", "summary": "First"},
+                ],
+            }
+            inventory = {
+                "schema_version": 1,
+                "scope": "Synthetic active issue inventory.",
+                "issues": [
+                    {"issue": "THE-10", "project": "test", "changes": []},
+                    {"issue": "THE-2", "project": "test", "changes": []},
+                ],
+            }
+            delivery_state.write_ledgers(root, index, inventory)
+            loaded_index, loaded_inventory = delivery_state.load_ledgers(root)
+            self.assertEqual(
+                loaded_index,
+                {
+                    "$schema": "./schema.json",
+                    "schema_version": 1,
+                    "projects": ["test"],
+                    "entries": sorted(index["entries"], key=lambda row: row["change"]),
+                },
+            )
+            self.assertEqual(
+                loaded_inventory,
+                {
+                    "$schema": "./issues-schema.json",
+                    "schema_version": 1,
+                    "scope": inventory["scope"],
+                    "issues": [inventory["issues"][1], inventory["issues"][0]],
+                },
+            )
+
+    def test_repo_ledgers_load_and_are_canonical(self):
+        index, inventory = delivery_state.load_ledgers(delivery_state.ROOT)
+        entry_names = sorted(row["change"] for row in index["entries"])
+        issue_names = [row["issue"] for row in inventory["issues"]]
+        self.assertEqual(entry_names, [row["change"] for row in index["entries"]])
+        self.assertEqual(len(entry_names), len(set(entry_names)))
+        self.assertEqual(
+            issue_names,
+            sorted(issue_names, key=delivery_state.issue_sort_key),
+        )
+        self.assertEqual(len(issue_names), len(set(issue_names)))
+        self.assertEqual(
+            len(index["entries"]),
+            len(list((delivery_state.ROOT / delivery_state.ENTRIES).glob("*.json"))),
+        )
+        self.assertEqual(
+            len(inventory["issues"]),
+            len(list((delivery_state.ROOT / delivery_state.ISSUE_ROWS).glob("*.json"))),
+        )
+
+    def test_file_name_must_match_row_key(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "delivery/entries"
+            directory.mkdir(parents=True)
+            (directory / "foo.json").write_text('{"change":"bar"}\n')
+            with self.assertRaisesRegex(ValueError, "file name 'foo'"):
+                delivery_state._load_rows(directory, "change")
+
+    def test_non_canonical_row_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "delivery/entries"
+            directory.mkdir(parents=True)
+            (directory / "foo.json").write_text(
+                json.dumps({"change": "foo"}, indent=4) + "\n"
+            )
+            with self.assertRaisesRegex(ValueError, "not canonical JSON"):
+                delivery_state._load_rows(directory, "change")
+
+    def test_write_refuses_traversal_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(ValueError, "invalid delivery row name"):
+                delivery_state.write_ledgers(
+                    Path(temp),
+                    {"schema_version": 1, "projects": [], "entries": [{"change": "../x"}]},
+                    {"scope": "Synthetic.", "issues": []},
+                )
 
 
 if __name__ == "__main__":

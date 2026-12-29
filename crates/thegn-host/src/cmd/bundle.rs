@@ -660,7 +660,10 @@ mod tests {
         body.extend_from_slice(b"    -----END PRIVATE KEY-----\nindented-after-safe\n");
         std::fs::write(&path, body).unwrap();
         let tail = redacted_tail(&path, 500);
-        assert!(!tail.contains("indented-key-body-sentinel-5d92"), "{tail:?}");
+        assert!(
+            !tail.contains("indented-key-body-sentinel-5d92"),
+            "{tail:?}"
+        );
         assert!(tail.contains("indented-after-safe"), "{tail:?}");
     }
 

@@ -1,0 +1,13 @@
+{
+  "change": "secure-custom-command-templates",
+  "archive_path": "openspec/changes/archive/2026-10-21-secure-custom-command-templates/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-377",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Compile repository data into bounded inert argv or explicitly admitted shell templates."
+}

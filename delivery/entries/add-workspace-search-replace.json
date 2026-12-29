@@ -1,0 +1,12 @@
+{
+  "change": "add-workspace-search-replace",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-135",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Search and replace plus document, archive and binary preview routes shipped; THE-135 Markdown drag routing is specified in the active viewer delta and live TUI/e2e execution remains a residual."
+}
