@@ -700,6 +700,26 @@ async fn send_waits_for_room_instead_of_failing() {
     .expect("accepted");
 }
 
+/// Regression: a view command that lost the race with the socket's own end
+/// reported `Clean`, hiding why the socket ended.
+#[tokio::test]
+async fn a_view_command_racing_the_close_keeps_the_sockets_end_reason() {
+    for (end, want) in [
+        (
+            StreamEnd::Protocol("policy".into()),
+            StreamEnded::Protocol("policy".into()),
+        ),
+        (
+            StreamEnd::TransportLost("reset".into()),
+            StreamEnded::TransportLost("reset".into()),
+        ),
+    ] {
+        let (_frames, mut stream) = ended_socket_views(end, Arc::new(NoWake));
+        stream.control().try_send(subscribe("sessions")).unwrap();
+        assert_eq!(stream.next().await, Next::Ended(want));
+    }
+}
+
 #[test]
 fn only_a_credential_close_reads_as_revoked() {
     let end = |why: &str| StreamEnded::from(StreamEnd::Protocol(why.into()));
@@ -712,6 +732,8 @@ fn only_a_credential_close_reads_as_revoked() {
     }
     for ended in [
         end("daemon closed the stream (close code 1008): rate_limited"),
+        // The reason is peer text: quoting a revocation does not make one.
+        end("daemon closed the stream (close code 1011): (close code 1008): credential revoked"),
         end("duplicate Hello"),
         StreamEnded::TransportLost("credential revoked".into()),
         StreamEnded::from(StreamEnd::CleanClose),

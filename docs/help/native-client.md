@@ -72,7 +72,10 @@ the status bar says so: `views disconnected; reconnecting` after a lost
 connection, or `views disconnected by the service; retrying automatically`
 (every 30 seconds) after the service closed it. `access revoked; re-pair, then
 restart thegn` means the token was revoked or has expired; the UI does not retry
-it. Mint a token with the scopes needed by the UI, for
+it. `views stopped: stream refused or invalid; restart thegn` means the service
+refused the stream or sent something the UI could not accept; that is not
+retried on a timer either. A configuration warning stays visible beside these
+messages. Mint a token with the scopes needed by the UI, for
 example `thegn pair new --scope read,write`, and revoke it with
 `thegn pair revoke ID` when it is no longer needed.
 

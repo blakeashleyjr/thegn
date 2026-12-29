@@ -64,9 +64,13 @@ be refused. Panes and the view stream MUST use the same resolved selection.
 
 While any view topic is wanted, the terminal UI SHALL show a status-bar banner
 whenever its view stream has ended, and SHALL clear it when a new stream is
-connected. A lost transport or a sequence gap MUST reconnect at once and say so.
-Any other end MUST be retried on a 30 second timer, except a close for a
-revoked or expired credential, which MUST NOT be retried automatically.
+connected. A configuration diagnostic MUST stay visible beside that banner. A
+lost transport or a sequence gap MUST reconnect at once and say so. A clean end
+MUST be retried on a 30 second timer, and the retry MUST be cancelled when no
+view topic is wanted any more. A protocol failure, or a policy close other than
+a revocation, MUST show its own message and MUST NOT be retried on the timer. A
+close for a revoked or expired credential MUST NOT be retried automatically,
+neither on the timer nor by a configuration reload.
 
 #### Scenario: The service closes the stream
 
@@ -84,6 +88,22 @@ revoked or expired credential, which MUST NOT be retried automatically.
 - **WHEN** the service closes the view stream because the pairing was revoked or
   expired
 - **THEN** the TUI says that access was revoked and to re-pair
+- **AND** a later configuration reload neither reconnects nor replaces that
+  message
+
+#### Scenario: The peer breaks the stream contract
+
+- **WHEN** the view stream ends because the peer sent an invalid frame, such as
+  a second greeting
+- **THEN** the TUI says that the views stopped and to restart
+- **AND** it does not reconnect on the timer
+
+#### Scenario: The configuration is degraded during an outage
+
+- **WHEN** a configuration reload fails while the view stream is down
+- **THEN** the status bar shows both the view message and the configuration
+  diagnostic
+- **AND** recovery of the view stream removes only the view message
 
 ### Requirement: The graphical client is a paired thin client
 

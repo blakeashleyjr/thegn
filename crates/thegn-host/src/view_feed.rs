@@ -65,13 +65,16 @@ use crate::control_handle::{
 /// widgets stay as they were, and the next burst waits [`RETRY_INTERVAL`].
 const MAX_CONNECT_ATTEMPTS: u32 = 5;
 /// Wait before a feed that is not connected tries again on its own: after
-/// exhausted attempts, a version-skew refusal, or a stream end that an
-/// immediate reconnect would not fix.
+/// exhausted attempts, a version-skew refusal, or a clean stream end.
 // mechanism: reconnect pacing for a feed that heals itself; nothing to tune
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const VIEW_RECONNECTING_BANNER: &str = "views disconnected; reconnecting";
 const VIEW_ENDED_BANNER: &str = "views disconnected by the service; retrying automatically";
 const VIEW_REVOKED_BANNER: &str = "access revoked; re-pair, then restart thegn";
+const VIEW_PROTOCOL_BANNER: &str = "views stopped: stream refused or invalid; restart thegn";
+/// Cells the view banner keeps when it shares the status bar with a
+/// configuration diagnostic, so an 80-column bar shows the start of both.
+const SHARED_BANNER_COLS: usize = 44;
 const VIEW_CONNECT_ERROR_PREFIX: &str = "views connection failed; retrying automatically: ";
 const REQUIRED_VIEW_FEATURES: &[&str] = &[FEATURE_VIEWS_V1, FEATURE_SIDEBAR_V1];
 
@@ -231,7 +234,7 @@ enum Msg {
     Connected(Box<Connected>),
     Refused(String),
     GaveUp(String),
-    /// The timer armed as this `retry_seq` ran out.
+    /// The [`RetryTimer`] with this `seq` ran out.
     Retry(u64),
 }
 
@@ -244,8 +247,12 @@ enum Link {
     /// Not connected, with no connect task running: the attempts ran out, the
     /// service was refused for version skew, or the stream ended. A
     /// bounded-delay retry is armed while topics remain wanted, except after a
-    /// revocation, where the same credential cannot succeed.
+    /// protocol failure, which only a config reload tries again.
     GaveUp,
+    /// The service revoked this process's credential. Final: the credential is
+    /// resolved once per process, so neither a timer nor a config reload may
+    /// connect with it again.
+    Revoked,
 }
 
 struct Live {
@@ -255,7 +262,22 @@ struct Live {
 
 struct ShownBanner {
     text: String,
-    displaced: Option<String>,
+    /// The configuration diagnostic `text` was composed with.
+    config: Option<String>,
+}
+
+/// A pending retry. Dropping it cancels the sleep, so a superseded or unwanted
+/// retry never wakes the loop.
+struct RetryTimer {
+    /// Tells this timer's message from one an earlier timer had already queued.
+    seq: u64,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for RetryTimer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// The loop's end of the view stream. See the module docs.
@@ -276,11 +298,12 @@ pub(crate) struct ViewFeed {
     /// Why the widgets are not updating, for the status bar. Set whenever the
     /// feed loses or fails to get a connection, cleared by the next one.
     banner: Option<String>,
-    /// The banner this feed last put in the model, and the one it displaced.
+    /// What this feed last put in the model's banner.
     shown: Option<ShownBanner>,
     retry_interval: Duration,
-    /// Names the newest retry timer, so a superseded one does nothing.
     retry_seq: u64,
+    /// The armed retry, if any. Set only while the link is [`Link::GaveUp`].
+    retry: Option<RetryTimer>,
     degraded_logged: bool,
 }
 
@@ -314,6 +337,7 @@ impl ViewFeed {
             shown: None,
             retry_interval: RETRY_INTERVAL,
             retry_seq: 0,
+            retry: None,
             degraded_logged: false,
         };
         feed.set_wanted(wanted_topics(cfg));
@@ -341,6 +365,11 @@ impl ViewFeed {
         }
         self.wanted = topics;
         match self.link {
+            // No reload revives a revoked credential; only the banner follows
+            // whether anything is wanted.
+            Link::Revoked => {
+                self.banner = (!self.wanted.is_empty()).then(|| VIEW_REVOKED_BANNER.into());
+            }
             Link::Idle | Link::GaveUp if !self.wanted.is_empty() => self.connect(),
             _ if self.wanted.is_empty() => {
                 // Nothing left to draw: release the service (and with it every
@@ -349,6 +378,7 @@ impl ViewFeed {
                 self.subscribed.clear();
                 self.cache.clear();
                 self.banner = None;
+                self.retry = None;
             }
             _ => {}
         }
@@ -360,6 +390,7 @@ impl ViewFeed {
 
     /// Start a connect task. Exists only while disconnected.
     fn connect(&mut self) {
+        self.retry = None;
         self.link = Link::Connecting;
         let cfg = self.cfg.clone();
         let connect_flag = self.connect_flag.clone();
@@ -390,17 +421,21 @@ impl ViewFeed {
         });
     }
 
-    /// Try again after [`RETRY_INTERVAL`] if the feed is still not connected.
+    /// Try again after [`RETRY_INTERVAL`], replacing any retry already armed.
     fn arm_retry(&mut self) {
         self.retry_seq += 1;
         let seq = self.retry_seq;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let interval = self.retry_interval;
-        self.rt.spawn(async move {
-            tokio::time::sleep(interval).await;
-            send(&tx, &waker, Msg::Retry(seq));
-        });
+        let task = self
+            .rt
+            .spawn(async move {
+                tokio::time::sleep(interval).await;
+                send(&tx, &waker, Msg::Retry(seq));
+            })
+            .abort_handle();
+        self.retry = Some(RetryTimer { seq, task });
     }
 
     /// Bring the live stream's topic set in line with what is wanted.
@@ -598,9 +633,7 @@ impl ViewFeed {
         }
         let lead = model.sidebar_status.lead_local.as_ref().map(|local| {
             thegn_core::lead_bar::bar_from_view(
-                self.cache.lead(),
-                local,
-                thegn_core::util::now_ms() / 1000,
+                self.cache.lead(), local, thegn_core::util::now_ms() / 1000,
             )
         });
         if model.sidebar_status.lead != lead {
@@ -611,36 +644,32 @@ impl ViewFeed {
     }
 
     /// Bring the model's banner in line with the feed's. Returns whether it
-    /// changed. A banner this feed displaced comes back once the feed recovers,
-    /// and one written over the feed's own is left alone.
+    /// changed. The slot belongs to the configuration diagnostic, which the
+    /// loop rewrites on every reload and hydration: while the views are down
+    /// both are shown, and on recovery only the view part goes.
     fn show_banner(&mut self, slot: &mut Option<String>) -> bool {
-        let ours = self
-            .shown
-            .as_ref()
-            .is_some_and(|shown| slot.as_ref() == Some(&shown.text));
-        match &self.banner {
-            Some(text) if slot.as_ref() != Some(text) => {
-                let current = slot.replace(text.clone());
-                let displaced = if ours {
-                    self.shown.take().and_then(|shown| shown.displaced)
-                } else {
-                    current
-                };
-                self.shown = Some(ShownBanner {
-                    text: text.clone(),
-                    displaced,
-                });
-                true
-            }
-            Some(_) => false,
-            None => match self.shown.take() {
-                Some(shown) if ours => {
-                    *slot = shown.displaced;
-                    true
-                }
-                _ => false,
-            },
+        if self.banner.is_none() && self.shown.is_none() {
+            return false;
         }
+        let config = match self.shown.take() {
+            Some(shown) if slot.as_ref() == Some(&shown.text) => shown.config,
+            // The loop wrote the slot since: that is the current diagnostic.
+            _ => slot.clone(),
+        };
+        let next = match (&self.banner, &config) {
+            (Some(view), Some(config)) => {
+                let view = crate::seg::clip_end(view, SHARED_BANNER_COLS);
+                Some(format!("{view} | {config}"))
+            }
+            (Some(view), None) => Some(view.clone()),
+            (None, _) => config.clone(),
+        };
+        if self.banner.is_some() {
+            self.shown = next.clone().map(|text| ShownBanner { text, config });
+        }
+        let changed = *slot != next;
+        *slot = next;
+        changed
     }
 
     /// Apply daemon-owned provider fields after the controller has rebuilt the
@@ -722,10 +751,7 @@ impl ViewFeed {
                     }
                 }
                 Ok(Msg::Retry(seq)) => {
-                    if seq == self.retry_seq
-                        && matches!(self.link, Link::GaveUp)
-                        && !self.wanted.is_empty()
-                    {
+                    if self.retry.as_ref().is_some_and(|retry| retry.seq == seq) {
                         self.connect();
                     }
                 }
@@ -737,6 +763,7 @@ impl ViewFeed {
     fn on_ended(&mut self, why: &StreamEnded) {
         tracing::debug!(target: "thegn::views", ?why, "view stream ended");
         self.subscribed.clear();
+        self.retry = None;
         if self.wanted.is_empty() {
             self.link = Link::Idle;
             return;
@@ -746,11 +773,13 @@ impl ViewFeed {
             self.banner = Some(VIEW_RECONNECTING_BANNER.into());
             self.connect();
         } else if why.access_revoked() {
-            // The same credential is refused every time: do not retry it, not
-            // even from a timer armed earlier.
-            self.retry_seq += 1;
-            self.link = Link::GaveUp;
+            self.link = Link::Revoked;
             self.banner = Some(VIEW_REVOKED_BANNER.into());
+        } else if matches!(why, StreamEnded::Protocol(_)) {
+            // The same peer would break or refuse the next stream too.
+            tracing::warn!(target: "thegn::views", ?why, "view stream stopped by a protocol failure; not retried");
+            self.link = Link::GaveUp;
+            self.banner = Some(VIEW_PROTOCOL_BANNER.into());
         } else {
             self.link = Link::GaveUp;
             self.banner = Some(VIEW_ENDED_BANNER.into());

@@ -1007,6 +1007,13 @@ async fn live_feed(model: &mut crate::chrome::FrameModel) -> ViewFeed {
     feed
 }
 
+const REVOKED_CLOSE: &str =
+    "daemon closed the stream (close code 1008): pairing revoked or expired";
+
+fn revoked() -> StreamEnded {
+    StreamEnded::Protocol(REVOKED_CLOSE.into())
+}
+
 async fn until_live(feed: &mut ViewFeed, model: &mut crate::chrome::FrameModel) {
     for _ in 0..1500 {
         feed.apply_pending(model);
@@ -1031,11 +1038,38 @@ async fn a_clean_end_shows_a_banner_and_retries() {
     feed.on_ended(&StreamEnded::Clean);
     assert!(matches!(feed.link, Link::GaveUp));
     assert!(feed.apply_pending(&mut model).statusbar);
-    assert_eq!(model.config_banner.as_deref(), Some(VIEW_ENDED_BANNER));
+    // Both diagnostics are up during the outage.
+    let banner = model.config_banner.clone().unwrap_or_default();
+    assert!(banner.starts_with("views disconnected"), "{banner}");
+    assert!(banner.ends_with(" | config degraded"), "{banner}");
 
-    // The armed retry reconnects, and the banner it displaced comes back.
+    // The armed retry reconnects, and only the view part goes.
     until_live(&mut feed, &mut model).await;
     assert_eq!(model.config_banner.as_deref(), Some("config degraded"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_diagnostic_published_during_an_outage_is_shown_with_it() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+
+    feed.on_ended(&revoked());
+    feed.apply_pending(&mut model);
+    assert_eq!(model.config_banner.as_deref(), Some(VIEW_REVOKED_BANNER));
+
+    // A reload writes its own diagnostic over the slot...
+    model.config_banner = Some("CONFIG RELOAD FAILED".into());
+    assert!(feed.apply_pending(&mut model).statusbar);
+    assert_eq!(
+        model.config_banner,
+        Some(format!("{VIEW_REVOKED_BANNER} | CONFIG RELOAD FAILED"))
+    );
+    assert!(!feed.apply_pending(&mut model).statusbar, "nothing changed");
+    // ...and a later good one clears it, leaving the view's.
+    model.config_banner = None;
+    assert!(feed.apply_pending(&mut model).statusbar);
+    assert_eq!(model.config_banner.as_deref(), Some(VIEW_REVOKED_BANNER));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1058,24 +1092,95 @@ async fn a_revocation_shows_its_own_message_and_is_not_retried() {
     let mut model = crate::chrome::FrameModel::default();
     let mut feed = live_feed(&mut model).await;
 
-    feed.on_ended(&StreamEnded::Protocol(
-        "daemon closed the stream (close code 1008): pairing revoked or expired".into(),
-    ));
+    feed.on_ended(&revoked());
     // Well past the retry interval, still waiting for the person.
     tokio::time::sleep(Duration::from_millis(300)).await;
     feed.apply_pending(&mut model);
-    assert!(matches!(feed.link, Link::GaveUp));
+    assert!(matches!(feed.link, Link::Revoked));
     let banner = model.config_banner.as_deref().unwrap_or_default();
     assert!(banner.starts_with("access revoked; re-pair"), "{banner}");
 
-    // Any other policy close is an ordinary end, and is retried.
-    feed.on_ended(&StreamEnded::Protocol(
-        "daemon closed the stream (close code 1008): rate_limited".into(),
-    ));
+    // A config reload re-applies the wanted topics; none of these connects.
+    let wanted = wanted_topics(&bare_cfg());
+    for topics in [wanted.clone(), Vec::new(), wanted] {
+        let shown = !topics.is_empty();
+        feed.set_wanted(topics);
+        assert!(matches!(feed.link, Link::Revoked));
+        feed.apply_pending(&mut model);
+        assert_eq!(
+            model.config_banner.as_deref(),
+            shown.then_some(VIEW_REVOKED_BANNER)
+        );
+    }
+}
+
+/// Regression: a refresh queued as the service closed the socket turned the
+/// revocation into an ordinary, retried end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_racing_a_revocation_still_shows_it() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+    let (_frames, stream) = crate::control_handle::ended_socket_views(
+        thegn_svc::control::client::StreamEnd::Protocol(REVOKED_CLOSE.into()),
+        Arc::new(Counting::default()),
+    );
+    let Link::Live(live) = &mut feed.link else {
+        panic!("the feed is live");
+    };
+    live.stream = stream;
+    assert!(feed.subscribed.contains(&TopicId::Sidebar));
+    feed.refresh(&TopicId::Sidebar);
+
+    for _ in 0..500 {
+        feed.apply_pending(&mut model);
+        if feed.banner.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     feed.apply_pending(&mut model);
-    assert_eq!(model.config_banner.as_deref(), Some(VIEW_ENDED_BANNER));
+    assert!(matches!(feed.link, Link::Revoked));
+    assert_eq!(model.config_banner.as_deref(), Some(VIEW_REVOKED_BANNER));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protocol_failure_stops_visibly_and_is_not_retried_on_the_timer() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+
+    feed.on_ended(&StreamEnded::Protocol("duplicate Hello".into()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    feed.apply_pending(&mut model);
+    assert!(matches!(feed.link, Link::GaveUp));
+    assert_eq!(model.config_banner.as_deref(), Some(VIEW_PROTOCOL_BANNER));
+
+    // Unlike a revocation, a config reload tries again.
+    feed.set_wanted(wanted_topics(&bare_cfg()));
     until_live(&mut feed, &mut model).await;
     assert_eq!(model.config_banner, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_superseded_or_unwanted_retry_never_wakes_the_loop() {
+    let _state = IsolatedState::new();
+    let mut model = crate::chrome::FrameModel::default();
+    let mut feed = live_feed(&mut model).await;
+    // From here only the retry timers hold this waker.
+    let wakes = Arc::new(Counting::default());
+    feed.waker = wakes.clone();
+    feed.retry_interval = Duration::from_millis(200);
+
+    feed.on_ended(&StreamEnded::Clean);
+    feed.on_ended(&StreamEnded::Clean);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "one retry, one wake");
+
+    feed.on_ended(&StreamEnded::Clean);
+    feed.set_wanted(Vec::new());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "the retry was cancelled");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

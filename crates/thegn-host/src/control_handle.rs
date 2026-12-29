@@ -99,6 +99,8 @@ pub(crate) use startup::{
     install_connect_selection, installed_connect_selection, open_for_cli, open_for_cli_local,
     open_for_tui, open_for_tui_with_inputs, resolve_ambient_connect,
 };
+#[cfg(test)]
+pub(crate) use stream::ended_socket_views;
 pub(crate) use stream::{
     ControlStream, Next, Refused, Role, StreamCommand, StreamControl, StreamEnded,
 };
