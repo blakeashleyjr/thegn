@@ -939,7 +939,8 @@ impl PtyPane {
     /// The pane's child pid on the local host: the PTY child directly, or —
     /// for a daemon-backed stream pane — the daemon session's child as
     /// published by the relay (0 in the cell = not announced yet). `None` for
-    /// remote/provider streams, whose pid isn't host-meaningful.
+    /// provider streams and for a daemon reached over the network, whose pid
+    /// isn't host-meaningful (their source's `session_pid` withholds it).
     pub(crate) fn live_pid(&self) -> Option<u32> {
         if self.pid.is_some() {
             return self.pid;
@@ -4847,6 +4848,114 @@ mod tests {
             0,
             "the dead session's pid must not describe the fresh session"
         );
+    }
+
+    /// Scripted session I/O with the real daemon source's pid lookup.
+    struct DaemonPidSource {
+        session: Mutex<Option<ExecSession>>,
+        daemon: crate::daemon::client::LazyDaemonSource,
+    }
+
+    impl crate::pane_source::ExecSource for DaemonPidSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async move {
+                self.session
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("missing session"))
+            })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { Err(anyhow::anyhow!("session gone")) })
+        }
+
+        fn session_pid<'a>(
+            &'a self,
+            session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Option<u32>> {
+            crate::pane_source::ExecSource::session_pid(&self.daemon, session)
+        }
+    }
+
+    /// THE-4600: a pane on a network daemon must not turn the peer's pid into a
+    /// local process-group stop when its worktree is deleted.
+    #[tokio::test]
+    async fn network_daemon_pane_has_no_local_pid_or_delete_stop() {
+        use thegn_svc::control::client::{ControlAddr, ControlClient};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ControlAddr::Tcp {
+            addr: listener.local_addr().unwrap().to_string(),
+            token: "fixture-token".into(),
+        };
+        let app = axum::Router::new().route(
+            "/v1/sessions",
+            axum::routing::get(|| async {
+                let row = thegn_svc::control::SessionInfo {
+                    id: "remote-sid".into(),
+                    pid: Some(4242),
+                    ..Default::default()
+                };
+                axum::Json(serde_json::json!({ "sessions": [row] }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (session, frames_tx, _controls) = scripted_session("remote-sid");
+        let source = Arc::new(DaemonPidSource {
+            session: Mutex::new(Some(session)),
+            daemon: crate::daemon::client::LazyDaemonSource {
+                cfg: thegn_core::config::Config::default().daemon,
+                control_addr: Some(addr.clone()),
+                worktree: None,
+                pane_request_id: None,
+                admission_root: None,
+                secret_env_file_path: None,
+                secret_env_file: None,
+                attached_once: Default::default(),
+                gap_streak: Default::default(),
+                last_client: Mutex::new(Some(ControlClient::new(addr))),
+                client_id: crate::daemon::client::pane_client_id(),
+            },
+        });
+        let (tx, mut rx) = tokio_mpsc::channel(8);
+        let pane = PtyPane::spawn_stream(
+            9,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            "sh".into(),
+            24,
+            80,
+            tx,
+            None,
+            &tokio::runtime::Handle::current(),
+            None,
+        );
+        // The relay settles the pid before it forwards any output.
+        frames_tx
+            .send(ExecFrame::Stdout(b"ready".to_vec()))
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for pane output");
+        assert!(matches!(event, Some(PaneEvent::Output(9, _))));
+
+        assert!(pane.is_daemon_backed());
+        assert_eq!(pane.live_pid(), None);
+        assert!(pane.delete_stop().is_none());
+        server.abort();
     }
 
     /// A source-proven pre-launch failure must not end the pane while the
