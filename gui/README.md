@@ -468,7 +468,10 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
 - **Help** (`F1`, `?` in the sidebar, leader `?`): the TUI's own
   `docs/help/*.md`, embedded in the desktop client (`surfaces/help_pages.rs`; a test
   keeps the list equal to the directory), searchable, with links, history and a
-  keybindings page generated from the keymap in force. The browser bundle embeds a
+  keybindings page generated from the keymap in force. The pages name the TUI's
+  default chords; each is shown as this client's binding for the same action, or
+  marked `(palette)` when it has none and `(terminal UI only)` when the action is
+  not in this client. The browser bundle embeds a
   12 KB core (welcome, how to use the help, getting started, the command palette)
   and fetches the rest (`help-pages.txt`, built next to the wasm by `web/build.sh`,
   about 0.59 MB, 0.22 MB gzipped) the first time the help is opened: the header

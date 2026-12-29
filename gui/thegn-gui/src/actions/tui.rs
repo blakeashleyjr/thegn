@@ -70,6 +70,17 @@ pub const PARTIAL: &[(&str, &str)] = &[
     ("drawer-pick", "as `files-drawer`"),
 ];
 
+/// The TUI's default chords as `(chord, action id)` rows, in the TUI's chord
+/// grammar (see [`super::chord::parse`]). The table is generated from the
+/// host's action registry, whose tests fail when it is stale. The help pages
+/// name these chords; the help rewrites them to this client's bindings.
+pub fn default_chords() -> impl Iterator<Item = (&'static str, &'static str)> {
+    include_str!("../../../../test/tui-default-chords.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('\t'))
+}
+
 /// The implemented ids that are native equivalents, in table order.
 pub fn native_equivalent() -> Vec<&'static str> {
     implemented()

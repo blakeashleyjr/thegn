@@ -3,19 +3,23 @@
 //!
 //! The pages are the TUI's own (`docs/help/*.md`, see [`super::help_pages`]),
 //! plus the keybindings page, which is generated from the keymap in force. The
-//! state is pure: keys and clicks change it and return what the app must do
-//! (nothing, or open a link). Painting reads it; the one thing the painter
-//! writes back is the page's measured height and its links' and matches'
-//! positions ([`PageMetrics`]), which only a text system can know and which
-//! scrolling needs to clamp against.
+//! authored pages name the TUI's chords, so [`swap_chords`] rewrites those to
+//! the keymap in force as a page is read. The state is pure: keys and clicks
+//! change it and return what the app must do (nothing, or open a link).
+//! Painting reads it; the one thing the painter writes back is the page's
+//! measured height and its links' and matches' positions ([`PageMetrics`]),
+//! which only a text system can know and which scrolling needs to clamp
+//! against.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::help_pages::{self, body};
 use super::keys::OKey;
 use super::markdown::{self, Block, Target};
+use crate::actions::chord::{self, Step};
 use crate::actions::help::HelpGroup;
-use crate::actions::{Keymap, fuzzy};
+use crate::actions::{Keymap, UiAction, fuzzy, tui};
 use crate::ui::text_input::{Edit, TextInput};
 
 /// Where keys go.
@@ -141,6 +145,8 @@ pub struct HelpState {
     pub fwd: Vec<(usize, f32)>,
     /// The generated keybindings page.
     pub keys_md: Arc<String>,
+    /// What the authored pages' chords read as under the keymap in force.
+    pub chords: Arc<Vec<ChordSwap>>,
     /// Scroll to the first match once the page has been measured.
     pub want_match: bool,
     /// Which match [`OKey::Enter`] in the page jumps to next.
@@ -192,6 +198,133 @@ pub fn keys_markdown(groups: &[HelpGroup]) -> String {
     s
 }
 
+/// A TUI chord the authored pages may name, and what this client shows instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChordSwap {
+    /// The TUI chord, parsed.
+    pub steps: Vec<Step>,
+    /// The action it runs in the TUI.
+    pub id: &'static str,
+    /// The markdown shown in its place.
+    pub show: String,
+}
+
+/// The swaps for keymap `km`: each TUI default chord to this client's first
+/// binding for the same action, to the action's name marked `(palette)` when
+/// it has none, or to its id marked `(terminal UI only)` when this client
+/// lacks the action.
+///
+/// Of the TUI's unmodified keys only `F1` is taken: the pages use the others
+/// (`PageUp`, `F2`…) for keys local to one surface, not for the global action.
+pub fn chord_swaps(km: &Keymap) -> Vec<ChordSwap> {
+    tui::default_chords()
+        .filter_map(|(spec, id)| {
+            let steps = chord::parse(spec).ok()?;
+            let bare = matches!(steps.as_slice(), [Step::Chord(c)] if c.mods.is_empty());
+            if bare && id != "help" {
+                return None;
+            }
+            let show = match UiAction::from_id(id) {
+                Some(action) => match km.labels_for(&action).first() {
+                    // A backtick cannot stand in a code span, nor a pipe in a
+                    // table cell.
+                    Some(l) if l.contains('`') => l.clone(),
+                    Some(l) => format!("`{}`", l.replace('|', "Pipe")),
+                    None => format!("`{}` (palette)", action.label()),
+                },
+                None => format!("`{id}` (terminal UI only)"),
+            };
+            Some(ChordSwap { steps, id, show })
+        })
+        .collect()
+}
+
+/// `md` with every inline-code span that spells one of `swaps`' chords replaced
+/// by its [`ChordSwap::show`]. Fenced code blocks are left alone, and so is a
+/// span followed by " means": that is a page explaining the notation itself.
+/// Only the TUI's spelling (`Alt-w`, `Alt w`) is a chord here; the pages write
+/// `Alt+w` for keys local to one surface. `Ctrl-C` is the terminal's notation
+/// for Ctrl and `c`, not the grammar's Ctrl+Shift+C, so it is left alone too.
+pub fn swap_chords<'a>(md: &'a str, swaps: &[ChordSwap]) -> Cow<'a, str> {
+    let mut out = String::new();
+    // How much of `md` is in `out`, and where the text being gathered starts.
+    let (mut done, mut start, mut at) = (0, 0, 0);
+    let mut fenced = false;
+    // A span may wrap over a line break but not over a blank line or a fence,
+    // so the text between those is scanned as one piece.
+    for line in md.split_inclusive('\n') {
+        let t = line.trim();
+        let fence = t.starts_with("```") || t.starts_with("~~~");
+        let end = at + line.len();
+        if fence || t.is_empty() {
+            if !fenced {
+                swap_spans(md, start..at, swaps, &mut out, &mut done);
+            }
+            fenced ^= fence;
+            start = end;
+        }
+        at = end;
+    }
+    if !fenced {
+        swap_spans(md, start..at, swaps, &mut out, &mut done);
+    }
+    if done == 0 {
+        return Cow::Borrowed(md);
+    }
+    out.push_str(&md[done..]);
+    Cow::Owned(out)
+}
+
+/// [`swap_chords`] for the unfenced `piece` of `md`: appends to `out` up to the
+/// end of the last span replaced, and moves `done` there.
+fn swap_spans(
+    md: &str,
+    piece: std::ops::Range<usize>,
+    swaps: &[ChordSwap],
+    out: &mut String,
+    done: &mut usize,
+) {
+    let text = &md[..piece.end];
+    let ticks = |from: usize| text[from..].bytes().take_while(|b| *b == b'`').count();
+    let mut i = piece.start;
+    while let Some(open) = text[i..].find('`').map(|n| i + n) {
+        let n = ticks(open);
+        let from = open + n;
+        // The span closes at the next run of as many backticks.
+        let mut to = from;
+        let close = loop {
+            let Some(c) = text[to..].find('`').map(|k| to + k) else {
+                break None;
+            };
+            let run = ticks(c);
+            if run == n {
+                break Some(c);
+            }
+            to = c + run;
+        };
+        let Some(close) = close else {
+            i = from;
+            continue;
+        };
+        i = close + n;
+        let span = &text[from..close];
+        let control = span
+            .strip_prefix("Ctrl-")
+            .is_some_and(|k| k.len() == 1 && k.as_bytes()[0].is_ascii_uppercase());
+        // No chord is spelled this long: skip parsing the commands and paths.
+        if n != 1 || span.len() > 32 || control || text[i..].starts_with(" means") {
+            continue;
+        }
+        if let Ok(steps) = chord::parse(span)
+            && let Some(swap) = swaps.iter().find(|s| s.steps == steps)
+        {
+            out.push_str(&md[*done..open]);
+            out.push_str(&swap.show);
+            *done = i;
+        }
+    }
+}
+
 fn catalog() -> Vec<CatPage> {
     catalog_of(help_pages::index())
 }
@@ -232,6 +365,7 @@ impl HelpState {
     /// The help opened at page `id` (the welcome page when `None` or unknown),
     /// with the keybindings page generated from `km`.
     pub fn open(km: &Keymap, id: Option<&str>) -> Self {
+        let chords = Arc::new(chord_swaps(km));
         let cat = catalog();
         let keys_md = Arc::new(keys_markdown(&crate::actions::help::help(km)));
         let page = id
@@ -255,6 +389,7 @@ impl HelpState {
             back: Vec::new(),
             fwd: Vec::new(),
             keys_md,
+            chords,
             want_match: false,
             match_next: 0,
             metrics: PageMetrics::default(),
@@ -326,18 +461,18 @@ impl HelpState {
         self.rev += 1;
     }
 
-    fn text_of(&self, page: usize) -> &str {
+    fn text_of(&self, page: usize) -> Cow<'_, str> {
         match self.cat.get(page).map(|p| p.source) {
-            Some(Source::Doc(i)) => body(i),
-            Some(Source::Keys) => self.keys_md.as_str(),
-            Some(Source::Config) => CONFIG_STUB,
-            None => "",
+            Some(Source::Doc(i)) => swap_chords(body(i), &self.chords),
+            Some(Source::Keys) => Cow::Borrowed(self.keys_md.as_str()),
+            Some(Source::Config) => Cow::Borrowed(CONFIG_STUB),
+            None => Cow::Borrowed(""),
         }
     }
 
     fn load(&mut self, page: usize) {
         self.page = page.min(self.cat.len().saturating_sub(1));
-        self.blocks = Arc::new(markdown::parse(self.text_of(self.page)));
+        self.blocks = Arc::new(markdown::parse(&self.text_of(self.page)));
         self.link = None;
         self.rev += 1;
     }
@@ -880,6 +1015,167 @@ mod tests {
             .filter(|b| matches!(b, Block::Table { .. }))
             .count();
         assert!(table >= 2, "parsed into tables: {table}");
+    }
+
+    #[test]
+    fn swap_chords_rewrites_tui_chords_and_leaves_code_blocks_and_plain_text() {
+        let swaps = [ChordSwap {
+            steps: chord::parse("Alt w").unwrap(),
+            id: "new-worktree",
+            show: "`X`".into(),
+        }];
+        let swap = |md: &str| swap_chords(md, &swaps).into_owned();
+        assert_eq!(
+            swap("press `Alt-w` now, or `Alt w`\r\nthen `Alt-w`"),
+            "press `X` now, or `X`\r\nthen `X`"
+        );
+        assert_eq!(
+            swap("`Alt-w`\n\n```\n`Alt-w`\n\n`Alt-w`\n```\n`Alt-w`\n"),
+            "`X`\n\n```\n`Alt-w`\n\n`Alt-w`\n```\n`X`\n",
+            "a fence is left alone, and what follows it is not"
+        );
+        assert_eq!(
+            swap("run `a\nb --help` or `Alt-w`"),
+            "run `a\nb --help` or `X`",
+            "a span that wraps does not put the next one out of step"
+        );
+        assert_eq!(swap("stray ` tick\n\n`Alt-w`"), "stray ` tick\n\n`X`");
+        for same in [
+            "in search, `Alt+w` is whole word",
+            "`Alt-W` is another chord",
+            "run `thegn wt new`",
+            "`Alt-w` means hold Alt",
+            "``Alt-w`` and Alt-w",
+            "~~~\n`Alt-w`\n~~~\n",
+            "unclosed `Alt-w",
+            "",
+        ] {
+            assert!(
+                matches!(swap_chords(same, &swaps), Cow::Borrowed(s) if s == same),
+                "{same:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chord_swaps_name_the_gui_binding_or_the_palette() {
+        let show = |km: &Keymap, id: &str| {
+            chord_swaps(km)
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("no swap for {id}"))
+                .show
+        };
+        let mut km = Keymap::new();
+        assert_eq!(
+            show(&km, "new-worktree"),
+            format!("`{}`", km.labels_for(&UiAction::NewWorktree)[0])
+        );
+        assert_eq!(
+            show(&km, "voice-toggle"),
+            "`voice-toggle` (terminal UI only)"
+        );
+        km.apply_overrides(&[("new-worktree", "Ctrl Alt F9"), ("new-project", "none")]);
+        assert_eq!(show(&km, "new-worktree"), "`Ctrl+Alt+F9`");
+        assert_eq!(
+            show(&km, "new-project"),
+            format!("`{}` (palette)", UiAction::NewProject.label())
+        );
+        // Marks that would break the markdown around them.
+        km.apply_overrides(&[("new-worktree", "Alt `"), ("new-project", "Alt |")]);
+        assert_eq!(show(&km, "new-worktree"), "Alt+`");
+        assert_eq!(show(&km, "new-project"), "`Alt+Pipe`");
+    }
+
+    #[test]
+    fn unmodified_keys_of_one_surface_are_not_taken_for_global_chords() {
+        let mut km = Keymap::new();
+        km.apply_overrides(&[("help", "Ctrl Alt F9")]);
+        let swaps = chord_swaps(&km);
+        let md = "`F1`, `F2` renames, `PageUp` turns the page, `Ctrl-C` stops";
+        assert_eq!(
+            swap_chords(md, &swaps),
+            "`Ctrl+Alt+F9`, `F2` renames, `PageUp` turns the page, `Ctrl-C` stops"
+        );
+    }
+
+    /// The chords in `page`'s code spans that this client's keymap binds in
+    /// every mode outside the palette and text fields, in its own spelling or the TUI's, with what they run. An
+    /// unmodified key other than an F-key (`Esc` in a dialog) belongs to the
+    /// surface it is described in.
+    fn bound_spans(km: &Keymap, page: &str) -> Vec<(String, UiAction)> {
+        let local = |seq: &[Step]| {
+            matches!(seq, [Step::Chord(c)] if c.mods.is_empty()
+                && !matches!(c.key, chord::ChordKey::Key(thegn_term::input::Key::F(_))))
+        };
+        page.split('`')
+            .skip(1)
+            .step_by(2)
+            .flat_map(|t| {
+                let tui = chord::parse(t).ok();
+                km.bindings()
+                    .iter()
+                    .filter(move |b| {
+                        b.mode.is_none()
+                            && b.when.overlaps(crate::actions::keymap::Ctxs::GLOBAL)
+                            && !local(&b.seq)
+                            && (b.label(&km.leader) == t || tui.as_ref() == Some(&b.seq))
+                    })
+                    .map(move |b| (t.to_owned(), b.action.clone()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn getting_started_names_the_gui_chords() {
+        let mut moved = Keymap::new();
+        moved.apply_overrides(&[
+            ("new-worktree", "Ctrl Alt F9"),
+            ("new-project", "Alt w"),
+            ("palette", "Ctrl Alt F8"),
+            ("help", "none"),
+        ]);
+        for km in [Keymap::new(), moved] {
+            let s = HelpState::open(&km, Some("getting-started"));
+            assert_eq!(s.cat[s.page].id, "getting-started");
+            let page = s.text_of(s.page);
+            let new_worktree = format!("`{}`", km.labels_for(&UiAction::NewWorktree)[0]);
+            assert!(page.contains(&new_worktree), "{new_worktree}: {page}");
+            assert!(
+                format!("{:?}", s.blocks).contains(new_worktree.trim_matches('`')),
+                "the page shown is the rewritten one"
+            );
+            for tui in ["`Alt-w`", "`Alt-W`", "`Ctrl-Space`"] {
+                assert!(!page.contains(tui), "{tui} is the TUI's: {page}");
+            }
+            let bound = bound_spans(&km, &page);
+            assert!(!bound.is_empty());
+            for (span, action) in bound {
+                let show = format!("`{span}`");
+                assert!(
+                    s.chords
+                        .iter()
+                        .any(|c| c.show == show && UiAction::from_id(c.id) == Some(action.clone())),
+                    "{show} runs {action:?} here, not what the page says"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_reads_the_rewritten_pages() {
+        let mut km = Keymap::new();
+        km.apply_overrides(&[("new-worktree", "Ctrl Alt F9")]);
+        let mut s = HelpState::open(&km, None);
+        s.insert("Ctrl+Alt+F9");
+        let r = s.results.as_ref().expect("results");
+        assert!(
+            r.iter().any(|f| s.cat[f.page].id == "getting-started"
+                && f.excerpt
+                    .as_deref()
+                    .is_some_and(|e| e.contains("`Ctrl+Alt+F9`"))),
+            "{r:?}"
+        );
     }
 
     #[test]

@@ -127,6 +127,25 @@ verbatim.
 - **WHEN** an HTML comment appears inside a fenced code block
 - **THEN** the code block preserves it verbatim
 
+### Requirement: The native client's help names its own chords
+
+The native client SHALL show the authored pages with each inline-code chord that
+is a TUI default for an action replaced by its own binding for that action, under
+the keymap in force. An action with no binding SHALL be named and marked
+`(palette)`, and one the client lacks SHALL be marked `(terminal UI only)`.
+Fenced code, unmodified keys other than `F1`, and `Ctrl-C`-style control
+notation SHALL be left as authored.
+
+#### Scenario: A page names a chord the client binds elsewhere
+
+- **WHEN** the native client opens a page naming `Ctrl-Space` for the palette
+- **THEN** the page and its search excerpt show the client's palette binding
+
+#### Scenario: The user rebinds or unbinds an action
+
+- **WHEN** a user override rebinds `new-worktree` and unbinds `new-project`
+- **THEN** pages show the new chord for the first and mark the second `(palette)`
+
 ### Requirement: Docked Help exposes corpus search
 
 The docked Help section SHALL show a right-aligned search field in its header.
