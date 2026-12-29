@@ -68,7 +68,7 @@ mkdir -p "$tmp/home/.config/thegn-dev" "$tmp/bin" "$tmp/stub"
 cat >"$tmp/stub/thegn" <<'EOF'
 #!/bin/sh
 env >"$STUB_OUT"
-if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT"; fi
+if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT" || :; fi
 EOF
 chmod +x "$tmp/stub/thegn"
 cat >"$tmp/bin/getent" <<'EOF'
