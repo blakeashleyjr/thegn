@@ -397,6 +397,26 @@ apart. A multi-touch gesture SHALL never also produce a tap or long press.
 - **WHEN** two contacts change separation
 - **THEN** the reducer emits the frame-to-frame separation ratio and center
 
+### Requirement: The touch Ctrl key applies to the next typed input
+
+While the touch accessory row is shown, its latched Ctrl key SHALL apply to the
+next key press or single-character text commit sent to the focused program,
+encoded as that key with Ctrl held, and SHALL then clear. A commit of several
+characters SHALL be sent as plain text and SHALL also clear the latch.
+
+#### Scenario: Ctrl then a soft-keyboard letter
+
+- **WHEN** the user taps Ctrl in the accessory row and the soft keyboard commits
+  `c`
+- **THEN** the focused program receives the byte 0x03 and Ctrl is no longer
+  latched
+
+#### Scenario: Ctrl then a whole word
+
+- **WHEN** the user taps Ctrl in the accessory row and the soft keyboard commits
+  several characters at once
+- **THEN** the program receives them unchanged and Ctrl is no longer latched
+
 ### Requirement: A starting pane shows what it is waiting on
 
 A pane that exists but has produced no output yet SHALL show its startup
