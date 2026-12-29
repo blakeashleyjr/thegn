@@ -4707,14 +4707,20 @@ pub(super) async fn plugins_status(
 
 /// `POST /v1/daemon/shutdown` — gracefully stop the daemon (admin scope). Local
 /// unix-socket peers reach it through implicit admin; TCP callers need an
-/// admin-scoped token. The response is sent before the graceful drain
-/// completes (the shutdown only notifies; axum finishes in-flight requests).
+/// admin-scoped token. The response is sent after the sessions have drained and
+/// the daemon has been told to exit. The drain runs in its own task: a caller
+/// that disconnects drops this handler, and an abandoned drain would leave a
+/// daemon that still answers `/health` but refuses every open.
 pub(super) async fn shutdown(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if let Err(r) = authed(&state, &headers, Verb::Shutdown).await {
         return r;
     }
-    state.api.shutdown().await;
-    axum::Json(json!({ "shutdown": true })).into_response()
+    let api = Arc::clone(&state.api);
+    match tokio::spawn(async move { api.shutdown().await }).await {
+        Ok(()) => axum::Json(json!({ "shutdown": true })).into_response(),
+        Err(join) => ControlError::Internal(anyhow::anyhow!("daemon shutdown task failed: {join}"))
+            .into_response(),
+    }
 }
 
 // ── streams ─────────────────────────────────────────────────────────────────

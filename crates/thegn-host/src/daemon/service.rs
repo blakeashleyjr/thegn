@@ -9214,6 +9214,78 @@ pub(crate) mod tests {
         drop(original);
     }
 
+    /// THE-4620: a caller that disconnects mid-drain must not leave a daemon
+    /// that still serves its socket but refuses every open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn requested_shutdown_finishes_after_the_caller_disconnects() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        let svc = Arc::new(svc);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("control.sock");
+        let listener = thegn_svc::ipc::IpcListener::Unix(
+            tokio::net::UnixListener::bind(&sock).expect("bound socket"),
+        );
+        let bound = super::super::BoundSocketFile::capture(&sock);
+
+        // A session that is slow to die: it exits only once released.
+        let (msg_tx, mut msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), shutdown_test_entry(msg_tx));
+        let (kill_seen_tx, kill_seen_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let sessions = Arc::clone(&svc.sessions);
+        svc.actor_tasks.lock().await.push(tokio::spawn(async move {
+            assert!(matches!(msg_rx.recv().await, Some(SessionMsg::Kill)));
+            kill_seen_tx.send(()).expect("test observes the kill");
+            release_rx.await.expect("test releases the session");
+            sessions.lock().await.remove("s1");
+        }));
+
+        let app = thegn_svc::control::http::router(dispatch_put_http_state(svc.clone()));
+        let stop = svc.shutdown.clone();
+        let body = async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+            )
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+            .map_err(anyhow::Error::from)
+        };
+        let daemon = super::super::with_daemon_teardown(body, &svc, bound);
+        let caller = async {
+            let mut stream = tokio::net::UnixStream::connect(&sock)
+                .await
+                .expect("connect to the daemon");
+            stream
+                .write_all(b"POST /v1/daemon/shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .expect("send the shutdown request");
+            kill_seen_rx.await.expect("the drain reached the session");
+            drop(stream);
+            // Let the server notice the disconnect while the drain is pending.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            release_tx.send(()).expect("the session is still draining");
+        };
+
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(daemon, caller)
+        })
+        .await
+        .expect("the daemon exits although the caller left");
+
+        result.expect("the daemon exits cleanly");
+        assert!(svc.shutdown.is_cancelled());
+        assert!(svc.sessions.lock().await.is_empty());
+        assert!(!sock.exists(), "socket file removed");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_clears_a_live_entry_left_by_an_exited_actor() {
         let (svc, _rx) = service(0);

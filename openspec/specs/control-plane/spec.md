@@ -942,6 +942,13 @@ or the startup log SHALL also remain single-line and terminal-safe.
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
 
+#### Scenario: The caller disconnects while the daemon is draining
+
+- **WHEN** an authorized `POST /v1/daemon/shutdown` caller disconnects before
+  the daemon's sessions have finished draining
+- **THEN** the shutdown still runs to completion, and the daemon exits and
+  removes its control socket
+
 #### Scenario: A hostile listener cannot forge stop status lines
 
 - **WHEN** a listener answering `thegn daemon stop` returns a refusal
