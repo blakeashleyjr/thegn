@@ -768,8 +768,16 @@ image, the startup banner prints the command through that wrapper with
 `--out /data/tmp/desktop.invite`. Remove a used or expired invitation file
 before running it again.
 
-To pair a phone by scanning, add `--qr`. The command prints a one-line
-warning and then the invitation as a terminal QR code; `--out` becomes
+To show the invitation as a terminal QR code for scanning, add `--qr`.
+
+**This is not a restricted phone pairing.** The redeemed token is an ordinary
+control token, even when a phone scans the code: it has no worktree fence,
+endpoint binding or idle expiry, and no forced approval. A lost phone keeps the
+token's scopes until you run `thegn pair revoke <pairing-id>`, so grant only the
+scopes you need. No command issues a restricted phone invitation as a QR code
+yet.
+
+The command prints one-line warnings and then the QR code; `--out` becomes
 optional. The QR holds the one-time code, so do not screenshot or share it. If
 the code is wider than the terminal (long labels, addresses or relay URLs grow
 it), the command says so and stores nothing:

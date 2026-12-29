@@ -18,6 +18,11 @@ warning immediately above the code saying that it holds a one-time pairing
 code and must not be screenshotted or shared. The code SHALL NOT appear in
 argv or logs.
 
+With `--qr`, the command SHALL also print a one-line warning before the code
+saying that the invitation yields an ordinary control token, not a restricted
+phone token, with no worktree fence, endpoint binding or idle expiry, until it
+is revoked.
+
 A typical invitation (64-character endpoint ID, one IPv4 and one IPv6 address,
 one HTTPS relay URL, the 78-character `tgp1_` one-time code and a short label)
 SHALL fit an 80-column terminal. When the QR code is wider than the terminal,
@@ -28,7 +33,7 @@ SHALL NOT print any part of the code.
 #### Scenario: QR printed after the warning
 
 - **WHEN** an operator runs `thegn pair direct new --endpoint-id <id> --address <ip:port> --relay-url <https-url> --qr` in a terminal at least as wide as the code
-- **THEN** the command stores the pairing code, prints the one-line warning and then the complete QR block
+- **THEN** the command stores the pairing code, prints the unrestricted-token and one-time-code warnings and then the complete QR block
 
 #### Scenario: QR wider than the terminal is refused with nothing persisted
 
