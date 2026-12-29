@@ -564,7 +564,11 @@ mod noshell_tests {
         );
         assert_eq!(
             noshell_candidates(OsStr::new("tool"), Some(OsStr::new("/a::/b"))),
-            [PathBuf::from("/a/tool"), PathBuf::from("tool"), PathBuf::from("/b/tool")]
+            [
+                PathBuf::from("/a/tool"),
+                PathBuf::from("tool"),
+                PathBuf::from("/b/tool")
+            ]
         );
     }
 
@@ -1204,6 +1208,19 @@ pub(crate) fn exe_admitted(path: &std::path::Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
         mode & 0o111 != 0 && mode & 0o022 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Whether any execute bit is set. Without mode bits every file counts.
+pub(crate) fn has_exec_bits(_permissions: &std::fs::Permissions) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        _permissions.mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {

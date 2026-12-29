@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2233",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "vercel-sandbox-agent-credentials"
+  ]
+}

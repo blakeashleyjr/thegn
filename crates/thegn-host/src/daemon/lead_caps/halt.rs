@@ -59,6 +59,8 @@ pub(crate) async fn halt(svc: &DaemonService, req: serde_json::Value) -> JsonRes
     let paused = svc
         .with_db(|db| thegn_core::automation_control::set_paused(db, true))
         .await;
+    // A streamed `lead` view shows the flag; do not leave it to the slow timer.
+    svc.views.poke(&thegn_core::view::TopicId::Lead);
 
     let mut killed = Vec::new();
     let mut lanes_unreadable = false;

@@ -1494,9 +1494,7 @@ impl<S: NdjsonSink> OutputFramer<S> {
                 &mut self.lines,
             );
             self.truncated |= !self.accepting;
-        } else if eof
-            && (self.oversized || (!self.line.is_empty() && !line_is_blank(&self.line)))
-        {
+        } else if eof && (self.oversized || (!self.line.is_empty() && !line_is_blank(&self.line))) {
             self.truncated = true;
         }
         (self.sink, self.truncated)

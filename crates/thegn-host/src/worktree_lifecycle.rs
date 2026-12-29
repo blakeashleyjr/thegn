@@ -825,6 +825,81 @@ pub fn spawn_worktree_destroy(
     release_destroy_claim_on_spawn_failure(&claimed_path, spawned.map(drop))
 }
 
+/// Why a worktree mutation that only works on this machine cannot run: the UI
+/// is connected to a remote service, whose rows name paths on that server. The
+/// same path may exist here and must not be touched. `None` when local.
+///
+/// Gates on the resolved selection, which also covers the
+/// `THEGN_CONTROL_ADDR` alias; `FrameModel::view_remote` does not.
+pub(crate) fn remote_connection_refusal(action: &str) -> Option<String> {
+    crate::cmd::session::selected_control_addr()
+        .is_some()
+        .then(|| format!("{action} is not available on a remote connection"))
+}
+
+/// The status text for a failed remote delete. The service allows a removal
+/// more time than the client waits, so a request timeout is not a failure of
+/// the delete itself.
+fn remote_delete_error(error: &crate::control_handle::HandleError) -> String {
+    use thegn_svc::control::client::ControlBoundError;
+
+    if let crate::control_handle::HandleError::Transport(cause) = error
+        && matches!(
+            cause.downcast_ref::<ControlBoundError>(),
+            Some(ControlBoundError::RequestTimeout)
+        )
+    {
+        return "no answer yet; the server may still be deleting it".to_string();
+    }
+    crate::merge_sweep::safe_display(&error.to_string())
+}
+
+/// Delete a worktree on the remote service this UI is connected to
+/// (`worktrees.remove`). Nothing on this machine is read or removed: the
+/// service owns the checkout, its hooks and its rows. The caller holds the
+/// destroy claim, and the result arrives as the same completion a local
+/// destroy reports.
+pub(crate) fn spawn_remote_worktree_destroy(
+    addr: thegn_svc::control::client::ControlAddr,
+    worktree: String,
+    group_name: String,
+    force: bool,
+    waker: Option<termwiz::terminal::TerminalWaker>,
+) -> std::io::Result<()> {
+    let claimed_path = PathBuf::from(&worktree);
+    let spawned = tokio::runtime::Handle::try_current()
+        .map_err(std::io::Error::other)
+        .map(|runtime| {
+            runtime.spawn(async move {
+                let control = crate::control_handle::ControlHandle::socket(
+                    thegn_svc::control::client::ControlClient::new(addr),
+                    Arc::new(crate::control_handle::NoWake),
+                );
+                let removed = control
+                    .worktree_remove(thegn_svc::control::WorktreeRemoveReq {
+                        worktree: worktree.clone(),
+                        delete_files: true,
+                        force,
+                    })
+                    .await;
+                let (success, message) = match removed {
+                    Ok(_) => (true, "deleted on the remote server".to_string()),
+                    Err(error) => (false, remote_delete_error(&error)),
+                };
+                complete(
+                    LifecycleCompletion::WorktreeDelete {
+                        group_name,
+                        path: worktree,
+                        success,
+                        message,
+                    },
+                    waker,
+                );
+            });
+        });
+    release_destroy_claim_on_spawn_failure(&claimed_path, spawned)
+}
+
 /// Run each workspace path as an independent transaction. A failed path is
 /// reported without preventing its siblings from completing.
 pub fn spawn_workspace_destroy(
@@ -3308,6 +3383,25 @@ mod tests {
 
     type DestroyResult = Result<crate::agent_teardown::Teardown, String>;
 
+    #[test]
+    fn remote_delete_timeout_says_the_server_may_still_be_deleting() {
+        use crate::control_handle::HandleError;
+        use thegn_svc::control::client::ControlBoundError;
+
+        let shown = |bound: ControlBoundError| {
+            remote_delete_error(&HandleError::Transport(anyhow::Error::new(bound)))
+        };
+        assert_eq!(
+            shown(ControlBoundError::RequestTimeout),
+            "no answer yet; the server may still be deleting it"
+        );
+        // The request never reached the server, so nothing can be running.
+        assert_eq!(
+            shown(ControlBoundError::ConnectTimeout),
+            "control connection timed out"
+        );
+    }
+
     fn provider_placement() -> thegn_core::placement::Placement {
         thegn_core::placement::Placement::Provider(thegn_core::placement::ProviderPlacement {
             provider: "sprites".into(),
@@ -4693,7 +4787,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_files_delete_reports_why_the_worktree_could_not_be_detached() {
+    fn keep_files_delete_refuses_a_checkout_whose_registration_does_not_verify() {
         if !cfg!(unix) {
             return;
         }
@@ -4703,7 +4797,8 @@ mod tests {
         let _ = sleep.kill(); // best-effort: the program is not part of this test
         #[expect(clippy::disallowed_methods)]
         let _ = sleep.wait(); // best-effort: reap the killed sleep
-        // A `.git` marker the detach cannot unlink (a non-empty directory).
+        // Git still lists the checkout, but its `.git` marker is not the one Git
+        // wrote: nobody can say which instance owns it, so nothing is touched.
         let marker = worktree.join(".git");
         std::fs::remove_file(&marker).unwrap();
         std::fs::create_dir(&marker).unwrap();
@@ -4721,11 +4816,11 @@ mod tests {
             None,
         );
 
-        assert!(!success, "a failed detach must not report success");
+        assert!(!success, "an unverified checkout must not report success");
         assert!(
-            message.contains("could not detach kept worktree")
-                && message.contains("Is a directory"),
-            "the status must name the detach failure and its cause: {message}"
+            message.contains("could not verify the worktree registration")
+                && message.contains("Nothing was closed"),
+            "the status must name the cause and that nothing changed: {message}"
         );
         assert!(worktree.exists() && marker.join("keep").exists());
     }

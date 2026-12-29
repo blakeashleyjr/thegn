@@ -1,0 +1,8 @@
+{
+  "change": "hide-cursor-during-pane-frames",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [],
+  "untracked_rationale": "Linear THE-2787 and THE-2780 are outside the checked-in active issue inventory; the tracker daemon was unavailable during this review, so their project mappings could not be confirmed.",
+  "summary": "Capture pane cursor visibility and DECSCUSR shape/blink with snapshots; hide the host cursor during frame painting and restore the resolved caret at frame end."
+}

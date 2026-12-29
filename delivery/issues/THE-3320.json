@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3320",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "harden-proxy-hunt-followups"
+  ]
+}

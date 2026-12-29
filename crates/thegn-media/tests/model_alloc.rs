@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Duration;
 
-use thegn_media::model::{display_text, LoopMode, MediaKind, MediaState, PlaybackState};
+use thegn_media::model::{LoopMode, MediaKind, MediaState, PlaybackState, display_text};
 
 // Const-initialized, non-dropping TLS only records allocations on the thread
 // running the measurement scope, not libtest or other harness threads.

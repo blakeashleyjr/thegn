@@ -1,0 +1,12 @@
+{
+  "change": "expand-media-surfaces",
+  "lifecycle": "proposed",
+  "disposition": "superseded-retire",
+  "owners": [
+    {
+      "issue": "THE-147",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "The stale overlay and cava draft must be rewritten around the accepted docked media panel."
+}

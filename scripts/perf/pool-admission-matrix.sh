@@ -53,7 +53,7 @@ for ((rep = 1; rep <= reps; rep++)); do
 done
 
 SOURCE_HEAD="$source_head" SOURCE_DIRTY="$source_dirty" \
-python3 -B - "$out" "$reps" "${cpu_sets[@]}" <<'PY'
+  python3 -B - "$out" "$reps" "${cpu_sets[@]}" <<'PY'
 import json, os, platform, subprocess, sys
 out, reps, cpu_sets = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 def sh(*a):

@@ -502,7 +502,10 @@ mod tests {
 
     #[test]
     fn candidate_line_keeps_outcome_for_sensitive_looking_host() {
-        assert_eq!(super::candidate_line("cookie", "packed"), "  cookie: packed");
+        assert_eq!(
+            super::candidate_line("cookie", "packed"),
+            "  cookie: packed"
+        );
         let hostile = "host\u{1b}[2J\u{202e} --token supersecret";
         let line = super::candidate_line("cookie", hostile);
         assert!(line.starts_with("  cookie: "), "{line:?}");

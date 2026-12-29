@@ -24,7 +24,7 @@ function report(event: HookEvent, cwd: string, session: string, message = ""): v
     cwd,
     message,
     session: sessionId || session,
-    pane: process.env.THEGN_PANE_ID || sessionId,
+    pane: sessionId,
   });
   let child;
   try {

@@ -1,0 +1,12 @@
+{
+  "issue": "THE-145",
+  "project": "Cross-Platform Support & Verification",
+  "changes": [
+    "add-windows-compositor-validation",
+    "add-windows-daemon-ipc",
+    "add-windows-job-objects",
+    "add-windows-native-compile",
+    "add-windows-parity",
+    "smtc-truthful-controls"
+  ]
+}

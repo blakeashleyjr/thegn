@@ -50,8 +50,8 @@ const OWNERS: &[(&str, &[&str])] = &[
     ("wgpu", &["thegn-gfx", "thegn-gui"]),
     ("winit", &["thegn-gui"]),
     ("cosmic-text", &["thegn-gfx"]),
-    // Browser transport only; the native transport has separate dependencies.
-    ("web-sys", &["thegn-client"]),
+    // Browser targets only: the client's transport and the GUI's web shell.
+    ("web-sys", &["thegn-client", "thegn-gui"]),
 ];
 
 /// Crates that must stay substrate-free entirely (beyond `OWNERS`): the
@@ -123,15 +123,13 @@ fn members() -> BTreeMap<String, Vec<String>> {
     let root = workspace_root();
     let mut out = BTreeMap::new();
     for workspace in [root.clone(), root.join("gui")] {
-        let ws: toml::Value = toml::from_str(
-            &std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap(),
-        )
-        .unwrap();
+        let ws: toml::Value =
+            toml::from_str(&std::fs::read_to_string(workspace.join("Cargo.toml")).unwrap())
+                .unwrap();
         for member in ws["workspace"]["members"].as_array().unwrap() {
             let dir = workspace.join(member.as_str().unwrap());
             let manifest: toml::Value =
-                toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap())
-                    .unwrap();
+                toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap()).unwrap();
             let name = manifest["package"]["name"].as_str().unwrap().to_string();
             let mut deps = Vec::new();
             let mut take = |tbl: Option<&toml::Value>| {
@@ -315,7 +313,11 @@ fn gui_workspace_version_matches_root() {
 #[test]
 fn root_lock_has_no_gpu_or_windowing_crates() {
     let lock = std::fs::read_to_string(workspace_root().join("Cargo.lock")).unwrap();
-    for forbidden in ["name = \"wgpu\"", "name = \"winit\"", "name = \"cosmic-text\""] {
+    for forbidden in [
+        "name = \"wgpu\"",
+        "name = \"winit\"",
+        "name = \"cosmic-text\"",
+    ] {
         assert!(
             !lock.lines().any(|line| line == forbidden),
             "{forbidden} belongs in gui/Cargo.lock only"

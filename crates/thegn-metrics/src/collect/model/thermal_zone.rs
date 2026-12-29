@@ -170,8 +170,16 @@ mod tests {
         destination.zones[0].key.reserve(32);
         destination.zones[0].zone_type.reserve(32);
         destination.zones[0].device.reserve(32);
-        destination.zones[0].policy.as_mut().expect("policy").reserve(32);
-        destination.zones[0].mode.as_mut().expect("mode").reserve(32);
+        destination.zones[0]
+            .policy
+            .as_mut()
+            .expect("policy")
+            .reserve(32);
+        destination.zones[0]
+            .mode
+            .as_mut()
+            .expect("mode")
+            .reserve(32);
         destination.zones[0].trips.reserve(8);
         destination.cooling.reserve(8);
         destination.cooling[0].kind.reserve(32);
@@ -184,11 +192,7 @@ mod tests {
             .as_ref()
             .expect("policy")
             .capacity();
-        let mode_capacity = destination.zones[0]
-            .mode
-            .as_ref()
-            .expect("mode")
-            .capacity();
+        let mode_capacity = destination.zones[0].mode.as_ref().expect("mode").capacity();
         let trips_capacity = destination.zones[0].trips.capacity();
         let cooling_capacity = destination.cooling.capacity();
         let kind_capacity = destination.cooling[0].kind.capacity();
@@ -196,7 +200,10 @@ mod tests {
         assert_eq!(destination, source);
         assert_eq!(destination.zones.capacity(), zones_capacity);
         assert_eq!(destination.zones[0].key.capacity(), key_capacity);
-        assert_eq!(destination.zones[0].zone_type.capacity(), zone_type_capacity);
+        assert_eq!(
+            destination.zones[0].zone_type.capacity(),
+            zone_type_capacity
+        );
         assert_eq!(destination.zones[0].device.capacity(), device_capacity);
         assert_eq!(
             destination.zones[0]
@@ -207,11 +214,7 @@ mod tests {
             policy_capacity
         );
         assert_eq!(
-            destination.zones[0]
-                .mode
-                .as_ref()
-                .expect("mode")
-                .capacity(),
+            destination.zones[0].mode.as_ref().expect("mode").capacity(),
             mode_capacity
         );
         assert_eq!(destination.zones[0].trips.capacity(), trips_capacity);

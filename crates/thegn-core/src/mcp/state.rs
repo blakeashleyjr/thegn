@@ -3323,8 +3323,9 @@ mod tests {
             + "<!-- lead-tool-surface-start -->\n".len();
         let end = doc.find("<!-- lead-tool-surface-end -->").unwrap();
         assert!(start < end);
-        let table = &doc[start..end];
-        assert_eq!(table, lead_tool_surface_table());
+        // treefmt puts a blank line between an HTML comment and a table.
+        let table = doc[start..end].trim_matches('\n');
+        assert_eq!(table, lead_tool_surface_table().trim_end_matches('\n'));
     }
 
     #[test]
@@ -3997,13 +3998,17 @@ mod tests {
         assert_eq!(event["kind"], "output");
         let envelope = &event["text"];
         assert_eq!(envelope["untrusted"], true);
-        let text = envelope["text"].as_str().expect("envelope text is a string");
+        let text = envelope["text"]
+            .as_str()
+            .expect("envelope text is a string");
         assert!(text.starts_with(OUTPUT_OPEN));
         assert!(text.ends_with(OUTPUT_CLOSE));
         assert_eq!(page["next_after_seq"], 7);
 
         // Paging from the returned cursor reaches the later small event.
-        let cursor = page["next_after_seq"].as_i64().expect("cursor is an integer");
+        let cursor = page["next_after_seq"]
+            .as_i64()
+            .expect("cursor is an integer");
         let later: Vec<&Value> = full["events"]
             .as_array()
             .expect("full events")
@@ -4127,12 +4132,9 @@ mod tests {
 
         let w = StateRouter::new(all_caps(), |_, _| Ok(json!({"ok": true})));
         assert!(
-            w.call(
-                "actions_invoke",
-                &json!({"id": "fork-session", "args": {}})
-            )
-            .unwrap()
-            .is_ok()
+            w.call("actions_invoke", &json!({"id": "fork-session", "args": {}}))
+                .unwrap()
+                .is_ok()
         );
         // A panel topic names a worktree path: both spellings are valid and
         // reach the route builder as one encoded path segment.

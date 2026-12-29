@@ -468,7 +468,12 @@ mod tests {
     }
 
     fn memo_key(name: &str) -> MetaKey {
-        (PathBuf::from("/repo"), name.to_owned(), String::new(), false)
+        (
+            PathBuf::from("/repo"),
+            name.to_owned(),
+            String::new(),
+            false,
+        )
     }
 
     fn memo_meta(subject: &str) -> CommitMeta {
@@ -563,11 +568,15 @@ mod tests {
         }
 
         let two_lines = format!("{STASH_LINE}\n{STASH_LINE}\n");
-        let reader = FailingAfterCap { remaining: two_lines.as_bytes() };
+        let reader = FailingAfterCap {
+            remaining: two_lines.as_bytes(),
+        };
         assert_eq!(count_stash_reflog(reader, 2), Some(2));
 
         let one_line = format!("{STASH_LINE}\n");
-        let reader = FailingAfterCap { remaining: one_line.as_bytes() };
+        let reader = FailingAfterCap {
+            remaining: one_line.as_bytes(),
+        };
         assert_eq!(count_stash_reflog(reader, 2), None);
     }
 

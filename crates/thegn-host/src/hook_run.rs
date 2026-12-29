@@ -950,7 +950,10 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let result = run_isolated(
-            &spec("printf '%s|%s' \"$THEGN_INSTANCE\" \"${THEGN_CONTROL_TOKEN-unset}\"", 2),
+            &spec(
+                "printf '%s|%s' \"$THEGN_INSTANCE\" \"${THEGN_CONTROL_TOKEN-unset}\"",
+                2,
+            ),
             &context(),
             dir.path(),
         );

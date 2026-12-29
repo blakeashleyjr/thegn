@@ -700,11 +700,27 @@ fn is_reserved_label(label: &str) -> bool {
         || label.starts_with(thegn_core::control::ROUTE_TO_HOST_TOKEN_LABEL_PREFIX)
 }
 
+/// A live phone code was presented with its correct secret over a transport
+/// that carries no Iroh endpoint identity. The code is not consumed. Only a
+/// caller that already holds the secret sees this, so it reveals nothing about
+/// which codes exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrohRedeemRequired;
+
+impl std::fmt::Display for IrohRedeemRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this phone pairing code must be redeemed over Iroh")
+    }
+}
+
+impl std::error::Error for IrohRedeemRequired {}
+
 /// Redeem a pairing code for a fresh control token (the unauthenticated
 /// `/v1/pair` flow). Verifies the code's secret hash, consumes it atomically,
 /// and mints a `kind = "token"` row inheriting the code's scope. The returned
 /// [`Minted`] row is already persisted. With `require_approval` the token is
-/// parked (`approved_at` NULL) — unusable until `approve_pairing`.
+/// parked (`approved_at` NULL) — unusable until `approve_pairing`. A live phone
+/// code presented without an Iroh `peer` fails with [`IrohRedeemRequired`].
 pub fn redeem(
     store: &dyn ControlStore,
     code: &str,
@@ -737,7 +753,17 @@ pub fn redeem(
     let phone_peer = if row.device_kind.as_deref() == Some("phone") {
         match peer {
             Some(PeerIdentity::IrohEndpointId(endpoint)) => Some(endpoint.clone()),
-            _ => return Ok(None),
+            _ => {
+                // A dead code keeps the generic refusal: Iroh would not help.
+                let dead = row.redeemed_at.is_some()
+                    || row.revoked_at.is_some()
+                    || row.expires_at.is_some_and(|expires| expires <= now_ms);
+                return if dead {
+                    Ok(None)
+                } else {
+                    Err(IrohRedeemRequired.into())
+                };
+            }
         }
     } else {
         None
@@ -1411,17 +1437,25 @@ pub(super) mod tests {
             Some(PeerIdentity::TrustedInternal),
         ];
         for peer in peers {
-            assert!(
-                redeem(&db, &code.token, "phone", false, 0, peer.as_ref(), 2_000)
-                    .unwrap()
-                    .is_none()
-            );
+            let error = redeem(&db, &code.token, "phone", false, 0, peer.as_ref(), 2_000)
+                .err()
+                .expect("a phone code needs an Iroh peer");
+            assert!(error.is::<IrohRedeemRequired>(), "{error:#}");
             let stored = db.pairing_by_id(&code.row.pairing_id).unwrap().unwrap();
             assert_eq!(stored.redeemed_at, None);
         }
 
         let (kind, parts) = parse_token(&code.token).unwrap();
         let wrong_secret = format_token(kind, &parts.id, &"0".repeat(TOKEN_SECRET_HEX));
+        // Neither a wrong secret nor an expired code learns that it is a phone
+        // code.
+        for (token, now) in [(&wrong_secret, 2_000), (&code.token, 60_000)] {
+            assert!(
+                redeem(&db, token, "phone", false, 0, None, now)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let iroh_peer = PeerIdentity::IrohEndpointId("authenticated-endpoint".into());
         assert!(
             redeem(

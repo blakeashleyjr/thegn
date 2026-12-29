@@ -1,0 +1,13 @@
+{
+  "change": "fix-static-cli-startup",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-611",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Static CLI startup boundary delivered on local main c0d3d860a22db0a7fddafb3d338bf40b25248ade with scoped native/counterfactual and strict lint/source evidence. Checked admission/source workers remain separate.",
+  "archive_path": "openspec/changes/archive/2026-09-30-fix-static-cli-startup/"
+}

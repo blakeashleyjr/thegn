@@ -1,0 +1,7 @@
+{
+  "issue": "THE-397",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "gate-workspace-inputs"
+  ]
+}

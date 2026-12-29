@@ -1642,7 +1642,9 @@ impl RemoteProvider for FlyProvider {
                                 "fly: rejected app reservation changed before cleanup"
                             );
                             thegn_core::managed_ssh::record_revoked("fly", &account, &name)
-                                .context("fly: retire SSH custody after app creation was rejected")?;
+                                .context(
+                                    "fly: retire SSH custody after app creation was rejected",
+                                )?;
                             Ok(())
                         })
                         .await?;
@@ -2409,11 +2411,10 @@ mod tests {
             registry::compare_update_scoped_at(&registry::dir(), &current.key, &current, &next)
                 .unwrap()
         );
-        provider
-            .ips
-            .lock()
-            .unwrap()
-            .insert(serde_json::to_string(&next.key).unwrap(), "evil.example".into());
+        provider.ips.lock().unwrap().insert(
+            serde_json::to_string(&next.key).unwrap(),
+            "evil.example".into(),
+        );
         assert_eq!(
             provider.resolve_ip(&provider.spec.name).await.unwrap(),
             "192.0.2.50"
@@ -3094,12 +3095,12 @@ mod tests {
         });
         install_scoped_ready(&provider, "tg-unsafe-machine").await;
         let error = provider.stop("tg-unsafe-machine").await.unwrap_err();
+        assert!(error.to_string().contains("malformed machine"), "{error:#}");
         assert!(
-            error.to_string().contains("malformed machine"),
-            "{error:#}"
-        );
-        assert!(
-            hits.lock().unwrap().iter().all(|hit| !hit.starts_with("POST ")),
+            hits.lock()
+                .unwrap()
+                .iter()
+                .all(|hit| !hit.starts_with("POST ")),
             "{:?}",
             hits.lock().unwrap()
         );
@@ -4482,7 +4483,10 @@ mod tests {
             ..spec()
         });
         let error = provider.create().await.unwrap_err();
-        assert!(error.to_string().contains("no managed Machine"), "{error:#}");
+        assert!(
+            error.to_string().contains("no managed Machine"),
+            "{error:#}"
+        );
         let destroy_error = provider.destroy_remote_scoped(name).await.unwrap_err();
         assert!(
             destroy_error.to_string().contains("no managed Machine"),

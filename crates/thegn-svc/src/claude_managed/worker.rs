@@ -31,8 +31,14 @@ mod tests {
     #[test]
     fn maps_managed_session_statuses_to_worker_states() {
         assert_eq!(worker_state("running", None), Some(WorkerState::Running));
-        assert_eq!(worker_state("rescheduling", None), Some(WorkerState::Running));
-        assert_eq!(worker_state("terminated", None), Some(WorkerState::Cancelled));
+        assert_eq!(
+            worker_state("rescheduling", None),
+            Some(WorkerState::Running)
+        );
+        assert_eq!(
+            worker_state("terminated", None),
+            Some(WorkerState::Cancelled)
+        );
     }
 
     #[test]
@@ -42,7 +48,10 @@ mod tests {
             Some(WorkerState::Completed)
         );
         assert_eq!(
-            worker_state("idle", Some(&StopReason::RequiresAction { event_ids: vec![] })),
+            worker_state(
+                "idle",
+                Some(&StopReason::RequiresAction { event_ids: vec![] })
+            ),
             Some(WorkerState::Running)
         );
         assert_eq!(

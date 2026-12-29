@@ -532,7 +532,7 @@ fn dev_env_daemon_refusal(
 ) -> Result<(), String> {
     if cli_allows && needs_dev && daemon == Some(thegn_core::channel::Channel::Stable.as_str()) {
         return Err(format!(
-            "the running daemon is on the stable channel and drops [env.{env}]; restart it with THEGN_CHANNEL=dev (thegn daemon stop, then rerun)"
+            "the running daemon is on the stable channel and drops [env.{env}]; run it from the dev instance (`thegn --instance dev`) or set channel = \"dev\" in this instance's config.toml, then restart it (thegn daemon stop, then rerun)"
         ));
     }
     Ok(())
@@ -1954,7 +1954,16 @@ fn resolve_rm_matches<'a, 'b>(
 pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
     let (yes, discard_sandbox, legacy_force, discard_changes) =
         rm_action_policy(true, false, false, force);
-    rm_with(cfg, target, false, yes, discard_sandbox, discard_changes, legacy_force, false)
+    rm_with(
+        cfg,
+        target,
+        false,
+        yes,
+        discard_sandbox,
+        discard_changes,
+        legacy_force,
+        false,
+    )
 }
 
 /// Resolve `wt rm <target>` to a registered row by path. Rows are checked in
@@ -2050,9 +2059,8 @@ pub(super) fn rm_with(
                 .push((*row).clone());
         }
     }
-    let is_remote = |row: &thegn_core::models::WorktreeRow| {
-        remote_paths.contains(row.worktree.as_str())
-    };
+    let is_remote =
+        |row: &thegn_core::models::WorktreeRow| remote_paths.contains(row.worktree.as_str());
     for (root, root_rows) in local_by_root {
         match thegn_svc::git::GitBackend::worktrees(
             &*crate::git_handle::get(),
@@ -2282,7 +2290,7 @@ pub(super) fn rm_with(
             };
             if current != expected {
                 return Err(crate::public_refusal(
-                    "provider sandbox binding changed after confirmation; refusing removal"
+                    "provider sandbox binding changed after confirmation; refusing removal",
                 ));
             }
         }
@@ -2425,7 +2433,8 @@ mod dev_env_daemon_tests {
             );
             if let Err(msg) = got {
                 assert!(msg.contains("[env.m0]"), "{msg}");
-                assert!(msg.contains("THEGN_CHANNEL=dev"), "{msg}");
+                assert!(msg.contains("--instance dev"), "{msg}");
+                assert!(!msg.contains("THEGN_CHANNEL"), "{msg}");
                 assert!(msg.contains("thegn daemon stop"), "{msg}");
             }
         }
@@ -2544,9 +2553,7 @@ mod rm_tests {
             None,
         )
         .unwrap();
-        (
-            state, base, db, Config::default(), worktree, worktree_s
-        )
+        (state, base, db, Config::default(), worktree, worktree_s)
     }
 
     #[test]
@@ -2572,11 +2579,12 @@ mod rm_tests {
             std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
             "keep me"
         );
-        assert!(db
-            .worktrees()
-            .unwrap()
-            .iter()
-            .any(|row| row.worktree == worktree_s));
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
     }
 
     #[test]
@@ -2597,11 +2605,12 @@ mod rm_tests {
         .expect("explicit local discard removes the dirty worktree");
 
         assert!(!worktree.exists());
-        assert!(db
-            .worktrees()
-            .unwrap()
-            .iter()
-            .all(|row| row.worktree != worktree_s));
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .all(|row| row.worktree != worktree_s)
+        );
     }
 
     #[test]
@@ -2633,13 +2642,15 @@ mod rm_tests {
             ),
             "; to discard local changes, retry with --discard-changes"
         );
-        assert!(rm_recovery_suffix(
-            "contains modified or untracked files, use --force to delete it",
-            true,
-            false,
-            true,
-        )
-        .is_empty());
+        assert!(
+            rm_recovery_suffix(
+                "contains modified or untracked files, use --force to delete it",
+                true,
+                false,
+                true,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
