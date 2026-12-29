@@ -363,6 +363,8 @@ change, because thegn cannot tell which account's credentials own it.
 The custody ledger refuses symlinked rows, rows with more than one hard link,
 rows larger than 64 KiB, inventories with more than 1024 rows, and custody
 directories that are not owner-only; the refusal names the problem.
+A leftover older-format row from an interrupted upgrade does not block
+rotation or audit; the newer row is used.
 Provisioning an instance is refused while its managed SSH
 key rotation is unfinished. The message points to `thegn secret ssh rotate`;
 nothing is changed.

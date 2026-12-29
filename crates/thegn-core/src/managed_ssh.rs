@@ -111,6 +111,9 @@ pub fn dir() -> PathBuf {
 const GENERATION_FILE: &str = ".custody.generation";
 const MAX_CUSTODY_ROW_BYTES: u64 = 64 * 1024;
 const MAX_CUSTODY_ROWS: usize = 1024;
+/// Complete inventory passes before a listing gives up on a ledger whose rows
+/// keep disappearing under it.
+const MAX_LIST_PASSES: usize = 8;
 const CUSTODY_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn open_ledger_dir(dir: &Path) -> Result<Option<crate::fsperm::PrivateDir>> {
@@ -770,16 +773,36 @@ fn read_at_in(
     account: &str,
     instance: &str,
 ) -> Result<Option<AuthorizedKeyRecord>> {
+    read_at_in_with_hook(private, provider, account, instance, || {})
+}
+
+/// `read_at_in` with a hook between the canonical and the legacy lookup, so
+/// tests can place a concurrent publish exactly there.
+fn read_at_in_with_hook(
+    private: &crate::fsperm::PrivateDir,
+    provider: &str,
+    account: &str,
+    instance: &str,
+    after_canonical_miss: impl FnOnce(),
+) -> Result<Option<AuthorizedKeyRecord>> {
     let canonical_name = record_file_name(provider, account, instance);
     let canonical = private.path().join(&canonical_name);
     let legacy_name = legacy_file_name(provider, account, instance);
     let legacy = private.path().join(&legacy_name);
     let (path, record) = if let Some(record) = read_row(private, &canonical_name)? {
         (&canonical, record)
-    } else if let Some(record) = read_row(private, &legacy_name)? {
-        (&legacy, record)
     } else {
-        return Ok(None);
+        after_canonical_miss();
+        if let Some(record) = read_row(private, &legacy_name)? {
+            (&legacy, record)
+        } else if let Some(record) = read_row(private, &canonical_name)? {
+            // Readers take no ledger lock. A publish migrating the legacy row
+            // writes the canonical name before unlinking the legacy one, so
+            // both lookups above can miss a row that never stopped existing.
+            (&canonical, record)
+        } else {
+            return Ok(None);
+        }
     };
     check_tuple(&record, provider, account, instance, path)?;
     Ok(Some(record))
@@ -817,14 +840,41 @@ pub fn list() -> Result<Vec<AuthorizedKeyRecord>> {
 }
 
 pub fn list_at(dir: &Path) -> Result<Vec<AuthorizedKeyRecord>> {
+    list_at_with_hook(dir, || {})
+}
+
+/// `list_at` with a hook between each directory scan and its row reads, so
+/// tests can place a concurrent publish exactly there.
+fn list_at_with_hook(dir: &Path, mut after_scan: impl FnMut()) -> Result<Vec<AuthorizedKeyRecord>> {
     let Some(private) =
         open_ledger_dir(dir).with_context(|| format!("read directory {}", dir.display()))?
     else {
         return Ok(Vec::new());
     };
+    for _ in 0..MAX_LIST_PASSES {
+        if let Some(records) = list_pass(&private, dir, &mut after_scan)? {
+            return Ok(records);
+        }
+    }
+    anyhow::bail!(
+        "managed SSH custody inventory in {} kept changing while it was read; try again",
+        dir.display()
+    )
+}
+
+/// One complete inventory pass, or `None` when a scanned row vanished before
+/// it was read. Listing takes no ledger lock, so a vanished legacy row may have
+/// been migrated to a canonical name this scan never saw; only a fresh scan
+/// can tell that from a revocation.
+fn list_pass(
+    private: &crate::fsperm::PrivateDir,
+    dir: &Path,
+    after_scan: &mut impl FnMut(),
+) -> Result<Option<Vec<AuthorizedKeyRecord>>> {
     let names = private
         .file_names()
         .with_context(|| format!("read directory {}", dir.display()))?;
+    after_scan();
     let mut row_names = Vec::new();
     for name in names {
         if let Some(text) = name.to_str()
@@ -840,37 +890,62 @@ pub fn list_at(dir: &Path) -> Result<Vec<AuthorizedKeyRecord>> {
         row_names.len() <= MAX_CUSTODY_ROWS,
         "managed SSH custody inventory has more than {MAX_CUSTODY_ROWS} rows"
     );
-    let mut records = Vec::new();
-    let mut tuples = std::collections::HashMap::new();
+    // Rows by identity tuple, so the map order is the inventory order.
+    let mut rows = std::collections::BTreeMap::new();
     for name in row_names {
         let path = private.path().join(&name);
-        if let Some(record) = read_row(&private, &name)? {
-            let canonical = record_file_name(&record.provider, &record.account, &record.instance);
-            let legacy = legacy_file_name(&record.provider, &record.account, &record.instance);
-            anyhow::ensure!(
-                name == canonical || name == legacy,
-                "custody filename does not match embedded tuple at {}",
-                path.display()
-            );
-            let tuple = (
-                record.provider.clone(),
-                record.account.clone(),
-                record.instance.clone(),
-            );
-            if let Some(previous) = tuples.insert(tuple, path.clone()) {
-                anyhow::bail!(
-                    "duplicate managed SSH custody tuple at {} and {}",
-                    previous.display(),
-                    path.display()
-                );
-            }
-            records.push(record);
-        }
+        let Some(record) = read_row(private, &name)? else {
+            return Ok(None);
+        };
+        let canonical = record_file_name(&record.provider, &record.account, &record.instance);
+        let legacy = legacy_file_name(&record.provider, &record.account, &record.instance);
+        let is_canonical = name == canonical;
+        anyhow::ensure!(
+            is_canonical || name == legacy,
+            "custody filename does not match embedded tuple at {}",
+            path.display()
+        );
+        let tuple = (
+            record.provider.clone(),
+            record.account.clone(),
+            record.instance.clone(),
+        );
+        let row = (is_canonical, path, record);
+        let kept = match rows.remove(&tuple) {
+            None => row,
+            Some(previous) => current_of_pair(previous, row)?,
+        };
+        rows.insert(tuple, kept);
     }
-    records.sort_by(|a: &AuthorizedKeyRecord, b| {
-        (&a.provider, &a.account, &a.instance).cmp(&(&b.provider, &b.account, &b.instance))
-    });
-    Ok(records)
+    Ok(Some(
+        rows.into_values().map(|(_, _, record)| record).collect(),
+    ))
+}
+
+/// One inventory row: whether it has the canonical name, its path, its record.
+type ListedRow = (bool, PathBuf, AuthorizedKeyRecord);
+
+/// Pick the live row of a canonical/legacy pair for one identity.
+///
+/// A publish that migrates a legacy row writes the canonical row first, at a
+/// generation strictly above the legacy one, and unlinks the legacy row after.
+/// A crash in between (or a listing during it) leaves exactly that pair, and
+/// the canonical row is the one every point read already returns; the next
+/// publish or revoke removes the leftover. Any other pair is not something a
+/// publish can leave behind and stays an error.
+fn current_of_pair(first: ListedRow, second: ListedRow) -> Result<ListedRow> {
+    let (canonical, legacy) = if first.0 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    anyhow::ensure!(
+        canonical.2.generation > legacy.2.generation,
+        "duplicate managed SSH custody tuple at {} and {}",
+        canonical.1.display(),
+        legacy.1.display()
+    );
+    Ok(canonical)
 }
 
 #[cfg(test)]

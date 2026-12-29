@@ -333,6 +333,21 @@ record from an unreadable or malformed record. Rotation, revocation, destroy,
 and audit paths MUST fail closed on the latter and preserve the record as
 evidence of a potentially live remote authorization.
 
+Migrating a record from its legacy file name SHALL be crash-safe and
+transparent to concurrent readers. When both names hold the same
+provider/account/instance and the canonical record has the higher generation,
+the canonical record SHALL be authoritative and enumeration SHALL succeed; any
+other duplicate MUST fail closed. A record migrated while it is being read
+SHALL NOT be reported as missing or left out of the inventory.
+
+#### Scenario: An interrupted record migration does not block rotation
+
+- **WHEN** thegn stops after publishing the canonical custody record but before
+  removing the superseded legacy record
+- **THEN** rotation and audit still enumerate every instance, using the
+  canonical record, and the next publish or revoke of that instance removes the
+  leftover
+
 #### Scenario: Rotation never bricks a fleet
 
 - **WHEN** `thegn secret ssh rotate` fails to re-authorize one of three live

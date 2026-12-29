@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use super::{
     AuthorizedKeyRecord, CustodyChanged, GENERATION_FILE, RotationRecovery, base64_unpadded,
-    legacy_file_name, list_at, publish_if_unchanged_at, read_at, record_authorized_at,
-    record_file_name, record_revoked_at, revoke_at, try_key_fingerprint,
+    legacy_file_name, list_at, list_at_with_hook, publish_if_unchanged_at, read_at,
+    read_at_in_with_hook, record_authorized_at, record_file_name, record_revoked_at, revoke_at,
+    try_key_fingerprint,
 };
 
 fn row() -> AuthorizedKeyRecord {
@@ -332,6 +333,147 @@ fn publish_without_legacy_row_propagates_unsupported_directory_sync() {
             == Some(nix::libc::EINVAL)),
         "{error:#}"
     );
+}
+
+// --- interrupted and concurrent legacy migration -------------------------------
+
+/// Write `record` under its legacy name only, as a pre-SHA-256 build left it.
+fn write_legacy_row(dir: &Path, record: &AuthorizedKeyRecord) -> PathBuf {
+    crate::fsperm::restrict_dir_to_owner(dir).unwrap();
+    let name = legacy_file_name(&record.provider, &record.account, &record.instance);
+    crate::fsperm::open_private_dir(dir)
+        .unwrap()
+        .write_owner_only_atomic(&name, &serde_json::to_vec(record).unwrap())
+        .unwrap();
+    dir.join(name)
+}
+
+/// Regression (HUNT3-res-core-64): a crash after a migrating publish wrote the
+/// canonical row but before it unlinked the legacy one failed every later
+/// listing, so rotation, audit and unique lookups stayed blocked for ALL rows.
+#[test]
+fn an_interrupted_legacy_migration_still_lists_the_published_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let old = row();
+    let legacy = write_legacy_row(dir, &old);
+    let published = record_authorized_at(
+        dir,
+        &AuthorizedKeyRecord {
+            key_fingerprint: "SHA256:replacement".into(),
+            ..old.clone()
+        },
+    )
+    .unwrap();
+    assert!(published.generation > old.generation);
+    // The crash: the legacy unlink never happened.
+    write_legacy_row(dir, &old);
+
+    assert_eq!(list_at(dir).unwrap(), vec![published.clone()]);
+
+    // The next publish finishes the migration.
+    let republished = publish_if_unchanged_at(dir, &published, &published).unwrap();
+    assert!(!legacy.exists());
+    assert_eq!(list_at(dir).unwrap(), vec![republished]);
+}
+
+/// A legacy row at or above the canonical generation is not a leftover any
+/// publish can produce, so it must keep failing closed.
+#[test]
+fn a_legacy_row_not_older_than_the_canonical_row_still_fails_the_inventory() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let published = record_authorized_at(dir, &row()).unwrap();
+    for generation in [published.generation, published.generation + 1] {
+        write_legacy_row(
+            dir,
+            &AuthorizedKeyRecord {
+                generation,
+                ..row()
+            },
+        );
+        let error = list_at(dir).unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
+    }
+}
+
+/// Regression (HUNT3-res-core-64): a legacy row migrated by another process
+/// between the directory scan and the row read was silently left out.
+#[test]
+fn a_listing_never_drops_a_row_migrated_while_it_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write_legacy_row(dir, &row());
+    let mut published = None;
+
+    let listed = list_at_with_hook(dir, || {
+        if published.is_none() {
+            published = Some(record_authorized_at(dir, &row()).unwrap());
+        }
+    })
+    .unwrap();
+
+    assert_eq!(listed, vec![published.unwrap()]);
+}
+
+/// A row revoked during the listing is simply gone; a ledger whose rows vanish
+/// on every pass is an error, not an endless loop or a partial inventory.
+#[test]
+fn a_listing_survives_a_revocation_and_bounds_its_passes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let expected = row();
+    record_authorized_at(dir, &expected).unwrap();
+    let revoke = || {
+        record_revoked_at(
+            dir,
+            &expected.provider,
+            &expected.account,
+            &expected.instance,
+        )
+        .unwrap();
+    };
+    assert_eq!(list_at_with_hook(dir, revoke).unwrap(), vec![]);
+
+    let private = crate::fsperm::open_private_dir(dir).unwrap();
+    let bytes = serde_json::to_vec(&expected).unwrap();
+    let names = ["a.json", "b.json"];
+    private.write_owner_only_atomic(names[0], &bytes).unwrap();
+    let mut passes = 0;
+    let error = list_at_with_hook(dir, || {
+        std::fs::remove_file(dir.join(names[passes % 2])).unwrap();
+        passes += 1;
+        private
+            .write_owner_only_atomic(names[passes % 2], &bytes)
+            .unwrap();
+    })
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("kept changing"), "{error:#}");
+    assert_eq!(passes, super::MAX_LIST_PASSES);
+}
+
+/// Regression (HUNT3-res-core-64): a point read whose legacy row was migrated
+/// between its two lookups reported live custody as absent.
+#[test]
+fn a_point_read_finds_a_row_migrated_between_its_lookups() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let expected = row();
+    write_legacy_row(dir, &expected);
+    let private = crate::fsperm::open_private_dir(dir).unwrap();
+    let mut published = None;
+
+    let read = read_at_in_with_hook(
+        &private,
+        &expected.provider,
+        &expected.account,
+        &expected.instance,
+        || published = Some(record_authorized_at(dir, &expected).unwrap()),
+    )
+    .unwrap();
+
+    assert!(read.is_some(), "live custody must not read as absent");
+    assert_eq!(read, published);
 }
 
 // --- two-process races -------------------------------------------------------
