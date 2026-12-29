@@ -1,0 +1,12 @@
+{
+  "change": "classify-agent-attempt-failures",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2833",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Harness-aware failure classification is partially implemented; trusted retry wiring, real captures, fake harness, reset parsing, and Rust verification remain open."
+}

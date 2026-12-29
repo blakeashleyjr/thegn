@@ -334,6 +334,7 @@ fn issue_probes(cfg: &Config) -> Vec<ProbeReport> {
                             ..Default::default()
                         },
                         IssueProviderKind::Linear => IssueCaps {
+                            comments: true,
                             patch_status: true,
                             patch_title: true,
                             patch_priority: true,

@@ -1,0 +1,13 @@
+{
+  "change": "rework-shell-completions",
+  "lifecycle": "archived",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-143",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "The dynamic completion engine shipped; the primary verifies packaged bash/zsh/fish files for both names with a nix build; the static proposal was retired 2026-10-12.",
+  "archive_path": "openspec/changes/archive/2026-10-12-rework-shell-completions/"
+}

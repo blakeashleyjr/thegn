@@ -166,8 +166,7 @@ impl Collector for CpuIrqCollector {
         let mut soft_totals = [None; 10];
         let soft_old_columns =
             columns_by_cpu(&self.previous_soft.cpu_ids[..self.previous_soft.cpu_count]);
-        let irq_current_columns =
-            columns_by_cpu(&self.irq.cpu_ids[..self.irq.cpu_count]);
+        let irq_current_columns = columns_by_cpu(&self.irq.cpu_ids[..self.irq.cpu_count]);
         let irq_old_columns =
             columns_by_cpu(&self.previous_irq.cpu_ids[..self.previous_irq.cpu_count]);
         if self.primed {
@@ -193,10 +192,7 @@ impl Collector for CpuIrqCollector {
                 };
             }
         }
-        for (current_col, &cpu_id) in self.soft.cpu_ids[..self.soft.cpu_count]
-            .iter()
-            .enumerate()
-        {
+        for (current_col, &cpu_id) in self.soft.cpu_ids[..self.soft.cpu_count].iter().enumerate() {
             let mut core = CoreIrqSample {
                 id: cpu_id,
                 ..CoreIrqSample::default()
@@ -638,15 +634,7 @@ mod tests {
         ));
         let old_columns = super::columns_by_cpu(&previous.cpu_ids[..previous.cpu_count]);
         assert_eq!(
-            super::soft_cell_rate(
-                &current,
-                &previous,
-                1,
-                0,
-                &old_columns,
-                Some(6001),
-                11002,
-            ),
+            super::soft_cell_rate(&current, &previous, 1, 0, &old_columns, Some(6001), 11002,),
             None
         );
     }
@@ -769,7 +757,8 @@ mod tests {
         let (large_build, large_lookups) = measure(64);
         assert_eq!(small_build, 3 * cpus, "maps are built once per sample");
         assert_eq!(
-            large_build, 3 * cpus,
+            large_build,
+            3 * cpus,
             "map building must not depend on the number of IRQ rows"
         );
         assert_eq!(

@@ -120,8 +120,7 @@ pub const THEGN_STATE_DIR_ENV: &str = "THEGN_STATE_DIR";
 /// The state root: `THEGN_STATE_DIR` when it is a non-empty absolute path,
 /// otherwise the platform state home (`XDG_STATE_HOME` and its fallbacks).
 pub fn xdg_state_home_for(os: HostOs, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
-    if let Some(dir) =
-        env_nonempty(env, THEGN_STATE_DIR_ENV).filter(|dir| is_absolute_for(os, dir))
+    if let Some(dir) = env_nonempty(env, THEGN_STATE_DIR_ENV).filter(|dir| is_absolute_for(os, dir))
     {
         return dir;
     }
@@ -290,7 +289,10 @@ mod expand_tilde_in_tests {
         // `home.join(rest)` with rest = "/casts" replaces the home prefix on
         // Unix, escaping to the filesystem root instead of `$HOME/casts`.
         let h = Path::new("/acct");
-        assert_eq!(expand_tilde_path_in("~//casts", h), Path::new("/acct/casts"));
+        assert_eq!(
+            expand_tilde_path_in("~//casts", h),
+            Path::new("/acct/casts")
+        );
         assert_eq!(expand_tilde_path_in("~///x/y", h), Path::new("/acct/x/y"));
         assert_eq!(expand_tilde_path_in("~/x/y", h), Path::new("/acct/x/y"));
     }
@@ -2625,7 +2627,11 @@ pub fn try_lock_git_mutations_in_common_dir_within_cancellable(
     wait: Duration,
     cancel: &AtomicBool,
 ) -> std::io::Result<GitLock> {
-    lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait, Some(cancel))
+    lock_git_mutations_key_within(
+        git_lock_key_from_common_dir(common_dir)?,
+        wait,
+        Some(cancel),
+    )
 }
 
 #[allow(deprecated)]

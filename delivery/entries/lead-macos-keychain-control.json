@@ -1,0 +1,12 @@
+{
+  "change": "lead-macos-keychain-control",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3090",
+      "project": "Sandbox & Remote 05: macOS"
+    }
+  ],
+  "summary": "Configure Lead login-keychain access, preserve opt-outs through Seatbelt grants, and report the setting in doctor."
+}

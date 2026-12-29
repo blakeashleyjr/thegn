@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2089",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "harden-linux-confinement"
+  ]
+}

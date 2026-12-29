@@ -89,9 +89,8 @@ pub fn parse_loki_response(json: &str) -> Result<Vec<Frame>, QueryError> {
     let results = items
         .into_iter()
         .map(|item| {
-            serde_json::from_value::<LokiResult>(item).map_err(|error| {
-                QueryError::Syntax(sanitize_diagnostic(&error.to_string()))
-            })
+            serde_json::from_value::<LokiResult>(item)
+                .map_err(|error| QueryError::Syntax(sanitize_diagnostic(&error.to_string())))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -412,9 +411,11 @@ mod tests {
             .iter()
             .map(|frame| frame.fields[1].name.as_str())
             .collect();
-        assert!(names
-            .iter()
-            .all(|name| name.chars().all(|character| !character.is_control())));
+        assert!(
+            names
+                .iter()
+                .all(|name| name.chars().all(|character| !character.is_control()))
+        );
         assert_eq!(
             names,
             vec![
@@ -439,9 +440,11 @@ mod tests {
             .iter()
             .map(|frame| frame.fields[1].name.clone())
             .collect();
-        assert!(names
-            .iter()
-            .all(|name| name.chars().all(|character| !character.is_control())));
+        assert!(
+            names
+                .iter()
+                .all(|name| name.chars().all(|character| !character.is_control()))
+        );
         assert_eq!(
             names,
             vec![
@@ -462,10 +465,7 @@ mod tests {
         assert_eq!(message, r#"\u{1b}[31mboom\u{1b}[0m"#);
         assert!(message.chars().all(|character| !character.is_control()));
 
-        let long = format!(
-            r#"{{"status":"error","error":"{}"}}"#,
-            "a".repeat(600)
-        );
+        let long = format!(r#"{{"status":"error","error":"{}"}}"#, "a".repeat(600));
         let error = parse_loki_response(&long).unwrap_err();
         let QueryError::Other(message) = error else {
             panic!("expected QueryError::Other");

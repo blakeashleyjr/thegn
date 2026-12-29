@@ -8,7 +8,8 @@
 }: let
   metadata = builtins.fromJSON (builtins.readFile releaseMetadata);
   validMetadata =
-    metadata.schema_version == 1
+    metadata.schema_version
+    == 1
     && (metadata.context or "release") == "release"
     && metadata.binary == "thegn"
     && builtins.match "[0-9a-f]{64}" metadata.binary_sha256 != null
@@ -18,8 +19,7 @@
     && builtins.match "[0-9]+" metadata.run_id != null
     && metadata.tag != ""
     && metadata.target == "x86_64-unknown-linux-gnu";
-  thegnRelease =
-    assert validMetadata;
+  thegnRelease = assert validMetadata;
     pkgs.runCommand "thegn-verified-release" {nativeBuildInputs = [pkgs.coreutils];} ''
       actual_digest="$(sha256sum ${verifiedBinary} | cut -d ' ' -f 1)"
       test "$actual_digest" = "${metadata.binary_sha256}"

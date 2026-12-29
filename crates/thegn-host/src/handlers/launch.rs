@@ -104,7 +104,13 @@ pub(crate) fn spawn_resolve(
         tx,
         move || {
             crate::perf_timing::pane_request_phase(request_id, "spec_worker_start", None);
-            let apply = resolve(&cfg, group, &worktree, req, request_id);
+            // Only the compositor's own gestures are redirected: the daemon
+            // calls `resolve` directly to resolve what it was asked to open.
+            let apply = if crate::cmd::session::selected_control_addr().is_some() {
+                server_launch(&cfg, group, &worktree, req, request_id)
+            } else {
+                resolve(&cfg, group, &worktree, req, request_id)
+            };
             crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
             apply
         },
@@ -124,6 +130,74 @@ fn resolve_off_loop(
             wake();
         }
     });
+}
+
+/// The launch a selected remote server resolves for `req`: the catalog id and
+/// the server's worktree, nothing resolved here. One launch is one pane, so a
+/// preset with several commands is refused (its panes are laid out here, but
+/// only the server may resolve them).
+pub(crate) fn server_launch(
+    cfg: &Config,
+    group: String,
+    worktree: &str,
+    req: LaunchRequest,
+    request_id: crate::perf_timing::PaneRequestId,
+) -> LaunchApply {
+    let mut warnings = Vec::new();
+    let (label, id, split_target) = match req {
+        LaunchRequest::Choice(choice) => {
+            let id = server_choice_id(cfg, &choice);
+            (choice, Some(id), None)
+        }
+        LaunchRequest::Preset(preset) => {
+            let id = if preset.resolved_commands(&cfg.agents, &cfg.tools).len() > 1 {
+                warnings.push(format!(
+                    "{}: a preset with several panes cannot open on a remote server yet",
+                    preset.name
+                ));
+                None
+            } else {
+                Some(format!("preset:{}", preset.name.trim()))
+            };
+            (preset.name, id, None)
+        }
+        LaunchRequest::SplitShell(target) => (
+            "shell split".to_string(),
+            Some("shell".to_string()),
+            Some(target),
+        ),
+    };
+    LaunchApply {
+        request_id,
+        group,
+        worktree: worktree.to_string(),
+        label,
+        split: false,
+        specs: id
+            .iter()
+            .map(|id| LaunchSpec::for_server(id, worktree))
+            .collect(),
+        warnings,
+        split_target,
+        split_native_shell: None,
+    }
+}
+
+/// The launch-catalog id of a picker choice. An agent shadows a tool of the
+/// same name, as it does in the catalog; an unknown name is the server's to
+/// refuse.
+fn server_choice_id(cfg: &Config, choice: &str) -> String {
+    let name = choice.trim();
+    let named = |entries: &[thegn_core::config::NamedCommand]| {
+        entries.iter().any(|entry| entry.name.trim() == name)
+    };
+    if name == "shell" {
+        name.to_string()
+    } else if named(&cfg.tools) && !named(&cfg.agents) {
+        format!("tool:{name}")
+    } else {
+        format!("agent:{name}")
+    }
 }
 
 /// The pure-ish off-loop body: compose the launch specs for `req`.
@@ -358,11 +432,10 @@ pub(crate) fn apply_launch(
             panes.spawn_native_shell(native, None, "sh".into(), center)
         } else {
             let spec = apply.specs.into_iter().next()?;
-            panes.spawn_argv_env_in(
-                &spec.argv,
+            panes.spawn_spec(
+                &spec,
                 spec.cwd.as_deref().or(target.cwd.as_deref()),
                 target.worktree.as_deref(),
-                &spec.env,
                 center,
             )
         };
@@ -389,16 +462,7 @@ pub(crate) fn apply_launch(
     let (focus, replaced) = apply_launch_with(
         apply,
         session,
-        &mut |spec| {
-            panes.spawn_argv_env_in_with_secret(
-                &spec.argv,
-                spec.cwd.as_deref(),
-                spec.cwd.as_deref(),
-                &spec.env,
-                spec.secret_env_file.clone(),
-                center,
-            )
-        },
+        &mut |spec| panes.spawn_spec(spec, spec.cwd.as_deref(), spec.cwd.as_deref(), center),
         crate::launch_notice::post,
     );
     for old in replaced {
@@ -583,6 +647,70 @@ mod tests {
                 ("/wt/a".to_string(), "second".to_string()),
             ]
         );
+    }
+
+    /// THE-4605: a gesture made with a remote server selected names a catalog
+    /// entry and the server's worktree, and carries nothing resolved here.
+    #[test]
+    fn a_remote_launch_names_only_a_catalog_entry_and_the_worktree() {
+        let cfg = Config {
+            agents: vec![named("codex"), named("both")],
+            tools: vec![named("lazygit"), named("both")],
+            ..Default::default()
+        };
+        let launch = |req| {
+            server_launch(
+                &cfg,
+                "app".into(),
+                "/srv/app/wt",
+                req,
+                crate::perf_timing::PaneRequestId::next(),
+            )
+        };
+        for (choice, id) in [
+            ("shell", "shell"),
+            ("codex", "agent:codex"),
+            ("lazygit", "tool:lazygit"),
+            ("both", "agent:both"),
+        ] {
+            let apply = launch(LaunchRequest::Choice(choice.into()));
+            assert!(apply.warnings.is_empty());
+            assert_eq!(apply.specs, [LaunchSpec::for_server(id, "/srv/app/wt")]);
+            assert_eq!(apply.specs[0].server_launch_id(), Some(id));
+        }
+
+        let preset = |commands: &[&str]| {
+            LaunchRequest::Preset(Preset {
+                name: "dev".into(),
+                commands: commands.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            })
+        };
+        let one = launch(preset(&["codex"]));
+        assert_eq!(one.specs[0].server_launch_id(), Some("preset:dev"));
+        let several = launch(preset(&["codex", "just dev"]));
+        assert!(several.specs.is_empty());
+        assert!(several.warnings[0].contains("several panes"));
+    }
+
+    fn named(name: &str) -> thegn_core::config::NamedCommand {
+        thegn_core::config::NamedCommand {
+            name: name.into(),
+            command: format!("/client/bin/{name}"),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
+        }
     }
 
     #[test]

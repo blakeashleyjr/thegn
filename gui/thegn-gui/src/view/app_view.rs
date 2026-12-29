@@ -30,6 +30,7 @@ use crate::ui::tokens::{Type, radius, space};
 
 /// Deepest widget nesting decoded; deeper nodes become a fallback. The same
 /// limit `AppView::validate` enforces on the host.
+// mechanism: the decoder mirrors the host's validation limit
 const MAX_DEPTH: usize = 12;
 
 /// Rows a page key moves.

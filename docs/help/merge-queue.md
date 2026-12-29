@@ -18,7 +18,8 @@ the queue holds the branch; `thegn land --trust-gate` can skip the run only when
 a trusted attestation matches both the branch commit and current target tip.
 Set `gate_command` to run a check on each folded tip before it lands. For this
 repository, use `gate_command = "just release-gate"` to build and check a fresh
-release candidate from the folded checkout.
+release candidate from the folded checkout. It also typechecks the macOS and
+Windows code, and fails if it cannot check one of them.
 
 ## Queueing
 

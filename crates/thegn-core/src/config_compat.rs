@@ -430,10 +430,7 @@ KEY = "nested-value"
         normalize_project_tables(value.as_table_mut().unwrap(), &mut diagnostics);
         assert!(value.get("workspace").is_none());
         assert_eq!(
-            value["project"]["zeta"]["root"]
-                .as_str()
-                .unwrap()
-                .as_ptr(),
+            value["project"]["zeta"]["root"].as_str().unwrap().as_ptr(),
             root_ptr,
             "moving the legacy table must move its owned strings, not clone them"
         );
@@ -478,7 +475,10 @@ KEY = "nested-value"
             );
             let message = normalize(source).unwrap_err();
             assert!(!message.contains("byte limit"), "{source:?}: {message}");
-            assert!(message.starts_with("TOML syntax error"), "{source:?}: {message}");
+            assert!(
+                message.starts_with("TOML syntax error"),
+                "{source:?}: {message}"
+            );
         }
     }
 
@@ -516,11 +516,7 @@ KEY = "nested-value"
         assert!(!returned.contains("username"), "{returned}");
 
         let (_, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
-            crate::config::Config::load_layered(
-                &crate::config::MapEnv::default(),
-                &[],
-                Some(path),
-            )
+            crate::config::Config::load_layered(&crate::config::MapEnv::default(), &[], Some(path))
         });
         assert!(
             warnings

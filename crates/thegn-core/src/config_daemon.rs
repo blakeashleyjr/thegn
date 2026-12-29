@@ -1008,15 +1008,19 @@ mod tests {
         assert!(serve.device_token_errors()[0].contains("device_token_idle_days"));
         serve.device_token_idle_days = 30;
         serve.device_token_max_days = 0;
-        assert!(serve
-            .device_token_errors()
-            .iter()
-            .any(|error| error.contains("max_days")));
+        assert!(
+            serve
+                .device_token_errors()
+                .iter()
+                .any(|error| error.contains("max_days"))
+        );
         serve.device_token_max_days = 366;
-        assert!(serve
-            .device_token_errors()
-            .iter()
-            .any(|error| error.contains("max_days")));
+        assert!(
+            serve
+                .device_token_errors()
+                .iter()
+                .any(|error| error.contains("max_days"))
+        );
         serve.device_token_idle_days = 365;
         serve.device_token_max_days = 365;
         assert!(serve.device_token_errors().is_empty());

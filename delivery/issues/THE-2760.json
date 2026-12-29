@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2760",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "derive-builder-image"
+  ]
+}

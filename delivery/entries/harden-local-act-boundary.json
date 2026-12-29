@@ -1,0 +1,16 @@
+{
+  "change": "harden-local-act-boundary",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-413",
+      "project": "Distribution & Release Readiness"
+    },
+    {
+      "issue": "THE-430",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Keep local act execution held pending independent source, OCI image, credential, and disposable-state admission."
+}

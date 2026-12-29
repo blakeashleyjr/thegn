@@ -1,0 +1,16 @@
+{
+  "change": "remote-sandbox-visibility",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2712",
+      "project": "Workspace Product & Observability"
+    },
+    {
+      "issue": "THE-2726",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Live health, restart/OOM classification and events for every remote sandbox."
+}

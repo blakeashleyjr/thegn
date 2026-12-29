@@ -313,7 +313,14 @@ pub(crate) fn collect_attention(
     status: &mut crate::sidebar::SidebarStatus,
 ) {
     let activity = thegn_core::activity::read_entries();
-    collect_attention_inner(session, db, status, &activity, None, thegn_core::util::now());
+    collect_attention_inner(
+        session,
+        db,
+        status,
+        &activity,
+        None,
+        thegn_core::util::now(),
+    );
 }
 
 fn collect_attention_inner(

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2216",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "add-native-inbox"
+  ]
+}

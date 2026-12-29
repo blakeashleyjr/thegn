@@ -1098,7 +1098,10 @@ error[E0308]: mismatched types";
                 "{out:?}"
             );
             let d = digest(out, ValidationClass::CompileError, Some("elixir"));
-            assert!(d.contains("** ("), "digest lost the compiler exception: {d}");
+            assert!(
+                d.contains("** ("),
+                "digest lost the compiler exception: {d}"
+            );
         }
         // A genuine ExUnit failure keeps its class.
         let failure = "  1) test renders (WidgetTest)\n     ** (RuntimeError) boom";

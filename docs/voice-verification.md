@@ -196,7 +196,7 @@ historical THE-59 and legacy lifecycle THE-449. THE-148 now records the accepted
 native/HTTP scope while preserving its superseded command-only description as
 history. The parent and implementation/feasibility children remain In Progress;
 the release child remains Backlog. No completed native-delivery claim is made.
-`delivery/index.json` and `delivery/issues.json` map the same owners bidirectionally.
+`delivery/entries/` and `delivery/issues/` map the same owners bidirectionally.
 Attach a landed source revision and platform reports before closing the gates.
 
 Sources: [whisper-rs API](https://docs.rs/whisper-rs/latest/whisper_rs/),

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2291",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "qualify-azure-openai-chat"
+  ]
+}

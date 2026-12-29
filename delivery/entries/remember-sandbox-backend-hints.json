@@ -1,0 +1,12 @@
+{
+  "change": "remember-sandbox-backend-hints",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3109",
+      "project": "Sandbox & Remote 00: Shared contracts"
+    }
+  ],
+  "summary": "Persist bounded, advisory sandbox backend proofs with refreshable misses and generation fencing across eviction."
+}

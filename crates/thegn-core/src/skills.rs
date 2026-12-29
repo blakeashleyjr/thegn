@@ -1209,11 +1209,7 @@ mod tests {
             let expected_harnesses = if skill.name == "lead" {
                 BTreeSet::from(["claude".to_string()])
             } else {
-                BTreeSet::from([
-                    "claude".to_string(),
-                    "codex".to_string(),
-                    "pi".to_string(),
-                ])
+                BTreeSet::from(["claude".to_string(), "codex".to_string(), "pi".to_string()])
             };
             assert_eq!(skill.harnesses, expected_harnesses);
             if skill.name != "lead" {
