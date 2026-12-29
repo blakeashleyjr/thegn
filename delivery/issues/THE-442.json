@@ -1,0 +1,7 @@
+{
+  "issue": "THE-442",
+  "project": "Host Lifecycle & Reliability",
+  "changes": [
+    "strengthen-hibernation-generation-identity"
+  ]
+}

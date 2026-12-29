@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2758",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "add-builder-status-panels"
+  ]
+}

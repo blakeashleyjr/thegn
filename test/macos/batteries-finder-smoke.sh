@@ -70,7 +70,9 @@ cmp "$tmp/inputs/alacritty" "$app/Contents/MacOS/alacritty"
 profile="$HOME/Library/Application Support/Thegn/alacritty.toml"
 fontconfig="$HOME/Library/Application Support/Thegn/fontconfig.conf"
 THEGN_SMOKE_ARGS="$args" "$app/Contents/MacOS/thegn"
-[[ -f $result ]] || { echo 'bundled launch.sh did not execute bundled thegn' >&2; exit 1; }
+[[ -f $result ]] || {
+  echo 'bundled launch.sh did not execute bundled thegn' >&2; exit 1
+}
 [[ "$(sed -n '1p' "$result")" == "$app/Contents/MacOS/thegn-bin" ]] || {
   echo 'launch.sh did not execute the Thegn copy inside the app' >&2
   exit 1

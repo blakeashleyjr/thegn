@@ -304,10 +304,7 @@ pub(crate) fn resolve_serve_scopes_for_profile_with_worktree(
 /// roots cover both the actual checkout and its main worktree; identity or
 /// overlay ambiguity fails closed to the empty set when a workspace block
 /// configures a scope ceiling.
-fn workspace_serve_scope(
-    cfg: &Config,
-    worktree: &Path,
-) -> Option<thegn_core::control::ScopeSet> {
+fn workspace_serve_scope(cfg: &Config, worktree: &Path) -> Option<thegn_core::control::ScopeSet> {
     use thegn_core::workspace_overlay::WorkspaceOverlay;
 
     let Some(roots) = thegn_core::repo::verified_checkout_roots(worktree) else {
@@ -343,9 +340,7 @@ fn workspace_serve_scope(
 
 /// A checkout whose identity could not be verified must not skip a configured
 /// workspace ceiling; absent ceilings keep the ordinary default grant.
-fn workspace_identity_failure_scope(
-    cfg: &Config,
-) -> Option<thegn_core::control::ScopeSet> {
+fn workspace_identity_failure_scope(cfg: &Config) -> Option<thegn_core::control::ScopeSet> {
     cfg.workspace
         .values()
         .any(|overlay| overlay.mcp_serve.scopes.is_some())
@@ -599,20 +594,19 @@ fn explain_key(key: &str, path: PathBuf) -> String {
 fn explain_key_for_repo(key: &str, path: PathBuf, repo_root: Option<&Path>) -> String {
     use thegn_core::config::ProcessEnv;
     use thegn_core::config_resolve;
-    let mut origin = match config_resolve::explain(
-        &ProcessEnv,
-        &[],
-        Some(path),
-        key,
-        repo_root,
-    ) {
+    let mut origin = match config_resolve::explain(&ProcessEnv, &[], Some(path), key, repo_root) {
         Ok(origin) => origin,
         Err(error) => return format!("{key}: unadmitted configuration: {error}\n"),
     };
     thegn_core::redact::redact_config_origin(&mut origin);
     let rendered = origin.value.to_string();
     let safe_value = thegn_core::pipeline_report::json_terminal_safe(&rendered);
-    let mut s = format!("{} = {}\n  set by: {}\n", origin.key, safe_value, origin.origin.as_str());
+    let mut s = format!(
+        "{} = {}\n  set by: {}\n",
+        origin.key,
+        safe_value,
+        origin.origin.as_str()
+    );
     for (layer, val) in &origin.trace {
         let rendered = val.to_string();
         let safe = thegn_core::pipeline_report::json_terminal_safe(&rendered);
@@ -644,7 +638,12 @@ fn explain_key_loaded(
     thegn_core::redact::redact_config_origin(&mut origin);
     let rendered = origin.value.to_string();
     let safe_value = thegn_core::pipeline_report::json_terminal_safe(&rendered);
-    let mut text = format!("{} = {}\n  set by: {}\n", origin.key, safe_value, origin.origin.as_str());
+    let mut text = format!(
+        "{} = {}\n  set by: {}\n",
+        origin.key,
+        safe_value,
+        origin.origin.as_str()
+    );
     for (layer, value) in origin.trace {
         let rendered = value.to_string();
         let safe = thegn_core::pipeline_report::json_terminal_safe(&rendered);
@@ -1866,7 +1865,7 @@ fn notification_control_error_message(error: anyhow::Error) -> String {
         });
     let endpoint_failure = error
         .to_string()
-        .contains("THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable")
+        .starts_with("THEGN_CONTROL_ADDR is set but the daemon")
         || error
             .to_string()
             .starts_with("no thegn pane daemon is running")
@@ -3361,10 +3360,9 @@ mod tests {
             &crate::fff_backend::fuzzy_rank,
             |_| String::new(),
         )
-        .with_state(StateRouter::new_with_error_codes(
-            allowed,
-            |_, _| Ok::<serde_json::Value, (i32, String)>(serde_json::json!({})),
-        ));
+        .with_state(StateRouter::new_with_error_codes(allowed, |_, _| {
+            Ok::<serde_json::Value, (i32, String)>(serde_json::json!({}))
+        }));
         let list = router.handle(&serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"
         }));
@@ -3374,7 +3372,10 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert!(!names.contains(&"sessions_open"), "write tool listed: {names:?}");
+        assert!(
+            !names.contains(&"sessions_open"),
+            "write tool listed: {names:?}"
+        );
         assert_eq!(names.contains(&"sessions_list"), expect_read, "{names:?}");
         let call = router.handle(&serde_json::json!({
             "jsonrpc": "2.0",
@@ -3414,7 +3415,14 @@ mod tests {
         let linked = dir.path().join("app-wt");
         assert!(thegn_core::util::git_ok(
             &main,
-            &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                linked.to_str().unwrap()
+            ]
         ));
         let linked = std::fs::canonicalize(&linked).expect("canonical linked worktree");
 
@@ -3433,15 +3441,20 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.mcp.serve.scopes = Some(vec!["read".into(), "write".into()]);
-        cfg.workspace.insert("app".into(), workspace_scope_block(&main, &["read"]));
+        cfg.workspace
+            .insert("app".into(), workspace_scope_block(&main, &["read"]));
         cfg.workspace.insert(
             "separate".into(),
             workspace_scope_block(&separate, &["read"]),
         );
-        cfg.workspace
-            .insert("refused-one".into(), workspace_scope_block(&refused, &["read"]));
-        cfg.workspace
-            .insert("refused-two".into(), workspace_scope_block(&refused, &["read"]));
+        cfg.workspace.insert(
+            "refused-one".into(),
+            workspace_scope_block(&refused, &["read"]),
+        );
+        cfg.workspace.insert(
+            "refused-two".into(),
+            workspace_scope_block(&refused, &["read"]),
+        );
 
         for (label, worktree) in [
             ("main checkout", &main),
@@ -3449,10 +3462,7 @@ mod tests {
             ("separate git dir", &separate),
         ] {
             let (scopes, clamp) = super::resolve_serve_scopes_for_profile_with_worktree(
-                &cfg,
-                None,
-                "default",
-                worktree,
+                &cfg, None, "default", worktree,
             );
             assert_eq!(clamp, ScopeClamp::Workspace, "{label}");
             assert!(scopes.contains(Scope::Read), "{label}");
@@ -3482,8 +3492,10 @@ mod tests {
         std::fs::create_dir_all(&fifo_git).expect("fifo repo dir");
         crate::platform::test_fifo(&fifo_git.join(".git")).expect("hostile .git fifo");
         let fifo_git = std::fs::canonicalize(&fifo_git).expect("canonical fifo repo");
-        cfg.workspace
-            .insert("fifo-git".into(), workspace_scope_block(&fifo_git, &["read"]));
+        cfg.workspace.insert(
+            "fifo-git".into(),
+            workspace_scope_block(&fifo_git, &["read"]),
+        );
 
         let pointer = dir.path().join("pointer");
         let admin = dir.path().join("pointer-admin");
@@ -3503,10 +3515,7 @@ mod tests {
 
         for (label, worktree) in [("dot-git fifo", &fifo_git), ("commondir fifo", &pointer)] {
             let (scopes, clamp) = super::resolve_serve_scopes_for_profile_with_worktree(
-                &cfg,
-                None,
-                "default",
-                worktree,
+                &cfg, None, "default", worktree,
             );
             assert_eq!(clamp, ScopeClamp::Workspace, "{label}");
             assert_eq!(scopes, ScopeSet::empty(), "{label}");
@@ -3535,8 +3544,11 @@ mod tests {
         assert!(scopes.contains(Scope::Read));
         assert!(!scopes.contains(Scope::Write));
 
-        cfg.workspace.get_mut("app").expect("app block").mcp_serve.scopes =
-            Some(vec!["read".into()]);
+        cfg.workspace
+            .get_mut("app")
+            .expect("app block")
+            .mcp_serve
+            .scopes = Some(vec!["read".into()]);
         let (scopes, clamp) =
             super::resolve_serve_scopes_for_profile_with_worktree(&cfg, None, "default", &repo);
         assert_eq!(clamp, ScopeClamp::Workspace);
@@ -3823,7 +3835,10 @@ api_key = "mcp-token-sentinel-9e0"
             .collect();
         assert_eq!(ids, ["mine"]);
         let worktrees = serde_json::json!({"topic": "worktrees", "body": {"worktrees": [1, 2]}});
-        assert_eq!(retain_serving_sessions(worktrees.clone(), serving), worktrees);
+        assert_eq!(
+            retain_serving_sessions(worktrees.clone(), serving),
+            worktrees
+        );
     }
 
     #[tokio::test]
@@ -3863,9 +3878,8 @@ api_key = "mcp-token-sentinel-9e0"
         let write = allowed_state_caps(ScopeSet::parse("read,write"), true);
         assert!(write.contains(&"agent.dispatch"));
         assert!(write.contains(&"agents.run"));
-        let token_router = super::state_router(write.clone(), true, |_, _| {
-            Ok(serde_json::Value::Null)
-        });
+        let token_router =
+            super::state_router(write.clone(), true, |_, _| Ok(serde_json::Value::Null));
         let token_entries = token_router.tool_entries();
         let token_names: Vec<&str> = token_entries
             .iter()
@@ -3877,9 +3891,7 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(!token_names.contains(&"agents_run"));
         assert!(token_names.contains(&"sessions_input"));
 
-        let local_router = super::state_router(write, false, |_, _| {
-            Ok(serde_json::Value::Null)
-        });
+        let local_router = super::state_router(write, false, |_, _| Ok(serde_json::Value::Null));
         let local_entries = local_router.tool_entries();
         let local_names: Vec<&str> = local_entries
             .iter()

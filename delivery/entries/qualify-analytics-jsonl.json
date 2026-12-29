@@ -1,0 +1,12 @@
+{
+  "change": "qualify-analytics-jsonl",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2297",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "THE-2297 lane change."
+}

@@ -66,6 +66,7 @@ impl GitHubIssuesBackend {
         if let Some(dir) = &self.dir {
             cmd.current_dir(dir);
         }
+        super::http::note_dispatch();
         match gh_run::run(cmd, self.limits).await {
             Ok(out) => Ok(out),
             Err(RunError::NotInstalled) => Err(IssueError::Subprocess(

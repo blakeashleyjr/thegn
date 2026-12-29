@@ -1582,8 +1582,7 @@ mod tests {
         let capped = cap_name(&long, MAX_NEW_PROFILE_NAME);
         let legacy = legacy_cap_name(&long, MAX_NEW_PROFILE_NAME).expect("cut follows a dash");
 
-        let base =
-            std::env::temp_dir().join(format!("thegn-prof-both-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("thegn-prof-both-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
         std::fs::create_dir_all(base.join("profiles").join(&legacy)).unwrap();
         std::fs::create_dir_all(base.join("profiles").join(&capped)).unwrap();
@@ -1650,7 +1649,11 @@ mod tests {
         let edits = default_restore_env("default", Some("work"), &root, &bare);
         assert!(edits.contains(&("XDG_STATE_HOME", None)));
         // No instance-owned root inherited ⇒ none is invented.
-        assert!(!edits.iter().any(|(var, _)| *var == util::THEGN_STATE_DIR_ENV));
+        assert!(
+            !edits
+                .iter()
+                .any(|(var, _)| *var == util::THEGN_STATE_DIR_ENV)
+        );
     }
 
     #[test]
@@ -1660,7 +1663,10 @@ mod tests {
         let mut env: std::collections::HashMap<&str, std::ffi::OsString> =
             std::collections::HashMap::new();
         env.insert(DEFAULT_STATE_HOME_ENV, "/home/x/.thegn-devel/state".into());
-        env.insert(util::THEGN_STATE_DIR_ENV, root.join("state").into_os_string());
+        env.insert(
+            util::THEGN_STATE_DIR_ENV,
+            root.join("state").into_os_string(),
+        );
         let lookup = |var: &str| env.get(var).cloned();
         let edits = default_restore_env("default", Some("work"), &root, &lookup);
         assert!(edits.contains(&(

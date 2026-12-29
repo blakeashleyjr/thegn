@@ -266,7 +266,11 @@ impl AppTile for FixtureTile {
         if matches!(&event, InputEvent::Key { key: Key::Char('q'), modifiers } if modifiers.ctrl) {
             return InputResult::Exit;
         }
-        let recording = self.trace.lock().unwrap_or_else(|e| e.into_inner()).enabled();
+        let recording = self
+            .trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enabled();
         if let Some(input) = replayable_input(&event, recording) {
             record(
                 &self.trace,
@@ -291,7 +295,11 @@ impl AppTile for FixtureTile {
         self.ui.status_line()
     }
     fn on_resize(&mut self, w: u16, h: u16) {
-        let recording = self.trace.lock().unwrap_or_else(|e| e.into_inner()).enabled();
+        let recording = self
+            .trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enabled();
         if let Some(input) = replayable_input(&InputEvent::Resize(w, h), recording) {
             record(
                 &self.trace,

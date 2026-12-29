@@ -46,6 +46,20 @@
       ${thegn}/bin/thegn "$@"
   '';
 
+  # Runs as the server user, so the file and its directories belong to uid
+  # ${uid}. An existing config (even a dangling symlink) is never touched; the
+  # temporary file keeps an interrupted first boot from leaving a partial one.
+  seedConfig = pkgs.writeShellScript "thegn-server-seed-config" ''
+    set -eu
+    dir=/data/.config/thegn
+    config="$dir/config.toml"
+    if [ -e "$config" ] || [ -L "$config" ]; then exit 0; fi
+    umask 077
+    ${pkgs.coreutils}/bin/mkdir -p "$dir"
+    printf '%s\n' "$THEGN_CONFIG_SEED" >"$config.seed"
+    ${pkgs.coreutils}/bin/mv -n -- "$config.seed" "$config"
+  '';
+
   runtimeEnv = pkgs.buildEnv {
     name = "thegn-server-env";
     paths = [
@@ -103,6 +117,14 @@
       rm -f -- "$sock"
     done
     export HOME=/data
+    # A host may supply a first-boot server config as TOML text.
+    if [ -n "''${THEGN_CONFIG_SEED:-}" ]; then
+      if ! ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} ${seedConfig}; then
+        echo "thegn-server: cannot seed /data/.config/thegn/config.toml; fix its ownership" >&2
+        exit 1
+      fi
+      unset THEGN_CONFIG_SEED
+    fi
     export XDG_STATE_HOME=/data
     export XDG_RUNTIME_DIR="$runtime_dir"
     export THEGN_ADMIN_WRAPPER=/bin/thegn-admin

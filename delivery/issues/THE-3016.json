@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3016",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "doctor-launch-preflight"
+  ]
+}

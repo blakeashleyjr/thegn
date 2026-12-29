@@ -55,12 +55,12 @@ The VM's CPUs ran the benchmark, SSH, sshd, and the agent concurrently, so CPU
 contention is part of the results. WAN behavior was not measured. Values are
 advisory (B9); p50 and p99 are medians of the five per-run percentiles.
 
-| Configuration | Idle p50 | Idle p99 | Flood p50 | Flood p99 | Flood/idle p99 ratio (range) | Runs meeting <=2x | Flood throughput (range) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mux, 64 KiB | 350 us | 1374 us | 273 us | 1120 us | 0.82 (0.57–1.63) | 5/5 | 190 MB/s (155–194) |
-| Mux, 256 KiB | 355 us | 1344 us | 448 us | 1672 us | 1.24 (0.89–1.47) | 5/5 | 387 MB/s (368–390) |
-| Mux, 1024 KiB | 342 us | 1246 us | 1370 us | 3891 us | 3.31 (2.01–4.24) | 0/5 | 536 MB/s (492–551) |
-| ControlMaster, 8 SSH sessions | 320 us | 1224 us | 467 us | 4742 us | 3.92 (2.11–5.77) | 0/5 | 523 MB/s (510–556) |
+| Configuration                 | Idle p50 | Idle p99 | Flood p50 | Flood p99 | Flood/idle p99 ratio (range) | Runs meeting <=2x | Flood throughput (range) |
+| ----------------------------- | -------: | -------: | --------: | --------: | ---------------------------: | ----------------: | -----------------------: |
+| Mux, 64 KiB                   |   350 us |  1374 us |    273 us |   1120 us |             0.82 (0.57–1.63) |               5/5 |       190 MB/s (155–194) |
+| Mux, 256 KiB                  |   355 us |  1344 us |    448 us |   1672 us |             1.24 (0.89–1.47) |               5/5 |       387 MB/s (368–390) |
+| Mux, 1024 KiB                 |   342 us |  1246 us |   1370 us |   3891 us |             3.31 (2.01–4.24) |               0/5 |       536 MB/s (492–551) |
+| ControlMaster, 8 SSH sessions |   320 us |  1224 us |    467 us |   4742 us |             3.92 (2.11–5.77) |               0/5 |       523 MB/s (510–556) |
 
 Both 64 and 256 KiB met the p99 bar in all five runs; 1024 KiB and the
 ControlMaster case did not. Applying the smallest-passing-window rule selects
@@ -81,10 +81,10 @@ Unary measurements used 128-byte requests and responses, 300 sequential
 requests per run, five runs, a 256 KiB window, and no flood. The table gives
 the median of the per-run p50 and p99 values:
 
-| Handler | OPEN_OK before DATA p50 / p99 | Optimistic DATA-before-OPEN_OK p50 / p99 | p50 delta |
-| --- | ---: | ---: | ---: |
-| Null handler (echo once) | 980 / 2398 us | 699 / 2567 us | -281 us (-29%) |
-| Spawn `cat` | 1923 / 3691 us | 1952 / 3514 us | +29 us |
+| Handler                  | OPEN_OK before DATA p50 / p99 | Optimistic DATA-before-OPEN_OK p50 / p99 |      p50 delta |
+| ------------------------ | ----------------------------: | ---------------------------------------: | -------------: |
+| Null handler (echo once) |                 980 / 2398 us |                            699 / 2567 us | -281 us (-29%) |
+| Spawn `cat`              |                1923 / 3691 us |                           1952 / 3514 us |         +29 us |
 
 For comparison, one ControlMaster SSH session per request (spawn `cat`, 100
 requests) measured 10240 us p50 and 14644 us p99. On this loopback setup,

@@ -880,10 +880,7 @@ mod tests {
         w.connection = "ssh -p 2222 -i key -J bastion user@box -t tmux attach".into();
 
         assert_eq!(w.host_token().as_deref(), Some("user-box"));
-        assert_eq!(
-            w.resolved_name(),
-            format!("user-box/{}", w.generated_slug)
-        );
+        assert_eq!(w.resolved_name(), format!("user-box/{}", w.generated_slug));
     }
 
     #[test]

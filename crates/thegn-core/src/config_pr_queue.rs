@@ -768,15 +768,28 @@ mod tests {
         }
 
         // A present unknown string still fails closed in the overlay.
-        for body in [
-            r#"{"agent_isolation_floor":"none"}"#,
-            r#"{"agent_on_floor_miss":"warn"}"#,
+        // Each body sets one key; the other keeps the permissive base value.
+        for (body, floor, miss) in [
+            (
+                r#"{"agent_isolation_floor":"none"}"#,
+                IsolationFloor::GuestKernel,
+                OnFloorMiss::Degrade,
+            ),
+            (
+                r#"{"agent_on_floor_miss":"warn"}"#,
+                IsolationFloor::Off,
+                OnFloorMiss::Fail,
+            ),
         ] {
             let o: PrQueueOverlay = serde_json::from_str(body).unwrap();
-            let mut base = PrQueueConfig::default();
+            let mut base = PrQueueConfig {
+                agent_isolation_floor: IsolationFloor::Off,
+                agent_on_floor_miss: OnFloorMiss::Degrade,
+                ..PrQueueConfig::default()
+            };
             o.apply(&mut base);
-            assert_eq!(base.agent_isolation_floor, IsolationFloor::GuestKernel, "{body}");
-            assert_eq!(base.agent_on_floor_miss, OnFloorMiss::Fail, "{body}");
+            assert_eq!(base.agent_isolation_floor, floor, "{body}");
+            assert_eq!(base.agent_on_floor_miss, miss, "{body}");
         }
     }
 

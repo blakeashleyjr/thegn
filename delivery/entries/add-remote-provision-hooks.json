@@ -1,0 +1,12 @@
+{
+  "change": "add-remote-provision-hooks",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-110",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Per-task remote provisioning and teardown hooks remain deferred."
+}

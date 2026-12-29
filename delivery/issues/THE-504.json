@@ -1,0 +1,7 @@
+{
+  "issue": "THE-504",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "reject-worker-overlap-waivers"
+  ]
+}

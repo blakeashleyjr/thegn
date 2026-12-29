@@ -1363,7 +1363,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            db.health_get("tpl:hetzner/bad").unwrap().unwrap().consecutive,
+            db.health_get("tpl:hetzner/bad")
+                .unwrap()
+                .unwrap()
+                .consecutive,
             0
         );
         let cooling = db.health_cooling(4000).unwrap();

@@ -784,8 +784,7 @@ mod tests {
             "account-1",
         );
         write_initial_in(&initial, "sandbox-1", &attempt).unwrap();
-        if crate::fsperm::create_symlink(outside.path(), &thegn_dir.join("provider"), true)
-            .is_err()
+        if crate::fsperm::create_symlink(outside.path(), &thegn_dir.join("provider"), true).is_err()
         {
             return;
         }

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3229",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "add-native-client"
+  ]
+}

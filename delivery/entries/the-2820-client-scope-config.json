@@ -1,0 +1,12 @@
+{
+  "change": "the-2820-client-scope-config",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2820",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Local client scope config and pure placement resolver; THE-2819 default verification and integration gates remain pending."
+}

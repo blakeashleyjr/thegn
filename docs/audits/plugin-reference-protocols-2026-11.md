@@ -121,7 +121,7 @@ source set did not settle it. Live account confirmation remains for P7-02..04.
   self-hosted base. **source read** — `specs/sandbox-lifecycle.yml`, lines
   21-42, 1530-1544; `specs/execd-api.yaml`, lines 24-37, 2529-2535.
 - **Lifecycle and IDs.** `GET/POST /sandboxes` list and create; `GET/DELETE
-  /sandboxes/{sandboxId}` get and delete; `POST /sandboxes/{sandboxId}/pause`
+/sandboxes/{sandboxId}` get and delete; `POST /sandboxes/{sandboxId}/pause`
   and `/resume`; `POST /sandboxes/{sandboxId}/snapshots` creates a snapshot.
   The response uses `id`, while the path name is `sandboxId`. **source read**
   — `specs/sandbox-lifecycle.yml`, lines 623-710, 996-1054, 1136-1175,

@@ -852,8 +852,7 @@ fn fly_custom_api_base_without_graphql_url_warns() {
         "{warnings:?}"
     );
 
-    cfg.env.get_mut("f").unwrap().provider.graphql_url =
-        "https://gql.example.test/graphql".into();
+    cfg.env.get_mut("f").unwrap().provider.graphql_url = "https://gql.example.test/graphql".into();
     let warnings = provider_table_warnings(&cfg);
     assert!(
         !warnings

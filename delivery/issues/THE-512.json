@@ -1,0 +1,7 @@
+{
+  "issue": "THE-512",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "make-subprofile-switches-durable"
+  ]
+}

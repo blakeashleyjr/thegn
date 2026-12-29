@@ -1683,7 +1683,10 @@ mod tests {
         death.join().unwrap();
         reconnect.join().unwrap();
 
-        assert!(sup.is_connected(&loc), "the reconnect was removed by the close");
+        assert!(
+            sup.is_connected(&loc),
+            "the reconnect was removed by the close"
+        );
         assert!(
             bridge::for_loc(&loc).is_some_and(|current| Arc::ptr_eq(&current, &replacement)),
             "the closing worktree's cleanup dropped the replacement bridge"

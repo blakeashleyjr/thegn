@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3517",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "fix-host-query-replies-and-renderer-binds"
+  ]
+}

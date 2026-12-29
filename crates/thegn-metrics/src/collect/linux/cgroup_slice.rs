@@ -277,14 +277,16 @@ mod tests {
     fn repeated_leading_slashes_cannot_escape_the_cgroup_root() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
-        let membership = b"0:://user.slice/user-1000.slice/user@1000.service/thegn.slice/run.scope\n";
+        let membership =
+            b"0:://user.slice/user-1000.slice/user@1000.service/thegn.slice/run.scope\n";
         assert!(discover_slice(&root, membership).is_none());
 
         let mut collector = CgroupSliceCollector::default();
         collector.configure(
             root,
             membership,
-            temp.path().join("user.slice/user-1000.slice/user@1000.service/thegn.slice"),
+            temp.path()
+                .join("user.slice/user-1000.slice/user@1000.service/thegn.slice"),
         );
         assert!(collector.own_leaf.is_none());
         assert!(collector.own_chain.is_empty());

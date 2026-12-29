@@ -1,0 +1,12 @@
+{
+  "change": "fix-host-daemon-hunt-followups",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3426",
+      "project": "Host Lifecycle & Reliability"
+    }
+  ],
+  "summary": "Resolve daemon wait teardown races, confine merge queue membership to registered repos, prune ended layout authority safely, and report safe worktree registration recovery details; centralized compile and test verification remains open."
+}

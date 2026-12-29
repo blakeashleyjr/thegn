@@ -17,9 +17,7 @@
 
 use std::time::Duration;
 
-use thegn_client::{
-    AttachKind, CallOptions, Client, ClientError, EventFrame, ReconnectPolicy, StreamItem,
-};
+use thegn_client::{AttachKind, CallOptions, ClientError, EventFrame, ReconnectPolicy, StreamItem};
 
 use super::chaos::{ChaosLink, Fault};
 use super::via::{Via, every_transport};
@@ -66,7 +64,7 @@ async fn run_script(via: Via) -> Vec<String> {
 
     // Hello first, its protocol range, then the snapshot and a delta.
     let link = ChaosLink::new(d.served.transport(), Fault::HalfOpen);
-    let mut s = Client::new(link.clone())
+    let mut s = thegn_client::Client::new(link.clone())
         .with_reconnect(quick_reconnect())
         .attach("s1", AttachKind::Interactive, 24, 80)
         .await
@@ -126,7 +124,9 @@ async fn run_script(via: Via) -> Vec<String> {
         }
     }
     fault.await.unwrap();
-    t.push(format!("reconnect: reconnecting={reconnecting} snapshot seq={resnapshot_seq}"));
+    t.push(format!(
+        "reconnect: reconnecting={reconnecting} snapshot seq={resnapshot_seq}"
+    ));
 
     // Drive the stream until the daemon holds every byte of the burst.
     let mut saw_21 = false;
@@ -155,7 +155,10 @@ async fn run_script(via: Via) -> Vec<String> {
             .expect("stream stalled")
             .expect("stream error")
             .expect("stream ended");
-        if matches!(item, StreamItem::Frame(EventFrame::PaneDelta { seq: 21, .. })) {
+        if matches!(
+            item,
+            StreamItem::Frame(EventFrame::PaneDelta { seq: 21, .. })
+        ) {
             saw_21 = true;
         }
     }
@@ -186,10 +189,11 @@ async fn run_script(via: Via) -> Vec<String> {
     t.push("detach: ok".to_owned());
 
     // A keyed mutation retried after a lost response runs once.
-    let keyed = Client::new(ChaosLink::new(d.served.transport(), Fault::DropResponse));
+    let keyed =
+        thegn_client::Client::new(ChaosLink::new(d.served.transport(), Fault::DropResponse));
     let body = serde_json::json!({ "title": "conformance" });
     let options = CallOptions {
-        idempotency_key: Some(Client::new_idempotency_key().unwrap()),
+        idempotency_key: Some(thegn_client::Client::new_idempotency_key().unwrap()),
         ..Default::default()
     };
     let first = keyed
@@ -203,13 +207,17 @@ async fn run_script(via: Via) -> Vec<String> {
         .await
         .unwrap();
     let after_retry = d.api.pushes.lock().unwrap().len();
-    assert_eq!(after_retry, 1, "the keyed retry executed the mutation twice");
+    assert_eq!(
+        after_retry, 1,
+        "the keyed retry executed the mutation twice"
+    );
     t.push(format!(
         "keyed retry: lost response surfaced, pushes {after_lost} then {after_retry}"
     ));
 
     // An unkeyed mutation is surfaced, never retried behind the caller's back.
-    let unkeyed = Client::new(ChaosLink::new(d.served.transport(), Fault::DropResponse));
+    let unkeyed =
+        thegn_client::Client::new(ChaosLink::new(d.served.transport(), Fault::DropResponse));
     let first = unkeyed
         .call_json_with(
             "POST",

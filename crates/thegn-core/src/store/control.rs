@@ -33,6 +33,18 @@ pub struct DaemonRow {
     pub heartbeat_at: i64,
 }
 
+impl DaemonRow {
+    /// Whether the process behind **another** daemon's row (its `pid`) is
+    /// still running, as seen by the process `own_pid`. A reused pid is not
+    /// proof of life: after a hard stop a restarted container can hand the new
+    /// daemon its predecessor's pid, and the new daemon owns the control
+    /// socket, so a different daemon registered under `own_pid` is gone
+    /// (THE-4631). Do not ask this about the caller's own row.
+    pub fn other_process_alive(pid: i64, own_pid: u32, pid_alive: impl Fn(i64) -> bool) -> bool {
+        pid != i64::from(own_pid) && pid_alive(pid)
+    }
+}
+
 /// A session lease: `kind = "attached"` while a client holds the session
 /// (`expires_at` is `NULL` — it lives until detach), `kind = "relay"` for the
 /// grace period keeping a detached session's PTY warm (`expires_at` set).

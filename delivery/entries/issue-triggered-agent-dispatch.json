@@ -1,0 +1,12 @@
+{
+  "change": "issue-triggered-agent-dispatch",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-2720",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Provider-neutral issue trigger intake and durable agent dispatch are designed; implementation remains split into reviewed slices."
+}

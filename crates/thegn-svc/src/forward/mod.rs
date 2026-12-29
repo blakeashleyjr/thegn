@@ -194,9 +194,9 @@ where
                 Ok(handle) => handle
                     .join()
                     .unwrap_or_else(|_| Reach::Unknown("runtime probe panicked".to_string())),
-                Err(error) => Reach::Unknown(format!(
-                    "runtime probe thread failed to start: {error}"
-                )),
+                Err(error) => {
+                    Reach::Unknown(format!("runtime probe thread failed to start: {error}"))
+                }
             };
             (runtime, reach)
         })

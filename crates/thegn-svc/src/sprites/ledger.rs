@@ -885,9 +885,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(tombstone.state, "disowned");
-        assert!(scoped_record_at(dir.path(), &scope(), "sx-handover")
-            .unwrap()
-            .is_none());
+        assert!(
+            scoped_record_at(dir.path(), &scope(), "sx-handover")
+                .unwrap()
+                .is_none()
+        );
         let error = disown_at(dir.path(), "sx-unknown", "ctl-a").unwrap_err();
         assert!(format!("{error:#}").contains("unknown sprite"), "{error:#}");
     }
@@ -899,15 +901,29 @@ mod tests {
             .unwrap()
             .preserve();
         let error = disown_at(dir.path(), "sx-foreign", "ctl-a").unwrap_err();
-        assert!(format!("{error:#}").contains("another controller"), "{error:#}");
-        assert!(registry::read_checked_at(dir.path(), "sx-foreign").unwrap().is_some());
+        assert!(
+            format!("{error:#}").contains("another controller"),
+            "{error:#}"
+        );
+        assert!(
+            registry::read_checked_at(dir.path(), "sx-foreign")
+                .unwrap()
+                .is_some()
+        );
 
         let mut vercel = record(&scope(), "vx-foreign", "ready", 1);
         vercel.provider = "vercel".into();
         registry::write_at(dir.path(), &vercel).unwrap();
         let error = disown_at(dir.path(), "vx-foreign", "ctl-a").unwrap_err();
-        assert!(format!("{error:#}").contains("another provider"), "{error:#}");
-        assert!(registry::read_checked_at(dir.path(), "vx-foreign").unwrap().is_some());
+        assert!(
+            format!("{error:#}").contains("another provider"),
+            "{error:#}"
+        );
+        assert!(
+            registry::read_checked_at(dir.path(), "vx-foreign")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

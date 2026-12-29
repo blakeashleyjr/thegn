@@ -1788,6 +1788,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn provider_still_prepares_an_unchanged_config_inside_the_workspace() {
         // Positive control: the same in-workspace layout is accepted at the base.
         let dir = tempfile::tempdir().unwrap();

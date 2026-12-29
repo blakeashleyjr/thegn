@@ -193,9 +193,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 }
 
 /// Classify a conflicted file's UTF-8 body for `merge conflicts`.
-fn inspect_conflict_body(
-    body: &str,
-) -> (Vec<thegn_core::merge_classify::Hunk>, Option<String>) {
+fn inspect_conflict_body(body: &str) -> (Vec<thegn_core::merge_classify::Hunk>, Option<String>) {
     let (hunks, malformed) = thegn_core::merge_classify::classify_file_with_malformed(body);
     if malformed {
         (
@@ -935,8 +933,7 @@ fn legacy_row_queued(db: &Db, worktree: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
-static LEGACY_ROW_CHECKS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static LEGACY_ROW_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn reset_legacy_row_checks() {
@@ -1243,12 +1240,10 @@ fn sweep_discard_labels<'a>(
 }
 
 #[cfg(test)]
-static SWEEP_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static SWEEP_INDEX_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
-static SWEEP_LOOKUPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static SWEEP_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `merge sweep [--force] [--json]` — collect merged worktrees past their grace period.
 fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
@@ -1805,16 +1800,8 @@ fn progress_line_with(
     // full (possibly large gate-log) detail for them. Landed, Ready and
     // AgentRunning print the full detail.
     Some(match status {
-        MqStatus::Landed => format!(
-            "  ✓ landed {} ({})",
-            sanitize(branch),
-            sanitize(detail)
-        ),
-        MqStatus::Ready => format!(
-            "  ◆ ready  {} ({})",
-            sanitize(branch),
-            sanitize(detail)
-        ),
+        MqStatus::Landed => format!("  ✓ landed {} ({})", sanitize(branch), sanitize(detail)),
+        MqStatus::Ready => format!("  ◆ ready  {} ({})", sanitize(branch), sanitize(detail)),
         MqStatus::Deferred | MqStatus::GateFailed => format!(
             "  ✗ {} deferred — {}",
             sanitize(branch),
@@ -1836,11 +1823,7 @@ fn progress_line_with(
             sanitize(branch),
             sanitize(first_line(detail))
         ),
-        MqStatus::AgentRunning => format!(
-            "  … {} — {}",
-            sanitize(branch),
-            sanitize(detail)
-        ),
+        MqStatus::AgentRunning => format!("  … {} — {}", sanitize(branch), sanitize(detail)),
         MqStatus::Queued | MqStatus::Folding | MqStatus::Verifying => return None,
     })
 }
@@ -3186,9 +3169,7 @@ mod claim_conflict_tests {
 
 #[cfg(test)]
 mod sweep_label_tests {
-    use super::{
-        SWEEP_INDEX_BUILDS, SWEEP_LOOKUPS, sweep_discard_labels, sweep_discard_reason,
-    };
+    use super::{SWEEP_INDEX_BUILDS, SWEEP_LOOKUPS, sweep_discard_labels, sweep_discard_reason};
     use std::collections::HashSet;
     use std::sync::atomic::Ordering;
 
@@ -3280,7 +3261,11 @@ mod legacy_queue_tests {
         // origin/HEAD pointing at a non-remote ref makes the probe fail.
         git(
             &repo,
-            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+            ],
         );
         let error = crate::merge_ops::write_target(&mq, &repo)
             .unwrap_err()
@@ -3374,7 +3359,11 @@ mod legacy_queue_tests {
             |_| Ok(()),
         )
         .unwrap();
-        assert_eq!(legacy_row_checks(), 0, "explicit add does not skip legacy rows");
+        assert_eq!(
+            legacy_row_checks(),
+            0,
+            "explicit add does not skip legacy rows"
+        );
         assert!(
             db.merge_enqueue_identity(&existing_legacy)
                 .unwrap()

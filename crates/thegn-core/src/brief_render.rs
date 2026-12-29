@@ -166,10 +166,7 @@ mod tests {
         assert_eq!(rendered.rendered_bytes, full.len());
         assert_eq!(
             rendered.text,
-            crate::agent_task::bound_text(
-                &full,
-                crate::agent_task::MAX_RENDERED_PROMPT_BYTES
-            )
+            crate::agent_task::bound_text(&full, crate::agent_task::MAX_RENDERED_PROMPT_BYTES)
         );
     }
 

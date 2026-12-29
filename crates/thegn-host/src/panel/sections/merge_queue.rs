@@ -534,7 +534,9 @@ mod expiry_tests {
     #[test]
     fn landed_countdown_is_visible_in_normal_half_and_full_details() {
         crate::panel::scope::set_merged_ttl_secs(7 * 24 * 3600);
-        let landed = row("landed", thegn_core::util::now());
+        // Landed an hour ago, not "now": a label computed exactly at the 7d boundary flips to 6d if rendering
+        // crosses the next second (flaked in gate p-fint-33-8).
+        let landed = row("landed", thegn_core::util::now() - 3600);
         let expected = expiry_label(
             &landed,
             crate::panel::scope::merged_ttl_secs(),
