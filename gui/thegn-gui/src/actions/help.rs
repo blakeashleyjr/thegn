@@ -1,5 +1,5 @@
 //! The keymap as a help model: bindings grouped by context with human
-//! labels, for the palette's hints and a future F1 overlay to render. Pure
+//! labels, for the palette's hints and the F1 help overlay to render. Pure
 //! data over a [`Keymap`], so user overrides show up as they are bound.
 
 use super::keymap::{Binding, Ctx, Ctxs, Keymap, Source};
@@ -159,8 +159,17 @@ mod tests {
         assert!(pal.tui);
         let by = |l: &str| pal.keys.iter().find(|k| k.label == l).unwrap();
         assert!(!by("Ctrl+Shift+P").yields);
-        assert!(by("Ctrl+K").yields);
-        assert!(by("F1").browser_safe);
+        assert!(by("Ctrl+Space").yields);
+        let help = g[0]
+            .entries
+            .iter()
+            .find(|e| e.id.as_deref() == Some("help"))
+            .unwrap();
+        assert!(
+            help.keys
+                .iter()
+                .any(|key| key.label == "F1" && key.browser_safe)
+        );
         assert!(by("Ctrl+Shift+Space P").browser_safe && !by("Ctrl+Shift+Space P").yields);
         assert!(!by("Ctrl+Shift+P").browser_safe);
     }

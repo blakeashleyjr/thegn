@@ -10,3 +10,6 @@ host/mod.rs
 # fint-3 integration (HUNT-svc-34): plugin/env.rs feeds a fake HOME value to
 # `allowlisted_from` through a closure; it never mutates the process env.
 plugin/env.rs
+# fint folds: the fixture goes through IsolatedState::with_env, but must choose a
+# THEGN_DIR short enough for an SSH control socket path; restored on drop.
+host/retry.rs

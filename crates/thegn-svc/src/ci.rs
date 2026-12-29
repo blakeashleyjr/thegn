@@ -938,7 +938,8 @@ impl LogCollector {
         if self.discard_line {
             self.finish_discarded_line();
         }
-        if !self.line.is_empty() && !self.discard_line
+        if !self.line.is_empty()
+            && !self.discard_line
             && !push_log_line(
                 &mut self.lines,
                 &mut self.kept_bytes,
@@ -1787,12 +1788,11 @@ impl CiProvider for GithubCi {
         let argv: Vec<_> = args.iter().map(String::as_str).collect();
         let json = run_cli(self.command(loc, &argv)?, &self.cancel, self.deadline)?;
         let value: serde_json::Value = decode_provider_json(&json, "provider run")?;
-        let (run, discarded_jobs) = gh_run_and_jobs_from_value(&value)
-            .ok_or_else(|| {
-                CiError::Malformed(
-                    "malformed GitHub run response: missing or invalid run identifier".into(),
-                )
-            })?;
+        let (run, discarded_jobs) = gh_run_and_jobs_from_value(&value).ok_or_else(|| {
+            CiError::Malformed(
+                "malformed GitHub run response: missing or invalid run identifier".into(),
+            )
+        })?;
         if value
             .get("jobs")
             .and_then(serde_json::Value::as_array)
@@ -1905,7 +1905,11 @@ pub fn parse_gh_run_detail(json: &str) -> Result<Option<CiRun>, CiError> {
     let Some((run, discarded_jobs)) = gh_run_and_jobs_from_value(&v) else {
         return Ok(None);
     };
-    if v.get("jobs").and_then(serde_json::Value::as_array).is_none() || discarded_jobs > 0 {
+    if v.get("jobs")
+        .and_then(serde_json::Value::as_array)
+        .is_none()
+        || discarded_jobs > 0
+    {
         return Ok(None);
     }
     Ok(Some(run))
@@ -3178,6 +3182,7 @@ mod tests {
             provider: thegn_core::config::CiProviderKind::Gitlab,
             ..CiConfig::default()
         };
+        cfg.gitlab.host = "gitlab.example.test".into();
         cfg.gitlab.token = "fixture-token-generation-a".into();
         let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
         cfg.gitlab.token = "fixture-token-generation-b".into();
@@ -6349,9 +6354,7 @@ printf '%s\n' '{"id":"fixture-secret-token"}'
         let glab = bin.join("glab");
         std::fs::write(
             &glab,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":\"{token}\",\"status\":\"failed\"}}'\n"
-            ),
+            format!("#!/bin/sh\nprintf '%s\\n' '{{\"id\":\"{token}\",\"status\":\"failed\"}}'\n"),
         )
         .unwrap();
         if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
@@ -7199,9 +7202,7 @@ printf '%s\n' '{"databaseId":123,"workflowName":"CI","status":"completed","jobs"
         cfg.gitlab.host = "gitlab.example.test".into();
         let (client, context) = provider_and_context_for(&loc, &cfg).unwrap();
         assert!(context.as_deref().is_some_and(|context| {
-            context.starts_with(
-                "gitlab:gitlab.example.test/group/repo#account:41#credential:",
-            )
+            context.starts_with("gitlab:gitlab.example.test/group/repo#account:41#credential:")
         }));
         client.runs(&loc, None, 10).unwrap();
         let calls = std::fs::read_to_string(fake.path().join("calls.log")).unwrap();

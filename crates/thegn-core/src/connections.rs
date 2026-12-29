@@ -620,7 +620,10 @@ mod tests {
             .text(),
             "insufficient permissions"
         );
-        assert_eq!(VerificationStatus::NetworkFailure.text(), "network unavailable");
+        assert_eq!(
+            VerificationStatus::NetworkFailure.text(),
+            "network unavailable"
+        );
         assert_eq!(VerificationStatus::Unknown.text(), "status unknown");
     }
 }

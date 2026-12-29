@@ -5,4 +5,4 @@
 - [x] Add the credential-safe routine `/fire` client and rate limits.
 - [ ] Add hermetic CLI and HTTP contract tests using THE-2850 evidence.
 - [ ] Verify the CLI invocation and version floor against THE-2850 owner-account
-  output, then update the issue handoff with results and remaining gates.
+      output, then update the issue handoff with results and remaining gates.

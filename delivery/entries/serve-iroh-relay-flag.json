@@ -1,0 +1,12 @@
+{
+  "change": "serve-iroh-relay-flag",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3132",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Wire the serve Iroh relay flag to [serve.iroh], keeping relay mode dev-channel only and direct mode unchanged."
+}

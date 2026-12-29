@@ -202,10 +202,7 @@ mod tests {
     fn rates_keep_first_previous_row_when_names_collide() {
         let previous = vec![("dup".to_owned(), 10, 20), ("dup".to_owned(), 100, 200)];
         let current = vec![("dup".to_owned(), 15, 25)];
-        assert_eq!(
-            rates(&previous, &current, 1.0),
-            [("dup".to_owned(), 5, 5)]
-        );
+        assert_eq!(rates(&previous, &current, 1.0), [("dup".to_owned(), 5, 5)]);
     }
 
     #[test]

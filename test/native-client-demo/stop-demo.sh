@@ -39,8 +39,8 @@ envval() { sed -n "s/^$1=//p" "$root/stop.env" 2>/dev/null | head -n 1 || true; 
 thegn="$(envval THEGN)"
 if [ -n "$thegn" ] && [ -x "$thegn" ]; then
   XDG_STATE_HOME="$(envval XDG_STATE_HOME)" XDG_RUNTIME_DIR="$(envval XDG_RUNTIME_DIR)" \
-  XDG_CONFIG_HOME="$(envval XDG_CONFIG_HOME)" XDG_DATA_HOME="$(envval XDG_DATA_HOME)" \
-  XDG_CACHE_HOME="$(envval XDG_CACHE_HOME)" "$thegn" daemon stop >/dev/null 2>&1 || true
+    XDG_CONFIG_HOME="$(envval XDG_CONFIG_HOME)" XDG_DATA_HOME="$(envval XDG_DATA_HOME)" \
+    XDG_CACHE_HOME="$(envval XDG_CACHE_HOME)" "$thegn" daemon stop >/dev/null 2>&1 || true
 fi
 
 # Does <pid> still run what <role> started?

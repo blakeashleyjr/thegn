@@ -369,16 +369,20 @@ mod tests {
         let escaped = r"title\\with\usep";
         let decoded = unescape_field(escaped).unwrap();
         assert!(matches!(&decoded, Cow::Owned(_)));
-        let expected = format!("title\\with{SEP}ep");
+        let expected = format!("title\\with{SEP}sep");
         assert_eq!(decoded.as_ref(), expected.as_str());
     }
 
     #[test]
     fn boolean_and_loop_tokens_match_case_insensitively() {
-        for token in ["true", "TRUE", "True", "on", "ON", "On", "yes", "YES", "Yes"] {
+        for token in [
+            "true", "TRUE", "True", "on", "ON", "On", "yes", "YES", "Yes",
+        ] {
             assert_eq!(parse_bool(token), Some(true));
         }
-        for token in ["false", "FALSE", "False", "off", "OFF", "Off", "no", "NO", "No"] {
+        for token in [
+            "false", "FALSE", "False", "off", "OFF", "Off", "no", "NO", "No",
+        ] {
             assert_eq!(parse_bool(token), Some(false));
         }
         assert_eq!(parse_bool("WEIRD"), None);

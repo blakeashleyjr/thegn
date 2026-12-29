@@ -229,6 +229,22 @@ pub(crate) fn perform_close(cx: &mut DeleteCtx<'_>, targets: Vec<usize>) {
         return;
     }
 
+    // A close forgets rows in this machine's registry; on a remote connection
+    // the worktrees are the server's. Terminals have no checkout and still close.
+    let closes_worktree = targets.iter().any(|&gi| {
+        cx.session
+            .worktrees
+            .get(gi)
+            .is_some_and(|g| g.kind != crate::session::GroupKind::Terminal)
+    });
+    if closes_worktree
+        && let Some(refusal) =
+            crate::worktree_lifecycle::remote_connection_refusal("Closing a worktree")
+    {
+        cx.model.status = refusal;
+        return;
+    }
+
     // Capture the groups and worktree paths being closed BEFORE the loop shifts indices, so
     // we can optimistically drop their merge-queue rows from the in-memory model
     // (the authoritative DB delete happens in `forget_worktree_group`; this keeps
@@ -946,6 +962,8 @@ mod tests {
         pending_target_refusal, remote_delete_description, request_group_delete,
         resolve_group_indices, target_state,
     };
+    #[cfg(unix)]
+    use super::{confirm_delete_worktrees, perform_close};
     use crate::session::{GroupKind, Session, WorktreeGroup};
     use std::collections::HashSet;
 
@@ -1245,11 +1263,10 @@ mod tests {
         assert_eq!(lead_terminal_close_refusal(&session, &[0, 1]), None);
     }
 
+    /// A terminal on a private pty, for its waker. Keep both alive.
     #[cfg(unix)]
-    #[test]
-    fn request_group_delete_refuses_lead_without_opening_confirmation_menu() {
+    fn pty_terminal() -> (std::fs::File, termwiz::terminal::unix::UnixTerminal) {
         use std::os::fd::FromRawFd;
-        use termwiz::terminal::Terminal;
 
         let mut master_fd = -1;
         let mut slave_fd = -1;
@@ -1268,11 +1285,239 @@ mod tests {
             0
         );
         // Keep the PTY master alive while the terminal owns its duplicated slave.
-        let _master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
         let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
         let caps = termwiz::caps::Capabilities::new_from_env().unwrap();
         let terminal =
             termwiz::terminal::unix::UnixTerminal::new_with(caps, &slave, &slave).unwrap();
+        (master, terminal)
+    }
+
+    /// Run `act` against `session` with a throwaway UI around it. Returns the
+    /// status line and the paths left marked as being deleted.
+    #[cfg(unix)]
+    fn with_delete_ctx(
+        session: &mut Session,
+        act: impl FnOnce(&mut DeleteCtx<'_>),
+    ) -> (String, HashSet<String>) {
+        use termwiz::terminal::Terminal;
+
+        let (_master, terminal) = pty_terminal();
+        let waker = terminal.waker();
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+        let mut drawer_runtime = crate::drawer_state::DrawerRuntime::default();
+        let cfg = thegn_core::config::Config::default();
+        act(&mut DeleteCtx {
+            session,
+            panes: &mut panes,
+            model: &mut model,
+            sb: &mut sb,
+            drawer_runtime: &mut drawer_runtime,
+            active_menu: &mut None,
+            pending: &mut None,
+            need_relayout: &mut false,
+            waker: &waker,
+            cfg: &cfg,
+            center: crate::compositor::Rect::full(80, 24),
+            confirm_delete: true,
+            group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut Default::default(),
+                shell_watchdog_fired: &mut Default::default(),
+                shell_watchdog_extended: &mut Default::default(),
+            },
+        });
+        (model.status.clone(), sb.deleting.clone())
+    }
+
+    /// An existing directory registered in this machine's database, and a
+    /// session whose second group points at it.
+    #[cfg(unix)]
+    fn registered_local_dir(root: &std::path::Path) -> (String, Session) {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = root.join("feature");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), "local work").unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_at(&thegn_core::db::state_db_path()).unwrap();
+        db.put_worktree("app/feature", "/srv/app", &path, "feature", None, None)
+            .unwrap();
+        let session = session_with(vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/srv/app"),
+            WorktreeGroup::new("app/feature", GroupKind::Branch, path.clone()),
+        ]);
+        (path, session)
+    }
+
+    #[cfg(unix)]
+    fn assert_local_worktree_untouched(path: &str) {
+        use thegn_core::store::WorkspaceStore;
+
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(path).join("keep.txt")).unwrap(),
+            "local work"
+        );
+        let db = thegn_core::db::Db::open_at(&thegn_core::db::state_db_path()).unwrap();
+        assert!(db.worktree_record(path).unwrap().is_some());
+    }
+
+    /// The (success, message) the destroy worker reports for `path`.
+    #[cfg(unix)]
+    fn wait_for_delete(path: &str) -> (bool, String) {
+        use crate::worktree_lifecycle::LifecycleCompletion;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            for completion in crate::worktree_lifecycle::take_completions() {
+                if let LifecycleCompletion::WorktreeDelete {
+                    path: done,
+                    success,
+                    message,
+                    ..
+                } = completion
+                    && done == path
+                {
+                    return (success, message);
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "delete worker timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Answer one control request with `status` and `body`; joins to the raw
+    /// request.
+    #[cfg(unix)]
+    fn answer_one_request(
+        listener: std::net::TcpListener,
+        status: &'static str,
+        body: String,
+    ) -> std::thread::JoinHandle<String> {
+        use std::io::{Read, Write};
+
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            // The body is one flat JSON object, so its brace ends the request.
+            while !request.ends_with(b"}") {
+                let mut chunk = [0u8; 1024];
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "client closed before sending its request");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_delete_goes_to_the_server_and_leaves_the_same_local_path_alone() {
+        for (status, accepted) in [("200 OK", true), ("412 Precondition Failed", false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let _state = crate::testenv::IsolatedState::with_env(&[
+                ("THEGN_CONTROL_ADDR", addr.as_str()),
+                ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+            ]);
+            let temp = tempfile::tempdir().unwrap();
+            let (path, mut session) = registered_local_dir(temp.path());
+            let reply = if accepted {
+                serde_json::json!({ "worktree": path, "deleted_files": true })
+            } else {
+                serde_json::json!({ "error": "uncommitted changes", "code": "failed_precondition" })
+            };
+            let server = answer_one_request(listener, status, reply.to_string());
+
+            let (shown, deleting) = with_delete_ctx(&mut session, |cx| {
+                confirm_delete_worktrees(cx, vec![1], false, false);
+            });
+            let (success, message) = wait_for_delete(&path);
+
+            assert_eq!(shown, "Deleting 1 worktree(s) on the remote server…");
+            assert_eq!(deleting, HashSet::from([path.clone()]));
+            assert_eq!(success, accepted, "{message}");
+            if !accepted {
+                assert!(message.contains("uncommitted changes"), "{message}");
+            }
+            let request = server.join().unwrap();
+            assert!(
+                request.starts_with("POST /v1/worktrees/remove "),
+                "{request}"
+            );
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({ "worktree": path, "delete_files": true, "force": false })
+            );
+            assert_local_worktree_untouched(&path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_close_is_refused_and_keeps_the_local_row() {
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:4242"),
+            ("THEGN_CONTROL_TOKEN", "fixture-scoped-token"),
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let (path, mut session) = registered_local_dir(temp.path());
+        let refusal = "Closing a worktree is not available on a remote connection";
+
+        let (shown, _) = with_delete_ctx(&mut session, |cx| perform_close(cx, vec![1]));
+        assert_eq!(shown, refusal);
+        let (shown, deleting) = with_delete_ctx(&mut session, |cx| {
+            confirm_delete_worktrees(cx, vec![1], true, false);
+        });
+        assert_eq!(shown, refusal);
+        assert!(deleting.is_empty());
+        assert_eq!(session.worktrees.len(), 2);
+        assert_local_worktree_untouched(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_delete_still_runs_the_local_destroy_worker() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &["THEGN_CONTROL_ADDR", "THEGN_CONTROL_TOKEN"],
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let (path, mut session) = registered_local_dir(temp.path());
+
+        let (shown, _) = with_delete_ctx(&mut session, |cx| {
+            confirm_delete_worktrees(cx, vec![1], false, false);
+        });
+
+        assert_eq!(shown, "Deleting 1 worktree(s) from disk…");
+        // The directory is no git checkout, so only the local worker can
+        // answer with this refusal.
+        let (success, message) = wait_for_delete(&path);
+        assert!(!success);
+        assert!(
+            message.contains("could not resolve repository"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_group_delete_refuses_lead_without_opening_confirmation_menu() {
+        use termwiz::terminal::Terminal;
+
+        let (_master, terminal) = pty_terminal();
         let waker = terminal.waker();
 
         let mut session = session_with(vec![WorktreeGroup::terminal(

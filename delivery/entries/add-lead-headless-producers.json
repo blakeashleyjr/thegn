@@ -1,0 +1,16 @@
+{
+  "change": "add-lead-headless-producers",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2208",
+      "project": "Agent & Workflow Platform"
+    },
+    {
+      "issue": "THE-2367",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Daemon-hosted tracker, PR, mention and PR-queue producers under leases so rules fire with no window; live verification open."
+}

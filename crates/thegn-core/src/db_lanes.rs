@@ -1088,9 +1088,18 @@ mod tests {
         );
         let diagnostic = super::filter_verification_diagnostic(&output, 60).unwrap();
         assert!(diagnostic.contains("assertion failed"), "{diagnostic}");
-        assert!(diagnostic.contains(crate::ci_log::REDACTION_MARKER), "{diagnostic}");
-        assert!(!diagnostic.contains(&token), "token stored verbatim: {diagnostic}");
-        assert!(!diagnostic.contains("ghp_"), "token prefix survived: {diagnostic}");
+        assert!(
+            diagnostic.contains(crate::ci_log::REDACTION_MARKER),
+            "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains(&token),
+            "token stored verbatim: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("ghp_"),
+            "token prefix survived: {diagnostic}"
+        );
         assert!(
             !diagnostic.contains("b3BlbnNzaC1rZXktdjEAAAAA"),
             "PEM body survived: {diagnostic}"

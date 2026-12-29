@@ -19,6 +19,8 @@ pub const FEATURE_CALENDAR_V1: &str = "calendar.v1";
 pub const FEATURE_PIPELINE_V1: &str = "pipeline.v1";
 /// `Hello.features` entry advertising the open share/forward view.
 pub const FEATURE_SHARES_V1: &str = "shares.v1";
+/// `Hello.features` entry advertising the containers view.
+pub const FEATURE_CONTAINERS_V1: &str = "containers.v1";
 /// `Hello.features` entry advertising the plugin counters and status-bar
 /// segments view.
 pub const FEATURE_PLUGINS_V1: &str = "plugins.v1";
@@ -63,6 +65,7 @@ pub const ALL: &[&str] = &[
     FEATURE_CALENDAR_V1,
     FEATURE_PIPELINE_V1,
     FEATURE_SHARES_V1,
+    FEATURE_CONTAINERS_V1,
     FEATURE_PLUGINS_V1,
     FEATURE_INPUT_ACK_V1,
     FEATURE_OBSERVER_READONLY,
@@ -120,17 +123,13 @@ mod tests {
             let open = (at + 1..lines.len())
                 .find(|&line| lines[line].trim().starts_with("mod ") && lines[line].contains('{'))
                 .unwrap_or(at);
-            let mut depth = 0i32;
-            let mut end = open;
-            for (line, text) in lines.iter().enumerate().skip(open) {
-                depth += text.chars().filter(|ch| *ch == '{').count() as i32;
-                depth -= text.chars().filter(|ch| *ch == '}').count() as i32;
-                if depth == 0 {
-                    end = line + 1;
-                    break;
-                }
-            }
-            at = end.max(at + 1);
+            // The module ends at the brace on its own indent (rustfmt), not
+            // by brace depth: a brace inside a fixture string would skew that.
+            let indent = lines[open].len() - lines[open].trim_start().len();
+            let close = format!("{}}}", &lines[open][..indent]);
+            at = (open + 1..lines.len())
+                .find(|&line| lines[line].trim_end() == close)
+                .map_or(lines.len(), |line| line + 1);
         }
         production
             .iter()
@@ -146,6 +145,9 @@ mod tests {
     fn the_literal_scan_keeps_production_after_test_modules() {
         let source = "#[cfg(test)]\nmod tests {\nlet a = \"views.v1\";\n}\nlet b = \"search.v1\";";
         assert_eq!(literals(source), [(5, "search.v1")]);
+        // A lone brace in a fixture string does not end the module early.
+        let source = "#[cfg(test)]\nmod tests {\n    let a = \"}\";\n    let b = \"views.v1\";\n}\nlet c = \"search.v1\";";
+        assert_eq!(literals(source), [(6, "search.v1")]);
     }
 
     #[test]

@@ -56,6 +56,13 @@ impl InputState {
     }
 }
 
+/// The character `text` consists of, when it is exactly one printable one.
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let c = chars.next().filter(|c| !c.is_control())?;
+    chars.next().is_none().then_some(c)
+}
+
 impl App {
     /// The current keyboard layer.
     pub fn input_mode(&self) -> InputMode {
@@ -96,7 +103,7 @@ impl App {
         self.input.key_lock
     }
 
-    /// The keymap as help groups (the palette and F1 render this).
+    /// The keymap as help groups (the palette and help overlay render this).
     pub fn help(&self) -> Vec<HelpGroup> {
         help(&self.input.keymap)
     }
@@ -198,7 +205,37 @@ impl App {
 
     // ---- keys -------------------------------------------------------------
 
-    pub(super) fn on_key(&mut self, mut k: KeyInput, fx: &mut Vec<Effect>) {
+    /// Whether an autorepeat of `k` would answer a question a single press is
+    /// for: the pairing question, a dialog's activating key or Escape, the
+    /// Connections picker's Enter (its first Enter asks, its second applies)
+    /// and its Escape while it is asking, a pull request link's Enter (one
+    /// whose text is not its address asks first), the replacement
+    /// confirmation's Enter, Space and Escape. Checked in the order `on_key`
+    /// routes keys.
+    fn repeat_answers_a_question(&self, k: &KeyInput) -> bool {
+        if self.pair.is_some() {
+            return true;
+        }
+        if let Some(d) = &self.dialog {
+            return k.key == Some(Key::Escape) || d.activated_by(k);
+        }
+        match &self.surfaces.overlay {
+            // Escape also goes back and closes there; only a pending
+            // confirmation makes it an answer.
+            Some(crate::surfaces::Overlay::Bindings(s)) => {
+                k.key == Some(Key::Enter) || (k.key == Some(Key::Escape) && s.confirm.is_some())
+            }
+            Some(crate::surfaces::Overlay::PullRequest(_)) => k.key == Some(Key::Enter),
+            Some(crate::surfaces::Overlay::Search(s))
+                if s.mode == crate::surfaces::search::Mode::Confirm =>
+            {
+                matches!(k.key, Some(Key::Enter | Key::Char(' ') | Key::Escape))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn on_key(&mut self, mut k: KeyInput, repeat: bool, fx: &mut Vec<Effect>) {
         self.mods = k.mods;
         #[cfg(target_os = "macos")]
         let option_text = !self.prefs().option_as_meta
@@ -237,6 +274,11 @@ impl App {
         // deadline but before that timer event, so expire synchronously before
         // trying either matcher.
         self.expire_input(self.now);
+        // A held key repeats: text and terminal input want that, but a question
+        // answered by one press must not be answered again by the repeat.
+        if repeat && self.repeat_answers_a_question(&k) {
+            return;
+        }
         // A pending pairing question takes every key.
         if self.pair.is_some() {
             self.pair_key(&k, fx);
@@ -264,6 +306,7 @@ impl App {
         }
         // TUI mode: the keymap is bypassed; the leader leaves, the rest is the TUI's.
         if self.tui_active() {
+            self.apply_touch_control(&mut k);
             self.tui_key(&k, fx);
             return;
         }
@@ -306,7 +349,10 @@ impl App {
         }
         match ctx {
             Ctx::Palette => self.palette_type(&k, fx),
-            Ctx::PaneInteractive => self.type_into_focused(&k, fx),
+            Ctx::PaneInteractive => {
+                self.apply_touch_control(&mut k);
+                self.type_into_focused(&k, fx);
+            }
             Ctx::TextInput => self.search_type(&k, fx),
             Ctx::Chrome | Ctx::Panel | Ctx::PaneObserver => {}
         }
@@ -363,6 +409,36 @@ impl App {
         let Some(p) = self.focused() else { return };
         if let Some(b) = pty_bytes(k, &Self::modes(p)) {
             self.send_to_focused(b, fx);
+        }
+    }
+
+    /// Use up the accessory row's Ctrl latch; `true` when it was set. A latch
+    /// the row is not showing is left alone: it must not alter a key unseen.
+    fn take_touch_control(&mut self) -> bool {
+        if !self.touch_control || !self.touch_accessory_visible() {
+            return false;
+        }
+        self.touch_control = false;
+        self.input_chrome();
+        true
+    }
+
+    /// Fold the accessory row's Ctrl latch into a key bound for the program.
+    /// In a native pane this runs after the keymap, like the row's own keys: a
+    /// latched letter is the program's, never a client shortcut.
+    fn apply_touch_control(&mut self, k: &mut KeyInput) {
+        // A dead key's own press types nothing: the latch waits for the letter.
+        if k.key.is_none() && k.text.as_deref().is_none_or(str::is_empty) {
+            return;
+        }
+        if !self.take_touch_control() {
+            return;
+        }
+        if k.key.is_none() {
+            k.key = k.text.as_deref().and_then(single_char).map(Key::Char);
+        }
+        if k.key.is_some() {
+            k.mods |= Mods::CTRL;
         }
     }
 
@@ -428,6 +504,25 @@ impl App {
             let t: String = text.chars().filter(|c| !c.is_control()).collect();
             self.palette_edit(Edit::Insert(t), fx);
         } else if self.typing() {
+            // Any commit uses up the accessory row's Ctrl; only a single
+            // character has a Ctrl form, longer text is typed as it is.
+            if self.take_touch_control()
+                && let Some(c) = single_char(&text)
+            {
+                let k = KeyInput {
+                    // A soft keyboard capitalises by itself: this is Ctrl+C,
+                    // not Ctrl+Shift+C.
+                    key: Some(Key::Char(c.to_ascii_lowercase())),
+                    text: None,
+                    mods: Mods::CTRL,
+                };
+                if self.tui_active() {
+                    self.tui_key(&k, fx);
+                } else {
+                    self.type_into_focused(&k, fx);
+                }
+                return;
+            }
             self.send_to_focused(text.into_bytes(), fx);
         }
     }

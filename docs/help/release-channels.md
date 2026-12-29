@@ -14,8 +14,33 @@ so nothing is missing, it is simply inert and hidden.
 - **dev** — everything, including the experimental subsystems below.
 
 `thegn doctor` prints the channel you are running in and the state of
-every gated feature. Set `THEGN_CHANNEL=dev` to switch for one run.
-To keep a dev instance beside your stable one, see [[two-instances]].
+every gated feature.
+
+## Which channel an instance runs in
+
+The channel follows the installed instance: the stable instance runs stable
+and the dev instance runs dev. To keep a dev instance beside your stable one,
+see [[two-instances]]. To opt one instance into the other channel, set the
+root key in that instance's own `config.toml` and restart it:
+
+```toml
+channel = "dev"
+```
+
+The key is read only from that file. Profile overlays, `--config`, `--set` and
+a repo's `.thegn.toml` do not change the channel.
+
+An installed instance ignores a `THEGN_CHANNEL` that disagrees with it, logs a
+warning and shows a note in `thegn doctor`. A variable inherited from a dev
+pane therefore never turns on experimental features over your stable data.
+The warning also appears when the variable matches the instance's default but
+its `config.toml` selects the other channel. Each instance reads only its own
+`config.toml`, so another instance's config directory never changes it, and a
+dev build on your stable data still runs stable unless that file opts in.
+`THEGN_CHANNEL` still picks the channel for a throwaway instance (an
+`XDG_STATE_HOME` that is neither the stable nor the dev state directory). On
+Windows installed instances are not recognised, so `THEGN_CHANNEL` always
+applies.
 
 ## What is dev-only
 
@@ -25,6 +50,9 @@ this is why:
 | Feature | Covers                                                  | Config   |
 | ------- | ------------------------------------------------------- | -------- |
 | `lead`  | the Lead meta agent: a hosted agent CLI in a global tab | `[lead]` |
+
+On stable the Lead runs as a preview once the in-app setup (`Alt i`) writes
+`[lead] preview = true`; `thegn lead pause|resume|status` are never refused.
 
 Voice dictation (`[voice]`, [[voice]]) graduated and is **stable**: it is
 never clamped, and stays off until you set `[voice] enabled = true` (or run
@@ -61,7 +89,7 @@ worktree's `[sandbox] default_env` names an env that is missing, its pane halts
 by default with a hint; `failover = "ask"` prompts instead.
 `failover = "auto"` halts too: it never falls back to the host.
 
-Cloud workers remain experimental and require `THEGN_CHANNEL=dev`; stable
+Cloud workers remain experimental and require the dev channel; stable
 clamps agent-only environments until the Claude Cloud worker adapter and two
 green live release proofs on different days are recorded. These environments
 have no shell transport and are not listed by `thegn fleet`; see

@@ -1,0 +1,13 @@
+{
+  "change": "centralize-tracker-http-policy",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-321",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "Centralize authenticated Linear, Jira, and Kaneo HTTP policy with shared operation budgets, origin pinning, bounded bodies, and redirect/encoding refusal. Reviewed and verified with 107 distinct native tests and a 24-case redirect supplement; source/artifact mapping and limitations are in the maintenance08 audit.",
+  "archive_path": "openspec/changes/archive/2026-09-30-centralize-tracker-http-policy/"
+}

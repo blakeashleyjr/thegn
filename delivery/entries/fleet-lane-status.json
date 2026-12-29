@@ -1,0 +1,12 @@
+{
+  "change": "fleet-lane-status",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2973",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Aggregate durable lane state into a versioned status report; runner, job, verification and gate projections remain staged."
+}
