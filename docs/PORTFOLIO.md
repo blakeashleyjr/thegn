@@ -132,12 +132,12 @@ published promises to what current surfaces can actually do.
 
 ### Plugin UI Platform
 
-| Milestone               | Issue                                               | State / priority | Remaining outcome                                                                                                               | Spec/change                                                                                       |
-| ----------------------- | --------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| P1: Contract baseline   | [THE-51](https://linear.app/example/issue/THE-51)   | Todo / Medium    | Complete runtime TUI localization and define how plugin-provided user-visible strings participate.                              | [`extend-localization-surfaces`](../openspec/changes/extend-localization-surfaces/)               |
-| P2: Runtime UI surfaces | [THE-108](https://linear.app/example/issue/THE-108) | Backlog / Medium | Wire the already-declared `PanelSection` contribution end to end with lifecycle, safety, and tests.                             | [`add-ui-component-contract`](../openspec/changes/add-ui-component-contract/)                     |
-| P2: Runtime UI surfaces | [THE-107](https://linear.app/example/issue/THE-107) | Active / Medium | Adopt bounded sidebar rows, complete data-only theme palettes, and focused-surface key actions; keep all three unsupported until separately implemented. | [`decide-plugin-ui-extension-surfaces`](../openspec/changes/decide-plugin-ui-extension-surfaces/) |
-| P2: Runtime UI surfaces | [THE-102](https://linear.app/example/issue/THE-102) | Backlog / Medium | Decide and expose a provider-neutral debugger adapter/DAP surface; do not treat the BugStalker audit as broad debugger support. | [`define-debugger-adapter-surface`](../openspec/changes/define-debugger-adapter-surface/)         |
+| Milestone               | Issue                                               | State / priority | Remaining outcome                                                                                                                                        | Spec/change                                                                                       |
+| ----------------------- | --------------------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| P1: Contract baseline   | [THE-51](https://linear.app/example/issue/THE-51)   | Todo / Medium    | Complete runtime TUI localization and define how plugin-provided user-visible strings participate.                                                       | [`extend-localization-surfaces`](../openspec/changes/extend-localization-surfaces/)               |
+| P2: Runtime UI surfaces | [THE-108](https://linear.app/example/issue/THE-108) | Backlog / Medium | Wire the already-declared `PanelSection` contribution end to end with lifecycle, safety, and tests.                                                      | [`add-ui-component-contract`](../openspec/changes/add-ui-component-contract/)                     |
+| P2: Runtime UI surfaces | [THE-107](https://linear.app/example/issue/THE-107) | Active / Medium  | Adopt bounded sidebar rows, complete data-only theme palettes, and focused-surface key actions; keep all three unsupported until separately implemented. | [`decide-plugin-ui-extension-surfaces`](../openspec/changes/decide-plugin-ui-extension-surfaces/) |
+| P2: Runtime UI surfaces | [THE-102](https://linear.app/example/issue/THE-102) | Backlog / Medium | Decide and expose a provider-neutral debugger adapter/DAP surface; do not treat the BugStalker audit as broad debugger support.                          | [`define-debugger-adapter-surface`](../openspec/changes/define-debugger-adapter-surface/)         |
 
 The v0.3 baseline is truthful before P2 grows it. Runtime extension points must
 remain bounded typed contributions; this project is not a promise of an
@@ -164,7 +164,7 @@ possible operating system or package manager is supportable.
 
 The alpha initiative does not silently absorb the entire product idea backlog.
 Every directory currently under `openspec/changes/` is intentionally classified
-in [`delivery/index.json`](../delivery/index.json). The index distinguishes
+in [`delivery/entries/`](../delivery/entries/). The entries distinguish
 proposed, active, delivered-awaiting-archive, superseded, and
 verification-gated work. Live totals are derived with
 `python3 scripts/delivery_state.py report`; this document does not copy them.

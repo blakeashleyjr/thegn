@@ -72,11 +72,7 @@ fn table_cells(line: &str) -> Vec<String> {
     let t = t.strip_prefix('|').unwrap_or(t);
     let t = match t.strip_suffix('|') {
         Some(without) => {
-            let backslashes = without
-                .bytes()
-                .rev()
-                .take_while(|&b| b == b'\\')
-                .count();
+            let backslashes = without.bytes().rev().take_while(|&b| b == b'\\').count();
             if backslashes.is_multiple_of(2) {
                 without
             } else {

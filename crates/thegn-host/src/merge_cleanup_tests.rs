@@ -404,6 +404,25 @@ impl Fixture {
 }
 
 #[test]
+fn landed_cleanup_keeps_another_instances_worktree() {
+    use thegn_core::worktree_owner::{InstanceOwner, claim};
+    let _isolation = TestIsolation::new();
+    let fixture = Fixture::new();
+    let verified = fixture.probe().unwrap();
+    let other = InstanceOwner {
+        label: "dev".into(),
+        state_dir: "/elsewhere".into(),
+    };
+    claim(&fixture.root, &fixture.wt, &other, false).unwrap();
+    // Refused both up front and when ownership changed after the probe.
+    for refusal in [fixture.probe().err(), verified.remove().err()] {
+        let refusal = format!("{:?}", refusal.expect("must be refused"));
+        assert!(refusal.contains("owned by dev"), "{refusal}");
+    }
+    assert!(fixture.wt.exists());
+}
+
+#[test]
 fn rejects_foreign_main_target_mismatched_and_unregistered_paths() {
     let _isolation = TestIsolation::new();
     let fixture = Fixture::new();
@@ -755,11 +774,7 @@ fn clean_index_between_the_stage_and_tagged_output_limits_stays_admissible() {
     let fixture = Fixture::new();
     let empty = fixture._dir.path().join("empty-blob-source");
     std::fs::write(&empty, b"").unwrap();
-    let blob = text(
-        &fixture.wt,
-        &["hash-object", "-w", empty.to_str().unwrap()],
-    )
-    .unwrap();
+    let blob = text(&fixture.wt, &["hash-object", "-w", empty.to_str().unwrap()]).unwrap();
     let mut index_info = String::new();
     for n in 0..33_000 {
         let name = format!("f{n:08}.rs");
@@ -772,6 +787,8 @@ fn clean_index_between_the_stage_and_tagged_output_limits_stays_admissible() {
         Some(index_info),
     )
     .unwrap();
+    // Staged but uncommitted files are not clean.
+    setup_git(&fixture.wt, &["commit", "-q", "-m", "many files"]);
     TEST_GIT_CALLS.with(|calls| calls.borrow_mut().clear());
     clean(&fixture.wt).unwrap();
     let index_reads = TEST_GIT_CALLS.with(|calls| {

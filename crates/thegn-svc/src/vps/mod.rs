@@ -765,7 +765,15 @@ pub struct VpsProvider {
     /// epoch fence from the blocking pool.
     ips: Arc<Mutex<HashMap<String, String>>>,
     resolve_epochs: Arc<Mutex<HashMap<String, u64>>>,
+    /// Budget for the create-time wait for `running` + an address.
+    ready_budget: Duration,
+    /// Pause between create-time readiness polls.
+    ready_poll: Duration,
+    /// Replaces the sshd/cloud-init wait (name, ip); tests only.
+    readiness_check: Option<ReadinessCheck>,
 }
+
+type ReadinessCheck = Arc<dyn Fn(String, String) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 impl VpsProvider {
     pub fn new(spec: VpsSpec) -> Self {
@@ -776,6 +784,36 @@ impl VpsProvider {
             credential_ref: None,
             ips: Arc::new(Mutex::new(HashMap::new())),
             resolve_epochs: Arc::new(Mutex::new(HashMap::new())),
+            ready_budget: Duration::from_secs(180),
+            ready_poll: Duration::from_secs(2),
+            readiness_check: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_ready_wait(mut self, budget: Duration, poll: Duration) -> Self {
+        self.ready_budget = budget;
+        self.ready_poll = poll;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_readiness_check(mut self, check: ReadinessCheck) -> Self {
+        self.readiness_check = Some(check);
+        self
+    }
+
+    /// Destroy a server whose create POST succeeded but never became usable,
+    /// so it stops billing now instead of waiting for the reaper. The ledger
+    /// row survives only if the destroy itself fails.
+    async fn roll_back_create(&self, name: &str, error: anyhow::Error) -> anyhow::Error {
+        match RemoteProvider::destroy(self, name).await {
+            Ok(()) => error.context(format!(
+                "vps: create of {name} failed readiness; the instance was destroyed"
+            )),
+            Err(cleanup) => error.context(format!(
+                "vps: create of {name} failed readiness and the rollback destroy also failed ({cleanup:#}); the ledger record is kept for the reaper"
+            )),
         }
     }
 
@@ -895,13 +933,26 @@ impl VpsProvider {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|error| crate::provider::redacted_transport_error("vps", "GET", &error))?;
+            .map_err(|error| {
+                anyhow::Error::new(VpsTransportError(
+                    crate::provider::redacted_transport_error("vps", "GET", &error).to_string(),
+                ))
+            })?;
         let status = resp.status();
         if !status.is_success() {
             // The remote error body is neither read nor echoed.
-            return Err(crate::provider::lifecycle_status_error(
-                "vps", "GET", status,
-            ));
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(crate::provider::lifecycle_status_error(
+                    "vps", "GET", status,
+                ));
+            }
+            // Keep the status as data so readiness polling can retry a
+            // transient one without parsing the rendered message.
+            return Err(crate::provider::ProviderHttpStatusError::new(
+                "vps: GET failed".to_owned(),
+                status,
+            )
+            .into());
         }
         crate::provider::response_json(resp, "vps", "GET").await
     }
@@ -1259,41 +1310,68 @@ impl VpsProvider {
     /// Wait until the instance reports running + has an IP. Returns the
     /// instance. 2s poll, bounded.
     async fn wait_running(&self, id: &str) -> Result<VpsInstance> {
-        const BUDGET: std::time::Duration = std::time::Duration::from_secs(180);
+        self.wait_running_within(id, self.ready_budget, self.ready_poll)
+            .await
+    }
+
+    /// [`Self::wait_running`] with an explicit budget and poll interval.
+    /// Transient status reads (5xx, 408, 429, transport errors) are retried
+    /// until the budget runs out; any other failure ends the wait at once.
+    async fn wait_running_within(
+        &self,
+        id: &str,
+        budget: Duration,
+        poll: Duration,
+    ) -> Result<VpsInstance> {
         let base = self.spec.validated_api_base()?;
         let start = std::time::Instant::now();
+        let mut last_error: Option<anyhow::Error> = None;
         loop {
-            let remaining = BUDGET.saturating_sub(start.elapsed());
-            anyhow::ensure!(
-                !remaining.is_zero(),
-                "vps: instance {id} not running after {}s",
-                BUDGET.as_secs()
-            );
-            let body = self
+            let remaining = budget.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            match self
                 .get_json_timeout(
                     &self.shaper().server_url(&base, id),
                     remaining.min(crate::provider::CONTROL_TIMEOUT),
                 )
-                .await?;
-            if let Some(s) = self.shaper().parse_get(&body)
-                && s.running
-                && s.ip.is_some()
+                .await
             {
-                return Ok(s);
+                Ok(body) => {
+                    if let Some(s) = self.shaper().parse_get(&body)
+                        && s.running
+                        && s.ip.is_some()
+                    {
+                        return Ok(s);
+                    }
+                    last_error = None;
+                }
+                Err(error) if poll_error_is_transient(&error) => last_error = Some(error),
+                Err(error) => return Err(error),
             }
-            if start.elapsed() >= BUDGET {
-                return Err(anyhow!(
-                    "vps: instance {id} not running after {}s",
-                    BUDGET.as_secs()
-                ));
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let remaining = budget.saturating_sub(start.elapsed());
+            tokio::time::sleep(poll.min(remaining)).await;
         }
+        let last = last_error
+            .map(|error| format!(" (last status read failed: {error:#})"))
+            .unwrap_or_default();
+        Err(anyhow!(
+            "vps: instance {id} not running after {}s{last}",
+            budget.as_secs()
+        ))
     }
 
     /// Wait for sshd (TCP :22) then for cloud-init to settle, so `create()`
     /// only returns an instance the pipeline can actually exec into.
     async fn wait_reachable(&self, name: &str, ip: &str) -> Result<()> {
+        if let Some(check) = &self.readiness_check {
+            return check(name.to_owned(), ip.to_owned()).await;
+        }
+        self.wait_ssh_ready(name, ip).await
+    }
+
+    async fn wait_ssh_ready(&self, name: &str, ip: &str) -> Result<()> {
         const TCP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
         let start = std::time::Instant::now();
         loop {
@@ -1701,6 +1779,28 @@ fn create_definitely_refused(error: &anyhow::Error) -> bool {
             })
 }
 
+/// A redacted VPS transport failure (no HTTP status), kept typed so readiness
+/// polling can retry it without parsing the rendered message.
+#[derive(Debug)]
+struct VpsTransportError(String);
+
+impl fmt::Display for VpsTransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for VpsTransportError {}
+
+/// Whether a failed status read is worth retrying: a transport failure, or a
+/// 5xx / 408 / 429 response. Auth and other 4xx answers are terminal.
+fn poll_error_is_transient(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<VpsTransportError>().is_some()
+        || error
+            .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+            .is_some_and(|error| crate::provider::transient_status(error.status))
+}
+
 fn poll_stopped(parsed_running: Option<bool>) -> bool {
     matches!(parsed_running, Some(false))
 }
@@ -1817,14 +1917,40 @@ impl RemoteProvider for VpsProvider {
                     inst.created.unwrap_or_else(thegn_core::util::now),
                 )
             } else {
-                let ready = self.wait_running(&inst.id).await?;
-                let ip = ready.ip.clone().unwrap_or_default();
-                self.wait_reachable(&name, &ip).await?;
-                (
-                    ip,
-                    ready.id,
-                    ready.created.unwrap_or_else(thegn_core::util::now),
-                )
+                // Record the vendor id on the intent now, so the reaper (and
+                // `destroy`) can match the server if this create is cut short.
+                // Best-effort: `destroy` falls back to a lookup by name.
+                let expected = intent_guard.record().cloned();
+                let iid = inst.id.clone();
+                if let Err(error) = off_runtime("intent id write", move || {
+                    let Some(expected) = expected else {
+                        return Ok(());
+                    };
+                    let mut updated = expected.clone();
+                    updated.instance_id = iid;
+                    registry::update_locked_at(&registry::dir(), &expected.name, |current| {
+                        Ok((current.as_ref() == Some(&expected)).then_some(updated))
+                    })
+                })
+                .await
+                {
+                    tracing::debug!(target: "thegn::vps", error = %error, "intent id write failed");
+                }
+                let readiness = async {
+                    let ready = self.wait_running(&inst.id).await?;
+                    let ip = ready.ip.clone().unwrap_or_default();
+                    self.wait_reachable(&name, &ip).await?;
+                    Ok::<_, anyhow::Error>((
+                        ip,
+                        ready.id,
+                        ready.created.unwrap_or_else(thegn_core::util::now),
+                    ))
+                }
+                .await;
+                match readiness {
+                    Ok(values) => values,
+                    Err(error) => return Err(self.roll_back_create(&name, error).await),
+                }
             };
             let ready = registry::VpsRecord {
                 name: name.clone(),
@@ -4054,6 +4180,145 @@ mod tests {
         assert!(error.to_string().contains("429"), "{error:#}");
         let row = registry::read(name).expect("an ambiguous create keeps its intent row");
         assert_eq!(row.state, "creating");
+    }
+
+    const READY_CREATE_BODY: &str = r#"{"server":{"id":42,"name":"x","status":"initializing","public_net":{"ipv4":{"ip":"192.0.2.42"}},"labels":{}}}"#;
+    const EMPTY_SERVER_PAGE: &str =
+        r#"{"servers":[],"meta":{"pagination":{"page":1,"next_page":null,"total_entries":0}}}"#;
+
+    /// Fixture for the post-POST readiness tests: `GET /servers/42` is answered
+    /// by `poll`, DELETE by `delete_status`; the list is empty.
+    fn readiness_route(
+        method: &str,
+        path: &str,
+        poll: (u16, &str),
+        delete_status: u16,
+    ) -> (u16, String) {
+        match (method, path) {
+            ("POST", "/servers") => (201, READY_CREATE_BODY.to_owned()),
+            ("GET", "/servers/42") => (poll.0, poll.1.to_owned()),
+            ("DELETE", "/servers/42") => (delete_status, "{}".to_owned()),
+            ("GET", p) if p.starts_with("/servers?") => (200, EMPTY_SERVER_PAGE.to_owned()),
+            _ => create_route(method, path, 201),
+        }
+    }
+
+    fn readiness_test_provider(name: &str, base: String) -> VpsProvider {
+        let mut provider = destroy_test_provider(name, base);
+        provider.spec.skip_ready_wait = false;
+        provider
+            .with_ready_wait(
+                std::time::Duration::from_millis(300),
+                std::time::Duration::from_millis(10),
+            )
+            .with_readiness_check(std::sync::Arc::new(|_, _| Box::pin(async { Ok(()) })))
+    }
+
+    const RUNNING_BODY: &str = r#"{"server":{"id":42,"name":"x","status":"running","public_net":{"ipv4":{"ip":"192.0.2.42"}},"labels":{}}}"#;
+    const INITIALIZING_BODY: &str = READY_CREATE_BODY;
+
+    #[tokio::test]
+    async fn create_retries_a_transient_503_on_the_first_readiness_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static POLLS: AtomicUsize = AtomicUsize::new(0);
+        fn route(method: &str, path: &str) -> (u16, String) {
+            if method == "GET" && path == "/servers/42" {
+                if POLLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (503, "{}".to_owned());
+                }
+                return (200, RUNNING_BODY.to_owned());
+            }
+            readiness_route(method, path, (200, RUNNING_BODY), 204)
+        }
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-create-poll-503";
+        let (base, _server) = fake_json_server(route).await;
+        let provider = readiness_test_provider(name, base);
+
+        let handle = provider
+            .create()
+            .await
+            .expect("a transient 503 must not abort the create");
+        assert_eq!(handle.id, name);
+        let row = registry::read(name).expect("ready row");
+        assert_eq!(row.state, "ready");
+        assert_eq!(row.instance_id, "42");
+        assert!(POLLS.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn create_destroys_the_instance_when_it_never_becomes_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DELETES: AtomicUsize = AtomicUsize::new(0);
+        fn route(method: &str, path: &str) -> (u16, String) {
+            if method == "DELETE" {
+                DELETES.fetch_add(1, Ordering::SeqCst);
+            }
+            readiness_route(method, path, (200, INITIALIZING_BODY), 204)
+        }
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-create-never-running";
+        let (base, _server) = fake_json_server(route).await;
+        let provider = readiness_test_provider(name, base);
+
+        let error = match provider.create().await {
+            Ok(handle) => panic!("create must fail, got {}", handle.id),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("not running after"), "{text}");
+        assert!(text.contains("was destroyed"), "{text}");
+        assert_eq!(DELETES.load(Ordering::SeqCst), 1);
+        assert!(registry::read(name).is_none());
+    }
+
+    #[tokio::test]
+    async fn create_keeps_the_ledger_row_when_the_rollback_destroy_fails() {
+        fn route(method: &str, path: &str) -> (u16, String) {
+            readiness_route(method, path, (200, INITIALIZING_BODY), 403)
+        }
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-create-rollback-fails";
+        let (base, _server) = fake_json_server(route).await;
+        let provider = readiness_test_provider(name, base);
+
+        let error = match provider.create().await {
+            Ok(handle) => panic!("create must fail, got {}", handle.id),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("ledger record is kept"), "{text}");
+        let row = registry::read(name).expect("the row survives a failed rollback");
+        assert_eq!(row.state, "creating");
+        assert_eq!(row.instance_id, "42");
+    }
+
+    #[test]
+    fn poll_error_is_transient_classifies_by_type() {
+        let status = |code: u16| -> anyhow::Error {
+            crate::provider::ProviderHttpStatusError::new(
+                "vps: GET failed".to_owned(),
+                reqwest::StatusCode::from_u16(code).unwrap(),
+            )
+            .into()
+        };
+        assert!(poll_error_is_transient(&status(503)));
+        assert!(poll_error_is_transient(&status(429)));
+        assert!(poll_error_is_transient(&status(408)));
+        assert!(!poll_error_is_transient(&status(404)));
+        assert!(poll_error_is_transient(&anyhow::Error::new(
+            VpsTransportError("vps: GET provider endpoint timed out".to_owned())
+        )));
+        assert!(!poll_error_is_transient(&anyhow!(
+            "vps: GET provider endpoint timed out"
+        )));
+        assert!(!poll_error_is_transient(
+            &crate::provider::lifecycle_status_error(
+                "vps",
+                "GET",
+                reqwest::StatusCode::UNAUTHORIZED,
+            )
+        ));
     }
 
     #[tokio::test]

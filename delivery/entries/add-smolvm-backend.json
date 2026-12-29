@@ -1,0 +1,12 @@
+{
+  "change": "add-smolvm-backend",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2090",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "The worktree preflight is not evidence from the named Linux dev box; required live Linux results gate WS07-P2-03. Mac rows may be unavailable while the backend remains unverified and excluded from macOS support."
+}

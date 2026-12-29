@@ -1,0 +1,12 @@
+{
+  "change": "reject-worker-overlap-waivers",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-504",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Worker-authored overlap waivers remain non-authoritative; after references now resolve canonical paths or unique same-stage basename aliases, with newest-attempt and Done/Merged/Landed semantics. Added resolver regression is unrun; immutable run/DAG identity, pair-bound approvals, resume checks, and public provenance remain open."
+}

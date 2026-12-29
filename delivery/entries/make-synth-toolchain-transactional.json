@@ -1,0 +1,12 @@
+{
+  "change": "make-synth-toolchain-transactional",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-521",
+      "project": "Sandbox & Remote 01: Truth and fixes"
+    }
+  ],
+  "summary": "Specify bounded admission and native immutable Nix toolchain generations; implementation depends on THE-505 and THE-251 contracts."
+}

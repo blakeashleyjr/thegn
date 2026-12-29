@@ -1,0 +1,7 @@
+{
+  "issue": "THE-593",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "safe-merged-worktree-cleanup"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "change": "add-worktree-resource-reader",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2427",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Serve revision-consistent original bytes for one selected local resource; browser transport integration remains open."
+}

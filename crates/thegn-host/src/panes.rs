@@ -136,9 +136,9 @@ impl DaemonFallback {
 }
 
 /// At most one notice per fallback kind per process: a burst of N panes must not raise N notifications.
-const DAEMON_FALLBACK_KINDS: usize = 4;
+pub(crate) const DAEMON_FALLBACK_KINDS: usize = 4;
 
-static DAEMON_FALLBACK_NOTED: [std::sync::atomic::AtomicBool; DAEMON_FALLBACK_KINDS] = [
+pub(crate) static DAEMON_FALLBACK_NOTED: [std::sync::atomic::AtomicBool; DAEMON_FALLBACK_KINDS] = [
     std::sync::atomic::AtomicBool::new(false),
     std::sync::atomic::AtomicBool::new(false),
     std::sync::atomic::AtomicBool::new(false),
@@ -191,10 +191,17 @@ fn crash_report_hint(reports: &[std::path::PathBuf]) -> String {
 }
 
 /// Post the notice once per kind. A no-op without the compositor (CLI paths) and non-blocking (launch_notice::post hands the DB write to a Background thread).
-fn note_daemon_fallback(kind: DaemonFallback, worktree: &str, error: &anyhow::Error) {
-    if !thegn_core::msg::tui_active() || !claim_daemon_fallback_notice(&DAEMON_FALLBACK_NOTED, kind)
-    {
-        return;
+fn note_daemon_fallback(
+    flags: &[std::sync::atomic::AtomicBool; DAEMON_FALLBACK_KINDS],
+    kind: DaemonFallback,
+    worktree: &str,
+    error: &anyhow::Error,
+) -> bool {
+    if !claim_daemon_fallback_notice(flags, kind) {
+        return false;
+    }
+    if !thegn_core::msg::tui_active() {
+        return true;
     }
     let line = spawn_failure_line(error);
     let owned_worktree = worktree.to_owned();
@@ -212,6 +219,20 @@ fn note_daemon_fallback(kind: DaemonFallback, worktree: &str, error: &anyhow::Er
         // No thread: post the static text (no I/O) so the notice is never lost.
         crate::launch_notice::post(worktree, &daemon_fallback_notice(kind, &line, ""));
     }
+    true
+}
+
+pub(crate) fn note_daemon_spawn_fallback(
+    flags: &[std::sync::atomic::AtomicBool; DAEMON_FALLBACK_KINDS],
+    worktree: &str,
+    reason: &str,
+) -> bool {
+    note_daemon_fallback(
+        flags,
+        DaemonFallback::Spawn,
+        worktree,
+        &anyhow::anyhow!("{reason}"),
+    )
 }
 
 fn materialize_fallback_cwd(
@@ -1011,17 +1032,26 @@ fn sandbox_prepare_shell(
     let loc = thegn_core::remote::GitLoc::Local(std::path::PathBuf::from(&home));
     let name = thegn_core::sandbox::container_name(&home);
     let automatic = be == thegn_core::config::SandboxBackend::Auto;
+    // `on_missing = "fail"` refuses THIS tab with the resolver's message.
+    let mut missing: Option<thegn_core::sandbox_backend::SandboxMissing> = None;
     let selected = resolve_shell_with_retry(
         &mut sb,
         automatic,
         |sandbox| {
-            let mut spec = thegn_core::sandbox::resolve_placed(
+            let resolved = thegn_core::sandbox::resolve_placed(
                 sandbox,
                 &loc,
                 &name,
                 sandbox.profile,
                 thegn_core::placement::Placement::Local,
-            )?;
+            );
+            let mut spec = match resolved {
+                Ok(spec) => spec?,
+                Err(error) => {
+                    missing = Some(error);
+                    return None;
+                }
+            };
             if should_auto_enable_nix_daemon_for_local_terminal(
                 sandbox,
                 &spec,
@@ -1033,6 +1063,9 @@ fn sandbox_prepare_shell(
         },
         terminal_backend_preflight,
     )?;
+    if let Some(error) = missing {
+        return Err(error.into());
+    }
     let Some(spec) = selected else {
         return if sealed {
             refuse("no usable backend resolved")
@@ -1446,10 +1479,73 @@ impl Panes {
         cwd: Option<&std::path::Path>,
         center: Rect,
     ) -> Result<u32> {
+        if self.remote_server_selected() {
+            let worktree = cwd.ok_or_else(|| {
+                anyhow::anyhow!("a shell on the remote server needs a worktree to open in")
+            })?;
+            return self.spawn_server_launch("shell", worktree, center, None, None);
+        }
         let (cmd, args) = cached_pane_shell_argv_or_default(cfg);
         let mut argv = vec![cmd];
         argv.extend(args);
         self.spawn_argv(&argv, cwd, center)
+    }
+
+    /// Whether new panes open on a selected remote server rather than here.
+    pub(crate) fn remote_server_selected(&self) -> bool {
+        self.control_addr.is_some()
+    }
+
+    /// Open a resolved launch: `launch.open` for one the remote server
+    /// resolves (`LaunchSpec::for_server`), the local chokepoint otherwise.
+    pub(crate) fn spawn_spec(
+        &mut self,
+        spec: &crate::agent::LaunchSpec,
+        cwd: Option<&std::path::Path>,
+        root: Option<&std::path::Path>,
+        center: Rect,
+    ) -> Result<u32> {
+        if let Some(id) = spec.server_launch_id() {
+            let worktree = spec.cwd.as_deref().unwrap_or(std::path::Path::new(""));
+            return self.spawn_server_launch(id, worktree, center, None, None);
+        }
+        self.spawn_argv_env_in_with_secret(
+            &spec.argv,
+            cwd,
+            root,
+            &spec.env,
+            spec.secret_env_file.clone(),
+            center,
+        )
+    }
+
+    /// Open launch-catalog entry `id` in the server's `worktree`, or reattach
+    /// `attach` with that launch as its fallback. No argv, environment, secret
+    /// path or parent session of this machine is involved, and there is no
+    /// in-process fallback: a refusal is the pane's error.
+    fn spawn_server_launch(
+        &mut self,
+        id: &str,
+        worktree: &std::path::Path,
+        center: Rect,
+        attach: Option<String>,
+        label: Option<&str>,
+    ) -> Result<u32> {
+        anyhow::ensure!(
+            !worktree.as_os_str().is_empty(),
+            "a pane on the remote server needs a worktree"
+        );
+        self.spawn_daemon_backed_with_secret(
+            &[],
+            None,
+            Some(worktree),
+            &[],
+            center,
+            attach,
+            label,
+            None,
+            Some(id),
+        )
     }
 
     /// Spawn a specific argv in `cwd`, sized to `center`; returns its id.
@@ -1468,8 +1564,9 @@ impl Panes {
     ///
     /// The single spawn chokepoint for local panes: with `[daemon] enabled`
     /// the pane routes through the pane daemon (surviving UI exit); a daemon
-    /// route that can't even be *constructed* (no runtime handle) falls back
-    /// to the in-process PTY so the shell always works.
+    /// route that cannot be constructed or reached falls back to an
+    /// in-process PTY, synchronously or asynchronously via
+    /// `PaneEvent::DaemonOpenFailed`.
     pub(crate) fn spawn_argv_env(
         &mut self,
         argv: &[String],
@@ -1504,6 +1601,13 @@ impl Panes {
         secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
         center: Rect,
     ) -> Result<u32> {
+        // This argv was resolved with this machine's config and environment:
+        // it must neither reach the server nor open here as if it had.
+        anyhow::ensure!(
+            !self.remote_server_selected(),
+            "commands resolved on this machine cannot open on the remote server; \
+             open a shell or a configured agent instead"
+        );
         let _phase = self.active_request_id.map_or_else(
             || crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule"),
             |request_id| {
@@ -1534,6 +1638,7 @@ impl Panes {
                 None,
                 None,
                 secret_env_file.clone(),
+                None,
             ) {
                 Ok(id) => return Ok(id),
                 Err(e) => {
@@ -1543,10 +1648,10 @@ impl Panes {
                         "daemon-backed spawn unavailable; using in-process PTY: {line}"
                     );
                     let worktree = root.or(cwd).map(|path| path.to_string_lossy().into_owned());
-                    note_daemon_fallback(
-                        DaemonFallback::Spawn,
+                    note_daemon_spawn_fallback(
+                        &DAEMON_FALLBACK_NOTED,
                         worktree.as_deref().unwrap_or(""),
-                        &e,
+                        &format!("{e:#}"),
                     );
                 }
             }
@@ -1582,6 +1687,18 @@ impl Panes {
     ) -> Result<u32> {
         let id = self.next_id;
         self.next_id += 1;
+        self.spawn_in_process_as(id, argv, cwd, env, secret_env_file, center)
+    }
+
+    fn spawn_in_process_as(
+        &mut self,
+        id: u32,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+        center: Rect,
+    ) -> Result<u32> {
         let pane = PtyPane::spawn_with_env_and_secret(
             id,
             argv,
@@ -1598,6 +1715,55 @@ impl Panes {
         self.mark_launch_start(id);
         self.maybe_record(id, center.rows.max(1) as u16, center.cols.max(1) as u16);
         Ok(id)
+    }
+
+    /// Replace a fresh daemon pane whose daemon was unreachable with an
+    /// in-process PTY under the same id. On spawn failure, the old pane remains.
+    pub(crate) fn respawn_in_process_after_daemon_failure(&mut self, id: u32) -> Result<String> {
+        let (rows, cols, spec) = {
+            let pane = self
+                .table
+                .get_mut(&id)
+                .ok_or_else(|| anyhow::anyhow!("pane {id} is gone"))?;
+            let spec = pane
+                .take_in_process_fallback()
+                .ok_or_else(|| anyhow::anyhow!("pane {id} has no in-process fallback"))?;
+            let (rows, cols) = pane.size();
+            (rows, cols, spec)
+        };
+        let worktree = spec.worktree.clone();
+        let root = (!worktree.is_empty()).then(|| std::path::Path::new(&worktree));
+        let _admission = match crate::worktree_admission::admit_pane_open(root) {
+            Ok(admission) => admission,
+            Err(error) => {
+                if let Some(old) = self.table.get_mut(&id) {
+                    old.set_in_process_fallback(Some(spec));
+                }
+                return Err(anyhow::Error::msg(error));
+            }
+        };
+        let result = self.spawn_in_process_as(
+            id,
+            &spec.argv,
+            spec.cwd.as_deref(),
+            &spec.env,
+            spec.secret_env_file.clone(),
+            Rect {
+                x: 0,
+                y: 0,
+                cols: cols as usize,
+                rows: rows as usize,
+            },
+        );
+        match result {
+            Ok(_) => Ok(worktree),
+            Err(error) => {
+                if let Some(old) = self.table.get_mut(&id) {
+                    old.set_in_process_fallback(Some(spec));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Spawn a pane owned by the pane daemon: a `Stream` pane whose source
@@ -1628,9 +1794,13 @@ impl Panes {
             attach,
             label,
             None,
+            None,
         )
     }
 
+    /// `server_launch` names the catalog entry a selected remote server
+    /// resolves. With a server selected, an attach without one falls back to
+    /// the server's own shell and a fresh open without one is refused.
     #[allow(clippy::too_many_arguments)]
     fn spawn_daemon_backed_with_secret(
         &mut self,
@@ -1642,6 +1812,7 @@ impl Panes {
         attach: Option<String>,
         label: Option<&str>,
         secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+        server_launch: Option<&str>,
     ) -> Result<u32> {
         #[cfg(test)]
         if self.test_daemon_spawn.is_some() {
@@ -1655,6 +1826,25 @@ impl Panes {
             self.test_daemon_spawn = Some(effect);
             return result;
         }
+        let server_launch = match server_launch {
+            None if self.remote_server_selected() => {
+                anyhow::ensure!(
+                    attach.is_some(),
+                    "a remote server opens only its own configured launches"
+                );
+                Some("shell")
+            }
+            other => other,
+        };
+        // A server launch carries only the server's worktree path; whatever the
+        // caller resolved here is dropped, and local cleanup admission does not
+        // apply to a path on another machine.
+        let (argv, cwd, admission_root, env, secret_env_file) = if server_launch.is_some() {
+            let none: (&[String], &[(String, String)]) = (&[], &[]);
+            (none.0, admission_root.or(cwd), None, none.1, None)
+        } else {
+            (argv, cwd, admission_root, env, secret_env_file)
+        };
         let dcfg = self
             .daemon_cfg
             .clone()
@@ -1693,6 +1883,7 @@ impl Panes {
             env: env.to_vec(),
             cwd: cwd_s.clone(),
         };
+        let is_fresh = attach.is_none();
         let open = match attach {
             Some(session) => crate::pane::ExecOpen::Attach {
                 session,
@@ -1714,6 +1905,7 @@ impl Panes {
                 .as_ref()
                 .map(|owner| owner.path().to_string_lossy().into_owned()),
             secret_env_file: secret_env_file.clone(),
+            server_launch: server_launch.map(str::to_string),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
             // process already attached the same session.
@@ -1726,7 +1918,18 @@ impl Panes {
         });
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_stream_with_secret(
+        let local_fallback = is_fresh && server_launch.is_none();
+        let fallback_spec = local_fallback.then(|| crate::pane::InProcessSpawn {
+            argv: argv.to_vec(),
+            cwd: cwd.map(std::path::Path::to_path_buf),
+            env: env.to_vec(),
+            secret_env_file: secret_env_file.clone(),
+            worktree: admission_root
+                .or(cwd)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+        let mut pane = PtyPane::spawn_stream_with_secret(
             id,
             source,
             "daemon".to_string(),
@@ -1735,7 +1938,11 @@ impl Panes {
             label
                 .filter(|l| !l.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| crate::pane::program_name(argv)),
+                .unwrap_or_else(|| match server_launch {
+                    Some("shell") => "sh".to_string(),
+                    Some(id) => id.split_once(':').map_or(id, |(_, name)| name).to_string(),
+                    None => crate::pane::program_name(argv),
+                }),
             rows,
             cols,
             self.tx.clone(),
@@ -1744,6 +1951,7 @@ impl Panes {
             self.active_request_id,
             secret_env_file,
         );
+        pane.set_in_process_fallback(fallback_spec);
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
         self.mark_launch_start(id);
@@ -2064,6 +2272,48 @@ impl Panes {
             if self.table.contains_key(old) || map.contains_key(old) {
                 continue; // raced a direct spawn; keep the live pane
             }
+            // The selected remote server resolves this leaf: reattach the
+            // session it already has, else `launch.open`. Local admission,
+            // provider routes and in-process fallbacks do not apply to it.
+            if let Some(id) = spec.server_launch_id() {
+                let persisted = tab
+                    .pane_sessions
+                    .get(old)
+                    .filter(|s| s.provider == "daemon")
+                    .map(|ps| ps.session.clone());
+                let target = attach
+                    .iter()
+                    .find(|(leaf, _)| leaf == old)
+                    .map(|(_, target)| target)
+                    .filter(|_| persisted.is_none());
+                let session = persisted.or_else(|| target.map(|t| t.session.clone()));
+                let label = target.map(|t| t.program.as_str());
+                let warm = session.is_some();
+                let root = spec.cwd.as_deref().unwrap_or(std::path::Path::new(""));
+                match self.spawn_for_leaf(*old, |panes| {
+                    panes.spawn_server_launch(id, root, center, session, label)
+                }) {
+                    Ok(fresh) => {
+                        if warm {
+                            // No relaunch command: the recorded one was read
+                            // from this machine's process table.
+                            if let Some(pane) = self.table.get_mut(&fresh) {
+                                pane.set_fallback_restore(
+                                    tab.pane_scrollback.get(old).cloned(),
+                                    None,
+                                );
+                            }
+                            reattached.insert(fresh);
+                        }
+                        map.insert(*old, fresh);
+                        continue;
+                    }
+                    Err(e) => {
+                        self.rollback_materialize(&map, &reattached);
+                        return Err(e);
+                    }
+                }
+            }
             // Pane-daemon warm-reattach: a persisted `provider = "daemon"`
             // session means this leaf's process may still be alive in the pane
             // daemon — reattach it (snapshot + live deltas) instead of spawning
@@ -2127,6 +2377,7 @@ impl Panes {
                             Some(session),
                             label,
                             spec.secret_env_file.clone(),
+                            None,
                         )
                     }) {
                         Ok(fresh) => {
@@ -2155,7 +2406,12 @@ impl Panes {
                                 "daemon reattach failed, falling back: {}",
                                 spawn_failure_line(&e)
                             );
-                            note_daemon_fallback(DaemonFallback::Reattach, worktree, &e);
+                            note_daemon_fallback(
+                                &DAEMON_FALLBACK_NOTED,
+                                DaemonFallback::Reattach,
+                                worktree,
+                                &e,
+                            );
                         }
                     }
                 }
@@ -2189,7 +2445,12 @@ impl Panes {
                         }
                         Err(e) => {
                             tracing::warn!(target: "thegn::startup", "ssh-over-wss spawn failed, falling back: {}", spawn_failure_line(&e));
-                            note_daemon_fallback(DaemonFallback::SshOverWss, worktree, &e);
+                            note_daemon_fallback(
+                                &DAEMON_FALLBACK_NOTED,
+                                DaemonFallback::SshOverWss,
+                                worktree,
+                                &e,
+                            );
                             *fallback
                         }
                     }
@@ -2259,7 +2520,12 @@ impl Panes {
                     Err(e) => {
                         let line = spawn_failure_line(&e);
                         tracing::warn!(target: "thegn::startup", "native exec spawn failed, falling back: {line}");
-                        note_daemon_fallback(DaemonFallback::NativeExec, worktree, &e);
+                        note_daemon_fallback(
+                            &DAEMON_FALLBACK_NOTED,
+                            DaemonFallback::NativeExec,
+                            worktree,
+                            &e,
+                        );
                     }
                 }
             }
@@ -2597,6 +2863,99 @@ mod tests {
     use crate::layout;
     use crate::session::{GroupKind, Session, WorktreeGroup};
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unreachable_daemon_fresh_open_respawns_in_process() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(32);
+        let mut panes = Panes::new(tx);
+        let mut daemon_cfg = thegn_core::config::Config::default().daemon;
+        daemon_cfg.enabled = true;
+        daemon_cfg.socket = tmp
+            .path()
+            .join("missing-parent/missing.sock")
+            .display()
+            .to_string();
+        panes.set_daemon_config(daemon_cfg);
+        let center = Rect {
+            x: 0,
+            y: 0,
+            cols: 82,
+            rows: 26,
+        };
+        let id = panes
+            .spawn_argv_env_in(
+                &["/bin/sh".into()],
+                Some(tmp.path()),
+                Some(tmp.path()),
+                &[],
+                center,
+            )
+            .unwrap();
+        assert!(panes.table[&id].is_stream());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reason = match event {
+            PaneEvent::DaemonOpenFailed(event_id, reason) if event_id == id => reason,
+            other => panic!("expected daemon-open failure before any exit, got {other:?}"),
+        };
+        assert!(reason.contains("pane daemon unreachable"), "{reason}");
+
+        let worktree = panes.respawn_in_process_after_daemon_failure(id).unwrap();
+        assert_eq!(worktree, tmp.path().to_string_lossy().into_owned());
+        assert!(panes.table.contains_key(&id));
+        assert!(!panes.table[&id].is_stream());
+        assert!(
+            panes
+                .table
+                .get_mut(&id)
+                .unwrap()
+                .take_in_process_fallback()
+                .is_none()
+        );
+
+        let second_id = panes
+            .spawn_argv_env_in(
+                &["/bin/sh".into()],
+                Some(tmp.path()),
+                Some(tmp.path()),
+                &[],
+                center,
+            )
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Some(PaneEvent::DaemonOpenFailed(event_id, _)) if event_id == second_id => {
+                        break;
+                    }
+                    Some(PaneEvent::Output(..)) => {}
+                    other => panic!("expected second daemon-open failure, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        panes
+            .respawn_in_process_after_daemon_failure(second_id)
+            .unwrap();
+
+        let flags = std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false));
+        assert!(note_daemon_spawn_fallback(
+            &flags,
+            &worktree,
+            "first pane offline",
+        ));
+        assert!(!note_daemon_spawn_fallback(
+            &flags,
+            &worktree,
+            "second pane offline",
+        ));
+        assert!(!claim_daemon_fallback_notice(&flags, DaemonFallback::Spawn));
+    }
+
     fn sandbox_spec(backend: thegn_core::sandbox::Backend) -> thegn_core::sandbox::SandboxSpec {
         thegn_core::sandbox::SandboxSpec {
             backend,
@@ -2620,7 +2979,9 @@ mod tests {
                 }
                 _ => thegn_core::placement::RuntimeProbe::Absent,
             },
-        )?;
+        )
+        .ok()
+        .flatten()?;
         Some(sandbox_spec(backend))
     }
 
@@ -2986,6 +3347,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn on_missing_fail_refuses_the_terminal_tab_instead_of_exiting() {
+        // An empty chain never probes, so this does not depend on host runtimes.
+        // The wrapper reads `$HOME` before resolving, so provide one.
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = thegn_core::config::Config {
+            sandbox: thegn_core::config::SandboxConfig {
+                backend_chain: vec![],
+                on_missing: thegn_core::config::OnMissing::Fail,
+                ..thegn_core::config::SandboxConfig::default()
+            },
+            ..thegn_core::config::Config::default()
+        };
+        // Before: `msg::die` exited the test process here.
+        let Err(error) = sandbox_wrap_shell(&cfg, "auto", &["sh".into()]) else {
+            panic!("on_missing = fail must refuse the tab");
+        };
+        assert!(
+            format!("{error:#}").contains("on_missing = \"fail\""),
+            "{error:#}"
+        );
+    }
+
     fn one_tab_session() -> Session {
         Session {
             id: "s1".into(),
@@ -3229,7 +3613,8 @@ mod tests {
         // wrapping argv (the shell is exec'd inside) — modulo the optional
         // cpu-cap prefix `sandbox_cpucap` prepends, whose SHAPE is also
         // host-dependent: a `systemd-run --user --scope` transient unit when
-        // the host has cgroup `cpu` delegation, else the `ionice -c3 nice -n N`
+        // the host has cgroup `cpu` delegation (with `env` around it so only
+        // `systemd-run` sees the user bus), else the `ionice -c3 nice -n N`
         // priority fallback. If bwrap didn't resolve, the chain fell through —
         // nothing bwrap-specific to prove.
         if let Some(pos) = spec.argv.iter().position(|a| a.contains("bwrap")) {
@@ -3245,9 +3630,16 @@ mod tests {
                         | "--scope"
                         | "--quiet"
                         | "--collect"
+                        | "--expand-environment=no"
                         | "-p"
                         | "--"
+                        | "env"
+                        | "-u"
+                        | "XDG_RUNTIME_DIR"
+                        | "DBUS_SESSION_BUS_ADDRESS"
                 ) || a.parse::<i64>().is_ok()
+                    || a.starts_with("XDG_RUNTIME_DIR=")
+                    || a.starts_with("DBUS_SESSION_BUS_ADDRESS=")
                     || a.starts_with("--slice=")
                     || a.starts_with("CPUQuota=")
             });
@@ -3900,6 +4292,49 @@ mod tests {
                 vec!["/bin/sh".to_string()],
                 vec![("SAFE_VALUE".to_string(), "kept".to_string())],
             )]
+        );
+        assert_eq!(panes.table.len(), 1);
+    }
+
+    /// THE-4605: with a remote server selected, a command resolved here opens
+    /// nowhere (not there, and not as an in-process fallback), while a leaf
+    /// the server resolves passes no argv or env to the pane route.
+    #[test]
+    fn a_remote_selection_refuses_local_argv_and_opens_server_launches() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut session, mut panes, leaf) = daemon_reattach_fixture();
+        panes.set_control_addr(Some(thegn_svc::control::client::ControlAddr::Tcp {
+            addr: "127.0.0.1:9".into(),
+            token: "fixture".into(),
+        }));
+        let cfg = thegn_core::config::Config::default();
+        let chrome = layout::compute(160, 40, true, true);
+
+        let err = panes
+            .spawn_argv(&["/bin/sh".to_string()], None, chrome.center)
+            .expect_err("a local argv must not open with a server selected");
+        assert!(err.to_string().contains("remote server"), "{err}");
+        assert!(panes.table.is_empty());
+        assert!(panes.test_daemon_spawn_log.is_empty());
+
+        let specs = [(
+            leaf,
+            crate::agent::LaunchSpec::for_server("shell", "/srv/app/wt"),
+        )];
+        panes
+            .materialize_with_specs(
+                &cfg,
+                &mut session.worktrees[0].tabs[0],
+                "/srv/app/wt",
+                &specs,
+                chrome.center,
+                &[],
+                crate::provider_route::ProviderPaneRoutes::default(),
+            )
+            .expect("the server launch opens");
+        assert_eq!(
+            panes.test_daemon_spawn_log,
+            vec![(Vec::<String>::new(), Vec::<(String, String)>::new())]
         );
         assert_eq!(panes.table.len(), 1);
     }

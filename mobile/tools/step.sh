@@ -2,8 +2,8 @@
 # Shared entry point for remote Android build and verification steps.
 set -euo pipefail
 
-KNOWN_STEPS="doctor rust-check rust-test"
-# Later issues add spike-apk, ffi-check, apk-debug and apk-release.
+KNOWN_STEPS="doctor rust-check rust-test apk-debug"
+# Later issues add spike-apk, ffi-check and apk-release.
 
 usage() {
   echo "usage: mobile/tools/step.sh <step> [args...]" >&2
@@ -49,7 +49,7 @@ doctor() {
   jdk_version=$(java -version 2>&1 | head -n 1) || jdk_version=""
   sdk_version="$(printf '%s\n' "${platforms[@]##*/}" "${build_tools[@]##*/}" | sed '/^$/d' | paste -sd ', ' -)"
   ndk_version=$(sed -n 's/^Pkg.Revision[[:space:]]*=[[:space:]]*//p' "$ANDROID_NDK_ROOT/source.properties" | head -n 1)
-  if [ -z "$rustc_version" ] || [ -z "$cargo_ndk_version" ] || [ -z "$jdk_version" ] || \
+  if [ -z "$rustc_version" ] || [ -z "$cargo_ndk_version" ] || [ -z "$jdk_version" ] ||
     [ -z "$sdk_version" ] || [ -z "$ndk_version" ]; then
     echo "step.sh: doctor could not read every tool version" >&2
     exit 1
@@ -71,7 +71,9 @@ rust-check)
     echo "step.sh: rust-check manifest path must be a relative path without '.' or '..' segments" >&2
     exit 2
   fi
-  [ -f "$1" ] || { echo "step.sh: manifest not found: $1" >&2; exit 1; }
+  [ -f "$1" ] || {
+    echo "step.sh: manifest not found: $1" >&2; exit 1
+  }
   exec cargo ndk -t arm64-v8a check --manifest-path "$1"
   ;;
 rust-test)
@@ -81,7 +83,17 @@ rust-test)
     echo "step.sh: rust-test manifest path must be a relative path without '.' or '..' segments" >&2
     exit 2
   fi
-  [ -f "$1" ] || { echo "step.sh: manifest not found: $1" >&2; exit 1; }
+  [ -f "$1" ] || {
+    echo "step.sh: manifest not found: $1" >&2; exit 1
+  }
   exec cargo test --manifest-path "$1"
+  ;;
+apk-debug)
+  [ $# -eq 0 ] || usage
+  command -v gradle >/dev/null 2>&1 || {
+    echo "step.sh: apk-debug needs gradle on PATH" >&2
+    exit 1
+  }
+  exec bash gui/platform/android/build.sh
   ;;
 esac

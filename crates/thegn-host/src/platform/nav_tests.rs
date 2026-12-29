@@ -54,7 +54,13 @@ fn connect_root_matches_canonical_paths_but_preserves_registry_keys() {
         workspace_alias.display().to_string(),
     )];
     assert_eq!(
-        crate::nav::connect_target(Some(&canonical_workspace), Some(&cwd), &[], &[], &workspaces),
+        crate::nav::connect_target(
+            Some(&canonical_workspace),
+            Some(&cwd),
+            &[],
+            &[],
+            &workspaces
+        ),
         Some(crate::nav::ConnectTarget::Workspace {
             repo_path: workspace_alias.display().to_string(),
             tab: None,

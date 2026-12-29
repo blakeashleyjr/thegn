@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2094",
+  "project": "Sandbox & Remote 04",
+  "changes": [
+    "add-egress-policy-core"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "change": "add-multi-repo-projects",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-132",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Program storage and feature creation are delivered; exact feature hydration, grouped navigation, scoped aggregation, and batch merge enqueue remain open under THE-132."
+}

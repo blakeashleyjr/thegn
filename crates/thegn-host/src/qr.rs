@@ -54,7 +54,7 @@ pub(crate) fn render_for_width(payload: &str, columns: usize) -> Result<String> 
     let side = block.lines().next().map_or(0, |line| line.chars().count());
     anyhow::ensure!(
         side <= columns,
-        "QR code needs {side} columns but the terminal has {columns}; widen the terminal or drop --qr"
+        "QR code needs {side} columns but the terminal has {columns}; widen the terminal, or use --out without --qr"
     );
     Ok(block)
 }

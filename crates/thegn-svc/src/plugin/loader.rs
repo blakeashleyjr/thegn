@@ -359,7 +359,11 @@ impl std::fmt::Display for SpecProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(RejectionKind::Unsupported { state }) = self.rejection_kind {
             let state = state.map_or("unknown", SupportState::as_str);
-            write!(f, "{}: unsupported ({state}): {}", self.plugin, self.problem)
+            write!(
+                f,
+                "{}: unsupported ({state}): {}",
+                self.plugin, self.problem
+            )
         } else {
             write!(f, "{}: {}", self.plugin, self.problem)
         }
@@ -1833,7 +1837,10 @@ cadence = { kind = "interval", millis = 250 }
         let contract = host_contract();
         let developer_guide = include_str!("../../../../docs/extending/plugin.md");
         let help = include_str!("../../../../docs/help/plugins.md");
-        assert!(help.contains("../extending/plugin.md#current-host-support-api-06"));
+        // The help page is also shown in the app, where a link out of
+        // `docs/help` resolves to nothing, so it names the file and section.
+        assert!(help.contains("(`docs/extending/plugin.md`, \"Current host support\""));
+        assert!(developer_guide.contains("\n## Current host support"));
         assert!(!help.contains("are reserved wire vocabulary"));
         assert!(!help.contains("are deferred wire vocabulary"));
         for row in HOST_EXTENSION_SUPPORT {
@@ -2084,13 +2091,10 @@ cadence = { kind = "interval", millis = 250 }
         let tmp = tempfile::tempdir().unwrap();
         let mut plugin_spec = spec("mixed-adapter", vec!["true".into()]);
         plugin_spec.mode = PluginMode::Resident;
-        plugin_spec
-            .manifest
-            .capabilities
-            .extend([
-                Capability::new("surface", "statusbar"),
-                Capability::new("surface", "provider"),
-            ]);
+        plugin_spec.manifest.capabilities.extend([
+            Capability::new("surface", "statusbar"),
+            Capability::new("surface", "provider"),
+        ]);
         plugin_spec
             .manifest
             .contributions
@@ -2115,12 +2119,7 @@ cadence = { kind = "interval", millis = 250 }
 
         let admitted = admit(&cfg, tmp.path());
         assert_eq!(
-            admitted.plugins[0]
-                .plugin
-                .spec
-                .manifest
-                .contributions
-                .len(),
+            admitted.plugins[0].plugin.spec.manifest.contributions.len(),
             2
         );
         let PluginDecision::Invalid(problems) = &admitted.plugins[0].decision else {

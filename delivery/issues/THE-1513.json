@@ -1,0 +1,7 @@
+{
+  "issue": "THE-1513",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "add-voice-mode"
+  ]
+}

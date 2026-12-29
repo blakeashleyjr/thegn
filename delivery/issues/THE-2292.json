@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2292",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "qualify-compatible-provider-operations"
+  ]
+}

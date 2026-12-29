@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2999",
+  "project": "Cross-Platform Support & Verification",
+  "changes": [
+    "terminal-safe-forge-ci-output"
+  ]
+}

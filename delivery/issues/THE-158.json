@@ -1,0 +1,7 @@
+{
+  "issue": "THE-158",
+  "project": "Plugin UI Platform",
+  "changes": [
+    "disable-unsafe-plugin-merge-add"
+  ]
+}

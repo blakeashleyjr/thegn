@@ -1,0 +1,12 @@
+{
+  "change": "attribute-main-loop-wakeups",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2775",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "The host main loop counts wakeups by source (waker, input, timer) so idle wakeups can be attributed and driven down."
+}

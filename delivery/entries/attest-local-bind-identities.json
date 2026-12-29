@@ -1,0 +1,12 @@
+{
+  "change": "attest-local-bind-identities",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-305",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Fail closed when local writable bind source identity is unavailable; stable backend consumption and verified cleanup remain open."
+}

@@ -1,0 +1,12 @@
+{
+  "change": "make-usage-overlay-scannable",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-138",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Global compact account rows and offline Codex rollout parsing are delivered in this lane; tabs, expansion, cache-only usage.snapshot, macOS navigation, width verification, and snapshots remain pending."
+}

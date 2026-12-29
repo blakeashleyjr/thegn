@@ -463,6 +463,12 @@ pub struct EnvProviderConfig {
     pub team_id: String,
     /// Vercel only: the project id (`prj_…`). Not secrets.
     pub project_id: String,
+    /// Fly only: the organization slug apps are created in. Empty ⇒ `personal`.
+    pub org: String,
+    /// Fly only: the GraphQL endpoint used for IP allocation. Empty ⇒
+    /// `https://api.fly.io/graphql`. Receives the Fly API token, so it must use
+    /// https (plain http only for a loopback host).
+    pub graphql_url: String,
     /// Vercel and Sprites: which model credential reaches the sandbox; default
     /// none. `upload` copies the claude/codex login into the sandbox's tmpfs;
     /// `proxy`/`inject` are refused. Other providers accept only `none`, which
@@ -568,6 +574,8 @@ impl EnvProviderConfig {
             && self.hibernate_idle_secs == 0
             && self.team_id.is_empty()
             && self.project_id.is_empty()
+            && self.org.is_empty()
+            && self.graphql_url.is_empty()
             && self.model_credentials == ModelCredentials::None
             && !self.model_credentials_explicit
             && self.interactive_host_suffixes.is_empty()
@@ -1586,6 +1594,21 @@ mod tests {
     }
 
     #[test]
+    fn fly_fields_participate_in_is_default() {
+        let e = EnvProviderConfig {
+            org: "acme".into(),
+            ..Default::default()
+        };
+        assert!(!e.is_default(), "org must not be default");
+
+        let e = EnvProviderConfig {
+            graphql_url: "https://gql.example.test/graphql".into(),
+            ..Default::default()
+        };
+        assert!(!e.is_default(), "graphql_url must not be default");
+    }
+
+    #[test]
     fn machine0_classification_and_provision_flake() {
         // machine0 is scale-to-zero (vm_suspend) but is NOT a commodity VPS kind
         // (no ssh-key/ledger/reaper path) and NOT WSS-native (pane rides ssh).
@@ -1626,7 +1649,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            uppercase.control_command_template().get(1).map(String::as_str),
+            uppercase
+                .control_command_template()
+                .get(1)
+                .map(String::as_str),
             Some("machine0-ssh")
         );
         // The NixOS provision_flake + a non-mosh transport participate in is_default().
