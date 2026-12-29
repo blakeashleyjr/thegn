@@ -581,54 +581,6 @@ fn parse_invitation(bytes: &[u8]) -> Result<Invitation> {
     Invitation::parse(bytes).map_err(anyhow::Error::msg)
 }
 
-#[cfg(feature = "iroh")]
-fn relay_policy(urls: &[String]) -> Result<thegn_svc::control::iroh::RelayPolicy> {
-    use thegn_svc::control::iroh::RelayPolicy;
-
-    if urls.is_empty() {
-        return Ok(RelayPolicy::Disabled);
-    }
-    let urls = urls
-        .iter()
-        .enumerate()
-        .map(|(index, url)| {
-            anyhow::ensure!(
-                thegn_core::control_invite::is_valid_relay_url(url),
-                "invalid relay URL at index {index}: expected HTTPS without credentials, query, or fragment"
-            );
-            iroh::RelayUrl::from_str(url)
-                .with_context(|| format!("invalid relay URL at index {index}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RelayPolicy::Custom(urls))
-}
-
-#[cfg(feature = "iroh")]
-fn invitation_endpoint(
-    invite: &Invitation,
-) -> Result<(iroh::EndpointAddr, thegn_svc::control::iroh::RelayPolicy)> {
-    let id = iroh::EndpointId::from_str(&invite.endpoint_id)
-        .context("invalid invitation endpoint ID")?;
-    let policy = relay_policy(&invite.relay_urls)?;
-    let mut addrs = Vec::with_capacity(invite.addresses.len() + invite.relay_urls.len());
-    for address in &invite.addresses {
-        let socket = std::net::SocketAddr::from_str(address)
-            .with_context(|| format!("invalid direct socket address {address:?}"))?;
-        anyhow::ensure!(
-            !socket.ip().is_unspecified() && socket.port() != 0,
-            "invitation address must have a concrete IP and port"
-        );
-        addrs.push(iroh::TransportAddr::Ip(socket));
-    }
-    for (index, url) in invite.relay_urls.iter().enumerate() {
-        addrs.push(iroh::TransportAddr::Relay(
-            iroh::RelayUrl::from_str(url)
-                .with_context(|| format!("invalid relay URL at index {index}"))?,
-        ));
-    }
-    Ok((iroh::EndpointAddr::from_parts(id, addrs), policy))
-}
-
 /// Print the one-line warning, then the QR block. On a terminal each line is
 /// drawn white on black so lit glyphs read as light modules on any theme.
 #[cfg(feature = "iroh")]
@@ -749,7 +701,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
         } => {
             let name = profile_name(&name)?;
             let invite = read_invitation(invitation_file)?;
-            let (endpoint, relay) = invitation_endpoint(&invite)?;
+            let (endpoint, relay) = thegn_svc::control::direct_peer::invitation_target(&invite)?;
             let client = ControlClient::new(ControlAddr::Iroh {
                 endpoint: endpoint.clone(),
                 relay: relay.policy()?,
@@ -798,7 +750,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
         DirectAction::Me { name, json } => {
             let (profile, addr) = load_peer(&name)?;
             let client = ControlClient::new(addr).with_iroh_secret(&client_identity(&name)?);
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let reply = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
                 .block_on(async {

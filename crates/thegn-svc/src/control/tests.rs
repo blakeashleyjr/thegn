@@ -6504,6 +6504,35 @@ async fn iroh_client_endpoint_id_is_stable_across_restarts() {
     endpoint.close().await;
 }
 
+/// THE-4630: `serve` hands the Iroh listener a copy of the TCP listener's
+/// state, Host policy included. That policy knows only the TCP names, so it
+/// used to refuse every request of our own client with 421.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_listener_does_not_inherit_the_tcp_host_policy() {
+    use super::client::{ControlAddr, ControlClient};
+
+    let mut r = rig(false);
+    r.state.event_streams =
+        super::http::EventStreamMetrics::with_host_policy(super::ws_policy::HostPolicy::new([
+            "box.example".to_string(),
+        ]));
+    let endpoint = super::iroh::bind_direct([25; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(super::iroh::serve(endpoint.clone(), r.state.clone()));
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
+        token: String::new(),
+    });
+    client
+        .health()
+        .await
+        .expect("the client's own Host is served over Iroh");
+    server.abort();
+    endpoint.close().await;
+}
+
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
@@ -7057,7 +7086,10 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
                     tokio::io::join(recv, send),
                     "POST",
                     "/v1/pair",
-                    None,
+                    super::client::RequestPeer {
+                        host: "thegn-iroh",
+                        token: None,
+                    },
                     Some(serde_json::json!({ "code": code, "label": "phone" })),
                     std::time::Duration::from_secs(5),
                     64 * 1024,
