@@ -4698,7 +4698,7 @@ mod set_location_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod ssh_down_tests {
     use super::down_ssh;
     use std::path::Path;
@@ -4774,6 +4774,7 @@ mod ssh_down_tests {
         (local, remote.to_path_buf())
     }
 
+    #[cfg(unix)]
     fn fake_ssh(root: &Path) -> String {
         use std::os::unix::fs::PermissionsExt as _;
         let bin = root.join("bin");

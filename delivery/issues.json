@@ -2849,6 +2849,13 @@
       ]
     },
     {
+      "issue": "THE-4084",
+      "project": "Cross-Platform Support & Verification",
+      "changes": [
+        "gate-host-cross-typecheck"
+      ]
+    },
+    {
       "issue": "THE-4043",
       "project": "Agent & Workflow Platform",
       "changes": [

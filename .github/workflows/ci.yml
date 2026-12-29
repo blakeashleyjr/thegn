@@ -41,7 +41,7 @@ name: ci
 # cargo-deny/cargo-machete + openspec + cross targets) comes from the flake.
 #
 # `just ci` locally = lint (fmt + guards + ratchets) deps-audit build
-# check-cross check-features check-msrv test doc-check openspec-validate
+# check-cross-gate check-features check-msrv test doc-check openspec-validate
 # coverage smoke sandbox-e2e-db term-check nix-build — and
 # `just ci-local` adds e2e. Stages NOT in the routine gate:
 #  - security-e2e (GitHub-hosted only; required mode fails on missing prerequisites).
@@ -254,10 +254,13 @@ jobs:
     if: |-
       ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
-    # Typechecks the leaf crates' macOS/Windows code paths from Linux
-    # (`cargo check --target`, no cross linker needed; targets come from the
-    # flake's rust toolchain). The Linux CI leg requires Darwin and Android
-    # rust-std so a skipped leg cannot be reported as a pass.
+    # Typechecks per-OS code from Linux (`cargo check --target`, no cross linker
+    # needed; targets come from the flake's rust toolchain): the whole workspace
+    # for Windows, thegn-host's test targets included, and the C-free leaf crates
+    # for macOS. thegn-host for macOS needs an Apple SDK, so the routine
+    # `check-host-darwin` job owns it. The Linux CI leg requires Darwin and
+    # Android rust-std, and strict mode, so a skipped leg cannot be reported as a
+    # pass.
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 25
@@ -269,6 +272,31 @@ jobs:
       - name: Require Android rust-std for check-cross
         run: nix develop --command bash -lc 'test -d "$(rustc --print sysroot)/lib/rustlib/aarch64-linux-android"'
       - run: nix develop --command just check-cross
+        env:
+          THEGN_CROSS_STRICT: "1"
+          THEGN_CROSS_COVERED_ELSEWHERE: aarch64-apple-darwin
+      - run: nix develop --command just check-host-cross
+        env:
+          THEGN_CROSS_COVERED_ELSEWHERE: aarch64-apple-darwin
+  check-host-darwin:
+    # Routine, same triggers as `check-cross`: the only job that typechecks
+    # thegn-host for aarch64-apple-darwin, which needs an Apple SDK. `check-cross`
+    # names this job in THEGN_CROSS_COVERED_ELSEWHERE, so it must not be opt-in.
+    # (`macos` stays the opt-in native build, test and smoke job.)
+    if: |-
+      ${{ github.event_name != 'pull_request' &&
+        (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+        with:
+          gc-max-store-size: 8G
+      - run: nix develop .#ci --command just check-host-cross
+        env:
+          # `.#ci` has no mingw cc; `check-cross` typechecks Windows.
+          THEGN_CROSS_COVERED_ELSEWHERE: x86_64-pc-windows-gnu
   openspec:
     # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
@@ -323,6 +351,9 @@ jobs:
           cargo install cargo-zigbuild --version 0.19.8 --locked
           echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
       - name: Build and smoke the GNU release candidate
+        env:
+          # The `macos` job in the same extras dispatch typechecks it natively.
+          THEGN_CROSS_COVERED_ELSEWHERE: aarch64-apple-darwin
         run: |
           nix develop --command bash -lc '
             set -e
@@ -555,6 +586,10 @@ jobs:
       - name: Install GNU timeout for the native smoke
         run: brew install coreutils
       - name: Build and smoke the Darwin release candidate
+        env:
+          # `.#ci` has no mingw cc; `release-smoke-linux` in the same extras
+          # dispatch typechecks Windows.
+          THEGN_CROSS_COVERED_ELSEWHERE: x86_64-pc-windows-gnu
         run: |
           nix develop .#ci --command bash -lc '
             set -e
@@ -608,6 +643,10 @@ jobs:
           cargo test -p thegn-proc --lib --locked fallback::tests::tree_stop_reports_unverified_when_job_accounting
       - run: >-
           cargo test -p thegn-proc --lib --locked fallback::tests::setup_failure_payload_creates_its_relative_marker
+      # The stdin feeder must be cancelled with CancelIoEx while a surviving
+      # descendant still holds the pipe unread.
+      - run: >-
+          cargo test -p thegn-proc --lib --locked fallback::tests::run_with_input_stops_the_feeder_when_a_survivor_holds_stdin_unread
       # Named-pipe IPC round-trip + bind-lock semantics (cfg(windows) tests) —
       # the real-pipe truth gate for the daemon IPC seam. Scoped to the ipc
       # module until the full suite is validated on Windows.

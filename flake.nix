@@ -452,7 +452,11 @@
       # the moment it moved to a runner without devenv (`704eee77`). There is now
       # one shell, so there is nothing left to keep in sync.
       #
-      # The last two lines are what LINKING (not checking) for windows-gnu
+      # The compilers are exported on every system: `just release-gate` runs on a
+      # Mac too, and `just check-host-cross` there needs them to typecheck
+      # thegn-host for Windows. cache.nixos.org carries the aarch64-darwin build.
+      #
+      # The Linux-only lines are what LINKING (not checking) for windows-gnu
       # needs, i.e. `cargo test --target x86_64-pc-windows-gnu` /
       # `just test-windows-wine`; `cargo check` never reaches either step:
       #   - the `windows-*` crates use raw-dylib, and rustc builds those import
@@ -461,14 +465,17 @@
       #     prefixed, so PATH-prepending them shadows nothing native.
       #   - Rust's windows-gnu std links `-l:libpthread.a` (winpthreads), which
       #     the nixpkgs mingw cc does not put on its search path.
-      mingwCrossEnv = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
-        export CC_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
-        export CXX_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-c++"
-        export AR_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-ar"
-        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
-        export PATH="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin:$PATH"
-        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib"
-      '';
+      mingwCrossEnv =
+        ''
+          export CC_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
+          export CXX_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-c++"
+          export AR_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-ar"
+        ''
+        + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
+          export PATH="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin:$PATH"
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib"
+        '';
 
       # ── git hooks ────────────────────────────────────────────────────────────
       # The tiered local gate. Generates the pre-commit config in the Nix store
