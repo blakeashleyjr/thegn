@@ -18,8 +18,10 @@ one currently built by each attribute.
 ## Server image release artifact
 
 The release workflow builds `server-image-<tag>` from the commit admitted for
-that tag. Download the artifact from the tagged release workflow run, then
-load and publish it through the host-selected registry repository:
+that tag and runs `test/server-image-smoke.sh` before it retains the artifact,
+so an image that fails the smoke is never uploaded. Download the artifact from
+the tagged release workflow run, then load and publish it through the
+host-selected registry repository:
 
 ```sh
 gh run download <run-id> -n server-image-v0.1.0-alpha.1 -D ./server-image

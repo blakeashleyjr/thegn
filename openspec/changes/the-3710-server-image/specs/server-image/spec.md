@@ -33,9 +33,11 @@ server process SHALL run as uid 1000 and use `/data` as its XDG state home.
 The release train SHALL build the OCI archive from the immutable commit
 admitted for the release tag and retain it as an artifact. The artifact
 metadata SHALL bind its release tag, image version, archive digest, and commit
-to that admitted identity. The host-parameterized publication path SHALL
-consume that artifact and SHALL refuse a requested publication tag that does
-not match the artifact's admitted release tag.
+to that admitted identity. The release train SHALL run the image smoke before
+it retains the artifact and SHALL NOT retain an image whose smoke fails. The
+host-parameterized publication path SHALL consume that artifact and SHALL refuse
+a requested publication tag that does not match the artifact's admitted release
+tag.
 
 #### Scenario: Tagged release build
 
@@ -43,6 +45,11 @@ not match the artifact's admitted release tag.
   artifacts
 - **THEN** it also retains a versioned server image archive and metadata for
   that tag and admitted commit
+
+#### Scenario: Image smoke fails
+
+- **WHEN** the image smoke fails in the release workflow
+- **THEN** the job stops before the upload and retains no server image artifact
 
 #### Scenario: Host publication dry run
 
