@@ -774,8 +774,9 @@ To show the invitation as a terminal QR code for scanning, add `--qr`.
 control token, even when a phone scans the code: it has no worktree fence,
 endpoint binding or idle expiry, and no forced approval. A lost phone keeps the
 token's scopes until you run `thegn pair revoke <pairing-id>`, so grant only the
-scopes you need. No command issues a restricted phone invitation as a QR code
-yet.
+scopes you need. `thegn pair list` shows the `<pairing-id>` to revoke; the
+redeemed token has its own id, and the QR output prints none. No command issues
+a restricted phone invitation as a QR code yet.
 
 The command prints one-line warnings and then the QR code; `--out` becomes
 optional. The QR holds the one-time code, so do not screenshot or share it. If
