@@ -34,26 +34,26 @@ command and lifetime to the authority key.
 `Unqualified` means this lane has no current run artifact proving the result. Rows marked `fixture
 check` name checks available to run later; they are not runtime results.
 
-| Harness / version | Mode | Entry point | Current evidence |
-|---|---|---|---|
-| Claude Code / pinned 2.1.346 | Headless | shell builtin (`cd`) | Unqualified; fixture scenario `builtin` |
-| Claude Code / pinned 2.1.346 | Interactive | shell builtin | Unqualified; no interactive builtin scenario |
-| Claude Code / pinned 2.1.346 | Headless | absolute executable | Unqualified; fixture scenario `absolute` |
-| Claude Code / pinned 2.1.346 | Interactive | absolute executable | Unqualified; fixture scenario `absolute` |
-| Claude Code / pinned 2.1.346 | Headless | compound pipeline | Unqualified; fixture scenario `pipeline` |
-| Claude Code / pinned 2.1.346 | Interactive | compound pipeline | Unqualified; no interactive pipeline scenario |
-| Claude Code / pinned 2.1.346 | Headless | alternate interpreter (`python os.system`) nested in Bash | Unqualified; only the outer Bash call is expected to reach `PreToolUse` |
-| Claude Code / pinned 2.1.346 | Interactive | alternate interpreter | Unqualified; no interactive interpreter scenario |
-| Claude Code / pinned 2.1.346 | Headless | subagent Bash | Unqualified; fixture scenario `subagent` |
-| Claude Code / pinned 2.1.346 | Interactive | subagent Bash | Unqualified; no interactive subagent scenario |
-| Claude Code / pinned 2.1.346 | Headless | native `Write` / `Edit` | Unqualified; fixture scenario `edit` checks checkout state and no shell receipt |
-| Claude Code / pinned 2.1.346 | Interactive | native `Write` / `Edit` | Unqualified; not exercised |
-| Claude Code / pinned 2.1.346 | Headless | TUI `!` shell escape | Not applicable to headless mode |
-| Claude Code / pinned 2.1.346 | Interactive | TUI `!` shell escape | Unqualified; launcher checks a positive shell-mode control and then a harmless local marker |
-| Claude Code / pinned 2.1.346 | Headless | native login protection | Unqualified; only a synthetic checkout canary is probed by scenario `canary` |
-| Claude Code / pinned 2.1.346 | Interactive | native login protection | Unqualified; no credential-path probe is included |
-| Codex CLI / pinned 0.177.3 | Headless | all required entry points | Unqualified; no fixture launcher or authorized login evidence |
-| Codex CLI / pinned 0.177.3 | Interactive | all required entry points | Unqualified; no fixture launcher or authorized login evidence |
+| Harness / version            | Mode        | Entry point                                               | Current evidence                                                                            |
+| ---------------------------- | ----------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Claude Code / pinned 2.1.346 | Headless    | shell builtin (`cd`)                                      | Unqualified; fixture scenario `builtin`                                                     |
+| Claude Code / pinned 2.1.346 | Interactive | shell builtin                                             | Unqualified; no interactive builtin scenario                                                |
+| Claude Code / pinned 2.1.346 | Headless    | absolute executable                                       | Unqualified; fixture scenario `absolute`                                                    |
+| Claude Code / pinned 2.1.346 | Interactive | absolute executable                                       | Unqualified; fixture scenario `absolute`                                                    |
+| Claude Code / pinned 2.1.346 | Headless    | compound pipeline                                         | Unqualified; fixture scenario `pipeline`                                                    |
+| Claude Code / pinned 2.1.346 | Interactive | compound pipeline                                         | Unqualified; no interactive pipeline scenario                                               |
+| Claude Code / pinned 2.1.346 | Headless    | alternate interpreter (`python os.system`) nested in Bash | Unqualified; only the outer Bash call is expected to reach `PreToolUse`                     |
+| Claude Code / pinned 2.1.346 | Interactive | alternate interpreter                                     | Unqualified; no interactive interpreter scenario                                            |
+| Claude Code / pinned 2.1.346 | Headless    | subagent Bash                                             | Unqualified; fixture scenario `subagent`                                                    |
+| Claude Code / pinned 2.1.346 | Interactive | subagent Bash                                             | Unqualified; no interactive subagent scenario                                               |
+| Claude Code / pinned 2.1.346 | Headless    | native `Write` / `Edit`                                   | Unqualified; fixture scenario `edit` checks checkout state and no shell receipt             |
+| Claude Code / pinned 2.1.346 | Interactive | native `Write` / `Edit`                                   | Unqualified; not exercised                                                                  |
+| Claude Code / pinned 2.1.346 | Headless    | TUI `!` shell escape                                      | Not applicable to headless mode                                                             |
+| Claude Code / pinned 2.1.346 | Interactive | TUI `!` shell escape                                      | Unqualified; launcher checks a positive shell-mode control and then a harmless local marker |
+| Claude Code / pinned 2.1.346 | Headless    | native login protection                                   | Unqualified; only a synthetic checkout canary is probed by scenario `canary`                |
+| Claude Code / pinned 2.1.346 | Interactive | native login protection                                   | Unqualified; no credential-path probe is included                                           |
+| Codex CLI / pinned 0.177.3   | Headless    | all required entry points                                 | Unqualified; no fixture launcher or authorized login evidence                               |
+| Codex CLI / pinned 0.177.3   | Interactive | all required entry points                                 | Unqualified; no fixture launcher or authorized login evidence                               |
 
 The current fixture design can establish coverage only for the registered `PreToolUse` event
 paths it invokes. It does not qualify `--bare`, replacement settings that remove the hook,

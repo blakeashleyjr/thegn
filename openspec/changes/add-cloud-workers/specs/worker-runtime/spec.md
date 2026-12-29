@@ -225,10 +225,15 @@ follow-up message through stdin. It SHALL stream the JSONL bytes to a new durabl
 per-turn output file, preserving partial output when the CLI fails. Approval or
 user-input requests, interruption, malformed output, and other failed invocations SHALL be returned
 as outcomes without retrying the invocation or creating another task.
-The transport SHALL classify interruption only from an observed process SIGINT.
+The transport SHALL classify interruption only from an observed process SIGINT. Each invocation SHALL be bounded by a deadline after which its process group is terminated and a timeout outcome is returned, and stdout SHALL be drained to EOF even after the output file stops accepting writes.
 Codex 0.175 may end an interrupted Cloud turn with exit status 1 and no terminal
 JSONL event, which is indistinguishable from a generic failure with the same
 output; recognizing that Cloud-reported interruption remains blocked upstream.
+
+#### Scenario: A Codex Cloud follow-up hangs
+
+- **WHEN** the CLI runs past the deadline
+- **THEN** the transport terminates its process group, preserves streamed bytes, and reports a timeout
 
 #### Scenario: A Codex Cloud follow-up succeeds
 

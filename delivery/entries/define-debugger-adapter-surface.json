@@ -1,0 +1,12 @@
+{
+  "change": "define-debugger-adapter-surface",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-102",
+      "project": "Plugin UI Platform"
+    }
+  ],
+  "summary": "Define a provider-neutral debugger adapter without overstating the prior debugger audit."
+}

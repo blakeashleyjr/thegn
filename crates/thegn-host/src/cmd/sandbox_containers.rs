@@ -485,9 +485,8 @@ mod tests {
 
     #[test]
     fn logs_neutralize_terminal_controls_and_keep_line_formatting() {
-        let rendered = render_log_stream(
-            b"ok\r\nline\ttwo\nhostile \x1b]52;c;SGVsbG8=\x07\x1b[31mred\n",
-        );
+        let rendered =
+            render_log_stream(b"ok\r\nline\ttwo\nhostile \x1b]52;c;SGVsbG8=\x07\x1b[31mred\n");
         assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
         assert!(!rendered.contains('\u{7}'), "{rendered:?}");
         assert!(

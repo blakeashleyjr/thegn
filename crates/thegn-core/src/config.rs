@@ -1783,12 +1783,11 @@ mod recording_config_tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolved_dir_preserves_non_utf8_home_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/alice-\xff"));
+        let Some(home) = crate::testenv::path_from_bytes(b"/home/alice-\xff") else {
+            return;
+        };
         let fallback = std::path::PathBuf::from("/fallback/recordings");
         for (dir, want) in [("~", home.clone()), ("~/casts", home.join("casts"))] {
             let cfg = RecordingConfig {
@@ -2253,7 +2252,8 @@ pub struct NamedCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
     /// Resume this agent's most recent session on session resurrection, when its
-    /// harness supports resume, instead of launching it cold. Off by default; if
+    /// harness supports resume, instead of launching it cold. Off unless set; the
+    /// built-in `claude` entry and the agents the welcome tour writes turn it on. If
     /// no session can be discovered for the worktree, resurrection falls back to
     /// a cold launch. See [`crate::harness`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -5961,6 +5961,9 @@ pub struct Config {
     /// Folder assigned to headlessly created worktrees when `wt new --folder`
     /// is omitted. `None` preserves the unfiled default.
     pub default_folder: Option<String>,
+    /// Release channel of this instance (see [`crate::channel`]). Read only
+    /// from the instance's own `config.toml`.
+    pub channel: Option<crate::channel::ReleaseChannel>,
     pub picker: Picker,
     pub worktree_mode: WorktreeMode,
     pub name_scheme: NameScheme,
@@ -6278,6 +6281,7 @@ impl Default for Config {
             window_margin: 0,
             branch_prefix: "tg/".into(),
             default_folder: None,
+            channel: None,
             picker: Picker::Auto,
             worktree_mode: WorktreeMode::Global,
             name_scheme: NameScheme::Words,
@@ -6646,11 +6650,8 @@ impl ConfigOverlay {
     }
 }
 
-/// Read the `THEGN_<SECTION>_<KEY>` env layer. Each knob is one line here —
-/// this is the single place to extend when a new setting becomes env-settable.
-/// Deprecated `TG_*` names are honored as a fallback with a one-time warning.
 /// The `[log]` block as the environment alone resolves it: defaults plus the
-/// `THEGN_LOG_*` overrides, with no config file read.
+/// `THEGN_LOG_*` and `THEGN__LOG__*` overrides, with no config file read.
 ///
 /// For the compositor, which installs logging BEFORE loading the config so the
 /// startup waterfall is itself captured. It used to pass hardcoded defaults
@@ -6661,9 +6662,34 @@ impl ConfigOverlay {
 pub fn log_config_from_env(env: &dyn EnvSource) -> LogConfig {
     let mut cfg = Config::default();
     env_overlay(env).apply(&mut cfg);
+    apply_generic_env(&mut cfg, env);
     cfg.log
 }
 
+/// Apply the generic `THEGN__SECTION__KEY` layer (see
+/// [`crate::env_contract`]). An invalid value is reported by variable name,
+/// never by value, and skipped.
+pub(crate) fn apply_generic_env(cfg: &mut Config, env: &dyn EnvSource) {
+    for pair in crate::env_contract::generic_env_pairs(env) {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if Config::apply_override_str(cfg, key, value).is_err() {
+            crate::config_diagnostics::warn_supplied(
+                &crate::env_contract::generic_env_name(key),
+                "override",
+            );
+        }
+    }
+}
+
+/// Read the hand-written `THEGN_<SECTION>_<KEY>` env layer.
+///
+/// FROZEN: these names are kept for compatibility and no line may be added
+/// (`tests/env_overlay_coverage.rs` pins the set). Every new config key is
+/// settable as `THEGN__SECTION__KEY` through [`crate::env_contract`] without
+/// any code here. Deprecated `TG_*` names are honored as a fallback with a
+/// one-time warning.
 pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     let mut o = ConfigOverlay::default();
 
@@ -6889,8 +6915,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     }
 
     // [diagnostics] — crash reporting knobs a CI job / sandbox launcher flips.
-    // `crash_sink` has no knob (reserved, no runtime forwarding); it is pinned
-    // in test/env-overlay-ratchet.txt.
+    // `crash_sink` has no knob (reserved, no runtime forwarding); see
+    // `env_contract::GENERIC_DENY`.
     if let Some(v) = env.get("THEGN_DIAGNOSTICS_CRASH_REPORTS") {
         o.diagnostics_crash_reports = parse_bool(&v, "THEGN_DIAGNOSTICS_CRASH_REPORTS");
     }
@@ -7369,6 +7395,13 @@ impl Config {
             config_warn(diagnostic);
         }
         let mut cfg: Config = toml::from_str(&normalized.body).map_err(|e| format!("{e}"))?;
+        crate::instance::apply_resolved_channel_defaults_to_unset(
+            &mut cfg,
+            &crate::util::home(),
+            &crate::util::xdg_state_home(),
+            env.get("THEGN_CHANNEL").as_deref(),
+            &normalized.body,
+        );
         // The marker only ever lands on a parsed `[env.<name>]`, so a file
         // with none skips this second full parse of the body.
         if !cfg.env.is_empty() {
@@ -7455,6 +7488,7 @@ impl Config {
         }
 
         let update_check_env = apply_env_duration_checked(&mut cfg, env);
+        apply_generic_env(&mut cfg, env);
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
@@ -7494,7 +7528,14 @@ impl Config {
             Err(e) => {
                 config_warn(&format!("parse error: {e}; using defaults"));
                 let mut cfg = Config::default();
+                crate::instance::apply_resolved_channel_defaults(
+                    &mut cfg,
+                    &crate::util::home(),
+                    &crate::util::xdg_state_home(),
+                    env.get("THEGN_CHANNEL").as_deref(),
+                );
                 let update_check_env = apply_env_duration_checked(&mut cfg, env);
+                apply_generic_env(&mut cfg, env);
                 for ov in cli_overrides {
                     let Some((key, val)) = ov.split_once('=') else {
                         if let Some(key) = Self::known_cli_override_key(ov) {
@@ -7774,7 +7815,7 @@ impl Config {
                     hints: vec![],
                     provider: None,
                     harness: None,
-                    resume: false,
+                    resume: true,
                     route_via_proxy: false,
                     model: None,
                     env: Default::default(),
@@ -8889,6 +8930,7 @@ impl Config {
             "base_branch" => self.base_branch.clone(),
             "branch_prefix" => self.branch_prefix.clone(),
             "default_folder" => self.default_folder.clone().unwrap_or_default(),
+            "channel" => self.channel.map(|c| c.to_string()).unwrap_or_default(),
             "picker" => self.picker.to_string(),
             "worktree_mode" => self.worktree_mode.to_string(),
             "name_scheme" => self.name_scheme.to_string(),
@@ -9259,8 +9301,8 @@ mod usage_default_tests {
             !cfg.allow_network,
             "no credentialed fetch until the user opts in"
         );
-        let omitted: Config = toml::from_str("profile = \"default\"\n")
-            .expect("config without a usage table parses");
+        let omitted: Config =
+            toml::from_str("profile = \"default\"\n").expect("config without a usage table parses");
         assert!(omitted.usage.enabled);
         assert!(omitted.usage.statusbar);
         assert!(!omitted.usage.allow_network);
@@ -9285,8 +9327,8 @@ mod usage_default_tests {
         );
         assert!(shipped.usage.enabled, "fresh installs gather local usage");
 
-        let opted_out: Config = toml::from_str("[usage]\nenabled = false\n")
-            .expect("usage opt-out parses");
+        let opted_out: Config =
+            toml::from_str("[usage]\nenabled = false\n").expect("usage opt-out parses");
         assert!(!opted_out.usage.enabled, "explicit opt-out disables usage");
     }
 

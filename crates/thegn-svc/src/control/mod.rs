@@ -53,6 +53,7 @@ mod idempotency_http;
 pub mod iroh;
 #[cfg(feature = "iroh")]
 mod iroh_session;
+pub mod lead_audit;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
@@ -63,6 +64,7 @@ pub mod route_types;
 pub mod routes;
 pub mod stream_guard;
 #[cfg(test)]
+#[path = "tests.rs"]
 pub(super) mod tests;
 pub mod ws_policy;
 pub mod ws_ticket;
@@ -90,25 +92,25 @@ pub use thegn_core::control_dto::{
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 pub use thegn_core::control_dto::{
+    AutomationTestReply, AutomationTestRequest, CiLogsReply, PushedNote, SessionSearchHit,
+    SessionSearchReply, ToolRunRequest, ZoneAssignReply, ZoneListReply, ZoneListReq,
+};
+pub use thegn_core::control_dto::{
     CiLogsQuery, CiRunsQuery, CiRunsReply, CommitBody, EmptyRequest, FolderAssignReq,
     GitFileStatus, GitStatusReply, IssuesQuery, MergeBody, PrQueueQuery, PrStatusReply,
-    PrStatusRow, ProfileEnvReply, ProfileServerEnv, SandboxProfileQuery,
-    SandboxProfileReply, StageBody, WorktreeCreateReq, WorktreeQuery,
+    PrStatusRow, ProfileEnvReply, ProfileServerEnv, SandboxProfileQuery, SandboxProfileReply,
+    StageBody, WorktreeCreateReq, WorktreeQuery,
 };
 pub use thegn_core::control_dto::{
     ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
     ShareStartReq, ShareStopReply, ShareStopReq,
 };
-pub use thegn_core::control_dto::{
-    AutomationTestReply, AutomationTestRequest, CiLogsReply, PushedNote,
-    SessionSearchHit, SessionSearchReply, ToolRunRequest, ZoneAssignReply, ZoneListReply,
-    ZoneListReq,
-};
 /// Typed calendar-topic bodies are re-exported with the other control wire
 /// DTOs so HTTP, CLI and thin clients share one published schema.
 pub use thegn_core::view::{
-    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, PipelineRowView,
-    PipelineView, PluginCountersView, PluginSegmentView, PluginsView, ShareViewItem, SharesView,
+    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, ContainerViewItem,
+    ContainersView, PipelineRowView, PipelineView, PluginCountersView, PluginSegmentView,
+    PluginsView, ShareViewItem, SharesView,
 };
 
 /// Metadata-only description of one embedded or configured skill. The control
@@ -394,7 +396,6 @@ pub struct IssueListing {
     pub complete: bool,
     pub incomplete: Vec<IssueListGap>,
 }
-
 
 /// Extract the worktree encoded in an agent-hook notification source.
 ///

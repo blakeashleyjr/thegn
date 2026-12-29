@@ -1,0 +1,8 @@
+{
+  "change": "vercel-egress-deny-default",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [],
+  "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
+  "summary": "Vercel sandboxes deny network egress by default, with a registries preset, allow-all, explicit allow lists, and a setup-wizard choice."
+}

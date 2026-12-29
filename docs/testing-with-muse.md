@@ -238,7 +238,9 @@ intentional UI change run `just e2e-update`, then review the diff under
 change. Treat the full `just e2e` suite as final UI validation: run it after the
 change is settled, not after every small edit. `just e2e-update` is likewise an
 intentional baseline update followed by review; run `just e2e` again afterward
-to verify the reviewed baselines.
+to verify the reviewed baselines. Baselines are recorded on Linux only; on darwin
+`just e2e` skips snapshot diffs (it prints a notice) while the semantic asserts
+and the log guard still run.
 
 To run the same gate with an already-built binary (for example, one produced
 by a remote native build runner), set `THEGN_E2E_BINARY` to its executable path:
@@ -276,10 +278,9 @@ blanks whatever the regex matches; a `rect` mask blanks an area.
 
 Untested at the time of writing; expected first-contact items:
 
-- Baselines are `__linux`-suffixed. The first `just e2e` on a Mac fails with
-  "missing baseline"; run `just e2e-update` to record `__macos` ones and
-  commit them alongside (muse's font and renderer are deterministic, so text
-  baselines should match byte-for-byte — a diff there is a real difference).
+- Baselines are `__linux`-suffixed. On a Mac `just e2e` skips snapshot diffs
+  (it records throwaway baselines in a temp dir and prints a notice), so only
+  the semantic asserts and the log guard run there.
 - `31-daemon-panes.yaml` cleans up through `thegn daemon stop` and waits for
   the resolved endpoint socket to disappear; this cleanup does not depend on
   `/proc/<pid>/environ`.

@@ -1377,6 +1377,7 @@ exec_env = "vercel"
     #[test]
     fn transport_retry_rejects_an_empty_signature_and_a_zero_attempt_budget() {
         let mut cfg = Config::default();
+        cfg.pipeline.transport_retry.enabled = true;
         cfg.pipeline.transport_retry.max_attempts = 0;
         let errs = validate_pipeline(&cfg);
         assert!(
@@ -2071,7 +2072,9 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
         // that was never established. An unknown entry is an error now.
         let mut s = stage("code", None);
         s.requires = vec!["approval".into(), "nonsense".into()];
-        let err = s.parsed_requires().expect_err("unknown entry must be rejected");
+        let err = s
+            .parsed_requires()
+            .expect_err("unknown entry must be rejected");
         assert!(err.contains("nonsense"), "{err}");
     }
 }

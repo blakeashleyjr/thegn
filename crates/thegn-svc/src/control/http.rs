@@ -101,8 +101,8 @@ pub struct ControlState {
     pub device_token_max_secs: u64,
 }
 
-/// Per-listener state shared by clones of one control listener: the event
-/// stream lifecycle counters (test-visible) and the listener's [`HostPolicy`].
+/// Per-listener state: the event stream lifecycle counters (test-visible) and
+/// pairing admission, shared by every clone, and the listener's [`HostPolicy`].
 ///
 /// The Host policy rides here rather than as a `ControlState` field because
 /// `ControlState` is built by struct literal in several external test rigs, so
@@ -110,20 +110,22 @@ pub struct ControlState {
 /// literal valid and means "no Host check", which is what the unix-socket
 /// listener wants.
 #[derive(Clone, Default)]
-pub struct EventStreamMetrics(Arc<EventStreamCounts>);
+pub struct EventStreamMetrics {
+    counts: Arc<EventStreamCounts>,
+    host_policy: Option<Arc<HostPolicy>>,
+}
 
 #[derive(Default)]
 struct EventStreamCounts {
     active: AtomicUsize,
     rejected: AtomicUsize,
-    host_policy: Option<HostPolicy>,
     pair: PairLimiter,
 }
 
 /// Unauthenticated `/v1/pair` admission (THE-4122): refill rate, burst, and
 /// concurrent redeems that may hold the control store at once.
-const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
-const PAIR_REDEEM_BURST: f64 = 20.0;
+pub(super) const PAIR_REDEEMS_PER_SEC: f64 = 10.0;
+pub(super) const PAIR_REDEEM_BURST: f64 = 20.0;
 const PAIR_REDEEM_CONCURRENCY: usize = 2;
 
 struct PairBucket {
@@ -183,42 +185,57 @@ impl EventStreamMetrics {
     /// Counters for a listener that refuses requests whose `Host` is not
     /// allowed by `policy` (DNS-rebinding defence for the TCP listener).
     pub fn with_host_policy(policy: HostPolicy) -> Self {
-        Self(Arc::new(EventStreamCounts {
-            host_policy: Some(policy),
-            ..Default::default()
-        }))
+        Self {
+            counts: Arc::default(),
+            host_policy: Some(Arc::new(policy)),
+        }
+    }
+
+    /// The same listener state for a sibling listener that also answers to
+    /// `name`. Counters and pairing admission stay shared, because both
+    /// listeners guard one credential store; every other foreign Host is still
+    /// refused. Without a policy there is nothing to widen.
+    #[must_use]
+    pub fn admitting_host(&self, name: &str) -> Self {
+        Self {
+            counts: Arc::clone(&self.counts),
+            host_policy: self
+                .host_policy
+                .as_ref()
+                .map(|policy| Arc::new(policy.with_name(name))),
+        }
     }
 
     /// The Host policy this listener enforces, if any.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
-        self.0.host_policy.as_ref()
+        self.host_policy.as_deref()
     }
 
     /// Admission for one unauthenticated pairing redeem (THE-4122).
     /// `None` means refuse with 429.
     fn admit_pair_redeem(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.0.pair.try_admit()
+        self.counts.pair.try_admit()
     }
 
     pub fn active(&self) -> usize {
-        self.0.active.load(Ordering::Relaxed)
+        self.counts.active.load(Ordering::Relaxed)
     }
 
     pub fn rejected(&self) -> usize {
-        self.0.rejected.load(Ordering::Relaxed)
+        self.counts.rejected.load(Ordering::Relaxed)
     }
 
     fn try_admit(&self, ctx: &AuthCtx) -> Option<EventStreamGuard> {
         if ctx.is_local_owner() {
             return Some(EventStreamGuard(None));
         }
-        let mut active = self.0.active.load(Ordering::Relaxed);
+        let mut active = self.counts.active.load(Ordering::Relaxed);
         loop {
             if active >= EVENT_STREAM_CONNECTION_CAP {
-                self.0.rejected.fetch_add(1, Ordering::Relaxed);
+                self.counts.rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            match self.0.active.compare_exchange_weak(
+            match self.counts.active.compare_exchange_weak(
                 active,
                 active + 1,
                 Ordering::AcqRel,
@@ -240,7 +257,7 @@ struct EventStreamGuard(Option<EventStreamMetrics>);
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
         if let Some(metrics) = &self.0 {
-            metrics.0.active.fetch_sub(1, Ordering::AcqRel);
+            metrics.counts.active.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -293,7 +310,10 @@ where
                 .extensions
                 .get::<OwnerCapability>()
                 .map(|cap| cap.0.clone()),
-            iroh_promotion: parts.extensions.get::<super::promotion::IrohPromotion>().cloned(),
+            iroh_promotion: parts
+                .extensions
+                .get::<super::promotion::IrohPromotion>()
+                .cloned(),
         })
     }
 }
@@ -328,6 +348,10 @@ pub fn router(state: ControlState) -> Router {
         axum::routing::delete(revoke_pairing_local),
     );
     let router = router.layer(axum::middleware::from_fn(normalize_http_rejection));
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        super::lead_audit::middleware,
+    ));
     let router = match cors {
         Some(layer) => router.layer(layer),
         None => router,
@@ -1142,7 +1166,7 @@ pub(super) async fn authenticate(
                 Ok(
                     auth::verify_detailed_with_lifetime(&*store, &token, now).and_then(
                         |(ctx, lifetime)| {
-                            let ctx = ctx.on_listener(lead_listener);
+                            let mut ctx = ctx.on_listener(lead_listener);
                             if ctx.lead_confined && lead_token_ttl_secs > 0 {
                                 auth::slide_lead_expiry_from(
                                     &*store,
@@ -1176,6 +1200,23 @@ pub(super) async fn authenticate(
                                     device_token_idle_secs,
                                     device_token_max_secs,
                                 );
+                            }
+                            if let Some(device) = &mut ctx.device
+                                && !device.policy.workspaces.is_empty()
+                            {
+                                match store.worktree_repo_roots() {
+                                    Ok(rows) => {
+                                        thegn_core::device_policy::admit_workspace_worktrees(
+                                            &mut device.policy,
+                                            rows.iter().map(|(worktree, root)| {
+                                                (worktree.as_str(), root.as_str())
+                                            }),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "device workspace registry lookup failed");
+                                    }
+                                }
                             }
                             Ok(ctx)
                         },
@@ -1331,7 +1372,10 @@ async fn authed_with(
 }
 
 fn device_target_verb(verb: Verb) -> bool {
-    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer)
+    matches!(
+        verb,
+        Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer
+    )
 }
 
 fn device_refusal(
@@ -1461,9 +1505,13 @@ pub(super) fn bad_request(message: &str) -> Response {
     )
 }
 
-/// Emit one audit record for an authenticated caller.
+/// Emit one audit record for an authenticated caller. A Lead-confined caller's
+/// record also feeds the Lead call log ([`super::lead_audit`]).
 pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
     emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if ctx.lead_confined {
+        super::lead_audit::note(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    }
 }
 
 /// Audit a Lead-confinement refusal decided after authentication (the
@@ -1472,6 +1520,7 @@ pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutco
 /// the transports use.
 pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
 }
 
 /// Audit a device-policy refusal decided by a handler after authentication.
@@ -1483,6 +1532,7 @@ pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &
 /// `sessions.input` into a worker the Lead opened), on the same path.
 pub fn audit_lead_allowed(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::Ok);
+    super::lead_audit::note(pairing_id, label, verb, target, AuditOutcome::Ok);
 }
 
 pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
@@ -1507,8 +1557,38 @@ pub(super) fn request_auth_from_parts(parts: &Parts) -> RequestAuth {
     }
 }
 
+/// Audit an idempotent replay. It stays out of the Lead call log: nothing ran,
+/// and the original call already has its row there.
 pub(super) fn audit_replayed(ctx: &AuthCtx, verb: Verb, target: &str) {
-    audit(ctx, verb, target, AuditOutcome::Replayed);
+    emit_audit(
+        &ctx.pairing_id,
+        &ctx.label,
+        verb,
+        target,
+        AuditOutcome::Replayed,
+    );
+}
+
+/// Audit a keyed call the idempotency layer refused before its handler ran.
+/// `target` may be only the request path, so the Lead call log gets the
+/// reply's text and no resource. Returns `response` intact.
+pub(super) async fn audit_keyed_refusal(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    verb: Verb,
+    target: &str,
+    outcome: AuditOutcome,
+    body: &[u8],
+    response: Response,
+) -> Response {
+    emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
+    if !ctx.lead_confined {
+        return response;
+    }
+    // As in the log's middleware, arguments are kept on the Lead listener only.
+    let body = state.lead_listener.then_some(body);
+    super::lead_audit::refused_early(&ctx.pairing_id, &ctx.label, verb, outcome, body, response)
+        .await
 }
 
 /// Emit an audit record for a rejected request with no resolvable caller (no
@@ -1788,6 +1868,11 @@ pub(super) async fn pair(
             ControlErrorCode::Unauthorized,
             "invalid, expired, or already-redeemed pairing code",
         ),
+        Err(e) if e.is::<auth::IrohRedeemRequired>() => error_json(
+            StatusCode::UNAUTHORIZED,
+            ControlErrorCode::Unauthorized,
+            &e.to_string(),
+        ),
         Err(e) => ControlError::Internal(e).into_response(),
     }
 }
@@ -2018,25 +2103,28 @@ pub(super) async fn revoke_pairing(
         return r;
     }
     let pid = id.clone();
-    let res = match with_store(&state.store, move |store| -> anyhow::Result<Option<Vec<String>>> {
-        let rows = store.pairings()?;
-        let mut revoked = vec![pid.clone()];
-        if rows
-            .iter()
-            .any(|row| row.pairing_id == pid && row.kind == "code")
-        {
-            revoked.extend(
-                rows.iter()
-                    .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
-                    .map(|row| row.pairing_id.clone()),
-            );
-        }
-        // `Some(cascade)` when the row changed: the pairing and, for a code,
-        // the tokens redeemed from it, each announced on the feed.
-        store
-            .revoke_pairing(&pid, now_ms())
-            .map(|changed| changed.then_some(revoked))
-    })
+    let res = match with_store(
+        &state.store,
+        move |store| -> anyhow::Result<Option<Vec<String>>> {
+            let rows = store.pairings()?;
+            let mut revoked = vec![pid.clone()];
+            if rows
+                .iter()
+                .any(|row| row.pairing_id == pid && row.kind == "code")
+            {
+                revoked.extend(
+                    rows.iter()
+                        .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
+                        .map(|row| row.pairing_id.clone()),
+                );
+            }
+            // `Some(cascade)` when the row changed: the pairing and, for a code,
+            // the tokens redeemed from it, each announced on the feed.
+            store
+                .revoke_pairing(&pid, now_ms())
+                .map(|changed| changed.then_some(revoked))
+        },
+    )
     .await
     {
         Ok(res) => res,
@@ -2244,6 +2332,7 @@ pub(super) async fn me(State(state): State<ControlState>, headers: HeaderMap) ->
                         "kind": row.device_kind,
                         "capabilities": &device.policy.capabilities,
                         "worktrees": &device.policy.worktrees,
+                        "workspaces": &device.policy.workspaces,
                         "max_input_bytes": device.policy.max_input_bytes,
                         "input_agent_panes_only": device.policy.input_agent_panes_only,
                     },
@@ -4649,14 +4738,20 @@ pub(super) async fn plugins_status(
 
 /// `POST /v1/daemon/shutdown` — gracefully stop the daemon (admin scope). Local
 /// unix-socket peers reach it through implicit admin; TCP callers need an
-/// admin-scoped token. The response is sent before the graceful drain
-/// completes (the shutdown only notifies; axum finishes in-flight requests).
+/// admin-scoped token. The response is sent after the sessions have drained and
+/// the daemon has been told to exit. The drain runs in its own task: a caller
+/// that disconnects drops this handler, and an abandoned drain would leave a
+/// daemon that still answers `/health` but refuses every open.
 pub(super) async fn shutdown(State(state): State<ControlState>, headers: HeaderMap) -> Response {
     if let Err(r) = authed(&state, &headers, Verb::Shutdown).await {
         return r;
     }
-    state.api.shutdown().await;
-    axum::Json(json!({ "shutdown": true })).into_response()
+    let api = Arc::clone(&state.api);
+    match tokio::spawn(async move { api.shutdown().await }).await {
+        Ok(()) => axum::Json(json!({ "shutdown": true })).into_response(),
+        Err(join) => ControlError::Internal(anyhow::anyhow!("daemon shutdown task failed: {join}"))
+            .into_response(),
+    }
 }
 
 // ── streams ─────────────────────────────────────────────────────────────────
@@ -4953,12 +5048,24 @@ pub(super) fn forbidden_topic_response(topic: &str) -> Response {
 /// waits on `/v1/events` makes no other call, so without this the stream's own
 /// re-check would close it at the TTL ("credential revoked") and the
 /// reconnect would fail on the expired token. Call after the credential is
-/// confirmed live; a no-op for anyone but a confined caller with a TTL.
-fn slide_lead_on_recheck(store: &Mutex<dyn ControlStore + Send>, ctx: &AuthCtx, ttl_secs: u64) {
-    if ctx.lead_confined && ttl_secs > 0 {
-        let store = store.lock().unwrap_or_else(|p| p.into_inner());
-        auth::slide_lead_expiry(&*store, ctx, now_ms(), ttl_secs);
+/// confirmed live; a no-op for anyone but a confined caller with a TTL. The
+/// store lock and SQLite write run on the blocking pool.
+pub(super) async fn slide_lead_on_recheck(
+    store: &Arc<Mutex<dyn ControlStore + Send>>,
+    ctx: &AuthCtx,
+    ttl_secs: u64,
+) {
+    if !ctx.lead_confined || ttl_secs == 0 {
+        return;
     }
+    let store = Arc::clone(store);
+    let ctx = ctx.clone();
+    // best-effort: a failed slide only shortens the token; the next tick retries.
+    let _ = tokio::task::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        auth::slide_lead_expiry(&*store, &ctx, now_ms(), ttl_secs);
+    })
+    .await;
 }
 
 /// `GET /v1/views/{topic}` — one topic's current body as JSON. Read scope.
@@ -5114,7 +5221,7 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                 if alive != Some(true) {
                     continue;
                 }
-                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs);
+                slide_lead_on_recheck(&state.store, &ctx, state.lead_token_ttl_secs).await;
                 if !send_stream_frame(&mut socket, Message::Ping(Default::default())).await {
                     return;
                 }
@@ -6212,6 +6319,40 @@ mod tests {
         assert_eq!(metrics.rejected(), 1);
         drop(held);
         assert!(metrics.try_admit(&admitted).is_some());
+    }
+
+    /// THE-4630: the Iroh listener's copy of the TCP state gains one Host name
+    /// and nothing else.
+    #[test]
+    fn a_sibling_listener_host_keeps_pairing_admission_and_origin_checks() {
+        const NATIVE: &str = "thegn-iroh";
+        let tcp = EventStreamMetrics::with_host_policy(HostPolicy::default());
+        let sibling = tcp.admitting_host(NATIVE);
+
+        // One credential store, one limiter: TCP redeems use up the sibling's.
+        let held: Vec<_> = (0..PAIR_REDEEM_CONCURRENCY)
+            .map(|_| tcp.admit_pair_redeem().expect("under the cap"))
+            .collect();
+        assert!(sibling.admit_pair_redeem().is_none(), "a second limiter");
+        drop(held);
+        assert!(sibling.admit_pair_redeem().is_some());
+
+        let policy = sibling.host_policy().expect("the policy is kept");
+        assert!(policy.allows(Some(NATIVE)));
+        assert!(!policy.allows(Some("evil.example")));
+        // A rebound page agrees with its own Host, so only the policy stops it.
+        let page = Some("http://evil.example");
+        for host in ["evil.example", NATIVE] {
+            assert!(
+                !origin_allowed(page, Some(host), &[], Some(policy)),
+                "{host}"
+            );
+        }
+
+        let original = tcp.host_policy().expect("the TCP policy");
+        assert!(!original.allows(Some(NATIVE)), "TCP does not gain the name");
+        let open = EventStreamMetrics::default().admitting_host(NATIVE);
+        assert!(open.host_policy().is_none(), "no policy stays no policy");
     }
 
     #[test]

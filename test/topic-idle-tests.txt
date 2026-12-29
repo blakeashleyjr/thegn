@@ -16,4 +16,6 @@ notifications
 calendar
 pipeline
 shares
+containers
+lead
 plugins

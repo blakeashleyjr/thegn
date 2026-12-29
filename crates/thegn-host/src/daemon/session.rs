@@ -665,7 +665,11 @@ impl SessionActor {
                     Some(PaneEvent::Output(_, bytes)) => self.on_output(&bytes),
                     Some(PaneEvent::Exit(_, code)) => break (code, true),
                     // Compositor-relay-only events; a PTY reader never emits them.
-                    Some(PaneEvent::SessionFallback(_) | PaneEvent::Reattached(_)) => {}
+                    Some(
+                        PaneEvent::SessionFallback(_)
+                        | PaneEvent::Reattached(_)
+                        | PaneEvent::DaemonOpenFailed(..),
+                    ) => {}
                     None => break (None, true), // reader gone ⇒ child already EOF'd
                 },
                 () = sleep_until_opt(next_tick) => {
@@ -2714,9 +2718,10 @@ mod tests {
         let pid = built.actor.pty.pid.expect("test shell pid");
         built.actor.meta.pid = Some(pid);
         built.actor.pty.process.set_before_signal_hook(move || {
-            // SAFETY: pid is the still-owned PTY child in this test.
-            let result = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            assert_eq!(result, 0, "kill shell at the suspend signal boundary");
+            assert!(
+                crate::platform::kill_test_child(pid),
+                "kill shell at the suspend signal boundary"
+            );
         });
         let h = built.harness;
         tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));

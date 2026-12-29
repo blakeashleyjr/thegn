@@ -511,23 +511,12 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
         let script = wrapper_script(&exe, &dir, tool);
         // Read through the pinned directory so an unchanged wrapper can keep
         // its existing permissions without following a planted symlink.
-        let up_to_date = pinned
-            .read_regular(std::ffi::OsStr::new(tool))
-            .is_ok_and(|(bytes, permissions)| {
-                let executable = {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        permissions.mode() & 0o111 != 0
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = permissions;
-                        true
-                    }
-                };
-                bytes == script.as_bytes() && executable
-            });
+        let up_to_date =
+            pinned
+                .read_regular(std::ffi::OsStr::new(tool))
+                .is_ok_and(|(bytes, permissions)| {
+                    bytes == script.as_bytes() && crate::platform::has_exec_bits(&permissions)
+                });
         if up_to_date {
             continue;
         }

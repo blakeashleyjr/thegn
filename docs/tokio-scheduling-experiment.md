@@ -32,10 +32,10 @@ and [Builder API](https://docs.rs/tokio/1.54.1/tokio/runtime/struct.Builder.html
 
 There are two plausible opt-in probe choices:
 
-| Probe | Coverage | Cost and boundary |
-| --- | --- | --- |
-| Minimal Tokio runtime-metrics probe | Runtime-wide stable gauges and counters; with unstable flags, schedule-latency and poll-time histograms plus blocking-pool and per-worker queue indicators. | Requires rebuilding Tokio with `tokio_unstable`; schedule latency also needs the crate feature and builder opt-in. Histograms observe runtime tasks, not synchronous host-loop work. Poll histograms add two `Instant::now()` calls per poll. |
-| `tokio-metrics` 0.5.2 `RuntimeMonitor` | Interval deltas over metrics available from the Tokio handle. | Does not make Tokio unstable measurements stable; it adds a dependency, iterator sampling, and a sampling task. It remains runtime-wide and cannot correlate one input with one task wait. |
+| Probe                                                 | Coverage                                                                                                                                                                                                           | Cost and boundary                                                                                                                                                                                                                                                                                                                          |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Minimal Tokio runtime-metrics probe                   | Runtime-wide stable gauges and counters; with unstable flags, schedule-latency and poll-time histograms plus blocking-pool and per-worker queue indicators.                                                        | Requires rebuilding Tokio with `tokio_unstable`; schedule latency also needs the crate feature and builder opt-in. Histograms observe runtime tasks, not synchronous host-loop work. Poll histograms add two `Instant::now()` calls per poll.                                                                                              |
+| `tokio-metrics` 0.5.2 `RuntimeMonitor`                | Interval deltas over metrics available from the Tokio handle.                                                                                                                                                      | Does not make Tokio unstable measurements stable; it adds a dependency, iterator sampling, and a sampling task. It remains runtime-wide and cannot correlate one input with one task wait.                                                                                                                                                 |
 | `tokio-metrics` 0.5.2 `TaskMonitor` / `FutureMonitor` | Explicitly wrapped futures report first-poll delay, scheduled wait, poll duration, slow-poll counts, and long-delay counts. A `FutureMonitor` can isolate a selected future while its parent task is instrumented. | Covers only wrapped tasks/futures, so it misses uninstrumented runtime work. It measures elapsed durations around polls and scheduling; those durations can include OS descheduling or synchronous blocking. Wrapping and per-poll bookkeeping add overhead, which must be measured. It does not require Tokio's unstable runtime metrics. |
 
 The minimal selected-future probe is the narrowest way to associate schedule
@@ -69,15 +69,15 @@ and Tokio rollups are independent summaries and cannot be joined after capture.
 The capture design therefore describes the minimum additional probe required
 before a live interactive attribution can be claimed.
 
-| Suspected cost | Evidence available now or from the proposed capture | Boundary / limitation |
-| --- | --- | --- |
-| Tokio scheduling | Current `global_queue_depth`, live-task count, worker busy duration and park counters where supported; a selected-future probe can report scheduled wait and long delays. | Runtime gauges are not per-task. Selected-future metrics cover only wrapped futures and do not cover synchronous host input/render work. |
-| Blocking-pool wait | Existing shared `sched_wait_*` measures the application's admission layer. An opt-in direct `spawn_blocking` submission/start pair can measure that operation's elapsed queue/admission delay; unstable Tokio metrics can add blocking-pool depth and thread indicators. | Shared admission is not Tokio's blocking pool. Queue depth alone is not an individual wait measurement. |
-| Synchronous UI work | `cpu_loop_ms`, loop active time, input-to-frame and input-to-sink rollups; linked capture events can show an input's host-loop and writer boundaries. | The host input/render loop is synchronous. Tokio scheduling histograms do not measure a stall inside it. |
-| Hydration and panel fan-out | `cpu_hydrate_child_ms` is in-process thread CPU on scoped hydration and panel fan-out threads. `cpu_children_reaped_ms` is separately reaped subprocess CPU. Hydration event spans can provide elapsed wall time for a linked operation. | Thread CPU is not elapsed duration. Wall time can include blocking I/O and OS descheduling. The process aggregate does not identify one operation. |
-| Writer and terminal sink | `writer_queue_*`, `writer_write_*`, `writer_completion_*`, and `writer_input_*`; linked events can associate successful writer completion with an input cohort where the flow preserves that ID. | A successful sink write/flush is not physical terminal paint. Existing histograms have no event IDs. |
-| Useful execution | Existing scoped thread CPU and process CPU; a selected future's poll duration is elapsed wall time around polls. | Poll duration is not CPU time and can contain blocking or OS descheduling. Process CPU covers all host threads and cannot identify useful task work. |
-| OS scheduling | Linux thread census context-switch and CPU deltas where supported. | These do not establish per-thread runnable delay. macOS does not expose the same `/proc` census, and elapsed wait cannot separate OS runnable delay from other elapsed time without platform-specific scheduler tracing. |
+| Suspected cost              | Evidence available now or from the proposed capture                                                                                                                                                                                                                      | Boundary / limitation                                                                                                                                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Tokio scheduling            | Current `global_queue_depth`, live-task count, worker busy duration and park counters where supported; a selected-future probe can report scheduled wait and long delays.                                                                                                | Runtime gauges are not per-task. Selected-future metrics cover only wrapped futures and do not cover synchronous host input/render work.                                                                                 |
+| Blocking-pool wait          | Existing shared `sched_wait_*` measures the application's admission layer. An opt-in direct `spawn_blocking` submission/start pair can measure that operation's elapsed queue/admission delay; unstable Tokio metrics can add blocking-pool depth and thread indicators. | Shared admission is not Tokio's blocking pool. Queue depth alone is not an individual wait measurement.                                                                                                                  |
+| Synchronous UI work         | `cpu_loop_ms`, loop active time, input-to-frame and input-to-sink rollups; linked capture events can show an input's host-loop and writer boundaries.                                                                                                                    | The host input/render loop is synchronous. Tokio scheduling histograms do not measure a stall inside it.                                                                                                                 |
+| Hydration and panel fan-out | `cpu_hydrate_child_ms` is in-process thread CPU on scoped hydration and panel fan-out threads. `cpu_children_reaped_ms` is separately reaped subprocess CPU. Hydration event spans can provide elapsed wall time for a linked operation.                                 | Thread CPU is not elapsed duration. Wall time can include blocking I/O and OS descheduling. The process aggregate does not identify one operation.                                                                       |
+| Writer and terminal sink    | `writer_queue_*`, `writer_write_*`, `writer_completion_*`, and `writer_input_*`; linked events can associate successful writer completion with an input cohort where the flow preserves that ID.                                                                         | A successful sink write/flush is not physical terminal paint. Existing histograms have no event IDs.                                                                                                                     |
+| Useful execution            | Existing scoped thread CPU and process CPU; a selected future's poll duration is elapsed wall time around polls.                                                                                                                                                         | Poll duration is not CPU time and can contain blocking or OS descheduling. Process CPU covers all host threads and cannot identify useful task work.                                                                     |
+| OS scheduling               | Linux thread census context-switch and CPU deltas where supported.                                                                                                                                                                                                       | These do not establish per-thread runnable delay. macOS does not expose the same `/proc` census, and elapsed wait cannot separate OS runnable delay from other elapsed time without platform-specific scheduler tracing. |
 
 All `Instant` deltas are monotonic within the process, but the current log
 timestamps are wall-clock formatted. A joining probe must log the common
@@ -121,6 +121,7 @@ the linked diagnostic events from the on arm.
    submitted-frame and input-to-sink outcomes outside the process. Save its
    raw timestamps and outcome counts. Do not use rollup summaries from this
    arm because accounting is intentionally off.
+
 3. For the on arm, enable an INFO-capable host file sink and select the perf
    target at INFO. The host writes to
    `$XDG_STATE_HOME/thegn/logs/thegn.log` (defaulting to
@@ -135,6 +136,7 @@ the linked diagnostic events from the on arm.
    Preserve the raw log and runner timestamps. Report input/frame/sink counts,
    histogram sample counts, and p50/p95/p99 only when their sample thresholds
    in [the benchmark protocol](performance-benchmark-protocol.md) are met.
+
 4. Randomize order within each off/on pair, restore the fixture between runs,
    and repeat the same number of pairs. Report every pair, paired median deltas
    for the independent outcomes, rollup/probe sample counts, and the overhead
@@ -161,12 +163,12 @@ production interactive tail. The observation can include OS descheduling, so
 it does not separate Tokio queue residence from OS runnable delay. This lane
 could not run the fixture because build and test commands are prohibited here.
 
-| Receipt field | Result |
-| --- | --- |
-| Supported runner / commit | Not run / not available in this lane |
-| Injected worker delay | 150 ms (fixture configuration) |
-| Observed enqueue-to-start duration | Not measured |
-| Attribution demonstrated by a run | Not available; fixture is expected to show worker unavailability, but no observed result is claimed |
+| Receipt field                      | Result                                                                                              |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Supported runner / commit          | Not run / not available in this lane                                                                |
+| Injected worker delay              | 150 ms (fixture configuration)                                                                      |
+| Observed enqueue-to-start duration | Not measured                                                                                        |
+| Attribution demonstrated by a run  | Not available; fixture is expected to show worker unavailability, but no observed result is claimed |
 
 ## Follow-ups
 

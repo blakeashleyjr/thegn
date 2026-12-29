@@ -37,11 +37,7 @@ impl Git {
         output.status.success().then_some(())?;
         let stdout = String::from_utf8(output.stdout).ok()?;
         // Preserve significant whitespace (a Git directory may end in a space).
-        Some(
-            stdout
-                .trim_end_matches(['\r', '\n'])
-                .to_owned(),
-        )
+        Some(stdout.trim_end_matches(['\r', '\n']).to_owned())
     }
 }
 

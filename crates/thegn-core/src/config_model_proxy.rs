@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{config_enum, config_warn};
+use crate::seam::Kind;
 use crate::secretref::{BareAs, SecretRef};
 
 config_enum! {
@@ -88,12 +89,14 @@ pub struct ProviderEntry {
     pub inflight_cap: u32,
     /// Known context window in tokens (0 = unknown, never skipped).
     pub context_limit: usize,
-    /// Price per 1M input tokens (USD). Non-zero (and not `subscription`) marks
-    /// the provider cost-bearing.
+    /// Price per 1M input tokens (USD). Required for hard cost caps on routed
+    /// non-subscription lanes; without rates or `subscription = true`, cost is
+    /// unknown and the lane sorts last under `cost_aware`.
     pub input_usd_per_mtok: f64,
     /// Price per 1M output tokens (USD).
     pub output_usd_per_mtok: f64,
     /// Flat-rate subscription/OAuth lane — accounts every request at $0 marginal.
+    /// Without this or a usable price, cost is unknown and `cost_aware` sorts last.
     pub subscription: bool,
     /// Per-provider default request-body params merged for keys the caller left
     /// unset (caller values always win).
@@ -241,8 +244,13 @@ impl BudgetConfig {
 pub struct ModelProxyConfig {
     /// Opt-in switch. Nothing runs, spawns, writes, or renders when false.
     pub enabled: bool,
-    /// Listen address. Loopback default; a non-loopback bind draws a warning.
+    /// Listen address. Loopback default; a non-loopback bind is refused unless
+    /// `allow_non_loopback` is set.
     pub listen: String,
+    /// Permit a non-loopback `listen`. Off by default: the proxy meters real spend
+    /// and its auxiliary routes trust only the host token, so exposing it must be
+    /// deliberate.
+    pub allow_non_loopback: bool,
     /// Global lane-ordering strategy (per-route `strategy` overrides it).
     pub routing: RoutingStrategy,
     /// Factor `[usage]` account headroom into lane ordering.
@@ -274,6 +282,7 @@ impl Default for ModelProxyConfig {
         ModelProxyConfig {
             enabled: false,
             listen: "127.0.0.1:8383".to_string(),
+            allow_non_loopback: false,
             routing: RoutingStrategy::Sequential,
             usage_aware: false,
             last_resort: false,
@@ -315,13 +324,13 @@ fn base_url_is_loopback_http(base_url: &str) -> bool {
     if url.scheme() != "http" {
         return false;
     }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+    // The typed host, not `host_str`: that keeps an IPv6 literal's brackets.
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 /// Whether the proxy daemon can resolve this ref: it reads only `env:` and
@@ -331,13 +340,32 @@ fn daemon_resolvable(secret: &SecretRef) -> bool {
 }
 
 impl ModelProxyConfig {
-    /// Whether `listen` binds a loopback (or unspecified-but-local) address.
+    /// Whether `listen` binds a loopback address. An unspecified address
+    /// (`0.0.0.0`, `[::]`) is not loopback.
     pub fn listen_is_loopback(&self) -> bool {
         match self.listen.parse::<std::net::SocketAddr>() {
             Ok(addr) => addr.ip().is_loopback(),
             // Unparseable is caught by `validate`; treat as non-loopback here so
             // the advisory still fires.
             Err(_) => false,
+        }
+    }
+
+    /// Why `listen` must not be bound: it is unparseable, or it is not loopback
+    /// and `allow_non_loopback` is unset. Ignores `enabled`, so the host and
+    /// the daemon can enforce it wherever a listener is started or accepted.
+    pub fn listen_error(&self) -> Option<String> {
+        match self.listen.parse::<std::net::SocketAddr>() {
+            Err(_) => Some(format!(
+                "[model_proxy] listen = {:?} is not a valid host:port",
+                self.listen
+            )),
+            Ok(addr) if !self.allow_non_loopback && !addr.ip().is_loopback() => Some(format!(
+                "[model_proxy] listen = {:?} is not loopback; set allow_non_loopback = true \
+                 to expose the metered proxy deliberately",
+                self.listen
+            )),
+            Ok(_) => None,
         }
     }
 
@@ -387,8 +415,10 @@ impl ModelProxyConfig {
             let has_key_reference = std::iter::once(&p.api_key)
                 .chain(p.api_keys.iter())
                 .any(|key| SecretRef::parse(key.trim(), BareAs::Literal).is_configured());
-            if matches!(p.kind, ModelProviderKind::Openai | ModelProviderKind::Anthropic)
-                && has_key_reference
+            if matches!(
+                p.kind,
+                ModelProviderKind::Openai | ModelProviderKind::Anthropic
+            ) && has_key_reference
                 && !base_url_is_https(&p.base_url)
                 && !base_url_is_loopback_http(&p.base_url)
             {
@@ -477,12 +507,7 @@ impl ModelProxyConfig {
                 }
             }
         }
-        if self.listen.parse::<std::net::SocketAddr>().is_err() {
-            errs.push(format!(
-                "[model_proxy] listen = {:?} is not a valid host:port",
-                self.listen
-            ));
-        }
+        errs.extend(self.listen_error());
         // SecretRef-only keys: a raw literal is refused, naming the provider.
         for p in &self.providers {
             for raw in std::iter::once(&p.api_key).chain(p.api_keys.iter()) {
@@ -567,6 +592,46 @@ impl ModelProxyConfig {
                 ));
             }
         }
+        let hard_cost_cap = self.budget.enabled
+            && matches!(
+                self.budget.on_breach,
+                BudgetBreach::Refuse | BudgetBreach::Downgrade
+            )
+            && self
+                .budget
+                .scopes
+                .values()
+                .any(|limit| limit.cost_usd.is_some());
+        if hard_cost_cap {
+            let mut reported = std::collections::HashSet::new();
+            for route in &self.routes {
+                for backend in &route.backends {
+                    let Some(provider) = self
+                        .providers
+                        .iter()
+                        .rev()
+                        .find(|provider| provider.name == backend.provider)
+                    else {
+                        // The route validation above already reports unknown providers.
+                        continue;
+                    };
+                    if !provider.kind.is_reserved()
+                        && !provider.subscription
+                        && provider.input_usd_per_mtok <= 0.0
+                        && reported.insert((route.name.as_str(), provider.name.as_str()))
+                    {
+                        errs.push(format!(
+                            "[model_proxy.budget] on_breach = {:?} with a cost_usd cap needs priced lanes: \
+                             route {:?} backend provider {:?} has no input_usd_per_mtok \
+                             (set its rates or mark it subscription = true)",
+                            self.budget.on_breach.as_str(),
+                            route.name,
+                            provider.name
+                        ));
+                    }
+                }
+            }
+        }
         // Aliases must target a real route (or the reserved @auto).
         let route_names: std::collections::HashSet<&str> =
             self.routes.iter().map(|r| r.name.as_str()).collect();
@@ -583,10 +648,12 @@ impl ModelProxyConfig {
     /// Soft advisories (surfaced by `thegn doctor` and at startup, never fatal).
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.enabled && !self.listen_is_loopback() {
+        // A refused or unparseable listen is an error, not an exposure advisory.
+        if self.enabled && !self.listen_is_loopback() && self.listen_error().is_none() {
             out.push(format!(
-                "[model_proxy] listen = {:?} is not loopback — the endpoint meters real \
-                 spend and holds no auth beyond attribution keys; expose it deliberately",
+                "[model_proxy] listen = {:?} is not loopback (allow_non_loopback = true) — the \
+                 endpoint meters real spend; inference needs attribution keys and /metrics, \
+                 /resolved, /stats need the host token",
                 self.listen
             ));
         }
@@ -910,7 +977,10 @@ mod tests {
                 ..Default::default()
             });
             let errors = c.validate().join(" ");
-            assert!(errors.contains("keyed") && errors.contains("must use https"), "{errors}");
+            assert!(
+                errors.contains("keyed") && errors.contains("must use https"),
+                "{errors}"
+            );
 
             let mut c = ModelProxyConfig {
                 enabled: true,
@@ -1035,15 +1105,48 @@ mod tests {
     }
 
     #[test]
-    fn non_loopback_listen_warns_not_errors() {
+    fn non_loopback_listen_is_refused_without_opt_in() {
+        for listen in ["0.0.0.0:8383", "[::]:8383"] {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                listen: listen.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                c.validate(),
+                [format!(
+                    "[model_proxy] listen = {listen:?} is not loopback; set \
+                     allow_non_loopback = true to expose the metered proxy deliberately"
+                )]
+            );
+
+            c.allow_non_loopback = true;
+            assert!(c.validate().is_empty(), "{:?}", c.validate());
+            assert_eq!(c.warnings().len(), 1);
+            assert!(c.warnings()[0].contains("not loopback"));
+        }
+    }
+
+    #[test]
+    fn disabled_non_loopback_listen_is_not_an_error() {
         let c = ModelProxyConfig {
-            enabled: true,
+            enabled: false,
             listen: "0.0.0.0:8383".into(),
             ..Default::default()
         };
-        assert!(c.validate().is_empty()); // valid host:port, no hard error
-        assert_eq!(c.warnings().len(), 1);
-        assert!(c.warnings()[0].contains("not loopback"));
+        assert!(c.validate().is_empty());
+    }
+
+    #[test]
+    fn unparseable_listen_reports_one_error() {
+        let c = ModelProxyConfig {
+            enabled: true,
+            listen: "not-an-addr".into(),
+            ..Default::default()
+        };
+        let errs = c.validate();
+        assert_eq!(errs.iter().filter(|e| e.contains("listen")).count(), 1);
+        assert!(!errs.iter().any(|e| e.contains("allow_non_loopback")));
     }
 
     #[test]
@@ -1227,6 +1330,103 @@ mod tests {
                 .iter()
                 .any(|error| { error.contains("empty-tier") && error.contains("auto_max_tokens") })
         );
+    }
+
+    #[test]
+    fn hard_cost_cap_rejects_unpriced_routed_lane() {
+        for on_breach in [BudgetBreach::Refuse, BudgetBreach::Downgrade] {
+            let mut config = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            config.providers.push(provider("openrouter", "env:KEY"));
+            config.routes.push(RouteEntry {
+                name: "standard".into(),
+                backends: vec![RouteBackend {
+                    provider: "openrouter".into(),
+                    model: "pro".into(),
+                }],
+                ..Default::default()
+            });
+            config.budget.enabled = true;
+            config.budget.on_breach = on_breach;
+            config.budget.scopes.insert(
+                "global".into(),
+                BudgetLimit {
+                    cost_usd: Some(5.0),
+                    ..Default::default()
+                },
+            );
+
+            let errors = config.validate();
+            assert_eq!(
+                errors
+                    .iter()
+                    .filter(|error| error.contains("has no input_usd_per_mtok"))
+                    .count(),
+                1,
+                "{on_breach:?}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_cost_cap_accepts_priced_or_non_hard_budget_lanes() {
+        let mut config = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.providers.push(provider("openrouter", "env:KEY"));
+        config.routes.push(RouteEntry {
+            name: "standard".into(),
+            backends: vec![RouteBackend {
+                provider: "openrouter".into(),
+                model: "pro".into(),
+            }],
+            ..Default::default()
+        });
+        config.budget.enabled = true;
+        config.budget.on_breach = BudgetBreach::Refuse;
+        config.budget.scopes.insert(
+            "global".into(),
+            BudgetLimit {
+                cost_usd: Some(5.0),
+                ..Default::default()
+            },
+        );
+
+        let mut priced = config.clone();
+        priced.providers[0].input_usd_per_mtok = 1.0;
+        assert!(priced.validate().is_empty(), "{:?}", priced.validate());
+
+        let mut subscription = config.clone();
+        subscription.providers[0].subscription = true;
+        assert!(
+            subscription.validate().is_empty(),
+            "{:?}",
+            subscription.validate()
+        );
+
+        let mut warn = config.clone();
+        warn.budget.on_breach = BudgetBreach::Warn;
+        assert!(warn.validate().is_empty(), "{:?}", warn.validate());
+
+        let mut tokens_only = config.clone();
+        tokens_only
+            .budget
+            .scopes
+            .get_mut("global")
+            .unwrap()
+            .cost_usd = None;
+        assert!(
+            tokens_only.validate().is_empty(),
+            "{:?}",
+            tokens_only.validate()
+        );
+
+        let mut disabled = config;
+        disabled.budget.enabled = false;
+        assert!(disabled.validate().is_empty(), "{:?}", disabled.validate());
     }
 
     #[test]

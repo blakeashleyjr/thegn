@@ -3,7 +3,7 @@
 
 perf_macos_fd_count() { # $1 = pid -> open numeric descriptors
   local pid="${1:-}" output count
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
   output="$(lsof -nP -Ff -p "$pid" 2>/dev/null)" || return 1
   count="$(printf '%s\n' "$output" | awk -v pid="$pid" '
     /^p[0-9]+$/ { target = substr($0, 2) == pid }
@@ -15,7 +15,7 @@ perf_macos_fd_count() { # $1 = pid -> open numeric descriptors
 
 perf_macos_thread_count() { # $1 = pid -> live threads, including the main thread
   local pid="${1:-}" output count
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
   output="$(ps -M -o pid= -p "$pid" 2>/dev/null)" || return 1
   count="$(printf '%s\n' "$output" | awk -v pid="$pid" '
     NF && $1 == pid { count++ }
@@ -42,7 +42,7 @@ perf_macos_wait_thread_count_stable() { # $1=pid, $2=equal samples, $3=max sampl
 
 perf_ceiling_exceeded() { # observed ceiling -> 0 exceeded, 1 within, 2 invalid input
   local observed="${1:-}" ceiling="${2:-}"
-  [[ "$observed" =~ ^-?[0-9]+$ && "$ceiling" =~ ^[0-9]+$ ]] || return 2
+  [[ $observed =~ ^-?[0-9]+$ && $ceiling =~ ^[0-9]+$ ]] || return 2
   awk -v observed="$observed" -v ceiling="$ceiling" \
     'BEGIN { exit !(observed + 0 > ceiling + 0) }'
 }

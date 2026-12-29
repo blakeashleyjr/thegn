@@ -183,6 +183,25 @@ NOT authorize host execution. Every fallback MUST be reported truthfully: the
 containment reported for a launch MUST describe what that launch actually
 entered, never what was requested.
 
+`on_missing = "fail"` SHALL apply only after the explicit backend and every
+chain candidate have been tried. When only the host remains, including through a
+`host`/`none` chain entry, the affected launch or command MUST be refused with a
+message naming the policy. The process MUST NOT exit because of the refusal.
+
+#### Scenario: Missing policy refuses the launch, not the process
+
+- **WHEN** no runtime is available and `on_missing = "fail"`
+- **THEN** that launch or command is refused, even if `backend_chain` names
+  `host` and `isolation_floor = "off"`
+- **AND** thegn keeps running, and `doctor` completes and reports the
+  stage-worker row as `sandbox-refused` with the reason
+
+#### Scenario: Later candidate satisfies the missing policy
+
+- **WHEN** the explicit backend is unavailable, a later `backend_chain` entry is
+  available, and `on_missing = "fail"`
+- **THEN** the miss is warned and the launch uses the later backend
+
 #### Scenario: Preferred runtime missing
 
 - **WHEN** podman is not installed but docker is
@@ -204,8 +223,8 @@ entered, never what was requested.
 
 #### Scenario: No runtime available
 
-- **WHEN** no runtime is available, `backend_chain` names `host`, and
-  `isolation_floor = "off"`
+- **WHEN** no runtime is available, `backend_chain` names `host`,
+  `isolation_floor = "off"`, and `on_missing` is not `fail`
 - **THEN** the process runs with backend `none` on the host and the worktree is
   still usable
 
@@ -1521,6 +1540,10 @@ instance's record only under the registry lock and only if the record still
 matches the cleanup snapshot; pool cache cleanup SHALL follow successful
 record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
+After a successful VPS create POST, thegn SHALL record the vendor instance id
+on the `creating` intent, SHALL retry transient readiness-poll failures within
+the readiness budget, and on a terminal readiness failure SHALL destroy the
+instance, keeping the ledger record only if that destroy fails.
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
 resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
@@ -1617,6 +1640,12 @@ empty).
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
 
+#### Scenario: A VPS create that never becomes ready is destroyed
+
+- **WHEN** a VPS create POST succeeds but the instance never reports running
+- **THEN** the create fails, the instance is destroyed, and the ledger record
+  is removed unless the destroy itself failed
+
 #### Scenario: A Sprites 409 after an ambiguous attempt
 
 - **WHEN** a Sprites create gets a 5xx or transport error and a later POST in
@@ -1632,6 +1661,13 @@ empty).
 - **WHEN** a VPS create POST answers HTTP 408 or 429
 - **THEN** the reserved `creating` ledger record is retained for reconciliation
   rather than removed as a definite rejection
+
+#### Scenario: An ambiguous Vercel create keeps its intent until absence is confirmed
+
+- **WHEN** a Vercel create POST fails ambiguously and the cleanup GET answers 404
+- **THEN** no DELETE is issued and the `creating` intent is kept
+- **AND** the reaper deletes the sandbox if it later appears, or drops the
+  record once a stale-intent pass confirms absence
 
 #### Scenario: A Vercel create conflict on our own sandbox adopts it
 
@@ -2505,6 +2541,12 @@ of the same name.
   local listener
 - **THEN** the reported error preserves dumbpipe's stderr explanation, omits
   the resolved ticket, and contains no terminal control characters
+
+#### Scenario: Missing dumbpipe explains how to install it
+
+- **WHEN** the `dumbpipe` binary is not on PATH
+- **THEN** the provisioning error and `thegn doctor` row name `dumbpipe` and
+  include an install hint
 
 ### Requirement: Repo toolchains materialize automatically on hosts
 

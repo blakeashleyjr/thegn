@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2090",
+  "project": "Cross-Platform Support & Verification",
+  "changes": [
+    "add-smolvm-backend"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-15",
+  "project": "Distribution & Release Readiness",
+  "changes": [
+    "add-batteries-included-bundles"
+  ]
+}

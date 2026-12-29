@@ -1,0 +1,12 @@
+{
+  "change": "usage-export-issuer-interoperability",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2298",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Versioned metadata-only usage events and explicit issuer trust are specified with local-first consent and offline vectors; durable transport and hosted provider qualification remain open."
+}

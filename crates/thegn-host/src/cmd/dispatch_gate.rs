@@ -1871,9 +1871,7 @@ mod tests {
             .unwrap();
         }
         let db = Db::open_at(&db_path).unwrap();
-        let rows = db
-            .pipeline_rows_for_worktree_paths(&[&worktree])
-            .unwrap();
+        let rows = db.pipeline_rows_for_worktree_paths(&[&worktree]).unwrap();
         assert_eq!(rows.len(), 1);
         let id = rows[0].id;
         assert_eq!(rows[0].status, AgentDispatchStatus::Failed);

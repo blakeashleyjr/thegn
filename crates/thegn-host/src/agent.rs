@@ -243,7 +243,36 @@ pub struct LaunchSpec {
     pub provider_sandbox: bool,
 }
 
+/// `LaunchSpec::backend` of a launch the selected remote server resolves.
+const SERVER_LAUNCH_BACKEND: &str = "server";
+
 impl LaunchSpec {
+    /// A launch the selected remote server resolves (`launch.open`): the only
+    /// facts are the catalog id and the server's worktree path. Nothing from
+    /// this machine's config, environment or credentials is in it, and
+    /// `Panes::spawn_spec` is the only way to open it.
+    pub(crate) fn for_server(id: &str, worktree: &str) -> Self {
+        Self {
+            argv: vec![id.to_string()],
+            cwd: Some(PathBuf::from(worktree)),
+            env: Vec::new(),
+            secret_env_file: None,
+            backend: SERVER_LAUNCH_BACKEND.to_string(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: true,
+            provider_sandbox: false,
+        }
+    }
+
+    /// The catalog id of a `for_server` launch; `None` for one resolved here.
+    pub(crate) fn server_launch_id(&self) -> Option<&str> {
+        if self.backend != SERVER_LAUNCH_BACKEND {
+            return None;
+        }
+        self.argv.first().map(String::as_str)
+    }
+
     pub fn warning_summary(&self) -> Option<String> {
         (!self.warnings.is_empty()).then(|| self.warnings.join("; "))
     }
@@ -1747,13 +1776,12 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // because only this loop knows which candidate was the last one.
     // An explicit `none`/disabled sandbox is already an intentional host
     // decision. Calling the notice in that case would apply `on_missing` to a
-    // non-miss (including `OnMissing::Fail` → process exit) and probe runtimes
+    // non-miss (including the `OnMissing::Fail` refusal) and probe runtimes
     // that the user did not request. Keep the notice for genuine auto-chain
     // fallback, while preserving the isolation-floor admission above.
     if sb.enabled && sb.backend != thegn_core::config::SandboxBackend::None {
-        // `on_missing = "fail"` refuses THIS pane. The shared notice would
-        // `msg::die` — exiting the whole TUI from a (possibly automatic prewarm)
-        // worker thread with the terminal still in raw mode.
+        // `on_missing = "fail"` refuses THIS pane. The shared notice only
+        // warns, so the refusal has to happen here, before it.
         // An explicit "run on host" answer (the halt modal's choice) still wins.
         if sb.on_missing == thegn_core::config::OnMissing::Fail && !force_host_requested(worktree) {
             return Err(SandboxHalt {
@@ -2541,9 +2569,7 @@ pub(crate) fn provider_proxy_refusal(worktree: &str) -> String {
     match GitLoc::for_worktree_op_shared(Path::new(worktree), "provider proxy target") {
         Err(error) => format!("sprite-proxy: {error}"),
         Ok((_, Some(db))) => proxy_refusal_reason(worktree, read_env(&db)),
-        Ok((_, None)) => {
-            proxy_refusal_reason(worktree, Db::open().and_then(|db| read_env(&db)))
-        }
+        Ok((_, None)) => proxy_refusal_reason(worktree, Db::open().and_then(|db| read_env(&db))),
     }
 }
 
@@ -6828,8 +6854,8 @@ fn late_sandbox_selection(
         Ok(db) => db,
         Err(error) => {
             tracing::warn!(target: "thegn::provider", worktree, error = %format!("{error:#}"), "provider path refused: worktree sandbox selection unreadable");
-            let repo_root = repo::main_worktree(Path::new(worktree))
-                .unwrap_or_else(|| PathBuf::from(worktree));
+            let repo_root =
+                repo::main_worktree(Path::new(worktree)).unwrap_or_else(|| PathBuf::from(worktree));
             return (repo_root, None);
         }
     };
@@ -8001,9 +8027,9 @@ mod sync_journal_wire_tests {
         register_provider_sync(&path, "env-a", None);
 
         let first = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
-        assert!(first.contains("agent-only"), "{first}");
+        assert!(first.contains("cloud workers only"), "{first}");
         let second = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
-        assert!(second.contains("agent-only"), "{second}");
+        assert!(second.contains("cloud workers only"), "{second}");
         assert!(!second.contains("already in progress"), "{second}");
         forget_provider_sync(&path);
     }
@@ -8227,8 +8253,7 @@ fn compose_spec_resolved(
     } else if choice == "shell" {
         shell_inner(in_oci)
     } else {
-        resolve_command_with(cfg, choice, command_agent)
-            .map_err(|why| anyhow::anyhow!("{why}"))?
+        resolve_command_with(cfg, choice, command_agent).map_err(|why| anyhow::anyhow!("{why}"))?
     };
     let mut cmd = match extras.interactive_session_identity {
         Some(identity) if sb.is_remote => {
@@ -8309,6 +8334,10 @@ fn compose_spec_resolved(
     if let Some(exe) = thegn_core::util::self_exe_path() {
         env.push(("THEGN_BIN".to_string(), exe.to_string_lossy().into_owned()));
     }
+    env.push((
+        thegn_core::env_contract::CONTRACT_ENV.to_string(),
+        thegn_core::env_contract::CONTRACT_VERSION.to_string(),
+    ));
     // Match the build's parallelism to the pane's OWN ceiling. `CARGO_BUILD_JOBS`
     // is per-invocation, so without this every worktree claims the whole machine
     // independently and N of them multiply — the amplification behind ~67
@@ -8358,7 +8387,10 @@ fn compose_spec_resolved(
         if let Some(agent_env) = agent_env {
             env.extend(provider_home_env_for_placement(!sb.is_remote, agent_env));
         } else if let Some(agent_env) = resolved_agent_env(cfg, choice, extras) {
-            env.extend(provider_home_env_for_placement(!sb.is_remote, agent_env.as_slice()));
+            env.extend(provider_home_env_for_placement(
+                !sb.is_remote,
+                agent_env.as_slice(),
+            ));
         }
     }
     let mut warnings = sb.warnings.clone();
@@ -9236,7 +9268,11 @@ fn launch_spec_full_with_db_impl(
     // Hand the resolved entry and its env to the composition: resolving them
     // again there would clone the entry config, re-read every `file:` secret
     // and repeat every warning (THE-3821).
-    let command_agent = if extras.stage.map(str::trim).filter(|s| !s.is_empty()).is_none()
+    let command_agent = if extras
+        .stage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
         && extras.permissions.is_empty()
     {
         // These are exactly `resolve_command`'s inputs (`effective_agent(cfg,

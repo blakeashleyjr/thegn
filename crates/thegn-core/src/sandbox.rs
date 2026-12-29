@@ -1912,8 +1912,14 @@ pub fn tunnel_admission(spec: &SandboxSpec) -> Result<(), EnterError> {
 /// Build the sandbox spec for a worktree (described by its `GitLoc`), or `None`
 /// to run on the host (sandbox disabled, or the chain resolved to `none`). The
 /// location drives both remote-ness (transport) and how git metadata is probed.
-/// Emits a warning when it falls back per `on_missing`.
-pub fn resolve(cfg: &SandboxConfig, loc: &GitLoc, name: &str) -> Option<SandboxSpec> {
+/// Emits a warning when it falls back per `on_missing`; `Err` = `on_missing =
+/// "fail"` and nothing in the whole chain is usable — the caller refuses its own
+/// pane or command.
+pub fn resolve(
+    cfg: &SandboxConfig,
+    loc: &GitLoc,
+    name: &str,
+) -> Result<Option<SandboxSpec>, SandboxMissing> {
     resolve_scoped(cfg, loc, name, cfg.profile)
 }
 
@@ -1924,7 +1930,7 @@ pub fn resolve_scoped(
     loc: &GitLoc,
     name: &str,
     profile: SandboxProfile,
-) -> Option<SandboxSpec> {
+) -> Result<Option<SandboxSpec>, SandboxMissing> {
     let placement = placement_from_loc(cfg, loc);
     resolve_placed(cfg, loc, name, profile, placement)
 }
@@ -1934,14 +1940,14 @@ pub fn resolve_scoped(
 /// worktree runs (local / ssh / k8s / provider) and hands the placement in,
 /// instead of letting `[sandbox.remote]` + the `GitLoc` decide. The default
 /// callers ([`resolve`]/[`resolve_scoped`]) derive the placement from the loc so
-/// existing behavior is unchanged.
+/// existing behavior is unchanged. `Err` as for [`resolve`].
 pub fn resolve_placed(
     cfg: &SandboxConfig,
     loc: &GitLoc,
     name: &str,
     profile: SandboxProfile,
     placement: Placement,
-) -> Option<SandboxSpec> {
+) -> Result<Option<SandboxSpec>, SandboxMissing> {
     resolve_placed_with(cfg, loc, name, profile, placement, Fallthrough::Chain)
 }
 
@@ -1956,7 +1962,12 @@ pub fn resolve_placed_exact(
     profile: SandboxProfile,
     placement: Placement,
 ) -> Option<SandboxSpec> {
+    // Under `Exact` the caller owns the chain and the `on_missing = "fail"`
+    // decision. An `Err` can only come from `auto` (which walks the chain in any
+    // mode); failing closed to "not usable" is right for it.
     resolve_placed_with(cfg, loc, name, profile, placement, Fallthrough::Exact)
+        .ok()
+        .flatten()
 }
 
 fn passthrough_key_allowed_for_placement(placement: &Placement, key: &str) -> bool {
@@ -2426,11 +2437,7 @@ fn remote_ensure_real_dir(
 /// the worktree bind itself read-only. The placeholder `.claude/` is never
 /// removed, so an empty one stays behind (git ignores empty directories). Emit
 /// these AFTER the worktree bind so the sub-path override wins.
-fn host_exec_mounts(
-    mounts: &mut Vec<Mount>,
-    worktree: &std::path::Path,
-    profile: SandboxProfile,
-) {
+fn host_exec_mounts(mounts: &mut Vec<Mount>, worktree: &std::path::Path, profile: SandboxProfile) {
     use crate::host_exec_paths::HostExecPathFacts;
     if profile == SandboxProfile::Open {
         return;
@@ -2875,11 +2882,25 @@ fn resolve_placed_with(
     profile: SandboxProfile,
     placement: Placement,
     mode: Fallthrough,
-) -> Option<SandboxSpec> {
+) -> Result<Option<SandboxSpec>, SandboxMissing> {
     if !cfg.enabled {
-        return None;
+        return Ok(None);
     }
-    let backend = pick_backend_with(cfg, &placement, mode)?;
+    let Some(backend) = pick_backend_with(cfg, &placement, mode)? else {
+        return Ok(None);
+    };
+    Ok(build_spec(cfg, loc, name, profile, placement, backend))
+}
+
+/// Lower the config into a spec for an already-picked `backend`.
+fn build_spec(
+    cfg: &SandboxConfig,
+    loc: &GitLoc,
+    name: &str,
+    profile: SandboxProfile,
+    placement: Placement,
+    backend: Backend,
+) -> Option<SandboxSpec> {
     // `none` on a *local* worktree means "run on the host" (caller's plain-shell
     // fallback). For a *remote* placement we still need it to carry a bare shell
     // to the target, so keep building the spec.
@@ -4074,7 +4095,7 @@ pub fn placement_from_loc(cfg: &SandboxConfig, loc: &GitLoc) -> Placement {
     }
 }
 
-use crate::sandbox_backend::{Fallthrough, HostOs, available, pick_backend_with};
+use crate::sandbox_backend::{Fallthrough, HostOs, SandboxMissing, available, pick_backend_with};
 pub use crate::sandbox_backend::{ProbePass, placement_reachable, probe_pass_guard};
 
 /// The default containment image, pinned by **digest** rather than the
@@ -8198,14 +8219,16 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
         let mine = crate::sandbox_manage::gc_owned_list_argv(backend, &identity).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT).ok()
+            output_with_timeout(&command, PROBE_TIMEOUT)
+                .ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
         let labelled = crate::sandbox_manage::gc_labelled_list_argv(backend).and_then(|argv| {
             let mut command = backend_prefix(backend);
             command.extend(argv);
-            output_with_timeout(&command, PROBE_TIMEOUT).ok()
+            output_with_timeout(&command, PROBE_TIMEOUT)
+                .ok()
                 .filter(|(ok, _)| *ok)
                 .map(|(_, stdout)| parse_container_list(backend, &stdout))
         });
@@ -8223,7 +8246,8 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             crate::sandbox_manage::refine_gc_plan(plan, db_worktrees, &mut |name| {
                 let mut command = backend_prefix(backend);
                 command.extend(crate::sandbox_manage::gc_label_probe_argv(name));
-                output_with_timeout(&command, PROBE_TIMEOUT).ok()
+                output_with_timeout(&command, PROBE_TIMEOUT)
+                    .ok()
                     .filter(|(ok, _)| *ok)
                     .map(|(_, stdout)| {
                         let mut lines = stdout.lines();

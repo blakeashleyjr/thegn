@@ -34,15 +34,15 @@ use thegn_core::notification_query::{
     NotificationsListRequest,
 };
 use thegn_core::overview::{
-    CalendarView, CiView, NotificationCounts, OverviewReply, OverviewRequest, QueueView,
-    RosterView, WorktreeView,
+    CalendarView as OverviewCalendarView, CiView as OverviewCiView, NotificationCounts,
+    OverviewReply, OverviewRequest, QueueView, RosterView, WorktreeView,
 };
 use thegn_core::producer_status::{InboxAccountStatus, ProducerKindStatus, ProducersStatusReply};
 use thegn_core::store::AutomationRunRow;
 use thegn_core::view::{
-    LeadMeterView, LeadStatusView, PanelView, PipelineRowView, PipelineView, SessionsView,
-    ShareViewItem, SharesView, StatusView,
-    ViewCommand, ViewReply, WorktreesView,
+    ContainerViewItem, ContainersView, LeadMeterView, LeadStatusView, PanelView, PipelineRowView,
+    PipelineView, SessionsView, ShareViewItem, SharesView, StatusView, ViewCommand, ViewReply,
+    WorktreesView,
 };
 use thegn_core::worker_api::{
     WorkerApprovalView, WorkerApproveReply, WorkerApproveRequest, WorkerArtifactView,
@@ -77,7 +77,12 @@ fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
     macro_rules! add {
         ($($t:ty),* $(,)?) => {$(
             let s = generator.subschema_for::<$t>();
-            props.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap());
+            // A name listed twice is usually an import shadowing another wire
+            // type, whose schema would silently leave the contract.
+            assert!(
+                props.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap()).is_none(),
+                concat!(stringify!($t), " is listed twice"),
+            );
             let oa_s = oa_generator.subschema_for::<$t>();
             oa_types.insert(stringify!($t).to_string(), serde_json::to_value(oa_s).unwrap());
         )*};
@@ -227,6 +232,8 @@ fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
         PipelineView,
         ShareViewItem,
         SharesView,
+        ContainerViewItem,
+        ContainersView,
         PluginCountersView,
         PluginSegmentView,
         PluginsView,
@@ -291,9 +298,9 @@ fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
         WorktreeView,
         RosterView,
         QueueView,
-        CiView,
+        OverviewCiView,
         NotificationCounts,
-        CalendarView,
+        OverviewCalendarView,
         Notification,
         NotificationKind,
         NotificationsListRequest,
@@ -343,7 +350,6 @@ fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
         WorkerApproveReply,
         GitStatusReply,
         PrStatusReply,
-        CiRunsReply,
         CiRunsQuery,
         ProfileEnvRequest,
         ProfileEnvReply,
@@ -628,7 +634,7 @@ fn http_dtos_are_all_registered_in_the_published_schema() {
     let mut missing: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for source in sources {
-        for open in ["Json<", "Query<"] {
+        for open in ["Json<", "JsonObject<", "Query<"] {
             let mut rest = source;
             while let Some(at) = rest.find(open) {
                 rest = &rest[at + open.len()..];
