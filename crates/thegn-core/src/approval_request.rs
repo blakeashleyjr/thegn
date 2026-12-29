@@ -15,8 +15,8 @@
 //! Pure: no I/O. The daemon side is `daemon/lead_caps/approvals.rs`.
 
 use crate::pipeline_approval::{Approval, MIN_SHA_PREFIX, state_for};
-use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 /// Every approval-request source ref starts with this.
 pub const SOURCE_PREFIX: &str = "approval:";

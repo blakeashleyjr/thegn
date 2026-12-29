@@ -451,16 +451,10 @@ mod tests {
 
     #[test]
     fn flags_parse_command_line_once_per_session() {
-        let args: Vec<String> = [
-            "fake_lsp",
-            "--no-hover",
-            "--flood",
-            "42",
-            "--deep-symbols",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        let args: Vec<String> = ["fake_lsp", "--no-hover", "--flood", "42", "--deep-symbols"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let flags = Flags::from_args(&args);
         assert!(flags.no_hover);
         assert_eq!(flags.flood, 42);

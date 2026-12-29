@@ -480,8 +480,7 @@ mod tests {
         assert!(!pending.contains('\n'), "{pending:?}");
         assert!(pending.contains("pending ["), "{pending:?}");
 
-        let decided =
-            trust_decision_line("approved", "deadbeef", "{\"value\":\"\u{1b}[31m\"}");
+        let decided = trust_decision_line("approved", "deadbeef", "{\"value\":\"\u{1b}[31m\"}");
         assert!(!decided.contains('\u{1b}'), "{decided:?}");
 
         let cfg = Config::default();

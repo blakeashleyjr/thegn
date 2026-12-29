@@ -202,24 +202,23 @@ pub(super) async fn middleware(
             return next.run(request).await;
         };
         let mut refused = None;
-        let authorized = super::action_authz::authorize_invoke(
-            &ctx,
-            &action,
-            &mut |verb, target, outcome| {
+        let authorized =
+            super::action_authz::authorize_invoke(&ctx, &action, &mut |verb, target, outcome| {
                 // The handler audits success itself; this middleware only
                 // records a refusal it short-circuits before the handler runs.
                 if outcome != AuditOutcome::Ok {
                     refused = Some((verb, target.to_owned(), outcome));
                 }
-            },
-        );
+            });
         if let Err(error) = authorized {
             let response = error.into_response();
             let Some((verb, target, outcome)) = refused else {
                 return response;
             };
-            return http::audit_keyed_refusal(&state, &ctx, verb, &target, outcome, &body, response)
-                .await;
+            return http::audit_keyed_refusal(
+                &state, &ctx, verb, &target, outcome, &body, response,
+            )
+            .await;
         }
     } else if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
         return http::audit_keyed_refusal(

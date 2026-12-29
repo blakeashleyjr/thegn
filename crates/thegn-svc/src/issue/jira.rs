@@ -895,7 +895,10 @@ impl IssueBackend for JiraBackend {
             let ji: JiraIssue = self
                 .get(
                     &mut op,
-                    &format!("{}?fields={JIRA_ISSUE_FIELDS}", jira_path(&created.key, "")?),
+                    &format!(
+                        "{}?fields={JIRA_ISSUE_FIELDS}",
+                        jira_path(&created.key, "")?
+                    ),
                 )
                 .await?;
             checked_jira_key(&ji.key)?;
@@ -2764,8 +2767,7 @@ mod tests {
             ]
         );
         assert!(
-            requests[2].uri.contains("fields=summary")
-                && !requests[2].uri.contains("comment"),
+            requests[2].uri.contains("fields=summary") && !requests[2].uri.contains("comment"),
             "{}",
             requests[2].uri
         );

@@ -1,0 +1,12 @@
+{
+  "change": "theme-identity-collision-safety",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-511",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Use versioned theme IDs with unambiguous legacy-name lookup across storage, catalog, CLI, builder, watcher, config, and palette resolution; surface collisions with their source files."
+}

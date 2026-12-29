@@ -57,9 +57,7 @@ pub fn run(cfg: &thegn_core::config::Config, action: Action) -> anyhow::Result<(
                 return Ok(());
             }
             let daemon_path = log_path.with_file_name(DAEMON_LOG_FILE);
-            if log_entry_missing(&log_path)
-                && (run.is_none() || log_entry_missing(&daemon_path))
-            {
+            if log_entry_missing(&log_path) && (run.is_none() || log_entry_missing(&daemon_path)) {
                 eprintln!(
                     "log file not found: {} (set THEGN_LOG to enable logging)",
                     log_path.display()
@@ -130,9 +128,8 @@ fn tail_entries(
         .filter(|l| {
             entry_matches(l, threshold, filter_lc)
                 && run.is_none_or(|r| {
-                    thegn_core::log_view::line_run_id(
-                        l.raw.split('\n').next().unwrap_or_default(),
-                    ) == Some(r)
+                    thegn_core::log_view::line_run_id(l.raw.split('\n').next().unwrap_or_default())
+                        == Some(r)
                 })
         })
         .collect();
@@ -212,8 +209,7 @@ fn parse_entries(content: &str) -> Vec<LogLine> {
     let mut entries: Vec<LogLine> = Vec::new();
     for line in content.lines() {
         if let Some(parsed) = parse_log_line(line).filter(|parsed| {
-            chrono::NaiveDateTime::parse_from_str(&parsed.timestamp, "%Y-%m-%dT%H:%M:%S")
-                .is_ok()
+            chrono::NaiveDateTime::parse_from_str(&parsed.timestamp, "%Y-%m-%dT%H:%M:%S").is_ok()
         }) {
             entries.push(parsed);
         } else if let Some(prev) = entries.last_mut() {
@@ -354,8 +350,7 @@ mod tests {
                     Err(error)
                         if matches!(
                             error.kind(),
-                            std::io::ErrorKind::Unsupported
-                                | std::io::ErrorKind::PermissionDenied
+                            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
                         ) =>
                     {
                         return;
@@ -466,7 +461,10 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(hit.len(), 1);
-        assert_eq!(count_entries(&path, None, Some("nested failure")).unwrap(), 1);
+        assert_eq!(
+            count_entries(&path, None, Some("nested failure")).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -476,7 +474,9 @@ mod tests {
             None,
         );
 
-        let filtered = tail_entries(&path, None, Some("detail"), None, 50).unwrap().0;
+        let filtered = tail_entries(&path, None, Some("detail"), None, 50)
+            .unwrap()
+            .0;
         assert_eq!(filtered.len(), 1);
         assert!(filtered[0].raw.contains("run=r1 detail"));
         let run_match = tail_entries(&path, None, None, Some("r1"), 50).unwrap().0;

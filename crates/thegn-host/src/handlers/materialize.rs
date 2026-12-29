@@ -103,6 +103,24 @@ pub(crate) fn needs_kick(
         || creating_tabs.contains(&key))
 }
 
+/// The launches of a tab's missing leaves when a remote server is selected: the
+/// server's own shell in its worktree `wt`, one per leaf. A terminal tab has no
+/// worktree there, and must not quietly open on this machine instead.
+fn server_specs(
+    is_terminal: bool,
+    wt: &str,
+    missing: &[u32],
+) -> Result<Vec<(u32, crate::agent::LaunchSpec)>, SpecError> {
+    if is_terminal || wt.is_empty() {
+        return Err(SpecError::Other(
+            "terminal tabs are not available on a remote server; open one of its worktrees"
+                .to_string(),
+        ));
+    }
+    let spec = crate::agent::LaunchSpec::for_server("shell", wt);
+    Ok(missing.iter().map(|id| (*id, spec.clone())).collect())
+}
+
 /// Kick a two-phase materialize for `(name, ti)` when its tab has missing
 /// leaves and nothing else owns the bring-up. One request per (group, tab) at
 /// a time, keyed by the unique group name. Mirrors the historical run.rs
@@ -225,8 +243,15 @@ pub(crate) fn maybe_materialize(
         let hui = Some(host_ui);
         let mut handoff: Option<crate::agent::DeferredHandoff> = None;
         // The worktree launch and the two state rows carried back to the
-        // compositor share one connection for this open.
-        let launch_db = thegn_core::db::Db::open().ok();
+        // compositor share one connection for this open. A selected remote
+        // server resolves its own launches, so none of this machine's state is
+        // read for one.
+        let server = crate::cmd::session::selected_control_addr();
+        let launch_db = if server.is_some() {
+            None
+        } else {
+            thegn_core::db::Db::open().ok()
+        };
         // Wrap a spec-resolution stage with the scoped core-progress sink:
         // sandbox phases → observer → the tab's splash. Installed per-stage
         // (not thread-wide) so `provision_worktree`'s own step stream never
@@ -247,7 +272,28 @@ pub(crate) fn maybe_materialize(
             }));
             f()
         };
-        let (specs, attach, relaunch) = if is_terminal {
+        let (specs, attach, relaunch) = if let Some(addr) = server.clone() {
+            // `launch.open` resolves the shell in the server's worktree with
+            // the server's config, sandbox and credentials. Its live agent
+            // sessions still attach first; which agent it remembers is not in
+            // its listing, so nothing is relaunched from here.
+            let specs = server_specs(is_terminal, &wt, &missing);
+            let attach = if specs.is_ok() {
+                rt.block_on(crate::handlers::worktree_attach::probe(
+                    &cfg.daemon,
+                    Some(addr),
+                    &wt,
+                    Vec::new(),
+                ))
+            } else {
+                Vec::new()
+            };
+            (
+                specs,
+                attach,
+                crate::handlers::worktree_launch::RelaunchOutcome::NotAttempted,
+            )
+        } else if is_terminal {
             // Prefer this session's wizard-submitted choice (registry) over the
             // DB row: a failed best-effort persist must not silently downgrade
             // what spawns in the live session.
@@ -481,16 +527,21 @@ pub(crate) fn maybe_materialize(
         // compositor loop never opens SQLite to spawn a pane: its placement
         // (the `loading_remote` watchdog window) and each leaf's provider
         // launch decision (ssh / native exec / neither).
-        let remote = launch_db.as_ref().map_or_else(
-            || crate::handlers::provision::worktree_is_remote(&wt),
-            |db| crate::handlers::provision::worktree_is_remote_in(db, &wt),
-        );
-        let provider_routes = crate::provider_route::ProviderPaneRoutes::resolve_for_specs(
-            &cfg,
-            &wt,
-            &specs,
-            launch_db.as_ref(),
-        );
+        let remote = server.is_some()
+            || launch_db.as_ref().map_or_else(
+                || crate::handlers::provision::worktree_is_remote(&wt),
+                |db| crate::handlers::provision::worktree_is_remote_in(db, &wt),
+            );
+        let provider_routes = if server.is_some() {
+            crate::provider_route::ProviderPaneRoutes::default()
+        } else {
+            crate::provider_route::ProviderPaneRoutes::resolve_for_specs(
+                &cfg,
+                &wt,
+                &specs,
+                launch_db.as_ref(),
+            )
+        };
         if request_ids.is_empty() {
             crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
         } else {
@@ -546,6 +597,31 @@ mod tests {
         assert!(!needs_kick(&none, &owned, &none, "app", 0, &[7]));
         assert!(!needs_kick(&none, &none, &owned, "app", 0, &[7]));
         assert!(needs_kick(&owned, &owned, &owned, "app", 1, &[7]));
+    }
+
+    /// THE-4605: with a remote server selected a leaf names only the server's
+    /// shell and worktree, and a terminal tab is refused rather than opened
+    /// here.
+    #[test]
+    fn a_remote_server_resolves_worktree_leaves_and_refuses_terminals() {
+        let specs = server_specs(false, "/srv/app/wt", &[3, 7]).unwrap_or_default();
+        assert_eq!(specs.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [3, 7]);
+        for (_, spec) in &specs {
+            assert_eq!(spec.server_launch_id(), Some("shell"));
+            assert_eq!(
+                spec.cwd.as_deref(),
+                Some(std::path::Path::new("/srv/app/wt"))
+            );
+            assert!(spec.env.is_empty() && spec.secret_env_file.is_none());
+        }
+        assert!(matches!(
+            server_specs(true, "/srv/app/wt", &[3]),
+            Err(SpecError::Other(_))
+        ));
+        assert!(matches!(
+            server_specs(false, "", &[3]),
+            Err(SpecError::Other(_))
+        ));
     }
 
     #[test]

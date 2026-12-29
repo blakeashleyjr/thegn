@@ -1579,7 +1579,14 @@ mod tests {
             ..Default::default()
         };
         let y = y_of(&model, rect, "app/zeta");
-        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x + 1, y));
+        assert!(on_drag_move(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            rect,
+            rect.x + 1,
+            y
+        ));
         assert!(
             matches!(
                 &ui.drag,
@@ -1596,7 +1603,14 @@ mod tests {
         }
 
         ui.drag = DragPhase::Pressed { src: src_feat() };
-        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x + 1, y));
+        assert!(on_drag_move(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            rect,
+            rect.x + 1,
+            y
+        ));
         assert!(matches!(ui.drag, DragPhase::Dragging { .. }));
         match on_release(&mut ui, &mut model, None, rect.x + 1, y) {
             ReleaseOut::Drop { spot, .. } => assert_eq!(spot, Spot::Invalid),

@@ -274,11 +274,7 @@ impl StreamSink for AnthropicSink {
                 "usage": {"output_tokens": self.usage.completion_tokens},
             }),
         );
-        Self::push_event(
-            &mut out,
-            "message_stop",
-            json!({"type": "message_stop"}),
-        );
+        Self::push_event(&mut out, "message_stop", json!({"type": "message_stop"}));
         out
     }
 

@@ -116,6 +116,6 @@ pub use iroh_transport::{IROH_CONTROL_ALPN, IrohRelay, IrohTransport, iroh_trans
 mod web;
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    WebTransport, client_id_prefix, default_transport, default_transport_with, jitter_unit,
-    input_clock_ms, monotonic_ms, pair,
+    WebTransport, client_id_prefix, default_transport, default_transport_with, input_clock_ms,
+    jitter_unit, monotonic_ms, pair,
 };

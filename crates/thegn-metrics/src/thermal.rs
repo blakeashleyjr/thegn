@@ -169,11 +169,12 @@ mod cf_owned {
         product
             .and_then(|p| {
                 // SAFETY: an `Owned` handle is live for as long as it exists.
-                (unsafe { p.get().type_id() } == p.get().string_type_id()).then(|| {
-                    // SAFETY: the preceding type check establishes this is a string.
-                    unsafe { p.get().string_value() }
-                })
-                .flatten()
+                (unsafe { p.get().type_id() } == p.get().string_type_id())
+                    .then(|| {
+                        // SAFETY: the preceding type check establishes this is a string.
+                        unsafe { p.get().string_value() }
+                    })
+                    .flatten()
             })
             .unwrap_or_else(|| format!("sensor {i}"))
     }
@@ -327,9 +328,7 @@ mod apple_hid {
             // checked in `sensor_label` before it is reinterpreted as a
             // `CFString`, which is then wrapped under the get rule (retain +
             // release, net zero).
-            unsafe {
-                Some(CFString::wrap_under_get_rule(self.0 as CFStringRef).to_string())
-            }
+            unsafe { Some(CFString::wrap_under_get_rule(self.0 as CFStringRef).to_string()) }
         }
     }
 
@@ -521,7 +520,11 @@ mod tests {
             1
         }
         unsafe fn string_value(&self) -> Option<String> {
-            assert!(self.string.is_some(), "attempted to convert non-string {}", self.id);
+            assert!(
+                self.string.is_some(),
+                "attempted to convert non-string {}",
+                self.id
+            );
             self.string.map(str::to_string)
         }
     }

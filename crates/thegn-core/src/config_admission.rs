@@ -373,6 +373,9 @@ struct CapturedEnv<'a> {
     source: &'a dyn EnvSource,
     values: RefCell<BTreeMap<String, Option<String>>>,
     bytes: Cell<usize>,
+    /// Variables that are set. Absent names are not counted: the config
+    /// layers probe a fixed list that is about as long as the entry budget.
+    present: Cell<usize>,
     budget_error: Cell<bool>,
 }
 
@@ -382,6 +385,7 @@ impl<'a> CapturedEnv<'a> {
             source,
             values: RefCell::new(BTreeMap::new()),
             bytes: Cell::new(0),
+            present: Cell::new(0),
             budget_error: Cell::new(false),
         }
     }
@@ -411,7 +415,7 @@ impl EnvSource for CapturedEnv<'_> {
                 return false;
             };
             value.len() <= config_budget::MAX_ENV_VALUE_BYTES
-                && self.values.borrow().len() < config_budget::MAX_ENV_ENTRIES
+                && self.present.get() < config_budget::MAX_ENV_ENTRIES
                 && self
                     .bytes
                     .get()
@@ -425,6 +429,7 @@ impl EnvSource for CapturedEnv<'_> {
         }
         if let Some(value) = &value {
             self.bytes.set(self.bytes.get() + key.len() + value.len());
+            self.present.set(self.present.get() + 1);
         }
         self.values
             .borrow_mut()
@@ -550,6 +555,8 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     let (overlay, env_warnings, env_input_errors) =
         crate::config_diagnostics::capture_quiet(|| crate::config::env_overlay(&captured_env));
     let update_check_env = overlay.update_check;
+    // Read now, so the values are part of the environment identity below.
+    let generic_env = crate::env_contract::generic_env_pairs(&captured_env);
     if captured_env.budget_error() {
         return Err(ConfigAdmissionError::Oversized);
     }
@@ -565,6 +572,10 @@ pub fn admit_layers(inputs: LayerInputs<'_>) -> Result<AdmittedLayers, ConfigAdm
     if !duration_input_errors.is_empty() {
         return Err(ConfigAdmissionError::EnvironmentInvalid);
     }
+    validate_and_apply_overrides(&mut cfg, &generic_env).map_err(|error| match error {
+        ConfigAdmissionError::CliInvalid => ConfigAdmissionError::EnvironmentInvalid,
+        other => other,
+    })?;
     // Each file layer was bounded (bytes, lines, depth, members, strings)
     // before it was parsed, and the environment is bounded at capture, so
     // the intermediate candidate cannot outgrow those budgets. The strict
@@ -692,6 +703,7 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
     let captured_env = CapturedEnv::new(inputs.env);
     let (overlay, _, env_errors) =
         crate::config_diagnostics::capture_quiet(|| crate::config::env_overlay(&captured_env));
+    let generic_env = crate::env_contract::generic_env_pairs(&captured_env);
     // `admit_layers` refuses a capture that hit its budget before it looks at
     // the parsed values; name the source without the variable's value.
     if captured_env.budget_error() || check_env_budget(&captured_env.values()).is_err() {
@@ -717,6 +729,15 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         return Some(safe_message(&format!(
             "environment: {key} has an invalid {kind} value"
         )));
+    }
+    for pair in &generic_env {
+        if validate_and_apply_overrides(&mut cli_candidate, std::slice::from_ref(pair)).is_err() {
+            let key = pair.split_once('=').map_or(pair.as_str(), |(key, _)| key);
+            return Some(safe_message(&format!(
+                "environment: {} has an invalid value",
+                crate::env_contract::generic_env_name(key)
+            )));
+        }
     }
     for override_value in inputs.overrides {
         let Some((key, value)) = override_value.split_once('=') else {
@@ -852,11 +873,10 @@ impl AdmittedLayers {
         let (cfg, final_bytes) = if hosts.definitions().is_empty() {
             (config, normalized_bytes)
         } else {
-            let composed =
-                crate::host_config_checked::compose_host_definitions_checked_with_paths(
-                    &config, hosts, &paths,
-                )
-                .map_err(|_| ConfigAdmissionError::HostInvalid)?;
+            let composed = crate::host_config_checked::compose_host_definitions_checked_with_paths(
+                &config, hosts, &paths,
+            )
+            .map_err(|_| ConfigAdmissionError::HostInvalid)?;
             let cfg = composed.config().clone();
             // compose_host_definitions_checked already schema-walked and
             // semantically validated the merged candidate.
@@ -1691,12 +1711,8 @@ fn check_final_config(
     if !crate::config_duration::errors_for_config(cfg).is_empty() {
         return Err(ConfigAdmissionError::SchemaInvalid);
     }
-    if !config_validate::typed_semantic_errors_with_paths(
-        cfg,
-        SemanticMode::StopOnError,
-        paths,
-    )
-    .is_empty()
+    if !config_validate::typed_semantic_errors_with_paths(cfg, SemanticMode::StopOnError, paths)
+        .is_empty()
     {
         return Err(ConfigAdmissionError::SemanticInvalid);
     }

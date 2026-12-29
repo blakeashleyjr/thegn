@@ -6,3 +6,5 @@
       (THE-3396).
 - [x] Check the selected backend's harness, and re-check before a quota retry
       onto another backend (THE-3396).
+- [x] Drive the refusal from each provider's effective model grant and the
+      harness's login need, and accept keys from active bundles (THE-4639).

@@ -1,0 +1,16 @@
+{
+  "change": "add-fleet-view",
+  "lifecycle": "archived",
+  "disposition": "superseded-retire",
+  "owners": [
+    {
+      "issue": "THE-144",
+      "project": "Proposal Retirement & Cleanup"
+    }
+  ],
+  "summary": "Retired add-fleet-view as superseded by openspec/changes/archive/2026-09-09-add-pipeline-board/.",
+  "successors": [
+    "openspec/changes/archive/2026-09-09-add-pipeline-board/"
+  ],
+  "archive_path": "openspec/changes/archive/2026-10-12-add-fleet-view/"
+}

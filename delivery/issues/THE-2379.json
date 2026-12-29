@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2379",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "event-driven-worktree-measurements"
+  ]
+}

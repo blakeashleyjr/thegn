@@ -1,0 +1,7 @@
+{
+  "issue": "THE-132",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "add-multi-repo-projects"
+  ]
+}

@@ -22,7 +22,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use thegn_core::control::{ScopeSet, TokenKind};
+use thegn_core::control_invite::Invitation;
 use thegn_core::store::ControlStore as _;
 
 const KEY_A: [u8; 32] = [0xA1; 32];
@@ -237,15 +237,9 @@ impl Paired {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
-/// Start `serve --iroh-direct`, seed a phone pairing code, redeem it over Iroh
-/// from [`KEY_A`], approve it with the CLI, and check the bound endpoint works.
+/// Start `serve --iroh-direct`, mint an invitation with `pair phone`, redeem it
+/// over Iroh from [`KEY_A`], check the token is parked and bound, approve it
+/// with the CLI, and check the bound endpoint works.
 #[allow(
     clippy::disallowed_methods,
     reason = "integration test runs and reaps the real binary"
@@ -316,27 +310,28 @@ async fn paired_device() -> Paired {
         direct_addrs.into_iter().map(iroh::TransportAddr::Ip),
     );
 
-    // No product path issues a phone code yet, so seed one in the live
-    // daemon's store (WAL: safe while serve holds it open).
-    let code = {
-        let db = thegn_core::db::Db::open_at(&fixture.db_path()).unwrap();
-        let mut minted = thegn_svc::control::auth::mint(
-            TokenKind::PairingCode,
-            ScopeSet::parse("read,write"),
-            "",
-            None,
-            None,
-            now_ms(),
-        );
-        minted.row.device_kind = Some("phone".into());
-        minted.row.device_policy = Some(
-            thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-                .to_json()
-                .unwrap(),
-        );
-        db.put_pairing(&minted.row).unwrap();
-        minted.token
-    };
+    // The endpoint details come from the running server, not from flags.
+    let out = fixture.path.join("phone.invite");
+    let minted = fixture
+        .base()
+        .args(["pair", "phone", "--worktree", "/work", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        minted.status.success(),
+        "pair phone: {}\n{}",
+        String::from_utf8_lossy(&minted.stdout),
+        String::from_utf8_lossy(&minted.stderr)
+    );
+    let invitation = Invitation::parse(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(invitation.endpoint_id, iroh.id.to_string());
+    let mut invited = invitation.addresses;
+    let mut served: Vec<String> = iroh.ip_addrs().map(ToString::to_string).collect();
+    invited.sort();
+    served.sort();
+    assert_eq!(invited, served, "the invitation carries the served paths");
+    let code = invitation.code;
 
     let body = serde_json::json!({"code": code, "label": "phone"}).to_string();
     let (status, reply) = iroh_http(KEY_A, &iroh, "POST", "/v1/pair", None, Some(&body)).await;
@@ -346,6 +341,14 @@ async fn paired_device() -> Paired {
     assert_eq!(reply["device_kind"], "phone", "{reply}");
     let token = reply["token"].as_str().expect("token").to_owned();
     let pairing_id = reply["pairing_id"].as_str().expect("pairing id").to_owned();
+    {
+        let db = thegn_core::db::Db::open_at(&fixture.db_path()).unwrap();
+        let parked = db.pairing_by_id(&pairing_id).unwrap().expect("token row");
+        assert_eq!(parked.approved_at, None, "a phone token waits for approval");
+        assert_eq!(parked.device_kind.as_deref(), Some("phone"));
+        let peer = iroh::SecretKey::from_bytes(&KEY_A).public().to_string();
+        assert_eq!(parked.bound_peer.as_deref(), Some(peer.as_str()));
+    }
 
     let output = fixture
         .base()
@@ -604,6 +607,65 @@ async fn bound_peer_still_works_after_replay_attempts() {
         "{body}"
     );
     paired.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_phone_invitation_redeems_over_iroh_to_a_parked_bound_token() {
+    // `paired_device` checks the parked row before it approves the token.
+    paired_device().await.finish();
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+fn pair_phone_prints_a_qr_code_and_no_http_link() {
+    let fixture = Fixture::new();
+    let peer = iroh::SecretKey::from_bytes(&KEY_A).public().to_string();
+    let output = fixture
+        .base()
+        .env("COLUMNS", "200")
+        .args(["pair", "phone", "--worktree", "/work"])
+        .args(["--endpoint-id", &peer])
+        .args(["--address", "192.0.2.7:4567"])
+        .args(["--relay-url", "https://relay.example.com/"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    for text in [&stdout, &stderr] {
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("tgp1_"),
+            "the code is only in the QR: {text}"
+        );
+    }
+    assert!(stdout.contains("one-time pairing code"), "{stdout}");
+    assert!(stdout.contains('█'), "{stdout}");
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs and reaps the real binary"
+)]
+fn pair_phone_without_a_server_or_endpoint_mints_nothing() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .base()
+        .args(["pair", "phone", "--worktree", "/work"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--endpoint-id"), "{stderr}");
+    let db = thegn_core::db::Db::open_at(&fixture.db_path()).unwrap();
+    assert!(db.pairings().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

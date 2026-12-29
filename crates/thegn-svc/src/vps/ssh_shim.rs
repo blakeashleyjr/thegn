@@ -872,9 +872,7 @@ mod tests {
         shim.delete("-victim").await.unwrap();
         assert!(!work.path().join("-victim").exists());
         // `mkdir -p -parent` and a dash-leading mktemp template would fail.
-        shim.write("-parent/file", b"written", "600")
-            .await
-            .unwrap();
+        shim.write("-parent/file", b"written", "600").await.unwrap();
         assert_eq!(
             std::fs::read(work.path().join("-parent").join("file")).unwrap(),
             b"written"

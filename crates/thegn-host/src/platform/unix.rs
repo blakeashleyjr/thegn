@@ -446,10 +446,7 @@ mod terminal_teardown_tests {
         let status = command.status().expect("run contained UI child");
         assert_eq!(status.code(), Some(0), "contained UI panic exit code");
         let mut after = unsafe { std::mem::zeroed::<libc::termios>() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) },
-            0
-        );
+        assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) }, 0);
         assert_eq!(
             after.c_lflag & libc::ICANON,
             0,
@@ -1013,6 +1010,13 @@ mod pty_owner_tests {
 
 fn checked_positive_pid(pid: u32) -> Option<nix::unistd::Pid> {
     (pid != 0 && pid <= i32::MAX as u32).then(|| nix::unistd::Pid::from_raw(pid as i32))
+}
+
+/// SIGKILL a child the calling test still owns. True when the signal was sent.
+#[cfg(test)]
+pub(crate) fn kill_test_child(pid: u32) -> bool {
+    checked_positive_pid(pid)
+        .is_some_and(|pid| nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).is_ok())
 }
 
 /// Send SIGTERM only when the current process has the recorded start identity.

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2683",
+  "project": "Alpha Reliability & State Compatibility",
+  "changes": [
+    "fix-relaunch-duplicate-panes"
+  ]
+}

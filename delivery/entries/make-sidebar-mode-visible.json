@@ -1,0 +1,13 @@
+{
+  "change": "make-sidebar-mode-visible",
+  "lifecycle": "archived",
+  "archive_path": "openspec/changes/archive/2026-10-22-make-sidebar-mode-visible/",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-93",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "The sidebar header names the flat or grouped layout in a clickable chip that degrades whole at narrow widths."
+}

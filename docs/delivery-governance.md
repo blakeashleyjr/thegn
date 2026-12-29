@@ -1,9 +1,10 @@
 # Delivery state governance
 
-The repository owns two offline views of delivery state:
-[`delivery/index.json`](../delivery/index.json) is change-centric and
-[`delivery/issues.json`](../delivery/issues.json) is issue-centric. Their
-schemas are [`delivery/schema.json`](../delivery/schema.json) and
+The repository stores delivery metadata in [`delivery/projects.json`](../delivery/projects.json),
+change rows in [`delivery/entries/`](../delivery/entries/), and issue rows in
+[`delivery/issues/`](../delivery/issues/). Each change and issue has one JSON file whose name
+matches its row key. To add a row, create its file instead of editing a shared array. The assembled
+views use [`delivery/schema.json`](../delivery/schema.json) and
 [`delivery/issues-schema.json`](../delivery/issues-schema.json).
 `python3 scripts/delivery_state.py validate` checks both views, their exact
 back-references, and repository state. Linear remains the workflow tracker, but

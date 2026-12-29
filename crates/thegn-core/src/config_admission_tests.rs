@@ -2080,3 +2080,76 @@ fn cli_override_with_an_empty_key_is_cli_invalid_not_oversized() {
     let detail = super::rejection_detail(&inputs()).expect("a detail names the refusal");
     assert!(detail.starts_with("--set"), "{detail}");
 }
+fn admit_with_env(env: &TestEnv, overrides: &[String]) -> Result<AdmittedConfig, String> {
+    let host_snapshot = hosts();
+    let paths = path_context();
+    admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b"[theme]\naccent = \"red\"\n"),
+        profile: None,
+        env,
+        overrides,
+        hosts: &host_snapshot,
+        paths: &paths,
+    })
+    .map_err(|error| format!("{error:?}"))
+}
+
+#[test]
+fn generic_env_is_admitted_between_the_file_and_set() {
+    let mut env = TestEnv::default();
+    let plain = admit_with_env(&env, &[]).unwrap();
+    env.0.insert("THEGN__THEME__ACCENT".into(), "cyan".into());
+    let admitted = admit_with_env(&env, &[]).unwrap();
+    assert_eq!(admitted.config().theme.accent, "cyan");
+    assert_ne!(
+        plain.revision(),
+        admitted.revision(),
+        "the generic value is part of the environment identity"
+    );
+    let overridden = admit_with_env(&env, &["theme.accent=blue".to_string()]).unwrap();
+    assert_eq!(overridden.config().theme.accent, "blue");
+}
+
+#[test]
+fn an_invalid_generic_env_value_is_an_environment_refusal_named_without_its_value() {
+    let mut env = TestEnv::default();
+    env.0
+        .insert("THEGN__UI__CONFIRM_QUIT".into(), "s3cret".into());
+    assert_eq!(
+        admit_with_env(&env, &[]).unwrap_err(),
+        format!("{:?}", ConfigAdmissionError::EnvironmentInvalid)
+    );
+    let paths = path_context();
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &paths,
+    });
+    assert_eq!(
+        detail.as_deref(),
+        Some("environment: THEGN__UI__CONFIRM_QUIT has an invalid value")
+    );
+}
+
+/// The layers probe a fixed list of names about as long as the entry budget,
+/// so only variables that are set may count against it.
+#[test]
+fn absent_variables_do_not_use_the_environment_entry_budget() {
+    let env = TestEnv::default();
+    let captured = CapturedEnv::new(&env);
+    for index in 0..=config_budget::MAX_ENV_ENTRIES {
+        assert_eq!(captured.get(&format!("ABSENT_{index}")), None);
+    }
+    let mut set = TestEnv::default();
+    set.0.insert("PRESENT".into(), "yes".into());
+    let captured = CapturedEnv {
+        source: &set,
+        ..captured
+    };
+    assert_eq!(captured.get("PRESENT").as_deref(), Some("yes"));
+    assert!(!captured.budget_error());
+}

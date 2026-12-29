@@ -28,6 +28,8 @@ mod health;
 pub(crate) mod in_process;
 pub(crate) mod inbox;
 pub(crate) mod info_rows;
+#[cfg(feature = "iroh")]
+pub(crate) mod iroh_advert;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
 pub(crate) mod native_actions;
@@ -41,16 +43,17 @@ pub(crate) mod producers;
 pub(crate) mod pty_diagnostics;
 pub(crate) mod queue_workers;
 pub(crate) mod record;
-pub(crate) mod seatbelt_log;
 pub(crate) mod search_rows;
+pub(crate) mod seatbelt_log;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod share_service;
 pub(crate) mod stage_executor;
 pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
+#[cfg(test)]
+pub(crate) mod support;
 pub(crate) mod tombstone;
-pub(crate) mod workers;
 pub(crate) mod tui_seed;
 pub(crate) mod view_calendar;
 pub(crate) mod view_config;
@@ -65,6 +68,7 @@ pub(crate) mod view_shares;
 pub(crate) mod view_usage;
 pub(crate) mod view_weather;
 pub(crate) mod views;
+pub(crate) mod workers;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1694,6 +1698,26 @@ fn announce_iroh_control(
     Ok(())
 }
 
+/// Publish the live Iroh address so `pair phone` can use the running daemon.
+#[cfg(feature = "iroh")]
+fn publish_iroh_advert_for(
+    db: &Arc<Mutex<thegn_core::db::Db>>,
+    daemon_id: &str,
+    scope: &str,
+    address: &iroh::EndpointAddr,
+) {
+    let advert = iroh_advert::ServingIroh {
+        daemon_id: daemon_id.to_owned(),
+        endpoint_id: address.id.to_string(),
+        addresses: address.ip_addrs().map(ToString::to_string).collect(),
+        relay_urls: address.relay_urls().map(ToString::to_string).collect(),
+    };
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = iroh_advert::publish(&db, scope, &advert) {
+        tracing::warn!(target: "thegn::daemon", %error, "could not publish the Iroh control endpoint; `thegn pair phone` will need --endpoint-id");
+    }
+}
+
 /// `[lead] token_ttl_secs` for a listener's sliding Lead-token refresh; `0`
 /// (no slide) without a configured Lead.
 fn lead_token_ttl_secs(cfg: &Config) -> u64 {
@@ -1881,6 +1905,7 @@ async fn run(
             thegn_core::log_trace::Role::Daemon
         };
         thegn_core::log_trace::install(role, &log);
+        crate::channel_state::warn_ignored_env();
     }
     let serve_transport = serve
         .as_ref()
@@ -1920,7 +1945,7 @@ async fn run(
     let scope = scope_key_for(&state_dir);
     let legacy_scope = state_dir.to_str();
     {
-        let db = db.lock().expect("daemon db lock");
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(reason) =
             startup_registry_block_after_sweep(&*db, &scope, legacy_scope, pid_alive)?
         {
@@ -2095,7 +2120,7 @@ async fn run(
         heartbeat_at: now_ms(),
     };
     {
-        let db = db.lock().expect("daemon db lock");
+        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // A capped boot sweep removes dead rows from the newest window; older rows are swept by a later start.
         let rows = scoped_registry_rows(&*db, &scope, legacy_scope)
             .map(|registry| registry.rows)
@@ -2220,7 +2245,7 @@ async fn run(
         // Keep the first registry write inside teardown coverage: a failed
         // write still owns the socket bound above and must release it.
         {
-            let db = db.lock().expect("daemon db lock");
+            let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             db.put_daemon(&daemon_row)?;
         }
         for (env, runtime) in pending_recovery {
@@ -2376,7 +2401,7 @@ async fn run(
             daemon_row.control_origin = Some(registry_control_origin(&transport, actual.port()));
             daemon_row.heartbeat_at = now_ms();
             {
-                let db = db.lock().expect("daemon db lock");
+                let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 db.put_daemon(&daemon_row)
                     .context("record serve addresses in the daemon registry")?;
             }
@@ -2501,7 +2526,15 @@ async fn run(
                     );
                 }
                 match control_iroh::control_address(&endpoint, &policy).await {
-                    Ok(address) => announce_iroh_control(&address, &policy)?,
+                    Ok(address) => {
+                        publish_iroh_advert_for(
+                            &db,
+                            &daemon_row.daemon_id,
+                            &daemon_row.scope,
+                            &address,
+                        );
+                        announce_iroh_control(&address, &policy)?;
+                    }
                     // A relay outage degrades serve instead of ending it: local
                     // admin, TCP and direct peers keep working, and the endpoint
                     // keeps dialing the relay.
@@ -2512,11 +2545,17 @@ async fn run(
                         );
                         let endpoint = endpoint.clone();
                         let shutdown = shutdown.clone();
+                        let db = db.clone();
+                        let daemon_id = daemon_row.daemon_id.clone();
+                        let scope = daemon_row.scope.clone();
                         tokio::spawn(async move {
                             let announced = tokio::select! {
                                 () = shutdown.cancelled_owned() => return,
                                 address = control_iroh::control_address_when_online(&endpoint, &policy) => {
-                                    address.and_then(|address| announce_iroh_control(&address, &policy))
+                                    address.and_then(|address| {
+                                        publish_iroh_advert_for(&db, &daemon_id, &scope, &address);
+                                        announce_iroh_control(&address, &policy)
+                                    })
                                 }
                             };
                             match announced {
@@ -2582,7 +2621,7 @@ async fn run(
                     now,
                 );
                 {
-                    let db = db.lock().expect("daemon db lock");
+                    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     db.put_pairing(&minted.row)?;
                 }
                 let url = thegn_core::control::PairingUrl {
@@ -2700,7 +2739,10 @@ async fn with_daemon_teardown(
     // Cleanup: registry row + socket file. Leases stay only if sessions do —
     // a graceful shutdown killed them, so sweep ours.
     {
-        let db = svc.db.lock().expect("daemon db lock");
+        let db = svc
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = db.clear_daemon_leases(&svc.daemon_id); // best-effort: cache write: the daemon row is bookkeeping; the sweep below derives from live state
         let _ = db.del_daemon(&svc.daemon_id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
@@ -2778,8 +2820,11 @@ fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Err
     })
 }
 
+/// Liveness of a registry row's pid for the pre-registration sweep and purge:
+/// this daemon has no row yet, so one under our own pid is a predecessor's
+/// (THE-4631).
 fn pid_alive(pid: i64) -> bool {
-    crate::platform::pid_alive(pid)
+    DaemonRow::other_process_alive(pid, std::process::id(), crate::platform::pid_alive)
 }
 
 /// Boot-sweep decision (pure): which registry rows a starting daemon removes —
@@ -2995,10 +3040,7 @@ async fn server_maintenance(
     }
 }
 
-async fn server_calendar_reminders(
-    cfg: Config,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
+async fn server_calendar_reminders(cfg: Config, shutdown: tokio_util::sync::CancellationToken) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_checked_ms = chrono::Utc::now().timestamp_millis();
@@ -3059,6 +3101,13 @@ async fn server_calendar_reminders(
     }
 }
 
+/// One heartbeat write. Recovers a poisoned lock: the DB is a cache, so one
+/// panicking holder must not silence discovery for the daemon's lifetime.
+fn heartbeat_once(db: &service::SharedDb, daemon_id: &str, now: i64) {
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = db.touch_daemon_heartbeat(daemon_id, now); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+}
+
 async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(HEARTBEAT_SECS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3068,8 +3117,7 @@ async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
         let id = daemon_id.clone();
         // best-effort: a missed heartbeat only delays discovery
         let _ = tokio::task::spawn_blocking(move || {
-            let db = db.lock().expect("daemon db lock");
-            let _ = db.touch_daemon_heartbeat(&id, now_ms()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            heartbeat_once(&db, &id, now_ms());
         })
         .await;
     }
@@ -3136,7 +3184,7 @@ async fn lease_loop(
             let db = Arc::clone(&svc.db);
             let daemon_id = svc.daemon_id.clone();
             let pass = tokio::task::spawn_blocking(move || {
-                let db = db.lock().expect("daemon db lock");
+                let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 lease_pass(&*db, &daemon_id, now_ms(), now_ms)
             })
             .await;
@@ -3342,7 +3390,7 @@ mod tests {
     async fn serve_startup_bind_failure_runs_real_daemon_cleanup() {
         use thegn_core::store::ControlStore as _;
 
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let temp = tempfile::tempdir().expect("tempdir");
         let socket = temp.path().join("daemon.sock");
         let producer_db = Db::open().expect("isolated database");
@@ -3525,7 +3573,10 @@ mod tests {
             Some(canon(packaged.path()))
         );
         // No fallback supplied -> serving stays off.
-        assert_eq!(super::configured_browser_bundle_dir("", None).unwrap(), None);
+        assert_eq!(
+            super::configured_browser_bundle_dir("", None).unwrap(),
+            None
+        );
         // A configured directory beats the fallback.
         assert_eq!(
             super::configured_browser_bundle_dir(own_str, Some(packaged_str)).unwrap(),
@@ -3626,14 +3677,14 @@ mod tests {
             let app = thegn_svc::control::http::normalize_assembled_router(app);
 
             let socket = temp.path().join(format!("{}.sock", name.replace(' ', "-")));
-            let unix = thegn_svc::ipc::IpcListener::Unix(
-                tokio::net::UnixListener::bind(&socket).unwrap(),
-            );
+            let unix =
+                thegn_svc::ipc::IpcListener::Unix(tokio::net::UnixListener::bind(&socket).unwrap());
             let unix_app = app.clone();
             let unix_server = tokio::spawn(async move {
                 axum::serve(
                     unix,
-                    unix_app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+                    unix_app
+                        .into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
                 )
                 .await
                 .unwrap();
@@ -3670,7 +3721,6 @@ mod tests {
         );
     }
 
-
     /// Run `body` with the process umask set to `mask`, restoring it after.
     #[cfg(unix)]
     fn with_umask<T>(mask: u32, body: impl FnOnce() -> T) -> T {
@@ -3690,7 +3740,7 @@ mod tests {
     fn runtime_socket_directories_are_private_under_any_umask() {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         for mask in [0o022, 0o002, 0o000, 0o077] {
-            let _env = crate::testenv::EnvVarGuard::set(&[]);
+            let _env = crate::daemon::support::EnvVarGuard::set(&[]);
             let root = tempfile::tempdir().unwrap();
             let runtime = root.path().join("xdg");
             with_umask(mask, || {
@@ -3724,8 +3774,10 @@ mod tests {
         let runtime = root.path().join("xdg");
         // Only `$XDG_RUNTIME_DIR/thegn` is ever repaired, so the fixture must
         // be the configured runtime root.
-        let _env =
-            crate::testenv::EnvVarGuard::set(&[("XDG_RUNTIME_DIR", runtime.to_str().unwrap())]);
+        let _env = crate::daemon::support::EnvVarGuard::set(&[(
+            "XDG_RUNTIME_DIR",
+            runtime.to_str().unwrap(),
+        )]);
         let thegn = runtime.join("thegn");
         std::fs::create_dir_all(&thegn).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -3766,7 +3818,7 @@ mod tests {
 
         let cfg = thegn_core::config::DaemonConfig::default();
         let other_runtime = tempfile::tempdir().unwrap();
-        let _env = crate::testenv::IsolatedState::with_env(&[
+        let _env = crate::daemon::support::IsolatedState::with_env(&[
             ("XDG_RUNTIME_DIR", other_runtime.path().to_str().unwrap()),
             ("THEGN_SESSION_ID", "s1"),
             (
@@ -4002,6 +4054,31 @@ mod tests {
         (Db::open_at(&path).unwrap(), path)
     }
 
+    /// THE-4162: a holder that panicked must not stop the heartbeat for good.
+    #[test]
+    fn heartbeat_survives_poisoned_db_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _path) = lease_test_db(dir.path());
+        db.put_daemon(&row("d1", "s", 1)).unwrap();
+        let shared: service::SharedDb = Arc::new(std::sync::Mutex::new(db));
+        let holder = shared.clone();
+        std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("poison the daemon db lock");
+        })
+        .join()
+        .unwrap_err();
+        assert!(shared.is_poisoned());
+
+        for now in [5_000, 6_000] {
+            heartbeat_once(&shared, "d1", now);
+            let db = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(db.daemons().unwrap()[0].heartbeat_at, now);
+        }
+    }
+
     #[test]
     fn lease_pass_retries_when_the_lease_read_fails() {
         let dir = tempfile::tempdir().unwrap();
@@ -4112,12 +4189,7 @@ mod tests {
     /// unknown path: HTTP 200 with an empty, non-JSON body rather than a 404.
     #[cfg(unix)]
     fn legacy_grpc_fallback(app: axum::Router) -> axum::Router {
-        app.fallback(|| async {
-            (
-                [(axum::http::header::CONTENT_TYPE, "application/grpc")],
-                "",
-            )
-        })
+        app.fallback(|| async { ([(axum::http::header::CONTENT_TYPE, "application/grpc")], "") })
     }
 
     #[cfg(unix)]
@@ -4148,7 +4220,7 @@ mod tests {
     async fn cli_connect_rejects_foreign_scope_and_accepts_matching_and_legacy_daemons() {
         use thegn_core::config::{Config, DaemonConfig};
 
-        let state = crate::testenv::IsolatedState::with_runtime_dir();
+        let state = crate::daemon::support::IsolatedState::with_runtime_dir();
         let foreign_socket = state.root().join("foreign.sock");
         let foreign_cfg = Config {
             daemon: DaemonConfig {
@@ -4200,7 +4272,7 @@ mod tests {
     async fn roster_verification_rejects_foreign_and_unscoped_daemons() {
         use thegn_svc::control::client::{ControlAddr, ControlClient};
 
-        let state = crate::testenv::IsolatedState::with_runtime_dir();
+        let state = crate::daemon::support::IsolatedState::with_runtime_dir();
         let foreign_socket = state.root().join("foreign-roster.sock");
         let server = start_connect_test_daemon(
             foreign_socket.clone(),
@@ -4773,6 +4845,22 @@ mod tests {
         assert!(boot_sweep_targets(&rows, "v1-scope-c", Some("/scope/c"), alive).is_empty());
         // Invalid UTF-8 state paths cannot match rows from the lossy legacy scheme.
         assert!(boot_sweep_targets(&rows, "v1-scope-c", None, alive).is_empty());
+    }
+
+    /// A hard-stopped daemon's row can carry the pid its successor was handed.
+    #[test]
+    fn boot_sweep_treats_a_row_under_our_own_pid_as_dead() {
+        let own = i64::from(std::process::id());
+        let rows = vec![row("predecessor", "v1-scope-a", own)];
+        assert_eq!(
+            boot_sweep_targets(&rows, "v1-scope-a", None, pid_alive),
+            vec!["predecessor".to_string()]
+        );
+        assert!(!live_legacy_scope_daemon(
+            &rows,
+            Some("v1-scope-a"),
+            pid_alive
+        ));
     }
 
     #[test]
