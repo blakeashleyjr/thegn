@@ -3212,7 +3212,7 @@ fn print_ignored_env_notice(command: &Command) {
     if command_prints_startup_notice(command)
         && let Some(note) = crate::channel_state::ignored_env_note()
     {
-        eprintln!("thegn: warning: {note}");
+        thegn_core::msg::write_stderr_line(&format!("thegn: warning: {note}"));
     }
 }
 

@@ -63,6 +63,7 @@ pub mod route_types;
 pub mod routes;
 pub mod stream_guard;
 #[cfg(test)]
+#[path = "tests.rs"]
 pub(super) mod tests;
 pub mod ws_policy;
 pub mod ws_ticket;

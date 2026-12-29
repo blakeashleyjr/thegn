@@ -303,7 +303,7 @@ fn report_panic_in_with_contained(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = panic_dedup_key_owned(panic_line);
-    if let Some((path, count)) = dedup.seen.get_mut(key) {
+    if let Some((path, count)) = dedup.seen.get_mut(&key) {
         *count += 1;
         let path = path.clone();
         match append_repeat(&path, *count) {

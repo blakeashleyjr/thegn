@@ -1908,9 +1908,7 @@ fn stamp_issues(issues: Vec<Issue>, account: &str) -> Vec<Issue> {
 }
 
 /// Drop the dispatch flag for callers that only list.
-fn without_dispatch<'a>(
-    rows: Vec<(String, &'a str, Result<Vec<Issue>, IssueError>, bool)>,
-) -> Vec<(String, &'a str, Result<Vec<Issue>, IssueError>)> {
+fn without_dispatch<T>(rows: Vec<(String, &str, T, bool)>) -> Vec<(String, &str, T)> {
     rows.into_iter()
         .map(|(account, provider, result, _)| (account, provider, result))
         .collect()

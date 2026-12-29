@@ -3432,6 +3432,7 @@ mod tests {
             admission_root: None,
             secret_env_file_path: None,
             secret_env_file: None,
+            server_launch: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: std::sync::Mutex::new(Some(ControlClient::new(addr))),

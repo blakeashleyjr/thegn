@@ -195,6 +195,7 @@ impl EventStreamMetrics {
     /// `name`. Counters and pairing admission stay shared, because both
     /// listeners guard one credential store; every other foreign Host is still
     /// refused. Without a policy there is nothing to widen.
+    #[must_use]
     pub fn admitting_host(&self, name: &str) -> Self {
         Self {
             counts: Arc::clone(&self.counts),

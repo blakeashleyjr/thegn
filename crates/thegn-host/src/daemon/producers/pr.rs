@@ -489,6 +489,7 @@ mod tests {
         let checkout = |origin: &str| {
             let dir = tempfile::tempdir().unwrap();
             for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
+                #[expect(clippy::disallowed_methods, reason = "synchronous test fixture setup")]
                 let status = thegn_core::util::git_cmd(dir.path())
                     .args(args)
                     .status()

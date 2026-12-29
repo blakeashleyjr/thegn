@@ -2632,6 +2632,8 @@ struct ApplyOptions<'a> {
     protected_branches: &'a [String],
 }
 
+type RemoveWorktree<'a> = dyn FnMut(&str, bool, Option<&str>) -> Result<()> + 'a;
+
 /// Remove every `Remove` entry. Each worktree's facts are recomputed right
 /// before removal. A normal candidate is skipped if its branch tip changed;
 /// an opted-in stale dirty candidate first receives its preservation commit.
@@ -2647,7 +2649,7 @@ fn apply_plan(
     root: &Path,
     db: &Db,
     cherry_enabled: bool,
-    remove: &mut dyn FnMut(&str, bool, Option<&str>) -> Result<()>,
+    remove: &mut RemoveWorktree<'_>,
 ) -> Applied {
     apply_plan_with_options(
         plan,
@@ -2684,7 +2686,7 @@ fn apply_plan_with_options(
     root: &Path,
     db: &Db,
     options: ApplyOptions<'_>,
-    remove: &mut dyn FnMut(&str, bool, Option<&str>) -> Result<()>,
+    remove: &mut RemoveWorktree<'_>,
 ) -> Applied {
     let ApplyOptions {
         cherry_enabled,

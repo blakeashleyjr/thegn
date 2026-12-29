@@ -91,6 +91,7 @@ pub(crate) fn item_exists(_service: &str, _account: &str) -> bool {
 }
 
 /// Read the secret (`-w`); `Ok(None)` means the item is absent.
+#[allow(dead_code)]
 pub(crate) fn read_secret(_service: &str, _account: &str) -> anyhow::Result<Option<Vec<u8>>> {
     #[cfg(target_os = "macos")]
     {
@@ -159,6 +160,7 @@ pub(crate) fn read_secret(_service: &str, _account: &str) -> anyhow::Result<Opti
 }
 
 /// Best-effort delete of a Claude Code Keychain item.
+#[allow(dead_code)]
 pub(crate) fn delete_item(_service: &str, _account: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -192,6 +194,7 @@ pub(crate) fn lead_logged_in(home: &Path, macos: bool, probe: &dyn Fn(&str) -> b
 }
 
 /// Check the canonical harness home used as Claude Code's `CLAUDE_CONFIG_DIR`.
+#[allow(dead_code)]
 pub(crate) fn lead_logged_in_now(state_home: &Path, harness: &str) -> bool {
     let home = state_home
         .join("thegn")

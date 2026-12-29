@@ -1597,7 +1597,7 @@ pub(crate) async fn open_plain(
     client: &ControlClient,
     open: PlainOpen<'_>,
 ) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
-    let (mut spec, wt, agent, track, supersede) = plain_open_spec(cfg, open)?;
+    let (mut spec, wt, agent, track, supersede) = plain_open_spec(cfg, client, open)?;
     // Claim the issue before spawning. The database transaction makes a
     // concurrent same-issue launch observe this reservation and refuse. Keep
     // this connection through the open, publication and any compensation so a
@@ -1665,7 +1665,7 @@ pub(crate) async fn open_plain_unconfirmed(
     client: &ControlClient,
     open: PlainOpen<'_>,
 ) -> Result<thegn_svc::control::SessionInfo> {
-    let (spec, ..) = plain_open_spec(cfg, open)?;
+    let (spec, ..) = plain_open_spec(cfg, client, open)?;
     client.open(&spec).await
 }
 
@@ -1673,6 +1673,7 @@ pub(crate) async fn open_plain_unconfirmed(
 /// resolved agent and the `track` issue the caller may reserve.
 fn plain_open_spec<'a>(
     cfg: &Config,
+    client: &ControlClient,
     open: PlainOpen<'a>,
 ) -> Result<(
     thegn_svc::control::OpenSpec,
