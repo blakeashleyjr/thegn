@@ -847,11 +847,10 @@ impl AdmittedLayers {
         let (cfg, final_bytes) = if hosts.definitions().is_empty() {
             (config, normalized_bytes)
         } else {
-            let composed =
-                crate::host_config_checked::compose_host_definitions_checked_with_paths(
-                    &config, hosts, &paths,
-                )
-                .map_err(|_| ConfigAdmissionError::HostInvalid)?;
+            let composed = crate::host_config_checked::compose_host_definitions_checked_with_paths(
+                &config, hosts, &paths,
+            )
+            .map_err(|_| ConfigAdmissionError::HostInvalid)?;
             let cfg = composed.config().clone();
             // compose_host_definitions_checked already schema-walked and
             // semantically validated the merged candidate.
@@ -1686,12 +1685,8 @@ fn check_final_config(
     if !crate::config_duration::errors_for_config(cfg).is_empty() {
         return Err(ConfigAdmissionError::SchemaInvalid);
     }
-    if !config_validate::typed_semantic_errors_with_paths(
-        cfg,
-        SemanticMode::StopOnError,
-        paths,
-    )
-    .is_empty()
+    if !config_validate::typed_semantic_errors_with_paths(cfg, SemanticMode::StopOnError, paths)
+        .is_empty()
     {
         return Err(ConfigAdmissionError::SemanticInvalid);
     }

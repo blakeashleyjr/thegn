@@ -234,9 +234,7 @@ fn erase_last_char(bytes: &mut Vec<u8>) {
     let cut = (len.saturating_sub(4)..len)
         .rev()
         .find(|&i| bytes[i] & 0xc0 != 0x80)
-        .filter(|&i| {
-            std::str::from_utf8(&bytes[i..]).is_ok_and(|text| text.chars().count() == 1)
-        })
+        .filter(|&i| std::str::from_utf8(&bytes[i..]).is_ok_and(|text| text.chars().count() == 1))
         .unwrap_or(len - 1);
     bytes.truncate(cut);
 }
@@ -1984,7 +1982,10 @@ async fn relay_exec_owned(
             // Mark the provider unhealthy so `exec=auto` panes fall back to the
             // CLI during the cooldown; surface the failure + a non-zero exit.
             source.report_health(false);
-            if !is_attach && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>().is_some() {
+            if !is_attach
+                && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>()
+                    .is_some()
+            {
                 // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 let _ = tx
                     .send(PaneEvent::DaemonOpenFailed(id, format!("{e:#}")))

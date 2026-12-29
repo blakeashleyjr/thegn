@@ -453,9 +453,10 @@ impl LiveStream {
     /// Adopt what a new connection's daemon supports and allows.
     fn apply_hello(&mut self, hello: &Hello) {
         self.input_ack_enabled = hello.supports(thegn_proto::features::FEATURE_INPUT_ACK_V1);
-        self.sender
-            .paste_limit
-            .store(hello.limits.paste_bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.sender.paste_limit.store(
+            hello.limits.paste_bytes.unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     /// Whether the current connection's daemon advertised `feature`. Check
@@ -779,15 +780,13 @@ impl LiveStream {
 
     fn next_unacked_expiry_in_ms(&self) -> Option<u64> {
         let ttl = self.input_ttl_ms.load(Ordering::Relaxed);
-        self.unacked_input
-            .front()
-            .map(|input| {
-                input
-                    .enqueued_at_ms
-                    .saturating_add(ttl)
-                    .saturating_add(1)
-                    .saturating_sub(input_clock_ms())
-            })
+        self.unacked_input.front().map(|input| {
+            input
+                .enqueued_at_ms
+                .saturating_add(ttl)
+                .saturating_add(1)
+                .saturating_sub(input_clock_ms())
+        })
     }
 
     fn drop_transient_outgoing(&mut self) {

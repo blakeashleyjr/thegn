@@ -875,7 +875,8 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
         tier: crate::sidebar_state::Tier::Blocked,
         ..Default::default()
     });
-    r.app.update(UiEvent::Net(NetEvent::sidebar(detail.clone())));
+    r.app
+        .update(UiEvent::Net(NetEvent::sidebar(detail.clone())));
     for i in 0..240 {
         let mut row = template.clone();
         row.id = format!("registered-{i}");
@@ -981,8 +982,7 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
         "wheel scrolling preserves the selected RowKey"
     );
     assert_eq!(
-        r.app.worktrees,
-        original_worktrees,
+        r.app.worktrees, original_worktrees,
         "scrolling preserves the daemon roster"
     );
     assert_eq!(
@@ -995,11 +995,14 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
         .rows
         .iter()
         .find(|row| row.key == crate::model::RowKey::Worktree(scrolled_path.clone()));
-    assert!(matches!(
-        projected.map(|row| &row.kind),
-        Some(crate::model::RowKind::Worktree { badges, .. })
-            if badges.dirty == 7 && badges.tier == crate::sidebar_state::Tier::Blocked
-    ), "daemon detail remains projected onto the scrolled worktree row");
+    assert!(
+        matches!(
+            projected.map(|row| &row.kind),
+            Some(crate::model::RowKind::Worktree { badges, .. })
+                if badges.dirty == 7 && badges.tier == crate::sidebar_state::Tier::Blocked
+        ),
+        "daemon detail remains projected onto the scrolled worktree row"
+    );
 
     let scrolled_hit_map = r.app.hit_map().lock().clone();
     let scrolled_regions = &scrolled_hit_map.zone(12).unwrap().regions;
@@ -1041,11 +1044,13 @@ fn long_sidebar_virtualization_keeps_keyboard_menu_and_accessibility_reachable()
         "right-click selects the row under the pointer"
     );
     assert!(
-        r.app.menu.as_ref().is_some_and(|menu| menu.items.iter().any(|item| {
-            item.label == "Copy path"
-                && item.action
-                    == crate::app::menu::MenuAction::Ui(UiAction::CopyWorktreePath)
-        })),
+        r.app
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.items.iter().any(|item| {
+                item.label == "Copy path"
+                    && item.action == crate::app::menu::MenuAction::Ui(UiAction::CopyWorktreePath)
+            })),
         "the context menu targets the intended scrolled worktree"
     );
 }

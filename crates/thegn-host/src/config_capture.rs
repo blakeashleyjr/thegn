@@ -860,7 +860,6 @@ impl ConfigCaptureSeed {
             })
     }
 
-
     /// Two-stage admission over ONE read of each config source:
     ///
     /// 1. every non-DB layer (base, selected profile, frozen env, CLI) is

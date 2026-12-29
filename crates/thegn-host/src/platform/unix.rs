@@ -446,10 +446,7 @@ mod terminal_teardown_tests {
         let status = command.status().expect("run contained UI child");
         assert_eq!(status.code(), Some(0), "contained UI panic exit code");
         let mut after = unsafe { std::mem::zeroed::<libc::termios>() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) },
-            0
-        );
+        assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) }, 0);
         assert_eq!(
             after.c_lflag & libc::ICANON,
             0,

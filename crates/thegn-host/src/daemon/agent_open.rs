@@ -2812,7 +2812,10 @@ mod tests {
         let _state = crate::testenv::IsolatedState::new();
         let prompts = [
             "- task".to_string(),
-            format!("-{}", "x".repeat(crate::agent_run::MAX_AGENT_PAYLOAD_BYTES - 1)),
+            format!(
+                "-{}",
+                "x".repeat(crate::agent_run::MAX_AGENT_PAYLOAD_BYTES - 1)
+            ),
         ];
         for prompt in prompts {
             assert!(prompt.starts_with('-'));

@@ -79,9 +79,7 @@ impl Db {
             // while holding the write reservation; old crashed rows must not
             // keep protecting workers forever.
             let cutoff = util::now_ms().saturating_sub(60_000);
-            let mut stmt = tx.prepare(
-                "SELECT daemon_id FROM daemons WHERE heartbeat_at >= ?1",
-            )?;
+            let mut stmt = tx.prepare("SELECT daemon_id FROM daemons WHERE heartbeat_at >= ?1")?;
             let rows = stmt.query_map([cutoff], |row| row.get::<_, String>(0))?;
             registered_epochs.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }

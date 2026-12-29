@@ -393,8 +393,7 @@ fn cpu_below_millicore_precision(value: &str) -> bool {
         // parsed zero there is a real zero.
         return false;
     }
-    parse_plain_decimal(value)
-        .is_some_and(|cores| cores > 0.0 && (cores * 1000.0) < 1.0)
+    parse_plain_decimal(value).is_some_and(|cores| cores > 0.0 && (cores * 1000.0) < 1.0)
 }
 
 /// Whether the normalized spelling of `hundredths` resolves to a real systemd
@@ -2527,7 +2526,10 @@ impl ExplainLayers {
         let base = serde_json::to_value(&self.config).unwrap_or_default();
         let mut workspace_value = serde_json::to_value(&workspace_config).unwrap_or_default();
         let pointer = dotted_to_pointer(key);
-        let before = base.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+        let before = base
+            .pointer(&pointer)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         let after = workspace_value
             .pointer(&pointer)
             .cloned()
@@ -2546,10 +2548,9 @@ impl ExplainLayers {
                 for mount in mounts {
                     if let Some(raw) = mount.as_str() {
                         let expanded = match raw.split_once(':') {
-                            Some((host, options)) => format!(
-                                "{}:{options}",
-                                crate::util::expand_tilde(host)
-                            ),
+                            Some((host, options)) => {
+                                format!("{}:{options}", crate::util::expand_tilde(host))
+                            }
                             None => crate::util::expand_tilde(raw),
                         };
                         *mount = serde_json::Value::String(expanded);
@@ -2558,7 +2559,9 @@ impl ExplainLayers {
             }
             if let Some(current) = origin.value.as_str() {
                 let expanded = match current.split_once(':') {
-                    Some((host, options)) => format!("{}:{options}", crate::util::expand_tilde(host)),
+                    Some((host, options)) => {
+                        format!("{}:{options}", crate::util::expand_tilde(host))
+                    }
                     None => crate::util::expand_tilde(current),
                 };
                 if key.starts_with("sandbox.mounts.") {
@@ -2575,7 +2578,10 @@ impl ExplainLayers {
                 if let Some(sandbox) = profile_value.get_mut("sandbox") {
                     *sandbox = serde_json::to_value(profile_sandbox).unwrap_or_default();
                 }
-                let profile_key = profile_value.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+                let profile_key = profile_value
+                    .pointer(&pointer)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
                 if profile_key != origin.value && !key.starts_with("sandbox.mounts.") {
                     origin.value = profile_key.clone();
                     origin.origin = TrustLevel::Profile;
@@ -2602,7 +2608,10 @@ impl ExplainLayers {
             let effective = self.config.effective_notifications(Some(repo_root));
             let mut effective_value = serde_json::to_value(&self.config).unwrap_or_default();
             effective_value["notifications"] = serde_json::to_value(effective).unwrap_or_default();
-            let value = effective_value.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+            let value = effective_value
+                .pointer(&pointer)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             if value != origin.value {
                 origin.found = effective_value.pointer(&pointer).is_some();
                 origin.value = value.clone();
@@ -2613,7 +2622,10 @@ impl ExplainLayers {
             let effective = self.config.repo_ci(repo_root);
             let mut effective_value = serde_json::to_value(&self.config).unwrap_or_default();
             effective_value["ci"] = serde_json::to_value(effective).unwrap_or_default();
-            let value = effective_value.pointer(&pointer).cloned().unwrap_or(serde_json::Value::Null);
+            let value = effective_value
+                .pointer(&pointer)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             if value != origin.value {
                 origin.found = effective_value.pointer(&pointer).is_some();
                 origin.value = value.clone();
@@ -2709,8 +2721,9 @@ pub fn explain_layers(
         let Some((k, v)) = ov.split_once('=') else {
             return Err("--set override is not key=value; nothing can be explained".into());
         };
-        Config::apply_override_str(&mut flag_cfg, k, v)
-            .map_err(|_| "--set override cannot be applied; nothing can be explained".to_string())?;
+        Config::apply_override_str(&mut flag_cfg, k, v).map_err(|_| {
+            "--set override cannot be applied; nothing can be explained".to_string()
+        })?;
     }
     flag_cfg.post_process();
 
@@ -4269,11 +4282,13 @@ mod tests {
 
         assert_eq!(origin.origin, TrustLevel::Workspace);
         assert_eq!(origin.value, serde_json::json!("just verify"));
-        assert!(origin
-            .trace
-            .iter()
-            .any(|(layer, value)| *layer == TrustLevel::Workspace
-                && value == &serde_json::json!("just verify")));
+        assert!(
+            origin
+                .trace
+                .iter()
+                .any(|(layer, value)| *layer == TrustLevel::Workspace
+                    && value == &serde_json::json!("just verify"))
+        );
     }
 
     #[test]

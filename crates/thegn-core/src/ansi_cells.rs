@@ -135,10 +135,7 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
 /// Read a CSI parameter/intermediate sequence after the `ESC [` into reused
 /// `params`, returning the final byte (0x40..=0x7e). Stops at the final byte
 /// (consumed) or at input end.
-fn read_csi(
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-    params: &mut String,
-) -> Option<char> {
+fn read_csi(chars: &mut std::iter::Peekable<std::str::Chars>, params: &mut String) -> Option<char> {
     params.clear();
     while let Some(&c) = chars.peek() {
         if ('\u{40}'..='\u{7e}').contains(&c) {
@@ -280,7 +277,10 @@ fn apply_subparams(group: &str, style: &mut CellStyle) {
         4 => style.underline = parts.get(1).copied().unwrap_or(1) != 0,
         38 | 48 => {
             let rgb = match parts.get(1) {
-                Some(5) => parts.get(2).and_then(|&n| u8::try_from(n).ok()).map(xterm256),
+                Some(5) => parts
+                    .get(2)
+                    .and_then(|&n| u8::try_from(n).ok())
+                    .map(xterm256),
                 // `2:cs:r:g:b` (6 parts) or the common `2:r:g:b` (5 parts).
                 Some(2) => {
                     let rgb = if parts.len() >= 6 {

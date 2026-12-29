@@ -22,8 +22,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
 use thegn_core::seam::SeamError;
+use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
 use thegn_core::secret_store::{SecretBackendCaps, SecretBackendKind, SecretError, SecretStore};
 use thegn_core::secretref::{BareAs, SecretRef};
 
@@ -67,7 +67,11 @@ fn keyring_service() -> &'static str {
 }
 
 fn keyring_service_for(second_instance: bool) -> &'static str {
-    if second_instance { "thegn-dev" } else { "thegn" }
+    if second_instance {
+        "thegn-dev"
+    } else {
+        "thegn"
+    }
 }
 
 /// Resolve a [`SecretRef`](self) string to a token value, with the historic
@@ -285,9 +289,7 @@ fn resolve_file_ref(
 
 /// Resolve a path inside the managed store through its authenticated reader.
 /// `None` means the reference is an ordinary external `file:` path.
-fn resolve_managed_file_ref(
-    path: &std::path::Path,
-) -> Option<Result<String, SecretError>> {
+fn resolve_managed_file_ref(path: &std::path::Path) -> Option<Result<String, SecretError>> {
     let managed_dir = secrets_dir_path().ok()?;
     if path.parent()? != managed_dir.as_path() {
         return None;
@@ -385,20 +387,18 @@ fn explain_file_ref(
                 match result {
                     Ok(_) => "managed entry resolves".to_string(),
                     Err(error) if error.class() == thegn_core::seam::ErrorClass::NotInstalled => {
-                        format!("unavailable: {}; configure [secrets].key_source", error.message())
+                        format!(
+                            "unavailable: {}; configure [secrets].key_source",
+                            error.message()
+                        )
                     }
                     Err(error) => format!("denied: {}", error.message()),
                 }
             } else {
-                match thegn_core::fsperm::read_owner_only_secret_file(
-                    candidate,
-                    MAX_SECRET_BYTES,
-                ) {
+                match thegn_core::fsperm::read_owner_only_secret_file(candidate, MAX_SECRET_BYTES) {
                     Ok(value) if value.is_empty() => "empty".to_string(),
                     Ok(_) => "readable".to_string(),
-                    Err(thegn_core::fsperm::SecretFileError::NotFound) => {
-                        "not found".to_string()
-                    }
+                    Err(thegn_core::fsperm::SecretFileError::NotFound) => "not found".to_string(),
                     Err(thegn_core::fsperm::SecretFileError::Refused(reason)) => {
                         format!("refused: {reason}")
                     }
@@ -854,9 +854,7 @@ fn env_token_account_in(
     reference: &str,
 ) -> Option<String> {
     match SecretRef::parse(reference, BareAs::EnvName) {
-        SecretRef::Keyring { account } => {
-            owned_env_account(env_name, &account).then_some(account)
-        }
+        SecretRef::Keyring { account } => owned_env_account(env_name, &account).then_some(account),
         SecretRef::File { path } => {
             let path = std::path::Path::new(&path);
             let dir = dir?;
@@ -1487,8 +1485,7 @@ fn keyring_get(account: &str) -> Result<Option<String>, KeyringReadError> {
     let account = account.to_string();
     match run_keyring_op_with_timeout("get", KEYRING_PROBE_TIMEOUT, move || {
         keyring_read_outcome(
-            keyring::Entry::new(keyring_service(), &account)
-                .and_then(|entry| entry.get_password()),
+            keyring::Entry::new(keyring_service(), &account).and_then(|entry| entry.get_password()),
         )
     }) {
         KeyringOutcome::Completed(value) => value,

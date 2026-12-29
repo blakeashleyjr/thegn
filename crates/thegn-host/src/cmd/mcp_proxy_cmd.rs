@@ -1925,7 +1925,11 @@ mod wire_tests {
         }
         let counts = counts.into_inner();
         assert_eq!(counts.get("CODEX_HOME").copied(), Some(1), "{counts:?}");
-        assert_eq!(counts.get("HERMES_HOME").copied().unwrap_or(0), 0, "{counts:?}");
+        assert_eq!(
+            counts.get("HERMES_HOME").copied().unwrap_or(0),
+            0,
+            "{counts:?}"
+        );
         assert_eq!(
             counts.get("PI_CODING_AGENT_DIR").copied().unwrap_or(0),
             0,

@@ -1059,7 +1059,12 @@ fn a_nonpersisted_yank_moves_the_payload_into_the_default_register() {
     let payload = String::from("a nonempty yank payload");
     let original = payload.as_ptr();
 
-    store_yank(&mut registers, thegn_core::registers::DEFAULT, payload, false);
+    store_yank(
+        &mut registers,
+        thegn_core::registers::DEFAULT,
+        payload,
+        false,
+    );
 
     let stored = registers
         .get(thegn_core::registers::DEFAULT)

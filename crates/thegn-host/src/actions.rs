@@ -505,11 +505,9 @@ fn spawn_open_url_with(
 
 /// Open a help URL off-loop, copying it only after the opener reports failure.
 pub(crate) fn spawn_help_url(url: String) {
-    spawn_help_url_with(
-        url,
-        open_url_detached,
-        |url| crate::clipboard::copy(url).map_err(|error| error.to_string()),
-    );
+    spawn_help_url_with(url, open_url_detached, |url| {
+        crate::clipboard::copy(url).map_err(|error| error.to_string())
+    });
 }
 
 fn spawn_help_url_with(

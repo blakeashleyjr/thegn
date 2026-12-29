@@ -26,8 +26,9 @@ use thegn_core::vercel::api::Scope;
 use thegn_job_spec::{Recipe, RunnerRefusal, SelectedCompletion};
 use thegn_svc::vercel::job::{
     AttemptOptions, AttemptReceipt, AttemptRecord, AttemptState, AttemptStore, CancelToken,
-    Cleanup, DEFAULT_CHECKOUT_ROOT, DEFAULT_TRANSFER_BUDGET, JobBinding, OwnerLease, ReconcileOutcome, Reconciled,
-    ReserveRefusal, ReserveRequest, SnapshotContent, SnapshotSource, VercelSelectedRunner,
+    Cleanup, DEFAULT_CHECKOUT_ROOT, DEFAULT_TRANSFER_BUDGET, JobBinding, OwnerLease,
+    ReconcileOutcome, Reconciled, ReserveRefusal, ReserveRequest, SnapshotContent, SnapshotSource,
+    VercelSelectedRunner,
 };
 use thegn_svc::vercel::{VercelProvider, VercelSpec, VercelToken};
 
@@ -182,9 +183,7 @@ fn detached_starts(mock: &Mock) -> usize {
     mock.requests()
         .iter()
         .filter(|req| {
-            req.method == "POST"
-                && req.path().ends_with("/cmd")
-                && req.json()["wait"] == false
+            req.method == "POST" && req.path().ends_with("/cmd") && req.json()["wait"] == false
         })
         .count()
 }
@@ -365,7 +364,11 @@ fn untar_all(targz: &[u8]) -> Vec<(String, u64, Vec<u8>)> {
         };
         let size = usize::try_from(octal(&header[124..136])).unwrap();
         let start = offset + 512;
-        entries.push((name, octal(&header[100..108]), tar[start..start + size].to_vec()));
+        entries.push((
+            name,
+            octal(&header[100..108]),
+            tar[start..start + size].to_vec(),
+        ));
         offset = start + size.div_ceil(512) * 512;
     }
     entries
@@ -488,10 +491,7 @@ fn router(
                             .files
                             .keys()
                             .filter(|path| {
-                                path.starts_with(&format!(
-                                    "{}/",
-                                    checkout.trim_end_matches('/')
-                                ))
+                                path.starts_with(&format!("{}/", checkout.trim_end_matches('/')))
                             })
                             .cloned()
                             .collect();
@@ -797,23 +797,22 @@ async fn a_thousand_file_snapshot_uploads_in_one_write() {
         mock.requests()
             .iter()
             .filter(|req| {
-                req.method == "POST"
-                    && req.path().ends_with("/cmd")
-                    && req.json()["wait"] == true
+                req.method == "POST" && req.path().ends_with("/cmd") && req.json()["wait"] == true
             })
             .count(),
         2,
         "mkdir and verification execs"
     );
-    assert!(mock
-        .requests()
-        .iter()
-        .filter(|req| req.path().ends_with("/fs/read"))
-        .all(|req| {
-            req.json()["path"]
-                .as_str()
-                .is_some_and(|path| path.ends_with(&format!("/{OUTPUT}")))
-        }));
+    assert!(
+        mock.requests()
+            .iter()
+            .filter(|req| req.path().ends_with("/fs/read"))
+            .all(|req| {
+                req.json()["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(&format!("/{OUTPUT}")))
+            })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -867,9 +866,7 @@ async fn the_command_carries_only_the_recipe_and_no_environment() {
     let commands: Vec<&Recorded> = requests
         .iter()
         .filter(|req| {
-            req.method == "POST"
-                && req.path().ends_with("/cmd")
-                && req.json()["wait"] == false
+            req.method == "POST" && req.path().ends_with("/cmd") && req.json()["wait"] == false
         })
         .collect();
     assert_eq!(commands.len(), 1, "one dispatch per attempt");

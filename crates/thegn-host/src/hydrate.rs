@@ -3881,7 +3881,8 @@ fn panel_diff_files(
                     let mut index = std::collections::HashMap::with_capacity(status.len());
                     for file in status {
                         #[cfg(test)]
-                        PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
+                        PANEL_DIFF_STATUS_ROWS_VISITED
+                            .with(|visited| visited.set(visited.get() + 1));
                         index.entry(file.path.as_str()).or_insert(file);
                     }
                     index

@@ -961,8 +961,7 @@ async fn cold_stage_prompt(
         &parent_artifact,
         row.id,
     );
-    crate::stage_prompt::render_stage(&stage_name, &stage.prompt, &vars)
-        .map_err(anyhow::Error::new)
+    crate::stage_prompt::render_stage(&stage_name, &stage.prompt, &vars).map_err(anyhow::Error::new)
 }
 
 #[cfg(test)]

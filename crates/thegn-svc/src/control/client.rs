@@ -1357,7 +1357,8 @@ impl ControlClient {
     pub async fn worktrees(&self) -> Result<Vec<super::WorktreeInfo>> {
         let mut v = self.request_long("GET", "/v1/worktrees", None).await?;
         Ok(serde_json::from_value(take_required_array(
-            &mut v, "worktrees",
+            &mut v,
+            "worktrees",
         )?)?)
     }
 
@@ -3762,8 +3763,7 @@ mod tests {
                 reason: "".into(),
             }),
             Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                code:
-                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
                 reason: "".into(),
             }),
         ] {
@@ -4762,10 +4762,7 @@ mod tests {
             path if path.ends_with("/snapshot") => {
                 client.snapshot("s1").await.map(|_| Value::Bool(true))
             }
-            "/v1/sessions/s1/model" => client
-                .session_model("s1")
-                .await
-                .map(|_| Value::Bool(true)),
+            "/v1/sessions/s1/model" => client.session_model("s1").await.map(|_| Value::Bool(true)),
             "/v1/sessions/s1/layout/apply" => client
                 .apply_layout(&ApplyLayoutRequest {
                     session_id: "s1".into(),
@@ -5443,7 +5440,11 @@ mod tests {
                 ("/v1/sessions/s1/model", model_match.as_slice(), true),
                 ("/v1/sessions/s1/model", model_other.as_slice(), false),
                 ("/v1/sessions/s1/layout/apply", delta_match.as_slice(), true),
-                ("/v1/sessions/s1/layout/apply", delta_other.as_slice(), false),
+                (
+                    "/v1/sessions/s1/layout/apply",
+                    delta_other.as_slice(),
+                    false,
+                ),
             ] {
                 let result = tokio::time::timeout(
                     Duration::from_secs(3),
@@ -5510,15 +5511,19 @@ mod tests {
         assert!(response["items"].is_null());
 
         let mut missing = serde_json::json!({});
-        assert!(take_required_array(&mut missing, "items")
-            .unwrap_err()
-            .to_string()
-            .contains("missing required `items` field"));
+        assert!(
+            take_required_array(&mut missing, "items")
+                .unwrap_err()
+                .to_string()
+                .contains("missing required `items` field")
+        );
         let mut wrong_shape = serde_json::json!({"items": {}});
-        assert!(take_required_array(&mut wrong_shape, "items")
-            .unwrap_err()
-            .to_string()
-            .contains("was not an array"));
+        assert!(
+            take_required_array(&mut wrong_shape, "items")
+                .unwrap_err()
+                .to_string()
+                .contains("was not an array")
+        );
     }
 
     #[test]

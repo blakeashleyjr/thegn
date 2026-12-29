@@ -220,7 +220,10 @@ mod tests {
 
     #[test]
     fn default_channel_follows_the_dev_feature() {
-        assert_eq!(default_channel(), default_channel_for(cfg!(feature = "dev")));
+        assert_eq!(
+            default_channel(),
+            default_channel_for(cfg!(feature = "dev"))
+        );
     }
 
     #[test]

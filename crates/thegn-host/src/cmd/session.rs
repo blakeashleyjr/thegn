@@ -1611,13 +1611,8 @@ pub(crate) async fn open_plain(
     let tracked = match track {
         Some(track_issue) => {
             let db = Db::open()?;
-            let admission = crate::cmd::session_track::reserve_track(
-                &db,
-                track_issue,
-                &wt,
-                &agent,
-                supersede,
-            )?;
+            let admission =
+                crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent, supersede)?;
             for old in &admission.superseded {
                 thegn_core::msg::warn(&format!(
                     "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
@@ -1841,7 +1836,9 @@ fn resolve_lookup(
     match res {
         Ok(issue) => {
             let snap = want_snapshot.then(|| thegn_core::issue_snapshot::render(&issue));
-            let thegn_core::issue::Issue { title, body, url, .. } = issue;
+            let thegn_core::issue::Issue {
+                title, body, url, ..
+            } = issue;
             let facts = IssueFacts {
                 number,
                 title,
@@ -5354,13 +5351,14 @@ mod terminal_safe_output_tests {
             "nested": { "rows": ["one", "two"], "ok": true },
         });
         let warmup = serde_json::to_string_pretty(&value).unwrap();
-        assert!(warmup.lines().count() > 1, "fixture must exercise pretty layout");
-        let (baseline, base) = crate::proc_workload_alloc::measure(|| {
-            serde_json::to_string_pretty(&value).unwrap()
-        });
-        let (rendered, counts) = crate::proc_workload_alloc::measure(|| {
-            terminal_safe_pretty_json(&value).unwrap()
-        });
+        assert!(
+            warmup.lines().count() > 1,
+            "fixture must exercise pretty layout"
+        );
+        let (baseline, base) =
+            crate::proc_workload_alloc::measure(|| serde_json::to_string_pretty(&value).unwrap());
+        let (rendered, counts) =
+            crate::proc_workload_alloc::measure(|| terminal_safe_pretty_json(&value).unwrap());
         assert_eq!(rendered, baseline);
         assert_eq!(counts.allocation_calls, base.allocation_calls);
         assert_eq!(counts.realloc_calls, base.realloc_calls);
@@ -6560,7 +6558,6 @@ mod hunt2_host_36_tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod perf_host_36_tests {

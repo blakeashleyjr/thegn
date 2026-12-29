@@ -3306,13 +3306,8 @@ mod tests {
         let budget = Arc::new(TrackerHttpBudget::with_permits(1));
         budget.expire_after_responses_for_test(1);
         let response = json!({"data":{"issues":{"nodes":[list_item(1),second.clone()],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
-        let (result, queries) = run_list_page(
-            IssueFilter::default(),
-            None,
-            vec![response],
-            budget,
-        )
-        .await;
+        let (result, queries) =
+            run_list_page(IssueFilter::default(), None, vec![response], budget).await;
         assert!(matches!(
             result,
             Err(IssueError::PartialList { issues, reason })

@@ -216,7 +216,11 @@ impl VercelProvider {
                 let session = self.session_for(id, Wake::Allow).await?;
                 self.api().fs_write_targz(&session, parent, targz).await
             }
-            Err(first) if first.downcast_ref::<super::client::FsDirMissing>().is_none() => {
+            Err(first)
+                if first
+                    .downcast_ref::<super::client::FsDirMissing>()
+                    .is_none() =>
+            {
                 Err(first)
             }
             Err(first) => {

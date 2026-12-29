@@ -580,11 +580,8 @@ mod tests {
         std::fs::write(conflict_root.join(".thegn.toml"), "env = \"remote\"\n").unwrap();
         std::fs::write(conflict_root.join(".thegn.yaml"), "env: remote\n").unwrap();
         let conflict_path = conflict_root.to_string_lossy().into_owned();
-        let conflict = env_halt_reason(
-            &thegn_core::config::Config::default(),
-            &conflict_path,
-        )
-        .expect("ambiguous repo placement must halt pane admission");
+        let conflict = env_halt_reason(&thegn_core::config::Config::default(), &conflict_path)
+            .expect("ambiguous repo placement must halt pane admission");
         assert_eq!(conflict.placement, "unknown");
         assert_eq!(
             classify_halt(&conflict.placement, &conflict.reason),
@@ -623,9 +620,11 @@ mod tests {
             classify_halt(&parse.placement, &parse.reason),
             HaltClass::RepoOverlay
         );
-        let parse_remedy =
-            remedy_text_for(HaltClass::RepoOverlay, &parse.env_name, &parse.reason);
-        assert!(parse_remedy.contains("fix the repo overlay"), "{parse_remedy}");
+        let parse_remedy = remedy_text_for(HaltClass::RepoOverlay, &parse.env_name, &parse.reason);
+        assert!(
+            parse_remedy.contains("fix the repo overlay"),
+            "{parse_remedy}"
+        );
         assert!(
             !parse_remedy.contains("check the provider token")
                 && !parse_remedy.contains("top up the provider account")

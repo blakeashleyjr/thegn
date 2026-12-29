@@ -2801,7 +2801,11 @@ mod tests {
                 UnknownKeys::RejectSecurityRelevant,
             )
         });
-        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_index"),
+            1,
+            "{events:?}"
+        );
         assert_eq!(
             count_events(&events, "split_unknown_key_probe"),
             messages.len(),
@@ -2852,13 +2856,21 @@ mod tests {
             .count();
         assert_eq!(errors, KEYS / 2 + 1, "{diagnostics:#?}");
         assert_eq!(warnings, KEYS / 2, "{diagnostics:#?}");
-        assert_eq!(count_events(&events, "load_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "load_unknown_key_index"),
+            1,
+            "{events:?}"
+        );
         assert_eq!(
             count_events(&events, "load_unknown_key_probe"),
             KEYS + 1,
             "{events:?}"
         );
-        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_index"),
+            1,
+            "{events:?}"
+        );
         assert_eq!(
             count_events(&events, "split_unknown_key_probe"),
             KEYS + 1,
@@ -3737,14 +3749,12 @@ pre_create = [
     #[test]
     fn k8s_pod_names_are_strict_checked() {
         for pod in ["tg", "dev-blake", "pod/tg", "pods/tg"] {
-            let body =
-                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let body = format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
             let errors = validate_str(&body);
             assert!(errors.is_empty(), "{pod}: {errors:?}");
         }
         for pod in ["pod/--all", "pods/--all", "--all", "Bad_Name", "a/b"] {
-            let body =
-                format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
+            let body = format!("[env.k]\nplacement = \"k8s\"\n[env.k.k8s]\npod = \"{pod}\"\n");
             let errors = validate_str(&body);
             assert!(
                 errors.iter().any(|e| e.contains("env.k.k8s.pod")),
@@ -5464,7 +5474,9 @@ prompt = "do {stage}"
         let diagnostics = validate_diagnostics(body);
         let orphan_warnings = diagnostics
             .iter()
-            .filter(|d| d.severity == ValidationSeverity::Warning && d.message.contains("\"orphan\""))
+            .filter(|d| {
+                d.severity == ValidationSeverity::Warning && d.message.contains("\"orphan\"")
+            })
             .count();
         assert_eq!(orphan_warnings, 1, "{diagnostics:#?}");
         assert!(

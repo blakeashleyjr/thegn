@@ -675,12 +675,8 @@ mod tests {
             .unwrap();
         db.bind_dispatch_session_in_epoch(id, "s1", Some("sibling"))
             .unwrap();
-        db.put_daemon(&registry_row(
-            "sibling",
-            i64::from(std::process::id()),
-            0,
-        ))
-        .unwrap();
+        db.put_daemon(&registry_row("sibling", i64::from(std::process::id()), 0))
+            .unwrap();
         reconcile_epochs(&db, "own", &[]);
         assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
         // It stops: the next pass stamps the run it left behind.

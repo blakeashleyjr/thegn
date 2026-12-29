@@ -3367,7 +3367,11 @@ exit 9
             ("proj-d", "orphan"),
         ] {
             std::fs::write(
-                jobs_dir.join("runs").join(project).join(job).join("running"),
+                jobs_dir
+                    .join("runs")
+                    .join(project)
+                    .join(job)
+                    .join("running"),
                 b"",
             )
             .expect("write running marker");

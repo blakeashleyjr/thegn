@@ -396,7 +396,11 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             minted.row.device_kind = Some("phone".into());
             let policy = thegn_core::device_policy::DevicePolicy::phone_default(worktree)
                 .with_workspaces(workspace);
-            let policy = if approvals { policy.with_approvals() } else { policy };
+            let policy = if approvals {
+                policy.with_approvals()
+            } else {
+                policy
+            };
             minted.row.device_policy = Some(policy.to_json()?);
             db.put_pairing(&minted.row)?;
             let url = pairing_url(
@@ -503,11 +507,15 @@ fn profile_name(name: &str) -> Result<&str> {
 /// profile, so it can recognise the client across restarts.
 #[cfg(feature = "iroh")]
 fn client_identity(profile: &str) -> Result<[u8; 32]> {
-    client_identity_with(profile, crate::secret::resolve_stored_identity, |account, value| {
-        let secret_ref = crate::secret::store(account, value)
-            .context("persist Iroh client identity in keyring or owner-only secret file")?;
-        crate::secret::resolve(&secret_ref).context("verify persisted Iroh client identity")
-    })
+    client_identity_with(
+        profile,
+        crate::secret::resolve_stored_identity,
+        |account, value| {
+            let secret_ref = crate::secret::store(account, value)
+                .context("persist Iroh client identity in keyring or owner-only secret file")?;
+            crate::secret::resolve(&secret_ref).context("verify persisted Iroh client identity")
+        },
+    )
 }
 
 /// [`client_identity`] over an injected secret store. `save` returns the
@@ -880,8 +888,8 @@ fn relay_label(relays: usize) -> String {
 
 #[cfg(feature = "iroh")]
 fn validate_pair_token(token: &str, pairing_id: &str) -> Result<()> {
-    let (kind, parts) = thegn_core::control::parse_token(token)
-        .context("pair response token is malformed")?;
+    let (kind, parts) =
+        thegn_core::control::parse_token(token).context("pair response token is malformed")?;
     anyhow::ensure!(
         kind == TokenKind::Control,
         "pair response token must be a control token"
@@ -910,7 +918,9 @@ fn direct_redeem_line(name: &str, peer: &str, scopes: &str) -> String {
 
 #[cfg(feature = "iroh")]
 fn direct_peer_line(peer: &str, pairing_id: &str, scopes: &str) -> String {
-    safe_terminal_text(&format!("peer {peer} · pairing {pairing_id} · scopes [{scopes}]"))
+    safe_terminal_text(&format!(
+        "peer {peer} · pairing {pairing_id} · scopes [{scopes}]"
+    ))
 }
 
 #[cfg(feature = "iroh")]
@@ -1144,10 +1154,12 @@ mod direct_tests {
         assert_eq!(redacted["pairing_id"], "01234567");
         assert_eq!(redacted["scopes"], "read");
         assert!(!redacted["label"].as_str().unwrap().contains(&token));
-        assert!(redacted["label"]
-            .as_str()
-            .unwrap()
-            .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL));
+        assert!(
+            redacted["label"]
+                .as_str()
+                .unwrap()
+                .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL)
+        );
 
         let me_line = safe_terminal_text(
             &serde_json::to_string(&serde_json::json!({"label": format!("phone {token}")}))
@@ -1261,10 +1273,7 @@ mod direct_tests {
     fn typical_invitation() -> Invitation {
         Invitation::new(
             "0123456789abcdef".repeat(4),
-            vec![
-                "192.0.2.10:12345".into(),
-                "[2001:db8::7]:4567".into(),
-            ],
+            vec!["192.0.2.10:12345".into(), "[2001:db8::7]:4567".into()],
             vec!["https://relay.example.com/".into()],
             format!("tgp1_89abcdef_{}", "0123456789abcdef".repeat(4)),
             "my phone".into(),
@@ -1296,13 +1305,9 @@ mod direct_tests {
         assert_eq!(out, Some(std::path::PathBuf::from("x.json")));
         assert!(!qr);
 
-        let both = DirectCli::try_parse_from(
-            NEW_ARGV
-                .iter()
-                .copied()
-                .chain(["--out", "x.json", "--qr"]),
-        )
-        .unwrap();
+        let both =
+            DirectCli::try_parse_from(NEW_ARGV.iter().copied().chain(["--out", "x.json", "--qr"]))
+                .unwrap();
         let DirectAction::New { out, qr, .. } = both.action else {
             panic!("expected new");
         };
@@ -1537,11 +1542,12 @@ mod tests {
 
     #[test]
     fn phone_workspace_flag_does_not_require_worktree() {
-        let parsed = PairCli::try_parse_from(["thegn", "phone", "--workspace", "/r"])
-            .unwrap();
+        let parsed = PairCli::try_parse_from(["thegn", "phone", "--workspace", "/r"]).unwrap();
         match parsed.action {
             PairAction::Phone {
-                workspace, worktree, ..
+                workspace,
+                worktree,
+                ..
             } => {
                 assert_eq!(workspace, vec!["/r".to_owned()]);
                 assert!(worktree.is_empty());
@@ -1557,8 +1563,8 @@ mod tests {
 
     #[test]
     fn phone_approvals_flag_adds_answer_caps() {
-        let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-            .with_approvals();
+        let policy =
+            thegn_core::device_policy::DevicePolicy::phone_default(["/work"]).with_approvals();
         assert_eq!(policy.capabilities.len(), 8);
         assert!(policy.capabilities.contains("approvals.list"));
         assert!(policy.capabilities.contains("approvals.answer"));

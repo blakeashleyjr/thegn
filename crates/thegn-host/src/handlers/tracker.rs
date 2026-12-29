@@ -325,9 +325,7 @@ fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
         session
             .worktrees
             .iter()
-            .find(|group| {
-                group.kind == crate::session::GroupKind::Home && !group.path.is_empty()
-            })
+            .find(|group| group.kind == crate::session::GroupKind::Home && !group.path.is_empty())
             .map(|group| PathBuf::from(&group.path))
     })
 }

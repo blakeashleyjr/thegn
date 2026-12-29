@@ -1221,7 +1221,10 @@ mod tests {
 
             let pin_id = format!("summon-pin-{n}");
             assert_eq!(UiAction::from_id(&pin_id), Some(UiAction::SummonPin(n)));
-            assert_eq!(UiAction::SummonPin(n).id().as_deref(), Some(pin_id.as_str()));
+            assert_eq!(
+                UiAction::SummonPin(n).id().as_deref(),
+                Some(pin_id.as_str())
+            );
         }
         assert_eq!(
             UiAction::from_id("summon-workspace-3"),
@@ -1255,12 +1258,18 @@ mod tests {
 
     #[test]
     fn copy_selection_keeps_its_legacy_gui_id_as_a_read_alias() {
-        assert_eq!(UiAction::from_id("copy-selection"), Some(UiAction::CopySelection));
+        assert_eq!(
+            UiAction::from_id("copy-selection"),
+            Some(UiAction::CopySelection)
+        );
         assert_eq!(
             UiAction::from_id("gui-copy-selection"),
             Some(UiAction::CopySelection)
         );
-        assert_eq!(UiAction::CopySelection.id().as_deref(), Some("copy-selection"));
+        assert_eq!(
+            UiAction::CopySelection.id().as_deref(),
+            Some("copy-selection")
+        );
     }
 
     /// The TUI's `search-global` is cross-pane SCROLLBACK search; the GUI's

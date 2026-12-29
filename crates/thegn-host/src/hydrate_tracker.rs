@@ -236,9 +236,7 @@ impl<R> RefreshCoalescer<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_canonical = Self::canonical_key(&state, provisional_key);
         let resolved_canonical = Self::canonical_key(&state, resolved_key);
-        if resolved_canonical != old_canonical
-            && state.pending.contains_key(&resolved_canonical)
-        {
+        if resolved_canonical != old_canonical && state.pending.contains_key(&resolved_canonical) {
             let existing_pending = state.pending.remove(&resolved_canonical).flatten();
             let old_pending = state.pending.remove(&old_canonical).flatten();
             for target in state.aliases.values_mut() {
@@ -284,9 +282,7 @@ impl<R> RefreshCoalescer<R> {
                 .insert(provisional_key.to_owned(), resolved_key.to_owned());
         }
         if old_canonical != resolved_key && old_canonical != provisional_key {
-            state
-                .aliases
-                .insert(old_canonical, resolved_key.to_owned());
+            state.aliases.insert(old_canonical, resolved_key.to_owned());
         }
         RefreshRebind::Active {
             key: resolved_key.to_owned(),
@@ -392,9 +388,7 @@ pub(crate) fn request_issue_refresh(
         waker,
         report,
     };
-    let Some(first) =
-        refresh_coalescer().begin_with(&key, request, merge_refresh_request)
-    else {
+    let Some(first) = refresh_coalescer().begin_with(&key, request, merge_refresh_request) else {
         return RefreshStart::Coalesced;
     };
     let worker_key = key.clone();
@@ -1408,11 +1402,10 @@ fn provider_scope_names(provider: &str) -> Vec<String> {
 mod tests {
     use super::{
         BusyRetry, MAX_REPORT_ENTRY_CHARS, RefreshCoalescer, RefreshGuard, RefreshRebind,
-        account_qualified, format_refresh_report, issue_refresh_key,
-        move_on_merge_failure_message, overdue_notifications, overdue_notifications_now,
-        partial_cache_entry, populate_tracker, prepare_tracker_toast_message,
-        record_tracker_failure, resolve_refresh_repo_root, safe_report_text, shared_issue_ids,
-        tracker_failures, tracker_load,
+        account_qualified, format_refresh_report, issue_refresh_key, move_on_merge_failure_message,
+        overdue_notifications, overdue_notifications_now, partial_cache_entry, populate_tracker,
+        prepare_tracker_toast_message, record_tracker_failure, resolve_refresh_repo_root,
+        safe_report_text, shared_issue_ids, tracker_failures, tracker_load,
     };
     use super::{RefreshSite, RefreshSummary, should_fetch};
 

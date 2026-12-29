@@ -2567,11 +2567,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                runtime.block_on(router.kaneo_create_for_account(
-                    "work",
-                    "project-1",
-                    &draft,
-                )),
+                runtime.block_on(router.kaneo_create_for_account("work", "project-1", &draft,)),
                 Err(IssueError::Unsupported("parent or label issue creation"))
             ));
         }

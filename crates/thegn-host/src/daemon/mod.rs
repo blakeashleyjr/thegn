@@ -41,8 +41,8 @@ pub(crate) mod producers;
 pub(crate) mod pty_diagnostics;
 pub(crate) mod queue_workers;
 pub(crate) mod record;
-pub(crate) mod seatbelt_log;
 pub(crate) mod search_rows;
+pub(crate) mod seatbelt_log;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod share_service;
@@ -50,7 +50,6 @@ pub(crate) mod stage_executor;
 pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
 pub(crate) mod tombstone;
-pub(crate) mod workers;
 pub(crate) mod tui_seed;
 pub(crate) mod view_calendar;
 pub(crate) mod view_config;
@@ -65,6 +64,7 @@ pub(crate) mod view_shares;
 pub(crate) mod view_usage;
 pub(crate) mod view_weather;
 pub(crate) mod views;
+pub(crate) mod workers;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2908,10 +2908,7 @@ async fn server_maintenance(
     }
 }
 
-async fn server_calendar_reminders(
-    cfg: Config,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
+async fn server_calendar_reminders(cfg: Config, shutdown: tokio_util::sync::CancellationToken) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_checked_ms = chrono::Utc::now().timestamp_millis();
@@ -3438,7 +3435,10 @@ mod tests {
             Some(canon(packaged.path()))
         );
         // No fallback supplied -> serving stays off.
-        assert_eq!(super::configured_browser_bundle_dir("", None).unwrap(), None);
+        assert_eq!(
+            super::configured_browser_bundle_dir("", None).unwrap(),
+            None
+        );
         // A configured directory beats the fallback.
         assert_eq!(
             super::configured_browser_bundle_dir(own_str, Some(packaged_str)).unwrap(),
@@ -3539,14 +3539,14 @@ mod tests {
             let app = thegn_svc::control::http::normalize_assembled_router(app);
 
             let socket = temp.path().join(format!("{}.sock", name.replace(' ', "-")));
-            let unix = thegn_svc::ipc::IpcListener::Unix(
-                tokio::net::UnixListener::bind(&socket).unwrap(),
-            );
+            let unix =
+                thegn_svc::ipc::IpcListener::Unix(tokio::net::UnixListener::bind(&socket).unwrap());
             let unix_app = app.clone();
             let unix_server = tokio::spawn(async move {
                 axum::serve(
                     unix,
-                    unix_app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+                    unix_app
+                        .into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
                 )
                 .await
                 .unwrap();
@@ -3582,7 +3582,6 @@ mod tests {
             super::DAEMON_RUNTIME_WORKERS
         );
     }
-
 
     /// Run `body` with the process umask set to `mask`, restoring it after.
     #[cfg(unix)]
@@ -4009,12 +4008,7 @@ mod tests {
     /// unknown path: HTTP 200 with an empty, non-JSON body rather than a 404.
     #[cfg(unix)]
     fn legacy_grpc_fallback(app: axum::Router) -> axum::Router {
-        app.fallback(|| async {
-            (
-                [(axum::http::header::CONTENT_TYPE, "application/grpc")],
-                "",
-            )
-        })
+        app.fallback(|| async { ([(axum::http::header::CONTENT_TYPE, "application/grpc")], "") })
     }
 
     #[cfg(unix)]

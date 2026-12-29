@@ -999,7 +999,10 @@ mod tests {
             "deleting the shared blank line must fail closed"
         );
         assert_eq!(union("", "\n", "").expect("added blank line"), "\n");
-        assert_eq!(union("\n", "\n", "\nx\n").expect("append after blank line"), "\nx\n");
+        assert_eq!(
+            union("\n", "\n", "\nx\n").expect("append after blank line"),
+            "\nx\n"
+        );
     }
 
     #[test]

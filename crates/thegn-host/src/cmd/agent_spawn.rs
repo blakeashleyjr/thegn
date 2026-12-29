@@ -1890,9 +1890,8 @@ pub(crate) fn park_target_blocking(
 ) -> Result<()> {
     let StopTarget { provider, name, .. } = target;
     if !pulled {
-        crate::provider_git::pull_back_if_provider(cfg, wt).map_err(|e| {
-            anyhow::anyhow!("left running: the pull before the stop failed: {e:#}")
-        })?;
+        crate::provider_git::pull_back_if_provider(cfg, wt)
+            .map_err(|e| anyhow::anyhow!("left running: the pull before the stop failed: {e:#}"))?;
     }
     let Some(api) = crate::provider_factory::provider_for_named(&provider, &name) else {
         anyhow::bail!(
@@ -2472,19 +2471,18 @@ fn exited_session_observation(
 mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY,
-        STOP_AFTER_EXIT_SCOPE, TAIL_BYTES,
-        TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_program,
-        claim_stop_after_exit, cli_check_argv, cli_check_outcome, cli_missing_warning,
-        close_result, close_tracked_row,
+        STOP_AFTER_EXIT_SCOPE, TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, WaitStatus,
+        add_pane_refusal_json, agent_program, claim_stop_after_exit, cli_check_argv,
+        cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
         credential_refusal, credential_refusal_blocking, effective_agent_program,
         emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
         local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
         pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
-        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop, pull_result,
-        quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
-        sandbox_launch_warning, should_record_stop_after_exit,
-        should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status, wait_deadline, wait_failure_json,
+        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop,
+        pull_result, quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
+        sandbox_launch_warning, should_record_stop_after_exit, should_stop_after_run,
+        ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines, tracked_exit_status,
+        wait_deadline, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -3332,8 +3330,7 @@ mod tests {
             )
         );
         assert!(argv[2].starts_with(thegn_core::remote::REMOTE_PATH_PRELUDE));
-        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE)
-            < argv[2].find("command -v"));
+        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE) < argv[2].find("command -v"));
     }
 
     #[test]

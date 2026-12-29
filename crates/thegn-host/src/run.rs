@@ -1360,10 +1360,9 @@ pub async fn main(
                     if matches!(outcome, crate::config_startup::ReloadOutcome::Published(_)) {
                         crate::lead::setup::FACTS.invalidate();
                     }
-                    let Some(update) = crate::config_startup::loop_update(
-                        outcome,
-                        crate::config_startup::display,
-                    ) else {
+                    let Some(update) =
+                        crate::config_startup::loop_update(outcome, crate::config_startup::display)
+                    else {
                         continue;
                     };
                     let new_cfg_res = update.map(|admitted| {
@@ -34048,10 +34047,8 @@ async fn event_loop<T: Terminal>(
                                 // clipboard via OSC 52 (out-of-band to the outer term).
                                 if let Some(p) = panes.table.get(&focused) {
                                     let emu = p.emulator();
-                                    let selection = mouse_sel
-                                        .as_ref()
-                                        .or(cleared_mouse_sel.as_ref())
-                                        .copied();
+                                    let selection =
+                                        mouse_sel.as_ref().or(cleared_mouse_sel.as_ref()).copied();
                                     let saved_text = saved_mouse_selection_text
                                         .as_ref()
                                         .filter(|(id, _)| *id == focused)
@@ -34091,7 +34088,10 @@ async fn event_loop<T: Terminal>(
                                             );
                                         }
                                         Ok(None) => {
-                                            toasts.info("nothing selected", std::time::Instant::now());
+                                            toasts.info(
+                                                "nothing selected",
+                                                std::time::Instant::now(),
+                                            );
                                         }
                                         Ok(Some(text)) if text.trim().is_empty() => {
                                             if action == Action::CopySelection {
@@ -34116,7 +34116,8 @@ async fn event_loop<T: Terminal>(
                                             );
                                             match copy_result {
                                                 Ok(()) => {
-                                                    pending_copy = Some((osc52_admitted, copy_chars));
+                                                    pending_copy =
+                                                        Some((osc52_admitted, copy_chars));
                                                 }
                                                 Err(error) => {
                                                     // The refused copy superseded any in-flight one.
@@ -35393,8 +35394,7 @@ fn follow_held_selection<'a>(
         *text = None;
         return false;
     }
-    let Some((_, selected_text)) = text.as_ref().filter(|(text_id, _)| *text_id == id)
-    else {
+    let Some((_, selected_text)) = text.as_ref().filter(|(text_id, _)| *text_id == id) else {
         // A multi-click selection is live in the emulator before release and
         // has no cached copy text yet; it is moved with output by Alacritty.
         return false;
@@ -35575,8 +35575,7 @@ mod copy_pane_selection_tests {
                 ),
             ] {
                 let mut keymap = keymap::default_keymap();
-                let dispatch =
-                    keymap.dispatch(mode, Key::modified(KeyCode::Char('c'), modifiers));
+                let dispatch = keymap.dispatch(mode, Key::modified(KeyCode::Char('c'), modifiers));
                 assert_eq!(dispatch, MatchResult::Matched(expected));
             }
         }
@@ -35598,11 +35597,8 @@ mod copy_pane_selection_tests {
             ));
             let mut held_sel = mouse_sel;
             let mut cached_text = None;
-            let cleared_mouse_sel = super::dismiss_mouse_selection(
-                &mut mouse_sel,
-                &mut held_sel,
-                &mut cached_text,
-            );
+            let cleared_mouse_sel =
+                super::dismiss_mouse_selection(&mut mouse_sel, &mut held_sel, &mut cached_text);
             assert!(mouse_sel.is_none());
 
             let mut keymap = keymap::default_keymap();
@@ -35690,7 +35686,10 @@ mod copy_pane_selection_tests {
             .expect("copy action dispatch arm");
         let no_selection = arm
             .split_once("Ok(None) =>")
-            .and_then(|(_, rest)| rest.split_once("Ok(Some(text)) if").map(|(branch, _)| branch))
+            .and_then(|(_, rest)| {
+                rest.split_once("Ok(Some(text)) if")
+                    .map(|(branch, _)| branch)
+            })
             .expect("no-selection branch");
         assert!(!no_selection.contains("pending_clipboard_oob"));
         assert!(!no_selection.contains("store_yank"));
@@ -35849,8 +35848,7 @@ mod copy_pane_selection_tests {
             emu.advance(format!("line{i}{ending}").as_bytes());
         }
 
-        let text =
-            copy_pane_contents(&emu, 7, thegn_core::config::CopyPaneMode::Scrollback);
+        let text = copy_pane_contents(&emu, 7, thegn_core::config::CopyPaneMode::Scrollback);
         assert!(text.starts_with("line1\n"));
         assert!(text.ends_with("line30"));
         assert_eq!(
@@ -35902,16 +35900,31 @@ mod held_selection_tests {
         assert_eq!(mouse_sel, Some((7, drag)));
 
         // Nothing happened: no repaint. Output: the highlight moves along.
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(!follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         e.advance(b"\r\nmore\r\noutput");
-        assert!(follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         let (_, moved) = mouse_sel.expect("still highlighted");
         assert_eq!(moved.anchor, (-2, 0));
         assert_eq!(extract(&e, &moved), "selected");
 
         // The next key takes it, and following cannot bring it back.
         assert!(dismiss_mouse_selection(&mut mouse_sel, &mut held, &mut cached_text).is_some());
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(!follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         assert_eq!((mouse_sel, held), (None, None));
 
         // The loop's release arm keeps what `hold_released` returned.
@@ -35933,7 +35946,12 @@ mod held_selection_tests {
         let mark = Some((7, Selection::new((2, 4))));
         let mut mouse_sel = mark;
         let mut cached_text = Some((7, "selected".to_string()));
-        assert!(!follow_held_selection(&mut mouse_sel, &mut held, &mut cached_text, |_| emu(&e)));
+        assert!(!follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut cached_text,
+            |_| emu(&e)
+        ));
         assert_eq!((mouse_sel, held), (mark, None));
     }
 
@@ -35942,13 +35960,21 @@ mod held_selection_tests {
         let mut e = AlacrittyEmulator::new(3, 20, 1);
         e.advance(b"alpha\r\nbeta\r\ngamma");
         mark_press(&mut e, 0, 0);
-        let sel = Selection { anchor: (0, 0), cursor: (0, 4) };
+        let sel = Selection {
+            anchor: (0, 0),
+            cursor: (0, 4),
+        };
         let held_sel = hold_released(&mut e, &sel, "alpha").expect("held highlight");
         let mut mouse_sel = Some((7, held_sel));
         let mut held = mouse_sel;
         let mut text = Some((7, "alpha".to_string()));
         e.advance(b"\r\none\r\ntwo\r\nthree");
-        assert!(follow_held_selection(&mut mouse_sel, &mut held, &mut text, |_| emu(&e)));
+        assert!(follow_held_selection(
+            &mut mouse_sel,
+            &mut held,
+            &mut text,
+            |_| emu(&e)
+        ));
         assert_eq!((mouse_sel, held, text), (None, None, None));
         assert!(!copy_pane_text(&e, 7, mouse_sel).contains("alpha"));
     }
@@ -35989,8 +36015,14 @@ mod held_selection_tests {
             middle_click_source(7, Some(&selected), true),
             PasteSource::PrimarySelection("new selection".to_string())
         );
-        assert_eq!(middle_click_source(7, Some(&selected), false), PasteSource::Primary);
-        assert_eq!(middle_click_source(8, Some(&selected), true), PasteSource::Primary);
+        assert_eq!(
+            middle_click_source(7, Some(&selected), false),
+            PasteSource::Primary
+        );
+        assert_eq!(
+            middle_click_source(8, Some(&selected), true),
+            PasteSource::Primary
+        );
     }
 
     #[test]
@@ -36449,10 +36481,12 @@ mod last_worktree_exit_tests {
             ..Default::default()
         };
         let pending_switch = crate::workspace_switch_prep::PendingSwitch::default();
-        assert!(crate::handlers::workspace_remove::session_closed_last_worktree(
-            &session,
-            &pending_switch,
-        ));
+        assert!(
+            crate::handlers::workspace_remove::session_closed_last_worktree(
+                &session,
+                &pending_switch,
+            )
+        );
 
         let mut shares = crate::share::ShareSupervisor::default();
         exit_after_last_worktree_closed(&mut shares, &session, &pool, &panes);

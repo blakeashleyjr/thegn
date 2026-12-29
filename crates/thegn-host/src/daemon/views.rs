@@ -2221,9 +2221,7 @@ impl TopicBuilder for ServiceBuilder {
                             let runs = db
                                 .lead_automation_runs(20, now_secs)
                                 .map_err(|error| format!("{error:#}"));
-                            let events = db
-                                .lead_events(0, 1)
-                                .map_err(|error| format!("{error:#}"));
+                            let events = db.lead_events(0, 1).map_err(|error| format!("{error:#}"));
                             Ok((paused, usage, pending, runs, events))
                         })
                         .await;
@@ -2257,26 +2255,28 @@ impl TopicBuilder for ServiceBuilder {
                         thegn_core::lead_bar::in_flight_until(rows, run_bound_secs, now_secs)
                             .is_some_and(|until| until > now_secs)
                     });
-                    fitted(thegn_core::lead_bar::status_view(thegn_core::lead_bar::LeadFacts {
-                        configured: crate::lead::enabled(&cfg),
-                        login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
-                        listener: crate::lead::enabled(&cfg),
-                        paused,
-                        limits,
-                        automation_lanes: usage
-                            .as_ref()
-                            .map(|usage| usage.active_lanes)
-                            .map_err(|error| error.clone()),
-                        usage,
-                        pending,
-                        runs,
-                        events,
-                        tab_sessions,
-                        headless_running,
-                        run_bound_secs,
-                        token_ttl_secs: ttl_secs,
-                        now_secs,
-                    }))
+                    fitted(thegn_core::lead_bar::status_view(
+                        thegn_core::lead_bar::LeadFacts {
+                            configured: crate::lead::enabled(&cfg),
+                            login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
+                            listener: crate::lead::enabled(&cfg),
+                            paused,
+                            limits,
+                            automation_lanes: usage
+                                .as_ref()
+                                .map(|usage| usage.active_lanes)
+                                .map_err(|error| error.clone()),
+                            usage,
+                            pending,
+                            runs,
+                            events,
+                            tab_sessions,
+                            headless_running,
+                            run_bound_secs,
+                            token_ttl_secs: ttl_secs,
+                            now_secs,
+                        },
+                    ))
                 }
                 TopicId::Plugins => super::view_plugins::build(&svc).await,
                 TopicId::Panel(path) => build_panel(&svc, path, PanelSection::Git).await,
@@ -2301,9 +2301,7 @@ impl TopicBuilder for ServiceBuilder {
             TopicId::Metrics => {
                 super::view_metrics::next_refresh(&super::view_config::current(&svc).metrics)
             }
-            TopicId::Usage => {
-                super::view_usage::next_refresh(&super::view_config::current(&svc))
-            }
+            TopicId::Usage => super::view_usage::next_refresh(&super::view_config::current(&svc)),
             TopicId::Notifications | TopicId::Config => None,
             TopicId::Calendar { .. } => Some(Duration::from_secs(60)),
             TopicId::Lead => Some(Duration::from_secs(15)),
@@ -2395,10 +2393,13 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         let _reader = tokio::spawn(read_glyphs_in_background(
             svc.views.clone(),
             crate::git_handle::get(),
-            claimed.into_iter().map(|row| {
-                let generation = svc.views.glyph_generation(&row.worktree);
-                (row, generation)
-            }).collect(),
+            claimed
+                .into_iter()
+                .map(|row| {
+                    let generation = svc.views.glyph_generation(&row.worktree);
+                    (row, generation)
+                })
+                .collect(),
             GLYPH_READ_WORKERS,
         ));
     }
@@ -2632,14 +2633,16 @@ pub(crate) async fn read_glyphs_in_background(
         let queue = queue.clone();
         let hub = hub.clone();
         let git = git.clone();
-        handles.push(tokio::task::spawn_blocking(move || loop {
-            let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
-            let Some((row, generation)) = next else { break };
-            let mut guard = GlyphReadGuard::new(hub.clone(), row.worktree.clone(), generation);
-            let facts = read_one_glyph(&*git, &row);
-            hub.finish_glyph_read(&row.worktree, generation, Some(facts));
-            guard.disarm();
-            hub.poke(&TopicId::Sidebar);
+        handles.push(tokio::task::spawn_blocking(move || {
+            loop {
+                let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                let Some((row, generation)) = next else { break };
+                let mut guard = GlyphReadGuard::new(hub.clone(), row.worktree.clone(), generation);
+                let facts = read_one_glyph(&*git, &row);
+                hub.finish_glyph_read(&row.worktree, generation, Some(facts));
+                guard.disarm();
+                hub.poke(&TopicId::Sidebar);
+            }
         }));
     }
     for handle in handles {
@@ -2674,7 +2677,8 @@ impl GlyphReadGuard {
 impl Drop for GlyphReadGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.hub.finish_glyph_read(&self.path, self.generation, None);
+            self.hub
+                .finish_glyph_read(&self.path, self.generation, None);
         }
     }
 }

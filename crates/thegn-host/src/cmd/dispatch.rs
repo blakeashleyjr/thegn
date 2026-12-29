@@ -3077,12 +3077,9 @@ pub(crate) fn reap_plan_rows(
                 why: "daemon liveness is unavailable; retry `thegn dispatch reap` when the daemon is reachable",
             },
             Some(ids)
-                if row
-                    .session_id
-                    .as_deref()
-                    .is_some_and(|session| {
-                        !session.is_empty() && reap_session_is_live(ids, session)
-                    }) =>
+                if row.session_id.as_deref().is_some_and(|session| {
+                    !session.is_empty() && reap_session_is_live(ids, session)
+                }) =>
             {
                 pipeline_reap::ReapVerdict::Live
             }
@@ -5492,8 +5489,7 @@ mod tests {
             db.get_dispatch(short.id).unwrap().unwrap(),
         ];
 
-        let (roster_notes, roster_counts) =
-            load_status_notes(&db, &rows, None, false).unwrap();
+        let (roster_notes, roster_counts) = load_status_notes(&db, &rows, None, false).unwrap();
         assert_eq!(roster_notes[&long.id].len(), 1);
         assert_eq!(roster_notes[&long.id][0].text, "note-24");
         assert_eq!(roster_notes[&short.id].len(), 1);

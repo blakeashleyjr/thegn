@@ -128,14 +128,7 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>, serve: bool) {
         tracing::warn!(target: "thegn::producers", "producers not installed: no tokio runtime");
         return;
     };
-    if INSTALLED
-        .set(Installed {
-            svc,
-            handle,
-            serve,
-        })
-        .is_err()
-    {
+    if INSTALLED.set(Installed { svc, handle, serve }).is_err() {
         return;
     }
     INSTALLS.fetch_add(1, Ordering::SeqCst);

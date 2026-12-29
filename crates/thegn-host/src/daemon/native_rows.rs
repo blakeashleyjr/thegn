@@ -496,9 +496,9 @@ fn bindings_reply(
             names: cfg.identities.keys().cloned().collect(),
         },
         verification: None,
-        connections: super::native_connections::rows(
-            &super::native_connections::entries(cfg, db, worktree, &repo_root)?,
-        ),
+        connections: super::native_connections::rows(&super::native_connections::entries(
+            cfg, db, worktree, &repo_root,
+        )?),
     })
 }
 
@@ -1430,7 +1430,7 @@ pub(super) fn diff_blocking(query: GitDiffQuery) -> ControlResult<GitDiffReply> 
             tree_state,
             raw
         )
-        .as_bytes()
+        .as_bytes(),
     ));
     let diff = parse_unified_diff(&raw);
     let mut reply = GitDiffReply {

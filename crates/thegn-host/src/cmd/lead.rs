@@ -335,10 +335,19 @@ fn format_status(v: &StatusView) -> Vec<String> {
     let mut out = Vec::new();
     out.push(match &v.lead {
         Ok(lead) => {
-            let mut line = format!("lead: {}", thegn_core::lead_bar::LeadState::from_token(&lead.state).word());
-            if lead.tab_sessions > 0 { line.push_str(&format!(" ({} tabs)", lead.tab_sessions)); }
-            if lead.headless_running { line.push_str(" headless turn running"); }
-            if let Some(last) = &lead.last { line.push_str(&format!(", last: {}", plain_field(last))); }
+            let mut line = format!(
+                "lead: {}",
+                thegn_core::lead_bar::LeadState::from_token(&lead.state).word()
+            );
+            if lead.tab_sessions > 0 {
+                line.push_str(&format!(" ({} tabs)", lead.tab_sessions));
+            }
+            if lead.headless_running {
+                line.push_str(" headless turn running");
+            }
+            if let Some(last) = &lead.last {
+                line.push_str(&format!(", last: {}", plain_field(last)));
+            }
             line
         }
         Err(error) => format!("lead: unavailable ({})", single_line_field(error)),
@@ -382,8 +391,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
                     a.message
                         .chars()
                         .filter(|c| {
-                            !c.is_control()
-                                && !thegn_core::pipeline_report::is_format_control(*c)
+                            !c.is_control() && !thegn_core::pipeline_report::is_format_control(*c)
                         })
                         .take(160)
                         .collect::<String>()
@@ -574,14 +582,21 @@ fn format_log_line(row: &LeadEventRow) -> String {
 }
 
 fn daemon_lead_view(cfg: &Config) -> Result<thegn_core::view::LeadStatusView, String> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|error| error.to_string())?;
     rt.block_on(async {
-        let handle = crate::control_handle::open_for_cli(cfg).await
+        let handle = crate::control_handle::open_for_cli(cfg)
+            .await
             .map_err(|_| "daemon not running".to_string())?;
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), handle.view_get(&thegn_core::view::TopicId::Lead))
-            .await.map_err(|_| "lead view timed out".to_string())?
-            .map_err(|error| error.to_string())?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            handle.view_get(&thegn_core::view::TopicId::Lead),
+        )
+        .await
+        .map_err(|_| "lead view timed out".to_string())?
+        .map_err(|error| error.to_string())?;
         serde_json::from_value(reply.body).map_err(|error| format!("invalid lead view: {error}"))
     })
 }
@@ -959,9 +974,15 @@ mod tests {
             last: Some("nightly: woke the Lead (running)".into()),
             ..Default::default()
         });
-        assert_eq!(format_status(&v)[0], "lead: working (2 tabs) headless turn running, last: nightly: woke the Lead (running)");
+        assert_eq!(
+            format_status(&v)[0],
+            "lead: working (2 tabs) headless turn running, last: nightly: woke the Lead (running)"
+        );
         v.lead = Err("daemon not running".into());
-        assert_eq!(format_status(&v)[0], "lead: unavailable (daemon not running)");
+        assert_eq!(
+            format_status(&v)[0],
+            "lead: unavailable (daemon not running)"
+        );
     }
 
     #[test]

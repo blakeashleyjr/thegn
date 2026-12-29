@@ -5919,11 +5919,7 @@ mod env_rm_token_tests {
     }
 
     fn write_profile(name: &str, text: &str) {
-        let dir = Config::path()
-            .parent()
-            .unwrap()
-            .join("profiles")
-            .join(name);
+        let dir = Config::path().parent().unwrap().join("profiles").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), text).unwrap();
     }

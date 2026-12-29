@@ -2763,7 +2763,14 @@ mod tests {
         assert_eq!(worktree, tmp.path().to_string_lossy().into_owned());
         assert!(panes.table.contains_key(&id));
         assert!(!panes.table[&id].is_stream());
-        assert!(panes.table.get_mut(&id).unwrap().take_in_process_fallback().is_none());
+        assert!(
+            panes
+                .table
+                .get_mut(&id)
+                .unwrap()
+                .take_in_process_fallback()
+                .is_none()
+        );
 
         let second_id = panes
             .spawn_argv_env_in(

@@ -427,7 +427,11 @@ mod tests {
             profile_root: state.root().join("profile"),
         });
         assert_eq!(svc.endpoint(), "", "nothing is bound yet");
-        assert_eq!(svc.dispatch_epoch(), None, "an unregistered host signs no run");
+        assert_eq!(
+            svc.dispatch_epoch(),
+            None,
+            "an unregistered host signs no run"
+        );
         let socket = state.root().join("ctl").join("tui-1-0.sock");
         thegn_svc::ipc::prepare_control_directory(socket.parent().unwrap(), true)
             .expect("private socket directory");

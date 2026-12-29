@@ -1930,7 +1930,16 @@ fn resolve_rm_matches<'a, 'b>(
 pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
     let (yes, discard_sandbox, legacy_force, discard_changes) =
         rm_action_policy(true, false, false, force);
-    rm_with(cfg, target, false, yes, discard_sandbox, discard_changes, legacy_force, false)
+    rm_with(
+        cfg,
+        target,
+        false,
+        yes,
+        discard_sandbox,
+        discard_changes,
+        legacy_force,
+        false,
+    )
 }
 
 /// Resolve `wt rm <target>` to a registered row by path. Rows are checked in
@@ -2026,9 +2035,8 @@ pub(super) fn rm_with(
                 .push((*row).clone());
         }
     }
-    let is_remote = |row: &thegn_core::models::WorktreeRow| {
-        remote_paths.contains(row.worktree.as_str())
-    };
+    let is_remote =
+        |row: &thegn_core::models::WorktreeRow| remote_paths.contains(row.worktree.as_str());
     for (root, root_rows) in local_by_root {
         match thegn_svc::git::GitBackend::worktrees(
             &*crate::git_handle::get(),
@@ -2258,7 +2266,7 @@ pub(super) fn rm_with(
             };
             if current != expected {
                 return Err(crate::public_refusal(
-                    "provider sandbox binding changed after confirmation; refusing removal"
+                    "provider sandbox binding changed after confirmation; refusing removal",
                 ));
             }
         }
@@ -2520,9 +2528,7 @@ mod rm_tests {
             None,
         )
         .unwrap();
-        (
-            state, base, db, Config::default(), worktree, worktree_s
-        )
+        (state, base, db, Config::default(), worktree, worktree_s)
     }
 
     #[test]
@@ -2548,11 +2554,12 @@ mod rm_tests {
             std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
             "keep me"
         );
-        assert!(db
-            .worktrees()
-            .unwrap()
-            .iter()
-            .any(|row| row.worktree == worktree_s));
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
     }
 
     #[test]
@@ -2573,11 +2580,12 @@ mod rm_tests {
         .expect("explicit local discard removes the dirty worktree");
 
         assert!(!worktree.exists());
-        assert!(db
-            .worktrees()
-            .unwrap()
-            .iter()
-            .all(|row| row.worktree != worktree_s));
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .all(|row| row.worktree != worktree_s)
+        );
     }
 
     #[test]
@@ -2609,13 +2617,15 @@ mod rm_tests {
             ),
             "; to discard local changes, retry with --discard-changes"
         );
-        assert!(rm_recovery_suffix(
-            "contains modified or untracked files, use --force to delete it",
-            true,
-            false,
-            true,
-        )
-        .is_empty());
+        assert!(
+            rm_recovery_suffix(
+                "contains modified or untracked files, use --force to delete it",
+                true,
+                false,
+                true,
+            )
+            .is_empty()
+        );
     }
 
     #[test]

@@ -1207,8 +1207,7 @@ fn run_status_with_env(
     } else {
         loc.git_command_env(envs, &guarded_args)
     };
-    let out = output_bounded(command, args)
-        .with_context(|| format!("git {}", args.join(" ")))?;
+    let out = output_bounded(command, args).with_context(|| format!("git {}", args.join(" ")))?;
     Ok((
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -5461,7 +5460,11 @@ mod tests {
         );
 
         let reads = CliGit.glyph_reads(&repo.loc());
-        assert!(matches!(&reads.branch_diff, Ok(None)), "{:?}", reads.branch_diff);
+        assert!(
+            matches!(&reads.branch_diff, Ok(None)),
+            "{:?}",
+            reads.branch_diff
+        );
         assert!(
             !repo.dir.join("pwned...HEAD").exists(),
             "the option-shaped base must not reach git diff"
@@ -7013,7 +7016,9 @@ mod tests {
 
         std::fs::write(repo.dir.join("a*.txt"), "one changed").unwrap();
         std::fs::write(repo.dir.join("ab.txt"), "two changed").unwrap();
-        let hunks = CliGit.diff_hunks(&repo.loc(), "HEAD", "a*.txt", 32).unwrap();
+        let hunks = CliGit
+            .diff_hunks(&repo.loc(), "HEAD", "a*.txt", 32)
+            .unwrap();
         assert_eq!(hunks.len(), 1, "only the literal file may be diffed");
     }
 
