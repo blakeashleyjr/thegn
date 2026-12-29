@@ -112,15 +112,19 @@ async fn reap_loop(svc: Arc<DaemonService>) {
 /// Epochs of other daemons whose registered process is still alive. A stale
 /// heartbeat can mean suspension or a database stall; startup retains expired
 /// rows while their PID is alive, so this check does not confuse that with
-/// proof that the daemon's workers have disappeared.
+/// proof that the daemon's workers have disappeared. A different daemon under
+/// our own pid is gone, however (THE-4631).
 fn other_live_epochs(
     rows: &[thegn_core::store::DaemonRow],
     own_epoch: &str,
-    _now_ms: i64,
+    own_pid: u32,
     pid_alive: impl Fn(i64) -> bool,
 ) -> std::collections::HashSet<String> {
     rows.iter()
-        .filter(|row| row.daemon_id != own_epoch && pid_alive(row.pid))
+        .filter(|row| {
+            row.daemon_id != own_epoch
+                && thegn_core::store::DaemonRow::other_process_alive(row.pid, own_pid, &pid_alive)
+        })
         .map(|row| row.daemon_id.clone())
         .collect()
 }
@@ -129,16 +133,21 @@ fn other_live_epochs(
 /// daemon hosts that another process published (THE-4042). Database work and
 /// pid probes only.
 pub(super) fn reconcile_epochs(db: &thegn_core::db::Db, own_epoch: &str, live_sessions: &[String]) {
+    reconcile_epochs_as(db, own_epoch, std::process::id(), live_sessions);
+}
+
+/// [`reconcile_epochs`] for the daemon process `own_pid`.
+fn reconcile_epochs_as(
+    db: &thegn_core::db::Db,
+    own_epoch: &str,
+    own_pid: u32,
+    live_sessions: &[String],
+) {
     use thegn_core::store::ControlStore as _;
     // Without the registry another daemon's live runs look orphaned, so a
     // failed read skips the step until the next pass.
     let outcome = db.daemons().and_then(|rows| {
-        let others = other_live_epochs(
-            &rows,
-            own_epoch,
-            thegn_core::util::now_ms(),
-            crate::platform::pid_alive,
-        );
+        let others = other_live_epochs(&rows, own_epoch, own_pid, crate::platform::pid_alive);
         db.reconcile_dispatch_epochs(own_epoch, &others, &live_sessions.iter().cloned().collect())
     });
     match outcome {
@@ -572,6 +581,7 @@ mod tests {
     #[test]
     fn live_process_protects_its_epoch_even_after_heartbeat_expiry() {
         let now = 10_000_000;
+        // `own_pid` 3 belongs to no row here.
         let rows = [
             registry_row("own", 1, now),
             registry_row("sibling", 1, now),
@@ -579,9 +589,33 @@ mod tests {
             registry_row("reused-pid", 1, 0),
         ];
         assert_eq!(
-            other_live_epochs(&rows, "own", now, |pid| pid == 1),
+            other_live_epochs(&rows, "own", 3, |pid| pid == 1),
             HashSet::from(["sibling".to_string(), "reused-pid".to_string()])
         );
+        // Under our own pid, another daemon's row proves nothing.
+        assert!(other_live_epochs(&rows, "own", 1, |pid| pid == 1).is_empty());
+    }
+
+    #[test]
+    fn a_predecessor_with_our_reused_pid_has_its_run_stamped_exited() {
+        use thegn_core::store::ControlStore as _;
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(NewDispatch::new("linear:THE-1", "/wt/a", "worker"))
+            .unwrap();
+        db.bind_dispatch_session_in_epoch(id, "s1", Some("predecessor"))
+            .unwrap();
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        // A fresh heartbeat: the restart was quicker than the registry TTL.
+        db.put_daemon(&registry_row(
+            "predecessor",
+            i64::from(std::process::id()),
+            thegn_core::util::now_ms(),
+        ))
+        .unwrap();
+        reconcile_epochs(&db, "own", &[]);
+        assert!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms.is_some());
     }
 
     /// Two workers were running when their daemon died: one had committed its
@@ -677,11 +711,13 @@ mod tests {
             .unwrap();
         db.put_daemon(&registry_row("sibling", i64::from(std::process::id()), 0))
             .unwrap();
-        reconcile_epochs(&db, "own", &[]);
+        // The sibling's pid is this test process, so reconcile as another one.
+        let own_pid = std::process::id() + 1;
+        reconcile_epochs_as(&db, "own", own_pid, &[]);
         assert_eq!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms, None);
         // It stops: the next pass stamps the run it left behind.
         db.del_daemon("sibling").unwrap();
-        reconcile_epochs(&db, "own", &[]);
+        reconcile_epochs_as(&db, "own", own_pid, &[]);
         assert!(db.get_dispatch(id).unwrap().unwrap().exited_at_ms.is_some());
     }
 

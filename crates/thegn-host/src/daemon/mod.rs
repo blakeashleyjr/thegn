@@ -2712,8 +2712,11 @@ fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Err
     })
 }
 
+/// Liveness of a registry row's pid for the pre-registration sweep and purge:
+/// this daemon has no row yet, so one under our own pid is a predecessor's
+/// (THE-4631).
 fn pid_alive(pid: i64) -> bool {
-    crate::platform::pid_alive(pid)
+    DaemonRow::other_process_alive(pid, std::process::id(), crate::platform::pid_alive)
 }
 
 /// Boot-sweep decision (pure): which registry rows a starting daemon removes —
@@ -4718,6 +4721,22 @@ mod tests {
         assert!(boot_sweep_targets(&rows, "v1-scope-c", Some("/scope/c"), alive).is_empty());
         // Invalid UTF-8 state paths cannot match rows from the lossy legacy scheme.
         assert!(boot_sweep_targets(&rows, "v1-scope-c", None, alive).is_empty());
+    }
+
+    /// A hard-stopped daemon's row can carry the pid its successor was handed.
+    #[test]
+    fn boot_sweep_treats_a_row_under_our_own_pid_as_dead() {
+        let own = i64::from(std::process::id());
+        let rows = vec![row("predecessor", "v1-scope-a", own)];
+        assert_eq!(
+            boot_sweep_targets(&rows, "v1-scope-a", None, pid_alive),
+            vec!["predecessor".to_string()]
+        );
+        assert!(!live_legacy_scope_daemon(
+            &rows,
+            Some("v1-scope-a"),
+            pid_alive
+        ));
     }
 
     #[test]
