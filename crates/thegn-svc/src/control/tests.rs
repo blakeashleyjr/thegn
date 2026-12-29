@@ -89,6 +89,10 @@ pub(super) struct FakeApi {
     semantic_model: Mutex<Option<super::SessionModel>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
+    /// Every `open` spec, in call order.
+    open_specs: Mutex<Vec<OpenSpec>>,
+    /// Every `invoke_action` args value, in call order.
+    action_args: Mutex<Vec<serde_json::Value>>,
     next_attachment: std::sync::atomic::AtomicU64,
     current_attachments: Mutex<std::collections::HashMap<(String, String), u64>>,
     /// The principal each attachment id was attached as. A same-client
@@ -317,6 +321,7 @@ impl ControlApi for FakeApi {
         req: super::ActionInvokeReq,
     ) -> BoxFuture<'_, ControlResult<super::ActionInvokeReply>> {
         self.record(&format!("invoke_action:{}", req.id));
+        self.action_args.lock().unwrap().push(req.args.clone());
         Box::pin(async move {
             Ok(super::ActionInvokeReply {
                 id: req.id,
@@ -1025,8 +1030,9 @@ impl ControlApi for FakeApi {
             })
         })
     }
-    fn open(&self, _spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+    fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         self.record("open");
+        self.open_specs.lock().unwrap().push(spec);
         Box::pin(async {
             Ok(SessionInfo {
                 id: "s1".into(),
@@ -11087,6 +11093,101 @@ async fn a_normal_write_token_still_opens_a_raw_argv() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(r.api.calls(), ["open"]);
+}
+
+/// `POST path` as `bearer` over a connection whose transport reported `peer`.
+async fn post_from_peer(
+    rig: &Rig,
+    peer: Option<crate::ipc::PeerIdentity>,
+    bearer: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+                endpoint: "test".into(),
+                peer,
+            }));
+    }
+    let response = router(rig.state.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// THE-4604: `already_capped` and `secret_env_file_path` are claims about this
+/// machine. A non-local peer's cap claim is dropped (the daemon then applies
+/// its own cap) and its secret path is refused, both through `sessions.open`
+/// and through the `new-terminal` action. A Unix-socket peer keeps both.
+#[tokio::test]
+async fn only_a_local_peer_may_claim_a_cap_or_hand_over_a_secret_env_file() {
+    use crate::ipc::PeerIdentity;
+
+    let capped = serde_json::json!({
+        "argv": ["/bin/sh"], "rows": 24, "cols": 80, "already_capped": true
+    });
+    let mut secret = capped.clone();
+    secret["secret_env_file_path"] = "/state/pane.env".into();
+    let action = |args: &serde_json::Value| serde_json::json!({"id": "new-terminal", "args": args});
+
+    // `None` is what the TCP listener reports: it carries no connect info.
+    for peer in [
+        None,
+        Some(PeerIdentity::Unavailable("no credentials".into())),
+        Some(PeerIdentity::IrohEndpointId("peer".into())),
+    ] {
+        let r = rig(false);
+        let write = token(&r, "read,write");
+        for (path, body) in [
+            ("/v1/sessions", capped.clone()),
+            ("/v1/actions/invoke", action(&capped)),
+        ] {
+            let (status, reply) = post_from_peer(&r, peer.clone(), &write, path, &body).await;
+            assert_eq!(status, StatusCode::OK, "{peer:?} {path}: {reply}");
+        }
+        assert!(!r.api.open_specs.lock().unwrap()[0].already_capped);
+        assert_eq!(
+            r.api.action_args.lock().unwrap()[0].get("already_capped"),
+            None
+        );
+
+        for (path, body) in [
+            ("/v1/sessions", secret.clone()),
+            ("/v1/actions/invoke", action(&secret)),
+        ] {
+            let (status, reply) = post_from_peer(&r, peer.clone(), &write, path, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{peer:?} {path}: {reply}");
+            assert!(reply.contains("secret_env_file_path"), "{reply}");
+        }
+        assert_eq!(r.api.calls(), ["open", "invoke_action:new-terminal"]);
+    }
+
+    let r = rig(false);
+    let write = token(&r, "read,write");
+    for (path, body) in [
+        ("/v1/sessions", secret.clone()),
+        ("/v1/actions/invoke", action(&secret)),
+    ] {
+        let local = Some(PeerIdentity::UnixEuid(1000));
+        let (status, reply) = post_from_peer(&r, local, &write, path, &body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+    }
+    let opened = r.api.open_specs.lock().unwrap()[0].clone();
+    assert!(opened.already_capped);
+    assert_eq!(
+        opened.secret_env_file_path.as_deref(),
+        Some("/state/pane.env")
+    );
+    assert_eq!(r.api.action_args.lock().unwrap()[0], secret);
 }
 
 /// A configured agent in a worktree passes the transport and is routed to the

@@ -1086,38 +1086,55 @@ impl Drop for HistoryClaim {
 }
 
 impl DaemonSource {
+    /// The open request for a launch this process composed. Its argv, cwd, env
+    /// and secret path name THIS machine's sandbox backend, binaries and files,
+    /// so it is built only for the local socket; every other address gets the
+    /// refusal the pane shows instead.
+    fn open_request(&self, spec: &ExecSpec) -> Result<OpenSpec> {
+        let addr = self.client.addr();
+        if !matches!(addr, ControlAddr::Unix(_)) {
+            return Err(anyhow!(
+                "cannot open a new pane on the remote server {}: the launch was composed for this machine, not the server; attach to a session already running there instead",
+                addr_label(addr)
+            ));
+        }
+        Ok(OpenSpec {
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.clone(),
+            env: spec.env.clone(),
+            rows: spec.rows,
+            cols: spec.cols,
+            worktree: self.worktree.clone(),
+            pane_request_id: self.pane_request_id,
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            // The compositor composed this argv through
+            // `sandbox::enter_argv`, which already applied the pane CPU
+            // cap. Without this the daemon would wrap it a second time.
+            already_capped: true,
+            // A `thegn` hosted in a daemon session opens its panes as
+            // sessions of their own; name the session it runs in so the
+            // roster can group them and closing it closes them.
+            parent_session: std::env::var("THEGN_SESSION_ID")
+                .ok()
+                .filter(|id| !id.is_empty()),
+            ..Default::default()
+        })
+    }
+
     async fn open_and_attach(&self, spec: &ExecSpec) -> Result<ExecSession> {
-        let info: SessionInfo = self
-            .client
-            .open(&OpenSpec {
-                argv: spec.argv.clone(),
-                cwd: spec.cwd.clone(),
-                env: spec.env.clone(),
-                rows: spec.rows,
-                cols: spec.cols,
-                worktree: self.worktree.clone(),
-                pane_request_id: self.pane_request_id,
-                secret_env_file_path: self.secret_env_file_path.clone(),
-                // The compositor composed this argv through
-                // `sandbox::enter_argv`, which already applied the pane CPU
-                // cap. Without this the daemon would wrap it a second time.
-                already_capped: true,
-                // A `thegn` hosted in a daemon session opens its panes as
-                // sessions of their own; name the session it runs in so the
-                // roster can group them and closing it closes them.
-                parent_session: std::env::var("THEGN_SESSION_ID")
-                    .ok()
-                    .filter(|id| !id.is_empty()),
-                ..Default::default()
-            })
-            .await?;
+        let request = self.open_request(spec)?;
+        self.send_open(&request).await
+    }
+
+    async fn send_open(&self, request: &OpenSpec) -> Result<ExecSession> {
+        let info: SessionInfo = self.client.open(request).await?;
         if let Some(owner) = self.secret_env_file.clone() {
             owner.disarm();
         }
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
         let session = match self
-            .attach_session(&info.id, spec.cols, spec.rows, true)
+            .attach_session(&info.id, request.cols, request.rows, true)
             .await
         {
             Ok(session) => session,
@@ -2947,6 +2964,80 @@ mod tests {
         assert!(source.session_absent("live").await.is_err());
     }
 
+    /// THE-4604: a launch composed on this machine is only ever built into a
+    /// request for the local socket. Any other address gets the refusal.
+    #[tokio::test]
+    async fn a_locally_composed_open_is_refused_for_every_non_unix_address() {
+        let source = |addr: ControlAddr| DaemonSource {
+            client: ControlClient::new(addr),
+            worktree: Some("/w".into()),
+            pane_request_id: None,
+            secret_env_file_path: Some("/state/pane.env".into()),
+            secret_env_file: None,
+            attached_once: Default::default(),
+            gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["/client/bin/bwrap".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: vec![("HOME".into(), "/client/home".into())],
+            cwd: Some("/client/w".into()),
+        };
+
+        #[allow(unused_mut)] // extended only with the Iroh transport
+        let mut remote = vec![
+            ControlAddr::Tcp {
+                addr: "198.51.100.7:5380".into(),
+                token: "fixture-token".into(),
+            },
+            ControlAddr::HttpOrigin {
+                origin: "https://server.example".into(),
+                token: "fixture-token".into(),
+            },
+        ];
+        #[cfg(feature = "iroh")]
+        remote.push(ControlAddr::Iroh {
+            endpoint: iroh::EndpointAddr::from_parts(
+                iroh::SecretKey::from_bytes(&[7; 32]).public(),
+                [],
+            ),
+            relay: thegn_svc::control::iroh::RelayPolicy::Disabled,
+            token: "fixture-token".into(),
+        });
+        for addr in remote {
+            let label = addr_label(&addr);
+            let source = source(addr);
+            let error = source
+                .open_request(&spec)
+                .expect_err("a remote address gets no client-composed request")
+                .to_string();
+            assert!(error.contains(&label), "{error}");
+            assert!(error.contains("composed for this machine"), "{error}");
+            assert!(!error.contains("/client/"), "{error}");
+            assert!(!error.contains("fixture-token"), "{error}");
+            // The pane's own open path stops at the same refusal, unsent.
+            let Err(opened) = source.open(&spec).await else {
+                panic!("the pane open must be refused")
+            };
+            assert_eq!(opened.to_string(), error);
+        }
+
+        let request = source(ControlAddr::Unix("/run/x/daemon.sock".into()))
+            .open_request(&spec)
+            .expect("the local socket is unchanged");
+        assert_eq!(request.argv, spec.argv);
+        assert_eq!(request.cwd, spec.cwd);
+        assert_eq!(request.env, spec.env);
+        assert_eq!(
+            request.secret_env_file_path.as_deref(),
+            Some("/state/pane.env")
+        );
+        assert!(request.already_capped);
+    }
+
     #[tokio::test]
     async fn failed_attach_after_open_kills_the_orphaned_session() {
         use axum::{
@@ -2994,15 +3085,14 @@ mod tests {
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
         };
-        let spec = ExecSpec {
+        // Below the locality guard: this TCP fixture tests orphan cleanup.
+        let request = OpenSpec {
             argv: vec!["sh".into()],
-            tty: true,
             rows: 24,
             cols: 80,
-            env: Vec::new(),
-            cwd: None,
+            ..Default::default()
         };
-        assert!(source.open_and_attach(&spec).await.is_err());
+        assert!(source.send_open(&request).await.is_err());
         assert_eq!(*killed.lock().unwrap(), vec!["opened".to_string()]);
         server.abort();
     }
@@ -3056,19 +3146,18 @@ mod tests {
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
         };
-        let spec = ExecSpec {
+        // Below the locality guard: this TCP fixture tests orphan cleanup.
+        let request = OpenSpec {
             argv: vec!["sh".into()],
-            tty: true,
             rows: 24,
             cols: 80,
-            env: Vec::new(),
-            cwd: None,
+            ..Default::default()
         };
 
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1),
-            source.open_and_attach(&spec),
+            source.send_open(&request),
         )
         .await;
         assert!(
