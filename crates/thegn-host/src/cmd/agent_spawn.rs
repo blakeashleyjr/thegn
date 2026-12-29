@@ -1051,7 +1051,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Err(error.into());
     }
-    let client = match crate::cmd::session::connect(cfg).await {
+    let client = match crate::cmd::session::connect_or_start(cfg).await {
         Ok(c) => c,
         Err(e) => {
             if json {

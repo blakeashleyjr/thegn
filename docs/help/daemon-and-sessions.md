@@ -31,6 +31,25 @@ provider exec attach fails and takes another launch path also gets a notice
 once per kind per run. It says the pane may not be connected to the remote
 environment or session; the notice and log include the redacted reason.
 
+## Control the daemon
+
+thegn starts the daemon when a pane first needs it. To control it yourself:
+
+- `thegn daemon start` starts it in the background, or says it is already
+  running.
+- `thegn daemon status` shows its pid, version, uptime, live sessions and last
+  recorded exit. It exits 1 when none is running. Only an unclean exit is
+  recorded, and the next daemon to start clears that record.
+- `thegn daemon restart` stops it and starts it again. This ends every session
+  it hosts, so it asks first when any are live; `--yes` skips the question, and
+  without a terminal it refuses unless you pass `--yes`. Run it from a terminal
+  outside thegn. It does not replace a `thegn serve` daemon: restart that
+  command instead.
+
+`thegn agent run` starts the daemon if none is running. It refuses, and says
+why, when `[daemon] enabled` is false, when `THEGN_NO_DAEMON` is set, or inside
+a sandbox. `thegn daemon start` works even with `[daemon] enabled = false`.
+
 `thegn daemon stop` stops every pane daemon this state directory knows about
 (registered current and pre-upgrade daemons, the configured socket, and a live
 legacy socket), skips sockets that belong to another state directory, waits
