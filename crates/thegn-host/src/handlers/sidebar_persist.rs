@@ -168,10 +168,7 @@ impl SidebarState {
     /// Remove deletion tombstones from an adoption snapshot without aging
     /// them. Adoption work can finish after a delete and may have read the
     /// registry before that delete reached the database.
-    pub(crate) fn filter_recently_deleted(
-        &self,
-        rows: &mut Vec<crate::sidebar::DbWorktree>,
-    ) {
+    pub(crate) fn filter_recently_deleted(&self, rows: &mut Vec<crate::sidebar::DbWorktree>) {
         rows.retain(|row| !self.recently_deleted.contains_key(&row.path));
     }
 
@@ -217,7 +214,9 @@ impl SidebarState {
             self.mode = crate::layout::SidebarMode::from_key(mode);
         }
         self.view.more_open.extend(prefs.more_open.iter().cloned());
-        self.view.batch_open.extend(prefs.batch_open.iter().cloned());
+        self.view
+            .batch_open
+            .extend(prefs.batch_open.iter().cloned());
         self.view.finished_cleared.extend(
             prefs
                 .finished_cleared
@@ -526,13 +525,7 @@ mod tests {
         sb.load(&prefs);
         assert_eq!(sb.width, usize::try_from(u32::MAX).ok());
 
-        let layout = crate::layout::compute_with_width(
-            80,
-            24,
-            true,
-            false,
-            sb.effective_cols(80),
-        );
+        let layout = crate::layout::compute_with_width(80, 24, true, false, sb.effective_cols(80));
         let sidebar = layout.sidebar.expect("sidebar remains visible");
         assert!(sidebar.cols < 80, "center keeps at least one column");
         assert!(layout.center.cols >= 1);

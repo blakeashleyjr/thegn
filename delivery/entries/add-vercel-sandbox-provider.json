@@ -1,0 +1,12 @@
+{
+  "change": "add-vercel-sandbox-provider",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2223",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Vercel Sandbox as a remote provider; implemented and tested against a fake server, never run against Vercel."
+}

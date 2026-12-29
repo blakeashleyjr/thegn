@@ -11,7 +11,8 @@ use futures_util::StreamExt;
 use reqwest::{Client, Method, RequestBuilder, Response, Url};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -237,6 +238,26 @@ pub fn block_on_tracker<F: std::future::Future>(future: F) -> Result<F::Output, 
     Ok(tracker_runtime()?.block_on(future))
 }
 
+tokio::task_local! {
+    static DISPATCHED: Arc<AtomicBool>;
+}
+
+/// Run `future`, setting `sent` if it dispatches a request to a tracker.
+/// The flag outlives a future cut off by a deadline.
+pub(crate) fn observe_dispatch<F: std::future::Future>(
+    sent: Arc<AtomicBool>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    DISPATCHED.scope(sent, future)
+}
+
+/// A tracker request is about to leave. No-op outside [`observe_dispatch`].
+pub(crate) fn note_dispatch() {
+    DISPATCHED
+        .try_with(|sent| sent.store(true, Ordering::Release))
+        .ok();
+}
+
 pub(crate) struct TrackerHttpOperation<'a> {
     client: &'a TrackerHttpClient,
     deadline: Instant,
@@ -321,6 +342,7 @@ impl TrackerHttpOperation<'_> {
     async fn send(&mut self, request: RequestBuilder) -> Result<Response, IssueError> {
         self.acquire().await?;
         self.remaining()?;
+        note_dispatch();
         timeout_at(self.deadline, request.send())
             .await
             .map_err(|_| IssueError::Timeout("tracker HTTP operation deadline exceeded"))?

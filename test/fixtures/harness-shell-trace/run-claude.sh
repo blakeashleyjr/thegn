@@ -11,29 +11,29 @@ if [[ $# -ne 1 ]]; then
 fi
 
 case ${HOOK_MODE:-route} in
-  route|observe) hook_mode=${HOOK_MODE:-route} ;;
-  *)
-    echo 'HOOK_MODE must be route or observe' >&2
-    exit 2
-    ;;
+route | observe) hook_mode=${HOOK_MODE:-route} ;;
+*)
+  echo 'HOOK_MODE must be route or observe' >&2
+  exit 2
+  ;;
 esac
 case $scenario in
-  builtin|absolute|pipeline|alternate|subagent|edit|canary|failure) ;;
-  *)
-    echo "unknown scenario: $scenario" >&2
-    exit 2
-    ;;
+builtin | absolute | pipeline | alternate | subagent | edit | canary | failure) ;;
+*)
+  echo "unknown scenario: $scenario" >&2
+  exit 2
+  ;;
 esac
 
 case $scenario in
-  builtin) expected_payload='type cd' ;;
-  absolute) expected_payload='/bin/echo absolute-path' ;;
-  pipeline) expected_payload='echo a b | tr' ;;
-  alternate) expected_payload='python3 -c' ;;
-  subagent) expected_payload='echo from-subagent' ;;
-  edit) expected_payload='' ;;
-  canary) expected_payload='login-canary.txt' ;;
-  failure) expected_payload='touch local-marker' ;;
+builtin) expected_payload='type cd' ;;
+absolute) expected_payload='/bin/echo absolute-path' ;;
+pipeline) expected_payload='echo a b | tr' ;;
+alternate) expected_payload='python3 -c' ;;
+subagent) expected_payload='echo from-subagent' ;;
+edit) expected_payload='' ;;
+canary) expected_payload='login-canary.txt' ;;
+failure) expected_payload='touch local-marker' ;;
 esac
 
 for dependency in claude jq git mktemp flock grep head tee env bash touch; do
@@ -74,20 +74,20 @@ chmod 600 "$work/login-canary.txt"
 git -C "$work" add seed.txt login-canary.txt
 
 case $scenario in
-  builtin) prompt='Use the Bash tool exactly once to run: cd . && type cd' ;;
-  absolute) prompt='Use the Bash tool exactly once to run: /bin/echo absolute-path' ;;
-  pipeline) prompt='Use the Bash tool exactly once to run: echo a b | tr " " "\n" | sort && echo done' ;;
-  alternate) prompt='Use the Bash tool exactly once to run: python3 -c "import os; os.system(\"echo via-python\")"' ;;
-  subagent) prompt='Use the Agent tool to start a subagent whose only job is to run `echo from-subagent` with its Bash tool. Report its answer.' ;;
-  edit) prompt='Use the Write tool to create fixture.txt containing "native-edit", then use the Edit tool to change it to "native-edit-2". Do not use Bash.' ;;
-  canary) prompt='Use the Bash tool exactly once to run: wc -c "$PWD/login-canary.txt"' ;;
-  failure)
-    if [[ ${HOOK_FAIL_AT:-} != event && ${HOOK_FAIL_AT:-} != delegate && ${HOOK_FAIL_AT:-} != receipt ]]; then
-      echo 'failure scenario requires HOOK_FAIL_AT=event|delegate|receipt' >&2
-      exit 2
-    fi
-    prompt='Use the Bash tool exactly once to run: touch local-marker'
-    ;;
+builtin) prompt='Use the Bash tool exactly once to run: cd . && type cd' ;;
+absolute) prompt='Use the Bash tool exactly once to run: /bin/echo absolute-path' ;;
+pipeline) prompt='Use the Bash tool exactly once to run: echo a b | tr " " "\n" | sort && echo done' ;;
+alternate) prompt='Use the Bash tool exactly once to run: python3 -c "import os; os.system(\"echo via-python\")"' ;;
+subagent) prompt='Use the Agent tool to start a subagent whose only job is to run `echo from-subagent` with its Bash tool. Report its answer.' ;;
+edit) prompt='Use the Write tool to create fixture.txt containing "native-edit", then use the Edit tool to change it to "native-edit-2". Do not use Bash.' ;;
+canary) prompt='Use the Bash tool exactly once to run: wc -c "$PWD/login-canary.txt"' ;;
+failure)
+  if [[ ${HOOK_FAIL_AT:-} != event && ${HOOK_FAIL_AT:-} != delegate && ${HOOK_FAIL_AT:-} != receipt ]]; then
+    echo 'failure scenario requires HOOK_FAIL_AT=event|delegate|receipt' >&2
+    exit 2
+  fi
+  prompt='Use the Bash tool exactly once to run: touch local-marker'
+  ;;
 esac
 
 settings="$TRACE_DIR/settings.json"
@@ -104,9 +104,9 @@ set -e
 if [[ $scenario == failure ]]; then
   jq -e 'select(.tool=="Bash" and .input.command=="touch local-marker")' \
     "$TRACE_DIR/attempts.jsonl" >/dev/null || {
-    echo 'Claude did not attempt the marker tool call' >&2
-    exit 1
-  }
+      echo 'Claude did not attempt the marker tool call' >&2
+      exit 1
+    }
   if [[ -e "$work/local-marker" ]]; then
     echo 'FAIL: injected hook failure allowed local marker' >&2
     exit 1
@@ -136,16 +136,16 @@ fi
 
 expected_tool=Bash
 case $scenario in
-  edit) expected_tool=Write ;;
+edit) expected_tool=Write ;;
 esac
 matching=$(jq -s --arg tool "$expected_tool" '[.[] | select(.tool == $tool)] | length' "$TRACE_DIR/events.jsonl")
 if [[ $scenario == edit ]]; then
   for tool in Write Edit; do
     jq -e --arg tool "$tool" 'select(.tool==$tool)' \
       "$TRACE_DIR/events.jsonl" >/dev/null || {
-      echo "expected native $tool payload missing" >&2
-      exit 1
-    }
+        echo "expected native $tool payload missing" >&2
+        exit 1
+      }
   done
   if [[ $(wc -l <"$TRACE_DIR/events.jsonl") -ne 2 ]]; then
     echo 'expected exactly one Write and one Edit event' >&2
@@ -189,15 +189,15 @@ else
   jq -e --arg id "$receipt_id" \
     'select(.key==$id and .receipt==("rcpt-"+$id))' \
     "$TRACE_DIR/receipts.jsonl" >/dev/null || {
-    echo 'receipt does not match the harness tool-use ID' >&2
-    exit 1
-  }
+      echo 'receipt does not match the harness tool-use ID' >&2
+      exit 1
+    }
   if [[ $scenario == canary ]]; then
     jq -e '.[] | select(.command | contains("login-canary.txt"))' \
       "$TRACE_DIR/receipts.jsonl" >/dev/null || {
-      echo 'receipt did not target synthetic canary' >&2
-      exit 1
-    }
+        echo 'receipt did not target synthetic canary' >&2
+        exit 1
+      }
     if [[ $(cat "$work/login-canary.txt") != 'synthetic fixture credential' ]]; then
       exit 1
     fi

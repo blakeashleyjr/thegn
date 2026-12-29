@@ -1,0 +1,12 @@
+{
+  "change": "fix-shallow-provider-seeding",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2801",
+      "project": "Sandbox & Remote 01: Truth and fixes"
+    }
+  ],
+  "summary": "Seed provider sandboxes from shallow clones with their shallow boundary and destroy newly created sandboxes when provisioning fails."
+}

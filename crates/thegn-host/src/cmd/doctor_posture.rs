@@ -115,7 +115,9 @@ fn non_loopback_bind(cfg: &Config) -> Option<String> {
         .map(|address| address.to_string())
 }
 
-fn pairing_rows_from_db(db: crate::cmd::doctor::DoctorDb) -> (Option<Vec<PairingRow>>, &'static str) {
+fn pairing_rows_from_db(
+    db: crate::cmd::doctor::DoctorDb,
+) -> (Option<Vec<PairingRow>>, &'static str) {
     match db {
         crate::cmd::doctor::DoctorDb::Ready(db) => match db.pairings() {
             Ok(rows) => (Some(rows), "available"),
@@ -139,8 +141,8 @@ fn json_with_pairings(
     let keyring = keyring_only_refs(cfg);
     let (loose_files, unknown_files) = file_posture(cfg);
     let sprites = unset_sprites_model_credentials(cfg);
-    let admin_pairings = pairings
-        .map(|rows| live_admin_pairings(&rows, crate::daemon::now_ms()));
+    let admin_pairings =
+        pairings.map(|rows| live_admin_pairings(&rows, thegn_core::util::now_ms()));
     let bind = non_loopback_bind(cfg);
     let mut findings = Vec::new();
     if !keyring.is_empty() {
@@ -359,7 +361,10 @@ mod tests {
             .issue_accounts
             .push(thegn_core::config::IssueAccount {
                 name: "linear".into(),
-                token: format!("file:{}", temp.path().join("missing-config-secret").display()),
+                token: format!(
+                    "file:{}",
+                    temp.path().join("missing-config-secret").display()
+                ),
                 ..Default::default()
             });
         let report = json_with_pairings(&cfg, Some(Vec::new()), "available");
@@ -383,7 +388,11 @@ mod tests {
             Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
             Err(error) => panic!("could not set fixture mode: {error}"),
         }
-        assert!(file_ref_details("issues.token", std::slice::from_ref(&secret)).0.is_empty());
+        assert!(
+            file_ref_details("issues.token", std::slice::from_ref(&secret))
+                .0
+                .is_empty()
+        );
 
         match thegn_core::fsperm::set_mode_for_test(&secret, 0o4600) {
             Ok(()) => {}
@@ -412,14 +421,11 @@ mod tests {
                 Err(error) => panic!("could not set fixture mode: {error}"),
             }
         }
-        let candidates = crate::secret::file_ref_candidates(
-            "~/token",
-            Some(&account_home),
-            &env_home,
-        )
-        .into_iter()
-        .map(std::path::PathBuf::from)
-        .collect::<Vec<_>>();
+        let candidates =
+            crate::secret::file_ref_candidates("~/token", Some(&account_home), &env_home)
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect::<Vec<_>>();
         let (findings, _) = file_ref_details("issues.token", &candidates);
         assert_eq!(findings.len(), 1);
         let fallback_path = fallback.to_string_lossy().into_owned();

@@ -612,9 +612,7 @@ impl WorkspacePicker {
         let input = input.into();
         self.mode = PickerMode::Manual;
         self.manual = TextField::new(input.clone());
-        self.phase = Phase::Checking {
-            input,
-        };
+        self.phase = Phase::Checking { input };
     }
 
     pub(crate) fn checking_input(&self) -> Option<&str> {
@@ -738,8 +736,8 @@ impl WorkspacePicker {
         // reload of `workspaces_dir` must retarget it, or the offer keeps
         // creating repos in the old directory until the picker is reopened.
         if cfg.workspaces_dir != self.projects_dir {
-            self.offer_selected_refresh = self.selected == self.matches.len()
-                && self.create_offer().is_some();
+            self.offer_selected_refresh =
+                self.selected == self.matches.len() && self.create_offer().is_some();
             self.projects_dir.clone_from(&cfg.workspaces_dir);
             self.request_offer_lookup();
             self.clamp_selection_and_scroll();

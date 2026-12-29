@@ -323,15 +323,15 @@ check "sandbox ls --json emits an array without requiring a runtime" \
 # Directory-agnostic repo discovery: finds the two repos under the scan root,
 # and not the one outside it — regardless of $PWD.
 check "repos discovers repos under repo_roots" \
-  "[[ \$(\"\$SZ\" repos | wc -l) -eq 2 ]]"
+  '[[ $("$SZ" repos | wc -l) -eq 2 ]]'
 check "discovery is scoped to repo_roots (excludes outside repos)" \
   "! \"\$SZ\" repos | grep -q '/repo$'"
 
 # config: effective value lookup + validation.
 check "config get returns a known key" \
-  "[[ -n \$(\"\$SZ\" config get picker) ]]"
+  '[[ -n $("$SZ" config get picker) ]]'
 check "config validate succeeds on the seeded config" \
-  "\"\$SZ\" config validate >/dev/null 2>&1"
+  '"$SZ" config validate >/dev/null 2>&1'
 # A malformed config is NOT a validate failure -- thegn warns and falls back to
 # defaults, which validate cleanly. Every check that depends on a seeded key
 # would then silently test the default instead, so assert the seed really parsed.
@@ -360,11 +360,11 @@ check "config validate rejects a raw-literal model_proxy api_key" \
 # whole nested surface (every [merge_queue] key, ui.*, …) used to exit 1 with
 # empty output while `config explain` resolved the same path fine.
 check "config get reads a nested merge_queue key" \
-  "[[ -n \$(\"\$SZ\" config get merge_queue.on_landed) ]]"
+  '[[ -n $("$SZ" config get merge_queue.on_landed) ]]'
 check "config get --json emits a real bool, not a quoted string" \
   "[[ \$(\"\$SZ\" config get merge_queue.auto_land --json) == 'true' ]]"
 check "config get still errors on an unknown key" \
-  "! \"\$SZ\" config get merge_queue.no_such_key >/dev/null 2>&1"
+  '! "$SZ" config get merge_queue.no_such_key >/dev/null 2>&1'
 # `config set` can write sequence values; every value used to be written as a
 # TOML string, so array-typed keys had no CLI path at all.
 check "config set writes a real TOML array" \
@@ -541,29 +541,29 @@ check "pr status degrades gracefully (exit 0)" \
 # surface in --help (the acting paths need gh + a real PR, so only parsing is
 # hermetic here).
 check "pr comment subcommand parses" \
-  "\"\$SZ\" pr comment --help >/dev/null 2>&1"
+  '"$SZ" pr comment --help >/dev/null 2>&1'
 check "pr review subcommand parses" \
-  "\"\$SZ\" pr review --help >/dev/null 2>&1"
+  '"$SZ" pr review --help >/dev/null 2>&1'
 check "pr diff subcommand parses" \
-  "\"\$SZ\" pr diff --help >/dev/null 2>&1"
+  '"$SZ" pr diff --help >/dev/null 2>&1'
 
 # Hosts-as-resources CLI: list shows the seeded host; status renders an
 # unprovisioned host; rm-cache refuses without --force and succeeds with it.
 check "host list shows the seeded [host.*]" \
-  "\"\$SZ\" host list | grep -q smoke-local"
+  '"$SZ" host list | grep -q smoke-local'
 check "host status renders an unprovisioned host" \
-  "\"\$SZ\" host status smoke-local | grep -q unprovisioned"
+  '"$SZ" host status smoke-local | grep -q unprovisioned'
 check "host rm-cache refuses without --force" \
-  "! \"\$SZ\" host rm-cache smoke-local >/dev/null 2>&1"
+  '! "$SZ" host rm-cache smoke-local >/dev/null 2>&1'
 check "host rm-cache --force succeeds" \
-  "\"\$SZ\" host rm-cache smoke-local --force >/dev/null 2>&1"
+  '"$SZ" host rm-cache smoke-local --force >/dev/null 2>&1'
 
 # Inbound tailnet discovery degrades cleanly with no usable tailscale client:
 # non-zero exit, a message that NAMES the missing binary, and no panic. The
 # client is the bogus [host_discovery.tailnet] tailscale_bin seeded above, so
 # both checks hold whether or not the runner has a real tailscale on PATH.
 check "host discover exits non-zero when the tailscale client is missing" \
-  "! \"\$SZ\" host discover >/dev/null 2>&1"
+  '! "$SZ" host discover >/dev/null 2>&1'
 # Capture, then grep -- NOT `thegn ... | grep`: under `set -o pipefail` the
 # command's (expected, asserted above) non-zero exit fails the whole pipeline
 # even when grep matches, so the piped form could never go green.
@@ -580,11 +580,11 @@ check "host.discover is a catalog row (read scope), CLI surface" \
 # (its event trail gains no new 'deliver' rows). TG_SMOKE_HOST_LIVE=1 enables.
 if [[ ${TG_SMOKE_HOST_LIVE:-} == "1" ]] && command -v podman >/dev/null 2>&1; then
   check "host provision reaches ready (live)" \
-    "\"\$SZ\" host provision smoke-local </dev/null"
+    '"$SZ" host provision smoke-local </dev/null'
   DBH="$XDG_STATE_HOME/thegn/thegn.db"
   delivers_before="$(sqlite3 "$DBH" "SELECT count(*) FROM host_events WHERE step='deliver'")"
   check "second host provision is a no-op (live)" \
-    "\"\$SZ\" host provision smoke-local </dev/null"
+    '"$SZ" host provision smoke-local </dev/null'
   delivers_after="$(sqlite3 "$DBH" "SELECT count(*) FROM host_events WHERE step='deliver'")"
   check "second provision transferred nothing (golden path)" \
     "[[ '$delivers_before' -eq '$delivers_after' ]]"
@@ -603,9 +603,9 @@ check "ci runs degrades gracefully (exit 0)" \
 
 # list works against the DB (empty here is fine — must not error).
 check "list runs without error" \
-  "\"\$SZ\" list >/dev/null 2>&1"
+  '"$SZ" list >/dev/null 2>&1'
 check "recent runs without error" \
-  "\"\$SZ\" recent >/dev/null 2>&1"
+  '"$SZ" recent >/dev/null 2>&1'
 
 # ci log cache rows are bound to the provider context they were captured for
 # (THE-543): with no provider known for this worktree, a seeded row is never
@@ -630,11 +630,11 @@ fi
 # ── CLI surface v2: wt/repo namespaces + headless lifecycle + --json ─────────
 # Namespaced spellings mirror the (hidden but functional) legacy verbs.
 check "wt list matches legacy list" \
-  "[[ \"\$(\"\$SZ\" wt list)\" == \"\$(\"\$SZ\" list)\" ]]"
+  '[[ "$("$SZ" wt list)" == "$("$SZ" list)" ]]'
 check "repo list matches legacy repos" \
-  "[[ \"\$(\"\$SZ\" repo list)\" == \"\$(\"\$SZ\" repos)\" ]]"
+  '[[ "$("$SZ" repo list)" == "$("$SZ" repos)" ]]'
 check "repo recent matches legacy recent" \
-  "[[ \"\$(\"\$SZ\" repo recent)\" == \"\$(\"\$SZ\" recent)\" ]]"
+  '[[ "$("$SZ" repo recent)" == "$("$SZ" recent)" ]]'
 
 # Headless worktree lifecycle: create prints the path and registers in
 # git + DB; removal cleans the checkout + DB rows and honors --delete-branch.
@@ -664,7 +664,7 @@ check "wt rm --delete-branch drops the branch" \
   "\"\$SZ\" wt rm '$NJ_PATH' --delete-branch --force >/dev/null && \
    [[ -z \$(git -C '$R' branch --list '*smoke-json*') ]]"
 check "wt rm unknown target exits 3" \
-  "\"\$SZ\" wt rm no-such-thing --force >/dev/null 2>&1; [[ \$? -eq 3 ]]"
+  '"$SZ" wt rm no-such-thing --force >/dev/null 2>&1; [[ $? -eq 3 ]]'
 
 # A blocking pre-destroy failure is visible, while the existing --force
 # override lets cleanup continue and still runs post-destroy.
@@ -697,7 +697,7 @@ check "program list --json reports the two members" \
 check "legacy project alias warns" \
   "\"\$SZ\" project list --json 2>&1 >/dev/null | grep 'use.*thegn program' >/dev/null"
 check "program rm refuses a non-empty program without --force" \
-  "! \"\$SZ\" program rm smoke-proj >/dev/null 2>&1"
+  '! "$SZ" program rm smoke-proj >/dev/null 2>&1'
 
 # Batched create: one linked branch name, a worktree in each member repo.
 # shellcheck disable=SC2034 # read by the `check` bodies below, which run under `eval`
@@ -728,7 +728,7 @@ check "batched create did not touch the excluded member" \
 "$SZ" program assign none "$TMP/code/alpha" >/dev/null
 "$SZ" program assign none "$TMP/code/beta" >/dev/null
 check "program rm removes an emptied program" \
-  "\"\$SZ\" program rm smoke-proj >/dev/null && ! \"\$SZ\" program list | grep -q smoke-proj"
+  '"$SZ" program rm smoke-proj >/dev/null && ! "$SZ" program list | grep -q smoke-proj'
 
 # Repo map: `thegn map` builds a capped tree-sitter entity index from the git
 # listing and renders a ranked, budgeted outline (no language server needed).
@@ -761,7 +761,7 @@ check "list --json emits a JSON array" \
 check "env list --json parses" \
   "\"\$SZ\" env list --json | head -c1 | grep -q '\['"
 check "host list --json includes the seeded host" \
-  "\"\$SZ\" host list --json | grep -q smoke-local"
+  '"$SZ" host list --json | grep -q smoke-local'
 check "disk --json emits a JSON array" \
   "\"\$SZ\" disk --json | head -c1 | grep -q '\['"
 # Build lanes (THE-2279, THE-2284): a dry run inventories one checkout's
@@ -824,12 +824,12 @@ check "completions fish emits a fish registration" \
 # Every shim invokes the binary by NAME, never by the path it was generated
 # from: the shipped scripts are produced in a Nix build sandbox / CI temp dir.
 check "the shim calls thegn through PATH, not a build path" \
-  "! \"\$SZ\" completions zsh | grep -q \"\$SZ\""
+  '! "$SZ" completions zsh | grep -q "$SZ"'
 # The documented degradation path if the unstable clap APIs ever break.
 check "completions zsh --static emits a self-contained compdef" \
   "\"\$SZ\" completions zsh --static | grep -q '^#compdef thegn'"
 check "completions bash --static emits a self-contained script" \
-  "\"\$SZ\" completions bash --static | grep -qi complete"
+  '"$SZ" completions bash --static | grep -qi complete'
 
 # --- a <TAB> creates NO state ------------------------------------------------
 # The load-bearing check of the whole feature: pressing <TAB> on a machine that
@@ -874,7 +874,7 @@ check "completion offers real worktrees for 'wt rm'" \
   "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn wt rm '$TMP/wt/' \
      | grep -qE '^$TMP/wt/[^:]+'"
 check "completion prefix-filters worktrees" \
-  "[[ -z \$(_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn wt rm /no-such-prefix/) ]]"
+  '[[ -z $(_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh "$SZ" -- thegn wt rm /no-such-prefix/) ]]'
 check "completion offers capability ids for 'api call'" \
   "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn api call worktrees. | grep -q '^worktrees.list'"
 check "completion offers config keys for 'config set'" \
@@ -882,7 +882,7 @@ check "completion offers config keys for 'config set'" \
 # The budget is honoured: an impossibly small one yields nothing rather than
 # an error, a hang, or a backtrace.
 check "an exhausted completion budget completes nothing, quietly" \
-  "[[ -z \$(env THEGN_COMPLETE_BUDGET_MS=1 _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn api call worktrees. 2>&1) ]]"
+  '[[ -z $(env THEGN_COMPLETE_BUDGET_MS=1 _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh "$SZ" -- thegn api call worktrees. 2>&1) ]]'
 
 # A coarse ceiling as a CANARY, not a perf gate — wall-clock gates stay out of
 # `just ci` per the repo's perf policy (CLAUDE.md). 300ms is ~6x the observed
@@ -905,14 +905,14 @@ check "a completion request answers well under 300ms (canary)" completion_under_
 check "open --no-launch sets the active-workspace pointer" \
   "\"\$SZ\" open '$TMP/code/alpha' --no-launch >/dev/null"
 check "open resolves a repo by basename" \
-  "\"\$SZ\" open alpha --no-launch >/dev/null"
+  '"$SZ" open alpha --no-launch >/dev/null'
 check "open unknown repo exits 3" \
-  "\"\$SZ\" open no-such-repo --no-launch >/dev/null 2>&1; [[ \$? -eq 3 ]]"
+  '"$SZ" open no-such-repo --no-launch >/dev/null 2>&1; [[ $? -eq 3 ]]'
 # open --preset: validate against config, enqueue a NAME-ONLY launch intent.
 check "open --preset unknown exits 3" \
-  "\"\$SZ\" open alpha --preset no-such-preset --no-launch >/dev/null 2>&1; [[ \$? -eq 3 ]]"
+  '"$SZ" open alpha --preset no-such-preset --no-launch >/dev/null 2>&1; [[ $? -eq 3 ]]'
 check "open --preset dev is accepted" \
-  "\"\$SZ\" open alpha --preset dev --no-launch >/dev/null 2>&1"
+  '"$SZ" open alpha --preset dev --no-launch >/dev/null 2>&1'
 if command -v sqlite3 >/dev/null 2>&1; then
   check "open recorded alpha as the active workspace" \
     "sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \
@@ -1061,7 +1061,7 @@ check "sweep leaves a worktree that is not yet due" \
 # branch; it is not a workaround for an installed runtime on the developer's
 # machine. The Docker shim below covers that installed-runtime branch.
 mkdir -p "$TMP/sweep-bin"
-for tool in git sh; do
+for tool in git sh od tr; do
   ln -s "$(command -v "$tool")" "$TMP/sweep-bin/$tool"
 done
 sweep_fixture() {
@@ -1176,7 +1176,7 @@ check "thegn land records the manual landed row" \
 # shellcheck disable=SC2034 # read by the check body below through eval
 manual_land_roster="$("$SZ" dispatch list --json)"
 check "manual land records exactly one dispatch roster row" \
-  "printf '%s' \"\$manual_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows) == 1, rows; assert rows[0][\"issue_id\"].startswith(\"local:tg-smoke-manual-land\"), rows'"
+  "printf '%s' \"\$manual_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows) == 1, rows; assert rows[0][\"issue_id\"].startswith(\"local:${LB//\//-}\"), rows'"
 LM_OID="$(git -C "$R" rev-parse main)"
 check "manual land records the exact fold OID and target" \
   "[[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || target_branch || '|' || result_oid FROM merge_queue WHERE branch='$LB'\") == 'landed|main|$LM_OID' ]]"
@@ -1212,12 +1212,14 @@ check "manual landed worktree is swept after the real TTL" \
 cat >"$TMP/sweep-bin/docker" <<'EOF'
 #!/bin/sh
 set -eu
+# The inspect format prints each mount source as hex (`%x`).
+hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
 case "$1" in
   ps) printf '%s\n' 0123456789abcdef ;;
   inspect)
     case "${THEGN_SMOKE_OCI_MODE:-garbage}" in
-      unrelated) printf 'mount:%s\nend\n' "${THEGN_SMOKE_OCI_UNRELATED:?}" ;;
-      owned) printf 'mount:%s/subdir\nend\n' "${THEGN_SMOKE_OCI_TARGET:?}" ;;
+      unrelated) printf 'mount:%s\nend\n' "$(hex "${THEGN_SMOKE_OCI_UNRELATED:?}")" ;;
+      owned) printf 'mount:%s\nend\n' "$(hex "${THEGN_SMOKE_OCI_TARGET:?}/subdir")" ;;
       nonzero) printf '%s\n' 'fake inspect failure' >&2; exit 42 ;;
       hang) /bin/sleep 6 ;;
       garbage) printf '%s\n' garbage ;;
@@ -1293,7 +1295,7 @@ check "merge drain --json emits JSON on the empty queue" \
 # `list`/`clear`, and the `--json` shapes. The classify/decide logic that needs
 # a live PR is unit-tested in `thegn_core::pr_queue` instead.
 check "pr queue refuses while disabled, naming the key to set" \
-  "! \"\$SZ\" pr queue list >/dev/null 2>&1"
+  '! "$SZ" pr queue list >/dev/null 2>&1'
 # Capture the output so the message check works under `set -e`/pipefail even
 # though the command is expected to fail (same idiom as the share guard below).
 check "pr queue's refusal names the key to set" \
@@ -1421,7 +1423,7 @@ check "placement plan writes no decision events" \
 check "host drain excludes the host from placement candidates" \
   "\"\$SZ\" host drain pool-box >/dev/null 2>&1 && \"\$SZ\" placement plan '$R' --json | grep -q 'draining'"
 check "drained host refuses new provisioning" \
-  "! \"\$SZ\" host provision pool-box </dev/null >/dev/null 2>&1"
+  '! "$SZ" host provision pool-box </dev/null >/dev/null 2>&1'
 # Compute spend ledger: caps set/read + kill-switch round-trip.
 check "placement budget sets and reads a cap" \
   "\"\$SZ\" placement budget --set-limit 25 | grep -q '25.00'"
@@ -1433,7 +1435,7 @@ check "placement budget kill-switch round-trips" \
 check "share config round-trips through config show" \
   "\"\$SZ\" config show | grep -q 'allow_public'"
 check "share list runs without error" \
-  "\"\$SZ\" share list >/dev/null 2>&1"
+  '"$SZ" share list >/dev/null 2>&1'
 
 # Stubbed providers exercise the subprocess seam: `frpc`/`dumbpipe` on a private
 # PATH stand in for the real binaries (each prints its line, then idles).
@@ -1598,7 +1600,8 @@ else
   move_cli() {
     local root="$1"
     shift
-    env -u THEGN_PROFILE HOME="$root/home" \
+    # MOVE_EXEC=exec replaces the background subshell, so $! is thegn itself.
+    ${MOVE_EXEC:-} env -u THEGN_PROFILE HOME="$root/home" \
       XDG_CONFIG_HOME="$root/config" \
       XDG_STATE_HOME="$root/state" \
       XDG_RUNTIME_DIR="$root/run" \
@@ -1713,7 +1716,7 @@ SQL
     # Keep the Unix socket comfortably below platform sockaddr limits; the
     # profile root remains isolated even though the endpoint is a short path.
     KILL_SOCK="$TMP/thegn-move-kill.sock"
-    move_cli "$KILL" daemon --socket "$KILL_SOCK" &
+    MOVE_EXEC=exec move_cli "$KILL" daemon --socket "$KILL_SOCK" &
     KILL_PID=$!
     track_daemon "$KILL_PID" "$KILL_SOCK"
     for _ in $(seq 1 40); do
@@ -2005,7 +2008,7 @@ check "dispatch list --json is a clean empty array" \
 check "dispatch list (human) says the roster is empty" \
   "XDG_STATE_HOME='$DISPATCH_EMPTY_STATE' \"\$SZ\" dispatch list | grep -q 'no dispatches'"
 check "dispatch set-status rejects a status outside the closed set" \
-  "\"\$SZ\" dispatch set-status 1 bogus >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  '"$SZ" dispatch set-status 1 bogus >/dev/null 2>&1; [[ $? -ne 0 ]]'
 queued_matrix_row="$("$SZ" dispatch put linear:SMOKE-MATRIX "$R" claude | sed -n 's/^dispatch \([0-9]*\) .*/\1/p')"
 set +e
 queued_matrix_target="done"
@@ -2022,7 +2025,7 @@ check "dispatch set-status refuses queued directly to done" \
 check "dispatch set-status never accepts queued as a target" \
   "[[ $queued_matrix_queued_rc -ne 0 ]]"
 check "dispatch set-status rejects an unknown dispatch id" \
-  "\"\$SZ\" dispatch set-status 999999 done >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  '"$SZ" dispatch set-status 999999 done >/dev/null 2>&1; [[ $? -ne 0 ]]'
 # A configured stage backs the `session open --stage` offline refusals below
 # (the prompt-refusal check needs a stage that EXISTS; the roster is DB-direct
 # and unaffected by this block). A deterministic fake worker backs the live
@@ -2355,7 +2358,7 @@ check "session open --resume-work refuses a done row" \
 # The tracker doors honestly report an unconfigured tracker (the AI-free shell:
 # the verb exists, the provider simply is not wired) rather than pretending.
 check "issue list --status errors with no tracker configured" \
-  "\"\$SZ\" issue list --status todo --limit 3 --json >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  '"$SZ" issue list --status todo --limit 3 --json >/dev/null 2>&1; [[ $? -ne 0 ]]'
 check "wt new --from-issue errors with no tracker configured" \
   "\"\$SZ\" wt new --from-issue linear:NONE-1 --repo '$R' >/dev/null 2>&1; [[ \$? -ne 0 ]]"
 
@@ -2688,17 +2691,20 @@ rm -rf "$MIG"
 
 # --- release channels (stable vs dev) -------------------------------------
 # The smoke run above is dev-channel; here we assert graduated host inventory,
-# the dev-only Lead refusal, and stable-channel config behavior.
+# a dev-only refusal, and stable-channel config behavior. The Lead kill switch
+# (`pause`/`resume`/`status`) works on every channel.
 echo "release channels:"
 check "stable channel allows the graduated host inventory" \
-  "env THEGN_CHANNEL=stable \"\$SZ\" host list >/dev/null 2>&1"
-check "stable channel refuses the dev-only Lead command and names the channel" \
-  "set +e; out=\$(env THEGN_CHANNEL=stable \"\$SZ\" lead status 2>&1); rc=\$?; set -e; \
+  'env THEGN_CHANNEL=stable "$SZ" host list >/dev/null 2>&1'
+check "stable channel keeps the Lead status command" \
+  'env THEGN_CHANNEL=stable "$SZ" lead status >/dev/null 2>&1'
+check "stable channel refuses a dev-only command and names the channel" \
+  "set +e; out=\$(env THEGN_CHANNEL=stable \"\$SZ\" worker list 2>&1); rc=\$?; set -e; \
    [[ \$rc -eq 1 ]] && grep -q 'dev-channel feature' <<<\"\$out\""
 check "dev channel allows the Lead command" \
-  "env THEGN_CHANNEL=dev \"\$SZ\" lead status >/dev/null 2>&1"
+  'env THEGN_CHANNEL=dev "$SZ" lead status >/dev/null 2>&1'
 check "dev channel allows the graduated host inventory" \
-  "env THEGN_CHANNEL=dev \"\$SZ\" host list >/dev/null 2>&1"
+  'env THEGN_CHANNEL=dev "$SZ" host list >/dev/null 2>&1'
 check "doctor reports stable remote support and the safe loopback transport" \
   "env THEGN_CHANNEL=stable \"\$SZ\" doctor --json | grep -q '\"channel\": \"stable\"' && env THEGN_CHANNEL=stable \"\$SZ\" doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true' && env THEGN_CHANNEL=stable \"\$SZ\" doctor | grep -q '^  remote        safe-loopback (direct)'"
 check "doctor reports the dev channel + dev-only remote extras on" \
@@ -2744,7 +2750,7 @@ MT3_FOLD="$(git -C "$R" rev-parse main)"
 check "land with a closed stdout pipe records the landed row" \
   "[[ \$(sqlite3 \"\$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || result_oid FROM merge_queue WHERE branch='$MB3'\") == 'landed|$MT3_FOLD' ]]"
 check "land with a closed stdout pipe records one roster row" \
-  "printf '%s' \"\$pipe_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); hits=[row for row in rows if row[\"issue_id\"].startswith(\"local:tg-smoke-pipe-land\")]; assert len(hits) == 1, rows'"
+  "printf '%s' \"\$pipe_land_roster\" | python3 -c 'import json,sys; rows=json.load(sys.stdin); hits=[row for row in rows if row[\"issue_id\"].startswith(\"local:${MB3//\//-}\")]; assert len(hits) == 1, rows'"
 
 MP4="$("$SZ" wt new smoke-pipe-land-closed --repo "$R")"
 MB4="$(git -C "$MP4" symbolic-ref --short HEAD)"

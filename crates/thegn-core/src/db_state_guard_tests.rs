@@ -118,12 +118,8 @@ fn writable_paths_at_any_depth_and_through_aliases_are_refused() {
     std::fs::create_dir_all(root.join("nested/deeper")).unwrap();
     let marker = root.join(crate::instance::layout_path("root_marker").unwrap());
     std::fs::write(&marker, "dev\n").unwrap();
-    #[cfg(unix)]
-    let alias = {
-        let alias = isolated.root().join("state-alias");
-        std::os::unix::fs::symlink(&root, &alias).unwrap();
-        alias
-    };
+    let alias = isolated.root().join("state-alias");
+    let aliased = crate::testenv::symlink_file(&root, &alias).unwrap();
 
     let paths = [root.join("direct.db"), root.join("nested/deeper/db.sqlite")];
     for path in paths {
@@ -131,29 +127,36 @@ fn writable_paths_at_any_depth_and_through_aliases_are_refused() {
             .err()
             .expect("marked root must be refused")
             .to_string();
-        assert!(error.contains("belongs to an installed instance"), "{error}");
+        assert!(
+            error.contains("belongs to an installed instance"),
+            "{error}"
+        );
         assert!(!path.exists());
         assert!(!PathBuf::from(format!("{}.schema.lock", path.display())).exists());
     }
 
-    #[cfg(unix)]
-    {
+    if aliased {
         let alias_path = alias.join("nested/alias.db");
         let error = Db::open_at(&alias_path)
             .err()
             .expect("aliased marked root must be refused")
             .to_string();
-        assert!(error.contains("belongs to an installed instance"), "{error}");
+        assert!(
+            error.contains("belongs to an installed instance"),
+            "{error}"
+        );
         assert!(!alias_path.exists());
         assert!(!PathBuf::from(format!("{}.schema.lock", alias_path.display())).exists());
     }
 
     let compatible_path = root.join("compatible/deeper/db.sqlite");
-    assert!(Db::open_compatible_at(
-        &compatible_path,
-        crate::db::SchemaOperation::LandRemoteTargetGuard,
-    )
-    .is_ok());
+    assert!(
+        Db::open_compatible_at(
+            &compatible_path,
+            crate::db::SchemaOperation::LandRemoteTargetGuard,
+        )
+        .is_ok()
+    );
     assert!(!compatible_path.exists());
     assert!(!PathBuf::from(format!("{}.schema.lock", compatible_path.display())).exists());
     let error = Db::open_compatible_at(
@@ -163,7 +166,10 @@ fn writable_paths_at_any_depth_and_through_aliases_are_refused() {
     .err()
     .expect("compatible write under a marked root must be refused")
     .to_string();
-    assert!(error.contains("belongs to an installed instance"), "{error}");
+    assert!(
+        error.contains("belongs to an installed instance"),
+        "{error}"
+    );
     assert!(!compatible_path.exists());
     assert!(!PathBuf::from(format!("{}.schema.lock", compatible_path.display())).exists());
 }
@@ -181,10 +187,11 @@ fn compatible_read_does_not_create_a_schema_lease() {
     std::fs::copy(source, &path).unwrap();
 
     let lease = PathBuf::from(format!("{}.schema.lock", path.display()));
-    assert!(Db::open_compatible_at(
-        &path,
-        crate::db::SchemaOperation::LandRemoteTargetGuard,
-    )
-    .is_ok());
-    assert!(!lease.exists(), "read-only compatibility open created a lease");
+    assert!(
+        Db::open_compatible_at(&path, crate::db::SchemaOperation::LandRemoteTargetGuard,).is_ok()
+    );
+    assert!(
+        !lease.exists(),
+        "read-only compatibility open created a lease"
+    );
 }

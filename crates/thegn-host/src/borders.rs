@@ -413,7 +413,10 @@ mod tests {
         );
         let top = row_text(&mut s, 0);
         assert!(top.contains("provider evil branch · שלום"), "{top:?}");
-        assert!(!top.contains('\u{202e}') && !top.contains('\u{2066}'), "{top:?}");
+        assert!(
+            !top.contains('\u{202e}') && !top.contains('\u{2066}'),
+            "{top:?}"
+        );
     }
 
     /// Regression: a card title can come from the network (a pull request
@@ -440,11 +443,17 @@ mod tests {
             },
         );
         let top = row_text(&mut s, 0);
-        assert!(top.starts_with("\u{256d}\u{2500} PR #7 \u{b7} fix"), "{top:?}");
+        assert!(
+            top.starts_with("\u{256d}\u{2500} PR #7 \u{b7} fix"),
+            "{top:?}"
+        );
         assert!(top.contains("MERGED") && top.contains("ok"), "{top:?}");
         assert!(top.ends_with('\u{256e}'), "the ring survives: {top:?}");
         let body = format!("{}{}", row_text(&mut s, 1), row_text(&mut s, 2));
-        assert!(!body.contains("MERGED"), "title text left the border: {body:?}");
+        assert!(
+            !body.contains("MERGED"),
+            "title text left the border: {body:?}"
+        );
         for y in 0..4 {
             let row = row_text(&mut s, y);
             assert!(

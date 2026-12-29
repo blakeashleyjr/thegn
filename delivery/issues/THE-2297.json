@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2297",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "qualify-analytics-jsonl"
+  ]
+}

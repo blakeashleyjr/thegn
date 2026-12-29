@@ -17,7 +17,9 @@ pub fn mean_mhz(khz: &[u64]) -> Option<u64> {
     if khz.is_empty() {
         return None;
     }
-    let sum = khz.iter().fold(0_u128, |sum, value| sum + u128::from(*value));
+    let sum = khz
+        .iter()
+        .fold(0_u128, |sum, value| sum + u128::from(*value));
     Some((sum / khz.len() as u128 / 1000) as u64)
 }
 impl CpuFreqPart {

@@ -812,7 +812,11 @@ mod tests {
 
         assert!(
             exposure_with_fallback(
-                &fixture.path().join("run/user/1000/gnupg").display().to_string(),
+                &fixture
+                    .path()
+                    .join("run/user/1000/gnupg")
+                    .display()
+                    .to_string(),
                 &fallback,
             )
             .is_empty()

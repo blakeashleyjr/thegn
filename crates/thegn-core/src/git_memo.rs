@@ -829,8 +829,7 @@ fn capture_git_discovery(
 
 fn git_discovery_unchanged(inputs: &[GitDiscoveryInput]) -> bool {
     inputs.iter().all(|input| {
-        stamp(&input.path) == input.stamp
-            && read_metadata_text(&input.path).ok() == input.content
+        stamp(&input.path) == input.stamp && read_metadata_text(&input.path).ok() == input.content
     })
 }
 
@@ -1619,7 +1618,10 @@ mod tests {
             }
         }
         let result = found.expect("reading branches/origin blocked on a FIFO");
-        assert_eq!(result, None, "a FIFO legacy origin file must bypass the memo");
+        assert_eq!(
+            result, None,
+            "a FIFO legacy origin file must bypass the memo"
+        );
     }
 
     #[test]

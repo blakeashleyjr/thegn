@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2425",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "the-2425-worktree-preview-identity"
+  ]
+}

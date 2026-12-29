@@ -1365,17 +1365,19 @@ pub fn parse_claude_usage(bytes: &[u8], plan: Option<String>) -> Option<AccountU
         .limits
         .iter()
         .filter_map(|l| {
-            Some(UsageWindow::with_len(
-                &l.label(),
-                l.percent? as f32,
-                epoch_of(l.resets_at.as_ref()),
-                l.window_minutes(),
+            Some(
+                UsageWindow::with_len(
+                    &l.label(),
+                    l.percent? as f32,
+                    epoch_of(l.resets_at.as_ref()),
+                    l.window_minutes(),
+                )
+                .with_scope(if l.scope.is_some() {
+                    UsageWindowScope::ModelScoped
+                } else {
+                    UsageWindowScope::General
+                }),
             )
-            .with_scope(if l.scope.is_some() {
-                UsageWindowScope::ModelScoped
-            } else {
-                UsageWindowScope::General
-            }))
         })
         .collect();
     if windows.is_empty() {

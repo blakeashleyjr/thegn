@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3194",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "device-approvals-answer"
+  ]
+}

@@ -18,7 +18,11 @@ in
     text = ''
       if [ "''${1-}" = --batteries-info ]; then
         python3 -c 'import json,sys; print(json.dumps({"schema_version":1,"context":sys.argv[1],"binary":sys.argv[2],"release_metadata":sys.argv[3] or None,"reinstall":sys.argv[4]}, sort_keys=True))' \
-          "${context}" "${thegn}/bin/thegn" "${if releaseMetadata == null then "" else releaseMetadata}" "${reinstallCommand}"
+          "${context}" "${thegn}/bin/thegn" "${
+        if releaseMetadata == null
+        then ""
+        else releaseMetadata
+      }" "${reinstallCommand}"
         exit 0
       fi
       config_root="''${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -35,7 +39,11 @@ in
       export THEGN_BATTERIES_BINARY="${thegn}/bin/thegn"
       export THEGN_BATTERIES_REINSTALL="${reinstallCommand}"
       export FONTCONFIG_FILE="${fontconfig}"
-      ${if releaseMetadata == null then "" else ''export THEGN_BATTERIES_RELEASE_METADATA="${releaseMetadata}"''}
+      ${
+        if releaseMetadata == null
+        then ""
+        else ''export THEGN_BATTERIES_RELEASE_METADATA="${releaseMetadata}"''
+      }
 
       exec "${alacritty}/bin/alacritty" \
         --config-file "$config_file" \
