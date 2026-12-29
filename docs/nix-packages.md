@@ -142,8 +142,10 @@ client:
 
 1. Wait for every running agent to finish and confirm no sprite panes or
    sessions are active.
-2. Take a recovery point (a Fly volume snapshot or a copy of
-   `/data/thegn/thegn.db` and the config) and keep the previous image tag.
+2. Take a recovery point with [Back up the running server](#back-up-the-running-server)
+   and keep the previous image tag. Do not copy `/data/thegn/thegn.db` with `cp`
+   while the server runs: recent commits can still be in `thegn.db-wal`, and a
+   copy of the main file alone loses them.
 3. Replace the server image and restart it under supervision (on Fly, deploy
    the new versioned image tag). The always-restart supervisor brings the new
    server back with the existing `/data` state.
@@ -153,6 +155,125 @@ client:
 5. Upgrade clients only after the new server is ready; server first is the
    supported compatibility order.
 6. Only then resume agents and pane work.
+
+### Back up the running server
+
+Open a root shell in the server (`fly ssh console --app thegn-server`, or
+`podman exec -it <container> /bin/sh`) and paste this block. The image includes
+`sqlite3`.
+
+<!-- server-backup:begin (test/server-image-smoke.sh runs this block) -->
+
+```sh
+su-exec 1000:1000 sh -eu <<'EOF'
+umask 077
+backup="/data/backups/pre-upgrade-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$backup"
+sqlite3 /data/thegn/thegn.db ".timeout 5000" "BEGIN" "PRAGMA user_version" \
+  ".backup '$backup/thegn.db'"
+sqlite3 "$backup/thegn.db" "PRAGMA integrity_check"
+if [ -e /data/.config/thegn/config.toml ]; then
+  cp /data/.config/thegn/config.toml "$backup/config.toml"
+fi
+echo "$backup"
+EOF
+```
+
+<!-- server-backup:end -->
+
+It prints the schema version, `ok` from the integrity check, and the backup
+directory. Record all three with the previous image tag. If it does not print
+`ok`, do not upgrade. The `BEGIN` and `PRAGMA user_version` hold one read
+snapshot for the whole copy; without them, `.backup` starts again after each
+write from the server and may never finish.
+
+The backup can contain live credentials, so keep it private. It is on the same
+volume as the database, so it does not protect against losing the volume. For
+that, also request a volume snapshot and wait until the list shows it as
+created:
+
+```sh
+fly volumes list --app thegn-server
+fly volumes snapshots create <volume-id> --app thegn-server
+fly volumes snapshots list <volume-id> --app thegn-server
+```
+
+A snapshot captures the whole volume at one point, including the WAL, so it is
+also a valid recovery point on its own.
+
+## Rolling back the server on Fly
+
+Deploying the old tag is not enough if the upgrade migrated the database: an
+older binary refuses a newer schema. Restore the matching database first.
+Anything the server saved after that backup is lost.
+
+`thegn daemon stop` does not work for this. The machine's `policy = "always"`
+restarts the server, which opens the database again.
+
+1. Disconnect the clients, and find the machine ID with
+   `fly machine list --app thegn-server`.
+2. Replace the server process with an idle one. This stops `thegn serve` and
+   keeps the machine and `/data` available:
+
+   ```sh
+   fly machine update <machine-id> --app thegn-server \
+     --entrypoint "/bin/sleep infinity" --restart no --skip-health-checks
+   ```
+
+   The health checks fail until step 5.
+
+3. Open `fly ssh console --app thegn-server`. Confirm that `ps -e` shows no
+   `thegn` process, then compare the live schema version with the one you
+   recorded before the upgrade:
+
+   ```sh
+   su-exec 1000:1000 sqlite3 /data/thegn/thegn.db "PRAGMA user_version"
+   ls -l /data/thegn/thegn.db.pre-migrate-*.bak
+   ```
+
+   If the versions are the same, the old binary can open this database: go to
+   step 5. Otherwise pick the newest `pre-migrate` backup whose
+   `-v<old schema>` is the recorded version. If there is none (thegn migrates
+   even when that backup fails), use the `thegn.db` from your own backup
+   directory.
+
+4. Restore it. Set `restore` to the file you picked. The block changes nothing
+   if that file fails its integrity check, and it moves the migrated database
+   and its WAL aside instead of deleting them:
+
+   ```sh
+   su-exec 1000:1000 sh -eu <<'EOF'
+   umask 077
+   restore="/data/thegn/REPLACE_WITH_BACKUP_NAME"
+   [ -f "$restore" ]
+   [ "$(sqlite3 "$restore" "PRAGMA integrity_check")" = ok ]
+   aside="/data/backups/rolled-back-$(date -u +%Y%m%dT%H%M%SZ)"
+   mkdir -p "$aside"
+   for file in thegn.db thegn.db-wal thegn.db-shm; do
+     if [ -e "/data/thegn/$file" ]; then mv "/data/thegn/$file" "$aside/"; fi
+   done
+   cp "$restore" /data/thegn/thegn.db
+   sqlite3 /data/thegn/thegn.db "PRAGMA user_version"
+   EOF
+   ```
+
+   It must print the recorded schema version. If you changed the config for the
+   new release, also copy `config.toml` back from your backup directory.
+
+5. Deploy the previous tag. This also puts back the image's own entrypoint and
+   the `always` restart policy from `fly.toml`:
+
+   ```sh
+   fly deploy --config packaging/fly-server/fly.toml \
+     --image registry.fly.io/thegn-server:<previous-tag> --app thegn-server
+   ```
+
+6. Wait for `/health` and `/ready`, then check `thegn-admin doctor`. Return any
+   upgraded client to the previous release before it connects.
+
+If neither database copy is usable, create a new volume from the snapshot with
+`fly volumes create --snapshot-id <snapshot-id>`. An existing machine cannot
+switch volumes, so this needs a replacement machine.
 
 ## Run without installing
 
