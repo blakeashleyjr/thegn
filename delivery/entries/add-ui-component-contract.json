@@ -1,0 +1,12 @@
+{
+  "change": "add-ui-component-contract",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-108",
+      "project": "Plugin UI Platform"
+    }
+  ],
+  "summary": "Wire the bounded PanelSection contribution end to end without promising arbitrary UI."
+}

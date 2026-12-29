@@ -209,9 +209,7 @@ impl ScreenCache {
             .key
             .as_ref()
             .is_some_and(|(cached_rows, cached_cols, cached_ansi)| {
-                *cached_rows == rows
-                    && *cached_cols == cols
-                    && cached_ansi.as_slice() == ansi
+                *cached_rows == rows && *cached_cols == cols && cached_ansi.as_slice() == ansi
             });
         if !unchanged {
             self.text = super::snapshot_text(rows, cols, ansi);
@@ -372,10 +370,7 @@ mod tests {
             paste_bytes("a\x1b[200~b", true).unwrap(),
             b"\x1b[200~ab\x1b[201~"
         );
-        assert_eq!(
-            paste_bytes("a\x1b[200~b", false).unwrap(),
-            b"a\x1b[200~b"
-        );
+        assert_eq!(paste_bytes("a\x1b[200~b", false).unwrap(), b"a\x1b[200~b");
     }
 
     #[test]
@@ -383,7 +378,10 @@ mod tests {
         assert_eq!(super::bounded_screen_geometry(0, 0), (1, 1));
         assert_eq!(
             super::bounded_screen_geometry(u16::MAX, u16::MAX),
-            (thegn_svc::control::MAX_PTY_ROWS, thegn_svc::control::MAX_PTY_COLS)
+            (
+                thegn_svc::control::MAX_PTY_ROWS,
+                thegn_svc::control::MAX_PTY_COLS
+            )
         );
     }
 

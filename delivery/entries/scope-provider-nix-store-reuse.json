@@ -1,0 +1,12 @@
+{
+  "change": "scope-provider-nix-store-reuse",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-427",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Bind persistent provider Nix store and checkpoint reuse to authenticated trust scope; restart and cross-worktree cases remain open."
+}

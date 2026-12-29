@@ -9,6 +9,41 @@ tab switch within the single session, never a session teleport.
 
 ## Requirements
 
+### Requirement: Cold sidebar Git glyphs fill in after the first frame
+
+The sidebar body SHALL publish immediately with cached Git glyph facts. A row
+whose dirty/ahead/behind facts have not been read SHALL set `git_pending` and
+use zero counts as unknown; the daemon SHALL fill in those facts in bounded
+parallel background reads and clear `git_pending` in a later frame.
+
+#### Scenario: Cold Git facts do not delay the first sidebar frame
+
+- **WHEN** the daemon builds the sidebar while some worktree Git facts are
+  uncached
+- **THEN** the first body arrives with `git_pending` set on those rows before
+  their Git reads finish, and later bodies clear it as facts are cached
+
+### Requirement: The sidebar body stays compact and readable by older clients
+
+The sidebar body SHALL carry each workspace's display name and kind once, in a
+`workspaces` table that rows reference by index. Every row SHALL carry its id,
+path, tab name, repository root and workspace slug, so a client that predates
+the table can build the full tree, and SHALL omit any other field that holds its
+default value. Rows SHALL be sent in manual order within each repository, and
+SHALL NOT carry a separate position or creation time.
+
+#### Scenario: A large fleet fits one frame
+
+- **WHEN** the daemon builds the sidebar for 2500 worktrees across ten
+  workspaces with typical managed paths, an observed sandbox backend on every
+  row, and Git, PR and CI facts
+- **THEN** the body fits one wire frame with every row and is not truncated
+
+#### Scenario: A body from an older daemon keeps its labels
+
+- **WHEN** a client reads a body with no `workspaces` table
+- **THEN** it takes the workspace name and kind from the row itself
+
 ### Requirement: Worktree name emphasis explains unread agent state
 
 Worktree-name bolding SHALL default to unread agent turns that have finished

@@ -22,10 +22,10 @@ the standard stable-channel message and without a beta label.
 Worker providers SHALL advertise only their supported capability bits. The
 current core capability table is:
 
-| Provider | Shell transport | Billing | Spawn | Status | Cancel | Results | Send message | Bundle input | Branch input | Branch output | Interrupt | Approvals | Transcript | Best-of-N |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `codex-cloud` | none | included | yes | yes | no | yes | no | no | yes | yes | no | no | no | yes |
-| `openai-agents` | none | metered | yes | yes | yes | yes | no | no | no | no | no | no | no | no |
+| Provider        | Shell transport | Billing  | Spawn | Status | Cancel | Results | Send message | Bundle input | Branch input | Branch output | Interrupt | Approvals | Transcript | Best-of-N |
+| --------------- | --------------- | -------- | ----- | ------ | ------ | ------- | ------------ | ------------ | ------------ | ------------- | --------- | --------- | ---------- | --------- |
+| `codex-cloud`   | none            | included | yes   | yes    | no     | yes     | no           | no           | yes          | yes           | no        | no        | no         | yes       |
+| `openai-agents` | none            | metered  | yes   | yes    | yes    | yes     | no           | no           | no           | no            | no        | no        | no         | no        |
 
 `BRANCH_INPUT` and `BRANCH_OUTPUT` are independent capabilities. Codex Cloud
 SHALL accept a branch as input and SHALL return results as a branch. Interrupt,

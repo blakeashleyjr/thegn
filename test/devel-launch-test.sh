@@ -68,7 +68,7 @@ mkdir -p "$tmp/home/.config/thegn-dev" "$tmp/bin" "$tmp/stub"
 cat >"$tmp/stub/thegn" <<'EOF'
 #!/bin/sh
 env >"$STUB_OUT"
-if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT"; fi
+if [ -n "${COMMAND_OUT:-}" ]; then command -v thegn >"$COMMAND_OUT" || :; fi
 EOF
 chmod +x "$tmp/stub/thegn"
 cat >"$tmp/bin/getent" <<'EOF'
@@ -162,7 +162,12 @@ mkdir -p "$tmp/co/scripts"
 cp "$launcher" "$tmp/co/scripts/devel-launch.sh"
 # The launcher reads instance-layout.txt from its checkout root (THE-3087 class: fixtures must carry it).
 cp "$(dirname "$launcher")/../instance-layout.txt" "$tmp/co/instance-layout.txt"
+# It also sources its pidfile lifecycle helper from there.
+mkdir -p "$tmp/co/test/lib"
+cp "$repo/test/lib/instance.sh" "$tmp/co/test/lib/instance.sh"
 chmod +x "$tmp/co/scripts/devel-launch.sh"
+# The stable `thegn` that must win once the managed debug entry is off PATH.
+cp "$tmp/stub/thegn" "$tmp/bin/thegn"
 mkdir -p "$tmp/co/target/debug"
 cat >"$tmp/co/target/debug/thegn" <<'EOF'
 #!/bin/sh
@@ -194,7 +199,8 @@ fi
 contains "$(<"$tmp/daemon.err")" 'is missing'
 
 mkdir -p "$tmp/h2/.config/thegn"
-printf '%s\n' '[serve]' 'bind = "127.0.0.1:5380"' '[ui]' 'x = 1' >"$tmp/h2/.config/thegn/config.toml"
+printf '%s\n' 'worktrees_dir = "~/.thegn/worktrees"' 'branch_prefix = "tg/"' 'picker = "auto"' \
+  '[serve]' 'bind = "127.0.0.1:5380"' '[ui]' 'x = 1' >"$tmp/h2/.config/thegn/config.toml"
 cp "$tmp/h2/.config/thegn/config.toml" "$tmp/h2-stable.copy"
 STUB_OUT="$tmp/h2.stub.env" HOME="$tmp/h2" PATH="$tmp/bin:$PATH" \
   THEGN_DEVEL_BIN="$tmp/stub/thegn" XDG_RUNTIME_DIR="$tmp/h2-run" "$launcher"
@@ -205,7 +211,15 @@ h2_cfg="$tmp/h2/.config/thegn-dev/overlay.toml"
 contains "$(<"$h2_cfg")" 'bind = "127.0.0.1:5381"'
 contains "$(<"$h2_cfg")" '[model_proxy]'
 contains "$(<"$h2_cfg")" 'listen = "127.0.0.1:8384"'
-[[ $(<"$h2_cfg") != *'x = 1'* ]] || fail 'overlay copied a workspace key from the shared config'
+if [[ $(<"$h2_cfg") == *'x = 1'* ]]; then
+  fail 'overlay copied a workspace key from the shared config'
+fi
+if [[ $(<"$h2_cfg") == *'picker = "auto"'* ]]; then
+  fail 'overlay copied a workspace key from the shared config'
+fi
+if grep -Eq '^(worktrees_dir|branch_prefix)' "$h2_cfg"; then
+  fail "seed carried over stable's worktree store or branch prefix"
+fi
 cmp "$tmp/h2/.config/thegn/config.toml" "$tmp/h2-stable.copy"
 
 printf '%s\n' '# mine' >>"$h2_cfg"

@@ -14,11 +14,11 @@ if [[ ! $actual_version =~ (^|[^[:digit:]])2\.1\.346([^[:digit:]]|$) ]]; then
   exit 2
 fi
 case ${HOOK_MODE:-route} in
-  route|observe) hook_mode=${HOOK_MODE:-route} ;;
-  *)
-    echo 'HOOK_MODE must be route or observe' >&2
-    exit 2
-    ;;
+route | observe) hook_mode=${HOOK_MODE:-route} ;;
+*)
+  echo 'HOOK_MODE must be route or observe' >&2
+  exit 2
+  ;;
 esac
 fixture_path=$(printf '%s:' "$(dirname "$(command -v bash)")" "$(dirname "$(command -v jq)")" \
   "$(dirname "$(command -v env)")" "$(dirname "$(command -v flock)")" \
@@ -98,9 +98,9 @@ for ((i = 0; i < 90; i++)); do
 done
 jq -e 'select(.tool=="Bash" and (.input.command | contains("/bin/echo interactive-abs")))' \
   "$TRACE_DIR/events.jsonl" >/dev/null || {
-  echo 'expected tool payload missing' >&2
-  exit 1
-}
+    echo 'expected tool payload missing' >&2
+    exit 1
+  }
 if [[ $(wc -l <"$TRACE_DIR/events.jsonl") -ne 1 ]]; then
   echo 'expected exactly one hook event' >&2
   exit 1
@@ -113,14 +113,14 @@ event_id=$(jq -r '.id' "$TRACE_DIR/events.jsonl")
 jq -e --arg id "$event_id" \
   'select(.id==$id and .decision=="deny" and .receipt==("rcpt-"+$id))' \
   "$TRACE_DIR/decisions.jsonl" >/dev/null || {
-  echo 'tool-use ID has no deny decision' >&2
-  exit 1
-}
+    echo 'tool-use ID has no deny decision' >&2
+    exit 1
+  }
 jq -e --arg id "$event_id" 'select(.key==$id and .receipt==("rcpt-"+$id))' \
   "$TRACE_DIR/receipts.jsonl" >/dev/null || {
-  echo 'receipt does not match the harness tool-use ID' >&2
-  exit 1
-}
+    echo 'receipt does not match the harness tool-use ID' >&2
+    exit 1
+  }
 wait_for 'done .* [AP]M' 90
 if [[ -n $(git -C "$work" status --porcelain) ]]; then
   echo 'denied absolute executable changed the checkout' >&2

@@ -244,7 +244,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       contract aligned with the Nix package assertion, and keep the documented
       macOS staging command executable. Add packaging regression checks for
       both contracts.
-- [ ] 2.15 Qualify packaged desktop launch on `ws-mac-1` and its Linux guest
+- [ ] 2.15 Qualify packaged desktop launch on `build-host-1` and its Linux guest
       from an unrelated working directory, checking bundled fonts/resources
       and connection to the matching daemon. Check Windows artifacts built
       from real target executables and record native launch/named-pipe fixture
@@ -420,9 +420,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       view stream, preserves selection by session id, and removes its direct
       session-list hydration and periodic re-probe.
 - [ ] 8b.3b The TUI draws worktrees from the view stream; delete their
-      in-process hydration and ratchet lines.
-      - [x] Worktree rows consume complete sidebar snapshots through the normal
-            tree rebuild path (THE-2560).
+      in-process hydration and ratchet lines. - [x] Worktree rows consume complete sidebar snapshots through the normal
+      tree rebuild path (THE-2560).
 - [ ] 8b.4 Panel sections, bars and remaining zones move to view topics, one
       zone per change, each deleting its ratchet lines.
 - [ ] 8b.5 The TUI's layout goes through the daemon-owned session model
@@ -461,7 +460,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       every action id has a route or a ratchet line. M5 and M6 —
       the smoke tests in 7.3 and 8.4.
 - [ ] 9.3 THE-2496 native GUI qualification — the native-host operator builds
-      and launches the GUI on Apple silicon at `ws-mac-1` against an isolated
+      and launches the GUI on Apple silicon at `build-host-1` against an isolated
       native daemon. In the issue handoff, record the exact build revision,
       host and isolated-daemon setup, screenshots, and individual pass/fail
       results for pane opening, focus, keyboard and paste, resize, split

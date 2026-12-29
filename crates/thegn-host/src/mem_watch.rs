@@ -377,8 +377,7 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
         // This is the earliest possible time an `oom_kill` increment could
         // have happened since the previous successful counter read. Capture it
         // before any filesystem read can deschedule the sampler.
-        let Some((sample, sampled_at)) =
-            timestamped_sample(Instant::now, || read_sample(&dir))
+        let Some((sample, sampled_at)) = timestamped_sample(Instant::now, || read_sample(&dir))
         else {
             // The scope ended or moved: re-resolve on the next round.
             watch.dir = None;
@@ -751,7 +750,11 @@ mod tests {
         )]);
         let mut badges = HashMap::from([(9_000_013, 91)]);
 
-        remove_gone_targets(&mut targets, &mut badges, &[(9_000_013, 789), (9_000_014, 123)]);
+        remove_gone_targets(
+            &mut targets,
+            &mut badges,
+            &[(9_000_013, 789), (9_000_014, 123)],
+        );
 
         assert!(!targets.contains_key(&9_000_013));
         assert!(!badges.contains_key(&9_000_013));

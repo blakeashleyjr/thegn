@@ -571,7 +571,10 @@ mod tests {
         let before_ids = row_ids(&before);
         let after_ids = row_ids(&after);
         assert_eq!(before_ids[0], after_ids[2], "workspace row remains stable");
-        assert_ne!(before_ids[1], after_ids[3], "busiest child identity changes");
+        assert_ne!(
+            before_ids[1], after_ids[3],
+            "busiest child identity changes"
+        );
 
         let owners = vec![
             PaneOwner {

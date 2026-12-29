@@ -6,11 +6,14 @@
 //! confirm what a given terminal gets without launching the compositor.
 
 use anyhow::Result;
+use clap::Subcommand;
+use std::path::PathBuf;
 use thegn_core::capabilities::{Capabilities, IsolationClass};
 use thegn_core::config::{
     Config, EnvProviderKind, FileAccess, IsolationFloor, SandboxBackend, SandboxGitMode,
     SandboxProfile,
 };
+
 use thegn_core::db::Db;
 use thegn_core::hooks::HookEvent;
 use thegn_core::managed_tool::{ManagedTool, Resolution};
@@ -24,6 +27,17 @@ use thegn_core::termcaps::{ColorDepth, TermCaps, TermEnv, UnicodeLevel};
 use thegn_svc::worker::doctor::DoctorRow;
 
 use super::config_health::ConfigHealth;
+
+/// Sub-verbs of `thegn doctor`. `bundle` lives here (not under `thegn debug`).
+#[derive(Subcommand, Clone)]
+pub enum Action {
+    /// Write a redacted debug support bundle (doctor JSON, redacted config,
+    /// bounded log tails, crash reports) as one tar.gz, printing a manifest.
+    Bundle {
+        #[command(flatten)]
+        args: crate::cmd::bundle::BundleArgs,
+    },
+}
 
 fn color_str(d: ColorDepth) -> &'static str {
     match d {
@@ -654,12 +668,20 @@ fn provider_home_line(stage: &str, home: &std::path::Path) -> String {
     )
 }
 
+fn refused_line(reason: &str) -> String {
+    format!("  NOT READY     stage worker: sandbox-refused \u{2014} {reason}")
+}
+
 /// The decision behind the stage-worker readiness row, shared by the text
 /// printer and the `--json` report so both state the same thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StageWorkerStatus {
     NoStages,
     NotInWorktree,
+    /// `[sandbox] on_missing = "fail"` refuses to launch here at all.
+    Refused {
+        reason: String,
+    },
     Readiness {
         readiness: thegn_core::sandbox_worker_ready::WorkerReadiness,
         backend: Backend,
@@ -678,12 +700,20 @@ fn stage_worker_status(cfg: &Config) -> StageWorkerStatus {
     let Some(worktree) = current_worktree_root() else {
         return StageWorkerStatus::NotInWorktree;
     };
+    stage_worker_status_in(cfg, worktree)
+}
+
+fn stage_worker_status_in(cfg: &Config, worktree: std::path::PathBuf) -> StageWorkerStatus {
     let loc = thegn_core::remote::GitLoc::Local(worktree.clone());
     let name = worktree
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("stage-worker");
-    let spec = thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name);
+    // A refusal is reported as itself, not as absent containment.
+    let spec = match thegn_core::sandbox::resolve(&cfg.sandbox, &loc, name) {
+        Ok(spec) => spec,
+        Err(error) => return StageWorkerStatus::Refused { reason: error.0 },
+    };
     let git_common_dir = thegn_core::util::git_out_path(
         &worktree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -734,6 +764,9 @@ fn stage_worker_readiness_report(cfg: &Config) {
         StageWorkerStatus::NotInWorktree => {
             outln!("  worker        (not inside a git worktree; nothing to probe)");
         }
+        StageWorkerStatus::Refused { reason } => {
+            outln!("{}", refused_line(&reason));
+        }
         StageWorkerStatus::Readiness { readiness, backend } => {
             outln!("{}", worker_readiness_line(readiness, backend));
         }
@@ -754,6 +787,7 @@ fn stage_worker_json_from(
     let (state, ready, proven, backend, provider_home) = match status {
         StageWorkerStatus::NoStages => ("no-stages", false, false, None, None),
         StageWorkerStatus::NotInWorktree => ("not-in-worktree", false, false, None, None),
+        StageWorkerStatus::Refused { .. } => ("sandbox-refused", false, true, None, None),
         StageWorkerStatus::Readiness { readiness, backend } => (
             readiness.as_str(),
             *readiness == WorkerReadiness::Ready,
@@ -776,8 +810,13 @@ fn stage_worker_json_from(
             Some(serde_json::json!({ "stage": stage, "path": home.display().to_string() })),
         ),
     };
+    let reason = match status {
+        StageWorkerStatus::Refused { reason } => Some(reason),
+        _ => None,
+    };
     serde_json::json!({
         "state": state,
+        "reason": reason,
         "ready": ready,
         "proven": proven,
         "backend": backend,
@@ -1633,6 +1672,26 @@ fn hostkey_report() {
     }
 }
 
+/// The iroh host-reach dependency row: `dumbpipe` backs `dumbpipe:<ticket>`
+/// hosts and iroh peer share.
+fn dumbpipe_line(path: Option<&str>) -> String {
+    match path {
+        Some(p) => format!("  dumbpipe       {p} (iroh host reach + peer share)"),
+        None => format!(
+            "  NOT READY     dumbpipe not on PATH — `dumbpipe:<ticket>` hosts and iroh peer share will fail; {}",
+            thegn_svc::host::DUMBPIPE_INSTALL_HINT
+        ),
+    }
+}
+
+fn iroh_reach_report() {
+    outln!("Iroh host reach");
+    outln!(
+        "{}",
+        dumbpipe_line(thegn_core::util::which_path("dumbpipe").as_deref())
+    );
+}
+
 /// The `agent sock` wording for one sandbox tier. The socket is reachable only
 /// when BOTH the variable is passed through and its directory (`/run/user`) is
 /// mounted; either half alone is reported as such.
@@ -2050,7 +2109,9 @@ fn daemon_channel_line(cli: thegn_core::channel::Channel, daemon: Option<Option<
         Some(None) => "unknown (older daemon)".to_string(),
         Some(Some(ch)) if ch == cli.as_str() => format!("{ch} (matches)"),
         Some(Some(ch)) if ch == Channel::Stable.as_str() && cli == Channel::Dev => {
-            format!("{ch} — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev")
+            format!(
+                "{ch} — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
+            )
         }
         Some(Some(ch)) => format!("{ch} (this CLI is {})", cli.as_str()),
     }
@@ -2103,7 +2164,10 @@ fn channel_report(cfg: &Config) {
     );
     if matches!(channel, thegn_core::channel::Channel::Stable) {
         outln!("  note             experimental features need the dev build (`nix run .#dev`)");
-        outln!("                   or THEGN_CHANNEL=dev. GitHub PR/issue viewing stays available.");
+        outln!(
+            "                   or {}. GitHub PR/issue viewing stays available.",
+            crate::channel_state::enable_hint()
+        );
     }
 }
 
@@ -2535,6 +2599,33 @@ fn doctor_json_reports_the_instance_identity() {
         crate::channel_state::current().as_str()
     );
     instance_report(&Config::default());
+}
+
+#[cfg(test)]
+#[test]
+fn stage_worker_reports_an_on_missing_refusal() {
+    // An empty chain never probes, so this does not depend on host runtimes.
+    let cfg = Config {
+        sandbox: thegn_core::config::SandboxConfig {
+            enabled: true,
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: vec![],
+            on_missing: thegn_core::config::OnMissing::Fail,
+            ..thegn_core::config::SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+    let worktree = tempfile::tempdir().unwrap();
+    let status = stage_worker_status_in(&cfg, worktree.path().to_path_buf());
+    let StageWorkerStatus::Refused { reason } = &status else {
+        panic!("expected a refusal, got {status:?}");
+    };
+    assert!(reason.contains("on_missing = \"fail\""), "{reason}");
+    assert!(refused_line(reason).contains("sandbox-refused"));
+    let json = stage_worker_json_from(&status, &[]);
+    assert_eq!(json["state"], "sandbox-refused");
+    assert_eq!(json["ready"], false);
+    assert_eq!(json["reason"], reason.as_str());
 }
 
 #[cfg(test)]
@@ -3844,7 +3935,7 @@ mod worktree_cleanup_tests {
         assert!(run(&["config", "user.email", "semantic@example.invalid"]).success());
         assert!(run(&["commit", "-q", "--allow-empty", "-m", "seed"]).success());
 
-        let linked = dir.path().join("linked-worktree");
+        let linked = dir.path().join("2-linked-worktree");
         let linked_arg = linked.to_string_lossy().into_owned();
         assert!(run(&["worktree", "add", "-q", "-b", "feature", &linked_arg]).success());
         std::fs::remove_dir_all(&linked).unwrap();
@@ -3852,11 +3943,13 @@ mod worktree_cleanup_tests {
         let repo_path = repo.to_string_lossy().into_owned();
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.put_workspace(&repo_path, "repo", "repo").unwrap();
-        for index in 0..3 {
+        // The newest row is read first, so the scan order is unlisted, listed,
+        // alias.
+        for index in (0..3).rev() {
             let path = match index {
-                0 => dir.path().join("removed-first"),
+                0 => dir.path().join("1-removed-first"),
                 1 => linked.clone(),
-                _ => dir.path().join("alias-feature"),
+                _ => dir.path().join("3-alias-feature"),
             };
             db.put_worktree(
                 &format!("repo/row-{index}"),
@@ -3870,7 +3963,7 @@ mod worktree_cleanup_tests {
         }
         let alias_arg = dir
             .path()
-            .join("alias-feature")
+            .join("3-alias-feature")
             .to_string_lossy()
             .into_owned();
 
@@ -3894,7 +3987,7 @@ mod worktree_cleanup_tests {
         let stale_paths: Vec<&str> = stale.iter().map(|row| row.worktree.as_str()).collect();
         let removed_first = dir
             .path()
-            .join("removed-first")
+            .join("1-removed-first")
             .to_string_lossy()
             .into_owned();
         assert_eq!(stale_paths.len(), 1, "only the unlisted row is stale");
@@ -4273,6 +4366,7 @@ fn instance_info(cfg: &Config) -> InstanceInfo {
         &|path| path.exists(),
         &|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
     ))
+    .chain(crate::channel_state::ignored_env_note())
     .collect();
     InstanceInfo {
         binary,
@@ -4639,6 +4733,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
         "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
+        "dumbpipe": thegn_core::util::which_path("dumbpipe"),
         "builders": builder_status_json(cfg, &ssh_persistence),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
@@ -4948,16 +5043,9 @@ fn model_proxy_report(cfg: &Config) {
         "  tgproxy       {}",
         crate::model_proxy_daemon::tgproxy_report()
     );
-    let loopback = mp.listen_is_loopback();
-    outln!(
-        "  listen        {}{}",
-        mp.listen,
-        if loopback {
-            ""
-        } else {
-            "  WARNING: non-loopback exposes metered spend"
-        }
-    );
+    for line in model_proxy_listen_lines(mp) {
+        outln!("{line}");
+    }
     match crate::model_proxy_daemon::probe_up(mp) {
         Ok(reachable) => outln!("  reachable     {}", yn(reachable)),
         Err(error) => outln!("  reachability error: {error:#}"),
@@ -5003,6 +5091,23 @@ fn model_proxy_report(cfg: &Config) {
     for w in mp.warnings() {
         outln!("  ! {w}");
     }
+}
+
+/// The `listen` line, plus either the validation error that keeps the proxy from
+/// starting or the advisory for a deliberately exposed listener.
+fn model_proxy_listen_lines(mp: &thegn_core::config_model_proxy::ModelProxyConfig) -> Vec<String> {
+    if let Some(error) = mp.listen_error() {
+        return vec![
+            format!("  listen        {}", mp.listen),
+            format!("  ERROR: {error}"),
+        ];
+    }
+    let warning = if mp.listen_is_loopback() {
+        ""
+    } else {
+        "  WARNING: non-loopback exposes metered spend"
+    };
+    vec![format!("  listen        {}{warning}", mp.listen)]
 }
 
 /// Describes a provider `api_key` SecretRef's resolvability without ever
@@ -5059,6 +5164,7 @@ fn model_proxy_json(cfg: &Config) -> serde_json::Value {
         "tgproxy_skipped": tgproxy_skipped,
         "listen": mp.listen,
         "loopback": mp.listen_is_loopback(),
+        "listen_error": mp.listen_error(),
         "reachable": probe.as_ref().ok().copied(),
         "reachability_error": probe.err().map(|error| format!("{error:#}")),
         "routing": mp.routing.as_str(),
@@ -5142,6 +5248,86 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
 #[expect(
     clippy::too_many_arguments,
     reason = "the doctor CLI entry mirrors its flags; one caller"
+)]
+pub fn run_cli(
+    cfg: &Config,
+    json: bool,
+    strict: bool,
+    fix: bool,
+    fix_terminal: bool,
+    full: bool,
+    action: Option<Action>,
+    config_path: PathBuf,
+    repo_context: Option<PathBuf>,
+    cli_overrides: &[String],
+) -> Result<()> {
+    validate_cli_options(fix, fix_terminal, json, action.is_some())?;
+    match action {
+        Some(Action::Bundle { args }) => {
+            crate::cmd::bundle::run(cfg, args, config_path, repo_context)
+        }
+        None => run(
+            cfg,
+            json,
+            strict,
+            fix,
+            fix_terminal,
+            full,
+            config_path,
+            repo_context,
+            cli_overrides,
+        ),
+    }
+}
+
+fn validate_cli_options(fix: bool, fix_terminal: bool, json: bool, has_action: bool) -> Result<()> {
+    if (fix || fix_terminal) && has_action {
+        anyhow::bail!("doctor fix options cannot be combined with a subcommand");
+    }
+    if fix && fix_terminal {
+        anyhow::bail!("--fix and --fix-terminal cannot be combined");
+    }
+    if fix_terminal && json {
+        anyhow::bail!("--fix-terminal cannot be combined with --json");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod run_cli_tests {
+    use super::validate_cli_options;
+
+    #[test]
+    fn fix_options_with_a_subcommand_are_refused() {
+        let error = validate_cli_options(true, false, false, true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "doctor fix options cannot be combined with a subcommand"
+        );
+    }
+
+    #[test]
+    fn fix_and_fix_terminal_are_refused_together() {
+        let error = validate_cli_options(true, true, false, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--fix and --fix-terminal cannot be combined"
+        );
+    }
+
+    #[test]
+    fn fix_terminal_with_json_is_refused() {
+        let error = validate_cli_options(false, true, true, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--fix-terminal cannot be combined with --json"
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the doctor report entry mirrors its flags; one caller"
 )]
 pub fn run(
     cfg: &Config,
@@ -5398,6 +5584,9 @@ pub fn run(
 
     outln!("");
     hostkey_report();
+
+    outln!("");
+    iroh_reach_report();
 
     outln!("");
     exposure_report(cfg);
@@ -10364,6 +10553,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dumbpipe_line_reports_path_or_install_hint() {
+        let found = dumbpipe_line(Some("/x/dumbpipe"));
+        assert!(found.contains("/x/dumbpipe"), "{found}");
+        assert!(!found.contains("NOT READY"), "{found}");
+
+        let missing = dumbpipe_line(None);
+        assert!(missing.contains("NOT READY"), "{missing}");
+        assert!(missing.contains("dumbpipe:<ticket>"), "{missing}");
+        assert!(missing.contains("cargo install dumbpipe"), "{missing}");
+    }
+
+    #[test]
     fn log_stale_compares_log_mtime_with_live_writer_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thegn.log");
@@ -11647,6 +11848,37 @@ mod tests {
     }
 
     #[test]
+    fn model_proxy_doctor_separates_a_refused_listen_from_an_opted_in_one() {
+        let mut cfg = Config {
+            model_proxy: thegn_core::config_model_proxy::ModelProxyConfig {
+                enabled: true,
+                listen: "0.0.0.0:47997".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let value = model_proxy_json(&cfg);
+        assert!(
+            value["listen_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("allow_non_loopback"))
+        );
+        assert_eq!(value["warnings"], serde_json::json!([]));
+        let text = model_proxy_listen_lines(&cfg.model_proxy).join("\n");
+        assert!(text.contains("ERROR:"), "{text}");
+        assert!(!text.contains("WARNING"), "{text}");
+
+        cfg.model_proxy.allow_non_loopback = true;
+        let value = model_proxy_json(&cfg);
+        assert!(value["listen_error"].is_null());
+        assert_eq!(value["warnings"].as_array().map(Vec::len), Some(1));
+        let text = model_proxy_listen_lines(&cfg.model_proxy).join("\n");
+        assert!(text.contains("WARNING"), "{text}");
+        assert!(!text.contains("ERROR:"), "{text}");
+    }
+
+    #[test]
     fn medium_word_maps_each_network_medium() {
         assert_eq!(medium_word(thegn_metrics::NetMedium::Ethernet), "ethernet");
         assert_eq!(medium_word(thegn_metrics::NetMedium::Wifi), "wifi");
@@ -12871,6 +13103,7 @@ args = ["--verbose"]
                 "proven",
                 "provider_home",
                 "ready",
+                "reason",
                 "state",
                 "unsafe_full_access"
             ]
@@ -14121,7 +14354,7 @@ args = ["--verbose"]
         );
         assert_eq!(
             daemon_channel_line(Channel::Dev, Some(Some("stable"))),
-            "stable — MISMATCH: this CLI is dev; restart the daemon with THEGN_CHANNEL=dev"
+            "stable — MISMATCH: this CLI is dev; restart the daemon from the dev instance (`thegn --instance dev daemon stop`, then rerun) or after setting channel = \"dev\" in the instance's config.toml"
         );
         assert_eq!(
             daemon_channel_line(Channel::Stable, Some(Some("dev"))),

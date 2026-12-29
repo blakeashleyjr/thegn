@@ -171,7 +171,12 @@ armed. Each kind runs under a single-producer lease in the database (schema
 v114: restart the daemon after upgrading), renewed every tick with a TTL of
 three cadences, at least 60 seconds. While the daemon holds it, the UI skips
 its own fetch and only reloads from the cache; if the daemon dies, the UI
-resumes after the TTL. The daemon's PR queue pass hands blockers to the
+resumes after the TTL. After repeated network failures the daemon goes offline
+and pauses its polls; at most once per `[network] recovery_probe_secs` the
+tracker, mention or inbox poll then tries one repo or network account, and a
+success resumes normal polling with no window open (`command` inbox accounts
+cannot tell, so they wait). `[network] mode = "offline"` stops these tries
+too. The daemon's PR queue pass hands blockers to the
 credential-free autonomous worker profile. An explicit
 `[pr_queue] agent_sandbox = false` is an audited host opt-out and runs degraded
 (or is held when the configured floor forbids it); it does not restore ambient
@@ -281,12 +286,22 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
 ```
 
 - An active lane is a tracker issue with a dispatch row that an automation
-  rule started and that is either active or still has a running session (a
-  row marked done while its worker runs still holds its slot), plus each
+  rule started, whose status is queued, spawning or running and whose worker
+  has not recorded an exit (parked `waiting_human` and `pr_open` rows and
+  finished rows never hold a slot), plus each
   `pipeline.start` or `autopilot.run` run still in flight (a run left
   unfinished by a crash stops holding its lane after six hours, though it
   still counts as a spawn for the 24 h window). Manual dispatches never
-  count; autopilot runs and the Lead's manual spawns do.
+  count; autopilot runs and the Lead's manual spawns do. The shared occupancy
+  rule counts queued, spawning or running dispatches whose worker has neither
+  an exit code nor an exit timestamp. `thegn lead status` (`all lanes`) and the
+  Lead footer (`all N` after the meter, where it fits) show each occupied
+  dispatch row with a nonempty session ID from every launcher, including
+  multiple sessions on one issue. Rows without a session are omitted. In-flight
+  reservations and nonterminal autopilot runs affect the budget meter before
+  they have an occupied dispatch, so the exact all-launcher count can be lower
+  than the meter and is not derived from it. The Lead status roster uses the
+  same occupancy rule and omits parked or exited rows.
 - A spawn is a `pipeline.start`, `sessions.open`, `lead.wake` or `autopilot.run` run that
   succeeded, failed, timed out or is still in flight (a failed or timed-out
   run may still have started something; a `pipeline.start` at `propose` is
@@ -339,7 +354,25 @@ are operator-only (admin scope, never over MCP).
 pending approvals and live automation lanes. Lead status comes from the daemon
 view topic; unfinished headless turns are shown as working for the configured
 automation action timeout plus 60 seconds. The other automation sections
-continue to answer with the daemon down.
+on this machine continue to answer with the daemon down.
+
+`thegn lead pause`, `resume` and `status` act on the server `THEGN_CONNECT`
+selects (or `THEGN_CONTROL_ADDR` with its token; see [[native-client]]), else on
+this machine, and print which one as `server:`. With a remote server selected,
+every section of `status` comes from that server and the local pause flag is
+never touched. If the server cannot be reached or refuses, the command fails and
+exits non-zero.
+
+On a remote server `pause` and `resume` need an admin token. `status` needs the
+`lead` topic grant, which no scope includes, not even admin. For a token that can
+do all three, run `thegn pair new --scope admin --allow-topic lead` on that server
+and pair with the code. An existing pairing without the grant must pair again.
+
+A remote server lists the live lanes of every launcher, without their rule or the
+`all lanes` count. A lane whose worker has exited stays listed until its dispatch
+is closed. Right after a `pause` or `resume`, remote `status` can show the old
+flag for a second or two; the output of `pause` or `resume` is already current.
+
 The `thegn lead` operator commands are available on the dev channel; stable
 installs refuse them with guidance to use a dev build.
 

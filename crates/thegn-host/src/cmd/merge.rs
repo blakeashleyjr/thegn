@@ -193,9 +193,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 }
 
 /// Classify a conflicted file's UTF-8 body for `merge conflicts`.
-fn inspect_conflict_body(
-    body: &str,
-) -> (Vec<thegn_core::merge_classify::Hunk>, Option<String>) {
+fn inspect_conflict_body(body: &str) -> (Vec<thegn_core::merge_classify::Hunk>, Option<String>) {
     let (hunks, malformed) = thegn_core::merge_classify::classify_file_with_malformed(body);
     if malformed {
         (
@@ -937,8 +935,7 @@ fn legacy_row_queued(db: &Db, worktree: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
-static LEGACY_ROW_CHECKS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static LEGACY_ROW_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn reset_legacy_row_checks() {
@@ -1055,7 +1052,7 @@ fn add_with(
         // with "not inside a git repository", pointing at the wrong thing.
         let root = repo_root()?;
         let mq = &cfg.repo_merge_queue(&root);
-        let target = integrate::resolve_target(mq, &root);
+        let target = crate::merge_ops::write_target(mq, &root)?;
         let cands = integrate::candidate_branches(mq, &root, &target)?;
         for s in &cands.skipped_dirty {
             if !quiet {
@@ -1245,12 +1242,10 @@ fn sweep_discard_labels<'a>(
 }
 
 #[cfg(test)]
-static SWEEP_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static SWEEP_INDEX_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
-static SWEEP_LOOKUPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static SWEEP_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `merge sweep [--force] [--json]` — collect merged worktrees past their grace period.
 fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
@@ -1420,6 +1415,13 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
             return Err(drain_checked(json, || Err(error), super::emit_json)?);
         }
     }
+    // Resolve before `--all` enqueues or any row is re-stamped: a failed probe
+    // must not write `HEAD` into the queue (THE-4178).
+    let target = drain_checked(
+        json,
+        || crate::merge_ops::write_target(mq, &root),
+        super::emit_json,
+    )?;
     // `--json` means EXACTLY one document on stdout (see `cmd::emit_json`), so
     // every human line below is suppressed under it — including the enqueue
     // chatter from `--all`, the banner, per-branch progress, and the push
@@ -1433,7 +1435,6 @@ fn drain(cfg: &Config, all: bool, json: bool) -> Result<()> {
         };
     }
     let had_add_refusals = add_refusal_warning.is_some();
-    let target = integrate::resolve_target(mq, &root);
     let rows = match rows_for_repo(&root) {
         Ok(rows) => rows,
         Err(error) if json => {
@@ -1801,16 +1802,8 @@ fn progress_line_with(
     // full (possibly large gate-log) detail for them. Landed, Ready and
     // AgentRunning print the full detail.
     Some(match status {
-        MqStatus::Landed => format!(
-            "  ✓ landed {} ({})",
-            sanitize(branch),
-            sanitize(detail)
-        ),
-        MqStatus::Ready => format!(
-            "  ◆ ready  {} ({})",
-            sanitize(branch),
-            sanitize(detail)
-        ),
+        MqStatus::Landed => format!("  ✓ landed {} ({})", sanitize(branch), sanitize(detail)),
+        MqStatus::Ready => format!("  ◆ ready  {} ({})", sanitize(branch), sanitize(detail)),
         MqStatus::Deferred | MqStatus::GateFailed => format!(
             "  ✗ {} deferred — {}",
             sanitize(branch),
@@ -1832,11 +1825,7 @@ fn progress_line_with(
             sanitize(branch),
             sanitize(first_line(detail))
         ),
-        MqStatus::AgentRunning => format!(
-            "  … {} — {}",
-            sanitize(branch),
-            sanitize(detail)
-        ),
+        MqStatus::AgentRunning => format!("  … {} — {}", sanitize(branch), sanitize(detail)),
         MqStatus::Queued | MqStatus::Folding | MqStatus::Verifying => return None,
     })
 }
@@ -2332,6 +2321,13 @@ mod queue_error_tests {
         assert!(
             body.contains("return Err(drain_checked(json, || Err(error), super::emit_json)?);")
         );
+        // THE-4178: the target resolves (checked) before anything enqueues or
+        // re-stamps a row.
+        assert!(body.contains("|| crate::merge_ops::write_target(mq, &root),"));
+        assert!(!body.contains("integrate::resolve_target("));
+        let resolve = body.find("write_target(").expect("resolves target");
+        assert!(resolve < body.find("add_for_drain(").expect("enqueues"));
+        assert!(resolve < body.find("set_merge_target(").expect("restamps"));
     }
 
     #[test]
@@ -3175,9 +3171,7 @@ mod claim_conflict_tests {
 
 #[cfg(test)]
 mod sweep_label_tests {
-    use super::{
-        SWEEP_INDEX_BUILDS, SWEEP_LOOKUPS, sweep_discard_labels, sweep_discard_reason,
-    };
+    use super::{SWEEP_INDEX_BUILDS, SWEEP_LOOKUPS, sweep_discard_labels, sweep_discard_reason};
     use std::collections::HashSet;
     use std::sync::atomic::Ordering;
 
@@ -3257,6 +3251,28 @@ mod legacy_queue_tests {
         std::fs::write(path.join("base.txt"), "base\n").unwrap();
         git(path, &["add", "-A"]);
         git(path, &["commit", "-q", "-m", "base"]);
+    }
+
+    #[test]
+    fn write_target_refuses_instead_of_head() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let mq = Config::default().merge_queue;
+        assert_eq!(crate::merge_ops::write_target(&mq, &repo).unwrap(), "main");
+        // origin/HEAD pointing at a non-remote ref makes the probe fail.
+        git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/main",
+            ],
+        );
+        let error = crate::merge_ops::write_target(&mq, &repo)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("merge target unavailable"), "{error}");
     }
 
     #[test]
@@ -3345,7 +3361,11 @@ mod legacy_queue_tests {
             |_| Ok(()),
         )
         .unwrap();
-        assert_eq!(legacy_row_checks(), 0, "explicit add does not skip legacy rows");
+        assert_eq!(
+            legacy_row_checks(),
+            0,
+            "explicit add does not skip legacy rows"
+        );
         assert!(
             db.merge_enqueue_identity(&existing_legacy)
                 .unwrap()

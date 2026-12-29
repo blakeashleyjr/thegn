@@ -738,7 +738,11 @@ mod tests {
         );
         std::fs::write(host.join("seed.txt"), "first\n").unwrap();
         assert!(run(&host, &["add", "seed.txt"]).status.success());
-        assert!(run(&host, &["commit", "-q", "-m", "first"]).status.success());
+        assert!(
+            run(&host, &["commit", "-q", "-m", "first"])
+                .status
+                .success()
+        );
         let first = String::from_utf8(run(&host, &["rev-parse", "HEAD"]).stdout)
             .unwrap()
             .trim()
@@ -832,6 +836,9 @@ mod tests {
         // A descendant commit in the sandbox survives a repeat seed of the older tip.
         std::fs::write(sandbox.join("local.txt"), "local\n").unwrap();
         assert!(run(&sandbox, &["add", "local.txt"]).status.success());
+        for (key, value) in [("user.name", "t"), ("user.email", "t@example.invalid")] {
+            assert!(run(&sandbox, &["config", key, value]).status.success());
+        }
         assert!(
             run(&sandbox, &["commit", "-q", "-m", "local"])
                 .status
@@ -1019,14 +1026,14 @@ mod tests {
                 .success()
         );
         assert!(run_git(&["config", "color.ui", "always"]).status.success());
-        assert!(run_git(&["config", "diff.noprefix", "true"]).status.success());
-        std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
-        assert!(run_git(&["add", "tracked.txt"]).status.success());
         assert!(
-            run_git(&["commit", "-q", "-m", "initial"])
+            run_git(&["config", "diff.noprefix", "true"])
                 .status
                 .success()
         );
+        std::fs::write(repo.path().join("tracked.txt"), "one\n").unwrap();
+        assert!(run_git(&["add", "tracked.txt"]).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "initial"]).status.success());
         std::fs::write(repo.path().join("tracked.txt"), "two\n").unwrap();
 
         let parent = tempfile::tempdir().unwrap();
@@ -1348,10 +1355,7 @@ mod tests {
         // are malformed even with a completion marker present.
         let second_head = "e".repeat(40);
         assert!(
-            parse_capture_output(&format!(
-                "{head}TG-HEAD {second_head}\nTG-CAPTURE-OK\n"
-            ))
-            .is_err()
+            parse_capture_output(&format!("{head}TG-HEAD {second_head}\nTG-CAPTURE-OK\n")).is_err()
         );
         assert!(
             parse_capture_output(&format!(
@@ -1366,10 +1370,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            parse_capture_output(&format!(
-                "{head}TG-ART patch 0 {sha}\nTG-CAPTURE-OK\n"
-            ))
-            .is_err()
+            parse_capture_output(&format!("{head}TG-ART patch 0 {sha}\nTG-CAPTURE-OK\n")).is_err()
         );
     }
 

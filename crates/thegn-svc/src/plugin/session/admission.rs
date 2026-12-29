@@ -592,10 +592,7 @@ mod tests {
     fn route_refusal_returns_the_response_for_the_host_callback() {
         let shared = Shared::new();
         SessionWriter(shared.clone())
-            .bind_provider(
-                Box::new(|_| {}),
-                Arc::new(Some::<RpcResponse>),
-            )
+            .bind_provider(Box::new(|_| {}), Arc::new(Some::<RpcResponse>))
             .unwrap();
         let response = RpcResponse::ok(10, serde_json::json!({"kept": true}));
         let returned = shared.route_response(response).unwrap();

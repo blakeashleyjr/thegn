@@ -1,0 +1,13 @@
+{
+  "change": "complete-devcontainer-support",
+  "archive_path": "openspec/changes/archive/2026-10-21-complete-devcontainer-support/",
+  "lifecycle": "archived",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-146",
+      "project": "Proposal Retirement & Cleanup"
+    }
+  ],
+  "summary": "Implementation is accepted but its remaining scoped host verification must be reconciled before archive."
+}

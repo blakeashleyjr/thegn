@@ -1,0 +1,8 @@
+{
+  "issue": "THE-305",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "attest-local-bind-identities",
+    "the-305b-bind-mount-inode"
+  ]
+}

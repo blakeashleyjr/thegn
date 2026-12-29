@@ -197,8 +197,8 @@ impl Upstreams {
 /// Credentials, query strings, and fragments in the base are refused: a secret
 /// embedded there would be sent upstream and echoed by request errors into logs.
 fn upstream_endpoint_url(base: &str, suffix: &str, label: &str) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(base.trim())
-        .with_context(|| format!("parse {label} base_url"))?;
+    let mut url =
+        reqwest::Url::parse(base.trim()).with_context(|| format!("parse {label} base_url"))?;
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some_and(|host| !host.is_empty()),
@@ -251,11 +251,8 @@ impl ModelUpstream for OpenAiCompatUpstream {
         deadlines: DispatchDeadlines,
     ) -> BoxFuture<'a, Result<BackendResponse>> {
         Box::pin(async move {
-            let url = upstream_endpoint_url(
-                &backend.base_url,
-                "/chat/completions",
-                "OpenAI-compatible",
-            )?;
+            let url =
+                upstream_endpoint_url(&backend.base_url, "/chat/completions", "OpenAI-compatible")?;
             let req = openai_compat_request(client, backend, url.as_str(), body);
             let resp = req.send().await.with_context(|| format!("POST {url}"))?;
             let status = resp.status().as_u16();
@@ -283,11 +280,8 @@ impl ModelUpstream for OpenAiCompatUpstream {
         body: Bytes,
     ) -> BoxFuture<'a, Result<reqwest::Response>> {
         Box::pin(async move {
-            let url = upstream_endpoint_url(
-                &backend.base_url,
-                "/chat/completions",
-                "OpenAI-compatible",
-            )?;
+            let url =
+                upstream_endpoint_url(&backend.base_url, "/chat/completions", "OpenAI-compatible")?;
             openai_compat_request(client, backend, url.as_str(), body)
                 .send()
                 .await
@@ -535,8 +529,8 @@ impl ModelUpstream for AnthropicUpstream {
                     body_read_error,
                 });
             }
-            let anthropic_response: serde_json::Value = serde_json::from_slice(&raw)
-                .context("translate anthropic response to openai")?;
+            let anthropic_response: serde_json::Value =
+                serde_json::from_slice(&raw).context("translate anthropic response to openai")?;
             let mut openai = translate::anthropic_to_openai_completion_from_value(
                 &anthropic_response,
                 &backend.model,
@@ -569,7 +563,9 @@ impl ModelUpstream for AnthropicUpstream {
 /// `cache_creation_input_tokens` into the translated OpenAI `usage` object under
 /// the keys the router's usage parser reads.
 fn merge_anthropic_cache_tokens(anthropic: &serde_json::Value, openai: &mut serde_json::Value) {
-    let Some(usage) = anthropic.get("usage") else { return };
+    let Some(usage) = anthropic.get("usage") else {
+        return;
+    };
     let read = usage
         .get("cache_read_input_tokens")
         .and_then(|v| v.as_u64())
@@ -769,9 +765,7 @@ mod tests {
                     break;
                 }
                 request.extend_from_slice(&chunk[..n]);
-                if let Some(header_end) =
-                    request.windows(4).position(|w| w == b"\r\n\r\n")
-                {
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                     let headers = String::from_utf8_lossy(&request[..header_end]);
                     let content_length = headers
                         .lines()
@@ -1145,7 +1139,7 @@ mod tests {
                 upstreams.for_backend(&backend).dispatch(
                     &thegn_svc::reqwest_client(),
                     &backend,
-                    Bytes::from_static(br#"{\"model\":\"m\",\"messages\":[]}"#),
+                    Bytes::from_static(br#"{"model":"m","messages":[]}"#),
                     DispatchDeadlines {
                         idle: std::time::Duration::from_millis(50),
                     },
@@ -1176,7 +1170,7 @@ mod tests {
                 .dispatch(
                     &thegn_svc::reqwest_client(),
                     &backend,
-                    Bytes::from_static(br#"{\"model\":\"m\",\"messages\":[]}"#),
+                    Bytes::from_static(br#"{"model":"m","messages":[]}"#),
                     quick_deadlines(),
                 )
                 .await
@@ -1336,7 +1330,12 @@ mod tests {
                 let upstreams = Upstreams::new();
                 let error = upstreams
                     .for_backend(&backend)
-                    .dispatch(&client, &backend, Bytes::from_static(body), quick_deadlines())
+                    .dispatch(
+                        &client,
+                        &backend,
+                        Bytes::from_static(body),
+                        quick_deadlines(),
+                    )
                     .await
                     .err()
                     .expect("malformed base_url must be refused");
@@ -1529,11 +1528,8 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let mut openai = translate::anthropic_to_openai_completion_from_value(
-            &anthropic,
-            "claude-x",
-            1234,
-        );
+        let mut openai =
+            translate::anthropic_to_openai_completion_from_value(&anthropic, "claude-x", 1234);
         merge_anthropic_cache_tokens(&anthropic, &mut openai);
         assert_eq!(openai["choices"][0]["message"]["content"], json!("hello"));
         // prompt = input 10 + aggregate creation 7 + cache read 40.

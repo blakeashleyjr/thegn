@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use thegn_proto::control_dto::{CiRunsReply, GitStatusReply, PrStatusReply};
 use thegn_proto::control_dto::OpenSpec;
+use thegn_proto::control_dto::{CiRunsReply, GitStatusReply, PrStatusReply};
 use thegn_proto::control_wire::FeedFilter;
 use thegn_proto::open_fields::{OpenField, OpenSpecSecurity, check_honoured};
 use thegn_proto::view::{TopicId, ViewReply};
@@ -504,11 +504,7 @@ impl Client {
     }
 
     /// `GET /v1/ci/runs?worktree=…&limit=…` — the cached CI run history.
-    pub async fn ci_runs(
-        &self,
-        worktree: &str,
-        limit: usize,
-    ) -> Result<CiRunsReply, ClientError> {
+    pub async fn ci_runs(&self, worktree: &str, limit: usize) -> Result<CiRunsReply, ClientError> {
         self.call_typed::<CiRunsReply>(
             "GET",
             format!("/v1/ci/runs?worktree={}&limit={limit}", escape(worktree)),

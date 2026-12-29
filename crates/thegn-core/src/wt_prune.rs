@@ -426,9 +426,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
 
-        assert!(help.contains(
-            "--contained` also accepts branches whose changes are already present"
-        ));
+        assert!(
+            help.contains("--contained` also accepts branches whose changes are already present")
+        );
         assert!(help.contains("unless it is merged into a selected `--merged-into` base"));
         assert!(help.contains("--cherry` is enabled and classifies it as `empty`"));
         assert!(module_docs.contains("including a `--contained` branch"));
@@ -623,10 +623,7 @@ mod tests {
                 Box::new(|f| f.live_cwd_pids = vec![7]),
                 KeepReason::LiveProcess,
             ),
-            (
-                Box::new(|f| f.held_by_session = true),
-                KeepReason::InFlight,
-            ),
+            (Box::new(|f| f.held_by_session = true), KeepReason::InFlight),
             (
                 Box::new(|f| f.provider_sandbox = true),
                 KeepReason::ProviderSandbox,

@@ -172,9 +172,8 @@ mod tests {
                 [failure, ProbeOutcome::Denied],
             ] {
                 let mut observations = all_pass();
-                observations.extend(
-                    duplicates.map(|outcome| (ProbeCase::ReadOutsideGrant, outcome)),
-                );
+                observations
+                    .extend(duplicates.map(|outcome| (ProbeCase::ReadOutsideGrant, outcome)));
                 assert_eq!(
                     verdict(&observations, 456),
                     ProbeVerdict::Absent {

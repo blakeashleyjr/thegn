@@ -1125,9 +1125,7 @@ fn status_and_diagnostics_neutralize_bidi_and_invisible_format_controls() {
     assert!(!status.chars().any(thegn_core::terminal_text::is_format));
     let result = AppEventResult {
         message: "done\u{202e}".into(),
-        field_errors: std::collections::BTreeMap::from([
-            ("title".into(), "err\u{2066}".into()),
-        ]),
+        field_errors: std::collections::BTreeMap::from([("title".into(), "err\u{2066}".into())]),
     };
     ui.acknowledge("a", "edit", "1", 0, &Default::default(), &result, false);
     assert!(

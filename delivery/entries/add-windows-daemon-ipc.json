@@ -1,0 +1,12 @@
+{
+  "change": "add-windows-daemon-ipc",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-145",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Windows daemon IPC uses an owner-and-SYSTEM protected pipe DACL and per-connection SID policy. Live DACL denial, remote-client positive-control, token-boundary, successor-failure, and native Windows cross-check evidence remain verification-gated under THE-145."
+}

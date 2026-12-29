@@ -1,0 +1,12 @@
+{
+  "change": "remote-daily-loop",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2234",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Sprites adopt, opt-in lifetime reaper, land-local-then-release, pull single-flight, credential custody and conformance slice 2; live verification open."
+}

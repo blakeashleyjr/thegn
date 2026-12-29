@@ -1,0 +1,12 @@
+{
+  "change": "bind-identity-commit-signing",
+  "lifecycle": "active",
+  "disposition": "residual-split",
+  "owners": [
+    {
+      "issue": "THE-149",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Identity signing schema exists, but pane injection, enable semantics, precedence evidence, and dedicated help remain."
+}

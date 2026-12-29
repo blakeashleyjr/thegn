@@ -172,15 +172,16 @@ mod tests {
         };
         let state = AppState::new(config, Arc::new(Mutex::new(Db::open_memory().unwrap())), 0);
 
-        let response = state
+        // Refused as an error, so a redirect never counts as an answer.
+        let error = state
             .client
             .get(format!("http://{redirect_addr}/"))
             .header("x-api-key", "fixture-secret")
             .send()
             .await
-            .unwrap();
+            .expect_err("a redirect must not be returned as a response");
 
-        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert!(error.is_redirect(), "{error}");
         assert_eq!(target_hits.load(Ordering::SeqCst), 0);
         redirect_task.abort();
         target_task.abort();
