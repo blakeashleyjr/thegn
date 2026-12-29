@@ -5,6 +5,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="$(cd "$root" && python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
 image="thegn-server:$version"
 container="thegn-server-smoke-$$"
+seal_sentinel="smoke-seal-sentinel-$$"
+token_sentinel="smoke-token-sentinel-$$"
 failure_container="thegn-server-failure-$$"
 second_container="thegn-server-second-$$"
 fresh_container="thegn-server-fresh-volume-$$"
@@ -56,6 +58,7 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
 
 podman run --detach --name "$container" \
   --userns=keep-id:uid=1000,gid=1000 \
+  --env "THEGN_SEAL_KEY=$seal_sentinel" --env "SPRITES_TOKEN=$token_sentinel" \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 
 wait_ready() {
@@ -140,6 +143,34 @@ ENVIRONMENT
   [ "$(stat -c %u "$1")" = 1000 ]
   /bin/thegn-musl --version >/dev/null
 '
+
+# Panes share the server's uid, so nothing that uid can read may show the
+# container's secrets. podman gives an exec session the container's own
+# environment, which a pane never gets, so the probe overrides those variables.
+# It gets the sentinels on stdin to keep them out of its argv and environment.
+printf '%s\n' "$seal_sentinel" "$token_sentinel" |
+  podman exec --interactive --user 1000:1000 \
+    --env THEGN_SEAL_KEY= --env SPRITES_TOKEN= "$container" /bin/sh -c '
+  set -eu
+  read -r seal
+  read -r token
+  server=false
+  for environ in /proc/[0-9]*/environ; do
+    environment="$(tr "\\000" "\\n" <"$environ" 2>/dev/null || true)"
+    case "$environment" in
+      *"$seal"* | *"$token"*)
+        echo "secret visible in $environ" >&2
+        exit 1
+        ;;
+      *THEGN_ENV_HANDOFF_FD=*) server=true ;;
+    esac
+  done
+  # Prove the scan read the server and did not pass on unreadable files.
+  [ "$server" = true ]
+' || {
+    echo "a uid-1000 process can read the server secrets from /proc" >&2
+    exit 1
+  }
 
 podman exec "$container" thegn-admin session list --json >/dev/null || {
   echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1; }

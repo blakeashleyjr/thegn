@@ -6,6 +6,7 @@
 - [x] Document the server image package and artifact publication workflow.
 - [x] Build and retain an image artifact from the admitted release commit.
 - [x] Add artifact-verified, host-parameterized publication with a tagged dry run.
+- [x] Pass secrets to the server through an inherited pipe, not its environment.
 
 ## Verification
 

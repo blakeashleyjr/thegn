@@ -97,6 +97,29 @@ non-zero with a diagnostic when it cannot.
 - **AND** the image smoke confirms this by checking that the command succeeds
   and only one `thegn` serve or daemon process is running
 
+### Requirement: Secrets stay out of process environments
+
+The entrypoint and `/bin/thegn-admin` SHALL remove credential-shaped variables
+from the environment before they start `thegn` and SHALL pass them through an
+inherited pipe instead. `thegn` SHALL read that pipe once, before it starts any
+thread, close it, and resolve `env:NAME` references to the passed values as if
+they had been in its environment. `thegn` SHALL refuse to start when the pipe is
+named but unusable, without printing any value.
+
+#### Scenario: Same-uid process scans the process table
+
+- **WHEN** the container runs with a seal key and a provider token set as
+  environment variables
+- **AND** a uid-1000 process that was not itself given them reads every
+  `/proc/<pid>/environ`
+- **THEN** neither value appears in any of them
+
+#### Scenario: Handed-off seal key
+
+- **WHEN** `[secrets].key_source` is `env:THEGN_SEAL_KEY` and the key arrives
+  through the pipe
+- **THEN** managed secrets are sealed and unsealed with it
+
 ### Requirement: Host-selected publication target
 
 The image publication recipe SHALL accept a complete registry image reference

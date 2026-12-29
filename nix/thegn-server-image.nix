@@ -27,7 +27,13 @@
     ln -s ${thegnMusl}/bin/thegn $out/bin/thegn-musl
   '';
 
+  # Defines thegn_secret_handoff: secrets travel to thegn in an inherited pipe,
+  # never in the environment that /proc/<pid>/environ shows to uid ${uid}.
+  secretHandoff = builtins.readFile ./server-secret-handoff.sh;
+
   adminWrapper = pkgs.writeShellScriptBin "thegn-admin" ''
+    ${secretHandoff}
+    PATH="${pkgs.coreutils}/bin:$PATH" thegn_secret_handoff || exit 1
     # Run admin verbs as the server user against the serve daemon's state and socket.
     if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
       exec ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
@@ -75,6 +81,7 @@
 
   entrypoint = pkgs.writeShellScript "thegn-server-entrypoint" ''
     set -eu
+    ${secretHandoff}
     mkdir -p /data
     # A volume mounted over /data hides the image layer's chown. Hand the top
     # directory to the service user only when its uid differs. Never recurse:
@@ -102,6 +109,8 @@
     # `serve.browser_bundle_dir` (config or THEGN_SERVE_BROWSER_BUNDLE_DIR) is
     # empty, so an operator's own bundle or `browser_bundle_dir = "off"` wins.
     export THEGN_SERVE_PACKAGED_BROWSER_BUNDLE_DIR="${thegnWeb}"
+    # Last, so that no process running as uid ${uid} is exec'd with a secret.
+    thegn_secret_handoff
     exec ${pkgs.tini}/bin/tini -- ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} \
       ${thegn}/bin/thegn serve --no-pair-url "$@"
   '';

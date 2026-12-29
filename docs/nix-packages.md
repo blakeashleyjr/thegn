@@ -51,13 +51,26 @@ The server image and its per-host recipes share one contract:
   from that directory. The server runs as uid 1000, and the entrypoint init
   (`tini`) forwards SIGTERM/SIGINT to `thegn serve` and preserves its exit
   status, so a failed server exits non-zero.
+- Secrets never stay in an environment that uid 1000 can read. Linux keeps the
+  environment a process started with visible in `/proc/<pid>/environ` to every
+  process of the same uid, and panes share the server's uid. While still root,
+  the entrypoint therefore moves every credential-shaped variable into an
+  inherited pipe, which `thegn` reads once at startup and closes. A name counts
+  when it contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`,
+  `PRIVATE_KEY` or `ACCESS_KEY`, or ends in `_KEY`, `_APIKEY`, `_AUTH`,
+  `AUTHKEY`, `_PASS` or `_PASSPHRASE`. Give any other secret variable, such as a
+  custom `key_source = "env:NAME"`, a name of that shape. `env:NAME` references
+  keep working unchanged. This covers environments only: a same-uid process that
+  may trace the server can still read its memory, so run untrusted agents in a
+  sandbox.
 - Run admin verbs from `fly ssh console`, `podman exec` or a mosh shell through
   `thegn-admin` (also in `$THEGN_ADMIN_WRAPPER`), for example
   `thegn-admin session list` or `thegn-admin doctor`. It runs `thegn` as uid
   1000 with the server's `HOME`, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR`, so it
   reaches the serve daemon rather than starting a second one as root. A root
   shell can use the wrapper through `su-exec`; when already running as uid
-  1000, the wrapper runs `thegn` directly.
+  1000, the wrapper runs `thegn` directly. The wrapper hands secrets over the
+  same way as the entrypoint. Running `thegn` itself from such a shell does not.
 - Server configuration sets `[daemon] idle_exit_secs = 0`. `thegn serve` never
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.
