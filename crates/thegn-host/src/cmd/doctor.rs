@@ -4078,13 +4078,19 @@ pub(super) fn doctor_db() -> DoctorDb {
     match Db::open_read_only_current() {
         Ok(None) => DoctorDb::Absent,
         Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
-        Ok(Some(db)) => match thegn_core::db::on_disk_schema_version() {
-            Some(on_disk) if on_disk == thegn_core::db::SCHEMA_VERSION => DoctorDb::Ready(db),
-            Some(on_disk) => DoctorDb::OtherSchema {
+        // Diagnostics never rely on the per-process integrity memo: this
+        // read-only open does a full page scan so corruption is reported here.
+        Ok(Some(db)) => match db
+            .verify_integrity(&thegn_core::db::state_db_path())
+            .map(|()| thegn_core::db::on_disk_schema_version())
+        {
+            Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
+            Ok(Some(on_disk)) if on_disk == thegn_core::db::SCHEMA_VERSION => DoctorDb::Ready(db),
+            Ok(Some(on_disk)) => DoctorDb::OtherSchema {
                 on_disk,
                 build: thegn_core::db::SCHEMA_VERSION,
             },
-            None => DoctorDb::Unavailable("schema version unreadable".into()),
+            Ok(None) => DoctorDb::Unavailable("schema version unreadable".into()),
         },
     }
 }
@@ -10758,6 +10764,48 @@ mod tests {
         assert_eq!(rows[0]["reachable"], true);
         assert!(rows[0]["heartbeat"].is_null());
         assert_eq!(rows[0]["saved_checkpoint"], serde_json::Value::Null);
+    }
+
+    /// `doctor` bypasses the per-process integrity memo and reports in-place
+    /// page corruption instead of reading a damaged database (THE-4144).
+    #[test]
+    fn doctor_db_reports_in_place_corruption() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let path = thegn_core::db::state_db_path();
+        drop(Db::open_at(&path).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE corruption_probe (payload BLOB); \
+             INSERT INTO corruption_probe VALUES (zeroblob(20000)); \
+             PRAGMA wal_checkpoint(TRUNCATE); \
+             PRAGMA journal_mode=DELETE;",
+        )
+        .unwrap();
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let root_page: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'corruption_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((page_size * (root_page - 1)) as u64))
+            .unwrap();
+        file.write_all(&[0; 100]).unwrap();
+        drop(file);
+
+        match doctor_db() {
+            DoctorDb::Unavailable(reason) => {
+                assert!(reason.contains("corrupt"), "unexpected reason: {reason}");
+            }
+            other => panic!("corrupt database was accepted: {}", other.describe()),
+        }
     }
 
     #[test]

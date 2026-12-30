@@ -13,6 +13,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Changed
 
+- Opening the state database no longer re-reads every page on each open. The integrity check runs once per process for each database file, and again after a schema change or file replacement.
 - Release builds now fail when THIRD_PARTY_NOTICES.md is out of date with Cargo.lock.
 - GUI: control requests are built from typed `thegn-client` routes.
 
