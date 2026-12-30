@@ -231,6 +231,28 @@ fn reap_pass_with_stale_ms(
     );
 }
 
+/// The note for a row this daemon parks because of `why`. It becomes the row's
+/// newest dispatch note, ahead of any restart note in the `note` column, so it
+/// carries the run's resume command too (THE-4640). Other code matches on the
+/// `reaped (daemon): ` prefix.
+fn park_note(
+    db: &thegn_core::db::Db,
+    run: &thegn_core::issue::DispatchRunRef,
+    why: &str,
+) -> String {
+    let resume = db.dispatch_resume_command(run).unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "thegn::pipeline", row = run.id, %error,
+            "resume command unavailable for the park note"
+        );
+        None
+    });
+    thegn_core::db_dispatch_epoch::note_with_resume(
+        &format!("reaped (daemon): {why}"),
+        resume.as_deref(),
+    )
+}
+
 /// THE-739: surface a `spawning` row abandoned by a daemon crash to a
 /// supervisor. `waiting_human` does not release its capacity slot. An
 /// in-process guard protects a slow relaunch in this daemon; after a crash the
@@ -273,12 +295,17 @@ fn reap_stale_spawning(
             Ok(db) => db,
             Err(_) => return,
         };
+        let note = park_note(
+            &db,
+            run,
+            "relaunch abandoned in spawning (no live session); parked for a supervisor",
+        );
         if matches!(
             db.compare_and_set_dispatch_status_run(
                 run,
                 AgentDispatchStatus::Spawning,
                 AgentDispatchStatus::WaitingHuman,
-                Some("reaped (daemon): relaunch abandoned in spawning (no live session); parked for a supervisor"),
+                Some(&note),
             ),
             Ok(true)
         ) {
@@ -407,12 +434,13 @@ fn reap_running_observed(
             ReapVerdict::MarkFailed { why } | ReapVerdict::Park { why } => {
                 // Park, do not fail. Status and reason are one atomic,
                 // compare-and-set transition: a concurrent human decision wins.
+                let note = park_note(&db, run, why);
                 if matches!(
                     db.compare_and_set_dispatch_status_run(
                         run,
                         r.observed_status,
                         AgentDispatchStatus::WaitingHuman,
-                        Some(&format!("reaped (daemon): {why}")),
+                        Some(&note),
                     ),
                     Ok(true)
                 ) {
@@ -697,6 +725,10 @@ mod tests {
         };
         assert_eq!(unknown(&db), 2);
 
+        // What the dead daemon recorded when it launched the lost worker.
+        let run = db.dispatch_run_ref(lost).unwrap().unwrap();
+        assert!(db.set_dispatch_native_session(&run, "native-1").unwrap());
+
         // One pass alone is enough: the boot step may have failed.
         let shared = Arc::new(Mutex::new(db));
         reap_pass(
@@ -708,6 +740,14 @@ mod tests {
         );
         assert_eq!(status_of(&shared, done), AgentDispatchStatus::Done);
         assert_eq!(status_of(&shared, lost), AgentDispatchStatus::WaitingHuman);
+        let notes = shared.lock().unwrap().dispatch_notes(lost, None, 0);
+        let note = notes.unwrap().pop().expect("a park note").text;
+        assert!(note.starts_with("reaped (daemon): "), "{note}");
+        assert!(
+            note.contains("thegn session open --agent worker --stage code --worktree "),
+            "{note}"
+        );
+        assert!(note.contains(" --resume native-1 "), "{note}");
     }
 
     #[test]
@@ -1141,6 +1181,9 @@ mod tests {
         let id = row(&db, &wt, "a.md");
         db.update_dispatch_status(id, AgentDispatchStatus::Spawning)
             .unwrap();
+        // The dead daemon bound the session, but the CLI never published it.
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert!(db.set_dispatch_native_session(&run, "native-1").unwrap());
         let shared = Arc::new(Mutex::new(db));
         // "Now" is past the stale window of the row's status stamp.
         let later = thegn_core::util::now_ms() + 700_000;
@@ -1168,6 +1211,17 @@ mod tests {
             &|| Some(Vec::new()),
         );
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::WaitingHuman);
+        let notes = shared.lock().unwrap().dispatch_notes(id, None, 0);
+        let note = notes.unwrap().pop().expect("a park note").text;
+        assert!(
+            note.starts_with("reaped (daemon): relaunch abandoned in spawning "),
+            "{note}"
+        );
+        assert!(
+            note.contains("thegn session open --agent worker --stage code --worktree "),
+            "{note}"
+        );
+        assert!(note.contains(" --resume native-1 "), "{note}");
     }
 
     #[test]

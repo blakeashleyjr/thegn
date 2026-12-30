@@ -78,7 +78,7 @@ below do not cover in detail:
 | `kaneo login` · `logout` · `status`                                                                                                                                                                                                                                                        | Sign in to a Kaneo instance, forget the token, show what is resolved                                                              |
 | `kaneo projects` · `board` · `create` · `comment` · `label` · `move`                                                                                                                                                                                                                       | Work with Kaneo projects and tasks                                                                                                |
 | `env test <name>` · `env snapshots`                                                                                                                                                                                                                                                        | Check a provider env's token; list its checkpoints                                                                                |
-| `env status [--watch [--interval SECS]] [--json]`                                                                                                                                                                                                                                          | Report live sandbox health; optionally refresh and print restart/OOM events                                                       |
+| `env status [--watch [--interval SECS]] [--json]`                                                                                                                                                                                                                                          | Report live sandbox health; optionally refresh and print restart/OOM/disk events                                                  |
 | `env forward <local:remote>` · `env image-bake`                                                                                                                                                                                                                                            | Forward a port from a k8s env; bake a reusable VPS base image                                                                     |
 | `env list` · `show` · `set` · `clear` · `up` · `down`                                                                                                                                                                                                                                      | List and resolve environments; inspect health; select or clear an env; bring it up or down                                        |
 | `env provision` · `deprovision <id> [--env NAME]` · `deprovision --all [--env NAME] [--yes]` · `snapshot` · `restore`                                                                                                                                                                      | Create or destroy managed sandboxes; create and restore checkpoints                                                               |
@@ -119,8 +119,8 @@ resource-floor violation, `queue` when a job is already running or queued, and
 `admit` when the builder is idle and meets its configured floors. Failed probes
 and policy refusals are returned as decisions so an agent can act on the reason.
 `headroom` is either null or contains `cpus`, `mem_total_kb`,
-`mem_available_kb`, `load1_milli`, `load1_available`, `disk_free_bytes`, and
-`containers_running`. `jobs` is either null or contains `running` and `queued`.
+`mem_available_kb`, `load1_milli`, `load1_available`, `disk_free_bytes`,
+`disk_free_available`, and `containers_running`. `jobs` is either null or contains `running` and `queued`.
 In a sandbox that hides private-key files, pass through an authorized
 `SSH_AUTH_SOCK` socket with the configured builder identity loaded in the agent.
 The socket must be reachable by the CLI process; without an authorized agent or
@@ -148,7 +148,9 @@ rewrite.
 the selected env. `--all` requires confirmation, and noninteractive use must
 pass `--yes`. `env down --stop` parks supported machines so a later `env up`
 resumes them. `env down --force` permits destruction after a failed pull-back
-and can lose commits that were not pulled back. `env up --shell-ready` and
+and can lose commits that were not pulled back. It also deletes a sprite whose
+creation marker cannot be read, but never one another thegn instance has taken
+over. `env up --shell-ready` and
 `env up --wait` are mutually exclusive ways to choose when the command returns.
 
 Before reclaiming pages, `thegn db vacuum` removes semantic-index rows for
@@ -523,7 +525,10 @@ control listener with the `[serve.iroh]` relay policy: `custom` uses
 `relay_urls`, `n0` uses n0's public relays (startup warns that they see
 connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
-relay URL. This mode cannot be combined with `--iroh-direct` and is available
+relay URL. If no relay answers within 5 seconds, `serve` warns and keeps
+running: local admin, TCP and direct peers still work, `/ready` returns 503
+naming the host and port of each custom relay, and the relay details are printed once it connects. An invalid relay URL still
+fails startup. This mode cannot be combined with `--iroh-direct` and is available
 on the dev channel only. Supply at least one `--address` or `--relay-url`.
 Set `[serve.iroh] listen = "relay"` to select the same mode without the flag.
 The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
@@ -686,6 +691,10 @@ over the agent — see [[configuration]]. The daemon composes the same
 sandbox, credentials, model flag and env overlay an interactive pane gets.
 `--permissions Read,Bash` narrows the configured grants for this launch;
 `--widen-permissions` permits a wider set and is only valid on plain opens.
+`--resume <id>` continues exactly that harness-native conversation (a park note
+names one after a daemon restart), and `--backend <name>` pins one of the
+agent's configured backends; neither combines with a stage dispatch, and
+`--backend` is refused with `--stage`.
 `--parent`, `--parent-artifact` and `--chunk` belong to a stage dispatch
 (`--stage --issue`); without `--issue` they are refused rather than ignored.
 `session search --scope worktree` searches the worktree you are in, even from
@@ -1030,8 +1039,17 @@ with a scrubbed environment and private home. SSH runs under the builder's SSH
 login environment and home, with `THEGN_SELECTED_JOB=1`; the SSH host's login
 configuration and files are inside this trust boundary. `thegn job run` refuses
 to start inside such a job. SSH receipts for dispatched attempts include a
-persisted attempt ID; when an outcome is unproven, keep that ID and do not
-resubmit while the builder's status files remain available for recovery.
+persisted attempt ID; when an outcome is unproven, do not resubmit: run
+`thegn job attach <attempt-id>` first.
+
+`thegn job attach <attempt-id>` resumes an SSH attempt from the run files on the
+builder, prints the receipt and exits with the job's exit code. It works from
+any directory on the machine that submitted the job. An outcome already recorded
+there is returned again, without the log if the builder no longer has it. A job
+still running is followed until it ends; Ctrl-C cancels it, and it is stopped if
+its original `--deadline` has run out. Attempt files are pruned when a later job
+of the same project starts: after 7 days with a recorded outcome, else after 30.
+
 `thegn job route [--json]` prints where this project's recipes run and why
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
@@ -1045,8 +1063,11 @@ Provider tokens stay on this machine and never reach the recipe. `--deadline`
 Ctrl-C cancels the job: Sprites stops the recipe's process tree, while SSH
 confirms the builder stopped its remote process group before reporting
 cancellation and keeps the builder queue slot when it cannot confirm
-termination. SSH jobs do not reattach after thegn restarts; an interrupted or
-unreachable job is reported as indeterminate. Vercel
+termination. When contact with an SSH builder is lost, the job is left running
+and reported as indeterminate, with the `thegn job attach` command that resumes
+it. Its `--deadline` is enforced only while `job run` or `job attach` is
+watching, and it holds its builder queue slot until it ends. Nothing reattaches
+on its own after thegn restarts. Vercel
 honours a cancel only before dispatch, so an interrupted Vercel run waits for
 the recipe to end or reach its deadline. The receipt shows the completion, the
 source digest, the duration and an estimated cost from the runner's ledger, and
@@ -1235,8 +1256,13 @@ host without that executable produces a sanitized diagnostic and a nonzero
 status; `--json` returns one `agent_executable_missing` error object. When
 `data = "sshfs"` or `"sync"` projects the worktree to a local mountpoint, the
 agent executes locally and the storage host is not checked for the executable.
-An unreachable SSH host is not reported as a missing executable. A waited JSON
-run also emits one `agent_run_failed` object if session observation fails.
+An unreachable SSH host is not reported as a missing executable.
+
+A waited run reattaches after a lost stream until its timeout. If the local pane
+daemon's process ended, it exits 2 with `error: "daemon_lost"` (the agent did
+not finish); if the daemon stayed unreachable or no longer lists the session, it
+exits 2 with `error: "daemon_unreachable"` and the session may still be running. Both JSON objects carry `session` and
+`row`. See [[daemon-and-sessions]].
 
 For a run started without `--wait`, inspect it later with exactly one target:
 

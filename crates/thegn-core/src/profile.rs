@@ -838,12 +838,20 @@ fn apply_credential_env(root: &std::path::Path, ssh_key: Option<&std::path::Path
         unsafe {
             match val {
                 Some(v) => std::env::set_var(var, v),
-                None => std::env::remove_var(var),
+                None => {
+                    std::env::remove_var(var);
+                    crate::secret_env::forget(var);
+                }
             }
         }
     }
-    let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    // Handed-over credentials cross the profile boundary no more than ambient
+    // ones do.
+    let names = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .chain(crate::secret_env::vars().into_iter().map(|(name, _)| name));
     for name in scrubbed_credential_vars(names, ssh_key.is_some()) {
+        crate::secret_env::forget(&name);
         unsafe {
             std::env::remove_var(name);
         }

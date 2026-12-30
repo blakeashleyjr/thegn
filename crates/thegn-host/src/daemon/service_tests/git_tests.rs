@@ -24,7 +24,7 @@ fn registered_merge_root_matching_rules() {
 /// reads as an empty queue, while the same repo once registered lists them.
 #[tokio::test]
 async fn merge_list_reads_only_registered_repos() {
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (_dir, root) = claimed_queue_repo(false);
     let root_s = root.to_string_lossy().to_string();
     let nested = root.join("unregistered-queue-row");
@@ -158,7 +158,7 @@ async fn merge_control_door_clear_answers_conflict_for_a_live_claim() {
     use thegn_core::store::WorktreeAuxStore;
     use thegn_svc::control::ControlErrorCode;
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (_dir, root) = claimed_queue_repo(true);
     let svc = service_with_registered(&root, &root).await;
     let root_s = root.to_string_lossy().to_string();
@@ -184,7 +184,7 @@ async fn merge_control_door_add_answers_conflict_for_a_live_claim() {
     use thegn_core::store::WorktreeAuxStore;
     use thegn_svc::control::ControlErrorCode;
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (_dir, root) = claimed_queue_repo(true);
     let svc = service_with_registered(&root, &root).await;
     let root_s = root.to_string_lossy().to_string();
@@ -208,7 +208,7 @@ async fn merge_control_door_add_answers_conflict_for_a_live_claim() {
 async fn merge_control_door_clear_removes_an_unclaimed_row() {
     use thegn_core::store::WorktreeAuxStore;
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (_dir, root) = claimed_queue_repo(false);
     let svc = service_with_registered(&root, &root).await;
 
@@ -221,7 +221,7 @@ async fn merge_control_door_clear_removes_an_unclaimed_row() {
 async fn merge_clear_refuses_remote_id_that_collides_with_local_checkout() {
     use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (_dir, root) = claimed_queue_repo(false);
     let root_s = root.to_string_lossy().to_string();
     let (svc, _rx) = service(0);
@@ -258,7 +258,7 @@ async fn merge_clear_refuses_remote_id_that_collides_with_local_checkout() {
 async fn merge_control_door_clear_refuses_an_unregistered_worktree() {
     use thegn_core::store::WorktreeAuxStore;
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (_dir, root) = claimed_queue_repo(false);
     // The queue row exists, but this service's registry does not know it.
     let (svc, _rx) = service(0);

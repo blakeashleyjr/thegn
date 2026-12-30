@@ -197,11 +197,14 @@ pub(crate) fn populate_notifications(
                 .filter_map(|n| {
                     let (issue, stage, sha) =
                         thegn_core::approval_request::parse_source_ref(&n.source_ref)?;
-                    let text = crate::daemon::approval_effects::describe(db, &issue, &stage, &sha);
-                    let text = thegn_core::pipeline_report::display_clip(
-                        &thegn_core::pipeline_report::display_cell(&text),
-                        160,
-                    );
+                    // No entry means unverified: the panel refuses to approve it.
+                    let text = crate::daemon::approval_effects::describe_trusted(
+                        db, &issue, &stage, &sha,
+                    )?;
+                    // Kept whole: the detail modal shows all of it, and a rule
+                    // arming names its action and autonomy at the end. List
+                    // rows clip to their own width.
+                    let text = thegn_core::pipeline_report::display_cell(&text);
                     Some((n.source_ref.clone(), text))
                 })
                 .collect();
@@ -382,6 +385,45 @@ mod tests {
         assert_eq!(
             panel.inbox_errors,
             [("work".into(), "authentication failed".into())]
+        );
+    }
+
+    #[test]
+    fn populate_notifications_keeps_the_whole_approval_description() {
+        use thegn_core::automation_autonomy::Autonomy;
+        use thegn_core::store::AutomationRuleStore;
+
+        let db = Db::open_memory().unwrap();
+        let body = serde_json::json!({
+            "name": "lead:start",
+            "when": "issue_matched",
+            "autonomy": "merge",
+            "if": {"label": "l".repeat(64), "project": "p".repeat(64)},
+            "then": {"cap": "pipeline.start", "stage": "code", "agent": "codex"}
+        })
+        .to_string();
+        db.put_lead_rule("lead:start", &body, "lead", 1).unwrap();
+        let (issue, stage, sha) =
+            thegn_core::approval_digest::rule_arm_ids("lead:start", &body, Autonomy::Merge);
+        let source_ref = thegn_core::approval_request::source_ref(&issue, &stage, &sha);
+        db.put_notification("agent_attention", &source_ref, "requested", "")
+            .unwrap();
+
+        let mut panel = crate::panel::PanelData::default();
+        let config = thegn_core::config::Config::default();
+        populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &config,
+            &crate::panel::scope::PanelScope::default(),
+            &mut panel,
+        );
+
+        let text = &panel.approval_descriptions[&source_ref];
+        assert!(text.chars().count() > 160, "{text}");
+        assert!(
+            text.ends_with("then pipeline.start code at merge"),
+            "{text}"
         );
     }
 

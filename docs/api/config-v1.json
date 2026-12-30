@@ -10859,7 +10859,7 @@
         },
         "own_prs_only": {
           "type": "boolean",
-          "description": "Never let the agent write to a pull request you did not author. Watching\nand displaying someone else's PR is still fine.",
+          "description": "Never let the agent write to, merge or arm auto-merge for a pull request\nyou did not author, or delete its branch. Watching it is still fine.",
           "default": true
         },
         "merge_mode": {
@@ -15962,8 +15962,8 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Minimum free disk in MiB required to start a build. 0 disables the gate.",
-          "default": 0
+          "description": "Minimum free disk in MiB required to start a build. Default 10 GiB; 0 disables the gate.",
+          "default": 10240
         },
         "max_load": {
           "type": "number",

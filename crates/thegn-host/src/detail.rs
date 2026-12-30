@@ -2780,11 +2780,13 @@ fn badge_detail(
             // each registered worktree's own target share. Under
             // `worktree_mode = "in_repo"`, the root's worktrees sit at
             // `<root>/.worktrees/<slug>` and otherwise disappear from the
-            // aggregate when their parent row is present.
+            // aggregate when their parent row is present. Rows on another
+            // machine are left out: free/used/total describe this filesystem.
             let owned: Vec<(std::path::PathBuf, u64, u64)> = model
                 .sidebar_status
                 .disk_sizes
                 .iter()
+                .filter(|(p, _)| !model.sidebar_status.disk_remote.contains(*p))
                 .map(|(p, &(total, target))| {
                     (
                         std::path::PathBuf::from(p),

@@ -6,8 +6,9 @@
 Iroh invitation that `thegn pair direct new` uses. It SHALL print the
 invitation as a terminal QR code, or write it to a new owner-only file when
 `--out` is given, and SHALL print both when `--out` and `--qr` are given. It
-SHALL NOT print an HTTP or HTTPS pairing link, or the ordinary-control-token
-warning that `thegn pair direct new --qr` prints.
+SHALL NOT print an HTTP or HTTPS pairing link. It SHALL name the
+`thegn pair approve <id>` step, and SHALL NOT print the ordinary control token
+warning of `thegn pair direct new --qr`.
 
 The peer ID, direct addresses and relay URLs SHALL default to those of the live
 `thegn serve` for the same state directory. Any `--address` or `--relay-url`
@@ -30,6 +31,11 @@ and an expired, revoked or redeemed code SHALL get the generic refusal.
 
 - **WHEN** `thegn pair phone` succeeds
 - **THEN** its output contains no `http://` or `https://` pairing link
+
+#### Scenario: The output describes a restricted phone token
+
+- **WHEN** `thegn pair phone` prints a QR code
+- **THEN** its output names the `thegn pair approve <id>` step and does not call the token an ordinary control token
 
 #### Scenario: No server and no endpoint
 

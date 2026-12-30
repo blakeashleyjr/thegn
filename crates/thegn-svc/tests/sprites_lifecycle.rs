@@ -123,6 +123,8 @@ fn sprites_lifecycle_happy_path() {
             "GET /v1/sprites/tgtest1/exec".to_owned(),
             "GET /v1/sprites/tgtest1/exec/1847".to_owned(),
             "GET /v1/sprites/tgtest1/fs/read".to_owned(),
+            // The creation marker, read before the DELETE.
+            "GET /v1/sprites/tgtest1/fs/read".to_owned(),
             "DELETE /v1/sprites/tgtest1".to_owned(),
             "GET /v1/sprites/tgtest1".to_owned(),
             "GET /v1/sprites".to_owned(),
