@@ -338,6 +338,23 @@ Sprites is paid, thegn is strict about what it creates and deletes.
   instance, or a missing marker (sprites made before this release), still
   refuses with the `env adopt` line. The check reads the sprite and, on
   reattach, writes the marker, which wakes a cold sprite.
+- **Destroy checks the marker too.** The instance that lost a sprite this way
+  still has its old ledger record, so before any delete (`env down`,
+  `wt rm`, `env reap --apply`, the lifetime reaper) thegn reads the marker,
+  which wakes a cold sprite. If another instance has stamped it since this one
+  recorded the sprite, thegn refuses, sends no delete and marks its own record
+  `disowned`, even if that lease has lapsed since. Delete the sprite from the
+  other instance, or take it back with `thegn env up` after that instance's
+  lease lapses. After an explicit `env adopt`, a delete waits for the previous
+  owner's lease to lapse, or for `env up` here. Lease renewal makes the same
+  check and never overwrites another instance's marker. A missing marker does
+  not block a delete.
+- **When the marker cannot be read,** thegn keeps the sprite and its record and
+  tells you. Retry, or use `thegn env down --force` to delete it anyway.
+  `--force` never deletes a sprite whose marker names another instance. A
+  sprite recorded less than 30 minutes ago is deleted without `--force`,
+  because no other instance can have waited out its lease. The lifetime reaper
+  retries such a sprite after 6 hours, so it is not woken on every pass.
 - **Checkpoint and restore need a record too.** `thegn env snapshot` and
   `thegn env restore` run the same ledger proof first. Without a record they
   refuse with the `thegn env adopt` line. A sprite made before the ledger

@@ -5,3 +5,5 @@
 - [x] Adopt a marked sprite on reattach, checkpoint and restore.
 - [x] Tests: lapsed lease adopts; live lease refuses; marker unit tests.
 - [x] Environments help page.
+- [x] Check the marker before a destroy and a lease renewal; disown a taken-over
+  record; `env down --force` covers only an unreadable marker (THE-4663).

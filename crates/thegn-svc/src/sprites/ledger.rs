@@ -20,6 +20,11 @@
 //! proves a sprite": adoption is the only way a sprite not created by this host
 //! becomes provable; it needs an explicit, confirmed user action
 //! (`thegn env adopt`, which asks the user to type the sprite's name).
+//!
+//! A record outlives a takeover: another controller that adopts the sprite
+//! cannot touch this ledger. The provider therefore checks the creation marker
+//! before a destroy or a lease renewal, and [`mark_taken_over_at`] turns the
+//! stale record into a `disowned` one.
 
 use std::path::Path;
 
@@ -331,6 +336,41 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
     }
 }
 
+/// Take back a sprite this controller had `disowned`, after its next owner's
+/// marker lease lapsed: rewrite our own tombstone as a fresh `ready` record,
+/// under the sprites cap. `Ok(false)` = the record is no tombstone of ours.
+pub fn readopt_disowned_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Result<bool> {
+    let tombstone = |record: &VpsRecord| {
+        record.state == "disowned"
+            && in_scope(
+                &VpsRecord {
+                    state: "ready".into(),
+                    ..record.clone()
+                },
+                scope,
+            )
+    };
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if !registry::read_checked_at(dir, name)?.is_some_and(|record| tombstone(&record)) {
+        return Ok(false);
+    }
+    let cap = if cap == 0 { usize::MAX } else { cap };
+    registry::reserve_checked_at(
+        dir,
+        &record(scope, name, "ready", thegn_core::util::now()),
+        cap,
+        ReserveScope::Provider(LEDGER_PROVIDER),
+        |existing| {
+            if !tombstone(existing) {
+                bail!("sprites: the ledger record for {name} changed; left alone");
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| reserve_error(name, error))?;
+    Ok(true)
+}
+
 /// Whether [`adopt`] could adopt `name`, decided before any confirmation:
 /// `Ok(true)` = already recorded under `scope` (adopt is a no-op),
 /// `Ok(false)` = no record (adopt would write one), `Err` = adopt would refuse
@@ -511,6 +551,23 @@ pub fn disown_at(dir: &Path, name: &str, owner: &str) -> Result<()> {
         bail!("sprites: no ledger record for {name}; refusing to disown an unknown sprite");
     }
     Ok(())
+}
+
+/// Turn `expected` into a `disowned` tombstone because the sprite's creation
+/// marker names another controller that took it over. Only that exact record is
+/// rewritten, under the ledger lock: one replaced since it was read (a new
+/// adoption) is left alone.
+pub fn mark_taken_over_at(dir: &Path, scope: &OwnerScope, expected: &VpsRecord) -> Result<()> {
+    registry::update_locked_at(dir, &expected.name, |existing| {
+        Ok(existing
+            .filter(|existing| existing == expected && in_scope(existing, scope))
+            .map(|existing| VpsRecord {
+                state: "disowned".into(),
+                instance_id: String::new(),
+                ..existing
+            }))
+    })
+    .with_context(|| format!("sprites: cannot disown {} in the ledger", expected.name))
 }
 
 /// The reaper's removal: [`forget_at`], additionally refusing unless the
@@ -892,6 +949,37 @@ mod tests {
         );
         let error = disown_at(dir.path(), "sx-unknown", "ctl-a").unwrap_err();
         assert!(format!("{error:#}").contains("unknown sprite"), "{error:#}");
+    }
+
+    #[test]
+    fn taken_over_record_is_disowned_and_can_be_taken_back() {
+        let (_state, dir) = ledger();
+        adopt_at(dir.path(), &scope(), "sx-a", 0).unwrap();
+        let read = || {
+            registry::read_checked_at(dir.path(), "sx-a")
+                .unwrap()
+                .unwrap()
+        };
+        let seen = read();
+
+        // A record that changed since it was read is left alone.
+        let stale = VpsRecord {
+            created_at: seen.created_at - 1,
+            ..seen.clone()
+        };
+        mark_taken_over_at(dir.path(), &scope(), &stale).unwrap();
+        assert_eq!(read(), seen);
+        assert!(!readopt_disowned_at(dir.path(), &scope(), "sx-a", 0).unwrap());
+
+        mark_taken_over_at(dir.path(), &scope(), &seen).unwrap();
+        assert_eq!(read().state, "disowned");
+        prove_owned_at(dir.path(), &scope(), "sx-a", &[]).unwrap_err();
+
+        // Only the controller that holds the tombstone may take it back.
+        assert!(!readopt_disowned_at(dir.path(), &other_owner(), "sx-a", 0).unwrap());
+        assert!(!readopt_disowned_at(dir.path(), &other_account(), "sx-a", 0).unwrap());
+        assert!(readopt_disowned_at(dir.path(), &scope(), "sx-a", 0).unwrap());
+        prove_owned_at(dir.path(), &scope(), "sx-a", &[]).unwrap();
     }
 
     #[test]
