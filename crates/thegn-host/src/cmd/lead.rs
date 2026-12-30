@@ -285,7 +285,8 @@ fn outcome_from_reply(reply: &serde_json::Value, kill_sessions: bool) -> PauseOu
     }
     if unreadable {
         problems.push(
-            "dispatch roster unreadable; other automation sessions may still be running".to_string(),
+            "dispatch roster unreadable; other automation sessions may still be running"
+                .to_string(),
         );
     }
     let failure = if survivors.is_empty() {
@@ -357,10 +358,8 @@ fn finish_pause(
     }
     match pause_exit_code(outcome) {
         super::EXIT_OK => Ok(()),
-        super::EXIT_KILL_SWITCH_INCOMPLETE => {
-            Err(anyhow::Error::new(super::KillSwitchIncomplete)
-                .context(crate::PublicRefusal(INCOMPLETE_MESSAGE.into())))
-        }
+        super::EXIT_KILL_SWITCH_INCOMPLETE => Err(anyhow::Error::new(super::KillSwitchIncomplete)
+            .context(crate::PublicRefusal(INCOMPLETE_MESSAGE.into()))),
         _ => Err(write_error
             .unwrap_or_else(|| anyhow::anyhow!("pause flag not set"))
             .context(crate::PublicRefusal(NOT_SET_MESSAGE.into()))),
@@ -629,7 +628,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
             ));
             if v.server.is_none() {
                 out.push(format!(
-                    "all lanes: {} occupied (every launcher; not budgeted)",
+                    "all lanes: {} occupied (live sessions, every launcher)",
                     u.all_lanes
                 ));
             }
@@ -640,7 +639,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
             ));
         }
         Err(e) => out.push(format!(
-            "budget: unreadable ({}); automation spawns are refused",
+            "budget: unreadable ({}); new lanes are refused",
             single_line_field(e)
         )),
     }

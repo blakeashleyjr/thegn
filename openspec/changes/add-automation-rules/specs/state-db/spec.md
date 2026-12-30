@@ -26,9 +26,10 @@ spawn window.
 Lane occupancy SHALL use one shared rule for dispatch rows: the status holds
 a worker slot (`queued`, `spawning` or `running`) and neither `exit_code` nor
 `exited_at_ms` is recorded. A missing exit stamp means the worker's exit is
-unknown, not positive. Automation admission SHALL retain its distinct-issue
-accounting and include in-flight lane-opening runs and nonterminal autopilot
-runs. The all-launcher live count SHALL count each occupied dispatch row with
+unknown, not positive. Lane admission SHALL count distinct issues across every
+launcher and include in-flight lane-opening runs and nonterminal autopilot
+runs. A manual row still queued without a session SHALL NOT hold a lane, and an
+autopilot worker's row SHALL be counted only through its autopilot run. The all-launcher live count SHALL count each occupied dispatch row with
 a nonempty session ID, including multiple sessions for one issue; rows without
 a session are omitted. In-flight reservations and nonterminal autopilot runs
 may therefore increase the admission meter without increasing the live count.
@@ -86,16 +87,23 @@ dispatch rows.
 #### Scenario: Dispatch occupancy is consistent across surfaces
 
 - **WHEN** a dispatch is queued, spawning or running without either exit stamp
-- **THEN** it is occupied for admission and the live dispatch count; a
-  waiting-human, PR-open or positively exited row is not occupied
+- **THEN** it is occupied, whichever launcher started it; a waiting-human,
+  PR-open or positively exited row is not occupied
+
+#### Scenario: A tracked agent run holds a lane
+
+- **WHEN** `thegn agent run --track` has reserved or started a session for an
+  issue
+- **THEN** that issue counts as one lane for automation, the Lead and further
+  tracked launches
 
 #### Scenario: Live count includes sessions across launchers
 
 - **WHEN** two occupied dispatch rows for one issue have different nonempty
   session IDs, and other rows have NULL or empty session IDs
-- **THEN** the all-launcher count is two, while automation admission still counts the occupied automation issue once
+- **THEN** the all-launcher count is two, while lane admission still counts the occupied issue once
 
 #### Scenario: Reservations do not distort the live count
 
 - **WHEN** a manual occupied session exists alongside an in-flight lane reservation or nonterminal autopilot run
-- **THEN** the footer shows the exact dispatch count independently of the larger automation budget meter
+- **THEN** the footer shows the exact dispatch count independently of the larger lane budget meter

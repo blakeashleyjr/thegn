@@ -2709,28 +2709,51 @@ fn lead_open_postcheck(
     .map_err(|refusal| lead_refusal(caller, &worktree, &refusal))
 }
 
-/// Whether a Lead's manual `sessions.open` fits the automation budgets
-/// (THE-2196): a session draws on the rolling 24 h spawn budget. An
-/// unreadable usage refuses (fail closed). Pure over the usage read.
-fn lead_open_budget(
+/// Admit a Lead's manual `sessions.open` against the shared lane budget
+/// (THE-2196, THE-4063) and start its audit row, returning the row's id. `row`
+/// is the dispatch row the daemon bound to the open. When that lane already
+/// ran a session the open is its next stage and draws no spawn; any other open
+/// is a new lane. An unreadable usage refuses (fail closed). Call it inside one
+/// DB critical section so two opens cannot both take the last slot.
+fn admit_lead_open(
+    db: &Db,
     budgets: &thegn_core::automation_budget::Budgets,
-    usage: anyhow::Result<thegn_core::automation_budget::BudgetUsage>,
-) -> Result<(), thegn_core::automation_budget::BudgetRefusal> {
-    crate::automation_budget::decide(
-        budgets,
-        usage,
-        thegn_core::automation_budget::SpawnKind::Session,
-    )
+    row: Option<i64>,
+    session: &str,
+    now_ms: i64,
+) -> anyhow::Result<Result<i64, thegn_core::automation_budget::BudgetRefusal>> {
+    use thegn_core::automation_budget::SpawnKind;
+    use thegn_core::store::AutomationStore;
+    let next_stage = match row {
+        Some(row) => db.dispatch_continues_lane(row)?,
+        None => false,
+    };
+    let kind = if next_stage {
+        SpawnKind::NextStage
+    } else {
+        SpawnKind::NewLane
+    };
+    if let Err(refusal) = crate::automation_budget::admit_at(db, budgets, now_ms, kind) {
+        return Ok(Err(refusal));
+    }
+    let run = db.start_automation_run(&lead_manual_run(session, now_ms, next_stage))?;
+    Ok(Ok(run))
 }
 
-/// The `automation_runs` row a Lead's manual open is counted by
-/// (`spawns_24h` counts `sessions.open` rows).
-fn lead_manual_run(session: &str, now_ms: i64) -> thegn_core::store::NewAutomationRun {
+/// The `automation_runs` row that audits a Lead's manual open. `spawns_24h`
+/// counts it unless it opened an existing lane's next stage, which the budget
+/// query recognises by its trigger kind.
+fn lead_manual_run(
+    session: &str,
+    now_ms: i64,
+    next_stage: bool,
+) -> thegn_core::store::NewAutomationRun {
+    let trigger_kind = if next_stage { "lead_next_stage" } else { "lead" };
     thegn_core::store::NewAutomationRun {
         rule_id: "lead:manual".into(),
         event_id: format!("session:{session}"),
         event_key: format!("session:{session}"),
-        trigger_kind: "lead".into(),
+        trigger_kind: trigger_kind.into(),
         event_summary: "Lead sessions.open".into(),
         action_cap: "sessions.open".into(),
         action_summary: "Lead manual open".into(),
@@ -3213,29 +3236,30 @@ impl DaemonService {
             }
 
             let id = fresh_id();
-            // THE-2196: a Lead's manual open draws on the automation budgets
-            // (a session) once its confinement passed and before the launch.
+            // THE-2196: a Lead's manual open draws on the shared lane budget
+            // once its confinement passed and before the launch. The dispatch
+            // row is daemon-set here: a Lead request carrying env is refused.
             // Admission and the `started` run row are one DB critical section,
             // so two concurrent Lead opens cannot both take the last slot.
             let lead_run = match (&confine, lead_manual) {
                 (Some(caller), true) => {
                     let cfg = Arc::clone(&self.config);
                     let session = id.clone();
+                    let row = dispatch_row_of(&spec).transpose().map_err(|error| {
+                        ControlError::InvalidArgument(format!("invalid dispatch row: {error}"))
+                    })?;
                     let admitted = self
                         .with_db(move |db| {
-                            use thegn_core::store::AutomationStore;
-                            let now_ms = thegn_core::util::now_ms();
                             let budgets = thegn_core::automation_budget::Budgets::from_config(
                                 &cfg.effective_automations(),
                             );
-                            if let Err(refusal) =
-                                lead_open_budget(&budgets, db.automation_budget_usage(now_ms))
-                            {
-                                return Ok(Err(refusal));
-                            }
-                            Ok(Ok(db.start_automation_run(&lead_manual_run(
-                                &session, now_ms,
-                            ))?))
+                            admit_lead_open(
+                                db,
+                                &budgets,
+                                row,
+                                &session,
+                                thegn_core::util::now_ms(),
+                            )
                         })
                         .await?;
                     match admitted {
@@ -9979,30 +10003,71 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lead_open_budget_refuses_over_budget_and_unreadable_usage() {
-        use thegn_core::automation_budget::{BudgetRefusal, BudgetUsage, Budgets};
+    fn a_leads_review_and_fix_opens_draw_no_daily_spawn() {
+        use thegn_core::automation_budget::{BudgetRefusal, Budgets};
+        use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+        use thegn_core::store::AutomationStore;
+        let db = Db::open_memory().unwrap();
+        let now_ms = thegn_core::util::now_ms();
         let budgets = Budgets {
-            max_concurrent_lanes: 2,
-            max_spawns_per_day: 3,
+            max_concurrent_lanes: 1,
+            max_spawns_per_day: 1,
         };
-        let usage = |active_lanes, spawns_24h| {
-            Ok(BudgetUsage {
-                active_lanes,
-                all_lanes: 0,
-                spawns_24h,
-            })
+        let put = |issue: &str, worktree: &str| {
+            db.put_agent_dispatch(NewDispatch::new(issue, worktree, "coder"))
+                .unwrap()
         };
-        assert_eq!(lead_open_budget(&budgets, usage(0, 2)), Ok(()));
-        // A session needs no lane slot, only a spawn.
-        assert_eq!(lead_open_budget(&budgets, usage(2, 0)), Ok(()));
+        // One Lead open: recorded, admitted, spawned, bound, finished.
+        let run_stage = |session: &str| {
+            let row = put("linear:THE-1", "/wt/1");
+            let run = admit_lead_open(&db, &budgets, Some(row), session, now_ms)
+                .unwrap()
+                .unwrap_or_else(|refusal| panic!("{session}: {refusal}"));
+            db.finish_automation_run(run, "succeeded", None, None, now_ms / 1000)
+                .unwrap();
+            assert!(db.bind_dispatch_session(row, session).unwrap());
+            row
+        };
+        for session in ["coder", "review", "fix"] {
+            let row = run_stage(session);
+            assert_eq!(db.automation_budget_usage(now_ms).unwrap().spawns_24h, 1);
+            db.update_dispatch_status(row, AgentDispatchStatus::Done)
+                .unwrap();
+        }
+        // The lane is finished, so only the daily limit refuses a second one.
+        let other = put("linear:THE-2", "/wt/2");
         assert_eq!(
-            lead_open_budget(&budgets, usage(0, 3)),
-            Err(BudgetRefusal::SpawnsPerDay { limit: 3, used: 3 })
+            admit_lead_open(&db, &budgets, Some(other), "other", now_ms).unwrap(),
+            Err(BudgetRefusal::SpawnsPerDay { limit: 1, used: 1 })
         );
-        assert!(matches!(
-            lead_open_budget(&budgets, Err(anyhow::anyhow!("locked"))),
-            Err(BudgetRefusal::Unreadable { .. })
-        ));
+    }
+
+    #[test]
+    fn a_leads_new_lane_shares_the_cap_with_manual_launches() {
+        use thegn_core::automation_budget::{BudgetRefusal, Budgets};
+        use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+        let db = Db::open_memory().unwrap();
+        let now_ms = thegn_core::util::now_ms();
+        let manual = db
+            .put_agent_dispatch(NewDispatch::new("linear:THE-1", "/wt/1", "coder"))
+            .unwrap();
+        db.update_dispatch_status(manual, AgentDispatchStatus::Running)
+            .unwrap();
+        let budgets = Budgets {
+            max_concurrent_lanes: 1,
+            max_spawns_per_day: 9,
+        };
+        let refusal = admit_lead_open(&db, &budgets, None, "s", now_ms)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            BudgetRefusal::ConcurrentLanes {
+                limit: 1,
+                active: 1
+            }
+        );
+        assert!(refusal.to_string().contains("max_concurrent_lanes"));
     }
 
     #[test]
@@ -10017,10 +10082,9 @@ pub(crate) mod tests {
         let body = &production[start..];
         let body = &body[..body.find("\n    }\n").unwrap()];
         let postcheck = body.find("lead_open_postcheck(&spec").unwrap();
-        let budget = body.find("lead_open_budget(").unwrap();
-        let row = body.find("lead_manual_run(").unwrap();
+        let budget = body.find("admit_lead_open(").unwrap();
         let launch = body.find("spawn_session(").unwrap();
-        assert!(postcheck < budget && budget < row && row < launch);
+        assert!(postcheck < budget && budget < launch);
         // Only a Lead's own transport call is counted here; a Lead rule's
         // open was budgeted by the automation runtime.
         assert!(body.contains("(Some(caller), true) =>"));
@@ -10031,7 +10095,7 @@ pub(crate) mod tests {
         use thegn_core::store::AutomationStore;
         let db = thegn_core::db::Db::open_memory().unwrap();
         let now_ms = thegn_core::util::now_ms();
-        let run = lead_manual_run("s-1", now_ms);
+        let run = lead_manual_run("s-1", now_ms, false);
         assert_eq!(run.rule_id, "lead:manual");
         assert_eq!(run.trigger_kind, "lead");
         assert_eq!(run.action_cap, "sessions.open");

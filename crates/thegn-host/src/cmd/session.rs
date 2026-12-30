@@ -1625,7 +1625,22 @@ pub(crate) async fn open_plain(
             row_id.to_string(),
         ));
     }
-    let info = match client.open(&spec).await {
+    // THE-4063: a tracked launch draws on the same lane budget as automation
+    // and the Lead. A refusal closes the reservation before anything opens.
+    let budget_run = match &tracked {
+        Some((db, row_id)) => crate::cmd::session_track::admit_track(
+            db,
+            thegn_core::automation_budget::Budgets::from_config(&cfg.effective_automations()),
+            *row_id,
+            thegn_core::util::now_ms(),
+        )?,
+        None => None,
+    };
+    let opened = client.open(&spec).await;
+    if let (Some((db, _)), Some(run)) = (&tracked, budget_run) {
+        crate::cmd::session_track::finish_track_run(db, run, opened.as_ref().err());
+    }
+    let info = match opened {
         Ok(info) => info,
         Err(error) => {
             if let Some((db, row_id)) = &tracked {
