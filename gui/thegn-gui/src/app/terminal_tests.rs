@@ -693,6 +693,64 @@ fn two_finger_touch_scroll_hits_the_contact_pane_and_scrolls_both_directions() {
     );
 }
 
+/// Hold a finger at `from` past the long press, slide it to `to` and lift it.
+fn hold_and_drag(a: &mut App, from: (f32, f32), to: (f32, f32)) {
+    use crate::platform_touch::{TouchEvent, TouchRecognizer, gesture_events};
+    let hold = crate::ui::tokens::touch::LONG_PRESS_MS;
+    let mut touch = TouchRecognizer::default();
+    touch.feed(TouchEvent::Start {
+        id: 1,
+        x: from.0,
+        y: from.1,
+        at_ms: 0,
+    });
+    let gestures = [
+        touch.tick(hold),
+        touch.feed(TouchEvent::Move {
+            id: 1,
+            x: to.0,
+            y: to.1,
+            at_ms: hold + 10,
+        }),
+        touch.feed(TouchEvent::End {
+            id: 1,
+            x: to.0,
+            y: to.1,
+            at_ms: hold + 20,
+        }),
+    ];
+    for gesture in gestures {
+        let (events, _) = gesture_events(gesture.expect("every step is a gesture"));
+        for event in events {
+            a.update(event);
+        }
+    }
+}
+
+#[test]
+fn a_long_press_then_drag_selects_text_and_releases_the_button() {
+    let (mut a, id) = shell();
+    out(&mut a, id, b"hello world\r\n");
+    let from = at(&a, id, 0, 0, false);
+    let to = at(&a, id, 4, 0, true);
+    hold_and_drag(&mut a, from, to);
+    assert_eq!(a.selected_text().as_deref(), Some("hello"));
+    assert!(a.drag.is_none(), "the lift released the button");
+}
+
+#[test]
+fn a_long_press_then_drag_never_presses_a_row_or_its_menu() {
+    let (mut a, _) = shell();
+    let sidebar = a.layout().sidebar.expect("sidebar visible");
+    let (rows, _) = crate::layout::sidebar_rows(&a.rows, sidebar, a.scale);
+    let from = (rows[0].x + rows[0].w / 2.0, rows[0].y + rows[0].h / 2.0);
+    let tabs = a.tabs.len();
+    hold_and_drag(&mut a, from, (from.0, from.1 + 60.0));
+    assert!(a.menu.is_some(), "the long press's menu stays open");
+    assert!(a.dialog.is_none() && a.drag.is_none());
+    assert_eq!(a.tabs.len(), tabs, "nothing was activated");
+}
+
 #[test]
 fn a_program_title_wins_over_the_session_label() {
     let (mut a, id) = shell();

@@ -137,6 +137,14 @@ pub enum UiEvent {
         /// Pressed or released.
         pressed: bool,
     },
+    /// A held touch at physical `(x, y)` began to drag. It presses the primary
+    /// button there only over something a drag acts on: a pane or a divider.
+    TouchDragStart {
+        /// X.
+        x: f32,
+        /// Y.
+        y: f32,
+    },
     /// Wheel / touchpad scroll. Positive `dy` scrolls content up (wheel away
     /// from the user). `pixels`: a touchpad pixel delta, else lines.
     Wheel {
@@ -1725,6 +1733,7 @@ impl App {
                 self.set_hover(Hit::None);
             }
             UiEvent::Button { button, pressed } => self.on_button(button, pressed, &mut fx),
+            UiEvent::TouchDragStart { x, y } => self.on_touch_drag_start(x, y, &mut fx),
             UiEvent::Wheel { dx, dy, pixels } => self.on_wheel(dx, dy, pixels, &mut fx),
             UiEvent::WheelAt {
                 x,
@@ -4192,6 +4201,22 @@ impl App {
         if want != self.cursor {
             self.cursor = want;
             fx.push(Effect::Cursor(want));
+        }
+    }
+
+    /// The long press may have opened a menu under the finger, and a button
+    /// must not fire because a hold slid off it: only drag targets are pressed.
+    fn on_touch_drag_start(&mut self, x: f32, y: f32, fx: &mut Vec<Effect>) {
+        self.on_move(x, y, fx);
+        if self.pair.is_some() || self.overlay_open() {
+            return;
+        }
+        let (h, _) = self.hit(x, y);
+        if matches!(
+            h,
+            Hit::Pane(_) | Hit::Splitter(_) | Hit::SidebarEdge | Hit::PanelEdge
+        ) {
+            self.on_button(PointerButton::Left, true, fx);
         }
     }
 
