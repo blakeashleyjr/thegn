@@ -39,15 +39,23 @@ host = "mac-builder"
 
 [env.mac-builder.builder]
 min_free_ram_mib = 4096
+min_free_disk_mib = 10240
 max_load = 8.0
 ```
 
 `install_runtime = "never"` leaves runtime installation to you. Set it to
 `"auto"` to let thegn install a runtime when none is found. Builder limits are
-optional admission floors for SSH jobs. The runner checks enabled RAM, disk
+admission floors for SSH jobs. The disk floor is on by default at 10 GiB, even
+without a `builder` table; `min_free_disk_mib = 0` disables it. The RAM and
+load limits are off until you set them. The runner checks enabled RAM, disk
 and load limits after queue admission and refuses to start when a measurement
 is unavailable, free RAM or disk is below its floor, or load reaches its
 ceiling.
+
+When a job is refused for low disk, free space on the builder or lower the
+floor. Thegn keeps build output in `~/.thegn/jobs/target` on the builder. You
+can delete a directory there while no job is running; the next build then
+starts cold.
 
 ## Linux box
 
@@ -68,6 +76,7 @@ host = "linux-builder"
 
 [env.linux-builder.builder]
 min_free_ram_mib = 8192
+min_free_disk_mib = 10240
 max_load = 16.0
 ```
 

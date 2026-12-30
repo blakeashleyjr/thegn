@@ -1037,6 +1037,9 @@ stage and verify the pinned source commit on the configured builder. After the
 job is admitted to the builder queue and before launching its recipe, thegn
 SHALL check each enabled `[env.<name>.builder]` resource floor. A floor that is
 below its minimum, or whose measurement cannot be read, MUST refuse the recipe.
+The free-disk floor SHALL default to 10 GiB, including when the environment has
+no `builder` table, and an explicit `0` SHALL disable it. A free-disk refusal
+SHALL name the next step.
 The job receipt SHALL report the recipe's observed exit status.
 Before sending the launch request, the SSH runner SHALL persist the attempt ID,
 runner and builder binding, recipe, pinned source digest, and remote job ID.
@@ -1052,6 +1055,18 @@ remote status files SHALL be retained for recovery.
 - **WHEN** an admitted SSH job's builder reports a resource value below its
   configured floor, or omits that measurement
 - **THEN** thegn refuses to launch the recipe and reports the refusal
+
+#### Scenario: Unconfigured builder is low on disk
+
+- **WHEN** an environment sets no disk floor and its builder reports less than
+  10 GiB free
+- **THEN** thegn refuses to launch the recipe, and the refusal says to free
+  space on the builder or lower `min_free_disk_mib`
+
+#### Scenario: Disk floor is disabled
+
+- **WHEN** `min_free_disk_mib = 0` is set and the builder is low on disk
+- **THEN** the disk floor does not refuse the recipe
 
 #### Scenario: Pinned source changes before dispatch
 

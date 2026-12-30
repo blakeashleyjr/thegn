@@ -1448,6 +1448,7 @@ fn configured_builder_disk_and_load_floors_refuse_before_recipe_launch() {
         (
             "#!/bin/sh\ncase \"$*\" in *LOAD1*) echo 'LOAD1 6.0';; *) exit 0;; esac\n",
             EnvBuilderConfig {
+                min_free_disk_mib: 0,
                 max_load: 6.0,
                 ..Default::default()
             },
@@ -1470,6 +1471,44 @@ fn configured_builder_disk_and_load_floors_refuse_before_recipe_launch() {
         assert!(reason.contains(expected), "{reason}");
         assert!(!rig.home.join("recipe-started").exists());
     }
+}
+
+#[test]
+fn an_unconfigured_builder_refuses_on_low_disk_and_an_explicit_zero_admits() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    // 1 GiB free, below the default floor.
+    write_exec(
+        &rig.home.join(".cargo/bin/awk"),
+        "#!/bin/sh\ncase \"$*\" in *NR==2*) echo 'FREE_KB 1048576';; *) exit 0;; esac\n",
+    );
+    let run = |config: EnvBuilderConfig| {
+        submit(
+            &rig.runner().with_builder_config(config),
+            &rig,
+            Duration::from_secs(60),
+            &SelectedCancel::new(),
+        )
+    };
+
+    let refusal = run(EnvBuilderConfig::default()).expect_err("the default disk floor refuses");
+    let RunnerRefusal::NotStarted(reason) = refusal else {
+        panic!("expected a pre-launch refusal, got {refusal:?}");
+    };
+    assert!(
+        reason.contains("free disk 1024 MiB is below the 10240 MiB floor"),
+        "{reason}"
+    );
+    assert!(reason.contains(EnvBuilderConfig::DISK_REMEDY), "{reason}");
+
+    let admitted = run(EnvBuilderConfig {
+        min_free_disk_mib: 0,
+        ..Default::default()
+    })
+    .expect("an explicit zero disables the floor");
+    assert_eq!(admitted.completion, SelectedCompletion::Exited(0));
 }
 
 #[test]
