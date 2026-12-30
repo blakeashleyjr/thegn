@@ -3110,12 +3110,20 @@ pub fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
 /// Build and run the native Android shell with the `AndroidApp` supplied by
 /// the platform activity. Android requires this handle before winit creates
 /// its event loop.
+///
+/// Returns when the shell asks to exit or `activity_destroyed` reports that
+/// the activity is gone. winit 0.30 drops Android's destroy event, and until
+/// this returns Android's UI thread stays blocked in `onDestroy`, so the loop
+/// is pumped by hand and the activity checked after every pump.
 #[cfg(target_os = "android")]
 pub fn run_android(
     opts: Options,
     app: winit::platform::android::activity::AndroidApp,
+    activity_destroyed: impl Fn() -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::mobile::{Stop, drive};
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 
     // Without it the clipboard worker answers "clipboard unavailable".
     if let Err(e) = clipboard::android::init(app.vm_as_ptr(), app.activity_as_ptr()) {
@@ -3123,11 +3131,29 @@ pub fn run_android(
     }
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     builder.with_android_app(app);
-    let event_loop = builder.build()?;
+    let mut event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut shell = Shell::new(opts, event_loop.create_proxy());
-    event_loop.run_app(&mut shell)?;
-    Ok(())
+    let stop = drive(
+        &mut shell,
+        // With no timeout this blocks exactly as `run_app` does.
+        |shell| match event_loop.pump_app_events(None, shell) {
+            PumpStatus::Exit(code) => Some(code),
+            PumpStatus::Continue => None,
+        },
+        // Android takes the window away before it destroys the activity, so
+        // there is nothing to check while a surface is live.
+        |shell| shell.gfx.is_none() && activity_destroyed(),
+    );
+    match stop {
+        Stop::Exit(0) => Ok(()),
+        Stop::Exit(code) => Err(format!("event loop exit code {code}").into()),
+        Stop::Destroyed => {
+            log::info!("Android activity destroyed; stopping the shell");
+            shell.shutdown();
+            Ok(())
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
