@@ -10108,7 +10108,9 @@ mod integration_tests {
         let source = include_str!("service.rs");
         // Split at the test module: test-only impls sit above it.
         let production = source
-            .split_once("\n#[cfg(test)]\n#[path = \"service_tests/tests.rs\"]\npub(crate) mod tests;")
+            .split_once(
+                "\n#[cfg(test)]\n#[path = \"service_tests/tests.rs\"]\npub(crate) mod tests;",
+            )
             .unwrap()
             .0;
         let start = production.find("    fn open_with(").unwrap();

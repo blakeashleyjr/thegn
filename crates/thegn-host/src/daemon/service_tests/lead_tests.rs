@@ -497,7 +497,9 @@ fn lead_manual_open_is_budgeted_after_the_postcheck_and_before_the_launch() {
     let admission = production.split_once("fn admit_lead_open(").unwrap().1;
     let admission = admission.split_once("\n}").unwrap().0;
     let check = admission.find("automation_budget::admit_at(").unwrap();
-    let row = admission.find("start_automation_run(&lead_manual_run(").unwrap();
+    let row = admission
+        .find("start_automation_run(&lead_manual_run(")
+        .unwrap();
     assert!(check < row);
     let launch = body.find("spawn_session(").unwrap();
     assert!(postcheck < budget && budget < launch);

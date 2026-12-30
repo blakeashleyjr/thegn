@@ -1850,7 +1850,9 @@ mod tests {
             ("THEGN_CONNECT", addr.as_str()),
             ("THEGN_CONNECT_TOKEN", "tok"),
         ]);
-        let error = pause(PauseArgs::from_lead(false, false)).unwrap_err().to_string();
+        let error = pause(PauseArgs::from_lead(false, false))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("NOT paused"), "{error}");
         assert!(error.contains(&addr), "{error}");
         assert!(resume().is_err());

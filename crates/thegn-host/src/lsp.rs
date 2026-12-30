@@ -2766,7 +2766,10 @@ mod tests {
         drop(client);
         assert_eq!(
             inner.slot_counts(&root).unwrap(),
-            LspSlotCounts { live: 1, ..Default::default() }
+            LspSlotCounts {
+                live: 1,
+                ..Default::default()
+            }
         );
         assert_eq!(
             inner.reconcile_placements(1, HashMap::from([(root.clone(), true)])),
