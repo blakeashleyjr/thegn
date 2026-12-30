@@ -14,6 +14,7 @@ use thegn_core::approval_request::{
     PendingApproval,
 };
 use thegn_core::db::Db;
+use thegn_core::device_policy::worktree_listed;
 use thegn_core::notification::{Notification, NotificationKind};
 use thegn_core::pipeline_approval::{Approval, state_for};
 use thegn_core::push_approval;
@@ -377,7 +378,7 @@ fn answer_in(
     else {
         return Ok(None);
     };
-    if row.worktree.is_empty() || !allowed_worktrees.iter().any(|p| p == &row.worktree) {
+    if !worktree_listed(allowed_worktrees, &row.worktree) {
         return Ok(None);
     }
     let description =
@@ -508,7 +509,7 @@ pub(crate) fn pending_with_ttl(
         if state_for(latest.as_ref(), &commit_sha, now_ms, ttl_secs).is_live() {
             continue;
         }
-        if worktrees.is_some_and(|paths| !paths.iter().any(|path| path == &row.worktree_path)) {
+        if worktrees.is_some_and(|paths| !worktree_listed(paths, &row.worktree_path)) {
             continue;
         }
         let description =
@@ -774,6 +775,39 @@ mod tests {
                 .unwrap()
                 .approver,
             "device:p1"
+        );
+    }
+
+    #[test]
+    fn a_trailing_slash_policy_lists_and_answers_the_request() {
+        let db = Db::open_memory().unwrap();
+        vouch(&db);
+        let (_, id) = ask(&db, SHA);
+        let answer = approval_request::ApprovalAnswer {
+            notification_id: id,
+            decision: Decision::Approve,
+        };
+        let now = thegn_core::util::now_ms();
+        let sibling = ["/wt2".to_string()];
+        assert!(
+            pending_with_ttl(&db, now, 0, 50, Some(&sibling))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            answer_in(&db, &answer, "device:p1", &sibling, 2_000, 0)
+                .unwrap()
+                .is_none()
+        );
+
+        let slashed = ["/wt/".to_string()];
+        let pending = pending_with_ttl(&db, now, 0, 50, Some(&slashed)).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].notification_id, id);
+        assert!(
+            answer_in(&db, &answer, "device:p1", &slashed, 2_000, 0)
+                .unwrap()
+                .is_some()
         );
     }
 
