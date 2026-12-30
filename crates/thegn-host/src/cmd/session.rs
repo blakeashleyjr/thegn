@@ -571,6 +571,69 @@ pub(crate) async fn connect_with_identity(
         .await
 }
 
+/// Start the pane daemon, or find the live one, and verify it. The reason a
+/// start failed goes to stderr on one terminal-safe line; the returned error
+/// carries only fixed wording.
+pub(crate) async fn start_daemon(cfg: &Config) -> Result<ControlClient> {
+    match crate::daemon::client::ensure_daemon(&cfg.daemon).await {
+        Ok(client) => {
+            crate::daemon::client::verify_local_daemon(client, &crate::daemon::scope_aliases())
+                .await
+        }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            thegn_core::msg::warn(&thegn_core::terminal_text::display_text(&reason));
+            Err(crate::public_refusal(
+                "the pane daemon could not be started; check `thegn daemon status`",
+            ))
+        }
+    }
+}
+
+/// Why `connect_or_start` must not start a daemon, or `None` when it may. From
+/// inside a sandbox an unreachable socket says nothing about the host's daemon,
+/// and a daemon spawned there would be confined with it.
+fn start_blocked(enabled: bool, opted_out: bool, in_sandbox: bool) -> Option<String> {
+    let hint = crate::daemon::client::START_HINT;
+    if in_sandbox {
+        Some("a sandbox cannot start the host's daemon; run this on the host".to_string())
+    } else if !enabled {
+        Some(format!(
+            "`[daemon] enabled` is false; set it to true, or {hint}"
+        ))
+    } else if opted_out {
+        Some(format!("THEGN_NO_DAEMON is set; unset it, or {hint}"))
+    } else {
+        None
+    }
+}
+
+/// `connect`, starting the daemon when none is running. Only a plain
+/// "no daemon" answer leads to a start: a foreign, wrong-channel or explicitly
+/// addressed daemon keeps its own error. `ensure_daemon` then refuses to spawn
+/// unless its scan proves nothing is listening.
+pub(crate) async fn connect_or_start(cfg: &Config) -> Result<ControlClient> {
+    let error = match connect(cfg).await {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if !crate::daemon::client::is_no_daemon_error(&error) {
+        return Err(error);
+    }
+    if let Some(reason) = start_blocked(
+        cfg.daemon.enabled,
+        std::env::var_os("THEGN_NO_DAEMON").is_some(),
+        std::env::var_os("THEGN_SANDBOX").is_some(),
+    ) {
+        return Err(crate::public_refusal(format!(
+            "no thegn pane daemon is running, and this command did not start one: {reason}"
+        )));
+    }
+    let client = start_daemon(cfg).await?;
+    thegn_core::msg::info("no pane daemon was running; started one");
+    Ok(client)
+}
+
 /// MCP uses the same daemon discovery contract without opening the state DB
 /// for writing. In a read-only sandbox, failed read-only discovery still falls
 /// back to the configured daemon socket.
@@ -1583,11 +1646,141 @@ fn tracked_publish_message(
     format!("dispatch {row_id} tracked publish failed: {teardown}; {reservation}")
 }
 
-/// The launch spec of a plain open, with the resolved worktree and agent.
-fn plain_open_spec(
+
+/// Open the replacement session of an `agent run` quota retry. The caller has
+/// reserved `row`, so the daemon binds the replacement session to that row.
+/// Return the daemon identity before any roster confirmation so the caller can
+/// publish or stop it if later work fails.
+pub(crate) async fn open_retry(
     cfg: &Config,
+    client: &ControlClient,
     open: PlainOpen<'_>,
-) -> Result<(thegn_svc::control::OpenSpec, String, String)> {
+    row: Option<i64>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (mut spec, ..) = plain_open_spec(cfg, client, open)?;
+    if let Some(row) = row {
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row.to_string(),
+        ));
+    }
+    client.open(&spec).await
+}
+
+/// A plain open (THE-57) — optionally with a stage layered over the agent:
+/// `--stage` without `--issue` applies that stage's `model`/`env`/
+/// `permissions` (THE-83) and defaults the agent to the stage's configured
+/// one. A promptless open stays an interactive launch. Returns the opened
+/// session and, with `track`, the dispatch row written for it. With `track`,
+/// an atomic dispatch reservation is written before opening the session and
+/// the daemon session id is published before the roster is checked. Shared
+/// by `session open` and `agent run` (THE-2005); prints nothing beyond the
+/// private-/tmp warning, so each caller owns its output shape.
+pub(crate) async fn open_plain(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
+    let (mut spec, wt, agent, track, supersede) = plain_open_spec(cfg, client, open)?;
+    // Claim the issue before spawning. The database transaction makes a
+    // concurrent same-issue launch observe this reservation and refuse. Keep
+    // this connection through the open, publication and any compensation so a
+    // reopen failure can never strand the opened session.
+    let tracked = match track {
+        Some(track_issue) => {
+            let db = Db::open()?;
+            let admission =
+                crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent, supersede)?;
+            for old in &admission.superseded {
+                thegn_core::msg::warn(&format!(
+                    "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
+                ));
+            }
+            Some((db, admission.id))
+        }
+        None => None,
+    };
+    if let Some((_, row_id)) = &tracked {
+        // The daemon owns the session and must publish its epoch in the same
+        // write as the session binding. The CLI's follow-up only advances the
+        // already-bound reservation to running.
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row_id.to_string(),
+        ));
+    }
+    // THE-4063: a tracked launch draws on the same lane budget as automation
+    // and the Lead. A refusal closes the reservation before anything opens.
+    let budget_run = match &tracked {
+        Some((db, row_id)) => crate::cmd::session_track::admit_track(
+            db,
+            thegn_core::automation_budget::Budgets::from_config(&cfg.effective_automations()),
+            *row_id,
+            thegn_core::util::now_ms(),
+        )?,
+        None => None,
+    };
+    let opened = client.open(&spec).await;
+    if let (Some((db, _)), Some(run)) = (&tracked, budget_run) {
+        crate::cmd::session_track::finish_track_run(db, run, opened.as_ref().err());
+    }
+    let info = match opened {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some((db, row_id)) = &tracked {
+                match crate::cmd::session_track::fail_reservation(
+                    db,
+                    *row_id,
+                    "daemon refused to open the reserved tracked session",
+                ) {
+                    Ok(()) => return Err(error),
+                    Err(cleanup) => {
+                        return Err(error.context(format!(
+                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
+                        )));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some((db, row_id)) = &tracked {
+        publish_tracked_open(db, client, *row_id, &info.id).await?;
+    }
+    // Preserve the daemon's returned identity before consulting its roster.
+    // Native opens can briefly be absent from that snapshot; for tracked runs
+    // the durable dispatch row prevents a retry from opening duplicate work.
+    confirm_opened(client, &info.id).await?;
+    Ok((info, tracked.map(|(_, row_id)| row_id)))
+}
+
+/// Open a plain session with no dispatch tracking and return the daemon's
+/// identity for it *before* the roster confirmation ([`confirm_opened`]), so a
+/// caller that publishes the identity itself (`agent run`'s quota retry) can do
+/// so as soon as the daemon has it, and still owns the session if the
+/// confirmation then fails. `open.track` is ignored.
+pub(crate) async fn open_plain_unconfirmed(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (spec, ..) = plain_open_spec(cfg, client, open)?;
+    client.open(&spec).await
+}
+
+/// The daemon `OpenSpec` of a plain open, plus the resolved worktree path, the
+/// resolved agent and the `track` issue the caller may reserve.
+fn plain_open_spec<'a>(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'a>,
+) -> Result<(
+    thegn_svc::control::OpenSpec,
+    String,
+    String,
+    Option<&'a str>,
+    bool,
+)> {
     use thegn_svc::control::{AgentLaunch, OpenSpec};
     let PlainOpen {
         agent,
@@ -1598,11 +1791,14 @@ fn plain_open_spec(
         headless,
         bind,
         adopt,
-        track: _,
-        supersede: _,
+        track,
+        supersede,
         permissions,
         widen_permissions,
     } = open;
+    // Every caller's backstop: a row reserved below lives in this host's DB, so
+    // its id must never reach another daemon.
+    refuse_remote_track(client, track)?;
     let agent = resolve_open_agent(cfg, agent, stage.as_deref())?;
     // Resolve the worktree to an absolute path (the agent launches
     // here; the daemon resolves the sandbox/env from it).
@@ -1652,116 +1848,7 @@ fn plain_open_spec(
         already_capped: false,
         pane_request_id: None,
     };
-    Ok((spec, wt, agent))
-}
-
-/// Open the replacement session of an `agent run` quota retry. `row` is the
-/// dispatch row its caller reserved: the hosting daemon binds the session to
-/// it and records its epoch, as for a first tracked launch. The session is
-/// returned as soon as the daemon accepts it, without a roster check, so the
-/// caller always holds the id of a session it must track or stop.
-pub(crate) async fn open_retry(
-    cfg: &Config,
-    client: &ControlClient,
-    open: PlainOpen<'_>,
-    row: Option<i64>,
-) -> Result<thegn_svc::control::SessionInfo> {
-    let (mut spec, _, _) = plain_open_spec(cfg, open)?;
-    if let Some(row) = row {
-        spec.env.push((
-            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
-            row.to_string(),
-        ));
-    }
-    client.open(&spec).await
-}
-
-/// A plain open (THE-57) — optionally with a stage layered over the agent:
-/// `--stage` without `--issue` applies that stage's `model`/`env`/
-/// `permissions` (THE-83) and defaults the agent to the stage's configured
-/// one. A promptless open stays an interactive launch. Returns the opened
-/// session and, with `track`, the dispatch row written for it. With `track`,
-/// an atomic dispatch reservation is written before opening the session and
-/// the daemon session id is published before the roster is checked. Shared
-/// by `session open` and `agent run` (THE-2005); prints nothing beyond the
-/// private-/tmp warning, so each caller owns its output shape.
-pub(crate) async fn open_plain(
-    cfg: &Config,
-    client: &ControlClient,
-    open: PlainOpen<'_>,
-) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
-    let (track, supersede) = (open.track, open.supersede);
-    refuse_remote_track(client, track)?;
-    let (mut spec, wt, agent) = plain_open_spec(cfg, open)?;
-    // Claim the issue before spawning. The database transaction makes a
-    // concurrent same-issue launch observe this reservation and refuse. Keep
-    // this connection through the open, publication and any compensation so a
-    // reopen failure can never strand the opened session.
-    let tracked = match track {
-        Some(track_issue) => {
-            let db = Db::open()?;
-            let admission = crate::cmd::session_track::reserve_track(
-                &db,
-                track_issue,
-                &wt,
-                &agent,
-                supersede,
-            )?;
-            for old in &admission.superseded {
-                thegn_core::msg::warn(&format!(
-                    "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
-                ));
-            }
-            Some((db, admission.id))
-        }
-        None => None,
-    };
-    if let Some((_, row_id)) = &tracked {
-        // The daemon owns the session and must publish its epoch in the same
-        // write as the session binding. The CLI's follow-up only advances the
-        // already-bound reservation to running.
-        spec.env.push((
-            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
-            row_id.to_string(),
-        ));
-    }
-    let info = match client.open(&spec).await {
-        Ok(info) => info,
-        Err(error) => {
-            if let Some((db, row_id)) = &tracked {
-                match crate::cmd::session_track::fail_reservation(
-                    db,
-                    *row_id,
-                    "daemon refused to open the reserved tracked session",
-                ) {
-                    Ok(()) => return Err(error),
-                    Err(cleanup) => {
-                        return Err(error.context(format!(
-                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
-                        )));
-                    }
-                }
-            }
-            return Err(error);
-        }
-    };
-    if let Some((db, row_id)) = &tracked {
-        publish_tracked_open(db, client, *row_id, &info.id).await?;
-    }
-    // Preserve the daemon's returned identity before consulting its roster.
-    // Native opens can briefly be absent from that snapshot; for tracked runs
-    // the durable dispatch row prevents a retry from opening duplicate work.
-    confirm_opened(client, &info.id).await?;
-    Ok((info, tracked.map(|(_, row_id)| row_id)))
-}
-
-/// Open a plain session and return its daemon identity before roster confirmation.
-/// Callers that publish the identity themselves can then stop it if confirmation fails.
-pub(crate) async fn open_plain_unconfirmed(
-    cfg: &Config, client: &ControlClient, open: PlainOpen<'_>,
-) -> Result<thegn_svc::control::SessionInfo> {
-    let (spec, _, _) = plain_open_spec(cfg, open)?;
-    client.open(&spec).await
+    Ok((spec, wt, agent, track, supersede))
 }
 
 /// The `session open` refusals that are answerable before `connect` — both are
@@ -5619,6 +5706,49 @@ mod issue_snapshot_tests {
         assert_eq!(facts.title.as_ptr(), title_ptr);
         assert_eq!(facts.body.as_ptr(), body_ptr);
         assert_eq!(facts.url.as_ptr(), url_ptr);
+    }
+}
+
+#[cfg(test)]
+mod start_blocked_tests {
+    use super::{connect_or_start, start_blocked};
+
+    #[test]
+    fn a_daemon_start_is_blocked_with_the_reason_and_the_way_out() {
+        assert_eq!(start_blocked(true, false, false), None);
+        let disabled = start_blocked(false, false, false).unwrap();
+        assert!(
+            disabled.contains("`[daemon] enabled` is false"),
+            "{disabled}"
+        );
+        assert!(disabled.contains("`thegn daemon start`"), "{disabled}");
+        let opted_out = start_blocked(true, true, false).unwrap();
+        assert!(opted_out.contains("THEGN_NO_DAEMON"), "{opted_out}");
+        // Inside a sandbox the host's daemon may be alive, whatever config says.
+        let sandboxed = start_blocked(true, false, true).unwrap();
+        assert!(sandboxed.contains("on the host"), "{sandboxed}");
+    }
+
+    /// Goes through the real no-daemon answer, so a reworded message that
+    /// `is_no_daemon_error` no longer recognizes fails here.
+    #[test]
+    fn a_disabled_daemon_is_refused_with_the_reason() {
+        // Empty values mean "none", so a run inside a thegn pane or sandbox does
+        // not reach a live service.
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_SOCKET", ""),
+            ("THEGN_CONTROL_ADDR", ""),
+        ]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.enabled = false;
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(connect_or_start(&cfg));
+        let Err(error) = result else {
+            panic!("a disabled daemon must not be started");
+        };
+        let message = error.to_string();
+        assert!(message.contains("did not start one"), "{message}");
     }
 }
 

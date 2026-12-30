@@ -212,22 +212,27 @@ pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File>
 /// Unix opens write-only and nonblocking so write-only files remain usable and
 /// a raced FIFO is rejected without waiting for a peer.
 pub fn open_log_append(path: &Path) -> std::io::Result<std::fs::File> {
+    open_log_append_with(path, true)
+}
+
+/// Like [`open_log_append`], but a missing file is `NotFound`, never created.
+pub fn open_existing_log_append(path: &Path) -> std::io::Result<std::fs::File> {
+    open_log_append_with(path, false)
+}
+
+fn open_log_append_with(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use nix::fcntl::{OFlag, open};
         use nix::sys::stat::{Mode, SFlag, fchmod, fstat};
         use nix::unistd::geteuid;
-        let fd = open(
-            path,
-            OFlag::O_WRONLY
-                | OFlag::O_APPEND
-                | OFlag::O_CREAT
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK
-                | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        )
-        .map_err(nix_io_error)?;
+        let mut flags = OFlag::O_WRONLY
+            | OFlag::O_APPEND
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_CLOEXEC;
+        flags.set(OFlag::O_CREAT, create);
+        let fd = open(path, flags, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
         let stat = fstat(&fd).map_err(nix_io_error)?;
         if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
             || stat.st_uid != geteuid().as_raw()
@@ -245,7 +250,7 @@ pub fn open_log_append(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(not(unix))]
     {
         std::fs::OpenOptions::new()
-            .create(true)
+            .create(create)
             .append(true)
             .open(path)
     }

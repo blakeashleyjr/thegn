@@ -1040,6 +1040,7 @@ mod tests {
             endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
             workers: Default::default(),
             shares: Default::default(),
+            lifecycle: Default::default(),
         });
         (svc, profile)
     }

@@ -1,0 +1,65 @@
+# ── Control plane (pane daemon + serve) ────────────────────────────────────
+# The pane daemon: a `thegn daemon` process that owns the portable-pty panes
+# so they survive the UI exiting — quit the compositor, relaunch, and
+# warm-reattach to a still-running agent (tmux semantics). ON by default:
+# quitting detaches your worktree panes (they keep running; the exit message
+# says how many were kept), while explicitly CLOSING a pane/tab kills its
+# process. Pins, the tool drawer, and the corner overlay stay in-process and
+# die with the UI. Set `enabled = false` for plain in-process PTYs that die
+# with the compositor.
+[daemon]
+# Disabling the route (here, or per-run with THEGN_NO_DAEMON=1) while
+# daemon-backed panes are persisted STOPS those daemon sessions on the next
+# launch: each pane respawns without the daemon and its now-orphaned daemon
+# copy is killed (best-effort) rather than left running invisibly forever.
+enabled = true
+# Control-socket override. Empty (default) resolves to
+# $XDG_RUNTIME_DIR/thegn/<state-hash>/daemon.sock, one socket per state dir so
+# `just start` and smoke tests get isolated daemons. Without XDG_RUNTIME_DIR,
+# the host uses a vetted private runtime dir, else
+# /tmp/thegn-<uid>-<state-hash>/daemon.sock. If neither can be secured, panes
+# run in-process.
+#
+# LENGTH LIMIT: a unix socket path cannot exceed 107 bytes on Linux or 103 on
+# macOS/BSD (the kernel's sun_path buffer). Over that, the daemon cannot bind:
+# thegn says so and drops to in-process panes, which still work but no longer
+# survive UI detach. `thegn doctor` prints the resolved path and its length.
+# Named profiles are the usual cause — they reroot state under
+# <thegn_dir>/profiles/<name>/state, so a long profile name on a deep $HOME can
+# overflow. Set this to something short (e.g. "/tmp/thegn-work.sock") to fix it.
+# A control-socket directory visible through a sandbox bind is masked on bwrap
+# and systemd, and container backends refuse the launch.
+socket = ""
+# The daemon exits after this long with no live sessions. 0 = never exit on
+# idle. Ignored by `thegn serve`: a serving daemon keeps its TCP listener up for
+# thin clients that haven't attached yet, so it never idle-exits. Server mode
+# also keeps relay sessions indefinitely regardless of lease_grace_secs.
+idle_exit_secs = 1800
+# When the last client detaches from a session, keep its PTY warm this long
+# (the relay lease). Reconnect within the grace resumes the same live screen;
+# expiry reaps the process. 0 (the default) = never reap: a detached session
+# lives until you close its pane, kill it (`thegn session list`), or the
+# machine restarts — that's what makes "come back tomorrow" work. `thegn serve`
+# always uses this untimed policy, even when a nonzero grace is configured.
+# (Env kill-switch: THEGN_NO_DAEMON=1 force-disables daemon routing for one
+# run — test/bench harnesses that kill the compositor without a quit use it.)
+lease_grace_secs = 0
+# End a pane after this long of repeated attach-stream sequence gaps. 0 = never
+# end the pane; reconnect backoff still applies.
+stream_gap_window_secs = 600
+# Let the daemon run the headless producers (tracker poll, PR poll, mentions,
+# PR queue) so automation rules and autopilot fire with no UI open. Even when
+# on, a producer runs only while something needs it: an enabled rule on its
+# events, an [autopilot] repo, or [pr_queue] enabled. Only one poller of each
+# kind runs at a time; an open UI reads the daemon's results instead of
+# polling. Read when the daemon starts: restart the daemon after changing it.
+# `thegn serve` drives an enabled PR queue even with this off: a server has no
+# UI that could.
+headless_producers = false
+# Hold injected messages while a user draft is open until this many seconds of
+# quiet have passed. Set to 0 to release immediately.
+input_hold_quiet_secs = 3
+# Maximum time an injected message waits, even if the user continues typing
+# (at most 240 seconds so the control client request can finish in time).
+input_hold_cap_secs = 60
+

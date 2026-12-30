@@ -449,7 +449,7 @@ never from a repo overlay, and a change needs a restart.
 `[ui] confirm_quit = true` (default) makes `Ctrl-q` ask before the UI closes.
 The prompt defaults to Confirm. Press `Ctrl-q` again or `y` to confirm; `Down`
 or `j` selects Cancel, and `Enter` accepts the highlighted row. `n`, `q`,
-`Esc`, `Ctrl-c` or `Ctrl-g` cancels. Daemon-backed panes survive a quit either
+`Esc`, `Ctrl+c` or `Ctrl+g` cancels. Daemon-backed panes survive a quit either
 way. Set it to `false` to quit at once. A change applies the next time you
 press `Ctrl-q` (no restart needed).
 

@@ -25,8 +25,8 @@ CLI-backed-provider boundary.
 4. **Errors** map onto the seam's `SeamError` classes: "this layer can't"
    (`Unsupported`, `NotInstalled`, `NotConfigured`) falls through a ladder;
    `Auth`/`NotFound`/`Transient` are final.
-5. **Config + docs**: `config/config.toml.example` for the kind and any
-   sub-table (no sub-table for reserved kinds); `docs/help/` if user-visible.
+5. **Config + docs**: `config/example/*.toml` (then `just config-example`) for the
+   kind and any sub-table (no sub-table for reserved kinds); `docs/help/` if user-visible.
 6. **Tests**: a unit test per op you implement (parsers in core are
    coverage-gated), the seam's `kind_coverage` call stays green, and the
    cross-seam shape suite (`thegn_svc::conformance`) already covers your

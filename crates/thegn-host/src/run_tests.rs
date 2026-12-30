@@ -2700,6 +2700,116 @@ fn sidebar_sync_mirrors_mode_for_the_masthead_hidden_chip() {
     }
 }
 
+/// THE-4646: on a phone-width terminal `FocusSidebar` shows whole worktree
+/// names (the rail's initials cannot tell these two apart), whatever mode is
+/// saved.
+#[test]
+fn focusing_the_sidebar_on_a_phone_shows_readable_worktree_names() {
+    use crate::layout::SidebarMode;
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let session = Session {
+        id: "s1".into(),
+        worktrees: vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+            WorktreeGroup::new("app/fix-login", GroupKind::Branch, "/tmp/app-login"),
+            WorktreeGroup::new("app/fix-logout", GroupKind::Branch, "/tmp/app-logout"),
+        ],
+        active: 0,
+    };
+    let supervisor = crate::pins::PinSupervisor::new(true, 0.2);
+    for mode in [SidebarMode::Full, SidebarMode::Rail, SidebarMode::Hidden] {
+        let mut model = build_initial_model(&session, None);
+        model.sidebar_workspaces = vec![("app".into(), "app".into(), "repo".into(), String::new())];
+        let mut sb = focused_state(&mut model, &session);
+        sb.mode = mode;
+        assert!(sb.reveal_full(45));
+        assert!(!sb.reveal_full(45), "already open");
+        sb.sync(&mut model);
+        assert!(!model.sidebar_rail);
+
+        let chrome = crate::handlers::pane_zoom::compute_chrome(
+            45,
+            25,
+            sb.wants_columns(),
+            true,
+            false,
+            sb.overlay,
+            crate::layout::PanelWidth::Normal,
+            sb.effective_cols(45),
+            None,
+            &supervisor,
+            0,
+            false,
+            true,
+            true,
+        );
+        let rect = chrome.sidebar.expect("the overlay is on screen");
+        let mut surface = Surface::new(45, 25);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        let text = surface.screen_chars_to_string();
+        for name in ["fix-login", "fix-logout"] {
+            assert!(text.contains(name), "{name} from {mode:?}:\n{text}");
+        }
+    }
+}
+
+/// THE-4646: the preferences file is shared with the user's wide terminals, so
+/// nothing about the overlay reaches it, and closing it restores the saved mode.
+#[test]
+fn the_narrow_sidebar_overlay_never_saves_a_mode() {
+    use crate::focus::{FocusState, Zone};
+    use crate::layout::SidebarMode;
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::client_prefs::reset_for_test();
+    let saved = || crate::client_prefs::snapshot().sidebar.mode;
+    let mut sb = SidebarState::default();
+    sb.persist("sidebar_mode", "full");
+
+    assert!(sb.reveal_full(45));
+    assert_eq!(saved().as_deref(), Some("full"));
+    assert_eq!(sb.mode, SidebarMode::Full);
+
+    // Held while focused and narrow; closed by losing focus or by a resize.
+    assert!(!sb.close_stale_overlay(true, 45));
+    assert!(sb.close_stale_overlay(false, 45));
+    assert!(!sb.close_stale_overlay(false, 45), "already closed");
+    assert!(sb.reveal_full(45));
+    assert!(sb.close_stale_overlay(true, 160));
+
+    // The mode toggle dismisses the overlay instead of cycling the saved mode.
+    assert!(sb.reveal_full(45));
+    let mut focus = FocusState {
+        zone: Zone::Sidebar,
+        locked: false,
+    };
+    cycle_sidebar_mode(&mut sb, &mut focus, Zone::Sidebar, 45);
+    assert!(!sb.overlay);
+    assert_eq!(focus.zone, Zone::Center);
+    assert_eq!(sb.mode, SidebarMode::Full);
+    assert_eq!(saved().as_deref(), Some("full"));
+
+    // Leaving the overlay with `Esc` keeps a Wide expand saved by a wide
+    // terminal; once the overlay is closed the collapse works as before.
+    let saved_wide = || crate::client_prefs::snapshot().sidebar.expanded;
+    sb.expanded = true;
+    sb.persist("sidebar_expanded", "1");
+    assert!(sb.reveal_full(45));
+    assert!(!sb.collapse_wide());
+    assert!(sb.expanded);
+    assert!(saved_wide());
+    assert!(sb.close_stale_overlay(false, 45));
+    assert!(sb.collapse_wide());
+    assert!(!sb.expanded);
+    assert!(!saved_wide());
+
+    // A wide screen still promotes the rail and saves that choice.
+    sb.mode = SidebarMode::Rail;
+    sb.persist("sidebar_mode", "rail");
+    assert!(sb.reveal_full(160));
+    assert!(!sb.overlay);
+    assert_eq!(saved().as_deref(), Some("full"));
+}
+
 #[test]
 fn sidebar_e_toggles_wide_expand_and_persists() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5955,7 +6065,103 @@ fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_r
     assert_eq!(rotated_layout[0].1.cols, 80);
     assert_eq!(rotated_layout[0].1.rows, 12);
 }
+/// THE-4070: the approvals chip and the `lead-approvals` chord run the same
+/// handler and focus the panel, and the handler widens the scope before the
+/// open spawns the hydration that captures it.
+#[test]
+fn lead_approvals_chip_and_chord_share_one_handler() {
+    let run: String = include_str!("run.rs").split_whitespace().collect();
+    for arm in [
+        "Some(crate::panel::PanelHit::LeadApprovals)=>{",
+        "Action::LeadApprovals=>{",
+    ] {
+        let (_, body) = run.split_once(arm).expect(arm);
+        // This arm only: up to its focus move, which must follow the call.
+        let (body, _) = body
+            .split_once("focus.zone=crate::focus::Zone::Panel;}")
+            .expect("the arm focuses the panel");
+        assert_eq!(body.matches("=>").count(), 0, "{arm} never focuses: {body}");
+        assert!(body.contains("model.status=open_lead_approvals("), "{arm}");
+    }
+    let (_, handler) = run
+        .split_once("fnopen_lead_approvals(")
+        .expect("shared handler");
+    let widen = handler.find("set_system_all(true)").expect("widens scope");
+    let open = handler.find("open_panel_section(").expect("opens section");
+    assert!(widen < open);
+}
 
+/// THE-4070: review waits for the all-repos hydration, then selects its
+/// cross-repo pending row; an empty accepted queue does not enable row mode.
+#[test]
+fn lead_approvals_completes_after_all_repos_hydration() {
+    let mut panel = crate::panel::PanelData::default();
+    panel
+        .notifications
+        .push(thegn_core::notification::Notification {
+            id: 1,
+            kind: thegn_core::notification::NotificationKind::AgentAttention,
+            source_ref: thegn_core::approval_request::source_ref(
+                "linear:THE-1",
+                "review",
+                &"a".repeat(40),
+            ),
+            message: "request".into(),
+            created_at_ms: 1,
+            read: false,
+            worktree_path: "/repo-a/wt".into(),
+        });
+    panel
+        .pending_approval_refs
+        .insert(panel.notifications[0].source_ref.clone());
+    let mut ui = crate::panel::PanelUi {
+        open: crate::panel::Section::Notifications,
+        ..Default::default()
+    };
+
+    assert_eq!(super::complete_lead_approvals(&panel, &mut ui), None);
+    assert!(!ui.row_mode);
+
+    let mut panel = crate::panel::PanelData::default();
+    panel.scope.system_all = true;
+    panel
+        .notifications
+        .push(thegn_core::notification::Notification {
+            id: 2,
+            kind: thegn_core::notification::NotificationKind::AgentAttention,
+            source_ref: thegn_core::approval_request::source_ref(
+                "linear:THE-2",
+                "review",
+                &"b".repeat(40),
+            ),
+            message: "cross-repo request".into(),
+            created_at_ms: 1,
+            read: false,
+            worktree_path: "/repo-b/wt".into(),
+        });
+    let source = panel.notifications[0].source_ref.clone();
+    panel.pending_approval_refs.insert(source.clone());
+
+    assert_eq!(
+        super::complete_lead_approvals(&panel, &mut ui),
+        Some("Approvals (all repos): y approve · n reject")
+    );
+    assert!(ui.row_mode);
+    assert_eq!(ui.notifications_cursor, 0);
+    assert_eq!(
+        crate::panel::sections::notifications::selected_notification(&panel, &ui)
+            .map(|row| row.source_ref.as_str()),
+        Some(source.as_str())
+    );
+
+    panel.notifications.clear();
+    panel.pending_approval_refs.clear();
+    assert_eq!(
+        super::complete_lead_approvals(&panel, &mut ui),
+        Some("No pending approvals across repos")
+    );
+    assert!(!ui.row_mode);
+}
 fn focus_in(zone: crate::focus::Zone, locked: bool) -> crate::focus::FocusState {
     crate::focus::FocusState { zone, locked }
 }

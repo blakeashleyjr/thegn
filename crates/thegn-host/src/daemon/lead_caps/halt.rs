@@ -63,6 +63,7 @@ pub(crate) async fn halt(svc: &DaemonService, req: serde_json::Value) -> JsonRes
     svc.views.poke(&thegn_core::view::TopicId::Lead);
 
     let mut killed = Vec::new();
+    let mut kill_failed = Vec::new();
     let mut lanes_unreadable = false;
     if !keep_sessions {
         // Automation lanes from the roster: the origin map is in-memory
@@ -111,12 +112,15 @@ pub(crate) async fn halt(svc: &DaemonService, req: serde_json::Value) -> JsonRes
                 Ok(()) => killed.push(id),
                 // Exited between the snapshot and the kill: nothing to stop.
                 Err(ControlError::NotFound(_)) => {}
-                Err(error) => tracing::warn!(
-                    target: "thegn::automation",
-                    session = %id,
-                    %error,
-                    "automations.halt could not kill a session"
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thegn::automation",
+                        session = %id,
+                        %error,
+                        "automations.halt could not kill a session"
+                    );
+                    kill_failed.push(id);
+                }
             }
         }
     }
@@ -125,6 +129,7 @@ pub(crate) async fn halt(svc: &DaemonService, req: serde_json::Value) -> JsonRes
     tracing::warn!(
         target: "thegn::automation",
         killed = killed.len(),
+        kill_failed = kill_failed.len(),
         validations_cancelled,
         keep_sessions,
         "automations halted"
@@ -133,6 +138,7 @@ pub(crate) async fn halt(svc: &DaemonService, req: serde_json::Value) -> JsonRes
     encode(&thegn_core::automation_control::HaltReply {
         paused: true,
         killed,
+        kill_failed,
         validations_cancelled,
         kept_sessions: keep_sessions,
         headless_lead_turn: HEADLESS_NOTE.to_string(),
@@ -205,6 +211,7 @@ mod tests {
         let reply = encode(&thegn_core::automation_control::HaltReply {
             paused: true,
             killed: vec!["a".into()],
+            kill_failed: Vec::new(),
             validations_cancelled: 2,
             kept_sessions: false,
             headless_lead_turn: HEADLESS_NOTE.to_string(),
@@ -212,6 +219,7 @@ mod tests {
         })
         .unwrap();
         assert!(reply.get("lanes_unreadable").is_none());
+        assert!(reply.get("kill_failed").is_none());
         assert_eq!(reply["paused"], true);
         assert_eq!(reply["killed"], serde_json::json!(["a"]));
         assert_eq!(reply["validations_cancelled"], 2);

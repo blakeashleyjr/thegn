@@ -587,7 +587,10 @@ mod tests {
         let stderr = crate::user_error_message(&mismatch);
         assert!(stderr.contains(expected_channel));
         assert!(stderr.contains(other_channel));
-        assert!(stderr.contains("matching thegn instance or socket"));
+        assert!(
+            stderr.contains("matching thegn instance (`thegn --instance <name>`) or socket"),
+            "{stderr}"
+        );
         assert_eq!(scope_requests.load(Ordering::SeqCst), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         mismatch_server.abort();
