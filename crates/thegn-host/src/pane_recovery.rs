@@ -52,6 +52,12 @@ impl ReachCell {
         cell.0 = reach;
     }
 
+    /// A fresh session replaced the old one. There is no saved session to wait
+    /// for, so a blank pane gets no grace.
+    pub(crate) fn replaced(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (SessionReach::Live, None);
+    }
+
     /// The reconnect ladder gave up. Proven absence outranks a later failure
     /// to reach the host.
     pub(crate) fn lose(&self) {

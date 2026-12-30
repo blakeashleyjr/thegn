@@ -1182,6 +1182,10 @@ pub(crate) struct Panes {
         std::collections::HashMap<(String, usize), Option<crate::perf_timing::PaneRequestId>>,
     /// Request IDs allocated when user gestures reserve their pane leaves.
     pub(crate) leaf_request_ids: std::collections::HashMap<u32, crate::perf_timing::PaneRequestId>,
+    /// Leaves that stay in the layout but are never materialized: their
+    /// session is gone and a replacement shell may already be running, so only
+    /// the user may decide what happens next. Leaf ids are never reused.
+    pub(crate) held_leaves: std::collections::HashSet<u32>,
     tx: tokio_mpsc::Sender<PaneEvent>,
     /// Pulsed by reader threads after each send so the main loop's blocking
     /// `poll_input(None)` wakes to drain PTY output. `None` in unit tests that
@@ -1293,6 +1297,7 @@ impl Panes {
             active_request_id: None,
             materialize_owners: std::collections::HashMap::new(),
             leaf_request_ids: std::collections::HashMap::new(),
+            held_leaves: std::collections::HashSet::new(),
             tx,
             waker: None,
             spawn_times: std::collections::HashMap::new(),
@@ -1397,6 +1402,7 @@ impl Panes {
             active_request_id: None,
             materialize_owners: std::collections::HashMap::new(),
             leaf_request_ids: std::collections::HashMap::new(),
+            held_leaves: std::collections::HashSet::new(),
             tx,
             waker: Some(waker),
             spawn_times: std::collections::HashMap::new(),
@@ -2208,11 +2214,12 @@ impl Panes {
 
     /// The leaves of `tab.center` not yet backed by live panes — the targets
     /// a spec-resolution pass must cover before `materialize_with_specs`.
+    /// Held leaves are not targets.
     pub(crate) fn missing_leaves(&self, tab: &crate::session::Tab) -> Vec<u32> {
         tab.center
             .pane_ids()
             .into_iter()
-            .filter(|id| !self.table.contains_key(id))
+            .filter(|id| !self.table.contains_key(id) && !self.held_leaves.contains(id))
             .collect()
     }
 
