@@ -63,3 +63,46 @@ Set `KEEP_REMOTE_VIEW_FIXTURE=1` to preserve the isolated daemon profile and
 repository for inspection; the read token is still removed and the pairing is
 revoked. No test or build is run by the fixture script; the coordinator builds
 the binaries on the Mac before running it.
+
+## Interactive fixture
+
+`remote-interactive-fixture.sh` types into a remote daemon and checks what
+reaches it. It takes the same `THEGN_BIN`, `THEGN_GUI_BIN` and
+`KEEP_REMOTE_VIEW_FIXTURE`, and runs on Linux only: keys come from a virtual
+keyboard (`wtype`) on the headless compositor.
+
+```sh
+THEGN_BIN=target/debug/thegn THEGN_GUI_BIN=target/debug/thegn-gui \
+  bash test/gui/remote-interactive-fixture.sh
+```
+
+There are two daemons. The server has its own home, XDG directories, repository
+and `$SHELL`. The client has a daemon of its own, which shares only the client's
+home and state directory. The client's `$SHELL` is a script that works on the
+client, records each start, and exits 127 when it finds the server's `HOME`.
+Every remote run goes through `recording_proxy.py`, which logs the method, path
+and status of each request, and never a query, header or body. The token has the
+`read,write,exec` scopes and is removed on exit.
+
+Four GUI runs share one client profile:
+
+- `local-open` opens a shell on the client's daemon and types. It fails if the
+  client's `$SHELL` is not used, so the remote check below means something.
+- `remote-open` opens two shells with `--connect` and types. It fails if the
+  client's `$SHELL` is sent to the server (THE-4735), or if the local layout is
+  restored or rewritten (THE-4736).
+- `local-return` goes back to the local daemon and types in the restored pane. It
+  fails if the local layout was lost or a second session is opened.
+- `remote-revoke` restores a remote layout in which one session has vanished,
+  types, revokes the token and types again. It fails if the vanished session is
+  requested or no notice is given (THE-4737), if the refused event socket is
+  asked for again (THE-4738), or if a key typed after the revocation arrives.
+
+The fixture needs all four of those fixes and is meant to fail without any one of
+them. The revocation check counts requests because the on-screen notice is not
+enough: a client without THE-4738 falls back to polling and shows the same one.
+`https` and Iroh are not covered, because the native client has no such route.
+
+Each run leaves `run.log`, `render-receipt.txt` and a screenshot in its own
+directory under the output directory; `requests.log` there is the proxy's record.
+The checks that need no GUI are in `test_remote_interactive.py`.

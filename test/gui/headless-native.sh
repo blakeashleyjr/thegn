@@ -10,6 +10,10 @@
 #   OUT_DIR  default: target/gui-shots/native  (gets native-demo.png and run.log)
 #   gui args default: --demo
 #
+# THEGN_GUI_DRIVE names a program to run while the window is up, instead of
+# waiting for the remote-view receipt. It types with $THEGN_GUI_WTYPE, a virtual
+# keyboard on the private compositor; if it fails, so does this script.
+#
 # Exit status: 0 only if the process stayed up for the whole run AND a non-empty
 # screenshot was taken AND the log shows a chosen GPU adapter. Run it where nix
 # is (the build box: `LANE=p target/tools/bx run test/gui/headless-native.sh`).
@@ -72,6 +76,12 @@ mesa="$(pin mesa)"
 # sway-unwrapped: the `sway` wrapper insists on dbus-run-session, which a bare box lacks.
 sway="$(pin sway-unwrapped)"
 grim="$(pin grim)"
+if [ -n "${THEGN_GUI_DRIVE:-}" ]; then
+  # Here and not at its use: nix leaves a database in the cache directory, which
+  # by then is the client profile's.
+  THEGN_GUI_WTYPE="$(pin wtype)/bin/wtype"
+  export THEGN_GUI_WTYPE
+fi
 icd="$(find "$mesa/share/vulkan/icd.d" -maxdepth 1 -type f -name 'lvp_icd.*.json' -print -quit)"
 [ -n "$icd" ] && [ -f "$icd" ] || {
   echo "no lavapipe ICD under $mesa/share/vulkan/icd.d" >&2
@@ -83,6 +93,7 @@ out="$(cd "$out" && pwd)"
 rt="$(mktemp -d /tmp/thegn-headless.XXXXXX)"
 chmod 700 "$rt"
 cleanup() {
+  [ -z "${keyboard_pid:-}" ] || kill "$keyboard_pid" 2>/dev/null || true
   [ -z "${gui_pid:-}" ] || kill "$gui_pid" 2>/dev/null || true
   [ -z "${sway_pid:-}" ] || kill "$sway_pid" 2>/dev/null || true
   rm -rf "$rt"
@@ -180,9 +191,18 @@ if package_root:
 print("== process profile: " + ", ".join(f"{k}={v}" for k, v in expected.items()))
 PY
 
-# Wait for a presented receipt that proves the remote sidebar, panel and
-# unavailable CI state arrived, with a bounded 30-second deadline.
-if [ -n "${THEGN_GUI_RENDER_RECEIPT:-}" ]; then
+if [ -n "${THEGN_GUI_DRIVE:-}" ]; then
+  # The headless seat has no keyboard. Hold one for the whole run: the GUI binds
+  # it before the first real key, which a short-lived wtype would outrun.
+  "$THEGN_GUI_WTYPE" -k Shift_L -s 1800000 &
+  keyboard_pid=$!
+  "$THEGN_GUI_DRIVE" || {
+    echo "the GUI driver failed; see $out/run.log" >&2
+    exit 1
+  }
+elif [ -n "${THEGN_GUI_RENDER_RECEIPT:-}" ]; then
+  # Wait for a presented receipt that proves the remote sidebar, panel and
+  # unavailable CI state arrived, with a bounded 30-second deadline.
   python3 "$root/test/gui/remote_view_receipt.py" wait "$THEGN_GUI_RENDER_RECEIPT" 30 || {
     echo "native GUI never presented complete remote view evidence; see $out/run.log" >&2
     exit 1
