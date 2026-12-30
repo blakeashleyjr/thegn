@@ -906,6 +906,9 @@ pub struct SpritesProvider {
     /// Who this host is in the sprites ownership ledger. `None` refuses both
     /// create (an unrecorded sprite) and destroy (no proof of ownership).
     scope: Option<crate::sprites::ledger::OwnerScope>,
+    /// The fingerprint this account had before it named the API generation
+    /// (see [`SpritesProvider::unversioned_account`]).
+    unversioned_account: Option<String>,
     /// Provider ids named by this host's worktree location rows: the proof for
     /// sprites created before the ledger existed.
     legacy_ids: Vec<String>,
@@ -987,6 +990,7 @@ impl SpritesProvider {
             name: name.trim().to_string(),
             custody_accounts: Vec::new(),
             scope: None,
+            unversioned_account: None,
             legacy_ids: Vec::new(),
             memory_limit_mb: 0,
             list_page_size: None,
@@ -1029,17 +1033,101 @@ impl SpritesProvider {
     pub fn with_host_scope(self, credential_ref: &str) -> Result<Self> {
         let owner = crate::vps::controller::controller_id()?;
         let account = self.account(credential_ref)?;
-        Ok(self.with_scope(crate::sprites::ledger::OwnerScope { owner, account }))
+        let base = self.base_account(credential_ref)?;
+        Ok(self
+            .with_scope(crate::sprites::ledger::OwnerScope { owner, account })
+            .with_unversioned_account(base))
     }
 
     /// The credential-free account fingerprint for the ledger: the API
-    /// authority and the credential ref name (never the token).
+    /// authority, the API generation and the credential ref name (never the
+    /// token). The generations hold separate inventories, so they are separate
+    /// accounts. Generation 1 keeps the fingerprint from before the generation
+    /// was part of it, so its records and markers need no migration.
     pub fn account(&self, credential_ref: &str) -> Result<String> {
+        if self.api_version <= 1 {
+            return self.base_account(credential_ref);
+        }
+        Ok(crate::vps::registry::account_fingerprint(
+            crate::sprites::ledger::LEDGER_PROVIDER,
+            &format!("{}#api-version={}", self.authority()?, self.api_version),
+            credential_ref,
+        ))
+    }
+
+    /// The fingerprint without the API generation: what every generation's
+    /// records carried before [`Self::account`] named it, and what generation 1
+    /// still uses.
+    pub fn base_account(&self, credential_ref: &str) -> Result<String> {
         Ok(crate::vps::registry::account_fingerprint(
             crate::sprites::ledger::LEDGER_PROVIDER,
             &self.authority()?,
             credential_ref,
         ))
+    }
+
+    /// Records under `base` ([`Self::base_account`]) may be this account's own,
+    /// written before the fingerprint named the API generation.
+    #[must_use]
+    pub fn with_unversioned_account(mut self, base: String) -> Self {
+        self.unversioned_account = Some(base);
+        self
+    }
+
+    /// The account older records of this provider may still be under, when it
+    /// differs from the scope's.
+    pub fn unversioned_account(&self) -> Option<&str> {
+        let scope = self.scope.as_ref()?;
+        self.unversioned_account
+            .as_deref()
+            .filter(|base| *base != scope.account)
+    }
+
+    /// Move `name`'s record from the unversioned account to this one when this
+    /// API generation has the sprite. A record whose sprite is not here may be
+    /// another generation's and is left alone. Best effort: on any failure the
+    /// record stays put and the ownership proof that follows refuses.
+    async fn claim_unversioned_record(&self, name: &str) {
+        let (Some(scope), Some(from)) = (self.scope.clone(), self.unversioned_account()) else {
+            return;
+        };
+        let (dir, from) = (self.ledger_dir(), from.to_string());
+        let older = crate::sprites::ledger::OwnerScope {
+            owner: scope.owner.clone(),
+            account: from.clone(),
+        };
+        let recorded = {
+            let (dir, name) = (dir.clone(), name.to_string());
+            tokio::task::spawn_blocking(move || {
+                crate::sprites::ledger::scoped_record_at(&dir, &older, &name)
+            })
+            .await
+        };
+        if !matches!(recorded, Ok(Ok(Some(_)))) {
+            return;
+        }
+        match self.inspect(name).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(error) => {
+                tracing::debug!(target: "thegn::sprites", sprite = %name, "older ledger record not claimed: {error:#}");
+                return;
+            }
+        }
+        let owned_name = name.to_string();
+        let claimed = tokio::task::spawn_blocking(move || {
+            crate::sprites::ledger::claim_unversioned_at(&dir, &scope, &from, &owned_name)
+        })
+        .await;
+        match claimed {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "thegn::sprites", sprite = %name, error = %format!("{error:#}"), "sprites: older ledger record could not be moved to its API version's account");
+            }
+            Err(error) => {
+                tracing::warn!(target: "thegn::sprites", %error, "sprites: ledger worker failed");
+            }
+        }
     }
 
     /// Provider ids of this host's worktree location rows (legacy proof).
@@ -1508,7 +1596,20 @@ impl SpritesProvider {
         let bytes = ProviderFiles::read(self, name, crate::sprites::marker::MARKER_PATH)
             .await
             .context("no creation marker")?;
-        crate::sprites::marker::decide(&bytes, scope, name, thegn_core::util::now())
+        let now = thegn_core::util::now();
+        crate::sprites::marker::decide(&bytes, scope, name, now)
+            .or_else(|reason| {
+                // A marker stamped before the fingerprint named the API
+                // generation. It was read from this generation's sprite.
+                let Some(base) = self.unversioned_account() else {
+                    return Err(reason);
+                };
+                let older = crate::sprites::ledger::OwnerScope {
+                    owner: scope.owner.clone(),
+                    account: base.to_string(),
+                };
+                crate::sprites::marker::decide(&bytes, &older, name, now).map_err(|_| reason)
+            })
             .map_err(|reason| anyhow!(reason))?;
         let (dir, scope_owned, owned_name, cap) = (
             dir.to_path_buf(),
@@ -1556,6 +1657,7 @@ impl SpritesProvider {
                 "sprites: no controller id; refusing to use sprite {name}, which this host cannot prove it created"
             )
         })?;
+        self.claim_unversioned_record(name).await;
         let dir = self.ledger_dir();
         let error_name = name.to_string();
         let (ledger, name, legacy) = (dir, error_name.clone(), self.legacy_ids.clone());
@@ -1591,6 +1693,7 @@ impl SpritesProvider {
         let scope = self.scope.clone().ok_or_else(|| {
             anyhow!("sprites: no controller id; refusing to delete {id}, which this host cannot prove it created")
         })?;
+        self.claim_unversioned_record(id).await;
         let dir = self.ledger_dir();
         {
             let (ledger, name, legacy) = (dir.clone(), id.to_string(), self.legacy_ids.clone());
@@ -1772,6 +1875,7 @@ impl RemoteProvider for SpritesProvider {
                 ));
             }
             let dir = self.ledger_dir();
+            self.claim_unversioned_record(&self.name).await;
             // Proven before the reserve, so a 409 can tell "ours from an earlier
             // attempt" from "someone else's name": the fresh intent written
             // below must never be what proves a foreign sprite ours.

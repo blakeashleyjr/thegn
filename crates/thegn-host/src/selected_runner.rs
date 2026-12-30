@@ -457,8 +457,10 @@ pub(crate) fn build_from(
             };
             let credential = crate::provider_factory::token_ref(pc)
                 .unwrap_or_else(|| "SPRITES_TOKEN".to_owned());
+            // Durable job records name this account, so it stays the one
+            // without the API version.
             let account = provider
-                .account(&credential)
+                .base_account(&credential)
                 .map_err(|error| invalid(format!("cannot derive the account: {error:#}")))?;
             let binding = sprites_job::ProjectBinding::new(project, &account, sprite)
                 .map_err(|error| invalid(format!("{error:#}")))?;

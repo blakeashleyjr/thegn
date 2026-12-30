@@ -374,6 +374,49 @@ pub fn scoped_record_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<Op
     Ok(registry::read_checked_at(dir, name)?.filter(|record| in_scope(record, scope)))
 }
 
+/// Move `name`'s record from account `from` to `scope`'s (same controller).
+///
+/// `from` is the fingerprint `scope`'s account had before it named the Sprites
+/// API generation, so the record itself cannot say which generation it belongs
+/// to: call this only with evidence that `scope`'s account holds the sprite.
+/// Everything but the account is kept. `Ok(false)` = no such record (also when
+/// it is already under `scope`); a disowned tombstone is left alone.
+pub fn claim_unversioned(scope: &OwnerScope, from: &str, name: &str) -> Result<bool> {
+    claim_unversioned_at(&registry::dir(), scope, from, name)
+}
+
+/// [`claim_unversioned`] against an explicit ledger directory. One locked
+/// read-decide-write.
+pub fn claim_unversioned_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    from: &str,
+    name: &str,
+) -> Result<bool> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if scope.owner.is_empty() || scope.account.is_empty() || from.is_empty() {
+        bail!("sprites: no owner scope; refusing to move the record for {name}");
+    }
+    let older = OwnerScope {
+        owner: scope.owner.clone(),
+        account: from.to_string(),
+    };
+    let mut moved = false;
+    registry::update_locked_at(dir, name, |existing| {
+        Ok(existing
+            .filter(|record| in_scope(record, &older) || ambiguous_ours(record, &older))
+            .map(|record| {
+                moved = true;
+                VpsRecord {
+                    account: scope.account.clone(),
+                    ..record
+                }
+            }))
+    })
+    .with_context(|| format!("sprites: cannot move the ledger record for {name}"))?;
+    Ok(moved)
+}
+
 /// Mark `name` `ready` after a successful create.
 pub fn commit(scope: &OwnerScope, name: &str) -> Result<()> {
     commit_at(&registry::dir(), scope, name)
@@ -791,6 +834,47 @@ mod tests {
             );
             assert!(registry::read_checked_at(&dir, "sx-row").unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn claim_unversioned_moves_only_this_controllers_live_record() {
+        let (_state, dir) = ledger();
+        let to = other_account(); // same controller, the versioned account
+        let mut old = record(&scope(), "sx-a", "ready", 1234);
+        old.worktree = "/wt/a".into();
+        registry::write_at(dir.path(), &old).unwrap();
+        registry::write_at(
+            dir.path(),
+            &record(&other_owner(), "sx-foreign", "ready", 1),
+        )
+        .unwrap();
+        registry::write_at(dir.path(), &record(&scope(), "sx-gone", "disowned", 1)).unwrap();
+
+        assert!(claim_unversioned_at(dir.path(), &to, "acct1-a", "sx-a").unwrap());
+        let moved = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        old.account = to.account.clone();
+        assert_eq!(moved, old, "everything but the account is kept");
+        prove_owned_at(dir.path(), &to, "sx-a", &[]).unwrap();
+
+        for name in ["sx-a", "sx-foreign", "sx-gone", "sx-absent"] {
+            assert!(
+                !claim_unversioned_at(dir.path(), &to, "acct1-a", name).unwrap(),
+                "{name}"
+            );
+        }
+        for name in ["sx-foreign", "sx-gone"] {
+            let kept = registry::read_checked_at(dir.path(), name)
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.account, "acct1-a", "{name}");
+        }
+        assert!(
+            registry::read_checked_at(dir.path(), "sx-absent")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

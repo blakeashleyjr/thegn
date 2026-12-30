@@ -1607,6 +1607,73 @@ fn create_refuses_an_echoed_name_that_differs() {
     assert_eq!(ledger_state(&ledger, "newone"), None);
 }
 
+/// THE-4682: a record written before the account named the API version is moved
+/// to API version 2's account once that version is seen to hold the sprite.
+#[test]
+fn api_version_2_claims_its_older_record_before_reuse() {
+    let mock = start_mock();
+    let (older, ledger) = scoped(&mock.base_url, "tgtest1");
+    let base = scope().account;
+    thegn_svc::sprites::ledger::adopt_at(ledger.path(), &scope(), "tgtest1", 0).unwrap();
+    let versioned = OwnerScope {
+        owner: scope().owner,
+        account: "acct1-sprites-mock-v2".into(),
+    };
+    let provider = older
+        .with_api_version(2)
+        .with_scope(versioned.clone())
+        .with_unversioned_account(base);
+    rt().block_on(Provider::Sprites(provider).ensure_exists("tgtest1"))
+        .unwrap();
+    thegn_svc::sprites::ledger::prove_owned_at(ledger.path(), &versioned, "tgtest1", &[]).unwrap();
+}
+
+/// THE-4682: markers stamped before the account named the API version still
+/// recover a sprite for version 2, and other accounts' markers still refuse.
+#[test]
+fn api_version_2_accepts_its_older_creation_marker() {
+    for (base, adopted) in [(scope().account, true), ("acct1-unrelated".into(), false)] {
+        let mock = start_mock();
+        stamp_marker(&mock.base_url, "tgtest1", "ctl-other-instance", 0);
+        let (older, ledger) = scoped(&mock.base_url, "tgtest1");
+        let versioned = OwnerScope {
+            owner: scope().owner,
+            account: "acct1-sprites-mock-v2".into(),
+        };
+        // The mock serves files over version 1's endpoints only; the marker
+        // decision depends on the scope, not on the transport.
+        let provider = older
+            .with_scope(versioned.clone())
+            .with_unversioned_account(base);
+        let result = rt().block_on(Provider::Sprites(provider).ensure_exists("tgtest1"));
+        assert_eq!(result.is_ok(), adopted, "{result:?}");
+        assert_eq!(
+            thegn_svc::sprites::ledger::prove_owned_at(ledger.path(), &versioned, "tgtest1", &[])
+                .is_ok(),
+            adopted
+        );
+    }
+}
+
+/// THE-4682: a version 1 record is not taken by version 2 on the name alone.
+#[test]
+fn api_version_2_leaves_an_older_record_whose_sprite_it_lacks() {
+    let (base_url, deletes) = start_delete_mock_get(0, "404 Not Found");
+    let (older, ledger) = scoped(&base_url, "sx-v1");
+    thegn_svc::sprites::ledger::adopt_at(ledger.path(), &scope(), "sx-v1", 0).unwrap();
+    let provider = older
+        .with_api_version(2)
+        .with_scope(OwnerScope {
+            owner: scope().owner,
+            account: "acct1-sprites-mock-v2".into(),
+        })
+        .with_unversioned_account(scope().account);
+    rt().block_on(provider.destroy("sx-v1")).unwrap();
+    assert_eq!(*deletes.lock().unwrap(), 0, "no DELETE without proof");
+    thegn_svc::sprites::ledger::prove_owned_at(ledger.path(), &scope(), "sx-v1", &[])
+        .expect("the version 1 record survives");
+}
+
 #[test]
 fn destroy_of_an_adopted_sprite_sends_one_delete() {
     // The sprite exists (probe GET answers 200) but is not ours until adopted.

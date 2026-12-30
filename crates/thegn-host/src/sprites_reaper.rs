@@ -18,7 +18,14 @@
 //! - a `running` one is skipped and warned about once per sprite per process;
 //! - a `creating` record past `[lifecycle] stale_create_secs` whose sprite is absent, and a
 //!   `ready` record over 60 s old whose sprite is absent, are removed (the
-//!   same rules as `thegn env reap --provider sprites`).
+//!   same rules as `thegn env reap --provider sprites`);
+//! - unless the listing holds none of the account's recorded sprites and
+//!   several `ready` ones are gone: that is what a token now naming another
+//!   organisation looks like, so the records are kept and a warning says so.
+//!
+//! Records written before the account fingerprint named the Sprites API version
+//! are moved to their version's account first, on the listings' evidence (see
+//! [`unversioned_claims`]).
 //!
 //! Never creates, resumes or execs; no subprocess (soak exec ceiling 0). The
 //! `env reap` sprites lease is shared, so this never races an `--apply`.
@@ -39,6 +46,10 @@ const KIND: &str = "sprites";
 /// committed after the listing was taken).
 // mechanism: covers the race between the listing and a concurrent create's ledger write
 const ORPHAN_GRACE_SECS: i64 = 60;
+/// This many gone `ready` sprites, with no recorded sprite listed at all, read
+/// as a changed account rather than as that many deletions.
+// mechanism: one gone sprite is an ordinary external delete; "several" starts at two
+const ACCOUNT_CHANGE_MIN_GONE: usize = 2;
 
 /// Reaper tick interval from `[lifecycle] reaper_interval_secs` (floored).
 pub(crate) fn tick_interval(cfg: &Config) -> Duration {
@@ -167,6 +178,11 @@ pub(crate) fn reaper_enabled(cfg: &Config) -> bool {
 pub(crate) trait ReapApi {
     /// The ownership scope (`None` = no controller id or account).
     fn scope(&self) -> Option<OwnerScope>;
+    /// The account this env's older records may still be under
+    /// (`SpritesProvider::unversioned_account`).
+    fn unversioned_account(&self) -> Option<String> {
+        None
+    }
     /// The account's sprites, every page.
     fn listing(&self) -> Listing;
     /// `SpritesProvider::destroy`: its own ownership proof, then DELETE.
@@ -191,6 +207,10 @@ struct LiveSprites<'rt> {
 impl ReapApi for LiveSprites<'_> {
     fn scope(&self) -> Option<OwnerScope> {
         self.provider.scope().cloned()
+    }
+
+    fn unversioned_account(&self) -> Option<String> {
+        self.provider.unversioned_account().map(str::to_string)
     }
 
     fn listing(&self) -> Listing {
@@ -288,9 +308,23 @@ fn run_pass(cfg: &Config, envs: &[(String, EnvConfig)]) {
             }
         }
     }
+    for change in &summary.account_changes {
+        if first_account_change_warning(&change.account) {
+            thegn_core::msg::warn(&change.warning());
+        }
+    }
     if let Some(line) = summary.info_line() {
         thegn_core::msg::info(&line);
     }
+}
+
+/// Whether this process has not yet warned that `account` looks changed.
+fn first_account_change_warning(account: &str) -> bool {
+    static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    warned
+        .get_or_insert_with(HashSet::new)
+        .insert(account.to_string())
 }
 
 /// Whether this process has not yet warned about `name` running past its
@@ -396,6 +430,100 @@ pub(crate) fn classify(
     }
 }
 
+/// One account's listing, for [`unversioned_claims`].
+pub(crate) struct AccountListing<'a> {
+    pub scope: &'a OwnerScope,
+    /// The account's fingerprint before it named the API version, if different.
+    pub unversioned: Option<&'a str>,
+    /// The sprites of a complete listing (`None` = anything less).
+    pub rows: Option<&'a [SandboxInfo]>,
+}
+
+impl AccountListing<'_> {
+    fn lists(&self, name: &str) -> bool {
+        self.rows
+            .is_some_and(|rows| rows.iter().any(|row| row.id == name))
+    }
+}
+
+/// Which records still under an unversioned account belong to one of
+/// `accounts`: `(index into accounts, record name)` (pure).
+///
+/// Such a record does not say which API version made it, so the listings
+/// decide: it moves when the versioned account lists its sprite and the account
+/// it is under now does not. While the latter is configured but its listing is
+/// incomplete, nothing moves.
+pub(crate) fn unversioned_claims(
+    records: &[VpsRecord],
+    accounts: &[AccountListing<'_>],
+) -> Vec<(usize, String)> {
+    let mut claims = Vec::new();
+    for record in records {
+        if record.provider != LEDGER_PROVIDER || record.state == "disowned" {
+            continue;
+        }
+        let kept_by_current = accounts.iter().any(|account| {
+            account.scope.account == record.account
+                && (account.rows.is_none() || account.lists(&record.name))
+        });
+        if kept_by_current {
+            continue;
+        }
+        if let Some(index) = accounts.iter().position(|account| {
+            account.unversioned == Some(record.account.as_str())
+                && account.scope.owner == record.owner
+                && account.lists(&record.name)
+        }) {
+            claims.push((index, record.name.clone()));
+        }
+    }
+    claims
+}
+
+/// An account whose complete listing holds none of its recorded sprites.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AccountChange {
+    pub account: String,
+    pub envs: Vec<String>,
+    /// The `ready` records kept although their sprites are not listed.
+    pub gone: Vec<String>,
+}
+
+impl AccountChange {
+    fn warning(&self) -> String {
+        format!(
+            "none of the {} recorded sprites ({}) is in the Sprites account of [env.{}]; its token may now belong to another organisation, so their records are kept. Restore the earlier token to manage them, or if they are really gone: thegn env reap --provider sprites --apply",
+            self.gone.len(),
+            self.gone.join(", "),
+            self.envs.join("], [env."),
+        )
+    }
+}
+
+/// The names of the gone `ready` sprites when `recorded` against a complete
+/// listing looks like a changed account (pure; `None` = it does not).
+fn gone_with_account(
+    recorded: &[VpsRecord],
+    by_name: &BTreeMap<&str, &SandboxInfo>,
+    now_ms: i64,
+    stale_create_secs: u64,
+) -> Option<Vec<String>> {
+    if recorded
+        .iter()
+        .any(|record| by_name.contains_key(record.name.as_str()))
+    {
+        return None;
+    }
+    let gone: Vec<String> = recorded
+        .iter()
+        .filter(|record| {
+            classify(record, None, 0, now_ms, stale_create_secs) == Decision::ForgetOrphan
+        })
+        .map(|record| record.name.clone())
+        .collect();
+    (gone.len() >= ACCOUNT_CHANGE_MIN_GONE).then_some(gone)
+}
+
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Summary {
@@ -404,6 +532,7 @@ pub(crate) struct Summary {
     pub running: Vec<String>,
     pub kept: Vec<(String, String)>,
     pub failed: Vec<(String, String)>,
+    pub account_changes: Vec<AccountChange>,
 }
 
 impl Summary {
@@ -450,6 +579,7 @@ pub(crate) fn pass(
         policy: Vec<(bool, u64)>,
         api: &'e dyn ReapApi,
         scope: OwnerScope,
+        unversioned: Option<String>,
     }
     let mut accounts: BTreeMap<String, Account<'_>> = BTreeMap::new();
     let mut unresolved_env = false;
@@ -471,6 +601,7 @@ pub(crate) fn pass(
                 policy: Vec::new(),
                 api,
                 scope,
+                unversioned: api.unversioned_account(),
             });
         account.envs.push(env.name.clone());
         account
@@ -485,20 +616,38 @@ pub(crate) fn pass(
             "sprites reaper: an env has no buildable provider or ownership scope; lifetime destroys are disabled for this pass"
         );
     }
-    for account in accounts.values() {
+    // List every account first, so a create racing this pass has already
+    // written its intent when the ledger is read below.
+    let listed: Vec<(&Account<'_>, Option<Vec<SandboxInfo>>)> = accounts
+        .values()
+        .map(|account| {
+            let rows = match account.api.listing() {
+                Listing::Complete(rows) => Some(rows),
+                Listing::Partial(reason) | Listing::Unknown(reason) => {
+                    tracing::debug!(target: "thegn::provider", envs = ?account.envs, %reason, "sprites reaper: listing incomplete; no deletes");
+                    None
+                }
+            };
+            (account, rows)
+        })
+        .collect();
+    let views: Vec<AccountListing<'_>> = listed
+        .iter()
+        .map(|(account, rows)| AccountListing {
+            scope: &account.scope,
+            unversioned: account.unversioned.as_deref(),
+            rows: rows.as_deref(),
+        })
+        .collect();
+    let unclaimed = claim_unversioned_records(&views);
+    for (account, rows) in &listed {
         let lifetime = if unresolved_env {
             0
         } else {
             account_lifetime(&account.policy)
         };
-        // List first, so a create racing this pass has already written its
-        // intent when the ledger is read below.
-        let rows = match account.api.listing() {
-            Listing::Complete(rows) => rows,
-            Listing::Partial(reason) | Listing::Unknown(reason) => {
-                tracing::debug!(target: "thegn::provider", envs = ?account.envs, %reason, "sprites reaper: listing incomplete; no deletes");
-                continue;
-            }
+        let Some(rows) = rows else {
+            continue;
         };
         let owned = match ledger::owned(&account.scope) {
             Ok(owned) => owned,
@@ -509,6 +658,19 @@ pub(crate) fn pass(
         };
         let by_name: BTreeMap<&str, &SandboxInfo> =
             rows.iter().map(|row| (row.id.as_str(), row)).collect();
+        let gone = gone_with_account(&owned.recorded, &by_name, now_ms, stale_create_secs);
+        // An absent sprite proves nothing when the account may have changed, or
+        // while a record here may be another API version's.
+        let keep_absent = gone.is_some() || unclaimed.contains(&account.scope.account);
+        if let Some(gone) = gone {
+            let change = AccountChange {
+                account: account.scope.account.clone(),
+                envs: account.envs.clone(),
+                gone,
+            };
+            tracing::warn!(target: "thegn::provider", envs = ?change.envs, sprites = ?change.gone, "sprites reaper: a complete listing holds no recorded sprite; the account may have changed; records kept");
+            summary.account_changes.push(change);
+        }
         for record in &owned.recorded {
             let row = by_name.get(record.name.as_str()).copied();
             if record.state == "ready"
@@ -542,6 +704,7 @@ pub(crate) fn pass(
                         }
                     }
                 }
+                Decision::ForgetStaleCreating | Decision::ForgetOrphan if keep_absent => {}
                 decision @ (Decision::ForgetStaleCreating | Decision::ForgetOrphan) => {
                     match remove_record(&record.name, &account.scope, decision) {
                         Ok(true) => summary.forgotten.push(record.name.clone()),
@@ -553,6 +716,44 @@ pub(crate) fn pass(
         }
     }
     summary
+}
+
+/// Move the records [`unversioned_claims`] finds. Returns the unversioned
+/// accounts whose records may still belong to a versioned one (its listing was
+/// incomplete, or the ledger could not be read or written): no record there is
+/// judged by its sprite's absence in this pass.
+fn claim_unversioned_records(accounts: &[AccountListing<'_>]) -> HashSet<String> {
+    let mut unclaimed: HashSet<String> = accounts
+        .iter()
+        .filter(|account| account.rows.is_none())
+        .filter_map(|account| account.unversioned.map(str::to_string))
+        .collect();
+    if accounts.iter().all(|account| account.unversioned.is_none()) {
+        return unclaimed;
+    }
+    let view = match registry::list_checked() {
+        Ok(view) => view,
+        Err(error) => {
+            tracing::debug!(target: "thegn::provider", error = %format!("{error:#}"), "sprites reaper: ledger unreadable; no older record moved");
+            unclaimed.extend(
+                accounts
+                    .iter()
+                    .filter_map(|account| account.unversioned.map(str::to_string)),
+            );
+            return unclaimed;
+        }
+    };
+    for (index, name) in unversioned_claims(&view.records, accounts) {
+        let account = &accounts[index];
+        let Some(from) = account.unversioned else {
+            continue;
+        };
+        if let Err(error) = ledger::claim_unversioned(account.scope, from, &name) {
+            tracing::warn!(target: "thegn::provider", sprite = %name, error = %format!("{error:#}"), "sprites reaper: an older ledger record could not be moved to its API version's account");
+            unclaimed.insert(from.to_string());
+        }
+    }
+    unclaimed
 }
 
 /// Remove a record the pass judged stale, after re-reading it: it must still
@@ -1120,6 +1321,148 @@ mod tests {
         assert!(fake.destroys.lock().unwrap().is_empty());
         assert_eq!(summary.forgotten, vec!["sx-gone"]);
         assert!(registry::read_checked("sx-gone").unwrap().is_none());
+    }
+
+    /// THE-4682: a token that now names another organisation lists none of the
+    /// recorded sprites; that must not drop the only proof they are ours.
+    #[test]
+    fn pass_keeps_every_record_when_a_complete_listing_has_none_of_them() {
+        for rows in [Vec::new(), vec![row("someone-elses", Some("warm"))]] {
+            let _state = crate::testenv::IsolatedState::new();
+            let names = ["sx-a", "sx-b", "sx-c"];
+            for name in names {
+                write(name, "ready", NOW_S - 7200, "ctl-a");
+            }
+            write("sx-stale", "creating", NOW_S - 7200, "ctl-a");
+            let fake = fake(Listing::Complete(rows));
+            // Not opted in: record removal never needed the opt-in.
+            let summary = pass(
+                &[reap_env("sx", &fake, false, 0)],
+                &BoundSet::default(),
+                NOW_MS,
+            );
+            assert!(summary.forgotten.is_empty());
+            assert!(summary.failed.is_empty());
+            for name in names.into_iter().chain(["sx-stale"]) {
+                assert!(registry::read_checked(name).unwrap().is_some(), "{name}");
+            }
+            let [change] = summary.account_changes.as_slice() else {
+                panic!("one warning: {summary:?}");
+            };
+            assert_eq!(change.gone, names);
+            let warning = change.warning();
+            assert!(warning.contains("another organisation"), "{warning}");
+            assert!(warning.contains("[env.sx]"), "{warning}");
+            assert!(warning.contains("sx-a, sx-b, sx-c"), "{warning}");
+        }
+    }
+
+    /// One recorded sprite in the listing proves the account is the same one.
+    #[test]
+    fn pass_forgets_several_gone_records_when_another_is_listed() {
+        let _state = crate::testenv::IsolatedState::new();
+        for name in ["sx-a", "sx-b", "sx-live"] {
+            write(name, "ready", NOW_S - 7200, "ctl-a");
+        }
+        let fake = fake(Listing::Complete(vec![row("sx-live", Some("warm"))]));
+        let summary = pass(
+            &[reap_env("sx", &fake, false, 0)],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+        assert_eq!(summary.forgotten, vec!["sx-a", "sx-b"]);
+        assert!(summary.account_changes.is_empty());
+    }
+
+    /// An API version 2 env of the same token reference as `fake()`'s account.
+    struct Versioned(Arc<Fake>);
+
+    impl ReapApi for Versioned {
+        fn scope(&self) -> Option<OwnerScope> {
+            Some(OwnerScope {
+                account: "acct1-a-v2".into(),
+                ..scope()
+            })
+        }
+        fn unversioned_account(&self) -> Option<String> {
+            Some("acct1-a".into())
+        }
+        fn listing(&self) -> Listing {
+            self.0.listing()
+        }
+        fn destroy(&self, name: &str) -> Result<()> {
+            self.0.destroy(name)
+        }
+        fn renew_marker(&self, name: &str) -> Result<()> {
+            self.0.renew_marker(name)
+        }
+    }
+
+    fn versioned_env(name: &str, fake: &Arc<Fake>) -> ReapEnv<'static> {
+        ReapEnv {
+            name: name.into(),
+            api: Some(Box::new(Versioned(fake.clone())) as Box<dyn ReapApi>),
+            lifetime_reap: false,
+            max_lifetime_secs: 0,
+        }
+    }
+
+    fn account_of(name: &str) -> Option<String> {
+        registry::read_checked(name)
+            .unwrap()
+            .map(|record| record.account)
+    }
+
+    #[test]
+    fn older_records_move_to_the_api_version_that_lists_them() {
+        let _state = crate::testenv::IsolatedState::new();
+        for name in ["sx-one", "sx-two", "sx-both", "sx-gone"] {
+            write(name, "ready", NOW_S - 7200, "ctl-a");
+        }
+        let one = fake(Listing::Complete(vec![
+            row("sx-one", Some("warm")),
+            row("sx-both", Some("warm")),
+        ]));
+        let two = fake(Listing::Complete(vec![
+            row("sx-two", Some("warm")),
+            row("sx-both", Some("warm")),
+        ]));
+        let envs = [reap_env("one", &one, false, 0), versioned_env("two", &two)];
+        let summary = pass(&envs, &BoundSet::default(), NOW_MS);
+        assert_eq!(one.lists.load(Ordering::Relaxed), 1);
+        assert_eq!(two.lists.load(Ordering::Relaxed), 1, "each is listed");
+        assert_eq!(summary.forgotten, vec!["sx-gone"], "absent from both");
+        assert_eq!(account_of("sx-one").as_deref(), Some("acct1-a"));
+        assert_eq!(account_of("sx-both").as_deref(), Some("acct1-a"));
+        assert_eq!(account_of("sx-two").as_deref(), Some("acct1-a-v2"));
+    }
+
+    #[test]
+    fn older_records_survive_while_an_api_versions_listing_is_incomplete() {
+        let _state = crate::testenv::IsolatedState::new();
+        for name in ["sx-one", "sx-two"] {
+            write(name, "ready", NOW_S - 7200, "ctl-a");
+        }
+        let one = fake(Listing::Complete(vec![row("sx-one", Some("warm"))]));
+        let two = fake(Listing::Unknown("503".into()));
+        let envs = [reap_env("one", &one, false, 0), versioned_env("two", &two)];
+        let summary = pass(&envs, &BoundSet::default(), NOW_MS);
+        assert_eq!(summary, Summary::default());
+        assert_eq!(account_of("sx-two").as_deref(), Some("acct1-a"));
+    }
+
+    /// Switching an env to version 2 leaves the version 1 records alone: their
+    /// sprites still exist in the version 1 organisation.
+    #[test]
+    fn older_records_survive_without_an_env_that_lists_them() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-one", "ready", NOW_S - 7200, "ctl-a");
+        write("sx-two", "ready", NOW_S - 7200, "ctl-a");
+        let two = fake(Listing::Complete(vec![row("sx-two", Some("warm"))]));
+        let summary = pass(&[versioned_env("two", &two)], &BoundSet::default(), NOW_MS);
+        assert_eq!(summary, Summary::default());
+        assert_eq!(account_of("sx-one").as_deref(), Some("acct1-a"));
+        assert_eq!(account_of("sx-two").as_deref(), Some("acct1-a-v2"));
     }
 
     #[test]

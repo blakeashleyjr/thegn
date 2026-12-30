@@ -598,6 +598,11 @@ mod sprites {
     pub(super) trait SpritesReapApi {
         /// The ownership scope (`None` = no controller id or account).
         fn scope(&self) -> Option<OwnerScope>;
+        /// The account this env's older records may still be under
+        /// (`SpritesProvider::unversioned_account`).
+        fn unversioned_account(&self) -> Option<String> {
+            None
+        }
         /// The account's sprites, every page.
         fn listing(&self) -> Listing;
         /// Usage for each of `names` during the last 30 days, in order: one
@@ -616,6 +621,10 @@ mod sprites {
     impl SpritesReapApi for LiveSprites {
         fn scope(&self) -> Option<OwnerScope> {
             self.0.scope().cloned()
+        }
+
+        fn unversioned_account(&self) -> Option<String> {
+            self.0.unversioned_account().map(str::to_string)
         }
 
         fn listing(&self) -> Listing {
@@ -1001,11 +1010,40 @@ mod sprites {
 
         // 3. The ledger (all providers: a name another provider records is
         //    never treated as an unclaimed sprite record).
-        let view = registry::list_checked().map_err(|error| {
+        let mut view = registry::list_checked().map_err(|error| {
             anyhow::anyhow!(
                 "env reap: the ledger is unreadable ({error:#}); refusing to judge sprites"
             )
         })?;
+        // A record from before the account named the Sprites API version is
+        // judged under the account that lists its sprite. In memory only: the
+        // destroy and the background reaper move the record itself.
+        {
+            use crate::sprites_reaper::{AccountListing, unversioned_claims};
+            let unversioned: Vec<Option<String>> = listed
+                .iter()
+                .map(|(group, _)| group.api.and_then(|api| api.unversioned_account()))
+                .collect();
+            let views: Vec<AccountListing<'_>> = listed
+                .iter()
+                .zip(&unversioned)
+                .filter_map(|((group, listing), unversioned)| {
+                    Some(AccountListing {
+                        scope: group.scope.as_ref()?,
+                        unversioned: unversioned.as_deref(),
+                        rows: match listing {
+                            Listing::Complete(rows) => Some(rows),
+                            Listing::Partial { .. } | Listing::Unknown(_) => None,
+                        },
+                    })
+                })
+                .collect();
+            for (index, name) in unversioned_claims(&view.records, &views) {
+                for record in view.records.iter_mut().filter(|r| r.name == name) {
+                    record.account = views[index].scope.account.clone();
+                }
+            }
+        }
         let unreadable: BTreeSet<String> = view.unreadable.iter().cloned().collect();
         let mut notes = Vec::new();
         if !unreadable.is_empty() {
@@ -1663,6 +1701,66 @@ mod sprites {
                 worktree: String::new(),
             })
             .unwrap();
+        }
+
+        /// An API version 2 env of the same token reference as `fake()`'s account.
+        struct Versioned(Arc<Fake>);
+
+        impl SpritesReapApi for Versioned {
+            fn scope(&self) -> Option<OwnerScope> {
+                Some(OwnerScope {
+                    account: "acct1-a-v2".into(),
+                    ..scope()
+                })
+            }
+            fn unversioned_account(&self) -> Option<String> {
+                Some("acct1-a".into())
+            }
+            fn listing(&self) -> Listing {
+                self.0.listing()
+            }
+            fn usage_30d(
+                &self,
+                names: &[String],
+            ) -> Vec<Result<Option<thegn_svc::sprites::usage::SpriteUsage>>> {
+                self.0.usage_30d(names)
+            }
+            fn destroy(&self, name: &str) -> Result<()> {
+                self.0.destroy(name)
+            }
+        }
+
+        /// THE-4682: a version 2 sprite whose record predates versioned accounts
+        /// is not an orphan of the version 1 account.
+        #[test]
+        fn an_older_record_is_judged_under_the_api_version_that_lists_it() {
+            let _state = crate::testenv::IsolatedState::new();
+            let old_s = NOW_MS / 1000 - 7200;
+            write("sx-one", "ready", old_s, "ctl-a");
+            write("sx-two", "ready", old_s, "ctl-a");
+            let one = fake(Listing::Complete(vec![row("sx-one", None)]));
+            let two = fake(Listing::Complete(vec![row("sx-two", None)]));
+            let mut envs = envs(&one, 0);
+            envs.push(SpritesEnv {
+                name: "two".into(),
+                api: Some(Box::new(Versioned(two)) as Box<dyn SpritesReapApi>),
+                max_lifetime_secs: 0,
+                stale_create_secs: 3600,
+            });
+            let report = reap(
+                &envs,
+                APPLY_YES,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+            assert_eq!(report.accounts.len(), 2);
+            for account in &report.accounts {
+                assert_eq!(account.recorded, 1, "{account:?}");
+                assert!(account.entries.is_empty(), "{account:?}");
+            }
+            assert!(registry::read_checked("sx-two").unwrap().is_some());
         }
 
         fn no_tty(_: &str) -> Option<String> {

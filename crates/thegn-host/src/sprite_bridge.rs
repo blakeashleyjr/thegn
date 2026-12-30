@@ -174,6 +174,7 @@ fn select_provider(cfg: &Config, id: &str) -> Result<(Provider, String)> {
         .and_then(|record| ledger_owner_env(&record.owner));
     let mut candidates = Vec::new();
     let mut providers = Vec::new();
+    let mut unversioned = Vec::new();
     for (name, envc) in cfg
         .env
         .iter()
@@ -181,12 +182,18 @@ fn select_provider(cfg: &Config, id: &str) -> Result<(Provider, String)> {
     {
         let provider = crate::provider_factory::provider_for_named(&envc.provider, id);
         let account = provider.as_ref().and_then(|provider| match provider {
-            Provider::Sprites(provider) => provider.scope().map(|scope| scope.account.clone()),
+            Provider::Sprites(provider) => {
+                if let Some(base) = provider.unversioned_account() {
+                    unversioned.push((candidates.len(), base.to_string()));
+                }
+                provider.scope().map(|scope| scope.account.clone())
+            }
             _ => None,
         });
         candidates.push((name.clone(), account));
         providers.push(provider);
     }
+    match_unversioned_account(&mut candidates, &unversioned, record_account);
     let selected = pick_sprites_env_named(id, &candidates, record_account, owner_env.as_deref())
         .map_err(|error| anyhow!(error))?;
     let env_name = candidates[selected].0.clone();
@@ -320,6 +327,33 @@ fn write_stdout_line(line: &str) {
 // ---------------------------------------------------------------------------
 // Pure decisions (unit-tested). The streaming below only wires them up.
 // ---------------------------------------------------------------------------
+
+/// A ledger record from before the account named the Sprites API version, not
+/// yet moved to its version's account, matches no candidate: match it against
+/// each candidate's account without the version (`unversioned`: candidate index
+/// and that account) instead. A record some candidate matches is left alone.
+fn match_unversioned_account(
+    candidates: &mut [(String, Option<String>)],
+    unversioned: &[(usize, String)],
+    record_account: Option<&str>,
+) {
+    let Some(record_account) = record_account else {
+        return;
+    };
+    if candidates
+        .iter()
+        .any(|(_, account)| account.as_deref() == Some(record_account))
+    {
+        return;
+    }
+    for (index, base) in unversioned {
+        if base == record_account
+            && let Some((_, account)) = candidates.get_mut(*index)
+        {
+            *account = Some(base.clone());
+        }
+    }
+}
 
 /// Which candidate env serves a sprite. `candidates` contains the env name and
 /// the provider account fingerprint, when that provider could be built.
@@ -1259,8 +1293,9 @@ mod tests {
         EXIT_REMOTE_LOST, ExecControl, ExecFrame, FromTty, REATTACH_BUDGET_RESET, RemoteModes,
         STREAM_ENDED, StreamEnd, StreamIo, WAKE_NOTICE_AFTER, attempts_after_stream,
         coalesce_input, encode_input, explained_lost_line, hold_ceiling, hold_task_from, lost_line,
-        pick_sprites_env, pick_sprites_env_named, pty_size, pump, reattach_line, reconnect_delays,
-        should_reattach, stream_frames, stream_session, tty_env, tty_mode, with_slow_notice,
+        match_unversioned_account, pick_sprites_env, pick_sprites_env_named, pty_size, pump,
+        reattach_line, reconnect_delays, should_reattach, stream_frames, stream_session, tty_env,
+        tty_mode, with_slow_notice,
     };
     use std::cell::Cell;
     use std::time::Duration;
@@ -1714,6 +1749,29 @@ mod tests {
         let seen = remote.await.unwrap();
         assert_eq!(seen.first(), Some(&ExecControl::Stdin(b"keep".to_vec())));
         assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn an_older_record_matches_its_env_by_the_unversioned_account() {
+        let base = || {
+            vec![
+                ("one".to_string(), Some("acct".to_string())),
+                ("two".to_string(), Some("acct-v2".to_string())),
+            ]
+        };
+        let unversioned = [(1, "acct".to_string())];
+        // Env "one" still uses that account: the record stays its own.
+        let mut both = base();
+        match_unversioned_account(&mut both, &unversioned, Some("acct"));
+        assert_eq!(both, base());
+        // Only the version 2 env is configured.
+        let mut only_two = base().split_off(1);
+        match_unversioned_account(&mut only_two, &[(0, "acct".into())], Some("acct"));
+        assert_eq!(pick_sprites_env(&only_two, Some("acct")), Ok(0));
+        // Another account's record still matches nothing.
+        let mut other = base().split_off(1);
+        match_unversioned_account(&mut other, &[(0, "acct".into())], Some("acct-x"));
+        assert!(pick_sprites_env(&other, Some("acct-x")).is_err());
     }
 
     #[test]
