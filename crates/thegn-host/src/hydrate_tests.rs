@@ -411,10 +411,7 @@ fn dormant_missing_checkout_membership_is_cached_until_prune_probe_refresh() {
 #[test]
 fn hydration_reads_activity_snapshot_once() {
     let dir = tempfile::tempdir().unwrap();
-    let _env = thegn_core::testenv::EnvGuard::set(&[(
-        "THEGN_DIR",
-        dir.path().to_str().unwrap(),
-    )]);
+    let _env = thegn_core::testenv::EnvGuard::set(&[("THEGN_DIR", dir.path().to_str().unwrap())]);
     let db = thegn_core::db::Db::open_memory().unwrap();
     db.put_worktree("app/home", "/tmp/repo", "/tmp/app", "main", None, None)
         .unwrap();
@@ -435,8 +432,8 @@ fn hydration_reads_activity_snapshot_once() {
     );
     assert_eq!(
         thegn_core::activity::snapshot_load_count() - before,
-        1,
-        "hydration must read activity.json once and share it with lifecycle and attention"
+        0,
+        "the poll returns the entries it saved; lifecycle and attention must share them, not re-read activity.json"
     );
 }
 
@@ -590,6 +587,78 @@ fn hydration_reports_quarantine_reconcile_failure_and_keeps_uncontested_rows() {
 #[test]
 fn config_source_path_is_none_until_set() {
     assert!(super::config_source_path().is_none());
+}
+
+/// The CLI loader and hydration must build the same clamped config from the
+/// same file and `--set` layers. `CONFIG_SOURCE` is first-set-wins, so each
+/// case runs in a re-executed child process with its own cell.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short-lived test child, never on the event loop"
+)]
+fn cli_and_hydration_load_the_same_clamped_config() {
+    for case in ["bare", "preview", "set"] {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "hydrate::tests::cli_and_hydration_load_the_same_clamped_config_child",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("THEGN_CONFIG_LOADERS_CASE", case)
+                .env("THEGN_CHANNEL", "stable")
+                .env_remove("THEGN_PROFILE")
+                .output()
+                .expect("start config loader child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // "1 passed" also catches a renamed child that matches no test.
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "case {case} failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_and_hydration_load_the_same_clamped_config_child() {
+    use thegn_core::config::{Config, ProcessEnv};
+
+    let Ok(case) = std::env::var("THEGN_CONFIG_LOADERS_CASE") else {
+        return;
+    };
+    let (preview, overrides, kept) = match case.as_str() {
+        "bare" => ("", vec![], false),
+        "preview" => ("preview = true\n", vec![], true),
+        "set" => ("", vec!["lead.preview=true".to_string()], true),
+        other => panic!("unknown case {other}"),
+    };
+    let state = crate::testenv::IsolatedState::new();
+    let path = state.root().join("loaders.toml");
+    let body = format!(
+        "[[agents]]\nname = \"loader-agent\"\ncommand = \"claude\"\n\
+         [lead]\nagent = \"loader-agent\"\n{preview}"
+    );
+    std::fs::write(&path, body).expect("write config file");
+    let channel = crate::channel_state::resolve_and_install();
+    assert_eq!(channel, thegn_core::channel::Channel::Stable);
+
+    let mut cli = Config::load_layered(&ProcessEnv, &overrides, Some(path.clone()));
+    thegn_core::host_config::merge_db_hosts(&mut cli);
+    crate::channel_state::clamp_and_record(&mut cli, channel);
+
+    super::set_config_source(overrides, Some(path));
+    let hydration = super::load_hydration_config();
+
+    assert_eq!(cli.lead.is_some(), kept, "case {case}");
+    // Proves the file was read: a failed load falls back to the defaults.
+    assert!(cli.agents.iter().any(|agent| agent.name == "loader-agent"));
+    assert_eq!(
+        serde_json::to_value(&cli).expect("serialize CLI config"),
+        serde_json::to_value(&hydration).expect("serialize hydration config")
+    );
 }
 
 #[test]
@@ -5109,4 +5178,56 @@ fn notification_scope_is_per_hydrated_panel() {
     assert_eq!(widened_a.notifications.len(), 2);
     assert_eq!(pane_b.notifications.len(), 1);
     assert_eq!(pane_b.notifications[0].source_ref, "B-1");
+}
+
+/// Ask for a refresh the way the event loop does, with no waker or heal gate.
+fn ask_for_refresh() -> tokio_mpsc::UnboundedReceiver<(u64, FrameModel)> {
+    let (tx, rx) = tokio_mpsc::unbounded_channel();
+    request_model_refresh(
+        tx,
+        7,
+        Session::default(),
+        None,
+        HydrateHints::default(),
+        None,
+    );
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_model_refresh_is_a_noop_in_remote_mode() {
+    let _remote = crate::remote_mode::set_for_test();
+    let mut rx = ask_for_refresh();
+    // The only sender went into the call. A closed, empty channel means it was
+    // dropped there: no worker holds one, so no model can arrive later either.
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio_mpsc::error::TryRecvError::Disconnected)
+    ));
+}
+
+#[test]
+fn request_model_refresh_builds_a_model_in_local_mode() {
+    let _state = crate::testenv::IsolatedState::new();
+    let rt = tokio::runtime::Runtime::new().expect("test runtime");
+    let (generation, _model) = rt
+        .block_on(async {
+            let mut rx = ask_for_refresh();
+            tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await
+        })
+        .expect("a local refresh answers")
+        .expect("with a model");
+    assert_eq!(generation, 7);
+}
+
+#[test]
+fn a_remote_client_starts_with_an_empty_session_and_no_database() {
+    let state = crate::testenv::IsolatedState::new();
+    let _remote = crate::remote_mode::set_for_test();
+    let (session, seeded, db) = load_or_seed_session_with_db(
+        std::path::Path::new("/"),
+        &thegn_core::config::Config::default(),
+    );
+    assert!(session.worktrees.is_empty() && !seeded && db.is_none());
+    assert!(!state.state_home().join("thegn/thegn.db").exists());
 }

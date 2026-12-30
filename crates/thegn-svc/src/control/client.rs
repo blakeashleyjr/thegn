@@ -229,6 +229,9 @@ pub struct ControlClient {
     #[cfg(feature = "iroh")]
     iroh_session: Option<std::sync::Arc<IrohSession>>,
     limits: ControlLimits,
+    /// What the daemon is known to have received as each attach's size. Shared
+    /// by clones, so it outlives the connection a reconnect replaces.
+    attach_sizes: AttachSizes,
 }
 
 /// A policy-configured control transport could not be initialized.
@@ -619,6 +622,118 @@ enum StreamMode {
     Views,
 }
 
+/// How many attaches' sizes one client remembers.
+// mechanism: bounds a client's memory; a forgotten attach only loses its resend
+const MAX_ATTACH_SIZES: usize = 256;
+
+type AttachSizeCell = std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>;
+
+struct AttachSizeEntry {
+    session: String,
+    client_id: String,
+    server: AttachSizeCell,
+}
+
+/// The size the daemon is known to have received from each interactive attach,
+/// by session and attach client id, least recently attached first. A cell holds
+/// `None` while a resize written to a socket is unproven.
+#[derive(Clone, Default)]
+struct AttachSizes(std::sync::Arc<std::sync::Mutex<Vec<AttachSizeEntry>>>);
+
+impl AttachSizes {
+    /// The remembered size cell of a reconnecting attach, if there is one.
+    fn recall(&self, session: &str, client_id: &str) -> Option<AttachSizeCell> {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = entries
+            .iter()
+            .position(|e| e.session == session && e.client_id == client_id)?;
+        let entry = entries.remove(at);
+        let server = entry.server.clone();
+        entries.push(entry);
+        Some(server)
+    }
+
+    /// Start afresh, with nothing known yet, for a first attach.
+    fn record(&self, session: &str, client_id: &str) -> AttachSizeCell {
+        let server = AttachSizeCell::default();
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|e| !(e.session == session && e.client_id == client_id));
+        if entries.len() >= MAX_ATTACH_SIZES {
+            entries.remove(0);
+        }
+        entries.push(AttachSizeEntry {
+            session: session.to_owned(),
+            client_id: client_id.to_owned(),
+            server: server.clone(),
+        });
+        server
+    }
+}
+
+/// One connection's part in tracking the size the daemon received. A write to a
+/// dying socket succeeds, so each resize is followed by a ping carrying its
+/// number: the daemon reads messages in order, and the pong proves it read the
+/// resize.
+struct ResizeProof {
+    server: AttachSizeCell,
+    written: u64,
+    unproven: Option<(u16, u16)>,
+}
+
+impl ResizeProof {
+    fn new(server: AttachSizeCell) -> Self {
+        Self {
+            server,
+            written: 0,
+            unproven: None,
+        }
+    }
+
+    fn set(&self, size: Option<(u16, u16)>) {
+        *self.server.lock().unwrap_or_else(|e| e.into_inner()) = size;
+    }
+
+    /// Called before the write: a failed one may still have been received.
+    /// Repeating the size already known, or already waiting for its proof,
+    /// leaves the daemon's last size from this client the same.
+    fn writing(&mut self, size: (u16, u16)) {
+        if *self.server.lock().unwrap_or_else(|e| e.into_inner()) == Some(size) {
+            self.unproven = None;
+            return;
+        }
+        if self.unproven == Some(size) {
+            return;
+        }
+        self.written += 1;
+        self.unproven = Some(size);
+        self.set(None);
+    }
+
+    /// What a ping must carry. A peer may answer only the latest ping, so the
+    /// liveness pings carry the outstanding number too.
+    fn ping_payload(&self) -> Vec<u8> {
+        match self.unproven {
+            Some(_) => self.written.to_be_bytes().to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    fn pong(&mut self, payload: &[u8]) {
+        if payload == self.written.to_be_bytes()
+            && let Some(size) = self.unproven.take()
+        {
+            self.set(Some(size));
+        }
+    }
+}
+
+/// What one connection's pump sends upstream: the caller's queued controls and
+/// the tracking of the resizes among them.
+struct Upstream {
+    ctrl: tokio_mpsc::Receiver<AttachControl>,
+    proof: Option<ResizeProof>,
+}
+
 struct StreamGuard {
     mode: StreamMode,
     last_seq: Option<u64>,
@@ -943,6 +1058,7 @@ impl ControlClient {
             #[cfg(feature = "iroh")]
             iroh_session,
             limits,
+            attach_sizes: AttachSizes::default(),
         }
     }
 
@@ -1357,7 +1473,8 @@ impl ControlClient {
     pub async fn worktrees(&self) -> Result<Vec<super::WorktreeInfo>> {
         let mut v = self.request_long("GET", "/v1/worktrees", None).await?;
         Ok(serde_json::from_value(take_required_array(
-            &mut v, "worktrees",
+            &mut v,
+            "worktrees",
         )?)?)
     }
 
@@ -2284,7 +2401,7 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx, None).await?;
             }
             ControlAddr::Tcp { addr, .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -2301,7 +2418,7 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx, None).await?;
             }
             ControlAddr::HttpOrigin { .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -2315,7 +2432,7 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx, None).await?;
             }
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { .. } => {
@@ -2331,7 +2448,7 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx, None).await?;
             }
         }
         Ok(AttachStream {
@@ -2437,6 +2554,14 @@ impl ControlClient {
         }
         let req = req.body(()).context("build attach request")?;
 
+        // An observer never sizes the PTY.
+        let server_size = match (observer, include_history) {
+            (true, _) => None,
+            (false, true) => Some(self.attach_sizes.record(session, client_id)),
+            (false, false) => self.attach_sizes.recall(session, client_id),
+        };
+        let proof = server_size.clone().map(ResizeProof::new);
+
         let connect = self.limits.connect_timeout;
         let (frame_tx, frame_rx) = tokio_mpsc::channel::<EventFrame>(256);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<AttachControl>(64);
@@ -2465,7 +2590,7 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx, proof).await?;
             }
             ControlAddr::Tcp { addr, .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -2482,7 +2607,7 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx, proof).await?;
             }
             ControlAddr::HttpOrigin { .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -2496,7 +2621,7 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx, proof).await?;
             }
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { .. } => {
@@ -2512,7 +2637,20 @@ impl ControlClient {
                     Ok(ws)
                 })
                 .await?;
-                start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx).await?;
+                start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx, proof).await?;
+            }
+        }
+        if let Some(server) = server_size {
+            let mut known = server.lock().unwrap_or_else(|e| e.into_inner());
+            if include_history {
+                // The attach request itself carried this size.
+                *known = Some((rows, cols));
+            } else if *known != Some((rows, cols)) {
+                // The attach kept the shared PTY's size, and this client's
+                // latest one may never have arrived: send it once, first.
+                if let Err(error) = ctrl_tx.try_send(AttachControl::Resize { rows, cols }) {
+                    tracing::debug!(target: "thegn::control", %error, "missed resize not sent; the next reconnect retries it");
+                }
             }
         }
         Ok(AttachStream {
@@ -2845,6 +2983,7 @@ async fn start_attach<S>(
     mode: StreamMode,
     liveness: Option<Liveness>,
     end_tx: tokio::sync::oneshot::Sender<StreamEnd>,
+    proof: Option<ResizeProof>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2918,7 +3057,8 @@ where
     let pump_frames = frames.clone();
     queue_hello_before_pump(&frames, hello, move || {
         tokio::spawn(async move {
-            let end = pump_attach_inner(ws, &pump_frames, ctrl, mode, liveness).await;
+            let upstream = Upstream { ctrl, proof };
+            let end = pump_attach_inner(ws, &pump_frames, upstream, mode, liveness).await;
             Result::ok(end_tx.send(end));
         });
     })
@@ -2978,7 +3118,7 @@ async fn queue_hello_before_pump(
 async fn pump_attach_inner<S>(
     mut ws: Ws<S>,
     frames: &tokio_mpsc::Sender<EventFrame>,
-    mut ctrl: tokio_mpsc::Receiver<AttachControl>,
+    mut upstream: Upstream,
     mode: StreamMode,
     liveness: Option<Liveness>,
 ) -> StreamEnd
@@ -3009,7 +3149,7 @@ where
                                 charge,
                                 &mut budget,
                                 &mut ws,
-                                &mut ctrl,
+                                &mut upstream,
                                 liveness,
                             )
                             .await
@@ -3029,7 +3169,10 @@ where
                 Some(Ok(Message::Close(frame))) => return close_frame_end(frame.as_ref()),
                 None => return StreamEnd::TransportLost("websocket ended without a close frame".into()),
                 Some(Ok(Message::Text(_))) => return StreamEnd::Protocol("text message on control stream".into()),
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
+                Some(Ok(message @ (Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
+                    if let (Message::Pong(payload), Some(proof)) = (&message, &mut upstream.proof) {
+                        proof.pong(payload);
+                    }
                     idle_deadline = liveness.map(|l| tokio::time::Instant::now() + l.read_idle);
                 }
                 Some(Err(e)) => {
@@ -3043,13 +3186,13 @@ where
                     };
                 }
             },
-            c = ctrl.recv() => {
+            c = upstream.ctrl.recv() => {
                 let sent = match idle_deadline {
-                    Some(deadline) => match tokio::time::timeout_at(deadline, send_attach_control(&mut ws, c)).await {
+                    Some(deadline) => match tokio::time::timeout_at(deadline, send_attach_control(&mut ws, c, &mut upstream.proof)).await {
                         Ok(sent) => sent,
                         Err(_) => return StreamEnd::LivenessTimeout,
                     },
-                    None => send_attach_control(&mut ws, c).await,
+                    None => send_attach_control(&mut ws, c, &mut upstream.proof).await,
                 };
                 if !sent {
                     return StreamEnd::ConsumerGone;
@@ -3057,7 +3200,9 @@ where
             },
             _ = async { tokio::time::sleep_until(idle_deadline.expect("enabled with liveness")).await }, if liveness.is_some() => return StreamEnd::LivenessTimeout,
             _ = async { if let Some(interval) = &mut ping { interval.tick().await; } }, if liveness.is_some() => {
-                let send = ws.send(Message::Ping(Vec::new().into()));
+                let send = ws.send(Message::Ping(
+                    upstream.proof.as_ref().map(ResizeProof::ping_payload).unwrap_or_default().into(),
+                ));
                 let result = tokio::time::timeout_at(idle_deadline.expect("enabled with liveness"), send).await;
                 match result {
                     Err(_) => return StreamEnd::LivenessTimeout,
@@ -3078,7 +3223,7 @@ async fn send_frame_while_servicing_control<S>(
     charge: usize,
     budget: &mut ByteBudget,
     ws: &mut Ws<S>,
-    ctrl: &mut tokio_mpsc::Receiver<AttachControl>,
+    upstream: &mut Upstream,
     liveness: Option<Liveness>,
 ) -> Result<bool, StreamEnd>
 where
@@ -3093,16 +3238,16 @@ where
                 }
                 Err(_) => return Ok(false),
             },
-            control = ctrl.recv() => {
+            control = upstream.ctrl.recv() => {
                 let sent = match liveness {
                     Some(liveness) => {
                         let deadline = tokio::time::Instant::now() + liveness.read_idle;
-                        match tokio::time::timeout_at(deadline, send_attach_control(ws, control)).await {
+                        match tokio::time::timeout_at(deadline, send_attach_control(ws, control, &mut upstream.proof)).await {
                             Ok(sent) => sent,
                             Err(_) => return Err(StreamEnd::LivenessTimeout),
                         }
                     }
-                    None => send_attach_control(ws, control).await,
+                    None => send_attach_control(ws, control, &mut upstream.proof).await,
                 };
                 if !sent {
                     return Ok(false);
@@ -3112,7 +3257,11 @@ where
     }
 }
 
-async fn send_attach_control<S>(ws: &mut Ws<S>, control: Option<AttachControl>) -> bool
+async fn send_attach_control<S>(
+    ws: &mut Ws<S>,
+    control: Option<AttachControl>,
+    proof: &mut Option<ResizeProof>,
+) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -3120,10 +3269,24 @@ where
     match control {
         Some(AttachControl::Input(bytes)) => ws.send(Message::Binary(bytes.into())).await.is_ok(),
         Some(AttachControl::Resize { rows, cols }) => {
+            if let Some(proof) = proof {
+                proof.writing((rows, cols));
+            }
             let text = json!({ "type": "resize", "rows": rows, "cols": cols });
-            ws.send(Message::Text(text.to_string().into()))
+            if ws
+                .send(Message::Text(text.to_string().into()))
                 .await
-                .is_ok()
+                .is_err()
+            {
+                return false;
+            }
+            match proof {
+                Some(proof) if proof.unproven.is_some() => ws
+                    .send(Message::Ping(proof.ping_payload().into()))
+                    .await
+                    .is_ok(),
+                _ => true,
+            }
         }
         Some(AttachControl::Command(text)) => ws.send(Message::Text(text.into())).await.is_ok(),
         Some(AttachControl::Close) | None => {
@@ -3668,6 +3831,7 @@ mod tests {
             },
             None,
             end_tx,
+            None,
         )
         .await
         .unwrap();
@@ -3738,7 +3902,10 @@ mod tests {
         let end = pump_attach_inner(
             ws,
             &frames,
-            ctrl_rx,
+            Upstream {
+                ctrl: ctrl_rx,
+                proof: None,
+            },
             StreamMode::Layout {
                 session: "s1".into(),
             },
@@ -3765,8 +3932,7 @@ mod tests {
                 reason: "".into(),
             }),
             Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                code:
-                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
                 reason: "".into(),
             }),
         ] {
@@ -3776,7 +3942,10 @@ mod tests {
             let end = pump_attach_inner(
                 ws,
                 &frames,
-                ctrl_rx,
+                Upstream {
+                    ctrl: ctrl_rx,
+                    proof: None,
+                },
                 StreamMode::Events {
                     filter: FeedFilter::default(),
                 },
@@ -3813,6 +3982,7 @@ mod tests {
             },
             None,
             end_tx,
+            None,
         )
         .await
         .expect_err("a close before Hello is a refusal");
@@ -3877,7 +4047,7 @@ mod tests {
             .unwrap();
         let (frames, _receiver) = tokio_mpsc::channel(1);
         frames.send(EventFrame::Sessions).await.unwrap();
-        let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel(1);
+        let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
         ctrl_tx.send(AttachControl::Close).await.unwrap();
 
         let delivered = send_frame_while_servicing_control(
@@ -3886,7 +4056,10 @@ mod tests {
             0,
             &mut ByteBudget::new(STREAM_BYTE_BUDGET),
             &mut ws,
-            &mut ctrl_rx,
+            &mut Upstream {
+                ctrl: ctrl_rx,
+                proof: None,
+            },
             None,
         )
         .await;
@@ -3954,7 +4127,7 @@ mod tests {
             .await
             .unwrap()
             .send(EventFrame::Sessions);
-        let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel(1);
+        let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
         ctrl_tx.send(AttachControl::Close).await.unwrap();
 
         let delivered = send_frame_while_servicing_control(
@@ -3963,7 +4136,10 @@ mod tests {
             6,
             &mut budget,
             &mut ws,
-            &mut ctrl_rx,
+            &mut Upstream {
+                ctrl: ctrl_rx,
+                proof: None,
+            },
             None,
         )
         .await;
@@ -4016,7 +4192,10 @@ mod tests {
             pump_attach_inner(
                 ws,
                 &frames,
-                ctrl_rx,
+                Upstream {
+                    ctrl: ctrl_rx,
+                    proof: None,
+                },
                 StreamMode::Attach {
                     session: "s1".into(),
                 },
@@ -4319,6 +4498,7 @@ mod tests {
             },
             None,
             end_tx,
+            None,
         )
         .await
         .unwrap();
@@ -4412,6 +4592,7 @@ mod tests {
             },
             None,
             end_tx,
+            None,
         )
         .await
         .unwrap();
@@ -4477,6 +4658,7 @@ mod tests {
             },
             None,
             end_tx,
+            None,
         )
         .await
         .unwrap();
@@ -4551,6 +4733,7 @@ mod tests {
                 read_idle: Duration::from_millis(150),
             }),
             end_tx,
+            None,
         )
         .await
         .unwrap();
@@ -4618,6 +4801,7 @@ mod tests {
             },
             None,
             end_tx,
+            None,
         )
         .await
         .unwrap();
@@ -4765,10 +4949,7 @@ mod tests {
             path if path.ends_with("/snapshot") => {
                 client.snapshot("s1").await.map(|_| Value::Bool(true))
             }
-            "/v1/sessions/s1/model" => client
-                .session_model("s1")
-                .await
-                .map(|_| Value::Bool(true)),
+            "/v1/sessions/s1/model" => client.session_model("s1").await.map(|_| Value::Bool(true)),
             "/v1/sessions/s1/layout/apply" => client
                 .apply_layout(&ApplyLayoutRequest {
                     session_id: "s1".into(),
@@ -4872,6 +5053,7 @@ mod tests {
             #[cfg(feature = "iroh")]
             iroh_session: None,
             limits: ControlLimits::default(),
+            attach_sizes: AttachSizes::default(),
         };
 
         let error = client
@@ -5446,7 +5628,11 @@ mod tests {
                 ("/v1/sessions/s1/model", model_match.as_slice(), true),
                 ("/v1/sessions/s1/model", model_other.as_slice(), false),
                 ("/v1/sessions/s1/layout/apply", delta_match.as_slice(), true),
-                ("/v1/sessions/s1/layout/apply", delta_other.as_slice(), false),
+                (
+                    "/v1/sessions/s1/layout/apply",
+                    delta_other.as_slice(),
+                    false,
+                ),
             ] {
                 let result = tokio::time::timeout(
                     Duration::from_secs(3),
@@ -5513,15 +5699,19 @@ mod tests {
         assert!(response["items"].is_null());
 
         let mut missing = serde_json::json!({});
-        assert!(take_required_array(&mut missing, "items")
-            .unwrap_err()
-            .to_string()
-            .contains("missing required `items` field"));
+        assert!(
+            take_required_array(&mut missing, "items")
+                .unwrap_err()
+                .to_string()
+                .contains("missing required `items` field")
+        );
         let mut wrong_shape = serde_json::json!({"items": {}});
-        assert!(take_required_array(&mut wrong_shape, "items")
-            .unwrap_err()
-            .to_string()
-            .contains("was not an array"));
+        assert!(
+            take_required_array(&mut wrong_shape, "items")
+                .unwrap_err()
+                .to_string()
+                .contains("was not an array")
+        );
     }
 
     #[test]
@@ -6522,6 +6712,195 @@ mod tests {
             task.await.unwrap(),
             "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false&resize=keep HTTP/1.1"
         );
+    }
+
+    // ---- THE-4628: the latest size survives a reconnect ----
+
+    /// What one scripted attach connection does after its greeting.
+    #[derive(Clone, Copy)]
+    enum SizeServer {
+        /// Read up to the first resize and vanish without answering its ping.
+        DieAfterResize,
+        /// Read the first resize, answer its ping, then close.
+        ProveResize,
+        /// Read up to the first keystroke, then close.
+        UntilInput,
+    }
+
+    /// Serve one connection per script entry and return the resizes each read.
+    async fn size_server(
+        script: Vec<SizeServer>,
+    ) -> (ControlClient, tokio::task::JoinHandle<Vec<Vec<Value>>>) {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for step in script {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let hello = EventFrame::Hello(Hello {
+                    proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
+                    server: "daemon".into(),
+                    features: Vec::new(),
+                    scopes: vec![],
+                    limits: Box::default(),
+                });
+                ws.send(Message::Binary(hello.encode().into()))
+                    .await
+                    .unwrap();
+                let mut resizes = Vec::new();
+                loop {
+                    match ws.next().await.unwrap().unwrap() {
+                        Message::Text(text) => {
+                            resizes.push(serde_json::from_str(&text).unwrap());
+                            if matches!(step, SizeServer::DieAfterResize) {
+                                break;
+                            }
+                        }
+                        Message::Ping(_) if matches!(step, SizeServer::ProveResize) => {
+                            // Reading the ping queued its pong; send that first.
+                            ws.flush().await.unwrap();
+                            ws.close(None).await.unwrap();
+                            break;
+                        }
+                        Message::Binary(_) => break,
+                        _ => {}
+                    }
+                }
+                seen.push(resizes);
+            }
+            seen
+        });
+        let client = ControlClient::new(ControlAddr::Tcp {
+            addr: addr.to_string(),
+            token: "t".into(),
+        });
+        (client, server)
+    }
+
+    fn resize_json(rows: u16, cols: u16) -> Value {
+        json!({ "type": "resize", "rows": rows, "cols": cols })
+    }
+
+    async fn type_and_wait(stream: AttachStream) {
+        stream
+            .control
+            .send(AttachControl::Input(b"x".to_vec()))
+            .await
+            .unwrap();
+        stream.end.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_sends_a_size_changed_while_disconnected_exactly_once() {
+        let (client, server) = size_server(vec![SizeServer::UntilInput; 3]).await;
+        type_and_wait(client.attach("s1", "c1", 24, 80, false).await.unwrap()).await;
+        // A clone, as the pane source hands out for every reconnect.
+        let again = client.clone();
+        type_and_wait(
+            again
+                .attach_opts("s1", "c1", 50, 132, false, false)
+                .await
+                .unwrap(),
+        )
+        .await;
+        // Another attach client id never inherits this one's size.
+        type_and_wait(
+            again
+                .attach_opts("s1", "c2", 9, 9, false, false)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            server.await.unwrap(),
+            vec![vec![], vec![resize_json(50, 132)], vec![]]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_without_a_size_change_sends_no_resize() {
+        let (client, server) = size_server(vec![SizeServer::UntilInput; 2]).await;
+        type_and_wait(client.attach("s1", "c1", 24, 80, false).await.unwrap()).await;
+        type_and_wait(
+            client
+                .attach_opts("s1", "c1", 24, 80, false, false)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(server.await.unwrap(), vec![Vec::<Value>::new(), vec![]]);
+    }
+
+    #[tokio::test]
+    async fn reconnect_resends_only_a_resize_the_daemon_never_proved() {
+        for (first, written, latest, resent) in [
+            // Even back at the size of the first attach: the daemon may hold
+            // the size in between.
+            (
+                SizeServer::DieAfterResize,
+                (50, 132),
+                (24, 80),
+                vec![resize_json(24, 80)],
+            ),
+            (SizeServer::ProveResize, (50, 132), (50, 132), vec![]),
+            // An unproven repeat of the first attach's size changes nothing.
+            (SizeServer::DieAfterResize, (24, 80), (24, 80), vec![]),
+        ] {
+            let (client, server) = size_server(vec![first, SizeServer::UntilInput]).await;
+            let stream = client.attach("s1", "c1", 24, 80, false).await.unwrap();
+            stream
+                .control
+                .send(AttachControl::Resize {
+                    rows: written.0,
+                    cols: written.1,
+                })
+                .await
+                .unwrap();
+            stream.end.await.unwrap();
+            type_and_wait(
+                client
+                    .attach_opts("s1", "c1", latest.0, latest.1, false, false)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                server.await.unwrap(),
+                vec![vec![resize_json(written.0, written.1)], resent]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_observer_reconnect_never_sends_its_size() {
+        let (client, server) = size_server(vec![SizeServer::UntilInput; 2]).await;
+        type_and_wait(client.attach("s1", "c1", 24, 80, true).await.unwrap()).await;
+        type_and_wait(
+            client
+                .attach_opts("s1", "c1", 50, 132, true, false)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(server.await.unwrap(), vec![Vec::<Value>::new(), vec![]]);
+    }
+
+    #[test]
+    fn remembered_attach_sizes_are_bounded_and_drop_the_oldest() {
+        let sizes = AttachSizes::default();
+        for n in 0..MAX_ATTACH_SIZES {
+            sizes.record("s", &n.to_string());
+        }
+        assert!(sizes.recall("s", "0").is_some(), "recall also refreshes");
+        sizes.record("s", "new");
+        assert_eq!(sizes.0.lock().unwrap().len(), MAX_ATTACH_SIZES);
+        assert!(sizes.recall("s", "0").is_some());
+        assert!(sizes.recall("s", "1").is_none());
     }
 
     // ---- THE-273: deadlines and response-size bounds ----

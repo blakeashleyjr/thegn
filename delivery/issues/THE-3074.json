@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3074",
+  "project": "Host Lifecycle & Reliability",
+  "changes": [
+    "the-3074-idle-worktree-auto-suspend"
+  ]
+}

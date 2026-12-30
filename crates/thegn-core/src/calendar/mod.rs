@@ -1141,9 +1141,8 @@ const BUCKET_KEY_BYTES: usize = std::mem::size_of::<NaiveDate>()
 
 /// Conservative retained bytes of one detached-instance index entry: the outer
 /// map key, the inner set slot, and its normalized recurrence key.
-const DETACHED_INDEX_BYTES: usize = 2 * std::mem::size_of::<&str>()
-    + 2 * std::mem::size_of::<String>()
-    + 2 * MAP_ENTRY_OVERHEAD;
+const DETACHED_INDEX_BYTES: usize =
+    2 * std::mem::size_of::<&str>() + 2 * std::mem::size_of::<String>() + 2 * MAP_ENTRY_OVERHEAD;
 
 /// DTEND − DTSTART in the event's own frame: calendar days for Date, wall
 /// time for Zoned, and elapsed UTC time for Instant. `None` for a mixed-shape,

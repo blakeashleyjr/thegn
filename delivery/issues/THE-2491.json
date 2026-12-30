@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2491",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "file-pipeline-worktrees-by-default"
+  ]
+}

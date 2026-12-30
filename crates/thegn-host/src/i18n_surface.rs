@@ -202,6 +202,14 @@ pub(crate) fn palette_matches(count: usize) -> String {
     thegn_core::i18n::lookup_with_args(key, &args)
 }
 
+/// What a zone (or an action) that a remote server cannot serve yet says, with
+/// the issue that tracks it.
+pub(crate) fn remote_gap(issue: &str) -> String {
+    let mut args = HashMap::new();
+    args.insert(Cow::Borrowed("issue"), issue.into());
+    thegn_core::i18n::lookup_with_args("remote-gap", &args)
+}
+
 pub(crate) fn move_to_folder(folder: &str) -> String {
     let mut args = HashMap::new();
     args.insert(Cow::Borrowed("folder"), folder.into());

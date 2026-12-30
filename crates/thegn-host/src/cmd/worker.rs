@@ -208,10 +208,19 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 budget_usd,
                 issue_id: issue,
             };
-            spawn(cfg, request, wait.then(|| Duration::from_secs(timeout)), json)
+            spawn(
+                cfg,
+                request,
+                wait.then(|| Duration::from_secs(timeout)),
+                json,
+            )
         }
         Action::List { env, active, json } => {
-            let reply = call_daemon(cfg, "/v1/workers/list", json!({ "env": env, "active": active }))?;
+            let reply = call_daemon(
+                cfg,
+                "/v1/workers/list",
+                json!({ "env": env, "active": active }),
+            )?;
             if json {
                 return crate::cmd::emit_json(&reply);
             }
@@ -238,7 +247,8 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             limit,
             json,
         } => {
-            let reply = call_daemon(cfg,
+            let reply = call_daemon(
+                cfg,
                 "/v1/workers/transcript",
                 json!({ "id": id, "after_seq": after, "limit": limit }),
             )?;
@@ -260,21 +270,27 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             }
             Ok(())
         }
-        Action::Send { id, message, json } => simple(cfg,
+        Action::Send { id, message, json } => simple(
+            cfg,
             "/v1/workers/send",
             json!({ "id": id, "message": message }),
             json,
             "sent",
         ),
-        Action::Interrupt { id, json } => simple(cfg,
+        Action::Interrupt { id, json } => simple(
+            cfg,
             "/v1/workers/interrupt",
             json!({ "id": id }),
             json,
             "interrupted",
         ),
-        Action::Cancel { id, json } => {
-            simple(cfg, "/v1/workers/cancel", json!({ "id": id }), json, "cancelled")
-        }
+        Action::Cancel { id, json } => simple(
+            cfg,
+            "/v1/workers/cancel",
+            json!({ "id": id }),
+            json,
+            "cancelled",
+        ),
         Action::Collect { id, json } => {
             let reply = call_daemon(cfg, "/v1/workers/collect", json!({ "id": id }))?;
             if json {
@@ -295,7 +311,8 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             request,
             deny,
             json,
-        } => simple(cfg,
+        } => simple(
+            cfg,
             "/v1/workers/approve",
             json!({ "id": id, "request_id": request, "allow": !deny }),
             json,
@@ -326,7 +343,12 @@ fn simple(cfg: &Config, path: &'static str, body: Value, json: bool, verb: &str)
 
 /// Spawn through the daemon, optionally waiting for a terminal state. Shared
 /// with `thegn agent run --env <agent-only env>`.
-pub(crate) fn spawn(cfg: &Config, request: WorkerSpawnRequest, wait: Option<Duration>, json: bool) -> Result<()> {
+pub(crate) fn spawn(
+    cfg: &Config,
+    request: WorkerSpawnRequest,
+    wait: Option<Duration>,
+    json: bool,
+) -> Result<()> {
     request.validate().map_err(anyhow::Error::msg)?;
     let body = serde_json::to_value(&request)?;
     let reply = call_daemon(cfg, "/v1/workers/spawn", body)?;
@@ -352,21 +374,17 @@ pub(crate) fn spawn(cfg: &Config, request: WorkerSpawnRequest, wait: Option<Dura
             }
             std::process::exit(2);
         }
-        let status = match call_daemon_bounded(
-            cfg,
-            "/v1/workers/status",
-            json!({ "id": id }),
-            remaining,
-        ) {
-            Ok(status) => status,
-            Err(error) if error.to_string().contains("--timeout") => {
-                if !json {
-                    outln!("worker {id} still running after --timeout; it keeps running");
+        let status =
+            match call_daemon_bounded(cfg, "/v1/workers/status", json!({ "id": id }), remaining) {
+                Ok(status) => status,
+                Err(error) if error.to_string().contains("--timeout") => {
+                    if !json {
+                        outln!("worker {id} still running after --timeout; it keeps running");
+                    }
+                    std::process::exit(2);
                 }
-                std::process::exit(2);
-            }
-            Err(error) => return Err(error),
-        };
+                Err(error) => return Err(error),
+            };
         let worker = &status["worker"];
         if worker["terminal"].as_bool() == Some(true) {
             if json {

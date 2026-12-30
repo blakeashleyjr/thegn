@@ -101,15 +101,15 @@ tables carry a `# x-thegn-managed` comment.
 
 ## Per agent
 
-| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`                     | Remote install |
-| ----------------------- | -------------------- | ----------------- | ------------------------------------ | -------------- |
-| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`                     | yes            |
-| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`               | yes            |
+| Agent                   | Launch and pipelines | Skills seeded     | `thegn mcp wire`                                   | Remote install |
+| ----------------------- | -------------------- | ----------------- | -------------------------------------------------- | -------------- |
+| Claude Code             | yes                  | `.claude/skills/` | `~/.claude.json`                                   | yes            |
+| Codex                   | yes                  | `.agents/skills/` | `~/.codex/config.toml`                             | yes            |
 | pi                      | yes                  | `.pi/skills/`     | managed extension; `~/.pi/agent/mcp.json` (1.8.0+) | yes            |
-| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml`              | yes            |
-| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                                  | no             |
-| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                                  | no             |
-| Aider                   | yes                  | no                | no                                   | no             |
+| Hermes                  | interactive only     | remote only       | `~/.hermes/config.yaml`                            | yes            |
+| Gemini CLI, Cursor, Amp | interactive only     | no                | yes                                                | no             |
+| Windsurf, VS Code, Zed  | not a terminal agent | no                | yes                                                | no             |
+| Aider                   | yes                  | no                | no                                                 | no             |
 
 Every agent, named or not, gets the same activity tracking in the [[sidebar]]
 (working, waiting, finished), the automatic build route for a project with
@@ -166,7 +166,9 @@ With `thegn agent run --wait`, a recognized nonzero quota exit from Claude,
 Codex, or Pi is the automatic failover trigger. Thegn retries at most once, on
 the next distinct configured backend with known headroom. A pinned
 `--backend <name>` is never switched. A timeout, ordinary nonzero exit, or
-unknown headroom does not trigger a retry.
+unknown headroom does not trigger a retry. If the next backend's CLI is missing
+from the SSH host, thegn warns and skips the retry. In a provider sandbox it
+warns and retries anyway.
 
 When usage data reports a future reset for the account that hit quota, thegn
 records that reset as the backend's cooldown. Later automatic selections skip

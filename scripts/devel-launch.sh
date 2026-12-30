@@ -29,7 +29,7 @@ clean_dev_path() {
   for entry in $PATH; do
     IFS=$old_ifs
     case "$entry" in
-      "$checkout"/target|"$checkout"/target/*|"$home/.thegn-devel/bin"|"$home/.thegn-devel-debug/bin") continue ;;
+    "$checkout"/target | "$checkout"/target/* | "$home/.thegn-devel/bin" | "$home/.thegn-devel-debug/bin") continue ;;
     esac
     if [ -n "$clean_path" ]; then clean_path="$clean_path:$entry"; else clean_path=$entry; fi
     IFS=:

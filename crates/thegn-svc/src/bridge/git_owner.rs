@@ -559,7 +559,10 @@ mod tests {
         // Restore the route before checking the error path's resulting state.
         std::fs::write(worktree_a.join(".git"), &gitfile_a).unwrap();
 
-        assert!(result.is_err(), "the lock for captured repository A is held");
+        assert!(
+            result.is_err(),
+            "the lock for captured repository A is held"
+        );
     }
 
     #[test]

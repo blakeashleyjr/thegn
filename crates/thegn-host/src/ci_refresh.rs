@@ -1023,6 +1023,9 @@ pub(crate) fn spawn_ci_cache_refresh_with_generation(
     force: bool,
     generation: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     let cwd = session.active_group().map(|group| group.path.clone());
     let key = FlightKey {
         // `Session::repo_root` is the persisted workspace root and is loop-safe;

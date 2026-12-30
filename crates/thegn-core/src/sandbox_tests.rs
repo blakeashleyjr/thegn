@@ -330,10 +330,15 @@ fn output_and_stderr_with_timeout_runs_the_command_once() {
 fn output_with_timeout_flood_is_bounded() {
     let argv = vec!["sh".into(), "-c".into(), "head -c 4000000 /dev/zero".into()];
     let started = std::time::Instant::now();
-    assert!(matches!(
-        output_with_timeout(&argv, Duration::from_secs(2)),
-        Err(thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stdout))
-    ), "output beyond the capture cap must retain its output-limit class");
+    assert!(
+        matches!(
+            output_with_timeout(&argv, Duration::from_secs(2)),
+            Err(thegn_proc::ProcError::OutputLimit(
+                thegn_proc::Which::Stdout
+            ))
+        ),
+        "output beyond the capture cap must retain its output-limit class"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "flooding stdout must not block the bounded runner"
@@ -381,10 +386,15 @@ fn stderr_with_timeout_flood_is_bounded() {
         "head -c 4000000 /dev/zero >&2".into(),
     ];
     let started = std::time::Instant::now();
-    assert!(matches!(
-        stderr_with_timeout(&argv, Duration::from_secs(2)),
-        Err(thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stderr))
-    ), "stderr beyond the capture cap must retain its output-limit class");
+    assert!(
+        matches!(
+            stderr_with_timeout(&argv, Duration::from_secs(2)),
+            Err(thegn_proc::ProcError::OutputLimit(
+                thegn_proc::Which::Stderr
+            ))
+        ),
+        "stderr beyond the capture cap must retain its output-limit class"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "flooding stderr must not block the bounded runner"
@@ -5803,10 +5813,13 @@ fn stderr_with_timeout_stdin_keeps_stderr_when_feeder_hits_epipe() {
 #[test]
 fn stderr_with_timeout_stdin_kills_and_reaps_on_timeout() {
     let argv = vec!["sh".into(), "-c".into(), "sleep 5".into()];
-    assert!(matches!(
-        stderr_with_timeout_stdin(&argv, Duration::from_millis(100), b"K=canary\n".to_vec()),
-        Err(thegn_proc::ProcError::TimedOut)
-    ), "a command exceeding its deadline keeps the timeout outcome");
+    assert!(
+        matches!(
+            stderr_with_timeout_stdin(&argv, Duration::from_millis(100), b"K=canary\n".to_vec()),
+            Err(thegn_proc::ProcError::TimedOut)
+        ),
+        "a command exceeding its deadline keeps the timeout outcome"
+    );
 }
 
 #[cfg(unix)]
@@ -9690,7 +9703,9 @@ fn hidden_paths_bwrap_keep_account_mount_but_mask_its_siblings() {
     let db = state.join("thegn.db").display().to_string();
     for path in [&state_s, &accounts] {
         assert!(
-            !argv.windows(2).any(|pair| pair == ["--tmpfs", path.as_str()]),
+            !argv
+                .windows(2)
+                .any(|pair| pair == ["--tmpfs", path.as_str()]),
             "unexpected ancestor mask for {path}: {argv:?}"
         );
     }
@@ -9793,7 +9808,8 @@ fn hidden_paths_systemd_thegn_state_inaccessible() {
     let argv = backend_enter_argv_with_env(&sandbox, "true", SandboxArgvEnv::default()).unwrap();
     let property = format!("InaccessiblePaths=-{}/.local/state/thegn", home.display());
     assert!(
-        argv.windows(2).any(|pair| pair == ["-p", property.as_str()]),
+        argv.windows(2)
+            .any(|pair| pair == ["-p", property.as_str()]),
         "{argv:?}"
     );
 }

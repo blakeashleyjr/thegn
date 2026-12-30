@@ -12,6 +12,7 @@
 //! *control plane* (always ssh, which — unlike mosh — can pipe non-interactive
 //! commands and multiplex via ControlMaster).
 
+use crate::remote_tripwire::Forbidden;
 use crate::store::WorkspaceStore;
 use crate::util;
 use serde::{Deserialize, Serialize};
@@ -522,9 +523,8 @@ fn base64_encode(bytes: &[u8]) -> String {
         let second = chunk.get(1).copied();
         let third = chunk.get(2).copied();
         encoded.push(TABLE[usize::from(first >> 2)] as char);
-        encoded.push(
-            TABLE[usize::from(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4))] as char,
-        );
+        encoded
+            .push(TABLE[usize::from(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4))] as char);
         encoded.push(match second {
             Some(second) => {
                 TABLE[usize::from(((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6))] as char
@@ -984,6 +984,7 @@ impl GitLoc {
                 util::git_cmd_with_args(p, args)
             }
             GitLoc::Remote { ssh, path } => self.ssh_command(ssh, {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
                 let mut git = vec!["git".to_string(), "-C".into(), path.clone()];
                 git.extend(args.iter().map(|s| s.to_string()));
                 util::sh_join(&git)
@@ -992,6 +993,7 @@ impl GitLoc {
                 control_prefix,
                 path,
             } => self.provider_command(control_prefix, {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
                 let mut git = vec!["git".to_string(), "-C".into(), path.clone()];
                 git.extend(args.iter().map(|s| s.to_string()));
                 util::sh_join(&git)
@@ -1001,7 +1003,9 @@ impl GitLoc {
 
     /// A `Command` running `gh <args>` with cwd = the worktree — locally, or over
     /// ssh (so `gh` auto-detects the repo from its remote on the remote host).
+    #[track_caller]
     pub fn gh_command(&self, args: &[&str]) -> Command {
+        crate::remote_tripwire::note(Forbidden::Forge, std::panic::Location::caller());
         match self {
             GitLoc::Local(p) => {
                 let mut c = Command::new("gh");
@@ -1030,7 +1034,9 @@ impl GitLoc {
     /// over ssh. The generic sibling of [`Self::gh_command`], for the other CI
     /// provider CLIs (`glab`, `drone`, `woodpecker-cli`, `argo`, …). Like `gh`,
     /// these auto-detect the repo/remote from the working directory.
+    #[track_caller]
     pub fn cli_command(&self, bin: &str, args: &[&str]) -> Command {
+        crate::remote_tripwire::note(Forbidden::Forge, std::panic::Location::caller());
         match self {
             GitLoc::Local(p) => {
                 let mut c = Command::new(bin);
@@ -1127,12 +1133,16 @@ impl GitLoc {
                 c
             }
             GitLoc::Remote { ssh, path } => {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
                 self.ssh_command(ssh, Self::env_git_script(envs, path, args))
             }
             GitLoc::Provider {
                 control_prefix,
                 path,
-            } => self.provider_command(control_prefix, Self::env_git_script(envs, path, args)),
+            } => {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
+                self.provider_command(control_prefix, Self::env_git_script(envs, path, args))
+            }
         }
     }
 
@@ -2250,8 +2260,8 @@ mod tests {
         );
 
         let failed = fake_ssh(temp.path(), "ssh-failed", "echo denied >&2; exit 255");
-        let error = remote_home_probe(&target, failed.as_os_str(), Duration::from_secs(20))
-            .unwrap_err();
+        let error =
+            remote_home_probe(&target, failed.as_os_str(), Duration::from_secs(20)).unwrap_err();
         assert!(
             error.contains("status 255") && error.contains("denied"),
             "{error}"
@@ -3635,9 +3645,11 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert!(ssh_remote_command("\\';touch /tmp/pwn;#")
-            .bytes()
-            .all(|byte| byte.is_ascii()));
+        assert!(
+            ssh_remote_command("\\';touch /tmp/pwn;#")
+                .bytes()
+                .all(|byte| byte.is_ascii())
+        );
     }
 
     #[cfg(unix)]
@@ -3702,7 +3714,7 @@ mod tests {
                 util::sh_quote(&partial)
             ),
         )
-            .expect("write failing decoder");
+        .expect("write failing decoder");
         let mut permissions = std::fs::metadata(&fake_decoder)
             .expect("read decoder metadata")
             .permissions();
@@ -3717,7 +3729,10 @@ mod tests {
             .output()
             .expect("run wrapper with failing decoder");
         assert!(!output.status.success());
-        assert!(!sentinel.exists(), "partial decoder output must not be evaluated");
+        assert!(
+            !sentinel.exists(),
+            "partial decoder output must not be evaluated"
+        );
         assert!(output.stdout.is_empty());
     }
 

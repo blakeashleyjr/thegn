@@ -1,0 +1,12 @@
+{
+  "change": "add-merge-conflict-strategies",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2970",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Pure append-only text and JSON array merge strategies plus path-rule config are implemented; integrate wiring and lane workflows remain."
+}

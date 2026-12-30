@@ -1,0 +1,12 @@
+{
+  "change": "event-driven-worktree-measurements",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2379",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "LOC and disk measurement lanes sleep while unchanged, using watcher events and a ten-minute disk backoff."
+}

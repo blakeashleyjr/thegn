@@ -250,6 +250,13 @@ A client SHALL be able to warm-reattach to a daemon-owned session and MUST recei
 
 When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes. The relaunch overlay SHALL render the command with credential-shaped arguments redacted while preserving the recorded shell-ready command for Enter-to-relaunch.
 
+The compositor SHALL treat a session's child pid as a local pid only when it reached the daemon over the local control socket. A pane on a daemon reached over the network SHALL have no local pid, so its cwd and foreground command are not captured from local processes and no local process is signalled for it.
+
+#### Scenario: A network daemon's pid is never used locally
+
+- **WHEN** a pane's daemon is reached over the network, its roster reports a child pid, and the pane's worktree is deleted
+- **THEN** the pane reports no local pid and the delete signals no local process group for it
+
 #### Scenario: Reattach restores live screen
 
 - **WHEN** a client reattaches to a session whose agent has been running while detached
@@ -632,6 +639,30 @@ server mode alone.
 - **WHEN** a local pane daemon starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
 - **THEN** no producer is installed and the terminal UI drives the PR queue
 
+### Requirement: Headless producers recover from offline without a client
+
+While connectivity is observed offline, the daemon's tracker, mentions and
+inbox producers SHALL skip their normal pass. When the shared recovery probe
+interval has elapsed, a tick with something to ask SHALL instead run a reduced
+pass over one repository or one account, and a network success SHALL restore
+normal polling with no client attached. A tick with nothing to ask MUST NOT
+consume the probe: fresh tracker caches, a mentions origin or transport that
+would refuse the request, and `command` inbox accounts give it nothing to ask.
+Only an answer to a dispatched request is network evidence, and the tracker
+probe pass SHALL stop at its first dispatch. A skipped inbox tick MUST NOT
+prune account state. These producers MUST NOT probe under a forced offline
+mode.
+
+#### Scenario: The tracker alone recovers
+
+- **WHEN** only the tracker producer is armed, three transient failures set the daemon offline, and the probe interval elapses
+- **THEN** the next tick refreshes one repository, and its success makes later ticks refresh every due repository
+
+#### Scenario: Forced offline stays silent
+
+- **WHEN** `[network] mode = "offline"` is set
+- **THEN** producer ticks make no tracker, mentions or inbox request
+
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
 The control API and event feed SHALL support a read-mostly paired client that
@@ -942,6 +973,13 @@ or the startup log SHALL also remain single-line and terminal-safe.
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
 
+#### Scenario: The caller disconnects while the daemon is draining
+
+- **WHEN** an authorized `POST /v1/daemon/shutdown` caller disconnects before
+  the daemon's sessions have finished draining
+- **THEN** the shutdown still runs to completion, and the daemon exits and
+  removes its control socket
+
 #### Scenario: A hostile listener cannot forge stop status lines
 
 - **WHEN** a listener answering `thegn daemon stop` returns a refusal
@@ -982,6 +1020,46 @@ or the startup log SHALL also remain single-line and terminal-safe.
 - **WHEN** a TCP client whose token lacks `admin` calls
   `POST /v1/daemon/shutdown`
 - **THEN** the request is rejected before any shutdown begins
+
+### Requirement: The CLI controls the background daemon
+
+`thegn daemon start` SHALL start the pane daemon in the background, or report
+the one already running. `thegn daemon status` SHALL report the live daemon's
+pid, version, uptime, live session count and last recorded exit, and SHALL exit
+non-zero when none is running or when that cannot be determined.
+`thegn daemon restart` SHALL stop the daemon and start it again. It SHALL ask
+for confirmation when sessions are live or cannot be counted, and SHALL refuse
+without a terminal unless `--yes` is given. It SHALL stop nothing when an
+endpoint cannot be checked, when the daemon is a `thegn serve`, or when the
+command runs in a terminal the daemon hosts.
+
+`thegn agent run` SHALL start the daemon when `[daemon] enabled` is true and no
+listener is present. It SHALL refuse and name the reason when `[daemon] enabled`
+is false, when `THEGN_NO_DAEMON` is set, or inside a sandbox. It SHALL NOT start
+a daemon beside an endpoint it could not check. Every message that reports a
+missing daemon to a CLI user SHALL give the same start command.
+
+#### Scenario: Start, then status
+
+- **WHEN** no daemon is running and the user runs `thegn daemon start`, then
+  `thegn daemon status`
+- **THEN** status reports the started daemon as running and exits zero
+
+#### Scenario: A headless run starts the daemon
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is true
+- **THEN** it starts the daemon and opens the session on it
+
+#### Scenario: A disabled daemon is not started for a headless run
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is false
+- **THEN** it exits non-zero, names that setting, and starts nothing
+
+#### Scenario: Restart would end live sessions
+
+- **WHEN** `thegn daemon restart` runs without `--yes` and without a terminal
+  while the daemon hosts a live session
+- **THEN** it exits non-zero and the daemon and its sessions keep running
 
 ### Requirement: The pairing web-redeem page is served
 
@@ -2317,7 +2395,10 @@ its own bidirectional stream of that connection, so later requests make no new
 handshake. Clones of a client SHALL share the session. When the connection is
 closed or a stream cannot be opened on it, the next request SHALL dial again
 with the same endpoint identity; a request that was already in flight on the
-lost connection SHALL fail and SHALL NOT be replayed. The client SHALL treat a
+lost connection SHALL fail and SHALL NOT be replayed. A dial SHALL have its own
+time limit, shorter than the default connect timeout. When a dial fails,
+expires, or is cancelled by its caller, the client SHALL discard its endpoint,
+and the next request SHALL bind a new one with the same endpoint identity. The client SHALL treat a
 wall-clock advance that exceeds the monotonic-clock advance by more than five
 seconds between uses as a resume from suspend. The client SHALL detect that
 clock jump while the session is live, invalidate the old connection before any
@@ -2358,6 +2439,18 @@ only.
   with the same identity
 - **THEN** the client's next request dials once more, succeeds, and presents
   the same client endpoint ID as before
+
+#### Scenario: A dial gets no answer
+
+- **WHEN** a dial's packets vanish without an error until the dial limit passes
+- **THEN** the request fails as a connect timeout, and the next request binds a
+  new endpoint that presents the same client endpoint ID
+
+#### Scenario: A caller gives up during a dial
+
+- **WHEN** a caller's own time limit cancels a dial before the dial limit passes
+- **THEN** the next request binds a new endpoint that presents the same client
+  endpoint ID
 
 #### Scenario: The client machine resumes from suspend
 
@@ -2468,6 +2561,47 @@ waiting for another output chunk.
   continues running
 - **AND** a value of `0` disables the window limit but retains reconnect backoff
 
+### Requirement: A reconnect delivers a missed terminal size
+
+A reconnecting interactive attach SHALL ask the daemon to keep the shared PTY's
+size. After the greeting, the client SHALL send one resize with its latest size
+if that size differs from the last one the daemon is known to have received, and
+MUST NOT send one otherwise. A resize written to a connection that ended before
+anything proved its receipt SHALL NOT count as received, and a snapshot at the
+same size SHALL NOT count as proof. Repeating a size the daemon is already known
+to have received SHALL keep it known. An observer attach MUST NOT send a resize.
+
+#### Scenario: The window is resized while disconnected
+
+- **WHEN** an interactive client changes size after losing its attach stream
+- **AND** the stream reconnects
+- **THEN** the client sends one resize with its latest size after the greeting
+
+#### Scenario: A resize was lost with the old connection
+
+- **WHEN** the connection ends after a resize was written but before anything
+  proved the daemon received it
+- **THEN** the client sends its latest size once after the reconnect
+
+#### Scenario: A matching snapshot was already in flight
+
+- **WHEN** a client writes two resizes, the second back to the size of a snapshot
+  the daemon sent before it read either
+- **AND** the connection ends with no other proof
+- **THEN** the client sends its latest size once after the reconnect
+
+#### Scenario: A known size is repeated
+
+- **WHEN** a client writes the size the daemon is already known to have received
+- **AND** the connection ends before anything proves that write
+- **THEN** the client sends no resize after the reconnect
+
+#### Scenario: The size did not change
+
+- **WHEN** a stream reconnects and the daemon is known to have received the
+  client's current size
+- **THEN** the client sends no resize, so another client's size stands
+
 ### Requirement: Restoration checks absence against its attached daemon
 
 Daemon-backed panes SHALL query the authoritative roster of the daemon used for
@@ -2493,6 +2627,31 @@ authorize replacement, and checking absence MUST NOT start another daemon.
 
 - **WHEN** attachment or roster access fails without authoritative absence
 - **THEN** no fresh shell is opened and recovery retains the exact session identity
+
+#### Scenario: The first attach after launch runs out of retries
+
+- **WHEN** a restored pane, in a sole, split or terminal tab, exhausts its attach budget without authoritative absence
+- **THEN** its layout slot, saved session record, remembered command and scrollback survive, including when the layout is saved during the outage, no exit is recorded for it, its worktree's session-end hook does not run, and a later attach reaches the original session without a fresh open
+
+#### Scenario: The first attach is still pending at the startup-shell deadline
+
+- **WHEN** a pane is still attaching its saved session when the startup-shell watchdog deadline passes
+- **THEN** the watchdog does not replace the pane, and its deadline counts from the moment the session is reached
+
+#### Scenario: A replacement for an absent session has an unknown outcome
+
+- **WHEN** a session is proven absent and the open of its replacement fails without proof that nothing was started
+- **THEN** the absent session's record is not kept, and a split or terminal tab does not retry it
+
+#### Scenario: A saved native session is restored during a provider's failure cooldown
+
+- **WHEN** a pane with a saved session in its worktree's provider sandbox is restored while `exec = "auto"` is backing off from native exec
+- **THEN** the pane reattaches over native exec, and panes without a saved session keep using the fallback route
+
+#### Scenario: A split pane's attach is refused immediately and repeatedly
+
+- **WHEN** a split pane's saved session is refused at once three times in a row
+- **THEN** automatic retries stop for that tab and the saved session record is kept
 
 ### Requirement: Session recovery is bounded and cancellation-aware
 

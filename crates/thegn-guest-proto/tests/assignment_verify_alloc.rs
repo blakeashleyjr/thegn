@@ -50,7 +50,9 @@ fn verifying_a_large_assignment_does_not_allocate() {
 
     let before = ALLOCATED_BYTES.load(Ordering::SeqCst);
     verify_assignment(&assignment, &key, 0).unwrap();
-    let allocated = ALLOCATED_BYTES.load(Ordering::SeqCst).saturating_sub(before);
+    let allocated = ALLOCATED_BYTES
+        .load(Ordering::SeqCst)
+        .saturating_sub(before);
     assert!(
         allocated < MAX_VERIFY_ALLOC_BYTES,
         "verifying a large assignment allocated {allocated} bytes"

@@ -17,7 +17,9 @@ done
 
 TG="${1:-$(cd "$HERE/.." && pwd)/target/debug/thegn}"
 TG="$(cd "$(dirname "$TG")" && pwd)/$(basename "$TG")"
-[[ -x $TG ]] || { echo "not executable: $TG" >&2; exit 1; }
+[[ -x $TG ]] || {
+  echo "not executable: $TG" >&2; exit 1
+}
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 ROOT="$TMP/repo"

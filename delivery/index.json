@@ -264,6 +264,18 @@
       "summary": "Pure shared command admission and receipt identity are specified; MCP/native wiring, durable receipts, cost accounting and service leasing remain open."
     },
     {
+      "change": "add-control-openapi-projection",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3986",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Publish a route-derived OpenAPI 3.1 control API projection and validate a generated TypeScript client in nightly CI."
+    },
+    {
       "change": "add-crash-reporting-and-traceability",
       "lifecycle": "active",
       "disposition": "residual-split",
@@ -1769,6 +1781,18 @@
       "archive_path": "openspec/changes/archive/2026-09-30-centralize-tracker-http-policy/"
     },
     {
+      "change": "channel-follows-instance",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4039",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "The release channel follows the installed instance and its own config.toml; an ignored THEGN_CHANNEL is reported. Lane units calling thegn --instance, stg.sh retirement and the SCRIPT-AUDIT/Dogfood record remain pending external delivery."
+    },
+    {
       "change": "classify-agent-attempt-failures",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2496,6 +2520,18 @@
       "summary": "Refuse devcontainer binds of container-engine sockets and thegn control/state directories outside generic mount approval."
     },
     {
+      "change": "gate-host-cross-typecheck",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-4084",
+          "project": "Cross-Platform Support & Verification"
+        }
+      ],
+      "summary": "Typecheck thegn-host for macOS and Windows in the release gate; the on-Mac planted-error proof remains."
+    },
+    {
       "change": "gate-proxy-fidelity-policy",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2993,6 +3029,18 @@
       "summary": "Configure Lead login-keychain access, preserve opt-outs through Seatbelt grants, and report the setting in doctor."
     },
     {
+      "change": "lead-stable-preview-gate",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4043",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "One effective-config Lead predicate: stable with preview runs thegn lead, and the kill switch is never channel-gated."
+    },
+    {
       "change": "linux-metrics-recovery",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3180,6 +3228,18 @@
         }
       ],
       "summary": "THE-2486 direct Iroh control pairing and protocol coverage are implemented; same-LAN Apple-silicon macOS-to-Linux acceptance evidence remains open."
+    },
+    {
+      "change": "pair-phone-iroh-invitation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4617",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Issue phone pairings as Iroh invitations (QR or file) addressed from the running server instead of unusable HTTP links."
     },
     {
       "change": "pairing-device-columns",
@@ -4872,6 +4932,18 @@
       "summary": "Delivered slice: legacy undo marks keyed by host-side worktree cache identity, exact full-OID matching, and fail-closed mark reads. Canonical authority generations, exact reflog-event behavior, recoverable mutation provenance, typed migration recovery, and expiry reconciliation remain outstanding."
     },
     {
+      "change": "unify-automations-kill-switch",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4050",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "One automations kill switch behind lead pause and automations pause, with exit codes 0/3/1 and --json; central verification open."
+    },
+    {
       "change": "update-available-notice",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -5060,18 +5132,6 @@
       ],
       "summary": "Deleting a worktree stops its pane programs before the folder goes, and refuses the main checkout and Git-locked worktrees up front.",
       "delivered_at": "2026-11-25"
-    },
-    {
-      "change": "lead-stable-preview-gate",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-4043",
-          "project": "Agent & Workflow Platform"
-        }
-      ],
-      "summary": "One effective-config Lead predicate: stable with preview runs thegn lead, and the kill switch is never channel-gated."
     }
   ]
 }

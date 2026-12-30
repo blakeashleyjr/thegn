@@ -48,9 +48,7 @@ pub(crate) async fn status_error(response: reqwest::Response, label: &str) -> Qu
             };
         if let Some((category, message)) = detail {
             return match (status.as_u16(), category.as_deref()) {
-                (400, Some("bad_data" | "parse")) | (400, None) => {
-                    QueryError::Syntax(message)
-                }
+                (400, Some("bad_data" | "parse")) | (400, None) => QueryError::Syntax(message),
                 _ => QueryError::Other(format!("{label} HTTP status {status}: {message}")),
             };
         }
@@ -105,8 +103,7 @@ mod tests {
 
     #[test]
     fn body_diagnostic_escapes_controls_and_bounds_length() {
-        let (category, message) =
-            body_diagnostic("{\"error\":\"bad\\u001b[31m query\"}").unwrap();
+        let (category, message) = body_diagnostic("{\"error\":\"bad\\u001b[31m query\"}").unwrap();
         assert_eq!(category, None);
         assert_eq!(message, "bad\\u{1b}[31m query");
         assert!(message.chars().all(|character| !character.is_control()));

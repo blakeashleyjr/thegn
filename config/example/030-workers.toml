@@ -1,0 +1,19 @@
+# Agent-only workers use `thegn worker spawn`; these limits do not enable any
+# provider by themselves. Metered routing remains disabled unless opted in.
+[workers]
+# route = "auto" # auto | included | metered
+# allow_metered = false
+# min_headroom_pct = 10
+# max_active = 4
+# metered_daily_usd = 0.0
+# default_model = ""
+# default_effort = "medium" # low | medium | high | max
+# default_budget_usd = 0.0       # a metered worker without any budget is refused
+# agents_may_raise_budget = false # let MCP raise a worker budget (CLI/HTTP always can)
+# Per agent-only env: [env.<name>.provider] max_active = N caps that env's
+# active workers (0 = only the global max_active). Slots are leases released
+# when a worker reaches a terminal state.
+# Archive a finished worker that is bound to no registered worktree and holds
+# no uncollected result after this many idle seconds (0 = never).
+# idle_archive_after_secs = 86400
+

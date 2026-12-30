@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2785",
+  "project": "Host Lifecycle & Reliability",
+  "changes": [
+    "bound-daemon-fallback-probes"
+  ]
+}
