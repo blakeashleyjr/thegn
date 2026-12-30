@@ -1441,6 +1441,53 @@ fn admission_follows_arrival_order_and_the_capacity() {
 }
 
 #[test]
+fn a_stale_entry_is_kept_only_while_its_job_runs() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let mut exited = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead = exited.id();
+    exited.wait().unwrap();
+    for (pid, alive) in [(std::process::id(), true), (dead, false)] {
+        let home = TempDir::new().unwrap();
+        let run = |script: String, args: &[&str]| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("t")
+                .args(args)
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let running = "00000000000000000001-a";
+        let waiting = "00000000000000000002-b";
+        run(scripts::enqueue(), &[running]);
+        run(scripts::enqueue(), &[waiting]);
+        let job = home.path().join(".thegn/jobs/runs/demo").join(running);
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("pid"), format!("{pid}\n")).unwrap();
+        std::fs::write(job.join("running"), "").unwrap();
+        let aged = std::process::Command::new("touch")
+            .args(["-t", "200001010000"])
+            .arg(home.path().join(".thegn/jobs/queue").join(running))
+            .status()
+            .unwrap();
+        assert!(aged.success());
+        let out = run(scripts::admit(), &[waiting, "1"]);
+        if alive {
+            assert!(out.contains("POS 1") && !out.contains("ADMIT"), "{out}");
+        } else {
+            assert!(out.contains("POS 0") && out.contains("ADMIT"), "{out}");
+        }
+    }
+}
+
+#[test]
 fn an_unreachable_builder_is_a_refusal_not_a_lost_job() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script

@@ -1106,7 +1106,8 @@ host taking precedence over inline SSH settings. The local staged Git repository
 and remote job state SHALL be owner-only. A reused checkout SHALL remove nested
 untracked Git repositories while preserving timestamps for unchanged tracked
 files. Thegn SHALL release an admitted queue slot only after the recipe exits or
-the remote process group is confirmed stopped. SSH recipes inherit the builder's
+the remote process group is confirmed stopped. Queue admission MUST NOT expire a
+stale entry whose job is marked running and has a live process. SSH recipes inherit the builder's
 login environment and home, and SSH jobs do not reattach after thegn restarts.
 When the builder's `ps` reports session IDs, stop confirmation SHALL match both
 the process group and session; when session IDs are unavailable, it SHALL match
@@ -1117,6 +1118,12 @@ the process group alone.
 - **WHEN** an SSH placement names a usable `[host.<name>]` whose target differs
   from the inline SSH target
 - **THEN** dispatch and `job route` use the named host's target and jump host
+
+#### Scenario: The builder wakes while a job is running
+
+- **WHEN** a running job's queue entry is stale because the builder slept, and
+  another job asks for admission
+- **THEN** the running job keeps its slot while its process is alive
 
 #### Scenario: A launched process cannot be confirmed stopped
 
