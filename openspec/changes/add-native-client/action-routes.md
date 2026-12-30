@@ -113,14 +113,14 @@ covers three different things:
   with a per-launch token and rejects stale launch replies. Hiding detaches this
   client and leaves the recorded process available for reopen. A reducer release
   with `Kill` ends the process, while `Detach` preserves it. Focus belongs to this
-  GUI client. Limits: a fixed pair of occupants (the file manager running `yazi`
-  and lazygit), with no configured `[[tools]]` catalog; no shared daemon pane
-  identity or concurrent cross-client launch guard; no authority-side effective
-  isolation check (the GUI only reads its own profile view, although an occupant
-  with a `[[tools]]` entry is launched through `launch.open`); no private
-  file-manager config or systemd memory containment; a missing program shows an
-  error in the pane rather than the TUI's shell fallback; and `files-drawer` has
-  only its leader form because `Ctrl+Alt+F` is GUI file search.
+  GUI client. Limits: two fixed occupants (the file manager `yazi`, and
+  `lazygit`), whose commands come from the `[[tools]]` entries of those names
+  through `launch.open`, but no other `[[tools]]` entry can be an occupant; an
+  occupant with no entry is refused; no shared daemon pane identity or concurrent
+  cross-client launch guard; no private file-manager config or systemd memory
+  containment; a missing program shows an error in the pane rather than the TUI's
+  shell fallback; and `files-drawer` has only its leader form because `Ctrl+Alt+F`
+  is GUI file search.
 - `apply-layout`, `import-layout` (`Session`, `ApplyLayout`) and `export-layout`
   (`Local`; **native equivalent**): apply offers the GUI's built-in presets
   (`LAYOUT_PRESETS`), never a saved layout. Export copies the focused tab's split
@@ -135,12 +135,12 @@ covers three different things:
   commands or preset, and the pins), are not applied.
 - `new-tab`, splits, `lazygit`, `editor` (`Session`): a pane opened in a worktree
   goes through `launch.open` (`shell`, `tool:<name>`), so the daemon applies the
-  worktree's sandbox, placement and identity. It needs the `exec` scope; without
-  it the pane shows a refusal and nothing opens. Only when the daemon answers
-  `not_found` for a tool does the GUI run it as raw argv on the host, and it first
-  reads the isolation profile and refuses when that is sealed or unreadable.
-  Limits: the read sees a pinned profile, not one inherited from configuration,
-  and a pane with no worktree (the terminals group, a pin) is still raw argv.
+  worktree's launch policy, placement and identity. It needs the `exec` scope;
+  without it the pane and a toast say so and nothing opens. A tool with no
+  `[[tools]]` entry is refused, with the entry to add. It never falls back to raw
+  argv on the host: `worktrees.sandbox_profile` reports only the pin, and an
+  inherited profile or a zone floor can still make the worktree sealed. Limit: a
+  pane with no worktree (the terminals group, a pin) is still raw argv.
 - `toggle-sidebar` (`Local`; **partial**): show or hide only (in a narrow window, a
   focus toggle). There is no rail mode, and the state belongs to this window: it is
   not persisted as `sidebar_mode`. The fix is tracked as GP-06.
@@ -148,19 +148,16 @@ covers three different things:
 #### Owner decisions on the drawer (not code)
 
 - **Sealed worktrees (D4).** The daemon runs a raw-argv session on the host,
-  outside the worktree's sandbox. Conservative default until decided: the GUI reads
-  the isolation profile before a launch and refuses the drawer when the worktree is
-  sealed or the read fails ("Drawers run on the host; not available in a sealed
-  worktree"). **The TUI has the same gap**: its drawer spawns the manager locally,
-  unsandboxed, in a sealed worktree. The proper fix is daemon-side (refuse raw
-  opens of a sealed worktree, or a daemon-resolved drawer program kind that applies
-  the profile). The GUI's worktree shells and tool tabs no longer have this gap
-  for anything the launch catalog holds; the drawer keeps the refusal for both
-  occupants, because the file manager usually has no catalog entry.
-- **Effective isolation owner decision.** The GUI's profile read does not
-  establish the effective inherited worktree policy at the shared launch
-  authority. A parity-lead decision and daemon-side enforcement are still needed
-  before GUI and TUI drawer launches can share this route safely.
+  outside the worktree's sandbox. The GUI no longer sends one for a worktree: its
+  shells, tool tabs and drawer launch by catalog id, and an occupant with no
+  `[[tools]]` entry is refused. **The TUI still has the gap**: its drawer spawns the
+  manager locally, unsandboxed, in a sealed worktree. The proper fix for other
+  clients is daemon-side (refuse raw opens of a sealed worktree, or a
+  daemon-resolved drawer program kind that applies the profile).
+- **Effective isolation owner decision.** No reply reports a worktree's effective
+  isolation, only its pin. A parity-lead decision and daemon-side enforcement are
+  still needed before the TUI drawer can share the GUI's route, or an unconfigured
+  tool can run on the host where that is allowed.
 - **Containment and the file-manager seam (D5).** A daemon drawer program kind that
   runs the TUI's `resolve_launch` and `contain_drawer_argv`.
 - **Warm or killed on hide (D8).** Kill on hide is closest to the TUI (its pool

@@ -27,13 +27,10 @@
 //!
 //! # Where it may run
 //!
-//! The driver launches the program by its daemon catalog id, which keeps it in
-//! the worktree's sandbox. A program the daemon has no entry for (often the file
-//! manager) runs on the host instead, and the drawer cannot tell which before it
-//! asks, so it stays conservative: before a launch the worktree's pinned
-//! isolation profile is read (`worktrees.sandbox_profile`); a sealed worktree,
-//! or a read that fails, refuses the drawer. An attach to a session already
-//! recorded needs no read.
+//! The driver launches the program by its daemon catalog id, so the daemon
+//! applies the worktree's launch policy, a sealed one included. A program the
+//! daemon has no entry for is refused by the driver and never runs as a raw
+//! command on the host (see `live::launch`); the drawer says why.
 //!
 //! What is deliberately narrower than the TUI's drawer: the occupants are a
 //! fixed pair (the file manager and lazygit); there is no private file-manager
@@ -45,7 +42,6 @@ use thegn_ui_core::session::{
     DrawerAttachment, DrawerLaunch, DrawerPlan, GroupId, GroupKind, LOCAL_ID_BASE, SessionOp,
 };
 
-use super::reqs::ReqKind;
 use super::{App, Effect, Focus};
 use crate::actions::UiAction;
 use crate::net::{NetCmd, PaneStatus, ToolKind};
@@ -68,21 +64,6 @@ pub const NO_WORKTREE: &str = "Drawer: open a worktree first";
 /// Whether a pinned profile's wire name is a sealed one.
 pub fn is_sealed(profile: &str) -> bool {
     profile.starts_with("sealed")
-}
-
-/// Why a program that would run on the host may not open in a worktree with
-/// this profile read: the worktree is sealed, or nobody can say that it is not.
-/// `subject` is the program and its verb ("Drawers run", "yazi runs").
-pub fn host_refusal(subject: &str, profile: &Result<Option<String>, String>) -> Option<String> {
-    match profile {
-        Ok(profile) if !profile.as_deref().is_some_and(is_sealed) => None,
-        Ok(_) => Some(format!(
-            "{subject} on the host; not available in a sealed worktree"
-        )),
-        Err(why) => Some(format!(
-            "Not opened: could not read this worktree's isolation profile ({why}), and {subject} on the host"
-        )),
-    }
 }
 
 /// The occupant's name as a picker row and the drawer header say it.
@@ -110,15 +91,6 @@ pub fn next_occupant(current: &str) -> &'static str {
     OCCUPANTS[at.map_or(0, |i| (i + 1) % OCCUPANTS.len())]
 }
 
-/// The isolation-profile read that must come back before a launch.
-#[derive(Debug)]
-enum Gate {
-    /// Asked under this request number, for this worktree.
-    Reading { req: u64, path: String },
-    /// Read and allowed, for this worktree.
-    Allowed(String),
-}
-
 /// This client's drawer runtime.
 #[derive(Debug, Default)]
 pub struct DrawerRt {
@@ -139,8 +111,6 @@ pub struct DrawerRt {
     /// The attach is to a session the slot already recorded, and no frame of
     /// it has arrived yet: if it fails, the session is dead and is replaced.
     probing: bool,
-    /// The isolation-profile read for the launch.
-    gate: Option<Gate>,
 }
 
 /// What the shown worktree's drawer slot says.
@@ -309,7 +279,7 @@ impl App {
             .filter(|g| g.kind != GroupKind::Terminal && !g.creating && !g.path.is_empty())
             .filter(|g| g.drawer.open);
         let Some(g) = shown else {
-            return self.drawer.pane.is_some() || self.drawer.gate.is_some();
+            return self.drawer.pane.is_some();
         };
         let occupant = g.drawer.occupant.as_deref().unwrap_or(FILES);
         self.drawer.group != Some(g.id)
@@ -351,9 +321,6 @@ impl App {
                     // the slot has not cleared yet): one runtime at a time.
                     return;
                 }
-                if !self.drawer_gate_open(&slot, fx) {
-                    return;
-                }
                 let plan = self
                     .session
                     .drawer_plan(slot.group, |id| OCCUPANTS.contains(&id));
@@ -361,69 +328,6 @@ impl App {
                     self.launch_drawer(&slot, ticket, fx);
                 }
             }
-        }
-    }
-
-    /// Whether the worktree's profile has been read and allows a launch; asks
-    /// for the read when it has not been.
-    fn drawer_gate_open(&mut self, slot: &Slot, fx: &mut Vec<Effect>) -> bool {
-        match &self.drawer.gate {
-            Some(Gate::Allowed(path)) if *path == slot.path => true,
-            Some(Gate::Reading { path, .. }) if *path == slot.path => false,
-            _ => {
-                let req = self.surfaces.reqs.issue(ReqKind::DrawerGate);
-                self.drawer.gate = Some(Gate::Reading {
-                    req,
-                    path: slot.path.clone(),
-                });
-                fx.push(Effect::Net(NetCmd::ReadSandboxProfile {
-                    req,
-                    worktree: slot.path.clone(),
-                }));
-                false
-            }
-        }
-    }
-
-    /// The answer to a gate's profile read. Returns whether it was one.
-    pub(super) fn on_drawer_gate(
-        &mut self,
-        req: u64,
-        worktree: &str,
-        result: &Result<Option<String>, String>,
-        fx: &mut Vec<Effect>,
-    ) -> bool {
-        let reading = matches!(
-            &self.drawer.gate,
-            Some(Gate::Reading { req: r, path }) if *r == req && path == worktree
-        );
-        if !reading {
-            return false;
-        }
-        match host_refusal("Drawers run", result) {
-            None => {
-                self.drawer.gate = Some(Gate::Allowed(worktree.to_string()));
-                self.sync_drawer(fx);
-            }
-            Some(why) => self.refuse_drawer(worktree, why, fx),
-        }
-        true
-    }
-
-    /// Say why the drawer will not open, and close it.
-    fn refuse_drawer(&mut self, worktree: &str, why: String, fx: &mut Vec<Effect>) {
-        self.drawer.gate = None;
-        self.drawer.focused = false;
-        self.notify(Level::Warn, &why);
-        let Some(group) = self.session.group_for_path(worktree) else {
-            return;
-        };
-        if let Some(out) = self.run_op(SessionOp::SetDrawer {
-            group,
-            open: false,
-            occupant: None,
-        }) {
-            self.finish(out, fx);
         }
     }
 
@@ -526,7 +430,6 @@ impl App {
     /// forgotten (its session, when the daemon reports it, is ended), and the
     /// recorded session stays where it is.
     pub(super) fn drop_drawer_runtime(&mut self, fx: &mut Vec<Effect>) {
-        self.drawer.gate = None;
         if let Some((_, ticket)) = self.drawer.launch.take() {
             self.session.abandon_drawer_launch(&ticket);
         }
@@ -599,6 +502,8 @@ impl App {
                 if let Some(p) = self.panes.get_mut(&DRAWER_PANE) {
                     p.status = PaneStatus::Error(format!("open: {why}"));
                 }
+                // The drawer's title elides: say it where it can be read.
+                self.notify(Level::Warn, &format!("Drawer: {why}"));
                 self.damage.chrome = true;
                 self.urgent = true;
             }

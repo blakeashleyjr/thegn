@@ -3,8 +3,7 @@
 //! A pane opened for a worktree is a launch by catalog id: the daemon resolves
 //! the command and applies the worktree's sandbox, placement and identity. A
 //! raw `sessions.open` argv gets none of those and runs on the daemon's host,
-//! so it is kept for what has no worktree, and for a tool the daemon has no
-//! catalog entry for in a worktree that is not sealed.
+//! so it is kept for what has no worktree.
 
 use std::rc::Rc;
 
@@ -14,8 +13,7 @@ use thegn_proto::control_dto::{LaunchOpenReq, OpenSpec};
 use thegn_proto::control_error::ControlErrorCode;
 
 use super::calls::{Budget, announce_unknown, once_typed, read_typed};
-use super::{Ctx, open_session, sandbox_profile, tool_argv};
-use crate::app::drawer_ops::host_refusal;
+use super::{Ctx, open_session, tool_argv};
 use crate::net::fault::describe;
 use crate::net::{Affects, MutationError, NetEvent, OpenKind, ToolKind};
 
@@ -54,16 +52,16 @@ pub(super) async fn open_pane(
         (OpenKind::Shell, Some(worktree)) => by_id(ctx, "shell".into(), worktree, rows, cols)
             .await
             .map_err(|e| explain(&e)),
-        (OpenKind::Shell, None) => open_argv(ctx, ctx.shell.clone(), None, rows, cols).await,
+        (OpenKind::Shell, None) => open_argv(ctx, ctx.shell.clone(), rows, cols).await,
         (OpenKind::Tool(tool), Some(worktree)) => open_tool(ctx, tool, worktree, rows, cols).await,
-        (OpenKind::Tool(tool), None) => open_argv(ctx, tool_argv(tool), None, rows, cols).await,
+        (OpenKind::Tool(tool), None) => open_argv(ctx, tool_argv(tool), rows, cols).await,
     }
 }
 
-/// Open a tool in a worktree by its catalog id. Only the daemon's own "no such
-/// entry" lets the tool run as a raw command on the host, and then only when
-/// the worktree's profile was read and is not sealed. Any other failure, a
-/// missing scope included, opens nothing.
+/// Open a tool in a worktree by its catalog id. There is no fallback to a raw
+/// command on the host: that is safe only where the effective isolation is
+/// known not to be sealed, and the daemon reports only the worktree's pin. No
+/// pin means "inherits", and a zone can raise any pin to sealed.
 pub(super) async fn open_tool(
     ctx: &Ctx,
     tool: ToolKind,
@@ -71,17 +69,19 @@ pub(super) async fn open_tool(
     rows: u16,
     cols: u16,
 ) -> Result<String, String> {
-    let id = format!("tool:{}", tool.name());
-    match by_id(ctx, id, worktree.clone(), rows, cols).await {
-        Ok(session) => return Ok(session),
-        Err(e) if e.control_code() == Some(ControlErrorCode::NotFound) => {}
-        Err(e) => return Err(explain(&e)),
-    }
-    let profile = sandbox_profile(ctx, &worktree).await;
-    if let Some(why) = host_refusal(&format!("{} runs", tool.name()), &profile) {
-        return Err(why);
-    }
-    open_argv(ctx, tool_argv(tool), Some(worktree), rows, cols).await
+    let name = tool.name();
+    by_id(ctx, format!("tool:{name}"), worktree, rows, cols)
+        .await
+        .map_err(|e| match e.control_code() {
+            // Also the answer for a worktree the daemon does not know, so its
+            // own words are kept.
+            Some(ControlErrorCode::NotFound) => format!(
+                "{name} refused: the daemon has no way to launch it in this worktree ({}). \
+                 Add a [[tools]] entry named \"{name}\" to the daemon's configuration.",
+                describe(&e)
+            ),
+            _ => explain(&e),
+        })
 }
 
 /// One `launch.open` of an entry that is a single command.
@@ -110,20 +110,18 @@ async fn by_id(
         .inspect_err(|e| announce_unknown(ctx, e, Affects::Sessions, "open session"))
 }
 
-/// A raw command on the daemon's host, outside any sandbox.
+/// A raw command on the daemon's host, outside any sandbox. It takes no
+/// worktree on purpose: a worktree's programs open by catalog id.
 async fn open_argv(
     ctx: &Ctx,
     argv: Vec<String>,
-    worktree: Option<String>,
     rows: u16,
     cols: u16,
 ) -> Result<String, String> {
     let spec = OpenSpec {
         argv,
-        cwd: worktree.clone(),
         rows,
         cols,
-        worktree,
         ..Default::default()
     };
     open_spec(ctx, &spec).await

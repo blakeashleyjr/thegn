@@ -453,8 +453,8 @@ pub fn default_shell() -> Vec<String> {
     vec!["/bin/sh".to_string()]
 }
 
-/// The argv of a tool the daemon's catalog does not configure: lazygit by name,
-/// the editor from `$EDITOR`. It runs on the host (see `launch::open_tool`).
+/// The argv of a tool opened with no worktree: lazygit by name, the editor from
+/// `$EDITOR`. A worktree's tool is a launch entry (see `launch::open_tool`).
 fn tool_argv(tool: ToolKind) -> Vec<String> {
     match tool {
         ToolKind::Lazygit => vec!["lazygit".to_string()],
@@ -1011,18 +1011,14 @@ async fn open_drawer(
 }
 
 /// `GET /v1/worktrees/sandbox-profile`: the worktree's pinned profile.
-async fn sandbox_profile(ctx: &Ctx, worktree: &str) -> Result<Option<String>, String> {
+async fn read_sandbox_profile(ctx: Rc<Ctx>, req: u64, worktree: String) {
     let request = api::worktrees_sandbox_profile(&SandboxProfileQuery {
-        worktree: worktree.to_owned(),
+        worktree: worktree.clone(),
     });
-    calls::read_typed(ctx, "isolation profile", request, calls::Budget::Read)
+    let result = calls::read_typed(&ctx, "isolation profile", request, calls::Budget::Read)
         .await
         .map(|reply| reply.profile)
-        .map_err(|e| describe(&e))
-}
-
-async fn read_sandbox_profile(ctx: Rc<Ctx>, req: u64, worktree: String) {
-    let result = sandbox_profile(&ctx, &worktree).await;
+        .map_err(|e| describe(&e));
     ctx.sink.send(NetEvent::SandboxProfileRead {
         req,
         worktree,

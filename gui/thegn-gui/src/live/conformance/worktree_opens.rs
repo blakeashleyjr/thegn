@@ -1,7 +1,6 @@
 //! THE-4730: what a worktree's shell and tool panes ask the daemon for. A raw
-//! argv runs on the host outside the worktree's sandbox, so a shell never sends
-//! one, and a tool only when the daemon has no entry for it and the worktree is
-//! known not to be sealed.
+//! argv runs on the host outside the worktree's sandbox, and no reply says what
+//! a worktree's effective isolation is, so neither ever sends one.
 
 use super::*;
 
@@ -56,10 +55,6 @@ fn raw_argvs(d: &Daemon) -> Vec<Vec<String>> {
     st.raw_opens.iter().map(|s| s.argv.clone()).collect()
 }
 
-fn configure_lazygit(d: &Daemon) {
-    d.0.lock().unwrap().catalog_tools.insert("lazygit".into());
-}
-
 fn pin(d: &Daemon, profile: &str) {
     d.0.lock().unwrap().sandbox_profile = Some(profile.into());
 }
@@ -104,43 +99,106 @@ fn a_shell_with_no_worktree_still_runs_the_clients_shell() {
 #[test]
 fn a_configured_tool_opens_by_its_catalog_id_even_in_a_sealed_worktree() {
     let d = scripted(Daemons::Stream);
-    configure_lazygit(&d);
+    configure_tools(&d, &["lazygit"]);
     pin(&d, "sealed");
     let session = open(&d, OpenKind::Tool(ToolKind::Lazygit), Some(WORKTREE)).unwrap();
-    assert_eq!(session, "reply-only-lazygit");
+    assert_eq!(session, "live-1");
     assert_eq!(launched_ids(&d), ["tool:lazygit"]);
     assert!(raw_argvs(&d).is_empty());
 }
 
 #[test]
-fn a_tool_with_no_catalog_id_is_refused_in_a_sealed_worktree() {
+fn a_tool_with_no_catalog_id_is_refused_whatever_the_pin_says() {
+    // No pin (`profile: null`) means "inherits", which may be sealed, and a
+    // zone floor can raise a `standard` pin to sealed.
+    for profile in [Some("sealed"), Some("standard"), None] {
+        let d = scripted(Daemons::Stream);
+        if let Some(profile) = profile {
+            pin(&d, profile);
+        }
+        let why = open(&d, OpenKind::Tool(ToolKind::Lazygit), Some(WORKTREE)).unwrap_err();
+        assert!(why.contains("lazygit refused"), "{profile:?}: {why}");
+        assert!(
+            why.contains("Add a [[tools]] entry named \"lazygit\""),
+            "{profile:?}: {why}"
+        );
+        assert!(raw_argvs(&d).is_empty(), "{profile:?}");
+        assert_eq!(d.0.lock().unwrap().opened, 0, "{profile:?}");
+    }
+}
+
+#[test]
+fn a_tool_with_no_worktree_still_runs_by_name() {
     let d = scripted(Daemons::Stream);
+    open(&d, OpenKind::Tool(ToolKind::Lazygit), None).unwrap();
+    assert!(launched_ids(&d).is_empty());
+    assert_eq!(raw_argvs(&d), [["lazygit"]]);
+}
+
+/// Run `action` in an app showing the worktree, wired to `d` through the real
+/// driver, in a window of this width; the app once everything has settled.
+fn act_in_app(d: &Daemon, width: u32, action: UiAction) -> App {
+    let mut out = None;
+    let d = d.clone();
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let client = Client::new(Arc::new(Scripted(d)));
+        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let mut app = drawer_scene(&h).await;
+        let mut fx = app.update(UiEvent::Resized { width, height: 900 });
+        fx.extend(app.update(UiEvent::Action(action)));
+        flush(&mut app, &h, fx).await;
+        out = Some(app);
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+    out.unwrap()
+}
+
+fn toasted(app: &App, text: &str) -> bool {
+    let toasts = app.surfaces.toasts.items();
+    toasts.iter().any(|t| t.text.contains(text))
+}
+
+#[test]
+fn the_yazi_action_opens_a_configured_tool_in_a_sealed_worktree() {
+    let d = scripted(Daemons::Stream);
+    configure_tools(&d, &["yazi"]);
     pin(&d, "sealed");
-    let why = open(&d, OpenKind::Tool(ToolKind::Lazygit), Some(WORKTREE)).unwrap_err();
-    assert!(
-        why.contains("lazygit runs on the host; not available in a sealed worktree"),
-        "{why}"
-    );
+    let app = act_in_app(&d, 1600, UiAction::OpenYazi);
+    let slot = drawer_slot(&app);
+    assert!(slot.open);
+    assert_eq!(slot.session.as_deref(), Some("live-1"));
+    assert_eq!(launched_ids(&d), ["tool:yazi"]);
     assert!(raw_argvs(&d).is_empty());
 
-    // A profile nobody could read may be sealed.
+    // With no entry it is refused, says what to configure, and runs nothing.
     let d = scripted(Daemons::Stream);
-    d.0.lock().unwrap().faults.push(Fault {
-        method: "GET",
-        route: "/v1/worktrees/sandbox-profile",
-        reply: Reply::Status(500, serde_json::json!({"error": "db", "code": "internal"})),
-    });
-    let why = open(&d, OpenKind::Tool(ToolKind::Lazygit), Some(WORKTREE)).unwrap_err();
-    assert!(why.contains("could not read"), "{why}");
+    pin(&d, "sealed");
+    let app = act_in_app(&d, 1600, UiAction::OpenYazi);
+    assert_eq!(drawer_slot(&app).session, None);
+    assert!(toasted(&app, "Add a [[tools]] entry named \"yazi\""));
     assert!(raw_argvs(&d).is_empty());
 }
 
 #[test]
-fn a_tool_with_no_catalog_id_runs_on_the_host_in_a_worktree_that_is_not_sealed() {
+fn a_write_only_split_too_narrow_for_status_text_still_says_why_it_is_blank() {
     let d = scripted(Daemons::Stream);
-    pin(&d, "standard");
-    open(&d, OpenKind::Tool(ToolKind::Lazygit), Some(WORKTREE)).unwrap();
-    assert_eq!(raw_argvs(&d), [["lazygit"]]);
+    refuse_launch(&d, 403, "no_scope");
+    let app = act_in_app(&d, 420, UiAction::SplitRight);
+    let pane = app.tabs[app.active].focus;
+    let layout = app.layout();
+    let geom = layout.panes.iter().find(|g| g.id == pane).unwrap();
+    assert_ne!(
+        geom.shed,
+        crate::layout::HeaderShed::Full,
+        "premise: this header has no room for the status"
+    );
+    assert!(matches!(app.panes[&pane].status, PaneStatus::Error(_)));
+    assert_eq!(app.panes[&pane].session, None);
+    assert!(toasted(&app, "needs the exec scope"));
+    assert!(raw_argvs(&d).is_empty());
+    assert_eq!(d.0.lock().unwrap().opened, 0);
 }
 
 #[test]
@@ -187,8 +245,8 @@ fn a_drawer_opens_by_catalog_id_and_a_write_only_token_is_refused_there_too() {
         out.unwrap()
     };
     let d = scripted(Daemons::Stream);
-    configure_lazygit(&d);
-    assert_eq!(run(&d).unwrap(), "reply-only-lazygit");
+    configure_tools(&d, &["lazygit"]);
+    assert_eq!(run(&d).unwrap(), "live-1");
     assert!(raw_argvs(&d).is_empty());
 
     let d = scripted(Daemons::Stream);

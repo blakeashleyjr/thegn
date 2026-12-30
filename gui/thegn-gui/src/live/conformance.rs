@@ -75,6 +75,8 @@ struct State {
     launch_requests: Vec<thegn_proto::control_dto::LaunchOpenReq>,
     /// The `[[tools]]` names the daemon's launch catalog has.
     catalog_tools: BTreeSet<String>,
+    /// Answer `launch.open` with a session the roster never lists.
+    unlisted_launches: bool,
     /// Every raw `sessions.open` body, as sent.
     raw_opens: Vec<thegn_proto::control_dto::OpenSpec>,
     /// One scripted answer per matching request, consumed in order.
@@ -325,48 +327,40 @@ impl Daemon {
                 let request: thegn_proto::control_dto::LaunchOpenReq =
                     serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
                 st.launch_requests.push(request.clone());
-                if request.id == "shell" {
+                let program = match request.id.strip_prefix("tool:") {
+                    None if request.id == "shell" => "sh".to_owned(),
+                    Some(name) if st.catalog_tools.contains(name) => name.to_owned(),
+                    _ => {
+                        return json(
+                            404,
+                            serde_json::json!({ "error": "unknown launch catalog id", "code": "not_found" }),
+                        );
+                    }
+                };
+                let id = if st.unlisted_launches {
+                    format!("reply-only-{program}")
+                } else {
                     st.opened += 1;
-                    let info = SessionInfo {
-                        id: format!("live-{}", st.opened),
+                    let id = format!("live-{}", st.opened);
+                    st.sessions.push(SessionInfo {
+                        id: id.clone(),
                         worktree: Some(request.worktree.clone()),
-                        program: "sh".into(),
-                        cwd: Some(request.worktree),
+                        program: program.clone(),
+                        cwd: Some(request.worktree.clone()),
                         rows: request.rows,
                         cols: request.cols,
                         attached_clients: 1,
                         ..Default::default()
-                    };
-                    st.sessions.push(info.clone());
+                    });
                     st.changed("sessions");
                     st.changed("status");
-                    let reply = thegn_proto::control_dto::LaunchOpenReply {
-                        sessions: vec![thegn_proto::control_dto::SessionInfo {
-                            id: info.id,
-                            worktree: info.worktree,
-                            program: info.program,
-                            cwd: info.cwd,
-                            rows: info.rows,
-                            cols: info.cols,
-                            attached_clients: 1,
-                            ..Default::default()
-                        }],
-                        split: false,
-                    };
-                    return json(200, serde_json::to_value(reply).unwrap());
-                }
-                let known = request.id.strip_prefix("tool:");
-                if !known.is_some_and(|name| st.catalog_tools.contains(name)) {
-                    return json(
-                        404,
-                        serde_json::json!({ "error": "unknown launch catalog id", "code": "not_found" }),
-                    );
-                }
+                    id
+                };
                 let reply = thegn_proto::control_dto::LaunchOpenReply {
                     sessions: vec![thegn_proto::control_dto::SessionInfo {
-                        id: "reply-only-lazygit".into(),
+                        id,
                         worktree: Some(request.worktree),
-                        program: "lazygit".into(),
+                        program,
                         rows: request.rows,
                         cols: request.cols,
                         ..Default::default()
@@ -980,6 +974,13 @@ fn scripted_with_pr_unavailable(kind: Daemons, pr_unavailable: bool) -> Daemon {
     })))
 }
 
+/// Give the daemon a `[[tools]]` entry for each name.
+fn configure_tools(d: &Daemon, names: &[&str]) {
+    let mut st = d.0.lock().unwrap();
+    st.catalog_tools
+        .extend(names.iter().map(|n| (*n).to_owned()));
+}
+
 fn live_milestones(kind: Daemons) -> (Vec<&'static str>, Daemon, Vec<NetEvent>) {
     let daemon = scripted(kind);
     let mut out = Vec::new();
@@ -1370,12 +1371,8 @@ fn an_advertised_but_refused_view_socket_falls_back_to_polling() {
 #[test]
 fn launch_reply_keeps_its_id_even_before_the_sessions_topic_lists_it() {
     let daemon = scripted(Daemons::Stream);
-    daemon
-        .0
-        .lock()
-        .unwrap()
-        .catalog_tools
-        .insert("lazygit".into());
+    configure_tools(&daemon, &["lazygit"]);
+    daemon.0.lock().unwrap().unlisted_launches = true;
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
@@ -2295,18 +2292,10 @@ async fn drawer_scene(h: &Harness) -> App {
     app
 }
 
-/// Toggle the drawer and answer its profile read, stopping with the launch
-/// command in hand (not yet sent): the open is "in flight" when the caller
-/// sends it.
-async fn toggle_to_launch(app: &mut App, h: &Harness, action: UiAction) -> Vec<(u64, ToolKind)> {
+/// Toggle the drawer and send its launch, returned here: the open is "in
+/// flight", its answer not yet read by the app.
+fn toggle_to_launch(app: &mut App, h: &Harness, action: UiAction) -> Vec<(u64, ToolKind)> {
     let fx = app.update(UiEvent::Action(action));
-    send_nets(h, fx);
-    h.until("the profile read answered", |t| {
-        t.iter()
-            .any(|e| matches!(e, NetEvent::SandboxProfileRead { .. }))
-    })
-    .await;
-    let fx = feed(app, h);
     let launches = open_cmds(&fx);
     send_nets(h, fx);
     launches
@@ -2325,6 +2314,7 @@ fn drawer_slot(app: &App) -> thegn_ui_core::session::DrawerSlot {
 #[test]
 fn the_driver_always_answers_a_drawer_open_even_when_the_pane_is_detached_at_once() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
@@ -2355,13 +2345,14 @@ fn the_driver_always_answers_a_drawer_open_even_when_the_pane_is_detached_at_onc
 #[test]
 fn hiding_the_drawer_while_its_open_is_in_flight_ends_the_session_it_started() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
         let mut app = drawer_scene(&h).await;
-        let launched = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        let launched = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer);
         assert_eq!(launched.len(), 1, "one launch is in flight");
         // Hide it before the reply is read.
         let fx = app.update(UiEvent::Action(UiAction::ToggleFilesDrawer));
@@ -2381,14 +2372,19 @@ fn hiding_the_drawer_while_its_open_is_in_flight_ends_the_session_it_started() {
 #[test]
 fn a_late_answer_from_the_previous_occupant_is_killed_and_the_current_launch_is_recorded() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi", "lazygit"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
         let mut app = drawer_scene(&h).await;
-        let first = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        let first = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer);
         assert_eq!(first[0].1, ToolKind::Yazi);
+        h.until("the yazi launch reached the daemon", |_| {
+            daemon.0.lock().unwrap().opened == 1
+        })
+        .await;
         // Cycle to lazygit before the first answer is read.
         let fx = app.update(UiEvent::Action(UiAction::CycleDrawer));
         flush(&mut app, &h, fx).await;
@@ -2412,13 +2408,14 @@ fn a_late_answer_from_the_previous_occupant_is_killed_and_the_current_launch_is_
 #[test]
 fn every_kill_names_a_session_this_clients_own_launch_returned_and_a_double_kill_is_harmless() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
         let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
         let mut app = drawer_scene(&h).await;
-        toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer);
         let fx = app.update(UiEvent::Action(UiAction::ToggleFilesDrawer));
         flush(&mut app, &h, fx).await;
         // The same session ended twice more: the second and third find it gone.
