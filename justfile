@@ -888,9 +888,11 @@ check-features:
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
+    cargo clippy -p thegn-client --features tls --all-targets -- -D warnings
     cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(control::iroh_session::tests::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
     cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
+    cargo nextest run -p thegn-client --features tls -E 'test(platform::)'
     cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process --test pair_direct_qr_process
     cargo nextest run -p thegn-host --features iroh --test remote_tui_outage_process
     cargo check -p tg-kit --features standalone

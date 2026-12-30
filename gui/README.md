@@ -145,9 +145,9 @@ THE-2496.
 
 ### A daemon on another machine
 
-The native client reaches a `thegn serve` daemon by a unix socket or by HTTP.
-It has **no TLS**, so over a network the token and every keystroke would cross
-in the clear. Two ways to do it safely:
+The desktop client reaches a `thegn serve` daemon by a unix socket, HTTP or
+HTTPS. Over plain HTTP the token and every keystroke would cross a network in
+the clear. Three ways to do it safely:
 
 ```sh
 # 1. An SSH forward to a loopback address (nothing to opt into):
@@ -156,11 +156,16 @@ THEGN_TOKEN=... thegn-gui --connect http://127.0.0.1:8484
 # 2. A trusted private network (a tailnet, WireGuard) with the explicit opt-in:
 thegn-gui --connect http://100.64.0.7:8484 --token-file ~/.config/thegn/box.token \
     --allow-plaintext-remote          # or THEGN_ALLOW_PLAINTEXT_REMOTE=1
+# 3. A daemon behind a TLS proxy (`[serve] topology = "tls-terminated"`):
+thegn-gui --connect https://box.example --token-file ~/.config/thegn/box.token
 ```
 
 Without `--allow-plaintext-remote` a non-loopback `http://` origin is refused at
-startup with a message that names the flag; `https://` is refused outright (no
-TLS). The browser build has no such flag, ever: it connects to its own origin.
+startup with a message that names the flag. An `https://` certificate must name
+the host and chain to one of the bundled WebPKI roots; nothing skips that check,
+so a private CA needs an SSH forward. TLS is `thegn-client`'s `tls` feature,
+enabled for desktop targets only: an Android build has none and refuses
+`https://`. The browser build has no such flag, ever: it connects to its own origin.
 
 ### Browser
 

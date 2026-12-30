@@ -376,6 +376,10 @@ The graphical client SHALL treat a lost connection, an expired token, a denied
 scope and a daemon of a different version as ordinary states. On reconnect it
 MUST resynchronize panes from a fresh snapshot and views from fresh topic
 snapshots. It MUST refuse a non-loopback plaintext origin and say why.
+The desktop client MUST accept an `https://` or `wss://` origin for both HTTP
+and WebSocket traffic, MUST verify the server certificate against trusted roots
+and the origin's host before it sends anything, and MUST NOT offer a way to skip
+that verification. A native build without TLS MUST refuse such an origin.
 The shared client MUST replay only sequenced typed input whose original age is
 within the input TTL measured by a clock that advances while the machine is
 suspended, using the same sequence so the daemon applies it at most once. Paste
@@ -396,6 +400,17 @@ for that logical operation; unkeyed mutations MUST NOT be retried.
 
 - **WHEN** a user points the client at a non-loopback plaintext address
 - **THEN** the client refuses to connect and names the supported topologies
+
+#### Scenario: A TLS-terminated daemon
+
+- **WHEN** a user points the desktop client at an `https://` origin whose
+  certificate is trusted and names that host
+- **THEN** the client connects over TLS without a plaintext opt-in
+
+#### Scenario: A certificate that does not verify
+
+- **WHEN** the server's certificate is untrusted or names another host
+- **THEN** the client refuses the connection and never sends the bearer token
 
 #### Scenario: A lost input acknowledgement
 

@@ -1,5 +1,6 @@
 //! The native transport: tokio + tokio-tungstenite over the daemon's unix
-//! socket / Windows named pipe, or TCP with a bearer token.
+//! socket / Windows named pipe, or TCP with a bearer token (over TLS for an
+//! `https://` origin, with the `tls` feature).
 //!
 //! Mirrors `thegn_svc::control::client`: the WebSocket handshake is a manual
 //! upgrade request over an already-connected stream (`client_async_with_config`),
@@ -68,6 +69,9 @@ pub struct NativeTransport {
     endpoint: Endpoint,
     dialer: Option<Dialer>,
     allow_plaintext_non_loopback: bool,
+    /// A test CA's configuration, in place of the bundled roots.
+    #[cfg(all(test, feature = "tls"))]
+    pub(super) tls_config: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_response: usize,
@@ -79,6 +83,8 @@ impl NativeTransport {
             endpoint,
             dialer: None,
             allow_plaintext_non_loopback: false,
+            #[cfg(all(test, feature = "tls"))]
+            tls_config: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
@@ -148,16 +154,17 @@ impl NativeTransport {
         !matches!(self.endpoint, Endpoint::Unix(_) | Endpoint::Pipe(_))
     }
 
-    /// The TCP address for an `http://` web origin. A native build has no TLS
-    /// stack, so `https://` origins are refused rather than sent in clear.
+    /// The TCP address for a web origin the policy allows. A build without the
+    /// `tls` feature refuses `https://` rather than sending it in clear.
     fn web_addr(origin: &str, allow_plaintext_non_loopback: bool) -> Result<String, ClientError> {
         let origin = WebOrigin::parse(origin)?;
         if origin.secure() {
-            return Err(ClientError::Unsupported(
-                "https:// origins in the native transport (no TLS; use http:// on a trusted link)",
-            ));
-        }
-        if !origin.is_loopback() && !allow_plaintext_non_loopback {
+            if !super::NATIVE_TLS {
+                return Err(ClientError::Unsupported(
+                    "https:// origins in this build of the native transport (no TLS; use http:// on a trusted link)",
+                ));
+            }
+        } else if !origin.is_loopback() && !allow_plaintext_non_loopback {
             return Err(ClientError::Unsupported(PLAINTEXT_REFUSED));
         }
         Ok(origin.tcp_addr())
@@ -181,7 +188,8 @@ impl NativeTransport {
                     dial_tcp(addr).await
                 }
                 Endpoint::Web { origin, .. } => {
-                    dial_tcp(&Self::web_addr(origin, self.allow_plaintext_non_loopback)?).await
+                    let addr = Self::web_addr(origin, self.allow_plaintext_non_loopback)?;
+                    self.secure(origin, dial_tcp(&addr).await?).await
                 }
             }
         };
@@ -190,6 +198,27 @@ impl NativeTransport {
             .map_err(|_| {
                 ClientError::Connect(format!("timed out after {:?}", self.connect_timeout))
             })?
+    }
+
+    /// Wrap `io` in TLS when `origin` is `https://`; plaintext passes through
+    /// ([`Self::web_addr`] has already applied the plaintext policy).
+    #[cfg(feature = "tls")]
+    async fn secure(&self, origin: &str, io: BoxIo) -> Result<BoxIo, ClientError> {
+        let origin = WebOrigin::parse(origin)?;
+        if !origin.secure() {
+            return Ok(io);
+        }
+        #[cfg(test)]
+        if let Some(config) = &self.tls_config {
+            return super::tls::connect(io, &origin, config.clone()).await;
+        }
+        super::tls::connect(io, &origin, super::tls::default_config()?).await
+    }
+
+    /// Without the `tls` feature [`Self::web_addr`] refused `https://` already.
+    #[cfg(not(feature = "tls"))]
+    async fn secure(&self, _origin: &str, io: BoxIo) -> Result<BoxIo, ClientError> {
+        Ok(io)
     }
 
     async fn exchange(&self, req: HttpRequest) -> Result<HttpResponse, ClientError> {
@@ -225,6 +254,10 @@ pub(super) async fn exchange_over(
 ) -> Result<HttpResponse, ClientError> {
     let bytes = encode_request(req, host, token)?;
     io.write_all(&bytes)
+        .await
+        .map_err(|e| ClientError::Transport(format!("send request: {e}")))?;
+    // A TLS stream may still hold the last record when `write_all` returns.
+    io.flush()
         .await
         .map_err(|e| ClientError::Transport(format!("send request: {e}")))?;
     let mut raw = Vec::new();
@@ -636,10 +669,20 @@ mod tests {
             Err(ClientError::Unsupported(_))
         ));
         assert!(NativeTransport::web_addr("http://daemon.example:8080", true).is_ok());
-        assert!(matches!(
-            NativeTransport::web_addr("https://daemon.example", true),
-            Err(ClientError::Unsupported(_))
-        ));
+    }
+
+    #[test]
+    fn an_https_origin_needs_the_tls_feature_and_no_plaintext_opt_in() {
+        let addr = NativeTransport::web_addr("https://daemon.example", false);
+        if cfg!(feature = "tls") {
+            assert_eq!(addr.unwrap(), "daemon.example:443");
+        } else {
+            assert!(matches!(addr, Err(ClientError::Unsupported(_))));
+            assert!(
+                NativeTransport::web_addr("https://daemon.example", true).is_err(),
+                "the plaintext opt-in must not downgrade https"
+            );
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub enum NetKind {
     },
     /// A `thegn serve` daemon over the network (`--connect`).
     Remote {
-        /// Its origin (`http://host:port`), already vetted by
+        /// Its origin (`http(s)://host[:port]`), already vetted by
         /// [`crate::cli::check_remote`].
         origin: String,
         /// The bearer token.

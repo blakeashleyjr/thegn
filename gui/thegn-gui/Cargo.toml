@@ -57,6 +57,9 @@ env_logger = { version = "0.11", default-features = false, features = [
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+# `--connect https://...`. Desktop only: ring compiles C, which the Android
+# check has no NDK for, and the browser brings its own TLS.
+thegn-client = { path = "../../crates/thegn-client", features = ["tls"] }
 # Paste (Ctrl+Shift+V / Shift+Insert). X11 + the Wayland data-control protocol.
 arboard = { version = "3", default-features = false, features = [
   "wayland-data-control",

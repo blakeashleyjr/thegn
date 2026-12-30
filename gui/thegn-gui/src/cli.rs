@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 /// The usage text.
 pub const USAGE: &str = "usage: thegn-gui [--demo] [--profile <name>] [--socket <path> | --forwarded-socket <path>] [--session <id>] [--interactive] [--tui] [--theme <name>]\n\
-                 [--connect <http://host:port> [--token-file <path>] [--allow-plaintext-remote]]\n\
+                 [--connect <http[s]://host[:port]> [--token-file <path>] [--allow-plaintext-remote]]\n\
                  [--config <path>] [--option-as-meta] [--app-first] [--osc52-write]\n\
 \n\
   --demo          built-in fake worktrees, sessions and scripted output (no daemon)\n\
@@ -12,8 +12,8 @@ pub const USAGE: &str = "usage: thegn-gui [--demo] [--profile <name>] [--socket 
   --socket PATH   the daemon's control socket (default: $THEGN_CONTROL_SOCKET, else the\n\
                   only $XDG_RUNTIME_DIR/thegn/*/daemon.sock)\n\
   --forwarded-socket PATH  an explicit Unix socket forwarded from another host; skips local scope matching\n\
-  --connect URL   a `thegn serve` daemon over the network (http://host:port) instead of the\n\
-                  socket; the token is read from --token-file or $THEGN_TOKEN\n\
+  --connect URL   a `thegn serve` daemon over the network (https://host[:port], or\n\
+                  http://host:port) instead of the socket; the token is read from --token-file or $THEGN_TOKEN\n\
   --allow-plaintext-remote  let --connect send the token and every keystroke UNENCRYPTED\n\
                   to a non-loopback address (a trusted tailnet or WireGuard only; an SSH\n\
                   forward to a loopback address needs no flag). Also THEGN_ALLOW_PLAINTEXT_REMOTE=1\n\
@@ -55,7 +55,7 @@ pub struct Args {
     pub app_first: bool,
     /// A program may set the system clipboard (OSC 52).
     pub osc52_write: bool,
-    /// A `thegn serve` daemon's origin (`http://host:port`), instead of a socket.
+    /// A `thegn serve` daemon's origin (`http(s)://host[:port]`), instead of a socket.
     pub connect: Option<String>,
     /// The file the `--connect` token is read from (else `$THEGN_TOKEN`).
     pub token_file: Option<PathBuf>,
@@ -102,17 +102,21 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-/// Whether `--connect <origin>` may proceed. The native client has no TLS, so
-/// the only safe targets are loopback (an SSH forward, a local daemon) and,
-/// when the user opts in with `--allow-plaintext-remote` (or the environment
+/// Whether `--connect <origin>` may proceed. `https://` may, in a build with
+/// TLS (every desktop build); the certificate is verified on connect. For
+/// plaintext the only safe targets are loopback (an SSH forward, a local
+/// daemon) and, when the user opts in with `--allow-plaintext-remote` (or the environment
 /// variable), a trusted private network. The refusal names the flag, so the
 /// user can tell a switch exists and what it costs.
 pub fn check_remote(origin: &str, allow_plaintext_remote: bool) -> Result<(), String> {
-    use thegn_client::platform::WebOrigin;
+    use thegn_client::platform::{NATIVE_TLS, WebOrigin};
     let parsed = WebOrigin::parse(origin).map_err(|e| format!("--connect {origin}: {e}"))?;
     if parsed.secure() {
+        if NATIVE_TLS {
+            return Ok(());
+        }
         return Err(format!(
-            "--connect {origin}: https:// needs TLS, which this client does not have; \
+            "--connect {origin}: https:// needs TLS, which this build does not have; \
              use http:// over an SSH forward to a loopback address, or a private network with --allow-plaintext-remote"
         ));
     }
@@ -120,7 +124,7 @@ pub fn check_remote(origin: &str, allow_plaintext_remote: bool) -> Result<(), St
         return Err(format!(
             "--connect {origin}: plaintext http:// to a non-loopback address is refused \
              (the token and every keystroke would cross the network unencrypted). \
-             Use an SSH forward to a loopback address, or on a trusted private network \
+             Use an https:// origin, an SSH forward to a loopback address, or on a trusted private network \
              (tailnet, WireGuard) pass --allow-plaintext-remote"
         ));
     }
@@ -1114,9 +1118,14 @@ mod tests {
     }
 
     #[test]
-    fn https_is_refused_even_with_the_flag_because_there_is_no_tls() {
-        let e = check_remote("https://box.example", true).unwrap_err();
-        assert!(e.contains("TLS"), "{e}");
+    fn an_https_origin_is_accepted_without_the_plaintext_flag() {
+        let a = parse(&argv("--connect https://host")).unwrap();
+        assert_eq!(a.connect.as_deref(), Some("https://host"));
+        assert!(!a.allow_plaintext_remote);
+        assert_eq!(check_remote("https://host", false), Ok(()));
+        assert_eq!(check_remote("https://box.example:8443", false), Ok(()));
+        assert_eq!(check_remote("wss://host", false), Ok(()));
+        assert!(check_remote("https://host/path", false).is_err());
         assert!(check_remote("not a url", true).is_err());
     }
 

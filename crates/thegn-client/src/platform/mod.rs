@@ -106,6 +106,14 @@ pub use native::{
     default_transport_with, input_clock_ms, jitter_unit, monotonic_ms,
 };
 
+// `https://` origins for the native transport (`--features tls`).
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+mod tls;
+/// Whether [`NativeTransport`] can reach `https://` origins in this build (the
+/// `tls` feature). A frontend checks it to refuse one before it opens a window.
+#[cfg(not(target_arch = "wasm32"))]
+pub const NATIVE_TLS: bool = cfg!(feature = "tls");
+
 // The control API over a persistent Iroh connection (`--features iroh`).
 #[cfg(all(feature = "iroh", not(target_arch = "wasm32")))]
 mod iroh_transport;

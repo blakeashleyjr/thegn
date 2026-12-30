@@ -34,6 +34,11 @@ iroh = ["dep:iroh", "dep:url", "thegn-svc/iroh"]
 # certificate of an in-process relay (`iroh::test_utils::run_relay_server`).
 # Never enable it in a shipped build; the default TLS verification is untouched.
 iroh-test-relay = ["iroh", "iroh/test-utils"]
+# `https://`/`wss://` origins in `platform::NativeTransport` (rustls + ring with
+# the bundled WebPKI roots, the stack thegn-svc uses). Only the desktop GUI
+# enables it: ring compiles C, and `just check-android` must run without an NDK.
+# Native only: the dependencies are target-gated, so on wasm32 it links nothing.
+tls = ["dep:tokio-rustls", "dep:webpki-roots"]
 
 [dependencies]
 thegn-proto.workspace = true
@@ -45,9 +50,12 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt"] }
-# Deliberately TLS-free (no rustls, no ring): the client refuses https origins,
-# and a C-free graph lets `just check-android` run without an NDK.
+# Deliberately TLS-free by default (no rustls, no ring): a C-free graph lets
+# `just check-android` run without an NDK. Without the `tls` feature the client
+# refuses https origins.
 tokio-tungstenite.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 iroh = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
@@ -81,6 +89,8 @@ web-sys = { version = "0.3", features = [
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile.workspace = true
+# A throwaway CA and server certificates for the `tls` tests.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # The integration test serves the real control router over a temp unix socket.
 # `iroh`: with this crate's own `iroh` feature, the integration tests serve the
 # same router over a direct Iroh endpoint as well as the unix socket.
