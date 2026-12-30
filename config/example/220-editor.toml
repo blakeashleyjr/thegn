@@ -1,0 +1,43 @@
+# How thegn opens a worktree or one of its files. A non-empty `command` wins;
+# otherwise an explicit logical provider wins. `auto` keeps the existing
+# [[tools]] editor → $VISUAL → $EDITOR → vi ladder. Logical providers
+# produce argv directly and never scan PATH during a UI action.
+[editor]
+provider = "auto"      # auto | vscode | cursor | zed | jetbrains |
+                       # nvim_remote | emacs. Also THEGN_EDITOR_PROVIDER.
+command = ""           # template with {path} (shell-quoted for you), {line}, {col};
+                       # e.g. "myed --file {path} --at {line}:{col}". "" = resolve
+open_in = "auto"       # auto | pane | external — where the launch runs
+
+# User-defined git commands, surfaced in the git panel's custom-commands menu
+# (`x`). Choose `argv` or `command` for each entry. Each `argv` element remains
+# one argument after selection expansion. `command` is trusted shell text run
+# via `sh -c`; placeholders require an explicit `template_policy` and must be
+# complete unquoted arguments under "safe". The optional `| quote` filter does
+# not make a placeholder inside existing shell quotes safe. Referencing an empty
+# selection is an error, never a silent "".
+#   {{.SelectedCommit.Sha}} / .Short / .Subject / .Author
+#   {{.SelectedBranch.Name}} / .Upstream      (also .SelectedLocalBranch.*)
+#   {{.CheckedOutBranch.Name}} / .Upstream
+#   {{.SelectedFile}}   {{.SelectedStash.Index}} / .Message
+#   {{.WorktreePath}}   {{.Form.<Key>}}        (a prompt response)
+#
+# [[git_commands]]
+# key = "P"                    # hotkey inside the custom-commands menu
+# context = "branches"         # commits | branches | files | stash | global
+# argv = ["git", "push", "--force-with-lease", "origin", "{{.SelectedBranch.Name}}"]
+# description = "force-push selected branch"
+# output = "popup"             # none | popup | terminal
+# timeout_secs = 300            # popup/none only; 1..=86400; terminal output is not timed
+# prompts = [{ type = "input", title = "Confirm branch", key = "Branch" }]
+#
+# # A separate shell-template entry; do not also set argv on this entry.
+# [[git_commands]]
+# key = "L"
+# context = "commits"
+# command = "git log -1 {{.SelectedCommit.Sha}}"  # trusted shell template
+# template_policy = "safe"     # required for shell placeholders; complete unquoted args
+# description = "show selected commit"
+# output = "popup"
+# timeout_secs = 300            # popup/none only; 1..=86400; terminal output is not timed
+

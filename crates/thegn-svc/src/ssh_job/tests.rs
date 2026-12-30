@@ -1478,7 +1478,7 @@ fn an_unconfigured_builder_refuses_on_low_disk_and_an_explicit_zero_admits() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
     }
-    let rig = Rig::new(QUICK_CARGO);
+    let rig = Rig::new("#!/bin/sh\ntouch \"$HOME/recipe-started\"\n");
     // 1 GiB free, below the default floor.
     write_exec(
         &rig.home.join(".cargo/bin/awk"),
@@ -1502,6 +1502,7 @@ fn an_unconfigured_builder_refuses_on_low_disk_and_an_explicit_zero_admits() {
         "{reason}"
     );
     assert!(reason.contains(EnvBuilderConfig::DISK_REMEDY), "{reason}");
+    assert!(!rig.home.join("recipe-started").exists());
 
     let admitted = run(EnvBuilderConfig {
         min_free_disk_mib: 0,
@@ -1509,6 +1510,7 @@ fn an_unconfigured_builder_refuses_on_low_disk_and_an_explicit_zero_admits() {
     })
     .expect("an explicit zero disables the floor");
     assert_eq!(admitted.completion, SelectedCompletion::Exited(0));
+    assert!(rig.home.join("recipe-started").exists());
 }
 
 #[test]

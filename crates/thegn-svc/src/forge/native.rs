@@ -1124,6 +1124,10 @@ const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_TOKEN_BYTES: u64 = 16 * 1024;
 
 fn gh_auth_token() -> Option<String> {
+    thegn_core::remote_tripwire::note(
+        thegn_core::remote_tripwire::Forbidden::Forge,
+        std::panic::Location::caller(),
+    );
     let mut command = std::process::Command::new("gh");
     command.args(["auth", "token", "--hostname", "github.com"]);
     token_command(command, TOKEN_TIMEOUT)

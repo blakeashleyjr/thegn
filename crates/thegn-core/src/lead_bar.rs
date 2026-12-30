@@ -21,6 +21,8 @@ pub enum LeadState {
     Paused,
     Unknown,
     Error,
+    /// `[lead]` is configured, but the stable channel clamped it off.
+    Disabled,
 }
 
 impl LeadState {
@@ -33,6 +35,7 @@ impl LeadState {
             Self::Paused => "paused",
             Self::Unknown => "unknown",
             Self::Error => "error",
+            Self::Disabled => "disabled",
         }
     }
 
@@ -44,11 +47,13 @@ impl LeadState {
             "waiting_on_you" => Self::WaitingOnYou,
             "paused" => Self::Paused,
             "error" => Self::Error,
+            "disabled" => Self::Disabled,
             _ => Self::Unknown,
         }
     }
 
-    /// "not started", "idle", "working", "needs you", "paused", "unknown", "error".
+    /// "not started", "idle", "working", "needs you", "paused", "unknown", "error",
+    /// "off on stable".
     pub fn word(self) -> &'static str {
         match self {
             Self::NotStarted => "not started",
@@ -58,6 +63,7 @@ impl LeadState {
             Self::Paused => "paused",
             Self::Unknown => "unknown",
             Self::Error => "error",
+            Self::Disabled => "off on stable",
         }
     }
 }
@@ -107,6 +113,22 @@ pub struct LeadBar {
 }
 
 impl LeadBar {
+    /// The footer for a `[lead]` the stable channel clamped off (no `preview = true`).
+    pub fn disabled() -> LeadBar {
+        LeadBar {
+            state: LeadState::Disabled,
+            tabs: 0,
+            approvals: Some(0),
+            first_request: None,
+            lanes: None,
+            all_lanes: None,
+            spawns: None,
+            last: None,
+            last_age: None,
+            error: None,
+        }
+    }
+
     /// "1 approval", "2 approvals", "99+ approvals"; None for 0 or unreadable.
     pub fn approvals_text(&self) -> Option<String> {
         self.approvals
@@ -153,6 +175,8 @@ pub const HEADLESS_GRACE_SECS: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeadLocal {
+    /// `[lead]` was clamped off by the stable channel: the bar is [`LeadBar::disabled`].
+    pub disabled: bool,
     pub started: bool,
     pub tabs: usize,
     pub launch_error: Option<String>,
@@ -281,6 +305,9 @@ pub fn bar_from_view(
     local: &LeadLocal,
     now_secs: i64,
 ) -> LeadBar {
+    if local.disabled {
+        return LeadBar::disabled();
+    }
     let error = local
         .launch_error
         .as_ref()
@@ -599,6 +626,7 @@ mod tests {
             (LeadState::Paused, "paused"),
             (LeadState::Unknown, "unknown"),
             (LeadState::Error, "error"),
+            (LeadState::Disabled, "off on stable"),
         ];
         for (state, word) in words {
             assert_eq!(state.word(), word);
@@ -626,6 +654,7 @@ mod tests {
             LeadState::Paused,
             LeadState::Unknown,
             LeadState::Error,
+            LeadState::Disabled,
         ] {
             assert_eq!(LeadState::from_token(state.token()), state);
         }
@@ -637,6 +666,7 @@ mod tests {
         let started_at = 1_000;
         let bound_secs = 30 + HEADLESS_GRACE_SECS;
         let local = LeadLocal {
+            disabled: false,
             started: false,
             tabs: 0,
             launch_error: None,
@@ -699,6 +729,32 @@ mod tests {
         );
     }
 
+    /// The daemon's own Lead view must not turn a clamped-off Lead back on.
+    #[test]
+    fn disabled_bar_ignores_the_view_and_has_no_meters_or_error() {
+        let local = LeadLocal {
+            disabled: true,
+            started: false,
+            tabs: 0,
+            launch_error: None,
+            output_age_secs: None,
+            quiet_grace_secs: 60.0,
+        };
+        let view = crate::view::LeadStatusView {
+            paused: Some(false),
+            headless_running: true,
+            approvals: Some(2),
+            ..Default::default()
+        };
+        for view in [None, Some(&view)] {
+            let bar = bar_from_view(view, &local, 1_000);
+            assert_eq!(bar, LeadBar::disabled());
+            assert_eq!(bar.state, LeadState::Disabled);
+            assert!(bar.lanes.is_none() && bar.spawns.is_none() && bar.error.is_none());
+            assert_eq!(bar.approvals_text(), None);
+        }
+    }
+
     #[test]
     fn headless_running_flag_is_working_without_a_run_row() {
         let view = crate::view::LeadStatusView {
@@ -707,6 +763,7 @@ mod tests {
             ..Default::default()
         };
         let local = LeadLocal {
+            disabled: false,
             started: false,
             tabs: 0,
             launch_error: None,

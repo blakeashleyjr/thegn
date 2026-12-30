@@ -1104,6 +1104,7 @@ pub const CATALOG: &[Slot] = &[
     // View topic names are a small closed registry (`usage`, `weather`, ...);
     // like `views tail --topic` there is no shell-side source for them yet.
     slot("pair new", "allow_topics", SourceKind::Structural),
+    slot("pair new", "preset", SourceKind::Structural),
     slot("pair phone", "worktree", SourceKind::Worktree),
     slot("pair phone", "workspace", SourceKind::Repo),
     slot(
