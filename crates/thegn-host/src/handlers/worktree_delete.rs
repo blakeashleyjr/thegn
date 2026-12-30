@@ -266,6 +266,10 @@ pub(crate) fn perform_close(cx: &mut DeleteCtx<'_>, targets: Vec<usize>) {
         crate::lead::mcp::revoke_closed_tab_off_loop(cx.cfg, &group.name, 0);
     }
     let session_id = cx.session.id.clone();
+    // Now, not in the queued cleanup: that may run after the path is reopened.
+    for path in &removed_paths {
+        crate::revtunnel::stop_worktree(path);
+    }
 
     // Closing a group keeps its checkout, so the destroy worker cannot own
     // the session boundary. Release any live session latch before removing
@@ -1485,6 +1489,38 @@ mod tests {
         assert!(deleting.is_empty());
         assert_eq!(session.worktrees.len(), 2);
         assert_local_worktree_untouched(&path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_worktree_aborts_its_reverse_tunnels_at_once() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &["THEGN_CONTROL_ADDR", "THEGN_CONTROL_TOKEN"],
+        );
+        let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
+        // A relative path makes the queued cleanup refuse, so no teardown
+        // worker outlives the test and only the close itself can stop tunnels.
+        let path = "rel/close-stops-tunnels";
+        let mut session = session_with(vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/srv/app"),
+            WorktreeGroup::new("app/feature", GroupKind::Branch, path),
+        ]);
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::global_for_test();
+        let ticket = tunnels.activate(path);
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        assert!(tunnels.arm_for_test(&ticket, 8484, task));
+
+        with_delete_ctx(&mut session, |cx| perform_close(cx, vec![1]));
+
+        assert!(!tunnels.has(path, 8484));
+        assert!(
+            !tunnels.arm_for_test(&ticket, 8484, tokio::spawn(std::future::pending())),
+            "a connect in flight cannot re-arm the closed worktree"
+        );
+        crate::revtunnel::wait_finished(&abort).await;
+        writer.flush();
     }
 
     #[cfg(unix)]

@@ -3,8 +3,8 @@
 //! <https://sprites.dev/api/sprites/exec> (GET /v1/sprites/{name}/exec).
 
 use super::{
-    CONTROL_TIMEOUT, ExecControl, ExecSpec, ExecStderr, Provider, SpritesProvider, StderrTail,
-    StreamingExec, redacted_transport_error,
+    CONTROL_TIMEOUT, ExecControl, ExecFrame, ExecSpec, ExecStderr, Provider, SpritesProvider,
+    StderrTail, StreamingExec, redacted_transport_error,
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -25,6 +25,16 @@ pub enum ExecSessionState {
 /// How long a detached launch waits for the server to announce the session id.
 const DETACH_ANNOUNCE_WAIT: Duration = Duration::from_secs(20);
 
+/// How long to wait for the output that shows how a session is framed. The
+/// server replays a session's output as soon as a client attaches.
+const FRAMING_WAIT: Duration = Duration::from_secs(3);
+
+/// Whether the client can attach to `session` at all. Any other id is refused
+/// locally on every attach, without a request, so retrying it is pointless.
+pub fn is_valid_exec_session_id(session: &str) -> bool {
+    super::checked_exec_session(session).is_ok()
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SessionId {
@@ -39,6 +49,8 @@ struct SessionIdentity {
     is_active: Option<bool>,
     #[serde(default)]
     exit_code: Option<i32>,
+    #[serde(default)]
+    tty: Option<bool>,
 }
 
 fn session_text(id: SessionId) -> Result<String> {
@@ -70,6 +82,20 @@ fn roster_state(body: &[u8], session: &str) -> Result<ExecSessionState> {
         }
     }
     Ok(state)
+}
+
+/// Whether `session` is a PTY session in a decoded roster body; `None` when it
+/// is not listed or the roster does not say.
+fn roster_tty(body: &[u8], session: &str) -> Result<Option<bool>> {
+    let roster: Vec<SessionIdentity> =
+        serde_json::from_slice(body).context("sprites: invalid session roster")?;
+    for item in roster {
+        let tty = item.tty;
+        if session_text(item.id)? == session {
+            return Ok(tty);
+        }
+    }
+    Ok(None)
 }
 
 fn roster_absent(body: &[u8], session: &str) -> Result<bool> {
@@ -154,6 +180,45 @@ impl SpritesProvider {
     pub async fn exec_session_state(&self, id: &str, session: &str) -> Result<ExecSessionState> {
         let bytes = self.session_roster(id).await?;
         roster_state(&bytes, session)
+    }
+
+    /// Whether the session runs on a PTY. The attach socket frames a PTY
+    /// session's output differently, and only the caller picks the framing, so
+    /// `--attach` has to know which kind it is attaching to. The roster decides;
+    /// when it is unreadable or does not say, the session's own output does.
+    pub async fn exec_session_is_pty(
+        &self,
+        id: &str,
+        session: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<bool> {
+        let roster = match self.session_roster(id).await {
+            Ok(bytes) => roster_tty(&bytes, session),
+            Err(error) => Err(error),
+        };
+        match roster {
+            Ok(Some(tty)) => return Ok(tty),
+            Ok(None) => {
+                tracing::debug!(target: "thegn::provider", "the session roster does not say whether the session is a PTY");
+            }
+            Err(error) => {
+                tracing::debug!(target: "thegn::provider", error = %error, "session roster unreadable; reading the session kind from its output");
+            }
+        }
+        // Raw framing only: closing a stream-framed attachment sends a stdin-EOF
+        // byte, which a PTY session would read as a typed Ctrl-D.
+        let mut probe = Box::pin(self.attach_exec(id, session, cols, rows)).await?;
+        let first = tokio::time::timeout(FRAMING_WAIT, probe.frames.recv()).await;
+        if probe.control.send(ExecControl::Close).await.is_err() {
+            tracing::debug!(target: "thegn::provider", "framing probe already closed");
+        }
+        // Stream framing starts every message with stream id 1, 2 or 3.
+        let streamed = matches!(
+            &first,
+            Ok(Some(ExecFrame::Stdout(bytes))) if matches!(bytes.first(), Some(1..=3))
+        );
+        Ok(!streamed)
     }
 
     /// Start `spec` as a server-side exec session that outlives this client and
@@ -270,6 +335,23 @@ impl Provider {
         }
     }
 
+    /// Whether the session runs on a PTY. `cols` and `rows` are the local
+    /// terminal's size, for when finding out takes an attach.
+    pub async fn exec_session_is_pty(
+        &self,
+        id: &str,
+        session: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<bool> {
+        match self {
+            Provider::Sprites(provider) => {
+                provider.exec_session_is_pty(id, session, cols, rows).await
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Start a command that outlives this client; `None` for providers whose
     /// exec sessions are not detachable.
     pub async fn open_exec_detached(
@@ -335,6 +417,108 @@ mod tests {
         assert_eq!(roster_state(body, "99").unwrap(), ExecSessionState::Absent);
         assert!(roster_state(body, "").is_err());
         assert!(roster_state(b"nope", "12").is_err());
+    }
+
+    #[test]
+    fn roster_tty_reads_the_flag_of_the_named_session_only() {
+        let body = br#"[{"id":12,"tty":true},{"id":"13","tty":false},{"id":"14"}]"#;
+        assert_eq!(roster_tty(body, "12").unwrap(), Some(true));
+        assert_eq!(roster_tty(body, "13").unwrap(), Some(false));
+        assert_eq!(roster_tty(body, "14").unwrap(), None);
+        assert_eq!(roster_tty(body, "99").unwrap(), None);
+        assert!(roster_tty(b"nope", "12").is_err());
+    }
+
+    #[test]
+    fn session_ids_the_client_refuses_are_not_valid() {
+        let longest = "a".repeat(128);
+        for ok in ["s-1_a.b", "...", longest.as_str()] {
+            assert!(is_valid_exec_session_id(ok), "{ok:?}");
+        }
+        let overlong = "a".repeat(129);
+        for bad in ["", ".", "..", "a/b", "a\nb", overlong.as_str()] {
+            assert!(!is_valid_exec_session_id(bad), "{bad:?}");
+        }
+    }
+
+    /// Answers one roster request with `roster`, then `attaches` WebSocket
+    /// attaches with the binary `frame`. Returns the stdin bytes it was sent.
+    async fn attach_server(
+        roster: &'static str,
+        frame: &'static [u8],
+        attaches: usize,
+    ) -> (Provider, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut http, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(http.read(&mut buf).await.unwrap() > 0);
+            http.write_all(roster.as_bytes()).await.unwrap();
+            drop(http);
+            let mut typed = Vec::new();
+            for _ in 0..attaches {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                ws.send(Message::Binary(frame.to_vec().into()))
+                    .await
+                    .unwrap();
+                while let Some(Ok(message)) = ws.next().await {
+                    if let Message::Binary(bytes) = message {
+                        typed.push(bytes.to_vec());
+                    }
+                }
+            }
+            typed
+        });
+        let provider = Provider::Sprites(SpritesProvider::new(&base, "test-token", "dev-1"));
+        (provider, server)
+    }
+
+    const ROSTER_DOWN: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    const ROSTER_WITHOUT_TTY: &str =
+        "HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\n[{\"id\":\"s-1\"}]";
+
+    /// THE-4683: `--attach` on a lost pane must not decode its raw output as
+    /// tagged frames, nor type a stdin-EOF byte (Ctrl-D) into its shell.
+    #[tokio::test]
+    async fn a_pty_session_is_recognised_without_roster_metadata() {
+        for roster in [ROSTER_DOWN, ROSTER_WITHOUT_TTY] {
+            let (provider, server) = attach_server(roster, b"\x1b[1m$ ", 2).await;
+            assert!(
+                provider
+                    .exec_session_is_pty("dev-1", "s-1", 80, 24)
+                    .await
+                    .unwrap(),
+                "{roster}"
+            );
+            let mut session = provider.attach_exec("dev-1", "s-1", 80, 24).await.unwrap();
+            assert_eq!(
+                session.frames.recv().await,
+                Some(ExecFrame::Stdout(b"\x1b[1m$ ".to_vec()))
+            );
+            session.control.send(ExecControl::Close).await.unwrap();
+            assert!(server.await.unwrap().is_empty(), "nothing was typed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_session_is_recognised_without_roster_metadata() {
+        for roster in [ROSTER_DOWN, ROSTER_WITHOUT_TTY] {
+            let (provider, server) = attach_server(roster, b"\x01building", 1).await;
+            assert!(
+                !provider
+                    .exec_session_is_pty("dev-1", "s-1", 80, 24)
+                    .await
+                    .unwrap(),
+                "{roster}"
+            );
+            assert!(server.await.unwrap().is_empty());
+        }
     }
 
     #[test]

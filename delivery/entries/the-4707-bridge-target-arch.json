@@ -1,0 +1,13 @@
+{
+  "change": "the-4707-bridge-target-arch",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-4707",
+      "project": "Sandbox & Remote 01: Truth and fixes"
+    }
+  ],
+  "summary": "Install the resident bridge only from an artifact built for the sandbox's CPU, and skip it with a warning otherwise.",
+  "delivered_at": "2026-12-30"
+}

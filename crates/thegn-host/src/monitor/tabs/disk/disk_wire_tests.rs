@@ -40,6 +40,7 @@ fn worktree_reclaimable_total_saturates_on_overflow() {
             target_bytes: u64::MAX,
             age_secs: None,
             measured_at_secs: None,
+            remote: false,
         },
         crate::monitor::build::DiskWtRow {
             path: std::path::PathBuf::from("/tmp/worktree-two"),
@@ -48,6 +49,7 @@ fn worktree_reclaimable_total_saturates_on_overflow() {
             target_bytes: 1,
             age_secs: None,
             measured_at_secs: None,
+            remote: false,
         },
     ];
 
@@ -64,6 +66,7 @@ fn worktrees_heading_reports_saturated_reclaimable_total() {
             target_bytes: i64::MAX as u64,
             age_secs: None,
             measured_at_secs: None,
+            remote: false,
         },
         crate::monitor::build::DiskWtRow {
             path: std::path::PathBuf::from("/tmp/worktree-two"),
@@ -72,6 +75,7 @@ fn worktrees_heading_reports_saturated_reclaimable_total() {
             target_bytes: i64::MAX as u64,
             age_secs: None,
             measured_at_secs: None,
+            remote: false,
         },
         crate::monitor::build::DiskWtRow {
             path: std::path::PathBuf::from("/tmp/worktree-three"),
@@ -80,6 +84,7 @@ fn worktrees_heading_reports_saturated_reclaimable_total() {
             target_bytes: 2,
             age_secs: None,
             measured_at_secs: None,
+            remote: false,
         },
     ];
 
@@ -219,6 +224,7 @@ fn x_confirms_the_selected_worktree_path() {
             target_bytes: 4,
             age_secs: Some(30),
             measured_at_secs: None,
+            remote: false,
         },
         crate::monitor::build::DiskWtRow {
             path: selected.clone(),
@@ -227,6 +233,7 @@ fn x_confirms_the_selected_worktree_path() {
             target_bytes: 8,
             age_secs: Some(60),
             measured_at_secs: None,
+            remote: false,
         },
     ];
     overlay.sel = 1;
@@ -260,6 +267,7 @@ fn overlay_with_worktree_rows() -> (MonitorOverlay, std::path::PathBuf) {
             target_bytes: 4,
             age_secs: Some(30),
             measured_at_secs: None,
+            remote: false,
         },
         crate::monitor::build::DiskWtRow {
             path: selected.clone(),
@@ -268,6 +276,7 @@ fn overlay_with_worktree_rows() -> (MonitorOverlay, std::path::PathBuf) {
             target_bytes: 8,
             age_secs: Some(60),
             measured_at_secs: None,
+            remote: false,
         },
     ];
     overlay.sel = 1;

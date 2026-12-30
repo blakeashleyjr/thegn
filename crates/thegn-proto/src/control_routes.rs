@@ -196,7 +196,7 @@ macro_rules! for_each_control_route {
             ci_runs [] GET "ci.runs" "/v1/ci/runs",
                 CiRunsQuery => "CiRunsQuery", CiRunsReply => "CiRunsReply";
             ci_logs [] GET "ci.logs" "/v1/ci/logs",
-                CiLogsQuery => "{worktree, run, job, tail_lines}", CiLogsReply => "CiLogsReply";
+                CiLogsQuery => "CiLogsQuery", CiLogsReply => "CiLogsReply";
             ci_rerun [] POST "ci.rerun" "/v1/ci/rerun",
                 CiRerunReq => "CiRerunReq", CiRerunReply => "CiRerunReply";
             ci_cancel [] POST "ci.cancel" "/v1/ci/cancel",

@@ -45,6 +45,10 @@ class MacHostRecipeTests(unittest.TestCase):
         self.assertGreaterEqual(plist["ThrottleInterval"], 5)
         self.assertEqual(plist["Umask"], 0o077)
 
+    def test_agent_is_not_resource_limited_as_a_background_job(self):
+        # Panes, agents and builds run under this job; launchd limits Background jobs.
+        self.assertEqual(self.plist()["ProcessType"], "Standard")
+
     def test_serves_on_loopback_without_printing_a_pairing_url(self):
         plist = self.plist()
         self.assertEqual(
