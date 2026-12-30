@@ -163,7 +163,8 @@ async fn operation_stream_text(
         Some(CHECKPOINT_IDLE_TIMEOUT),
     )
     .await?;
-    String::from_utf8(bytes).with_context(|| format!("{provider}: decode {operation} response text"))
+    String::from_utf8(bytes)
+        .with_context(|| format!("{provider}: decode {operation} response text"))
 }
 
 /// A restore request that may have reached the provider but whose result never
@@ -2852,12 +2853,11 @@ impl ProviderCheckpoints for SpritesProvider {
                 return Err(anyhow::Error::new(sprites_rate_limit(&resp, "restore")));
             }
             if status.is_success() {
-                let text =
-                    operation_stream_text(resp, "sprites", "POST /checkpoints/{id}/restore")
-                        .await
-                        .map_err(|error| {
-                            anyhow::Error::new(RestoreOutcomeUnknown(format!("{error:#}")))
-                        })?;
+                let text = operation_stream_text(resp, "sprites", "POST /checkpoints/{id}/restore")
+                    .await
+                    .map_err(|error| {
+                        anyhow::Error::new(RestoreOutcomeUnknown(format!("{error:#}")))
+                    })?;
                 match Self::stream_outcome(&text) {
                     Err(error) => Err(anyhow!("sprites restore failed: {error}")),
                     Ok(false) => Err(anyhow::Error::new(RestoreOutcomeUnknown(format!(
