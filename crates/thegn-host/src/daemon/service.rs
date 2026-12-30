@@ -2748,7 +2748,11 @@ fn lead_manual_run(
     now_ms: i64,
     next_stage: bool,
 ) -> thegn_core::store::NewAutomationRun {
-    let trigger_kind = if next_stage { "lead_next_stage" } else { "lead" };
+    let trigger_kind = if next_stage {
+        "lead_next_stage"
+    } else {
+        "lead"
+    };
     thegn_core::store::NewAutomationRun {
         rule_id: "lead:manual".into(),
         event_id: format!("session:{session}"),
@@ -3253,13 +3257,7 @@ impl DaemonService {
                             let budgets = thegn_core::automation_budget::Budgets::from_config(
                                 &cfg.effective_automations(),
                             );
-                            admit_lead_open(
-                                db,
-                                &budgets,
-                                row,
-                                &session,
-                                thegn_core::util::now_ms(),
-                            )
+                            admit_lead_open(db, &budgets, row, &session, thegn_core::util::now_ms())
                         })
                         .await?;
                     match admitted {
@@ -7834,7 +7832,11 @@ fn redact_session_search_line(line: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+#[path = "service_tests/tests.rs"]
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod integration_tests {
     use super::*;
 
     #[test]
@@ -18978,124 +18980,9 @@ esac
 }
 
 #[cfg(test)]
-mod identity_env_tests {
-    use super::session_identity_env;
-
-    #[test]
-    fn session_env_carries_id_and_endpoint_and_wins_over_caller() {
-        let env = vec![
-            ("FOO".to_string(), "bar".to_string()),
-            ("THEGN_SESSION_ID".to_string(), "spoofed".to_string()),
-            ("THEGN_CONTRACT".to_string(), "spoofed".to_string()),
-        ];
-        let out = session_identity_env("abc123", "/run/x/daemon.sock", &env);
-        let contract: Vec<_> = out.iter().filter(|(k, _)| k == "THEGN_CONTRACT").collect();
-        assert_eq!(contract, [&("THEGN_CONTRACT".into(), "1".into())]);
-        assert!(out.contains(&("FOO".into(), "bar".into())));
-        assert!(out.contains(&("THEGN_SESSION_ID".into(), "abc123".into())));
-        assert!(out.contains(&("THEGN_CONTROL_SOCKET".into(), "/run/x/daemon.sock".into())));
-        assert_eq!(
-            out.iter().filter(|(k, _)| k == "THEGN_SESSION_ID").count(),
-            1
-        );
-    }
-
-    #[test]
-    fn an_unbound_endpoint_is_not_exported() {
-        // Even a caller-supplied THEGN_CONTROL_SOCKET is dropped (the daemon's
-        // alone to set), so nothing names a path that is not bound.
-        let env = vec![(
-            "THEGN_CONTROL_SOCKET".to_string(),
-            "/elsewhere.sock".to_string(),
-        )];
-        let out = session_identity_env("abc123", "", &env);
-        assert!(out.contains(&("THEGN_SESSION_ID".into(), "abc123".into())));
-        assert!(
-            out.iter().all(|(key, _)| key != "THEGN_CONTROL_SOCKET"),
-            "{out:?}"
-        );
-    }
-
-    #[test]
-    fn session_env_strips_the_stage_launch_id() {
-        let env = vec![(
-            super::super::stage_launch::STAGE_LAUNCH_ENV.into(),
-            "a".repeat(32),
-        )];
-        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
-        assert!(
-            out.iter()
-                .all(|(key, _)| key != super::super::stage_launch::STAGE_LAUNCH_ENV)
-        );
-    }
-
-    #[test]
-    fn session_identity_env_strips_the_stage_config_digest() {
-        let env = vec![(
-            thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV.into(),
-            "a".repeat(64),
-        )];
-        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
-        assert!(out.iter().all(|(key, _)| {
-            key != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
-        }));
-    }
-
-    #[test]
-    fn session_identity_env_strips_the_stage_run_generation() {
-        let env = vec![(
-            super::super::stage_launch::STAGE_RUN_GEN_ENV.into(),
-            "17".into(),
-        )];
-        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
-        assert!(
-            out.iter()
-                .all(|(key, _)| key != super::super::stage_launch::STAGE_RUN_GEN_ENV)
-        );
-    }
-}
+#[path = "service_tests/identity_env_tests.rs"]
+mod identity_env_tests;
 
 #[cfg(test)]
-mod merge_claim_conflict_tests {
-    use super::*;
-    use thegn_svc::control::ControlErrorCode;
-
-    #[test]
-    fn claimed_refusal_is_a_conflict() {
-        let claim =
-            merge_queue_control_error(anyhow::Error::new(thegn_core::store::MergeClaimActive));
-        assert!(matches!(&claim, ControlError::Conflict(_)));
-        assert_eq!(claim.code(), ControlErrorCode::Conflict);
-
-        let kept =
-            merge_queue_control_error(anyhow::Error::new(crate::merge_ops::ClearKeptClaimed {
-                removed: 1,
-                kept: vec!["/r/a".into()],
-            }));
-        assert!(matches!(&kept, ControlError::Conflict(_)));
-
-        let partial = anyhow::Error::new(crate::merge_ops::ClearPartialFailure {
-            removed: 2,
-            kept: vec!["/repo/claimed".into()],
-            cause: anyhow::Error::new(std::io::Error::other("database failure /private/db")),
-        });
-        assert!(
-            partial
-                .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
-                .is_some()
-        );
-        let classified = merge_queue_control_error(partial);
-        match classified {
-            ControlError::Conflict(message) => {
-                assert!(message.contains("removed 2 row(s)"));
-                assert!(message.contains("kept 1 claimed row(s)"));
-                assert!(!message.contains("database failure"));
-                assert!(!message.contains("/private"));
-            }
-            other => panic!("expected conflict, got {other:?}"),
-        }
-
-        let internal = merge_queue_control_error(anyhow::anyhow!("x"));
-        assert!(matches!(&internal, ControlError::Internal(_)));
-    }
-}
+#[path = "service_tests/merge_claim_conflict_tests.rs"]
+mod merge_claim_conflict_tests;
