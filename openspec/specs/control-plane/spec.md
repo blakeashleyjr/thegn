@@ -2628,7 +2628,9 @@ to have received SHALL keep it known. An observer attach MUST NOT send a resize.
 
 Daemon-backed panes SHALL query the authoritative roster of the daemon used for
 the failed attach before opening a fresh replacement. Query errors MUST NOT
-authorize replacement, and checking absence MUST NOT start another daemon.
+authorize replacement, and checking absence MUST NOT start another daemon,
+except when the local daemon itself is conclusively gone as described in
+"A dead local daemon is replaced once for all of its panes".
 
 #### Scenario: A persisted session was reaped with a deferred fallback
 
@@ -2649,6 +2651,59 @@ authorize replacement, and checking absence MUST NOT start another daemon.
 
 - **WHEN** attachment or roster access fails without authoritative absence
 - **THEN** no fresh shell is opened and recovery retains the exact session identity
+
+### Requirement: A dead local daemon is replaced once for all of its panes
+
+When a pane's local daemon endpoint conclusively has no listener (the socket is
+missing or refuses connections), the compositor SHALL start at most one
+replacement daemon for that outage, shared by every pane of that daemon and by
+every other local daemon lookup in the process, whichever socket path that
+lookup starts from. A replacement that failed to start MUST NOT be tried again
+until a local daemon has been verified. A session the replacement does not hold
+SHALL be treated as absent, and its pane SHALL reopen in place through the
+session fallback, keeping its split leaf. Timeouts, incomplete lookups, protocol
+errors and permission failures MUST NOT count as a missing listener. A selected
+or remote endpoint MUST NOT be restarted or replaced this way.
+
+The compositor SHALL show exactly one status for the outage, as soon as a pane's
+loss is confirmed. It SHALL name the daemon and the number of distinct sessions
+lost, with the exit reason when the lifecycle records hold one for that daemon
+process. The fallback or exit of a pane lost to the outage MUST NOT replace it.
+
+The process ids cached for the dead daemon's sessions SHALL be withdrawn before
+any pane waits for the replacement, so that nothing signals a reused id.
+
+#### Scenario: The daemon is killed under a split tab
+
+- **WHEN** the local pane daemon dies while a tab with two daemon-backed panes is open
+- **THEN** both leaves stay in place with fresh shells from exactly one new daemon
+- **AND** the status line shows one notice, "pane daemon stopped unexpectedly; 2 sessions lost", and no pane is reported as crashed
+
+#### Scenario: Another part of the UI replaces the daemon first
+
+- **WHEN** a lookup other than a pane's finds the previously used local daemon gone and starts the replacement
+- **THEN** the panes join that outage, start no second daemon, and show the same notice
+
+#### Scenario: The replacement cannot be started
+
+- **WHEN** the shared restart fails
+- **THEN** neither a pane nor another lookup repeats it, and a pane opened fresh by this process continues in-process in the same leaf
+
+#### Scenario: The replacement refuses a session
+
+- **WHEN** the replacement daemon is up but rejects a pane's reopen
+- **THEN** the status line still shows the outage and does not report that pane as crashed
+
+#### Scenario: A lookup fails without proof
+
+- **WHEN** a lookup of the local daemon times out and a pane's session is then reaped by that same daemon
+- **THEN** no outage is shown and no daemon is started
+
+#### Scenario: The endpoint is remote
+
+- **WHEN** a selected control peer refuses connections
+- **THEN** no local daemon is started or restarted, and the pane follows the reconnect policy of its selected peer
+
 
 #### Scenario: The first attach after launch runs out of retries
 

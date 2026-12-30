@@ -281,10 +281,9 @@ pub(crate) fn last_exit(records: &[Record]) -> Option<Record> {
         exit.pid == status.pid && exit.started_at_ms.is_some_and(|at| status.at_ms >= at)
     };
     let exit = if newest.event == Event::Status {
-        records
-            .iter()
-            .rev()
-            .find(|r| matches!(r.event, Event::Exit | Event::Vanished) && same_process(r, newest))
+        records.iter().rev().find(|r| {
+            matches!(r.event, Event::Exit | Event::Vanished) && same_process(r, newest)
+        })
     } else {
         Some(newest)
     };

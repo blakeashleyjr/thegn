@@ -21,6 +21,8 @@ use thegn_svc::control::client::{
 use thegn_svc::control::{LaunchOpenReq, OpenSpec, SessionInfo};
 use thegn_svc::provider::{ExecControl, ExecFrame, ExecSession, ExecSpec};
 
+use super::outage::{self, HeldSession, Lookup, PinnedDaemon};
+use crate::pane_recovery::DaemonOutage;
 use crate::pane_source::ExecSource;
 
 const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -236,7 +238,7 @@ fn client_socket_label(client: &ControlClient) -> String {
     addr_label(client.addr())
 }
 
-fn addr_key(addr: &ControlAddr) -> String {
+pub(super) fn addr_key(addr: &ControlAddr) -> String {
     match addr {
         ControlAddr::Unix(path) => format!("unix:{}", path.display()),
         ControlAddr::Tcp { addr, .. } => format!("tcp:{addr}"),
@@ -725,8 +727,25 @@ fn report_startup_scan(scan: &CandidateScan) {
 /// Find a live daemon for this state dir, or spawn one detached and wait for
 /// its socket. The registry row is a hint; a successful `/health` round-trip
 /// is the truth.
+///
+/// Every caller (the panes, the control handle) shares one decision about it;
+/// see `daemon::outage`.
 pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> {
-    let scopes = super::scope_aliases();
+    outage::shared().ensure(dcfg).await
+}
+
+/// How the shared supervisor finds, starts and names real daemons.
+pub(super) fn daemon_hooks() -> outage::Hooks {
+    outage::Hooks {
+        lookup: Box::new(|dcfg| Box::pin(async move { find_daemon(&dcfg).await })),
+        launch: Box::new(|dcfg| Box::pin(async move { launch_daemon(&dcfg).await })),
+        identify: Box::new(|client| Box::pin(outage::registered_identity(client))),
+    }
+}
+
+/// Probe every candidate endpoint. An error means that a daemon may exist, or
+/// that none may be started here.
+async fn find_daemon(dcfg: &DaemonConfig) -> Result<Lookup> {
     let legacy = thegn_core::config_daemon::legacy_socket_path(
         &thegn_core::util::xdg_state_home().join("thegn"),
     );
@@ -737,7 +756,7 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
             super::control_publish::publish_for_socket(path);
         }
         start_error_state_bridge(client);
-        return Ok(client.clone());
+        return Ok(Lookup::Live(client.clone()));
     }
     if super::legacy_socket_state() == super::LegacySocketState::Live {
         let legacy = thegn_core::config_daemon::legacy_socket_path(
@@ -757,8 +776,14 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
     if let Some(error) = startup_refusal(&scan, &sock.display().to_string()) {
         return Err(error);
     }
+    Ok(Lookup::Absent)
+}
 
-    // 3. Spawn detached (own process group, null stdio — the compositor must
+/// Start a daemon after `find_daemon` found none, and wait until it answers.
+async fn launch_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> {
+    let scopes = super::scope_aliases();
+    let sock = super::socket_path(dcfg);
+    // Spawn detached (own process group, null stdio — the compositor must
     //    not adopt the daemon on its tty) and wait for the socket. The daemon
     //    binds the socket as its lock, so a spawn race resolves itself: the
     //    loser exits 0 and both clients connect to the winner.
@@ -792,6 +817,7 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
         }
     };
     let child = cmd.spawn().context("spawn pane daemon")?;
+    tracing::info!(target: "thegn::daemon", pid = child.id(), "launched a pane daemon process");
     let probe_dcfg = dcfg.clone();
     let last_probe_socket = std::sync::Arc::new(std::sync::Mutex::new(sock.clone()));
     let probe_socket = std::sync::Arc::clone(&last_probe_socket);
@@ -1589,21 +1615,62 @@ pub(crate) struct LazyDaemonSource {
     /// The endpoint pinned by this pane's first open/attach. An
     /// absence check must not discover/start a different daemon with an empty
     /// roster and mistake that for proof that the original shell disappeared.
-    pub last_client: std::sync::Mutex<Option<ControlClient>>,
+    /// The one exception is a local daemon that provably died: see
+    /// [`crate::daemon::outage`].
+    pub last_client: std::sync::Mutex<PinnedDaemon>,
     /// This pane's attach client id, from [`pane_client_id`]. One source is
     /// built per pane, so every pane gets its own subscriber slot.
     pub client_id: String,
 }
 
 impl LazyDaemonSource {
-    async fn source(&self) -> Result<DaemonSource> {
-        let recorded = self
-            .last_client
+    fn pinned(&self) -> Result<std::sync::MutexGuard<'_, PinnedDaemon>> {
+        self.last_client
             .try_lock()
-            .map_err(|_| anyhow!("daemon client lookup is busy"))?
-            .is_some();
-        if recorded {
-            return self.recorded_source();
+            .map_err(|_| anyhow!("daemon client lookup is busy"))
+    }
+
+    /// Pin the daemon this pane's session lives on.
+    fn pin(&self, client: &ControlClient) -> Result<()> {
+        let mut pinned = self.pinned()?;
+        let generation = pinned.supervisor.generation();
+        pinned.client = Some(client.clone());
+        pinned.generation = generation;
+        Ok(())
+    }
+
+    /// Tell the supervisor which session this pane shows from now on.
+    fn hold(&self, session: &ExecSession) {
+        let Some(id) = session.session_id.borrow().clone() else {
+            return;
+        };
+        if self.control_addr.is_none()
+            && let Ok(pinned) = self.pinned()
+            && let Some(client) = &pinned.client
+        {
+            pinned.supervisor.hold(
+                &self.client_id,
+                HeldSession {
+                    endpoint: addr_key(client.addr()),
+                    generation: pinned.generation,
+                    session: id,
+                    pid_cell: pinned.pid_cell.clone(),
+                },
+            );
+        }
+    }
+
+    async fn source(&self) -> Result<DaemonSource> {
+        {
+            let pinned = self.pinned()?;
+            if let Some(client) = pinned.client.clone() {
+                return Ok(self.source_for(client));
+            }
+            // The shared restart already failed for this pane's outage; a
+            // second attempt per pane would only repeat its timeout.
+            if let Some(reason) = &pinned.restart_failure {
+                return Err(anyhow!("{reason}").context(DaemonUnreachable));
+            }
         }
         let client = match self.control_addr.as_ref() {
             Some(addr) => {
@@ -1618,18 +1685,28 @@ impl LazyDaemonSource {
                 .await
                 .map_err(|error| error.context(DaemonUnreachable))?,
         };
-        *self
-            .last_client
-            .try_lock()
-            .map_err(|_| anyhow!("daemon client lookup is busy"))? = Some(client.clone());
-        Ok(DaemonSource {
+        self.pin(&client)?;
+        Ok(self.source_for(client))
+    }
+
+    fn recorded_source(&self) -> Result<DaemonSource> {
+        let client = self
+            .pinned()?
+            .client
+            .clone()
+            .ok_or_else(|| anyhow!("no recorded daemon session endpoint"))?;
+        Ok(self.source_for(client))
+    }
+
+    fn source_for(&self, client: ControlClient) -> DaemonSource {
+        DaemonSource {
             client,
             worktree: self.worktree.clone(),
             pane_request_id: self.pane_request_id,
             secret_env_file_path: self.secret_env_file_path.clone(),
             secret_env_file: self.secret_env_file.clone(),
             server_launch: self.server_launch.clone(),
-            // Cloned, not fresh: `source()` runs per open/attach, so a
+            // Cloned, not fresh: this source factory runs per open/attach, so a
             // per-`DaemonSource` cell would read as "first attach" every time
             // and replay the tail on every reconnect.
             attached_once: std::sync::Arc::clone(&self.attached_once),
@@ -1638,30 +1715,91 @@ impl LazyDaemonSource {
                 std::sync::Arc::clone(&self.gap_streak),
             ),
             client_id: self.client_id.clone(),
-        })
+        }
     }
 
-    fn recorded_source(&self) -> Result<DaemonSource> {
-        let client = self
-            .last_client
-            .try_lock()
-            .map_err(|_| anyhow!("daemon client lookup is busy"))?
-            .clone()
-            .ok_or_else(|| anyhow!("no recorded daemon session endpoint"))?;
-        Ok(DaemonSource {
-            client,
-            worktree: self.worktree.clone(),
-            pane_request_id: self.pane_request_id,
-            secret_env_file_path: self.secret_env_file_path.clone(),
-            secret_env_file: self.secret_env_file.clone(),
-            server_launch: self.server_launch.clone(),
-            attached_once: self.attached_once.clone(),
-            gap_tracker: GapTracker::new(
-                Duration::from_secs(self.cfg.stream_gap_window_secs),
-                std::sync::Arc::clone(&self.gap_streak),
-            ),
-            client_id: self.client_id.clone(),
-        })
+    /// Whether this pane's session is gone from the daemon it was pinned to.
+    ///
+    /// A local daemon that provably has no listener any more is replaced here,
+    /// once across all of its panes, and the replacement's roster answers
+    /// instead. A selected peer (`control_addr`) is never treated that way:
+    /// this process neither owns nor can restart it.
+    async fn pinned_session_absent(&self, session: &str) -> Result<bool> {
+        let source = self.recorded_source()?;
+        if self.control_addr.is_some() || !matches!(source.client.addr(), ControlAddr::Unix(_)) {
+            return source.session_absent(session).await;
+        }
+        let endpoint = addr_key(source.client.addr());
+        match source.client.sessions().await {
+            Ok(roster) if roster.iter().any(|live| live.id == session) => Ok(false),
+            Ok(roster) => {
+                let (supervisor, generation) = {
+                    let pinned = self.pinned()?;
+                    (std::sync::Arc::clone(&pinned.supervisor), pinned.generation)
+                };
+                // The replacement daemon usually binds the same socket, so a
+                // pane that looks late finds an answering roster without it.
+                if let Some(outage) = supervisor.since(&endpoint, generation) {
+                    supervisor
+                        .settle(&outage, &endpoint, session, &roster)
+                        .await;
+                    let mut pinned = self.pinned()?;
+                    pinned.generation = supervisor.generation();
+                    pinned.outage = Some(outage.notice);
+                }
+                Ok(true)
+            }
+            Err(error) if proves_no_listener(&error) => {
+                self.absent_after_outage(&endpoint, session).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn absent_after_outage(&self, endpoint: &str, session: &str) -> Result<bool> {
+        let (supervisor, outage) = {
+            let pinned = self.pinned()?;
+            let outage = pinned.supervisor.declare(endpoint, pinned.generation);
+            // The session's process died with the daemon. Withdraw its pid
+            // before waiting for the replacement: a worktree delete would
+            // signal whatever process group has reused it by then.
+            if let Some(cell) = &pinned.pid_cell {
+                cell.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            (std::sync::Arc::clone(&pinned.supervisor), outage)
+        };
+        let replacement = supervisor.ensure(&self.cfg).await;
+        let roster = match &replacement {
+            // The dead socket proves the endpoint is gone, not that no daemon
+            // holds the session (it may answer on another socket), so ask. A
+            // replacement that cannot answer leaves the pin alone: the caller
+            // retries within its budget and joins the same outage.
+            Ok(client) => client
+                .sessions()
+                .await
+                .context("replacement pane daemon did not answer")?,
+            Err(_) => Vec::new(),
+        };
+        if let Ok(client) = &replacement
+            && roster.iter().any(|live| live.id == session)
+        {
+            self.pin(client)?;
+            return Ok(false);
+        }
+        supervisor.settle(&outage, endpoint, session, &roster).await;
+        let mut pinned = self.pinned()?;
+        match replacement {
+            Ok(client) => {
+                pinned.generation = supervisor.generation();
+                pinned.client = Some(client);
+            }
+            Err(error) => {
+                pinned.client = None;
+                pinned.restart_failure = Some(format!("{error:#}"));
+            }
+        }
+        pinned.outage = Some(outage.notice);
+        Ok(true)
     }
 }
 
@@ -1689,6 +1827,9 @@ impl ExecSource for LazyDaemonSource {
                 ));
             }
             let result = source.open_and_attach(spec).await;
+            if let Ok(session) = &result {
+                self.hold(session);
+            }
             phase.finish();
             result
         })
@@ -1702,7 +1843,9 @@ impl ExecSource for LazyDaemonSource {
     ) -> BoxFuture<'a, Result<ExecSession>> {
         Box::pin(async move {
             let source = self.source().await?;
-            source.attach(session, cols, rows).await
+            let attached = source.attach(session, cols, rows).await?;
+            self.hold(&attached);
+            Ok(attached)
         })
     }
 
@@ -1711,7 +1854,7 @@ impl ExecSource for LazyDaemonSource {
     }
 
     fn session_absent<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { self.recorded_source()?.session_absent(session).await })
+        Box::pin(self.pinned_session_absent(session))
     }
 
     fn outlives_outage(&self) -> bool {
@@ -1720,6 +1863,32 @@ impl ExecSource for LazyDaemonSource {
 
     fn session_pid<'a>(&'a self, session: &'a str) -> BoxFuture<'a, Option<u32>> {
         Box::pin(async move { self.recorded_source().ok()?.lookup_pid(session).await })
+    }
+
+    fn take_daemon_outage(&self) -> Option<std::sync::Arc<DaemonOutage>> {
+        self.last_client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outage
+            .take()
+    }
+
+    fn share_pid_cell(&self, cell: &std::sync::Arc<std::sync::atomic::AtomicU32>) {
+        self.last_client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pid_cell = Some(std::sync::Arc::clone(cell));
+    }
+}
+
+impl Drop for LazyDaemonSource {
+    fn drop(&mut self) {
+        // A closed pane has no session left to lose.
+        self.last_client
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .supervisor
+            .release(&self.client_id);
     }
 }
 
@@ -1800,7 +1969,7 @@ mod tests {
             crate::worktree_admission::REMOVING_MESSAGE
         );
         assert!(
-            source.last_client.lock().unwrap().is_none(),
+            source.last_client.lock().unwrap().client.is_none(),
             "admission is checked before daemon discovery or session creation"
         );
     }
@@ -3041,12 +3210,13 @@ mod tests {
                 server_launch: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
-                last_client: std::sync::Mutex::new(Some(ControlClient::new(
-                    ControlAddr::HttpOrigin {
+                last_client: std::sync::Mutex::new(PinnedDaemon {
+                    client: Some(ControlClient::new(ControlAddr::HttpOrigin {
                         origin: format!("http://{address}"),
                         token: "fixture".into(),
-                    },
-                ))),
+                    })),
+                    ..Default::default()
+                }),
                 client_id: pane_client_id(),
             };
             // No health endpoint exists. This must use the recorded client,
@@ -3506,10 +3676,13 @@ mod tests {
             admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
-            last_client: std::sync::Mutex::new(Some(ControlClient::new(ControlAddr::HttpOrigin {
-                origin: format!("http://{address}"),
-                token: "fixture".into(),
-            }))),
+            last_client: std::sync::Mutex::new(PinnedDaemon {
+                client: Some(ControlClient::new(ControlAddr::HttpOrigin {
+                    origin: format!("http://{address}"),
+                    token: "fixture".into(),
+                })),
+                ..Default::default()
+            }),
             client_id: pane_client_id(),
         };
         let (first, second) = (pane(), pane());
