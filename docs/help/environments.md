@@ -14,7 +14,10 @@ Part of [[sandboxing]]. Named environments, worktree toolchains, lifecycle hooks
 
 Sprites use a static `thegn-musl` resident bridge. Release archives and
 Homebrew ship it next to `thegn`, and the host finds it automatically; set
-`THEGN_BRIDGE_BINARY` to override. The bridge is uploaded on demand into a
+`THEGN_BRIDGE_BINARY` to override. The shipped bridge is x86_64. For an ARM
+machine, put a static arm64 build next to `thegn` as `thegn-musl-arm64`;
+without one, thegn logs a warning, pushes nothing and runs git per operation.
+The bridge is uploaded on demand into a
 digest-addressed path and checked before it runs, so a fresh sprite needs no
 manual preinstall. See [[sprites]] for setup, token handling, sync, recovery,
 reaping and resource limits. Vercel does not install a resident binary:
@@ -146,7 +149,18 @@ successful `env restore` reports the verified counts. Before it restores a
 Sprites checkpoint, thegn reads the checkpoint: a missing one (404) refuses with
 "no checkpoint", a non-empty `health` refuses as unhealthy, and any other failed
 read refuses too, so nothing is rolled back to a checkpoint that is gone or
-broken. On the dev channel, and for Sprites and Vercel environments on stable,
+broken.
+
+With `auto_checkpoint = true`, closing a worktree checkpoints its sprite only
+when files changed since the last automatic checkpoint. Temporary files, `/run`
+and `/var/log` do not count as changes. If thegn cannot check, or the
+configured provider `workdir` is under one of the ignored paths, it creates the
+checkpoint. With `data = "sync"`, opening the worktree uploads its files, which
+counts as a change, so the next close creates a checkpoint even without edits.
+`thegn env snapshots` marks these checkpoints `(automatic)`. thegn does not
+delete old checkpoints.
+
+On the dev channel, and for Sprites and Vercel environments on stable,
 opening a worktree against an existing provider sandbox with egress control
 also verifies its non-empty network policy and reapplies it if it drifted. If
 the policy cannot be verified, opening is refused and the sandbox is left in
@@ -336,12 +350,38 @@ Sprites is paid, thegn is strict about what it creates and deletes.
   and its lease is ours or has lapsed, so stable can pick up a sprite
   dev made (and the reverse) without `env adopt`. A live lease held by another
   instance, or a missing marker (sprites made before this release), still
-  refuses with the `env adopt` line. The check reads the sprite and, on
-  reattach, writes the marker, which wakes a cold sprite.
+  refuses with the `env adopt` line. The sprite becomes yours only once this
+  instance's own marker is on it. If that write fails, thegn does not use or
+  delete the sprite, and the next `thegn env up` tries again. The check reads
+  the sprite and, on reattach, writes the marker, which wakes a cold sprite.
+- **Destroy checks the marker too.** The instance that lost a sprite this way
+  still has its old ledger record, so right before every delete request
+  (`env down`, `wt rm`, `env reap --apply`, the lifetime reaper) thegn reads the
+  marker, which wakes a cold sprite. If the marker names another instance,
+  thegn refuses, sends no delete and marks its own record `disowned`, even if
+  that lease has lapsed or this instance uses another credential name. Delete
+  the sprite from the other instance, or take it back with `thegn env up` after
+  that instance's lease lapses. After an explicit `env adopt`, a delete waits
+  for the previous owner's lease to lapse, or for `env up` here. Reattach and
+  lease renewal make the same check and never overwrite the live marker of an
+  instance that took the sprite over. A missing marker does not block a delete.
+- **`env disown` is final.** thegn never takes back a sprite you disowned
+  yourself, whatever its marker says.
+- **When the marker cannot be read,** thegn keeps the sprite and its record and
+  tells you. Retry, or use `thegn env down --force` to delete it anyway.
+  `--force` never deletes a sprite whose marker names another instance. Only the
+  rollback of a sprite that thegn has just created skips this, so a create that
+  never came up is not left behind. The lifetime reaper retries such a sprite
+  after 6 hours, so it is not woken on every pass.
 - **Checkpoint and restore need a record too.** `thegn env snapshot` and
   `thegn env restore` run the same ledger proof first. Without a record they
   refuse with the `thegn env adopt` line. A sprite made before the ledger
   existed needs `env adopt` once before it can be checkpointed or restored.
+- **Restore keeps the current owner.** A checkpoint can hold an earlier owner's
+  marker, or none, so `env restore` checks the marker first and writes this
+  instance's marker back afterwards. It refuses if another instance owns the
+  sprite or the marker cannot be read. If only the last write fails, it says so;
+  run `thegn env up` to finish.
 - **Create pins URL auth.** Create sends `"url_settings": {"auth": "sprite"}`,
   the documented default, so the sprite's URL never depends on that default.
   If create answers with a different name than the one asked for, thegn errors
@@ -395,10 +435,11 @@ Sprites is paid, thegn is strict about what it creates and deletes.
   `thegn-hold-<16 hex>` with a 5 minute expiry, refreshes it every 60 seconds,
   deletes it when the command exits, and stops at a ceiling: `max_lifetime_secs`
   when set, else 4 hours (`--hold` is capped at 24 hours). Ctrl-C stops the
-  command too. Interactive panes get no hold, so an idle open pane does not
-  bill. After a crash the worst case is the ceiling plus 5 minutes. If `curl` or
-  the socket is missing in the VM, one line is printed and the command runs
-  unheld.
+  command too. Interactive panes get no hold. Whether an open, idle exec (a
+  pane or the resident bridge) keeps a sprite awake, and so bills, is
+  unverified. After a crash the worst case is the ceiling plus 5 minutes. If
+  `curl` or the socket is missing in the VM, one line is printed and the command
+  runs unheld.
 - **Background work does not survive its exec session.** A process a plain
   `sprite-exec` (or `agent run`) starts with `nohup … &` or `setsid` is not
   guaranteed to outlive that session: Sprites can stop it when the session
@@ -572,11 +613,19 @@ cases remain called out below where they have not been exercised.
   changed boot id raises one notification naming the cause (`sprite restarted:
 likely out of memory (3.7 GB of 4.0 GB used before the restart)`, `it slept
 while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
-  raises one naming the process and its size, and a sandbox with under an hour
-  of lifetime left raises one. Each is also kept in a bounded per-sandbox event
+  raises one naming the process and its size, a disk (`/`) that reaches 90%
+  raises one (again only after it has dropped below 85%), and a sandbox with
+  under an hour of lifetime left raises one. Each is also kept in a bounded per-sandbox event
   journal (500 events, 30 days). When a `thegn sprite-exec` stream ends without
   an exit status and a fresh probe shows a new boot id, the specific warning is
   printed instead of `exec stream ended without an exit status`.
+- **SSH hosts are sampled too.** The same probe runs over ssh, on the same
+  5-minute cadence, on the host of each `placement = "ssh"` env; envs that share
+  one host are probed once. Restarts, OOM kills and a filling disk raise the
+  same notifications, naming the env (`ssh host builder-a disk is 91% full (9.2
+GB free)`). A host that cannot be reached is skipped until the next pass, and
+  the login must work without a prompt. The probe opens its own ssh connection
+  and never forwards your ssh agent, even when the env does.
 - **Where health shows.** A remote worktree row in the sidebar carries a
   health dot (green `ok`, amber `warn`, faint `unknown`) and, when there is
   one, the warning text. The fleet popup adds `mem`, `up` and `life` columns
@@ -596,8 +645,8 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   health probe. A sandbox the provider reports cold, stopped or suspended is
   not probed (a probe would wake and bill it); its health shows `unknown` with
   that reason. `--watch` refreshes every 5 s (`--interval`, at least 1) and
-  prints a line when a restart or an out-of-memory kill is detected between
-  two probes. Within a running host process, SSH and mosh status reuses the
+  prints a line when a restart, an out-of-memory kill or a disk reaching 90% is
+  detected between two probes. Within a running host process, SSH and mosh status reuses the
   host/tool observation for up to five minutes across watch, control API and
   fleet reports. The same report is served read-only as `GET /v1/env/status`
   and the MCP tool `env_status` (read scope; both take an optional `worktree`).
@@ -730,7 +779,9 @@ the agent step.
 - **Fly destroy needs proof.** After the DELETE answers 2xx, thegn polls
   `GET /v1/apps/{app}` every 2 seconds for up to 30 seconds. Only a 404
   retires the record. Otherwise destroy errors, naming the app being
-  destroyed, and keeps the record so `wt rm` or `env reap` can finish.
+  destroyed, and keeps the record so a later destroy can finish.
+  A retry that reaches Fly destroy retires the record if the app is already
+  gone (a 404 before the DELETE); any other lookup error keeps it.
 - **Closing keeps the environment.** Closing a worktree tab or pane never
   destroys its sandbox. The close resolves the worktree's location, repo root
   and env first and then forgets the worktree, so the background close and
@@ -798,11 +849,12 @@ attempt in a scrubbed environment with a private home. SSH runs under the
 builder's SSH login environment and home, which are part of the SSH trust
 boundary. Secrets stay out of the uploaded snapshot. A deadline or Ctrl-C asks
 SSH to stop the remote process group; the queue slot stays held if termination
-cannot be confirmed. SSH jobs do not reattach after thegn restarts, and an
-interrupted or unreachable job is reported as indeterminate. One project may
+cannot be confirmed. An unreachable SSH job is left running and reported as
+indeterminate; `thegn job attach <attempt-id>` resumes it. One project may
 use one Sprite. An SSH runner stages the pinned commit on the builder and
 checks `[env.<name>.builder]` RAM, disk and load floors after queue admission.
-It refuses to launch when an enabled measurement is low or unavailable. For
+It refuses to launch when an enabled measurement is low or unavailable, and
+`thegn doctor` marks a builder below its `min_free_disk_mib` floor `disk LOW`. For
 Vercel, see [[vercel-sandbox]].
 
 ## Interactive remote panes
@@ -1010,7 +1062,7 @@ applying either reaper.
 | `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                                                                                                                                                                                                               | `env down --worktree <wt>` or `wt rm <wt>` first                             |
 | `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                                                                                                                                                                                                         | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |
 | `env set`                       | away from a provider env, pulls best-effort and names the sandbox it leaves, for headless worktrees too                                                                                                                                                                                                                                                                                  |                                                                              |
-| `env restore`                   | pulls the sandbox's commits first and says what uncommitted work it discards                                                                                                                                                                                                                                                                                                             |                                                                              |
+| `env restore`                   | refuses a failed pull or a dirty sandbox and sends no restore request                                                                                                                                                                                                                                                                                                                    | commit inside and retry, or `env restore <id> --force`                       |
 | `env reap`                      | manual Sprites and Vercel reap can delete directly without pulling commits or checking dirty paths; inspect the dry run before `--apply`                                                                                                                                                                                                                                                 | `thegn env reap --provider sprites` or `thegn env reap --provider vercel`    |
 | `land --release-sandbox`        | re-checks right before releasing; a dirty sandbox is kept (exit 0, `!` line)                                                                                                                                                                                                                                                                                                             |                                                                              |
 | `merge land`, TUI land          | pull first, as `thegn land` does. A pull that fast-forwards the branch makes the queued candidate stale: refused                                                                                                                                                                                                                                                                         | re-queue with `thegn merge add`, or `thegn land`                             |
@@ -1034,9 +1086,27 @@ When a non-tty stream drops without an exit status, `sprite-exec` reattaches to
 the session the server announced, after 1, 2, 4, 8 and 15 s, printing one line
 per attempt on stderr. It asks the server to resume after the stdout and stderr
 bytes already received, so stdout is not repeated, and it never runs the command
-again. Stdin a dropped session did not take is sent to the next one. When every
-attempt fails it exits with `exec stream ended without an exit status` and the
-last reattach error.
+again. The exec protocol cannot resume stdin or confirm that the command read
+it, so if the stream drops after any piped stdin was sent, even all of it,
+`sprite-exec` does not reattach: it exits nonzero and says on stderr that some
+input may be lost. The remote command may still be running with incomplete
+input, so check it before you run the pipe again. A drop before any stdin was
+sent still reattaches. When every attempt fails it exits with
+`exec stream ended without an exit status` and the last reattach error.
+
+A TTY session (a sprite pane) uses the same delays, then retries every 15 s for
+as long as the sprite cannot be reached, so a laptop that slept or lost Wi-Fi
+gets its pane back. A one-line notice names the session while it retries. What
+you type meanwhile is sent after the reattach, up to 256 KiB; a paste that does
+not fit is dropped whole, with everything typed after it. After about 30 s the
+notice says that Ctrl-C stops the retries. It also stops at once when Sprites
+answers that the session is gone. Any other refusal is retried, so with an
+expired token press Ctrl-C: the last line then shows the refusal. If the stream
+keeps dropping within a minute of each reattach, it checks the session list
+after five drops and goes on only while the session is running or the list
+cannot be read. The last line names the session and gives the command to attach
+to it by hand: `thegn sprite-exec <sprite> --attach <session>`. Run it in a
+terminal to use the session interactively.
 
 ## Parity run summary
 
@@ -1092,7 +1162,9 @@ ssh target over a short, bounded ssh probe: whether the host is reachable, and
 whether `mosh-server`, `dtach`, `podman` and `docker` are present. When the
 configured pane transport has no usable persistence tool, doctor warns that
 the pane will be refused and names the install commands above. Named-host SSH
-envs use the same host connection settings as launch. If no container runtime is found, the launch
+envs use the same host connection settings as launch. When a target with a
+`jump_host` is unreachable, doctor also checks the jump host alone and says
+which of the two hops failed. If no container runtime is found, the launch
 halts and names the fix: install podman or docker there, or set
 `[env.<name>.sandbox] backend = "none"`
 to run bare on that host with no sandbox. The halt also offers
@@ -1191,7 +1263,10 @@ host with `data = "in_env"` has the repo seeded at `env up` or session open into
 hash of the local worktree path, so same-named repos or worktrees never share a
 checkout. `env down` removes a remote checkout only when it has that layout
 under the host's `$HOME`; any other recorded remote path is left in place and
-only its location is cleared. The provider "provisioned" marker and cached sandbox home
+only its location is cleared. `thegn wt rm` has the same limit and warns when it
+leaves a checkout in place; otherwise it renames the checkout to
+`.thegn-trash.*` beside it and the host deletes that in the background.
+The provider "provisioned" marker and cached sandbox home
 live in the state dir, so the CLI and daemon agree, and `.thegn-provisioned` is
 excluded from git in remote checkouts. Provisioning fails clearly when Nix is
 required but did not install, and interrupted Nix builds no longer leave the

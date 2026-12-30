@@ -62,7 +62,9 @@ pub(crate) enum StreamEnded {
     TransportLost(String),
     /// A delta skipped ahead; reconnect for a resnapshot.
     SequenceGap { expected: u64, got: u64 },
-    /// The peer broke the stream contract. Reconnecting will not help.
+    /// The peer broke the stream contract, or closed the stream with a policy
+    /// code. Reconnecting at once will not help; see also
+    /// [`StreamEnded::access_revoked`].
     Protocol(String),
 }
 
@@ -70,6 +72,19 @@ impl StreamEnded {
     /// Whether opening the stream again can help.
     pub(crate) fn reconnects(&self) -> bool {
         matches!(self, Self::TransportLost(_) | Self::SequenceGap { .. })
+    }
+
+    /// Whether the service ended the stream because the credential was revoked,
+    /// expired or un-approved. The service sends a policy (1008) close with one
+    /// of two fixed reasons; other policy closes (a connection cap, say) are not
+    /// this. The client's whole description must match, because the reason in
+    /// it is peer text that could itself quote a close code.
+    pub(crate) fn access_revoked(&self) -> bool {
+        const REVOKED: [&str; 2] = [
+            "daemon closed the stream (close code 1008): pairing revoked or expired",
+            "daemon closed the stream (close code 1008): credential revoked",
+        ];
+        matches!(self, Self::Protocol(why) if REVOKED.contains(&why.as_str()))
     }
 }
 
@@ -796,7 +811,8 @@ async fn apply_batch(sink: &mut Sink, delivery: &Delivery, batch: Batch) -> Opti
     } = batch;
     for view in views {
         if !sink.apply(StreamCommand::Views(view)).await {
-            return Some(StreamEnded::Clean);
+            // The socket's pump ended first, and it knows why.
+            return Some(sink.source_closed().await);
         }
     }
     if let Some((rows, cols)) = resize
@@ -820,6 +836,34 @@ async fn apply_batch(sink: &mut Sink, delivery: &Delivery, batch: Batch) -> Opti
         delivery.raise();
     }
     None
+}
+
+/// A view stream whose socket pump has already ended with `end`, which the next
+/// command runs into. Hold the returned sender to keep the source open.
+#[cfg(test)]
+pub(crate) fn ended_socket_views(
+    end: StreamEnd,
+    waker: Arc<dyn Waker>,
+) -> (mpsc::Sender<EventFrame>, ControlStream) {
+    let (frames, source) = mpsc::channel(1);
+    let (control, commands) = mpsc::channel(1);
+    drop(commands);
+    let (end_tx, end_rx) = oneshot::channel();
+    end_tx.send(end).expect("the receiver is held");
+    let stream = spawn(
+        Feed {
+            source: Source::Frames(source),
+            sink: Sink::Socket {
+                control,
+                end: end_rx,
+            },
+            role: Role::Views,
+        },
+        StreamState::views(),
+        Vec::new(),
+        waker,
+    );
+    (frames, stream)
 }
 
 #[cfg(test)]

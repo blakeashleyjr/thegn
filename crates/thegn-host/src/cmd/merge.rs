@@ -846,9 +846,7 @@ fn control_endpoint_from_env() -> Option<(String, String)> {
     let url = std::env::var("THEGN_CONTROL_URL")
         .ok()
         .filter(|s| !s.is_empty())?;
-    let token = std::env::var("THEGN_CONTROL_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty())?;
+    let token = thegn_core::secret_env::var("THEGN_CONTROL_TOKEN").filter(|s| !s.is_empty())?;
     Some((url, token))
 }
 

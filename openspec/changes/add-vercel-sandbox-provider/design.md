@@ -23,6 +23,12 @@ under 10 minutes remain, extend by 15 minutes, capped by the thegn lifetime
 ceiling. A 404 or 410 on extend means the session is gone and ends a running
 exec with an error. Other 4xx responses stop extending and warn once.
 
+A provisioning exec (`Wake::Allow`) runs the same check while its command runs.
+Its first check waits one interval unless under 10 minutes remain or the expiry
+is unknown. The expiry is the session's `startedAt + timeout` when the GET
+reports both. A capture exec (`Wake::Never`) never checks or extends: every
+chrome read is a new process that would otherwise see the session as due.
+
 ## Credential-free transfer
 
 `EnvProviderKind::credential_free()` is true for Vercel. Provisioning forces

@@ -455,6 +455,7 @@ fn worktree_selection_is_highlighted_and_scrolled_into_view() {
             target_bytes: 500 + index,
             age_secs: Some(index),
             measured_at_secs: None,
+            remote: false,
         })
         .collect::<Vec<_>>();
     let mut grid = CellGrid::new(60, 6);

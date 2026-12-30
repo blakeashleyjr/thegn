@@ -26,11 +26,12 @@ The live cases owned by this lane include:
 | Sync journal after UI restart | Upload a sync, restart the UI, then verify close pulls back the remote commit and clears the journal entry.                                                                                                                        |
 | Two-account `sprite-exec`     | With distinct test accounts configured, verify the ledger account selects its matching environment and the other account receives no request.                                                                                      |
 | Failed provision stderr       | Cause a provision step to fail and verify its stderr tail reaches the caller without exposing credentials.                                                                                                                         |
+| Idle exec wake and cost       | With no hold task, record listing state and CPU hours over equal windows with an idle pane, with only the resident bridge, and with neither.                                                                                       |
 
 The script `test/sprites-live.sh` covers the first four cases and the
 ledger-backed create, pull, and teardown journey. The restart, two-account,
-and failed-provision checks need their corresponding test setup; do not mark
-them complete based only on the fake-provider tests.
+failed-provision, and idle-exec checks need their corresponding test setup; do
+not mark them complete based only on the fake-provider tests.
 
 ## Run and retain a receipt
 

@@ -491,11 +491,20 @@ async fn cli_serve_health_listener_serves_only_health_and_ready() {
     let health_json: serde_json::Value = health_response.json().await.unwrap();
     assert_eq!(health_json["ok"].as_bool(), Some(true));
 
-    let ready_response = http
-        .get(format!("http://{health}/ready"))
-        .send()
-        .await
-        .unwrap();
+    // The health listener is up before the control listeners, so `/ready` may
+    // answer 503 until startup finishes.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ready_response = loop {
+        let response = http
+            .get(format!("http://{health}/ready"))
+            .send()
+            .await
+            .unwrap();
+        if response.status() == reqwest::StatusCode::OK || Instant::now() >= deadline {
+            break response;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(ready_response.status(), reqwest::StatusCode::OK);
     let ready_json: serde_json::Value = ready_response.json().await.unwrap();
     assert_eq!(ready_json["ok"].as_bool(), Some(true));

@@ -1097,33 +1097,20 @@ fn opened(a: &mut App, token: u64, result: Result<&str, &str>) -> Vec<Effect> {
     }))
 }
 
-/// Toggle the drawer, let the profile read allow it, and return the launch.
-fn toggle_and_allow(a: &mut App, action: UiAction) -> Vec<Effect> {
-    let fx = act(a, action);
-    assert!(
-        launch_of(&fx).is_none(),
-        "nothing launches before the profile is read"
-    );
-    answer_profile(a, &fx, Ok(None))
-}
-
 /// A shown worktree with its drawer open, launched and recorded as `drawer-1`.
 fn drawer_up() -> (App, String) {
     let (mut a, path) = shown();
-    let fx = toggle_and_allow(&mut a, UiAction::ToggleFilesDrawer);
+    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
     let (token, _, _) = launch_of(&fx).expect("the launch");
     opened(&mut a, token, Ok("drawer-1"));
     (a, path)
 }
 
 #[test]
-fn files_drawer_reads_the_profile_launches_through_the_daemon_and_records_the_session() {
+fn files_drawer_launches_through_the_daemon_and_records_the_session() {
     let (mut a, path) = shown();
     let fx = act(&mut a, UiAction::ToggleFilesDrawer);
     assert!(slot(&a).open);
-    let (_, asked) = profile_read(&fx).expect("the isolation profile is read first");
-    assert_eq!(asked, path);
-    let fx = answer_profile(&mut a, &fx, Ok(None));
     let (token, tool, worktree) = launch_of(&fx).expect("the daemon is asked to run it");
     assert_eq!(tool, ToolKind::Yazi);
     assert_eq!(worktree, path, "in the shown worktree");
@@ -1158,9 +1145,9 @@ fn files_drawer_reads_the_profile_launches_through_the_daemon_and_records_the_se
     assert!(a.layout().drawer.is_none());
     assert_ne!(a.input_target_id(), Some(DRAWER_PANE));
 
-    // Showing it again attaches to the same session: no read, no launch.
+    // Showing it again attaches to the same session: no launch.
     let fx = act(&mut a, UiAction::ToggleFilesDrawer);
-    assert!(launch_of(&fx).is_none() && profile_read(&fx).is_none());
+    assert!(launch_of(&fx).is_none());
     assert!(has(&fx, |c| matches!(
         c,
         NetCmd::Attach { pane, session, interactive: true, .. }
@@ -1169,35 +1156,9 @@ fn files_drawer_reads_the_profile_launches_through_the_daemon_and_records_the_se
 }
 
 #[test]
-fn a_sealed_worktree_or_an_unreadable_profile_refuses_the_drawer() {
-    let (mut a, _) = shown();
-    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
-    let fx = answer_profile(&mut a, &fx, Ok(Some("sealed".into())));
-    assert!(launch_of(&fx).is_none(), "nothing runs on the host");
-    assert!(said(
-        &a,
-        "Drawers run on the host; not available in a sealed worktree"
-    ));
-    assert!(!slot(&a).open, "the refused drawer is closed again");
-    assert!(a.layout().drawer.is_none());
-
-    let (mut a, _) = shown();
-    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
-    let fx = answer_profile(&mut a, &fx, Err("forbidden".into()));
-    assert!(launch_of(&fx).is_none());
-    assert!(
-        a.surfaces.inbox.newest_first().any(|e| e
-            .text
-            .contains("could not read this worktree's isolation profile")),
-        "a failed read refuses too"
-    );
-    assert!(!slot(&a).open);
-}
-
-#[test]
 fn yazi_is_the_same_toggle_as_files_drawer_as_in_the_tui() {
     let (mut a, _) = shown();
-    let fx = toggle_and_allow(&mut a, UiAction::OpenYazi);
+    let fx = act(&mut a, UiAction::OpenYazi);
     assert!(launch_of(&fx).is_some());
     assert!(slot(&a).open);
     act(&mut a, UiAction::OpenYazi);
@@ -1217,7 +1178,6 @@ fn cycling_ends_the_old_program_and_starts_the_next_through_the_daemon() {
         "the outgoing manager is ended once"
     );
     assert_eq!(a.notice.as_deref(), Some("Drawer: lazygit"));
-    let fx = answer_profile(&mut a, &fx, Ok(None));
     let (_, tool, _) = launch_of(&fx).expect("the next is launched");
     assert_eq!(tool, ToolKind::Lazygit);
     assert_eq!(a.input_target_id(), Some(DRAWER_PANE));
@@ -1243,7 +1203,6 @@ fn the_picker_lists_the_occupants_and_a_pick_shows_it() {
     let fx = tap(&mut a, Key::Enter);
     assert_eq!(slot(&a).occupant.as_deref(), Some(drawer_ops::LAZYGIT));
     assert!(slot(&a).open);
-    let fx = answer_profile(&mut a, &fx, Ok(None));
     assert!(launch_of(&fx).is_some());
     assert_eq!(a.input_target_id(), Some(DRAWER_PANE));
 }
@@ -1252,7 +1211,7 @@ fn the_picker_lists_the_occupants_and_a_pick_shows_it() {
 fn an_answer_for_a_launch_nobody_waits_for_is_killed_and_never_recorded() {
     // Hidden before the daemon answers.
     let (mut a, _) = shown();
-    let fx = toggle_and_allow(&mut a, UiAction::ToggleFilesDrawer);
+    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
     let (token, _, _) = launch_of(&fx).unwrap();
     act(&mut a, UiAction::ToggleFilesDrawer);
     let fx = opened(&mut a, token, Ok("late"));
@@ -1265,10 +1224,9 @@ fn an_answer_for_a_launch_nobody_waits_for_is_killed_and_never_recorded() {
     // Cycled before the daemon answers: the first answer is for the previous
     // occupant and is killed; the second is the current launch and is recorded.
     let (mut a, _) = shown();
-    let fx = toggle_and_allow(&mut a, UiAction::ToggleFilesDrawer);
+    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
     let (first, _, _) = launch_of(&fx).unwrap();
     let fx = act(&mut a, UiAction::CycleDrawer);
-    let fx = answer_profile(&mut a, &fx, Ok(None));
     let (second, tool, _) = launch_of(&fx).unwrap();
     assert_ne!(first, second, "every launch has its own token");
     assert_eq!(tool, ToolKind::Lazygit);
@@ -1293,13 +1251,14 @@ fn an_answer_for_a_launch_nobody_waits_for_is_killed_and_never_recorded() {
 #[test]
 fn a_refused_open_shows_the_error_and_a_retry_launches_again() {
     let (mut a, _) = shown();
-    let fx = toggle_and_allow(&mut a, UiAction::ToggleFilesDrawer);
+    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
     let (token, _, _) = launch_of(&fx).unwrap();
     opened(&mut a, token, Err("no such program"));
     assert!(a.drawer_title().contains("open: no such program"));
+    assert!(said(&a, "Drawer: no such program"), "and in a toast");
     assert_eq!(slot(&a).session, None);
     act(&mut a, UiAction::ToggleFilesDrawer);
-    let fx = toggle_and_allow(&mut a, UiAction::ToggleFilesDrawer);
+    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
     assert!(launch_of(&fx).is_some(), "hide and show launches afresh");
 }
 
@@ -1405,9 +1364,7 @@ fn showing_the_drawer_over_a_dead_session_relaunches_instead_of_hiding_or_sticki
         }));
         assert!(slot(&a).open, "the drawer the user just opened stays open");
         assert_eq!(slot(&a).session, None, "the dead session is forgotten");
-        assert!(profile_read(&fx).is_some(), "a replacement is on its way");
-        let fx = answer_profile(&mut a, &fx, Ok(None));
-        assert!(launch_of(&fx).is_some());
+        assert!(launch_of(&fx).is_some(), "a replacement is on its way");
     }
 }
 
@@ -1490,7 +1447,7 @@ fn a_focused_pin_keeps_the_keyboard_across_opening_and_closing_the_drawer() {
     let mut fx = Vec::new();
     a.focus_pin(pin, &mut fx);
     assert_eq!(a.input_target_id(), Some(pin));
-    let fx = toggle_and_allow(&mut a, UiAction::ToggleFilesDrawer);
+    let fx = act(&mut a, UiAction::ToggleFilesDrawer);
     let (token, _, _) = launch_of(&fx).unwrap();
     opened(&mut a, token, Ok("drawer-1"));
     assert_eq!(a.input_target_id(), Some(DRAWER_PANE));

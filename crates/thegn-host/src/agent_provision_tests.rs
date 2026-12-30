@@ -1,6 +1,7 @@
 use super::{
-    ProvisionOutcome, ProvisionedSandbox, finish_provisioning_with_rollback, nix_egress_hint,
-    provision_guard_for_ensure_result, static_tunnel_refusal,
+    ProvisionOutcome, ProvisionedSandbox, finish_provisioning_with_rollback,
+    host_cache_substituter, nix_egress_hint, provision_guard_for_ensure_result,
+    static_tunnel_refusal,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,68 @@ use thegn_core::config::{
 };
 use thegn_core::envplan::{ProvisionStep, StepKind};
 use thegn_core::sandbox::{RefusalClass, TUNNEL_ONLY_REFUSAL};
+
+/// An x86_64 sandbox with only an ARM bridge gets no host cache: its tunnel
+/// would never start, and the dead URL would make Nix mandatory.
+#[test]
+fn host_cache_needs_a_bridge_for_the_sandbox_cpu() {
+    use thegn_core::envplan::{EnvRequirements, PlanOpts, plan};
+
+    let dir = tempfile::tempdir().unwrap();
+    let elf = |machine: u16| {
+        let mut header = vec![0_u8; 64];
+        header[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        header[18..20].copy_from_slice(&machine.to_le_bytes());
+        header
+    };
+    let bridge_usable = || {
+        crate::bridge_sup::bridge_for_sandbox_in(
+            None,
+            Some(dir.path()),
+            "the-4707-host-cache",
+            "box",
+            || Ok((0, "<<THEGN_ARCH:x86_64:THEGN_ARCH>>\n".to_string())),
+            |_| {},
+        )
+        .is_some()
+    };
+    let install_key = || {
+        Ok(crate::nix_signing::InstallKey {
+            secret: "unused".into(),
+            public: "thegn-test:AAAA".into(),
+        })
+    };
+    let req = EnvRequirements {
+        nix_classic: true,
+        ..Default::default()
+    };
+    let steps = |(host_cache_url, host_cache_key)| {
+        let opts = PlanOpts {
+            host_cache_url,
+            host_cache_key,
+            ..Default::default()
+        };
+        plan(&req, &opts).steps
+    };
+    let verifies_nix = |steps: &[ProvisionStep]| steps.iter().any(|step| step.id == "nix_verify");
+
+    std::fs::write(dir.path().join("thegn-musl-arm64"), elf(0xb7)).unwrap();
+    let options = host_cache_substituter(true, bridge_usable, || panic!("no key is needed"));
+    assert_eq!(options, (None, None));
+    let wrong_arch = steps(options);
+    assert!(!format!("{wrong_arch:?}").contains("8484"));
+    assert!(!verifies_nix(&wrong_arch));
+
+    std::fs::write(dir.path().join("thegn-musl-amd64"), elf(0x3e)).unwrap();
+    let options = host_cache_substituter(true, bridge_usable, install_key);
+    assert_eq!(options.1.as_deref(), Some("thegn-test:AAAA"));
+    let matching = steps(options);
+    assert!(format!("{matching:?}").contains("http://127.0.0.1:8484"));
+    assert!(verifies_nix(&matching));
+
+    let off = host_cache_substituter(false, || panic!("not probed"), install_key);
+    assert_eq!(off, (None, None));
+}
 
 #[test]
 fn provision_guard_destroys_once_on_drop() {
