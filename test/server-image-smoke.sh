@@ -433,7 +433,12 @@ podman exec --user 0:0 "$fresh_container" /bin/sh -c '
   thegn-admin config set daemon.idle_exit_secs 0
   thegn-admin config set serve.bind 127.0.0.1:5380
   thegn-admin config validate
-  thegn-admin doctor >/dev/null
+  # A fresh server must say that it cannot run agents itself, and why.
+  report="$(thegn-admin doctor)"
+  case "$report" in
+    *"local agents  no "*"no usable sandbox backend, and the host is ruled out by [sandbox] on_missing = \"fail\""*) ;;
+    *) echo "doctor does not say why local agents cannot run" >&2; exit 1 ;;
+  esac
   thegn-admin-shell -c "git init -q -b main /tmp/origin &&
     git -C /tmp/origin -c user.name=smoke -c user.email=smoke@example.com \
       commit -q --allow-empty -m init"
@@ -441,6 +446,12 @@ podman exec --user 0:0 "$fresh_container" /bin/sh -c '
   thegn-admin-shell -c "mkdir -p /data/repos && git clone -q /tmp/origin /data/repos/smoke"
   thegn-admin config set projects_dir /data/repos
   thegn-admin config set worktrees_dir /data/worktrees
+  # Not in the runbook: allow every host fallback except on_missing, so the
+  # launch below proves that the image default alone refuses it.
+  printf "%s\n" "" "[sandbox]" "backend_chain = [\"host\"]" "isolation_floor = \"off\"" \
+    "[[agents]]" "name = \"smoke-agent\"" "command = \"touch /data/smoke-agent-ran\"" |
+    thegn-admin-shell -c "cat >>/data/.config/thegn/config.toml"
+  thegn-admin config validate
   thegn-admin env create sprites --provider sprites --token-env SPRITES_TOKEN
   # Without the token the check must stop before any request to Sprites, and
   # name the reference it could not resolve. THEGN_LOG puts the cause on stderr.
@@ -495,6 +506,31 @@ podman exec --user 0:0 "$fresh_container" /bin/sh -c '
 ' || {
   podman logs "$fresh_container" >&2 || true
   echo "the server could not create a worktree in the runbook clone" >&2
+  exit 1
+}
+# Without a sandbox backend a local agent is refused, never run as the server
+# user, which owns the state database and credentials.
+podman exec --user 0:0 "$fresh_container" /bin/sh -c '
+  set -eu
+  worktree="$(thegn-admin-shell -c "git -C /data/repos/smoke worktree list --porcelain" |
+    while read -r key value; do
+      [ "$key" = worktree ] || continue
+      case "$value" in (/data/worktrees/*) echo "$value" ;; esac
+    done)"
+  [ -n "$worktree" ]
+  if result="$(thegn-admin agent run --agent smoke-agent --worktree "$worktree" \
+    --prompt smoke --wait --timeout 60 2>&1)"; then
+    echo "a local agent launch was accepted: $result" >&2
+    exit 1
+  fi
+  [ ! -e /data/smoke-agent-ran ] || { echo "a local agent ran on the host" >&2; exit 1; }
+  case "$result" in
+    *"local launch refused: no sandbox backend is usable"*) ;;
+    *) echo "the local agent launch failed for another reason: $result" >&2; exit 1 ;;
+  esac
+' || {
+  podman logs "$fresh_container" >&2 || true
+  echo "the server did not refuse an unsandboxed local agent" >&2
   exit 1
 }
 # The image has no find, so look from the same user namespace on the host.

@@ -48,11 +48,14 @@
 
   # Run `command` with the caller's arguments as the server user, against the
   # serve daemon's state and socket. A root shell drops to the server user first,
-  # so nothing it writes under /data is root-owned.
+  # so nothing it writes under /data is root-owned. An SSH shell may not inherit
+  # the image environment, so the on_missing default is repeated here.
   adminScript = name: command:
     pkgs.writeShellScriptBin name ''
       set -- ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
-        XDG_RUNTIME_DIR=${runtimeDir} ${command} "$@"
+        XDG_RUNTIME_DIR=${runtimeDir} \
+        THEGN_SANDBOX_ON_MISSING="''${THEGN_SANDBOX_ON_MISSING:-fail}" \
+        ${command} "$@"
       if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
         exec "$@"
       fi
@@ -190,6 +193,11 @@ in
         "USER=thegn"
         "THEGN_ADMIN_WRAPPER=/bin/thegn-admin"
         "PATH=/bin:/usr/bin"
+        # Control plane only: the image has no sandbox backend, and uid ${uid}
+        # owns the state database and credentials, so a local agent or shell is
+        # refused instead of run on the host. As an environment default it also
+        # covers volumes whose config.toml already exists.
+        "THEGN_SANDBOX_ON_MISSING=fail"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
         "LANG=C.UTF-8"
         "LOCALE_ARCHIVE=${locales}/lib/locale/locale-archive"

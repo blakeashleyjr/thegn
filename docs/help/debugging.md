@@ -45,6 +45,13 @@ and unavailable pairing data are shown as unknown; an absent state database
 means there are no persisted pairings. Unknown checks make the posture
 incomplete unless another known finding already determines the result.
 
+The **local agents** row of the sandbox section says whether agents can run on
+this host and why: sandboxed by a named backend, unsandboxed because the
+configuration allows it, refused because no backend is usable, or missing an
+agent CLI. `doctor --json` carries it as `sandbox.local_agents`, an object with
+`state` (`sandboxed`, `unsandboxed`, `refused` or `no-agent-cli`), `can_run` and
+`reason`.
+
 The **Execution placement** row shows the current process's cgroup path,
 delegated v2 CPU controller, `cpu.max`, `cpu.weight`, and throttling counters on
 Linux. On macOS it reports the process nice level instead. The JSON field is

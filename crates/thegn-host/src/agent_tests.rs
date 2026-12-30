@@ -526,6 +526,11 @@ fn on_missing_fail_refuses_the_pane_instead_of_exiting() {
         let err = launch_spec(&cfg, &worktree.to_string_lossy(), None, "shell")
             .expect_err("on_missing = fail refuses the pane");
         assert!(format!("{err:#}").contains("on_missing"), "{err:#}");
+        assert!(
+            err.downcast_ref::<SandboxHalt>()
+                .is_some_and(SandboxHalt::no_local_backend),
+            "{err:#}"
+        );
     });
 }
 

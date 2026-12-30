@@ -96,6 +96,18 @@ The server image and its per-host recipes share one contract:
   shell leave root-owned files that the server cannot write, and a restart does
   not repair them. Repair any that exist from a root shell with
   `chown -R 1000:1000 <path>`.
+- The image is a control plane: it contains no agent CLI and no sandbox backend
+  (bubblewrap, podman or docker), and it sets `THEGN_SANDBOX_ON_MISSING=fail`.
+  Agents, shells and terminal tabs placed on the server itself are refused
+  instead of running as uid 1000, which owns the state database, config and
+  credentials. Run agents in a provider environment such as Sprites (step 4 of
+  [First boot](#first-boot)); the setting does not affect those. Use
+  `thegn-admin-shell` for a shell on the server. The `local agents` row of
+  `thegn-admin doctor` says whether agents can run on the server and why.
+  The variable overrides `[sandbox] on_missing` in `config.toml`. It does not
+  override a deliberate host choice (`[sandbox] enabled = false`,
+  `backend = "none"`, or "run on host" in the launch prompt), so do not make one
+  on a server.
 - Server configuration sets `[daemon] idle_exit_secs = 0`. `thegn serve` never
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.
@@ -202,7 +214,9 @@ editor, so write it with `cat` and a here-document. On Fly, add any extra
 settings to the seeded file, such as `[serve] bind`, then restart.
 
 1. After deploy (or after updating config on another host), validate with
-   `thegn-admin config validate` and `thegn-admin doctor`.
+   `thegn-admin config validate` and `thegn-admin doctor`. On this image the
+   `local agents` row says `no`: that is expected, and the Sprites environment
+   below is where agents run.
 2. Sign in to GitHub if you need private repositories, clone onto the volume,
    and point thegn at the clones (`worktrees_dir` is optional):
 

@@ -397,6 +397,7 @@ fn sandbox_json(cfg: &Config) -> serde_json::Value {
     let report = local_backend_report(cfg);
     let (backend, actual) = effective_first_ready(cfg, &report);
     let mut value = sandbox_json_with(cfg, backend, actual);
+    value["local_agents"] = super::doctor_local_agents::inspect(cfg, backend).json();
     value["git_metadata"] =
         git_metadata_json(&git_metadata_for_config(cfg, backend), cfg.sandbox.git.mode);
     value
@@ -8530,6 +8531,10 @@ fn sandbox_report(cfg: &Config) {
     active_escape_hatches_report(cfg);
     if !cfg.sandbox.enabled {
         outln!("  enabled       no  (panes run as plain host processes \u{2014} no containment)");
+        outln!(
+            "{}",
+            super::doctor_local_agents::inspect(cfg, Backend::None).line()
+        );
         stage_worker_access_report(cfg);
         return;
     }
@@ -8621,6 +8626,10 @@ fn sandbox_report(cfg: &Config) {
         "  selected      {} ({})",
         selected.label(),
         selected_class.as_str()
+    );
+    outln!(
+        "{}",
+        super::doctor_local_agents::inspect(cfg, selected).line()
     );
     outln!(
         "{}",
