@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(again.id, session.id);
 
         let listed = sessions_in(&db, &envs, &blind, now).unwrap();
-        assert_eq!(listed, [session.clone()]);
+        assert_eq!(listed.as_slice(), std::slice::from_ref(&session));
         assert_eq!(listed[0].attention, Some("orphaned"));
         let line = session_line(&listed[0], now);
         for part in [

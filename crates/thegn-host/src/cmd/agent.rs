@@ -865,7 +865,7 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
     let cloud = crate::worker_reaper::cloud_sessions(cfg);
     if json {
         if let Err(error) = &cloud {
-            eprintln!("thegn: cloud sessions unavailable: {error:#}");
+            thegn_core::msg::warn(&format!("cloud sessions unavailable: {error:#}"));
         }
         return super::emit_json(&serde_json::json!({
             "agents": agents,

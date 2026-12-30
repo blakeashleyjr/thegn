@@ -249,7 +249,7 @@ macro_rules! for_each_control_route {
             approvals_answer [] POST "approvals.answer" "/v1/approvals/answer",
                 Value => "ApprovalAnswer", Value => "ApprovalAnswerReply";
             automations_halt [] POST "automations.halt" "/v1/automations/halt",
-                Value => "HaltRequest", HaltReply => "HaltReply";
+                Value => "HaltRequest", Value => "HaltReply";
             // The Lead's lane start (THE-4051).
             agents_run [] POST "agents.run" "/v1/agents/run",
                 AgentRunReq => "AgentRunReq", AgentRunReply => "AgentRunReply";

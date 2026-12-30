@@ -1642,11 +1642,6 @@ pub struct ConfigLayoutView {
     pub version: u32,
 }
 
-/// The client-relevant projection of the daemon's effective configuration:
-/// normal action-to-chord bindings plus versioned sections. Each body replaces
-/// the previous projection, so omitted actions return to the client's fallback
-/// bindings.
-
 /// One self-throttled maintenance pass (provider reaper, DB maintenance) in the daemon process.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]

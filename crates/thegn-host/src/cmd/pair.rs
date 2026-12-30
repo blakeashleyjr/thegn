@@ -1763,6 +1763,7 @@ mod tests {
         assert!(PairCli::try_parse_from(["thegn", "phone"]).is_err());
     }
 
+    #[cfg(feature = "iroh")]
     #[test]
     fn phone_inbox_flag_is_off_by_default() {
         for (args, expected) in [

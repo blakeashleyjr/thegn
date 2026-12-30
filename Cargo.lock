@@ -7654,6 +7654,7 @@ dependencies = [
  "iroh",
  "js-sys",
  "libc",
+ "rcgen",
  "send_wrapper",
  "serde",
  "serde_json",
@@ -7662,11 +7663,13 @@ dependencies = [
  "thegn-proto",
  "thegn-svc",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

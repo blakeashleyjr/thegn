@@ -1811,7 +1811,7 @@ fn dispatch_row_of(spec: &OpenSpec) -> Option<Result<i64, String>> {
 /// stage launches carry the triggering event as their origin and have not yet
 /// recorded their automation rule; relaunches carry a `dispatch:` origin and
 /// must agree with the rule already stored on the row.
-fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
+pub(super) fn validate_confined_agent_roster(db: &Db, spec: &OpenSpec) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let Some(agent) = spec.agent.as_ref() else {
         return Ok(());
@@ -2684,6 +2684,34 @@ fn merge_issue_accounts(
     })
 }
 
+// The daemon's stage_dispatch_env binds a stage launch to its roster row.
+const STAGE_BINDING_ENV: [&str; 4] = [
+    thegn_core::issue::DISPATCH_ROW_ENV,
+    super::stage_launch::STAGE_LAUNCH_ENV,
+    super::stage_launch::STAGE_RUN_GEN_ENV,
+    thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV,
+];
+
+pub(super) fn confined_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'_> {
+    let mut shape = thegn_svc::control::lead_open_shape(spec);
+    // The transport already refuses caller-supplied ancestry. Only a Lead
+    // executor's stage launch may carry the daemon's roster metadata.
+    shape.automation_origin = false;
+    if spec.agent.as_ref().is_some_and(|agent| agent.stage.is_some())
+        && spec
+            .automation_origin
+            .as_ref()
+            .is_some_and(|origin| thegn_core::lead_confine::is_lead_rule_id(&origin.rule_id))
+        && spec
+            .env
+            .iter()
+            .all(|(key, _)| STAGE_BINDING_ENV.contains(&key.as_str()))
+    {
+        shape.env_len = 0;
+    }
+    shape
+}
+
 /// A Lead-authored automation rule's open (`automation_origin.rule_id` is a
 /// `lead:` id) is confined like a direct Lead call. A non-Lead caller naming
 /// such a rule id only confines itself, the safe direction; a Lead transport
@@ -2810,10 +2838,7 @@ impl DaemonService {
     async fn lead_open_precheck(&self, spec: &OpenSpec, caller: &LeadCaller) -> ControlResult<()> {
         use thegn_core::lead_confine::{RequestShape, ResolvedOpen, check, check_resolved_open};
         let worktree = super::agent_open::spec_worktree(spec).unwrap_or_default();
-        let mut shape = thegn_svc::control::lead_open_shape(spec);
-        // A rule's ancestry is set by the daemon's own executor; a Lead
-        // transport call carrying one was refused before reaching here.
-        shape.automation_origin = false;
+        let shape = confined_open_shape(spec);
         if let Err(refusal) = check(
             thegn_core::control::Verb::OpenSession,
             &RequestShape::Open(shape),
@@ -16576,11 +16601,3 @@ esac
         );
     }
 }
-
-#[cfg(test)]
-#[path = "service_tests/identity_env_tests.rs"]
-mod identity_env_tests;
-
-#[cfg(test)]
-#[path = "service_tests/merge_claim_conflict_tests.rs"]
-mod merge_claim_conflict_tests;

@@ -9,6 +9,7 @@ use thegn_core::{config::Config, db::Db, secret_scan, util};
 /// The writer opens the database for its first row, not at startup: opening
 /// creates and prunes it, which a preview, a dry run or a command refused by
 /// its configuration must not do.
+#[allow(dead_code)]
 pub(crate) fn install_credential_audit_sink() {
     debug_assert!(
         crate::secret_seal::installed(),

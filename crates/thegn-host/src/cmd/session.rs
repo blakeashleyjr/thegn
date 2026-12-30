@@ -1672,6 +1672,7 @@ fn tracked_publish_message(
 /// reserved `row`, so the daemon binds the replacement session to that row.
 /// Return the daemon identity before any roster confirmation so the caller can
 /// publish or stop it if later work fails.
+#[allow(dead_code)]
 pub(crate) async fn open_retry(
     cfg: &Config,
     client: &ControlClient,
