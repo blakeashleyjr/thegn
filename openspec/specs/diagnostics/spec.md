@@ -429,3 +429,29 @@ stderr and keeps its `[log] level` default of INFO.
 
 - **WHEN** `thegn daemon` starts with default log settings
 - **THEN** it SHALL install neither a stderr nor a file sink
+
+### Requirement: Every daemon start and exit is recorded
+
+Independent of `[log]`, each pane daemon and `thegn serve` SHALL append one
+lifecycle record when it starts and one when it tears down, to an owner-only
+file in the state directory that is rotated to one backup at a fixed size. An
+exit record SHALL carry the daemon id, pid, version, reason (`rpc`, `idle`,
+`sigterm`, `sigint` or `error`), live session count and uptime. A start that
+finds a same-scope registry row whose process is gone, and that has no exit
+record, SHALL record once that the daemon vanished without teardown, with its
+last heartbeat. A spawning client that observes a non-zero or signalled wait
+status SHALL log it at WARN and record it. `thegn doctor` SHALL print the most
+recent exit, and `doctor --json` SHALL carry it as
+`identification.last_daemon_exit`. A failure to write the record SHALL NOT stop
+a daemon from starting or exiting.
+
+#### Scenario: A graceful stop
+
+- **WHEN** a daemon with default settings stops by RPC, SIGTERM or idle exit
+- **THEN** its exit record SHALL name `rpc`, `sigterm` or `idle` respectively
+
+#### Scenario: A killed daemon
+
+- **WHEN** a daemon is killed with SIGKILL and a new daemon starts
+- **THEN** the new daemon SHALL record that the previous one vanished without
+  teardown

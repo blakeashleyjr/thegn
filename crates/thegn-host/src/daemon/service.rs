@@ -540,6 +540,8 @@ pub(crate) struct DaemonService {
     /// Shares and forwards the service supervises, so they outlive every
     /// client (THE-3715).
     pub shares: super::share_service::ShareService,
+    /// Why this daemon is stopping, for its lifecycle record (THE-4618).
+    pub lifecycle: super::lifecycle_record::ExitNote,
 }
 
 impl DaemonService {
@@ -968,6 +970,7 @@ impl DaemonService {
         let sessions = self.sessions.lock().await;
         let ids = sessions.keys().cloned().collect::<Vec<_>>();
         let n = ids.len();
+        self.lifecycle.sessions(n);
         tracing::info!(target: "thegn::daemon", live = n, ids = ?ids, "daemon stopping; these session ids become unknown to the next daemon");
         let senders = sessions
             .values()
@@ -7790,6 +7793,7 @@ impl ControlApi for DaemonService {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            self.lifecycle.cause(super::lifecycle_record::Reason::Rpc);
             self.shutdown_sessions().await;
             // Blocking file writes: not on the runtime's worker threads.
             let views = self.views.clone();
@@ -8958,6 +8962,7 @@ mod integration_tests {
     async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
         let (svc, _rx) = service(0);
         let svc = Arc::new(svc);
+        svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
         let shutdown = tokio_util::sync::CancellationToken::new();
         let window = std::time::Duration::from_secs(30);
         let janitor = tokio::spawn(super::super::idle_exit_loop(
@@ -9014,6 +9019,11 @@ mod integration_tests {
         assert!(shutdown.is_cancelled(), "idle-exit still fires afterwards");
         assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
         janitor.await.expect("idle-exit loop ends after cancelling");
+        let exit = svc.lifecycle.exit(now_ms()).expect("exit record");
+        assert_eq!(
+            exit.reason,
+            Some(super::super::lifecycle_record::Reason::Idle)
+        );
     }
 
     /// THE-3423: admission and the final idle check contend on the production
@@ -9218,6 +9228,27 @@ mod integration_tests {
         assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
         assert!(svc.shutdown.is_cancelled());
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn an_rpc_stop_leaves_an_exit_record_naming_rpc() {
+        use super::super::lifecycle_record::{self, Event, Reason};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bound = super::super::BoundSocketFile::capture(&dir.path().join("control.sock"));
+
+        svc.shutdown().await;
+        super::super::with_daemon_teardown(async { Ok(()) }, &svc, bound)
+            .await
+            .expect("teardown succeeds");
+
+        let exit = lifecycle_record::last_exit(&lifecycle_record::read()).expect("exit record");
+        assert_eq!(exit.event, Event::Exit);
+        assert_eq!(exit.reason, Some(Reason::Rpc));
+        assert_eq!(exit.daemon_id.as_deref(), Some(svc.daemon_id.as_str()));
     }
 
     #[cfg(unix)]
@@ -12413,6 +12444,7 @@ esac
             endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
             shares: Default::default(),
+            lifecycle: Default::default(),
         };
         (svc, rx)
     }
