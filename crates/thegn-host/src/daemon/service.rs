@@ -3699,7 +3699,74 @@ impl DaemonService {
     }
 }
 
+// ControlApi bodies by domain (THE-4491). The trait impl below only delegates.
+mod automations;
+
 impl ControlApi for DaemonService {
+    // --- automations (service/automations.rs) ---
+
+    fn automations_enable(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::automations::enable(self, req))
+    }
+
+    fn automations_halt(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::halt::halt(self, req))
+    }
+
+    fn automations_list(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::AutomationRuleInfo>>> {
+        self.automations_list_impl()
+    }
+
+    fn automations_pause(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::automations_pause::pause(self, req))
+    }
+
+    fn automations_put(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::automations::put(self, req))
+    }
+
+    fn automations_resume(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::automations_pause::resume(self, req))
+    }
+
+    fn automations_rm(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::automations::rm(self, req))
+    }
+
+    fn automations_runs(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(super::lead_caps::automations::runs(self, req))
+    }
+
+    fn automations_test(
+        &self,
+        request: thegn_svc::control::AutomationTestRequest,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::AutomationTestReply>> {
+        self.automations_test_impl(request)
+    }
+
     fn split<'a>(
         &'a self,
         session: &'a str,
@@ -4564,6 +4631,7 @@ impl ControlApi for DaemonService {
             reply_rx.await.map_err(|_| Self::not_found(session))
         })
     }
+
     fn resize<'a>(
         &'a self,
         session: &'a str,
@@ -5955,89 +6023,6 @@ impl ControlApi for DaemonService {
         })
     }
 
-    fn automations_list(
-        &self,
-    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::AutomationRuleInfo>>> {
-        let cfg = Arc::clone(&self.config);
-        Box::pin(async move {
-            let effective = cfg.effective_automations();
-            let rules = effective
-                .compiled_rules()
-                .map_err(|errors| ControlError::Conflict(errors.join("\n")))?;
-            let profile = cfg.active_profile().is_some();
-            let mut rows = self
-                .with_db(move |db| {
-                    use thegn_core::store::AutomationStore;
-                    Ok(rules
-                        .into_iter()
-                        .map(|rule| thegn_svc::control::AutomationRuleInfo {
-                            recent_outcome: db
-                                .automation_runs(Some(&rule.id), 1)
-                                .ok()
-                                .and_then(|rows| rows.into_iter().next())
-                                .map(|row| row.outcome),
-                            name: rule.id,
-                            enabled: rule.enabled,
-                            trusted_layer: if profile { "global+profile" } else { "global" }.into(),
-                            event: rule.event.as_str().into(),
-                            action: rule.action.cap,
-                            inert_reason: if !effective.enabled {
-                                Some("automations disabled".into())
-                            } else if !rule.enabled {
-                                Some("rule disabled".into())
-                            } else {
-                                None
-                            },
-                        })
-                        .collect::<Vec<_>>())
-                })
-                .await?;
-            rows.extend(super::lead_caps::automations::list_lead_rules(self).await?);
-            // THE-2196: autopilot, visible as a read-only rule per repo.
-            rows.extend(super::lead_caps::automations::list_autopilot_rules(self).await?);
-            Ok(rows)
-        })
-    }
-
-    fn automations_test(
-        &self,
-        request: thegn_svc::control::AutomationTestRequest,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::AutomationTestReply>> {
-        let cfg = Arc::clone(&self.config);
-        Box::pin(async move {
-            let event: thegn_core::automation::AutomationEvent =
-                serde_json::from_value(request.event).map_err(|error| {
-                    ControlError::Conflict(format!("invalid event fixture: {error}"))
-                })?;
-            event.validate_required_facts().map_err(|error| {
-                ControlError::Conflict(format!("invalid event fixture: {error}"))
-            })?;
-            let rules = cfg
-                .effective_automations()
-                .compiled_rules()
-                .map_err(|errors| ControlError::Conflict(errors.join("\n")))?;
-            let rule = match rules.into_iter().find(|rule| rule.id == request.rule) {
-                Some(rule) => rule,
-                None => super::lead_caps::automations::find_rule(self, &request.rule)
-                    .await?
-                    .ok_or_else(|| {
-                        ControlError::NotFound(format!("automation rule {}", request.rule))
-                    })?,
-            };
-            let decisions = thegn_core::automation::evaluate(
-                std::slice::from_ref(&rule),
-                &event,
-                &thegn_core::automation::EvaluationState::new(),
-                request.at.unwrap_or(event.occurred_at),
-            );
-            Ok(thegn_svc::control::AutomationTestReply {
-                rule: rule.id,
-                decisions: serde_json::to_value(decisions).map_err(anyhow::Error::from)?,
-                executed: false,
-            })
-        })
-    }
-
     fn tools_run(&self, request: ToolRunRequest) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         Box::pin(async move {
             let worktree = request
@@ -6132,13 +6117,6 @@ impl ControlApi for DaemonService {
         Box::pin(super::lead_caps::notifications::ack(self, req))
     }
 
-    fn automations_put(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::put(self, req))
-    }
-
     fn workers_call(
         &self,
         verb: thegn_core::control::Verb,
@@ -6146,27 +6124,6 @@ impl ControlApi for DaemonService {
         caller: Option<LeadCaller>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(self.workers_dispatch(verb, req, caller))
-    }
-
-    fn automations_rm(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::rm(self, req))
-    }
-
-    fn automations_enable(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::enable(self, req))
-    }
-
-    fn automations_runs(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::runs(self, req))
     }
 
     fn approvals_list(
@@ -6211,32 +6168,11 @@ impl ControlApi for DaemonService {
         Box::pin(super::lead_caps::merge_drain::drain(self, req))
     }
 
-    fn automations_pause(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations_pause::pause(self, req))
-    }
-
-    fn automations_resume(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations_pause::resume(self, req))
-    }
-
     fn approvals_redeem(
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(super::lead_caps::approvals_redeem::redeem(self, req))
-    }
-
-    fn automations_halt(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::halt::halt(self, req))
     }
 
     fn mcp_proxy_profile_env(
