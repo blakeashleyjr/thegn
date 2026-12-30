@@ -467,6 +467,16 @@ fn enqueue_recovering(
     }
 }
 
+/// A remote client owns no workspace state, so every write to the local store
+/// is dropped before it can start the writer (which would open the database).
+fn skipped_in_remote_mode() -> bool {
+    let remote = crate::remote_mode::active();
+    if remote {
+        tracing::debug!(target: "thegn::remote", "persist skipped in remote mode");
+    }
+    remote
+}
+
 /// Queue required resurrection/removal state. Critical jobs bypass the
 /// best-effort cap and are never evicted while a DB open is unavailable.
 /// Like `persist`, a disconnected writer is restarted and the write retried
@@ -477,6 +487,9 @@ pub(crate) fn persist_critical(job: impl FnOnce(&Db) + Send + 'static) {
 
 /// Queue a critical job and report whether the writer accepted it.
 pub(crate) fn persist_critical_reported(job: impl FnOnce(&Db) + Send + 'static) -> bool {
+    if skipped_in_remote_mode() {
+        return false;
+    }
     let mut writer = writer();
     persist_critical_recovering(&mut writer, Box::new(job), shared_connection)
 }
@@ -608,6 +621,9 @@ fn drain_retained(
 /// the write is retried; a full queue increments the drop counter and emits
 /// one warning per overflow episode.
 pub(crate) fn persist(job: impl FnOnce(&Db) + Send + 'static) {
+    if skipped_in_remote_mode() {
+        return;
+    }
     let mut writer = writer();
     enqueue_recovering(&mut writer, Box::new(job), shared_connection);
 }
@@ -617,6 +633,9 @@ pub(crate) fn persist(job: impl FnOnce(&Db) + Send + 'static) {
 /// position of the key's first pending enqueue, so the newest value can run
 /// ahead of `persist` jobs queued after that first `persist_latest` call.
 pub(crate) fn persist_latest(key: String, job: impl FnOnce(&Db) + Send + 'static) {
+    if skipped_in_remote_mode() {
+        return;
+    }
     let writer = writer();
     enqueue_latest(&writer, key, job);
 }

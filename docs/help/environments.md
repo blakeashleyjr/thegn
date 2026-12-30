@@ -523,9 +523,11 @@ stay plan-only without the spend flags.
   against the repo's current `flake.lock` already exists, so a repeat first
   open skips the cold create; a spare baked against an older lock is ignored.
 - **Agent CLI preflight.** After provisioning and before the open,
-  `thegn agent run` runs `command -v <prog>` in the sandbox (60 s deadline). A
-  missing CLI prints one warning that names the fix; it never blocks the run.
-  Network errors are only debug-logged.
+  `thegn agent run` runs `command -v <prog>` in the sandbox (60 s deadline),
+  where `<prog>` is the selected backend's CLI. A missing CLI prints one
+  warning that names the fix; it never blocks a launch. The check runs again
+  before a quota retry on another backend, and only warns there too. Network
+  errors are only debug-logged.
 - **Progress lines and exit hints.** While `--wait` observes a sandbox run on
   a terminal, stderr gets one progress line every 60 s. Exit 75 and exit 127
   print a hint line, and `--json` carries an `exit_hint` key when there is one.

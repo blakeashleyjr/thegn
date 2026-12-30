@@ -6,10 +6,9 @@ With its `iroh` feature on a native target, `thegn-client` SHALL provide an
 Iroh transport that reaches a host's direct Iroh control listener by endpoint
 ID over the control ALPN, without address lookup. It SHALL keep one QUIC
 connection for the transport's lifetime and open one bidirectional stream per
-HTTP exchange or WebSocket, SHALL dial a fresh connection when the host has
-closed the previous one or a request on it failed underneath, and SHALL send
-the bearer token on every request. It SHALL refuse, before dialling, an empty
-or header-unsafe token, an address with no concrete IP socket address when
+HTTP exchange or WebSocket, SHALL dial a fresh connection when the previous
+one is closed, and SHALL send the bearer token on every request. It SHALL
+refuse, before dialling, an empty or header-unsafe token, an address with no concrete IP socket address when
 relays are disabled, a relay URL unless relays are allowed, a relay URL that
 carries credentials, and any custom or unknown address transport. The browser
 (wasm32) build SHALL NOT link the Iroh dependency.
@@ -18,8 +17,12 @@ bind its local endpoint, preserving client peer identity across transport
 recreation. It SHALL assign priority 10 to control requests and `/v1/views`
 streams, 0 to `/v1/events`, and -10 to attach streams. Request deadline
 cleanup SHALL not wait beyond the deadline or invalidate a different
-connection that replaced the one used by the expired exchange. A timed-out
-WebSocket upgrade SHALL invalidate the connection that carried the upgrade.
+connection that replaced the one used by the expired exchange. A request or
+WebSocket upgrade that times out or fails SHALL reset only its own stream. The
+transport SHALL then probe the connection that carried it in the background,
+and SHALL close that connection only when the host does not answer the probe
+within 5 seconds. A probe that cannot get a stream because the host's stream
+limit is in use SHALL NOT close the connection.
 
 #### Scenario: Attach and view streams run over Iroh
 
@@ -32,6 +35,20 @@ WebSocket upgrade SHALL invalidate the connection that carried the upgrade.
 
 - **WHEN** a GUI makes several control requests through one Iroh transport
 - **THEN** they ride a single QUIC connection, each on its own stream
+
+#### Scenario: One request stalls while a terminal is attached
+
+- **WHEN** a request or WebSocket upgrade exceeds its deadline while an attach
+  stream is open and the host still answers on the connection
+- **THEN** only the timed-out stream is reset, and the attach stream keeps
+  delivering output on the same connection
+
+#### Scenario: The host stops answering
+
+- **WHEN** an exchange times out and the host does not answer the liveness
+  probe that follows
+- **THEN** the transport closes the connection and the next request dials a new
+  one
 
 #### Scenario: The host expires an idle connection
 

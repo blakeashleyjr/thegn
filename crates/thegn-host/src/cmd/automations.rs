@@ -83,9 +83,18 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Pause every automation rule (events are audited as skipped).
-    Pause,
-    /// Resume automation rules after a pause (operator only).
+    /// Turn on the automations kill switch: every rule is audited as paused
+    /// (same switch as `thegn lead pause`, which also kills sessions).
+    Pause {
+        /// Also kill automation-started and Lead-opened sessions.
+        #[arg(long)]
+        kill_sessions: bool,
+        /// Print JSON `{halted, flag_set, killed, failure?, error?}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn off the automations kill switch (operator only; same as
+    /// `thegn lead resume`).
     Resume,
 }
 
@@ -130,8 +139,14 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::Add { file, json_rule } => add(file, json_rule),
         Action::Rm { rule } => rm(&rule),
         Action::Runs { rule, limit, json } => runs(rule, limit, json),
-        Action::Pause => set_pause(true),
-        Action::Resume => set_pause(false),
+        Action::Pause {
+            kill_sessions,
+            json,
+        } => super::lead::pause(super::lead::PauseArgs {
+            kill_sessions,
+            json,
+        }),
+        Action::Resume => super::lead::resume(),
     }
 }
 
@@ -213,17 +228,6 @@ fn rm(rule: &str) -> Result<()> {
     let reply = call_daemon("/v1/automations/rm", serde_json::json!({ "name": rule }))?;
     let id = reply.get("id").and_then(|v| v.as_str()).unwrap_or(rule);
     thegn_core::outln!("removed rule {id}");
-    Ok(())
-}
-
-fn set_pause(pause: bool) -> Result<()> {
-    let path = if pause {
-        "/v1/automations/pause"
-    } else {
-        "/v1/automations/resume"
-    };
-    call_daemon(path, serde_json::json!({}))?;
-    thegn_core::outln!("automations {}", if pause { "paused" } else { "resumed" });
     Ok(())
 }
 
@@ -665,6 +669,72 @@ mod tests {
         assert!(Cli::try_parse_from(["x", "rm"]).is_err());
         assert!(Cli::try_parse_from(["x", "pause"]).is_ok());
         assert!(Cli::try_parse_from(["x", "resume"]).is_ok());
+        assert!(Cli::try_parse_from(["x", "pause", "--kill-sessions", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["x", "pause", "--keep-sessions"]).is_err());
+    }
+
+    #[test]
+    fn both_pause_verbs_build_the_same_request() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Auto {
+            #[command(subcommand)]
+            action: Action,
+        }
+        #[derive(clap::Parser)]
+        struct Lead {
+            #[command(subcommand)]
+            action: crate::cmd::lead::Action,
+        }
+        use crate::cmd::lead::PauseArgs;
+        let auto = |args: &[&str]| match Auto::try_parse_from(args).unwrap().action {
+            Action::Pause {
+                kill_sessions,
+                json,
+            } => PauseArgs {
+                kill_sessions,
+                json,
+            },
+            _ => panic!("expected automations pause"),
+        };
+        let lead = |args: &[&str]| match Lead::try_parse_from(args).unwrap().action {
+            crate::cmd::lead::Action::Pause {
+                keep_sessions,
+                json,
+            } => PauseArgs::from_lead(keep_sessions, json),
+            _ => panic!("expected lead pause"),
+        };
+        assert_eq!(
+            lead(&["x", "pause"]),
+            auto(&["x", "pause", "--kill-sessions"])
+        );
+        assert_eq!(
+            lead(&["x", "pause", "--keep-sessions"]),
+            auto(&["x", "pause"])
+        );
+        assert_eq!(
+            lead(&["x", "pause", "--json"]),
+            auto(&["x", "pause", "--kill-sessions", "--json"])
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_help_name_the_lead_aliases() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: Action,
+        }
+        let cmd = <Cli as clap::CommandFactory>::command();
+        let about = |name: &str| {
+            cmd.find_subcommand(name)
+                .unwrap()
+                .get_about()
+                .unwrap()
+                .to_string()
+        };
+        assert!(about("pause").contains("thegn lead pause"));
+        assert!(about("resume").contains("thegn lead resume"));
     }
 
     #[test]

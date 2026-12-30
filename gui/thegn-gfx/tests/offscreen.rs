@@ -202,3 +202,30 @@ fn work_shape_unchanged_scene_uploads_nothing_and_one_row_uploads_one_row() {
     let (p4, _) = rig.frame();
     assert_eq!((p4.instance_bytes, p4.transform_writes), (0, 1));
 }
+
+/// A surface texture can differ in size from the configured surface. A real
+/// `SurfaceFrame` needs a window, so an offscreen target of another size stands
+/// in: the globals must follow the target, not what `prepare` was given.
+#[test]
+fn set_viewport_overrides_the_prepared_size() {
+    let Some(gpu) = gpu_or_skip("set_viewport_overrides_the_prepared_size") else {
+        return;
+    };
+    let mut rig = Rig::new(gpu);
+    rig.demo
+        .layout(&mut rig.text, &mut rig.atlas, &mut rig.scene, (W, H));
+    assert_eq!(rig.renderer.viewport(), None);
+    rig.renderer
+        .prepare(&rig.gpu, &mut rig.scene, &mut rig.atlas, (W, H));
+    assert_eq!(rig.renderer.viewport(), Some((W, H)));
+
+    let small = OffscreenTarget::new(&rig.gpu, W / 2, H / 2);
+    rig.renderer.set_viewport(&rig.gpu, small.size());
+    assert_eq!(rig.renderer.viewport(), Some((W / 2, H / 2)));
+    let mut enc = rig.gpu.device.create_command_encoder(&Default::default());
+    rig.renderer.render_target(&mut enc, &small, &rig.scene, BG);
+    rig.gpu.queue.submit([enc.finish()]);
+    // Blocks until the GPU is done, so a validation error surfaces here.
+    let px = small.read_rgba(&rig.gpu);
+    assert_eq!(px.len(), (W / 2 * (H / 2) * 4) as usize);
+}

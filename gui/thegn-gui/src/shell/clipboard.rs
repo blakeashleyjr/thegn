@@ -9,11 +9,15 @@
 //!
 //! Writes (a user copy, or an allowed OSC 52 store) go through the same
 //! worker, which keeps one clipboard handle alive: on X11 the owner of the
-//! selection must outlive the write or the content disappears.
+//! selection must outlive the write or the content disappears. Android uses
+//! the same worker over its own system clipboard (`android`).
 
 use std::time::Duration;
 
 use thegn_gfx::pacing::Instant;
+
+#[cfg(target_os = "android")]
+pub mod android;
 
 /// How long the user waits for a clipboard read before it is abandoned.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -79,14 +83,14 @@ impl ClipboardGate {
 /// The error notice for a write that never reached a live clipboard worker
 /// (`written` is whether the worker accepted it); `None` when it was queued
 /// and the worker will post the outcome itself.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub fn write_dispatch_notice(written: bool) -> Option<String> {
     (!written).then(|| write_notice(Err("clipboard unavailable".into()), 0))
 }
 
 /// The notice for a finished clipboard write: success is only reported once
 /// the write has happened.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(target_os = "ios"))]
 pub fn write_notice(result: Result<(), String>, chars: usize) -> String {
     match result {
         Ok(()) => format!("copied {chars} characters"),
@@ -94,16 +98,20 @@ pub fn write_notice(result: Result<(), String>, chars: usize) -> String {
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub use native::ClipThread;
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod native {
     use std::sync::mpsc;
 
+    #[cfg(not(target_os = "android"))]
+    use arboard::Clipboard as Board;
     use winit::event_loop::EventLoopProxy;
 
     use super::super::UserEvent;
+    #[cfg(target_os = "android")]
+    use super::android::Board;
 
     enum Cmd {
         Read(u64),
@@ -122,10 +130,10 @@ mod native {
             std::thread::Builder::new()
                 .name("thegn-gui-clip".into())
                 .spawn(move || {
-                    let mut board: Option<arboard::Clipboard> = None;
+                    let mut board: Option<Board> = None;
                     while let Ok(cmd) = rx.recv() {
                         if board.is_none() {
-                            board = arboard::Clipboard::new().ok();
+                            board = Board::new().ok();
                         }
                         let Some(cb) = board.as_mut() else {
                             let why = "clipboard unavailable".to_string();

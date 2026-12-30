@@ -564,11 +564,21 @@ fn reap_spawned_daemon(mut child: std::process::Child) {
     }
 }
 
-fn no_daemon_error() -> anyhow::Error {
-    crate::public_refusal(
-        "no thegn pane daemon is running — start one with `thegn serve`, \
-         or enable `[daemon]` in config so the compositor keeps one warm",
-    )
+/// The one piece of advice every "no daemon" message gives.
+pub(crate) const START_HINT: &str = "start one with `thegn daemon start`";
+
+pub(crate) fn no_daemon_error() -> anyhow::Error {
+    crate::public_refusal(format!(
+        "no thegn pane daemon is running — {START_HINT}, \
+         or enable `[daemon]` in config so the compositor keeps one warm"
+    ))
+}
+
+/// Whether `error` is `no_daemon_error`: a health check found nothing usable.
+/// It does not prove absence (a stalled listener reads the same), so only the
+/// scan in `ensure_daemon` may decide to spawn.
+pub(crate) fn is_no_daemon_error(error: &anyhow::Error) -> bool {
+    error.to_string() == no_daemon_error().to_string()
 }
 
 /// Verify that a CLI client reached a daemon for one of this process's state

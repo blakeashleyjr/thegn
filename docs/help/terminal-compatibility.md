@@ -150,11 +150,11 @@ and its value. See [[bars]] for what the widgets show.
 
 ## Keyboard
 
-Terminals have no distinct byte for `Ctrl-1`. The classic encoding only
+Terminals have no distinct byte for `Ctrl+1`. The classic encoding only
 covers `Ctrl` + letter and a handful of punctuation, so `Ctrl-<digit>` and
 `Ctrl-Alt-<digit>` are simply not expressible — unless the terminal speaks
 **xterm `modifyOtherKeys` level 2**, which reports every modified key as an
-unambiguous escape sequence (`CSI 49;5u` for `Ctrl-1`).
+unambiguous escape sequence (`CSI 49;5u` for `Ctrl+1`).
 
 thegn asks for level 2 at startup (`CSI > 4 ; 2 m`) and that is its **only**
 disambiguation. It deliberately does not push the kitty keyboard protocol:
@@ -186,12 +186,12 @@ off, the chords are not merely inert — they arrive as something else:
 
 | chord       | what thegn actually sees         |
 | ----------- | -------------------------------- |
-| `Ctrl-1`    | plain `1` — nothing happens      |
-| `Ctrl-2`    | `Ctrl-Space` → opens the palette |
-| `Ctrl-3`    | `Escape`                         |
-| `Ctrl-4..7` | junk control bytes               |
-| `Ctrl-8`    | `Backspace`                      |
-| `Ctrl-9`    | plain `9`                        |
+| `Ctrl+1`    | plain `1` — nothing happens      |
+| `Ctrl+2`    | `Ctrl+Space` → opens the palette |
+| `Ctrl+3`    | `Escape`                         |
+| `Ctrl+4..7` | junk control bytes               |
+| `Ctrl+8`    | `Backspace`                      |
+| `Ctrl+9`    | plain `9`                        |
 
 `Ctrl-Alt-<digit>` has no legacy encoding at all, so the pins are dead.
 
@@ -255,7 +255,7 @@ force host-side selection, the convention every terminal uses.
 Not detected — you have to set it, once, in your terminal. thegn's primary
 chords are Alt-based (`Alt-w`, `Alt-o`, `Alt-s`, `Alt-.`, and every
 `Ctrl-Alt` chrome toggle). macOS's default is for **Option to compose
-characters** rather than act as Alt, so `Alt-w` types `∑`, nothing happens,
+characters** rather than act as Alt, so `Alt+w` types `∑`, nothing happens,
 and the key looks dead rather than unbound.
 
 | Terminal     | Setting                                                     |

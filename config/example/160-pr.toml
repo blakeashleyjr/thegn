@@ -1,0 +1,4 @@
+# GitHub PR data feeding the right panel.
+[pr]
+ttl_secs = 30          # cache TTL before a live `gh` re-fetch (THEGN_PR_TTL)
+

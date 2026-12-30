@@ -13,19 +13,24 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Changed
 
+- Release builds now fail when THIRD_PARTY_NOTICES.md is out of date with Cargo.lock.
 - GUI: control requests are built from typed `thegn-client` routes.
+
+- Lead footer: the needs-you hint now names the `lead-approvals` chord (`Alt I`) instead of `y/n`, which only worked inside Notifications. The chord and the approvals chip open every repo's pending approvals with row mode on.
 - The release gate now typechecks `thegn-host` for both macOS and Windows, and fails when it cannot check one of them.
 - `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
 
 ### Fixed
 
+- Model proxy returns the upstream 4xx and message when every lane rejects a request, and a 503 listing each lane's reason with `Retry-After` otherwise; malformed JSON is rejected with 400.
 - `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
-
 - `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
 - The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
 - A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
+- README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
 - The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.
+- Remote and provider worktrees no longer start a local language server; Symbols and hover say "no language server for remote worktrees".
 
 ## [0.1.0-alpha.183] — 2026-12-19
 
