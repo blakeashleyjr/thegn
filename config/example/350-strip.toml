@@ -1,0 +1,7 @@
+# Top pinned-program strip: a horizontal band above the center that renders
+# `location = "strip"` pins side by side (toggle Ctrl+Alt+b; grow/shrink at
+# runtime). `ratio` is the fraction of the center band it occupies.
+[strip]
+ratio = 0.2
+visible = true
+

@@ -566,6 +566,10 @@ mod tests {
         // catches a *new* unbound arg; this catches a *stale* catalog row.
         let all = slots(&built());
         for slot in CATALOG {
+            // `pair phone` exists only in builds with the `iroh` feature.
+            if cfg!(not(feature = "iroh")) && slot.command_path == "pair phone" {
+                continue;
+            }
             assert!(
                 all.contains(&(slot.command_path.to_string(), slot.arg_id.to_string())),
                 "catalog row {:?} {:?} names a slot the CLI tree does not have",

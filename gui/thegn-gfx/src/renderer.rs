@@ -415,10 +415,35 @@ impl Renderer {
         );
     }
 
+    /// Write the viewport uniform for a `viewport` (physical px) target; no write
+    /// when unchanged. [`Self::prepare`] calls it; call it again with the
+    /// acquired texture's size when that differs.
+    pub fn set_viewport(&mut self, gpu: &Gpu, viewport: (u32, u32)) {
+        let g = Globals {
+            viewport: [viewport.0 as f32, viewport.1 as f32],
+            ..self.globals_value
+        };
+        self.globals_value = g;
+        if self.globals_written != Some(g) {
+            gpu.queue
+                .write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+            self.globals_written = Some(g);
+        }
+    }
+
+    /// The viewport last written to the globals uniform, `None` before the first
+    /// write.
+    pub fn viewport(&self) -> Option<(u32, u32)> {
+        self.globals_written
+            .map(|g| (g.viewport[0] as u32, g.viewport[1] as u32))
+    }
+
     /// Upload what changed: the atlas pages' dirty strips (one write per shelf
-    /// that gained glyphs, at most [`MAX_UPLOAD_STRIPS`] per page), the viewport uniform, list uniforms, and the instance ranges
-    /// of lists whose generation moved. Then publish which atlas shelves
-    /// retained lists still draw from and start the atlas's next frame.
+    /// that gained glyphs, at most [`MAX_UPLOAD_STRIPS`] per page), the viewport
+    /// uniform ([`Self::set_viewport`] can correct it after acquire), list
+    /// uniforms, and the instance ranges of lists whose generation moved. Then
+    /// publish which atlas shelves retained lists still draw from and start the
+    /// atlas's next frame.
     pub fn prepare(
         &mut self,
         gpu: &Gpu,
@@ -466,16 +491,7 @@ impl Renderer {
                 stats.atlas_bytes += u64::from(r.w * r.h * bpp);
             }
         }
-        let g = Globals {
-            viewport: [viewport.0 as f32, viewport.1 as f32],
-            ..self.globals_value
-        };
-        self.globals_value = g;
-        if self.globals_written != Some(g) {
-            gpu.queue
-                .write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
-            self.globals_written = Some(g);
-        }
+        self.set_viewport(gpu, viewport);
 
         self.tracker.plan(scene, &mut self.plan);
         for id in &self.plan.removed {

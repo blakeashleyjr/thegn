@@ -55,7 +55,7 @@ See [[system-monitor]] for how the attribution works.
 
 The app-tab chips are buttons: the active app sits on the focus pill and the
 others on a faint pill. Clicking a chip switches to that app, exactly like its
-`Alt-1`.. keyboard chord; an app that failed to load stays put and says why on
+`Alt+1`.. keyboard chord; an app that failed to load stays put and says why on
 the status line instead. When the sidebar is hidden, a `◌ sidebar hidden` chip
 leads the chips (just `◌` on a narrow terminal) so you can see where it went;
 clicking it cycles the sidebar like `Ctrl-Alt-s`, which brings back the full
