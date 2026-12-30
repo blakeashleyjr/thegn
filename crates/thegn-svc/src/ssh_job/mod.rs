@@ -472,7 +472,10 @@ impl SshSelectedRunner {
                 || attempt.remote_id != attempt_id
                 || dir.file_name() != Some(std::ffi::OsStr::new(&attempt.project))
             {
-                anyhow::bail!("the attempt file {} does not match its name", path.display());
+                anyhow::bail!(
+                    "the attempt file {} does not match its name",
+                    path.display()
+                );
             }
             let env = attempt
                 .runner

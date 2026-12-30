@@ -1591,7 +1591,13 @@ fn lose_contact(rig: &Rig) -> String {
         .runner()
         .with_attempt_dir(rig.attempts.join("demo"))
         .with_timing(timing);
-    let result = submit(&runner, rig, Duration::from_secs(60), &SelectedCancel::new()).unwrap();
+    let result = submit(
+        &runner,
+        rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
     assert_eq!(result.completion, SelectedCompletion::Indeterminate);
     let id = result.attempt_id.expect("attempt id");
     assert!(
