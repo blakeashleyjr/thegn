@@ -39,6 +39,8 @@ struct SessionIdentity {
     is_active: Option<bool>,
     #[serde(default)]
     exit_code: Option<i32>,
+    #[serde(default)]
+    tty: Option<bool>,
 }
 
 fn session_text(id: SessionId) -> Result<String> {
@@ -70,6 +72,20 @@ fn roster_state(body: &[u8], session: &str) -> Result<ExecSessionState> {
         }
     }
     Ok(state)
+}
+
+/// Whether `session` is a PTY session in a decoded roster body; `None` when it
+/// is not listed or the roster does not say.
+fn roster_tty(body: &[u8], session: &str) -> Result<Option<bool>> {
+    let roster: Vec<SessionIdentity> =
+        serde_json::from_slice(body).context("sprites: invalid session roster")?;
+    for item in roster {
+        let tty = item.tty;
+        if session_text(item.id)? == session {
+            return Ok(tty);
+        }
+    }
+    Ok(None)
 }
 
 fn roster_absent(body: &[u8], session: &str) -> Result<bool> {
@@ -154,6 +170,14 @@ impl SpritesProvider {
     pub async fn exec_session_state(&self, id: &str, session: &str) -> Result<ExecSessionState> {
         let bytes = self.session_roster(id).await?;
         roster_state(&bytes, session)
+    }
+
+    /// Whether the session runs on a PTY, from the roster. The attach socket
+    /// frames a PTY session's output differently, and only the caller picks the
+    /// framing, so `--attach` has to know which kind it is attaching to.
+    pub async fn exec_session_tty(&self, id: &str, session: &str) -> Result<Option<bool>> {
+        let bytes = self.session_roster(id).await?;
+        roster_tty(&bytes, session)
     }
 
     /// Start `spec` as a server-side exec session that outlives this client and
@@ -270,6 +294,14 @@ impl Provider {
         }
     }
 
+    /// Whether the session runs on a PTY; `None` when the provider cannot say.
+    pub async fn exec_session_tty(&self, id: &str, session: &str) -> Result<Option<bool>> {
+        match self {
+            Provider::Sprites(provider) => provider.exec_session_tty(id, session).await,
+            _ => Ok(None),
+        }
+    }
+
     /// Start a command that outlives this client; `None` for providers whose
     /// exec sessions are not detachable.
     pub async fn open_exec_detached(
@@ -335,6 +367,16 @@ mod tests {
         assert_eq!(roster_state(body, "99").unwrap(), ExecSessionState::Absent);
         assert!(roster_state(body, "").is_err());
         assert!(roster_state(b"nope", "12").is_err());
+    }
+
+    #[test]
+    fn roster_tty_reads_the_flag_of_the_named_session_only() {
+        let body = br#"[{"id":12,"tty":true},{"id":"13","tty":false},{"id":"14"}]"#;
+        assert_eq!(roster_tty(body, "12").unwrap(), Some(true));
+        assert_eq!(roster_tty(body, "13").unwrap(), Some(false));
+        assert_eq!(roster_tty(body, "14").unwrap(), None);
+        assert_eq!(roster_tty(body, "99").unwrap(), None);
+        assert!(roster_tty(b"nope", "12").is_err());
     }
 
     #[test]

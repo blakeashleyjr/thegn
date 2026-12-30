@@ -1045,7 +1045,8 @@ pub enum Command {
         #[arg(long, value_name = "DUR", value_parser = parse_hold_duration, requires = "detach")]
         max: Option<std::time::Duration>,
         /// Reattach to a detached session: stream its output from the start
-        /// and exit with its code.
+        /// and exit with its code. A lost pane's session is attached
+        /// interactively when stdin and stdout are terminals.
         #[arg(long, value_name = "SESSION", conflicts_with_all = ["hold", "status"])]
         attach: Option<String>,
         /// Print whether a detached session is running or its exit code.

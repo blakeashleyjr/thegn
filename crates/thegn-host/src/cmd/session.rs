@@ -392,7 +392,7 @@ pub enum SessionAction {
 ///
 /// Exit code 75 (`crate::sprite_bridge::EXIT_REMOTE_LOST`) additionally gains a
 /// trailing `cause:remote-exec-lost` field (same grammar as `last:<state>`): the
-/// remote exec stream was lost and could not be reattached, so the remote
+/// remote exec stream was lost and not reattached, usually because the remote
 /// process did not survive (e.g. the sprite suspended). It is keyed on the code
 /// alone, regardless of placement — a local child exiting 75 (`EX_TEMPFAIL`)
 /// reads the same — and JSON gains `"cause": "remote-exec-lost"` only then
