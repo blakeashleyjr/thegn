@@ -378,6 +378,25 @@ fn a_killed_daemon_is_recorded_as_vanished_by_the_next_start() {
     let _status = second.wait().expect("reap the second daemon");
 }
 
+/// Kills and reaps its daemon on drop, so a failed assertion cannot leak it.
+#[cfg(unix)]
+struct OwnedDaemon(Child);
+
+#[cfg(unix)]
+impl Drop for OwnedDaemon {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process regression test owns and reaps the daemon child"
+    )]
+    fn drop(&mut self) {
+        // Harmless for a daemon that was already reaped. Never panic here: this
+        // also runs while a failed test unwinds.
+        if self.0.kill().is_ok() {
+            let _status = self.0.wait();
+        }
+    }
+}
+
 /// An isolated state root whose config is the default unless a test writes one.
 #[cfg(unix)]
 struct DaemonRoot {
@@ -423,15 +442,16 @@ impl DaemonRoot {
     /// Start a daemon, run `stop` once it is registered, and reap it.
     fn run_daemon(&self, stop: impl FnOnce(&mut Child)) {
         use thegn_core::store::ControlStore as _;
-        let mut child = self
-            .thegn()
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .args(["daemon", "--socket"])
-            .arg(&self.socket)
-            .spawn()
-            .expect("spawn isolated daemon");
-        let pid = i64::from(child.id());
+        let mut daemon = OwnedDaemon(
+            self.thegn()
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .args(["daemon", "--socket"])
+                .arg(&self.socket)
+                .spawn()
+                .expect("spawn isolated daemon"),
+        );
+        let pid = i64::from(daemon.0.id());
         let db_path = self.root.path().join("state/thegn/thegn.db");
         // The socket is bound after the daemon has opened (and migrated) its DB.
         let registered = || {
@@ -443,22 +463,17 @@ impl DaemonRoot {
         };
         let deadline = Instant::now() + BIND_TIMEOUT;
         // An idle daemon may already be gone again; its record tells.
-        while !registered() && child.try_wait().ok().flatten().is_none() {
-            if Instant::now() >= deadline {
-                child.kill().expect("kill stuck daemon");
-                let _status = child.wait().expect("reap stuck daemon");
-                panic!("daemon never registered");
-            }
+        while !registered() && daemon.0.try_wait().ok().flatten().is_none() {
+            assert!(Instant::now() < deadline, "daemon never registered");
             std::thread::sleep(Duration::from_millis(10));
         }
-        stop(&mut child);
+        stop(&mut daemon.0);
         let deadline = Instant::now() + EXIT_TIMEOUT;
-        while child.try_wait().expect("poll daemon").is_none() {
-            if Instant::now() >= deadline {
-                child.kill().expect("kill daemon that did not stop");
-                let _status = child.wait().expect("reap daemon that did not stop");
-                panic!("daemon did not exit within {EXIT_TIMEOUT:?}");
-            }
+        while daemon.0.try_wait().expect("poll daemon").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not exit within {EXIT_TIMEOUT:?}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }

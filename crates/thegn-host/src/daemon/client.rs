@@ -1987,6 +1987,15 @@ mod tests {
         use crate::daemon::lifecycle_record::{self, Event};
 
         let _state = crate::daemon::support::IsolatedState::new();
+        let log = tempfile::NamedTempFile::new().expect("create log capture");
+        let writer = log.reopen().expect("open log capture");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().expect("clone log capture"))
+            .finish();
+        let _logging = tracing::subscriber::set_default(subscriber);
         let mut failed = Vec::new();
         for (script, expected) in [
             ("exit 0", None),
@@ -2001,6 +2010,17 @@ mod tests {
                 failed.push((i64::from(child.id()), expected));
             }
             reap_spawned_daemon(child);
+        }
+
+        let log = std::fs::read_to_string(log.path()).expect("read log capture");
+        let warnings: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("spawned pane daemon exited abnormally"))
+            .collect();
+        assert_eq!(warnings.len(), failed.len(), "{log}");
+        for (warning, (_, expected)) in warnings.iter().zip(&failed) {
+            assert!(warning.contains(" WARN thegn::daemon:"), "{warning}");
+            assert!(warning.contains(expected), "{warning}");
         }
 
         let records = lifecycle_record::read();
