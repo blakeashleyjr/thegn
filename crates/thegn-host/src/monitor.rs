@@ -1149,6 +1149,24 @@ pub fn spawn_clean(
     let shown = path.display().to_string();
     thegn_core::thread_name::try_spawn_named("thegn-mon-clean", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        // The worktree can move to another host after the row was drawn. Its
+        // cached size then describes that host, so neither is touched here.
+        match thegn_core::remote::GitLoc::for_worktree_op(&path, "clean target/") {
+            Ok(loc) if !loc.is_remote() => {}
+            Ok(_) => {
+                tracing::warn!(
+                    target: "thegn::disk", path = %path.display(),
+                    "monitor clean refused: target/ is on another host"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "thegn::disk", path = %path.display(), "monitor clean refused: {e}"
+                );
+                return;
+            }
+        }
         match thegn_core::worktree::clean_target(&path) {
             Ok(reclaimed) => {
                 // Drop the stale badge immediately; the next disk scan

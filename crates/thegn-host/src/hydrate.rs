@@ -1972,6 +1972,18 @@ pub(crate) fn ambiguous_registry_tabs(
     dup
 }
 
+/// The worktrees in `sizes` whose recorded location is another machine.
+fn remote_sized_worktrees(
+    sizes: &std::collections::HashMap<String, (i64, i64)>,
+    locations: &thegn_core::remote::WorktreeLocations,
+) -> std::collections::BTreeSet<String> {
+    sizes
+        .keys()
+        .filter(|path| locations.loc(std::path::Path::new(path)).is_remote())
+        .cloned()
+        .collect()
+}
+
 /// Gather per-worktree git/agent/activity status for every tab in the session.
 /// Runs on the hydration thread (git can be slow); the event loop merges this
 /// into the tree at render time. Also advances the activity FSM in-process.
@@ -2278,6 +2290,7 @@ fn collect_sidebar_status(
     } else {
         Default::default()
     };
+    status.disk_remote = remote_sized_worktrees(&status.disk_sizes, &locations);
 
     let mut pr_maps: std::collections::HashMap<String, Option<OpenPrMaps>> = Default::default();
     // Populate agent and PR badges for ALL registered worktrees from the DB.

@@ -560,6 +560,9 @@ pub struct SidebarStatus {
     /// path — the age the monitor's Disk tab shows so a stale row reads as stale
     /// rather than pretending to be current. Same source as `disk_sizes`.
     pub disk_stamps: std::collections::HashMap<String, i64>,
+    /// Keys of `disk_sizes` whose bytes are on another machine. They are left
+    /// out of local disk totals, and a local clean cannot free them.
+    pub disk_remote: std::collections::BTreeSet<String>,
     /// Worktrees mid-hibernation (snapshot taken, compute destroyed or being
     /// destroyed). In the status so its diff repaints the sidebar; the render
     /// path reads the mirroring `hibernator::is_hibernated` cache.
