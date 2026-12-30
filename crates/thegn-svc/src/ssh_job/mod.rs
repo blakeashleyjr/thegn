@@ -404,7 +404,11 @@ impl SshSelectedRunner {
     /// The full local argv of one remote script run: `ssh <base> <host> --
     /// <sh -c script args>`.
     pub fn remote_argv(&self, script: &str, args: &[String]) -> Vec<String> {
-        let mut argv = self.ssh_prefix();
+        self.script_argv(self.ssh_prefix(), script, args)
+    }
+
+    /// [`SshSelectedRunner::remote_argv`] behind another ssh prefix.
+    fn script_argv(&self, mut argv: Vec<String>, script: &str, args: &[String]) -> Vec<String> {
         argv.push(self.target.host.clone());
         argv.push("--".to_owned());
         let mut remote = vec![
@@ -460,10 +464,24 @@ impl SshSelectedRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<ExecOut, exec::ExecError> {
-        let argv = self.remote_argv(script, args);
+        Self::exec_argv(&self.remote_argv(script, args), timeout)
+    }
+
+    fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, exec::ExecError> {
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);
         exec::run_bounded(cmd, timeout, EXEC_CAP)
+    }
+
+    /// The local argv of [`SshSelectedRunner::health_probe`]. The probe runs
+    /// unattended, so it must never expose the local ssh agent to the host. The
+    /// last `-a` and `-S` on the command line win over the ssh config, the
+    /// target's extra args and every `-o`: no agent forwarding, and a
+    /// connection of its own rather than a shared master that may forward.
+    fn health_probe_argv(&self) -> Vec<String> {
+        let mut prefix = self.ssh_prefix();
+        prefix.extend(["-a".to_owned(), "-Snone".to_owned()]);
+        self.script_argv(prefix, thegn_core::remote_health::PROBE_SCRIPT, &[])
     }
 
     /// Probe the builder for `thegn doctor`, judged against the disk floor a
@@ -491,10 +509,10 @@ impl SshSelectedRunner {
 
     /// Run the read-only health probe
     /// ([`thegn_core::remote_health::PROBE_SCRIPT`]) on the host: its exit code
-    /// and stdout, or why ssh gave neither within `deadline`. Blocking.
+    /// and stdout, or why ssh gave neither within `deadline`. It never forwards
+    /// the ssh agent, whatever the target is set to. Blocking.
     pub fn health_probe(&self, deadline: Duration) -> Result<(i32, String), String> {
-        let out = self
-            .exec(thegn_core::remote_health::PROBE_SCRIPT, &[], deadline)
+        let out = Self::exec_argv(&self.health_probe_argv(), deadline)
             .map_err(|error| error.to_string())?;
         match out.code {
             Some(0) if !out.timed_out => Ok((0, out.stdout_text())),

@@ -116,6 +116,10 @@ pub struct HealthSample {
     pub disk_total_kib: Option<u64>,
     pub disk_used_kib: Option<u64>,
     pub disk_avail_kib: Option<u64>,
+    /// `df`'s own capacity figure for `/`, whole percent. It leaves out blocks
+    /// reserved for root, so it is higher than used / total on such a disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_capacity_percent: Option<u64>,
     /// Kernel OOM kills in the current boot (newest last, at most
     /// [`MAX_OOM_LINES`]).
     pub oom_kills: Vec<OomKill>,
@@ -156,8 +160,12 @@ impl HealthSample {
         (limit > 0).then(|| used.saturating_mul(100) / limit)
     }
 
-    /// Disk used as a whole percent of `/`.
+    /// Disk used as a whole percent of `/`: the capacity `df` reported, else
+    /// used / total (a sample stored before the capacity was recorded).
     pub fn disk_percent(&self) -> Option<u64> {
+        if self.disk_capacity_percent.is_some() {
+            return self.disk_capacity_percent;
+        }
         let total = self.disk_total_kib?;
         let used = self.disk_used_kib?;
         (total > 0).then(|| used.saturating_mul(100) / total)
@@ -236,6 +244,11 @@ pub fn parse_probe(output: &str) -> Result<HealthSample, String> {
                     s.disk_total_kib = parse_kib(cols[1]);
                     s.disk_used_kib = parse_kib(cols[2]);
                     s.disk_avail_kib = parse_kib(cols[3]);
+                    s.disk_capacity_percent = cols
+                        .get(4)
+                        .and_then(|cell| cell.strip_suffix('%'))
+                        .and_then(|cell| cell.parse::<u64>().ok())
+                        .map(|percent| percent.min(100));
                 }
             }
             "mount" => {
@@ -1051,6 +1064,25 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
             let stored = serde_json::to_string(&cur).unwrap();
             prev = Some(serde_json::from_str(&stored).unwrap());
         }
+    }
+
+    #[test]
+    fn disk_pressure_uses_the_capacity_df_reports() {
+        // 50 of 1000 blocks are reserved: used / total is 86%, but `df` (and
+        // every non-root writer) sees 92%.
+        let cur =
+            parse_probe("thegn-health v1\nboot_id a\ndf /dev/vda1 1000 865 85 92% /\n").unwrap();
+        assert_eq!(cur.disk_percent(), Some(92));
+        assert_eq!(
+            classify(None, &cur),
+            [HealthEvent::DiskPressure {
+                percent: 92,
+                avail_bytes: Some(85 * 1024),
+            }]
+        );
+        // Without a readable capacity the block counts still give a figure.
+        let bare = parse_probe("thegn-health v1\ndf /dev/vda1 1000 865 85 - /\n").unwrap();
+        assert_eq!(bare.disk_percent(), Some(86));
     }
 
     #[test]

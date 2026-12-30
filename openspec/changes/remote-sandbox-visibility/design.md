@@ -70,7 +70,12 @@ Schema bump and migration land with the slice that adds the table.
   sampler never probes a sandbox the provider reports cold or stopped (a probe
   would wake and bill it). No detached-client tick is wired here.
 - SSH hosts: the same pass probes each distinct `placement = "ssh"` host over
-  ssh, after the provider sandboxes. Its alert has no worktree.
+  ssh, after the provider sandboxes. Its alert has no worktree. Its key is the
+  resolved connection (host, port and route settings), not the env name. The
+  probe opens its own connection with agent forwarding off, never a shared
+  master.
+- Raising an event: the sample, its journal rows and its notifications are one
+  transaction, so a failed write is retried by the next sample.
 - Concurrency: one probe in flight per provider account (shares the provider
   control gate); a probe that times out backs the sandbox off to 5 min.
 - Exec stream end: when an exec ends without an exit status, the host runs

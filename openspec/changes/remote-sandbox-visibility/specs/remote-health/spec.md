@@ -139,26 +139,49 @@ sandbox cold between samples, lifetime expiry when it is past
 The background sampler SHALL also run the health probe over ssh on the host of
 each `placement = "ssh"` env, with the same cadence, back-off, journal and
 notifications, whether or not a provider env is configured or its fleet listing
-succeeds. Envs that resolve to the same SSH target SHALL share one probe. Host
-events SHALL name the env and carry no worktree.
+succeeds. Envs that resolve to the same SSH connection SHALL share one probe and
+one stored state, whatever the envs are called. Host events SHALL name the env
+and carry no worktree. The probe MUST NOT forward the local ssh agent, even when
+the env, its extra args or the ssh config ask for forwarding, and MUST NOT reuse
+a shared ssh master.
 
 #### Scenario: Only an SSH env is configured
 
 - **WHEN** the config has one `placement = "ssh"` env and no provider env
 - **THEN** the sampler has one target, that env's host
 
+#### Scenario: An SSH env also names a provider
+
+- **WHEN** an SSH env's provider account lists a sandbox that a worktree owns
+- **THEN** the sandbox is probed through the provider and the host over ssh, and
+  neither reading is stored for the other
+
+#### Scenario: Another env takes over the host's name
+
+- **WHEN** a host's disk alert stands and an earlier-sorting env for the same
+  connection is added
+- **THEN** no second alert is raised
+
 ### Requirement: A filling disk is raised once per crossing
 
+Disk use SHALL be the capacity `df` reports, which excludes reserved blocks.
 When a sample shows `/` at 90% or more, thegn SHALL raise one `resource_alert`
 notification and one `disk_pressure` journal row. It MUST NOT raise another for
 that sandbox or host until a sample has shown `/` below 85%. This state SHALL
 survive a thegn restart, and a sample without a disk reading leaves it
-unchanged.
+unchanged. The state, the journal row and the notification SHALL be stored
+together or not at all.
 
 #### Scenario: Two crossings
 
 - **WHEN** successive samples show 85, 91, 92, 80 and 91 percent
 - **THEN** exactly two alerts are raised, at the two 91 percent samples
+
+#### Scenario: The alert cannot be written
+
+- **WHEN** a sample crosses 90% but its notification cannot be stored
+- **THEN** nothing of that sample is kept, and the next sample at 90% or more
+  raises the one alert
 
 ### Requirement: Doctor judges a builder's free disk
 

@@ -107,6 +107,14 @@ impl SshTarget {
         v
     }
 
+    /// A stable name for the connection this target resolves to: equal for two
+    /// targets only when host, port and every route setting are equal (agent
+    /// forwarding does not count). The same in every process and build, so it
+    /// can key stored state.
+    pub fn connection_id(&self) -> String {
+        control_socket_name(&self.mux_key())
+    }
+
     /// The connection-sharing key: every field that decides which ssh master
     /// this target may use.
     pub fn mux_key(&self) -> MuxKey<'_> {

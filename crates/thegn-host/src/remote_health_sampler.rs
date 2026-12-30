@@ -96,9 +96,6 @@ fn noun(provider: &str) -> &'static str {
     }
 }
 
-/// The `Target::provider` word of an SSH host.
-const SSH: &str = "ssh";
-
 /// Per-sandbox schedule: when it is next due, and whether the provider showed
 /// it cold since its last sample (an idle-sleep clue).
 #[derive(Default)]
@@ -142,16 +139,28 @@ fn millis(d: Duration) -> i64 {
 
 /// One probe exec (the test seam: production wraps a provider).
 pub(crate) trait Prober {
-    /// `(exit code, stdout)` of the probe script in sandbox `id` of env `env`
-    /// (for an SSH env, on its host).
-    fn probe(&self, env: &str, id: &str) -> Result<(i32, String)>;
+    /// `(exit code, stdout)` of the probe script in `target`.
+    fn probe(&self, target: &Target) -> Result<(i32, String)>;
+}
+
+/// What a [`Target`] is, and so how it is probed. One env name can stand for
+/// both: a `placement = "ssh"` env may also configure a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TargetKind {
+    /// A sandbox of this provider, probed through its exec API.
+    Sandbox { provider: String },
+    /// The host of an SSH env, probed over ssh.
+    SshHost,
 }
 
 /// A sandbox or SSH host the sampler may probe.
 pub(crate) struct Target {
+    pub(crate) kind: TargetKind,
+    /// The env it was found through. For an SSH host shared by several envs
+    /// this is only the first one's name, not part of its identity.
     pub(crate) env: String,
+    /// The provider's sandbox id, or the SSH host's resolved connection.
     pub(crate) id: String,
-    pub(crate) provider: String,
     pub(crate) state: Option<String>,
     /// The owning worktree; empty for an SSH host, which no worktree owns.
     pub(crate) worktree: String,
@@ -160,17 +169,22 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// The identity its schedule, stored sample and journal are kept under. An
+    /// SSH host's leaves the env name out, so renaming or adding an env does
+    /// not raise a standing alert again.
     fn key(&self) -> String {
-        remote_health::sandbox_key(&self.env, &self.id)
+        match self.kind {
+            TargetKind::Sandbox { .. } => remote_health::sandbox_key(&self.env, &self.id),
+            TargetKind::SshHost => format!("ssh://{}", self.id),
+        }
     }
 
     /// What warnings call it. An SSH host is named by its env: its alert has no
     /// worktree to tell it apart by.
     fn noun(&self) -> String {
-        if self.provider == SSH {
-            format!("ssh host {}", self.env)
-        } else {
-            noun(&self.provider).to_string()
+        match &self.kind {
+            TargetKind::Sandbox { provider } => noun(provider).to_string(),
+            TargetKind::SshHost => format!("ssh host {}", self.env),
         }
     }
 }
@@ -187,7 +201,21 @@ pub(crate) fn sample_from(ran: Result<(i32, String)>) -> Result<HealthSample, St
 /// Store `cur` as the sandbox's latest reading, classify it against the stored
 /// previous one, and journal + notify each event once. Returns the events
 /// (provider-refined).
+///
+/// All of it is one transaction: a sample stored without its alert would mark
+/// the event as raised, and later samples would stay silent.
 pub(crate) fn record_sample(
+    db: &Db,
+    target: &Target,
+    cur: &HealthSample,
+    cold_between_samples: bool,
+    now_ms: i64,
+) -> Result<Vec<HealthEvent>> {
+    db.transaction_immediate(|db| store_sample(db, target, cur, cold_between_samples, now_ms))
+}
+
+/// The body of [`record_sample`]; the caller holds the transaction.
+fn store_sample(
     db: &Db,
     target: &Target,
     cur: &HealthSample,
@@ -316,7 +344,7 @@ pub(crate) fn visit(
     if let Err(error) = raise_lifetime(db, target, now_ms) {
         tracing::debug!(target: "thegn::fleet", error = %format!("{error:#}"), "lifetime notification failed");
     }
-    match sample_from(prober.probe(&target.env, &target.id)) {
+    match sample_from(prober.probe(target)) {
         Err(reason) => {
             schedule.failed(&key, now_ms);
             if !target.worktree.is_empty() {
@@ -365,29 +393,37 @@ fn probe_argv() -> Vec<String> {
 }
 
 /// Production prober: one provider per env, one exec at a time (one probe in
-/// flight per provider account), or one ssh runner per SSH env.
+/// flight per provider account), or one ssh runner per SSH host.
 struct LiveProber {
+    /// By env name.
     providers: HashMap<String, Provider>,
+    /// By `Target::key`.
     ssh_hosts: HashMap<String, SshSelectedRunner>,
 }
 
 impl Prober for LiveProber {
-    fn probe(&self, env: &str, id: &str) -> Result<(i32, String)> {
-        if let Some(host) = self.ssh_hosts.get(env) {
-            return host
+    fn probe(&self, target: &Target) -> Result<(i32, String)> {
+        let env = &target.env;
+        match target.kind {
+            TargetKind::SshHost => self
+                .ssh_hosts
+                .get(&target.key())
+                .ok_or_else(|| anyhow::anyhow!("no ssh runner for env {env}"))?
                 .health_probe(PROBE_DEADLINE)
-                .map_err(anyhow::Error::msg);
+                .map_err(anyhow::Error::msg),
+            TargetKind::Sandbox { .. } => {
+                let provider = self
+                    .providers
+                    .get(env)
+                    .ok_or_else(|| anyhow::anyhow!("no provider for env {env}"))?;
+                let argv = probe_argv();
+                crate::agent::block_on_provider(|| async {
+                    provider
+                        .run_exec_within(&target.id, &argv, None, &[], PROBE_DEADLINE)
+                        .await
+                })
+            }
         }
-        let provider = self
-            .providers
-            .get(env)
-            .ok_or_else(|| anyhow::anyhow!("no provider for env {env}"))?;
-        let argv = probe_argv();
-        crate::agent::block_on_provider(|| async {
-            provider
-                .run_exec_within(id, &argv, None, &[], PROBE_DEADLINE)
-                .await
-        })
     }
 }
 
@@ -412,43 +448,56 @@ fn has_sampled_env(cfg: &Config) -> bool {
             .any(|envc| envc.placement == thegn_core::config::PlacementMode::Ssh)
 }
 
+/// The target of a listed sandbox; `None` when no worktree owns it or its env
+/// is gone from the config.
+fn sandbox_target(cfg: &Config, row: &fleet_cost::FleetRow) -> Option<Target> {
+    let worktree = row.worktree.clone()?;
+    let envc = cfg.env.get(&row.env)?;
+    Some(Target {
+        kind: TargetKind::Sandbox {
+            provider: row.provider.clone(),
+        },
+        env: row.env.clone(),
+        id: row.id.clone(),
+        state: row.state.clone(),
+        worktree,
+        created_ms: row.created_ms,
+        max_lifetime_secs: envc.provider.max_lifetime_secs,
+    })
+}
+
 /// Each distinct SSH host among the `placement = "ssh"` envs, with the runner
-/// that probes it. Envs sharing one host yield one target, under the first env
-/// name, so its full disk alerts once.
+/// that probes it. Envs that resolve to one connection (`Target::key`) yield
+/// one target, named after the first env, so its full disk alerts once.
 fn ssh_targets(cfg: &Config) -> Vec<(Target, SshSelectedRunner)> {
     let mut out: Vec<(Target, SshSelectedRunner)> = Vec::new();
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     for (env, placement, _mosh) in crate::cmd::doctor::ssh_env_placements(cfg) {
-        let mut ssh = crate::ssh_seed::ssh_target(&placement);
-        // The probe needs no agent, so it never forwards one to the host.
-        ssh.forward_agent = false;
-        if seen.contains(&ssh) {
+        let ssh = crate::ssh_seed::ssh_target(&placement);
+        let target = Target {
+            kind: TargetKind::SshHost,
+            env: env.clone(),
+            id: format!("{}:{}#{}", ssh.host, ssh.port, ssh.connection_id()),
+            // No provider can report it asleep, and a probe bills nothing: it
+            // is always worth trying.
+            state: Some("running".into()),
+            worktree: String::new(),
+            created_ms: None,
+            max_lifetime_secs: 0,
+        };
+        if seen.contains(&target.key()) {
             continue;
         }
-        let id = format!("{}:{}", ssh.host, ssh.port);
         match SshSelectedRunner::new(SshRunnerSpec {
             env: env.clone(),
             project: "health".into(),
-            target: ssh.clone(),
+            target: ssh,
             max_heavy: 1,
             root: std::path::PathBuf::new(),
         }) {
             Ok(runner) => {
-                seen.push(ssh);
-                out.push((
-                    Target {
-                        env,
-                        id,
-                        provider: SSH.into(),
-                        // No provider can report it asleep, and a probe bills
-                        // nothing: it is always worth trying.
-                        state: Some("running".into()),
-                        worktree: String::new(),
-                        created_ms: None,
-                        max_lifetime_secs: 0,
-                    },
-                    runner,
-                ));
+                seen.insert(target.key());
+                out.push((target, runner));
             }
             Err(error) => {
                 tracing::debug!(target: "thegn::fleet", env = %env, error = %error, "remote health: ssh env not probed");
@@ -505,9 +554,9 @@ fn run_pass(cfg: &Config, attached: bool) {
     let mut targets: Vec<Target> = rows
         .iter()
         .filter_map(|row| {
-            let worktree = row.worktree.clone()?;
-            let envc = cfg.env.get(&row.env)?;
+            let target = sandbox_target(cfg, row)?;
             if !providers.contains_key(&row.env) {
+                let envc = cfg.env.get(&row.env)?;
                 match crate::provider_factory::provider_for_inventory(&envc.provider) {
                     Ok(provider) => {
                         providers.insert(row.env.clone(), provider);
@@ -515,20 +564,12 @@ fn run_pass(cfg: &Config, attached: bool) {
                     Err(_) => return None,
                 }
             }
-            Some(Target {
-                env: row.env.clone(),
-                id: row.id.clone(),
-                provider: row.provider.clone(),
-                state: row.state.clone(),
-                worktree,
-                created_ms: row.created_ms,
-                max_lifetime_secs: envc.provider.max_lifetime_secs,
-            })
+            Some(target)
         })
         .collect();
     let mut ssh_hosts = HashMap::new();
     for (target, runner) in ssh_targets(cfg) {
-        ssh_hosts.insert(target.env.clone(), runner);
+        ssh_hosts.insert(target.key(), runner);
         targets.push(target);
     }
     let prober = LiveProber {
@@ -629,7 +670,7 @@ mod tests {
     }
 
     impl Prober for Fake {
-        fn probe(&self, _env: &str, _id: &str) -> Result<(i32, String)> {
+        fn probe(&self, _target: &Target) -> Result<(i32, String)> {
             *self.calls.borrow_mut() += 1;
             self.outputs.borrow_mut().remove(0)
         }
@@ -656,9 +697,11 @@ mod tests {
 
     fn target(state: &str) -> Target {
         Target {
+            kind: TargetKind::Sandbox {
+                provider: "sprites".into(),
+            },
             env: "sx".into(),
             id: "s1".into(),
-            provider: "sprites".into(),
             state: Some(state.into()),
             worktree: "/wt".into(),
             created_ms: None,
@@ -697,7 +740,8 @@ mod tests {
             .into_iter()
             .map(|(t, _)| {
                 assert!(probe_allowed(t.state.as_deref()));
-                (t.env, t.id)
+                let host = t.id.split('#').next().unwrap_or_default().to_string();
+                (t.env, host)
             })
             .collect();
         assert_eq!(
@@ -709,6 +753,153 @@ mod tests {
         );
     }
 
+    /// A probe reply with `/` at `percent` of 100,000,000 KiB.
+    fn disk_probe(percent: u64) -> Result<(i32, String)> {
+        let (used, free) = (percent * 1_000_000, (100 - percent) * 1_000_000);
+        Ok((
+            0,
+            format!(
+                "thegn-health v1\nboot_id boot-a\ndf /dev/sda1 100000000 {used} {free} {percent}% /\n"
+            ),
+        ))
+    }
+
+    #[test]
+    fn an_env_with_both_transports_probes_each_target_its_own_way() {
+        use fleet_cost::{Completeness, EnvInventory, RecordedSandbox, SandboxRow};
+        // `both` is an SSH env that also names the provider account `cloud`
+        // uses. It lists the shared sandbox first, so `cloud`'s worktree is
+        // joined to a row under the SSH env's name.
+        let mut cfg = Config::default();
+        cfg.env.insert("both".into(), ssh_env("build-host-1"));
+        let listing = |env: &str| EnvInventory {
+            env: env.into(),
+            provider: "sprites".into(),
+            completeness: Completeness::Complete,
+            rows: vec![SandboxRow {
+                provider: "sprites".into(),
+                env: env.into(),
+                id: "s1".into(),
+                name: None,
+                state: Some("running".into()),
+                size: None,
+                region: None,
+                created_ms: None,
+            }],
+        };
+        let view = fleet_cost::join(
+            vec![listing("both"), listing("cloud")],
+            vec![RecordedSandbox {
+                worktree: "/wt".into(),
+                provider: "sprites".into(),
+                env: "cloud".into(),
+                id: "s1".into(),
+            }],
+        );
+        let sandbox = sandbox_target(&cfg, &view.rows[0]).expect("a sandbox target");
+        assert_eq!((sandbox.env.as_str(), sandbox.key()), ("both", "both/s1".into()));
+        let (host, runner) = ssh_targets(&cfg).remove(0);
+        assert_eq!(host.env, "both");
+
+        // No provider client: reaching for one is a distinct error, and so is
+        // starting an ssh that does not exist.
+        let prober = LiveProber {
+            providers: HashMap::new(),
+            ssh_hosts: HashMap::from([(
+                host.key(),
+                runner.with_programs("/nonexistent/thegn-test-ssh", "git"),
+            )]),
+        };
+        let error = |target: &Target| prober.probe(target).unwrap_err().to_string();
+        assert_eq!(error(&sandbox), "no provider for env both");
+        let over_ssh = error(&host);
+        assert!(
+            !over_ssh.contains("no provider") && !over_ssh.contains("no ssh runner"),
+            "{over_ssh}"
+        );
+    }
+
+    #[test]
+    fn a_standing_disk_alert_follows_the_connection_not_the_env_name() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.env.insert("builder".into(), ssh_env("build-host-1"));
+        let (first, _) = ssh_targets(&cfg).remove(0);
+        let raised = |host: &Target, percent: u64, step: i64| {
+            let fake = Fake::new(vec![disk_probe(percent)]);
+            let now = NOW + step * 300_000;
+            match visit(&db, &fake, &mut Schedule::default(), host, true, now) {
+                Visit::Sampled(events) => events.len(),
+                other => panic!("expected a sample, got {other:?}"),
+            }
+        };
+        assert_eq!(raised(&first, 91, 0), 1);
+
+        // An earlier-sorting env for the same host takes over the name.
+        cfg.env.insert("a-builder".into(), ssh_env("build-host-1"));
+        let (renamed, _) = ssh_targets(&cfg).remove(0);
+        assert_eq!(renamed.env, "a-builder");
+        assert_eq!(renamed.key(), first.key());
+        assert_eq!(raised(&renamed, 92, 1), 0, "still the same crossing");
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+
+        // The same host and port over another route is another target.
+        let mut routed = ssh_env("build-host-1");
+        routed.ssh.jump_host = "example-host".into();
+        let mut cfg = Config::default();
+        cfg.env.insert("builder".into(), routed);
+        let (routed, _) = ssh_targets(&cfg).remove(0);
+        assert_ne!(routed.key(), first.key());
+        assert_eq!(raised(&routed, 91, 2), 1);
+    }
+
+    #[test]
+    fn a_disk_alert_that_could_not_be_written_is_raised_by_the_next_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let sql = |text: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(text)
+                .unwrap();
+        };
+        let mut cfg = Config::default();
+        cfg.env.insert("builder-a".into(), ssh_env("build-host-1"));
+        let (host, _runner) = ssh_targets(&cfg).remove(0);
+        let fake = Fake::new(vec![disk_probe(91), disk_probe(92), disk_probe(93)]);
+        let mut schedule = Schedule::default();
+
+        // The notification is the last write of the crossing.
+        sql(
+            "CREATE TRIGGER fail_alert BEFORE INSERT ON notifications \
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        );
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &host, true, NOW),
+            Visit::ProbeFailed(_)
+        ));
+        assert_eq!(db.remote_health(&host.key()).unwrap(), None);
+        let journal = || {
+            db.remote_events(&host.key(), NOW + 900_000, 10)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(journal(), 0);
+
+        sql("DROP TRIGGER fail_alert;");
+        let mut raised = Vec::new();
+        for now in [NOW + 300_000, NOW + 600_000] {
+            let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &host, true, now) else {
+                panic!("expected a sample");
+            };
+            raised.push(events.len());
+        }
+        assert_eq!(raised, [1, 0]);
+        assert_eq!(journal(), 1);
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_filling_ssh_host_alerts_once_per_crossing() {
         let db = Db::open_memory().unwrap();
@@ -716,20 +907,7 @@ mod tests {
         cfg.env.insert("builder-a".into(), ssh_env("build-host-1"));
         let (host, _runner) = ssh_targets(&cfg).remove(0);
         let percents = [85, 91, 92, 80, 91];
-        let fake = Fake::new(
-            percents
-                .iter()
-                .map(|p| {
-                    let (used, free) = (p * 1_000_000, (100 - p) * 1_000_000);
-                    Ok((
-                        0,
-                        format!(
-                            "thegn-health v1\nboot_id boot-a\ndf /dev/sda1 100000000 {used} {free} {p}% /\n"
-                        ),
-                    ))
-                })
-                .collect(),
-        );
+        let fake = Fake::new(percents.into_iter().map(disk_probe).collect());
         let raised: Vec<usize> = (0..percents.len())
             .map(|i| {
                 // A new schedule each time: the crossing state must come from
@@ -817,7 +995,9 @@ mod tests {
         let fake = Fake::new(vec![probe("boot-a", 1_000), probe("boot-b", 1_000)]);
         let mut schedule = Schedule::default();
         let running = Target {
-            provider: "machine0".into(),
+            kind: TargetKind::Sandbox {
+                provider: "machine0".into(),
+            },
             ..target("running")
         };
         assert!(matches!(
@@ -826,7 +1006,9 @@ mod tests {
         ));
 
         let errored = Target {
-            provider: "machine0".into(),
+            kind: TargetKind::Sandbox {
+                provider: "machine0".into(),
+            },
             ..target("errored")
         };
         assert_eq!(

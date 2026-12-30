@@ -490,6 +490,46 @@ fn the_health_probe_runs_over_the_runners_ssh() {
 }
 
 #[test]
+fn the_health_probe_never_forwards_the_agent() {
+    let rig = Rig::new(QUICK_CARGO);
+    let mut runner = rig.runner();
+    // Every way a target can ask for forwarding or a shared master.
+    runner.target.forward_agent = true;
+    runner.target.ssh_config = Some("/etc/forwarding.conf".to_owned());
+    runner.target.extra_args = ["-A", "-o", "ForwardAgent=yes", "-S/run/shared-master"]
+        .map(str::to_owned)
+        .to_vec();
+
+    let argv = runner.health_probe_argv();
+    let host = argv
+        .iter()
+        .position(|arg| *arg == runner.target.host)
+        .expect("a host argument");
+    // ssh applies `-A` / `-a` and `-S` in order, so the last of each decides,
+    // over any `-o` and the config file.
+    let last = |flags: &[&str]| {
+        argv[..host]
+            .iter()
+            .rfind(|arg| flags.iter().any(|flag| arg.starts_with(flag)))
+            .map(String::as_str)
+    };
+    assert_eq!(last(&["-A", "-a"]), Some("-a"), "{argv:?}");
+    assert_eq!(last(&["-S"]), Some("-Snone"), "{argv:?}");
+
+    // Other calls keep the target's own settings.
+    assert!(!runner.remote_argv("true", &[]).contains(&"-a".to_owned()));
+
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    runner
+        .health_probe(Duration::from_secs(20))
+        .expect("the probe runs");
+    let log = std::fs::read_to_string(&rig.ssh_log).unwrap();
+    assert!(log.contains(" -a -Snone tester@fake-builder -- "), "{log}");
+}
+
+#[test]
 fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script

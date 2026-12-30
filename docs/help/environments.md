@@ -581,7 +581,8 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   one host are probed once. Restarts, OOM kills and a filling disk raise the
   same notifications, naming the env (`ssh host builder-a disk is 91% full (9.2
 GB free)`). A host that cannot be reached is skipped until the next pass, and
-  the login must work without a prompt.
+  the login must work without a prompt. The probe opens its own ssh connection
+  and never forwards your ssh agent, even when the env does.
 - **Where health shows.** A remote worktree row in the sidebar carries a
   health dot (green `ok`, amber `warn`, faint `unknown`) and, when there is
   one, the warning text. The fleet popup adds `mem`, `up` and `life` columns
