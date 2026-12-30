@@ -1261,6 +1261,10 @@ ratchets:
     # baseline test/dup-crates-ratchet.txt, shrink-only).
     python3 -B test/dup_crates_guard.py --self-test
     python3 -B test/dup_crates_guard.py
+    # Doctests are off `just ci` (THE-4332): permitted tags are text, ignore, sh, bash,
+    # toml, json, no_run and compile_fail; other fences fail the guard.
+    python3 -B test/doctest-fence-guard.py --self-test
+    python3 -B test/doctest-fence-guard.py
 
 # The complete ratchet contract. Unlike `ratchets`, this also executes the
 # Rust-side platform/host-key/surface/completion/help checks and therefore
@@ -1471,10 +1475,11 @@ serve-tcp-release:
 
 # Doctest pass. Split out of `test` (and therefore off pre-push) because it is
 # a THIRD full-workspace compile, on top of clippy's and nextest's, and this
-# repo has ZERO runnable doctests to show for it: every one of the ~10 doc
-# fences is ```text / ```ignore / ```sh (architecture diagrams and shell
-# recipes, not assertions). It stays in `just ci` so a genuinely runnable
-# doctest added later is still compiled and run before a release.
+# repo has ZERO runnable doctests to show for it: every doc fence is tagged
+# non-Rust or `ignore`. It is not in `just ci` either; it runs only in the CI
+# `doc` job. `test/doctest-fence-guard.py` (in `ratchets`) fails if a doc fence
+# that rustdoc would compile is added. `text`, `ignore`, `sh`, `bash`, `toml`,
+# `json`, `no_run`, and `compile_fail` fences are permitted.
 test-doc:
     cargo test --doc --workspace
 

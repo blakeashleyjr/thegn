@@ -146,7 +146,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | Recipe                     | Params            | Purpose                                                                                                                     | Heavy        | Status  |
 | -------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------ | ------- |
 | `test`                     |                   | All hermetic helper tests, then `cargo nextest run --workspace` and the contract-test discovery pin.                        | Mac          | OK      |
-| `test-doc`                 |                   | `cargo test --doc --workspace` (CI only).                                                                                   | Mac          | OK      |
+| `test-doc`                 |                   | `cargo test --doc --workspace` (CI `doc` job only; not in `just ci`).                                                       | Mac          | OK      |
 | `smoke`                    |                   | Hermetic end-to-end scripts against the debug binary.                                                                       | Mac          | OK      |
 | `smoke-pkg`                |                   | Same smoke against the Nix-built package.                                                                                   | Mac          | OK      |
 | `term-check`               |                   | Terminal-capability matrix under degraded `TERM`/`LANG`.                                                                    | Mac          | OK      |
@@ -326,7 +326,7 @@ symbol was checked in the tree.
 
 ### DUPLICATE or overlapping
 
-- `attach` is an alias of `start`. `start-dev` and `install-clean` were deleted (THE-4038): they ran the dev channel or a random sandbox with the stable config. The kept `start`, `attach`, `start-mq`, `start-term` and `start-term-release` launchers now run with their own `HOME`, `THEGN_CONFIG_DIR`, `THEGN_DIR` and state under `~/.thegn-<name>`, never the stable config. `start-mq` is referenced only by `test/dev-tui-plan.sh`; `attach` by no doc, script or workflow.
+- `attach` is an alias of `start`. THE-4038 removed `start-dev` and `install-clean` because they used the stable config. The kept `start`, `attach`, `start-mq`, `start-term` and `start-term-release` launchers now run with their own `HOME`, `THEGN_CONFIG_DIR`, `THEGN_DIR` and state under `~/.thegn-<name>`, never the stable config. `start-mq` is referenced only by `test/dev-tui-plan.sh`; `attach` by no doc, script or workflow.
 - `devel` (debug build, own state root) and `live` (release build, the dev instance) both launch through `devel-launch.sh`; `host` and `run` overlap `start`.
 - `fmt-check` (`nix fmt -- --ci`) duplicates the `treefmt --ci` step inside `lint`.
 - `ratchets-all` runs `ratchets` plus the Rust ratchet tests that `test` already runs; `contract-ratchets` repeats three tests that `test` also selects (kept deliberately as a labelled preflight).
