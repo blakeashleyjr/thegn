@@ -1832,9 +1832,11 @@ fn ui_topic_input_writers_are_pinned_by_the_shrink_only_ratchet() {
                 if name == "tests.rs" || name.ends_with("_tests.rs") {
                     continue;
                 }
-                let source = std::fs::read_to_string(&path).unwrap();
                 // Inline test modules write fixtures, not production rows.
                 // Whatever follows each module is still scanned.
+                let source = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("\n#[cfg(all(test, unix))]\nmod ", "\n#[cfg(test)]\nmod ");
                 let mut production = String::new();
                 let mut rest = source.as_str();
                 while let Some((before, module)) = rest.split_once("\n#[cfg(test)]\nmod ") {

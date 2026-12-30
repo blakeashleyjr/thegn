@@ -1,0 +1,7 @@
+[privacy]
+# The guard identifies files containing private values. An empty command uses
+# tracked text files instead. Guard commands run with a short timeout and output cap.
+guard = "python3 -B test/privacy_guard.py"
+# replacements = [{ from = "$HOME/", to = "~/" }]
+hooks = ["pre-commit-lane", "brief", "report"]
+

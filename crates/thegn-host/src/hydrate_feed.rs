@@ -205,6 +205,23 @@ pub(crate) fn populate_notifications(
                     Some((n.source_ref.clone(), text))
                 })
                 .collect();
+            panel.pending_approval_refs = crate::daemon::lead_caps::approvals::pending_with_ttl(
+                db,
+                thegn_core::util::now_ms(),
+                app_cfg.pipeline.supervisor.approval_ttl_secs,
+                thegn_core::approval_request::MAX_LIST_LIMIT,
+                None,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pending| {
+                thegn_core::approval_request::source_ref(
+                    &pending.issue_id,
+                    &pending.stage,
+                    &pending.commit_sha,
+                )
+            })
+            .collect();
             panel.notifications = notifications;
         }
         Err(error) => {

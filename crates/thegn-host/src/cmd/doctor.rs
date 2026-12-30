@@ -4453,6 +4453,19 @@ fn instance_coherence_status() -> String {
     crate::instance_coherence_status()
 }
 
+/// The newest daemon exit in the always-on lifecycle record (THE-4618).
+fn last_daemon_exit() -> Option<crate::daemon::lifecycle_record::Record> {
+    use crate::daemon::lifecycle_record as record;
+    record::last_exit(&record::read())
+}
+
+fn last_daemon_exit_line() -> String {
+    last_daemon_exit().map_or_else(
+        || "(none recorded)".to_string(),
+        |exit| crate::daemon::lifecycle_record::describe(&exit),
+    )
+}
+
 /// Report thegn's own identity: version, channel, build, OS, the daemon's
 /// version + reachability, the `[log]` sinks with sizes/caps, and recent crash
 /// reports — the first questions any bug report needs answered.
@@ -4472,6 +4485,7 @@ fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option
         dstate,
         dver.as_deref().unwrap_or("unknown")
     );
+    outln!("  last exit     {}", last_daemon_exit_line());
     outln!("  run id        {}", thegn_core::diagnostics::run_id());
     build_parity_lines();
     outln!("");
@@ -4554,6 +4568,7 @@ fn identification_json_with_daemon(
         "arch": id.arch,
         "run_id": thegn_core::diagnostics::run_id(),
         "daemon": { "state": dstate, "version": dver },
+        "last_daemon_exit": last_daemon_exit(),
         "log": {
             "level": cfg.log.level.as_str(),
             "dir": cfg.log.dir_path().display().to_string(),

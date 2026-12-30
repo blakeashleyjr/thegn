@@ -193,8 +193,35 @@ style (`feat(scope):`, `fix(scope):`); branch off `main`.
 Roadmap and specs: `tasks.md` is the roadmap index; behavior specs live in
 `openspec/specs/` and in-flight changes in `openspec/changes/` (the
 `openspec` CLI is in the dev shell; agent slash-commands regenerate with
-`just openspec-setup`). Every config key is documented in
-[`config/config.toml.example`](config/config.toml.example).
+`just openspec-setup`). Every config key is documented in a
+fragment under `config/example/` (`NNN-<section>.toml`); `just config-example`
+regenerates [`config/config.toml.example`](config/config.toml.example) from
+them, and `just lint` fails if the two drift. Never edit the generated file: if
+a rebase conflicts in it, move your hunk into the matching fragment and
+regenerate. A commented-out table such as `# [env.<name>]` lives in the fragment
+of the active table above it, so find it with `rg` rather than by file name.
+
+The merge queue can regenerate the example when it is the only conflict. Only
+your own user config may set this (a repo overlay cannot run commands). The
+block must be bound to your main checkout with an absolute `repo_path`; an
+unbound block is refused, which turns the queue and auto-landing off. If you
+already have a bound `[project.thegn]` block, add only the `merge_queue` table
+to it:
+
+```toml
+[project.thegn]
+repo_path = "/absolute/path/to/thegn"  # your main checkout, not a linked worktree
+
+[project.thegn.merge_queue]
+regenerate_paths = ["config/config.toml.example"]
+regenerate_command = "python3 scripts/gen_config_example.py"
+```
+
+`regenerate_paths` replaces the default lockfile list, so with this snippet a
+lockfile conflict still defers. To regenerate lockfiles too, list them here
+**and** chain the command that rebuilds them with `&&`: one command serves every
+listed path, and each conflicted path starts from the incoming side, so a listed
+lockfile that nothing rebuilds would land stale.
 
 ### Early integration of dependent branches
 

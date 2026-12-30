@@ -102,6 +102,7 @@ impl DaemonService {
             endpoint: std::sync::RwLock::new(String::new()),
             workers: Default::default(),
             shares: Default::default(),
+            lifecycle: Default::default(),
         });
         // The view publisher builds topics through the service it lives in.
         svc.views

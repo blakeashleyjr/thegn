@@ -1,0 +1,57 @@
+# inbox
+# The native inbox (THE-2214): mail, Todoist, or any command, polled by the
+# daemon and shown as notifications of kind "inbox_item". Off by default. It
+# runs only when [daemon] enabled AND headless_producers AND this `enabled` are
+# all on, with at least one enabled account of an implemented kind. Global
+# config only: no repo, workspace or profile overlay can set it. Item text is
+# third-party content: it is sanitized, reaches rules only as {message}, and
+# inbox_item rules are capped at review autonomy. Read-only in this build.
+# The first poll of an account is a baseline: it shows at most 20 newest items
+# and fires no rule events. Restart the daemon after changing this section.
+[inbox]
+enabled = false
+poll_interval_secs = 300    # default for accounts that set 0; floored at 60
+
+# Slack Socket Mode event intake is separate from polling accounts and is off
+# by default. Store the app-level token with `thegn secret set slack-app` and
+# use the SecretRef it prints (for example, `keyring:slack-app` or `file:...`).
+#[inbox.slack_socket]
+# enabled = false
+# app_token = "keyring:slack-app"  # SecretRef only; never paste the token here
+# bot_user_id = "U123456"          # suppresses this bot's own messages
+# allowed_workspaces = ["T123456"] # author workspace ids admitted by intake
+#
+# Account kinds: command, todoist and imap. gmail, jmap, outlook and slack
+# are reserved (config validate refuses them). Credentials (token, password, env
+# values) are secret refs: keyring:NAME, env:VAR or file:PATH. A literal token
+# or password is a validation ERROR.
+#
+# [[inbox.accounts]]
+# name = "work"                  # [a-z0-9][a-z0-9_-]{0,39}; shows as "[work] ..."
+# kind = "command"               # "exec" is an alias
+# enabled = true
+# poll_interval_secs = 0         # 0 inherits [inbox]; floored at 60
+# max_items = 50                 # 1..=500 items per fetch
+# timeout_secs = 30              # 1..=120 seconds per fetch
+# command = ["my-inbox-feed", "--json"]   # argv, no shell; prints items as JSON
+# cwd = ""
+# [inbox.accounts.env]
+# FEED_TOKEN = "env:FEED_TOKEN"  # secret refs or plain values
+#
+# [[inbox.accounts]]
+# name = "tasks"
+# kind = "todoist"
+# token = "keyring:todoist"
+# filter = "today | overdue"
+# base_url = "https://api.todoist.com"   # https (http only for a loopback host)
+#
+# [[inbox.accounts]]
+# name = "mail"
+# kind = "imap"
+# host = "imap.example.com"
+# port = 993                     # TLS
+# username = "me@example.com"
+# password = "env:IMAP_PASSWORD"
+# mailbox = "INBOX"
+# unseen_only = true
+
