@@ -932,13 +932,14 @@ pub enum Command {
     /// portable-pty sessions so they survive UI clients detaching. Spawned
     /// lazily by the first attach (`[daemon] enabled`, `thegn serve`, or the
     /// `session` verbs); the unix socket is the single-instance lock. Bare
-    /// `thegn daemon` runs it; `thegn daemon stop` stops a running one.
+    /// `thegn daemon` runs it in the foreground; `thegn daemon
+    /// start|status|restart|stop` control the background one.
     #[command(hide = true)]
     Daemon {
         /// Control-socket override (defaults per `[daemon] socket`).
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
-        /// A daemon control verb (`stop`); omit to RUN the daemon.
+        /// A daemon control verb; omit to RUN the daemon in the foreground.
         #[command(subcommand)]
         action: Option<cmd::daemon::DaemonAction>,
     },
@@ -1538,10 +1539,15 @@ fn is_control_endpoint_unavailable(error: &anyhow::Error) -> bool {
 }
 
 fn notification_endpoint_message(in_sandbox: bool) -> String {
+    let hint = crate::daemon::client::START_HINT;
     if in_sandbox {
-        "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`.".to_string()
+        format!(
+            "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path, or {hint} on the host."
+        )
     } else {
-        "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`.".to_string()
+        format!(
+            "The daemon notification endpoint is unavailable; check daemon health and retry, or {hint}."
+        )
     }
 }
 
@@ -2187,7 +2193,7 @@ mod user_error_tests {
         let transport = anyhow::Error::new(thegn_svc::control::client::ControlTransportError);
         let message = user_error_message(&transport);
         assert!(message.contains("sandbox cannot reach the daemon notification endpoint"));
-        assert!(message.contains("allowed host path") && message.contains("thegn daemon"));
+        assert!(message.contains("allowed host path") && message.contains("`thegn daemon start`"));
 
         let authorization = thegn_svc::control::client::ControlRequestError::with_code(
             403,

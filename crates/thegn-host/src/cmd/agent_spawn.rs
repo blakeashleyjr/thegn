@@ -1262,7 +1262,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Err(error.into());
     }
-    let client = match crate::cmd::session::connect(cfg).await {
+    let client = match crate::cmd::session::connect_or_start(cfg).await {
         Ok(c) => c,
         Err(e) => {
             if json {
@@ -1566,9 +1566,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                                     )
                                 },
                                 || crate::provision_gate::provider_target(&probe_cfg, &probe_wt),
-                                |env, sandbox, argv| {
-                                    provider_probe(&probe_cfg, env, sandbox, argv)
-                                },
+                                |env, sandbox, argv| provider_probe(&probe_cfg, env, sandbox, argv),
                             )
                         },
                     )
@@ -2999,8 +2997,8 @@ fn exited_session_observation(
 mod tests {
     use super::{
         QuotaRetryLauncher, ResultStatus, RetryCli, STOP_AFTER_EXIT_SCOPE, TAIL_BYTES, TAIL_LINES,
-        TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_program,
-        agent_cli_preflight_with, claim_stop_after_exit, cli_check_argv, cli_check_outcome,
+        TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_cli_preflight_with,
+        agent_program, claim_stop_after_exit, cli_check_argv, cli_check_outcome,
         cli_missing_warning, close_result, close_tracked_row, credential_refusal,
         credential_refusal_blocking, dispatch_run_evidence, effective_agent_program,
         emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,

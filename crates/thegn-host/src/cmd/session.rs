@@ -571,6 +571,69 @@ pub(crate) async fn connect_with_identity(
         .await
 }
 
+/// Start the pane daemon, or find the live one, and verify it. The reason a
+/// start failed goes to stderr on one terminal-safe line; the returned error
+/// carries only fixed wording.
+pub(crate) async fn start_daemon(cfg: &Config) -> Result<ControlClient> {
+    match crate::daemon::client::ensure_daemon(&cfg.daemon).await {
+        Ok(client) => {
+            crate::daemon::client::verify_local_daemon(client, &crate::daemon::scope_aliases())
+                .await
+        }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            thegn_core::msg::warn(&thegn_core::terminal_text::display_text(&reason));
+            Err(crate::public_refusal(
+                "the pane daemon could not be started; check `thegn daemon status`",
+            ))
+        }
+    }
+}
+
+/// Why `connect_or_start` must not start a daemon, or `None` when it may. From
+/// inside a sandbox an unreachable socket says nothing about the host's daemon,
+/// and a daemon spawned there would be confined with it.
+fn start_blocked(enabled: bool, opted_out: bool, in_sandbox: bool) -> Option<String> {
+    let hint = crate::daemon::client::START_HINT;
+    if in_sandbox {
+        Some("a sandbox cannot start the host's daemon; run this on the host".to_string())
+    } else if !enabled {
+        Some(format!(
+            "`[daemon] enabled` is false; set it to true, or {hint}"
+        ))
+    } else if opted_out {
+        Some(format!("THEGN_NO_DAEMON is set; unset it, or {hint}"))
+    } else {
+        None
+    }
+}
+
+/// `connect`, starting the daemon when none is running. Only a plain
+/// "no daemon" answer leads to a start: a foreign, wrong-channel or explicitly
+/// addressed daemon keeps its own error. `ensure_daemon` then refuses to spawn
+/// unless its scan proves nothing is listening.
+pub(crate) async fn connect_or_start(cfg: &Config) -> Result<ControlClient> {
+    let error = match connect(cfg).await {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if !crate::daemon::client::is_no_daemon_error(&error) {
+        return Err(error);
+    }
+    if let Some(reason) = start_blocked(
+        cfg.daemon.enabled,
+        std::env::var_os("THEGN_NO_DAEMON").is_some(),
+        std::env::var_os("THEGN_SANDBOX").is_some(),
+    ) {
+        return Err(crate::public_refusal(format!(
+            "no thegn pane daemon is running, and this command did not start one: {reason}"
+        )));
+    }
+    let client = start_daemon(cfg).await?;
+    thegn_core::msg::info("no pane daemon was running; started one");
+    Ok(client)
+}
+
 /// MCP uses the same daemon discovery contract without opening the state DB
 /// for writing. In a read-only sandbox, failed read-only discovery still falls
 /// back to the configured daemon socket.
@@ -5622,6 +5685,49 @@ mod issue_snapshot_tests {
         assert_eq!(facts.title.as_ptr(), title_ptr);
         assert_eq!(facts.body.as_ptr(), body_ptr);
         assert_eq!(facts.url.as_ptr(), url_ptr);
+    }
+}
+
+#[cfg(test)]
+mod start_blocked_tests {
+    use super::{connect_or_start, start_blocked};
+
+    #[test]
+    fn a_daemon_start_is_blocked_with_the_reason_and_the_way_out() {
+        assert_eq!(start_blocked(true, false, false), None);
+        let disabled = start_blocked(false, false, false).unwrap();
+        assert!(
+            disabled.contains("`[daemon] enabled` is false"),
+            "{disabled}"
+        );
+        assert!(disabled.contains("`thegn daemon start`"), "{disabled}");
+        let opted_out = start_blocked(true, true, false).unwrap();
+        assert!(opted_out.contains("THEGN_NO_DAEMON"), "{opted_out}");
+        // Inside a sandbox the host's daemon may be alive, whatever config says.
+        let sandboxed = start_blocked(true, false, true).unwrap();
+        assert!(sandboxed.contains("on the host"), "{sandboxed}");
+    }
+
+    /// Goes through the real no-daemon answer, so a reworded message that
+    /// `is_no_daemon_error` no longer recognizes fails here.
+    #[test]
+    fn a_disabled_daemon_is_refused_with_the_reason() {
+        // Empty values mean "none", so a run inside a thegn pane or sandbox does
+        // not reach a live service.
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_SOCKET", ""),
+            ("THEGN_CONTROL_ADDR", ""),
+        ]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.enabled = false;
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(connect_or_start(&cfg));
+        let Err(error) = result else {
+            panic!("a disabled daemon must not be started");
+        };
+        let message = error.to_string();
+        assert!(message.contains("did not start one"), "{message}");
     }
 }
 

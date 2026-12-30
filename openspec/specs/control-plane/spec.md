@@ -1021,6 +1021,46 @@ or the startup log SHALL also remain single-line and terminal-safe.
   `POST /v1/daemon/shutdown`
 - **THEN** the request is rejected before any shutdown begins
 
+### Requirement: The CLI controls the background daemon
+
+`thegn daemon start` SHALL start the pane daemon in the background, or report
+the one already running. `thegn daemon status` SHALL report the live daemon's
+pid, version, uptime, live session count and last recorded exit, and SHALL exit
+non-zero when none is running or when that cannot be determined.
+`thegn daemon restart` SHALL stop the daemon and start it again. It SHALL ask
+for confirmation when sessions are live or cannot be counted, and SHALL refuse
+without a terminal unless `--yes` is given. It SHALL stop nothing when an
+endpoint cannot be checked, when the daemon is a `thegn serve`, or when the
+command runs in a terminal the daemon hosts.
+
+`thegn agent run` SHALL start the daemon when `[daemon] enabled` is true and no
+listener is present. It SHALL refuse and name the reason when `[daemon] enabled`
+is false, when `THEGN_NO_DAEMON` is set, or inside a sandbox. It SHALL NOT start
+a daemon beside an endpoint it could not check. Every message that reports a
+missing daemon to a CLI user SHALL give the same start command.
+
+#### Scenario: Start, then status
+
+- **WHEN** no daemon is running and the user runs `thegn daemon start`, then
+  `thegn daemon status`
+- **THEN** status reports the started daemon as running and exits zero
+
+#### Scenario: A headless run starts the daemon
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is true
+- **THEN** it starts the daemon and opens the session on it
+
+#### Scenario: A disabled daemon is not started for a headless run
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is false
+- **THEN** it exits non-zero, names that setting, and starts nothing
+
+#### Scenario: Restart would end live sessions
+
+- **WHEN** `thegn daemon restart` runs without `--yes` and without a terminal
+  while the daemon hosts a live session
+- **THEN** it exits non-zero and the daemon and its sessions keep running
+
 ### Requirement: The pairing web-redeem page is served
 
 `GET /pair` SHALL serve a static, fully self-contained HTML page (no external

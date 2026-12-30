@@ -570,6 +570,20 @@ worktree's environment pin, the same pin changed by `env set`. `--track <issue>`
 `thegn agent result` reads a run started without `--wait`. Pass exactly one of
 `--row <dispatch-row>` or `--session <session-id>`, with optional `--json`.
 
+`agent run` starts the pane daemon when none is running. It refuses with the
+reason when `[daemon] enabled` is false, `THEGN_NO_DAEMON` is set, or it runs
+inside a sandbox.
+
+## Pane daemon (`daemon`)
+
+`thegn daemon start` starts the pane daemon in the background, or reports the
+one already running. `thegn daemon status` prints its pid, version, uptime, live
+sessions and last recorded exit, and exits 1 when none is running.
+`thegn daemon restart [--yes]` stops and starts it; it asks before ending live
+sessions and refuses without a terminal unless `--yes` is given.
+`thegn daemon stop` stops every daemon of this state directory. Bare
+`thegn daemon` runs the daemon in the foreground.
+
 ## Listing provider sandboxes (`fleet list`)
 
 `thegn fleet list [--env <name>] [--all] [--json]` lists provider sandboxes
