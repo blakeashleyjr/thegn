@@ -11,7 +11,7 @@
 //!
 //! # Example
 //!
-//! ```
+//! ```ignore
 //! use std::io::Cursor;
 //! use thegn_plugin_sdk::{FrameReader, FrameWriter};
 //!

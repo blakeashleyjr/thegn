@@ -90,7 +90,38 @@ pub fn run(cfg: &Config, a: Action) -> Result<()> {
 /// The remote server the environment selects, if any. A selection that cannot
 /// be resolved (no token, unknown peer) is an error, never "local".
 fn selected_remote() -> Result<Option<ControlAddr>> {
-    Ok(crate::control_handle::resolve_ambient_connect(None)?)
+    crate::control_handle::resolve_ambient_connect(None).map_err(|error| {
+        let public = crate::PublicRefusal(selection_refusal(&error));
+        anyhow::Error::new(error).context(public)
+    })
+}
+
+/// Why the selection failed, in words safe to print: no raw origin (it can hold
+/// credentials), path or lower-level error.
+fn selection_refusal(error: &crate::control_handle::SelectError) -> String {
+    use crate::control_handle::SelectError;
+    match error {
+        SelectError::MissingToken => "THEGN_CONNECT selects a remote server but there is no token \
+             for it; set THEGN_CONNECT_TOKEN or THEGN_CONNECT_TOKEN_FILE"
+            .into(),
+        SelectError::TokenFile { .. } => {
+            "the token file THEGN_CONNECT_TOKEN_FILE names is missing, empty or unreadable".into()
+        }
+        SelectError::BadOrigin(_) => "THEGN_CONNECT is not a valid server address; use \
+             http://host:port, https://host, host:port or peer:NAME"
+            .into(),
+        SelectError::BadPeer(_) => "THEGN_CONNECT holds an invalid peer name; use the name given \
+             to `thegn pair direct redeem`"
+            .into(),
+        // Only valid profile names reach these two variants.
+        SelectError::Peer { name, .. } => format!(
+            "the saved peer {name} cannot be used; pair again with `thegn pair direct redeem {name}`"
+        ),
+        SelectError::PeerUnsupported(name) => {
+            format!("cannot connect to peer {name}: this thegn was built without Iroh support")
+        }
+        SelectError::NoService => "no thegn service is running".into(),
+    }
 }
 
 /// The server a verb addressed, for display.
@@ -225,6 +256,26 @@ fn remote_halt_error(kind: HaltFailureKind, server: &str, error: &anyhow::Error)
     }
 }
 
+/// What the operator reads after a failed remote `pause`: fixed wording and the
+/// server label, never the server's error text.
+fn remote_halt_refusal(kind: HaltFailureKind, server: &str) -> String {
+    match kind {
+        HaltFailureKind::ConnectionFailed => format!(
+            "automations on {server} were NOT paused: the connection failed. Check the server \
+             and run the pause command again."
+        ),
+        HaltFailureKind::DaemonResponse => format!(
+            "{server} refused or could not complete the automations kill switch; automations and \
+             sessions there may still be running. Pausing needs an admin token. Check `thegn lead \
+             status` and run the pause command again."
+        ),
+        HaltFailureKind::OutcomeUnknown => format!(
+            "{server} did not confirm the automations kill switch; automations and sessions there \
+             may still be running. Check `thegn lead status` and run the pause command again."
+        ),
+    }
+}
+
 /// What one kill-switch invocation asked for (both `lead pause` and
 /// `automations pause` build this; see `pause`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,11 +301,13 @@ struct PauseOutcome {
     /// sessions were to be killed, it could read the roster and every kill
     /// succeeded.
     halted: bool,
-    /// The pause flag is set (by the daemon or by the local fallback).
+    /// The pause flag is known to be set (by the daemon or by the local
+    /// fallback). False after a failed remote halt, which cannot confirm it.
     flag_set: bool,
     /// Session ids the daemon reports killed.
     killed: Vec<String>,
-    /// `connection_failed`, `daemon_response`, `outcome_unknown`,
+    /// `connection_failed` (also when the remote selection could not be
+    /// resolved, so nothing was sent), `daemon_response`, `outcome_unknown`,
     /// `kill_failed`, `roster_unreadable` or `flag_write_failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<&'static str>,
@@ -328,6 +381,18 @@ fn outcome_from_failure(
     }
 }
 
+/// Outcome after a failed halt on a remote server, or a selection that could
+/// not be resolved. The document prints the outermost message of `error`.
+fn remote_failure_outcome(kind: HaltFailureKind, error: &anyhow::Error) -> PauseOutcome {
+    PauseOutcome {
+        halted: false,
+        flag_set: false,
+        killed: Vec::new(),
+        failure: Some(kind.as_str()),
+        error: Some(error.to_string()),
+    }
+}
+
 /// The process exit code an outcome stands for.
 fn pause_exit_code(outcome: &PauseOutcome) -> i32 {
     if outcome.halted {
@@ -369,7 +434,22 @@ fn finish_pause(
 /// The automations kill switch, behind both `lead pause` and
 /// `automations pause`.
 pub(crate) fn pause(args: PauseArgs) -> Result<()> {
-    let remote = selected_remote()?;
+    let remote = match selected_remote() {
+        Ok(remote) => remote,
+        Err(error) => {
+            // Nothing was sent, and falling back to this machine would halt the
+            // wrong one.
+            let message = format!("automations were NOT paused: {error}");
+            let error = error.context(crate::PublicRefusal(message));
+            if args.json {
+                super::emit_json(&remote_failure_outcome(
+                    HaltFailureKind::ConnectionFailed,
+                    &error,
+                ))?;
+            }
+            return Err(error);
+        }
+    };
     let server = server_label(remote.as_ref());
     let reply = call_daemon_split(
         remote.as_ref(),
@@ -391,7 +471,12 @@ pub(crate) fn pause(args: PauseArgs) -> Result<()> {
         Err(error) => (classify_halt_failure(&error, true), error),
     };
     if remote.is_some() {
-        return Err(remote_halt_error(kind, &server, &error));
+        let error = remote_halt_error(kind, &server, &error);
+        if args.json {
+            super::emit_json(&remote_failure_outcome(kind, &error))?;
+        }
+        let public = crate::PublicRefusal(remote_halt_refusal(kind, &server));
+        return Err(error.context(public));
     }
     // Still set the flag so the UI-process runtime and every executor
     // refuse from here on.
@@ -497,12 +582,27 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
 pub(crate) fn resume() -> Result<()> {
     let remote = selected_remote()?;
     let server = server_label(remote.as_ref());
-    call_daemon(
+    let reply = call_daemon(
         remote.as_ref(),
         "/v1/automations/resume",
         serde_json::json!({}),
-    )
-    .with_context(|| format!("automations.resume on {server}"))?;
+    );
+    if let Err(error) = reply {
+        if remote.is_none() {
+            return Err(error.context(format!("automations.resume on {server}")));
+        }
+        // Flattened: `main()` reads a typed transport error as this machine's,
+        // and a broken pipe as a closed terminal (exit 0).
+        let detail = single_line_field(&format!("{error:#}"));
+        let public = crate::PublicRefusal(format!(
+            "{server} did not confirm the resume; automations there may still be paused. Check \
+             that the server is reachable and that the token has the admin scope, then run the \
+             resume command again."
+        ));
+        return Err(
+            anyhow::anyhow!("automations.resume failed on {server}: {detail}").context(public),
+        );
+    }
     thegn_core::outln!("server: {server}");
     thegn_core::outln!("automations resumed");
     thegn_core::outln!("sessions the kill switch stopped are not restarted");
@@ -778,10 +878,10 @@ fn explain_topic_refusal(error: anyhow::Error, topic: &TopicId) -> anyhow::Error
     if !refused {
         return error;
     }
-    error.context(format!(
+    error.context(crate::PublicRefusal(format!(
         "this pairing may not read the {topic} view; pair again with a code from \
          `thegn pair new --scope admin --allow-topic {topic}` run on that server"
-    ))
+    )))
 }
 
 /// One view topic's body from a remote server. A stale body (a persisted one,
@@ -797,10 +897,11 @@ async fn remote_view<T: serde::de::DeserializeOwned>(
         .view_get(topic)
         .await
         .map_err(|error| explain_topic_refusal(error, topic))?;
-    anyhow::ensure!(
-        !reply.stale,
-        "the server could only return an outdated {topic} view; try again"
-    );
+    if reply.stale {
+        return Err(crate::public_refusal(format!(
+            "the server could only return an outdated {topic} view; try again"
+        )));
+    }
     serde_json::from_value(reply.body).with_context(|| format!("invalid {topic} view"))
 }
 
@@ -891,6 +992,18 @@ async fn remote_status(client: &ControlClient, server: String) -> Result<StatusV
     })
 }
 
+/// What the operator reads after a failed remote `status`: our own refusal text
+/// when there is one, else fixed advice, never the server's error text.
+fn remote_status_refusal(server: &str, error: &anyhow::Error) -> String {
+    match error.downcast_ref::<crate::PublicRefusal>() {
+        Some(refusal) => format!("cannot read Lead status from {server}: {refusal}"),
+        None => format!(
+            "cannot read Lead status from {server}; check that the server is reachable and that \
+             its token is still valid, then retry"
+        ),
+    }
+}
+
 fn status(cfg: &Config, json: bool) -> Result<()> {
     let remote = selected_remote()?;
     let server = server_label(remote.as_ref());
@@ -904,8 +1017,9 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
                 remote_status(&client, server.clone()).await
             })
             .map_err(|e| {
-                let error = single_line_field(&format!("{e:#}"));
-                anyhow::anyhow!("cannot read Lead status from {server}: {error}")
+                let public = crate::PublicRefusal(remote_status_refusal(&server, &e));
+                let detail = single_line_field(&format!("{e:#}"));
+                anyhow::anyhow!("cannot read Lead status from {server}: {detail}").context(public)
             })?
         }
         None => local_status(cfg),
@@ -1834,7 +1948,11 @@ mod tests {
         let (_state, server) = RemoteServer::start(&[]);
         pause(PauseArgs::from_lead(true, false)).unwrap();
         assert!(server.paused(), "pause needs only the admin scope");
-        let error = status(&Config::default(), false).unwrap_err().to_string();
+        let error = status(&Config::default(), false).unwrap_err();
+        let error = error
+            .downcast_ref::<crate::PublicRefusal>()
+            .expect("the terminal shows this error")
+            .to_string();
         assert!(error.contains("--allow-topic lead"), "{error}");
         assert!(error.contains(&server.origin), "{error}");
         assert!(!local_paused());
@@ -1855,8 +1973,16 @@ mod tests {
             .to_string();
         assert!(error.contains("NOT paused"), "{error}");
         assert!(error.contains(&addr), "{error}");
-        assert!(resume().is_err());
-        assert!(status(&Config::default(), false).is_err());
+        for error in [
+            resume().unwrap_err(),
+            status(&Config::default(), false).unwrap_err(),
+        ] {
+            let shown = error
+                .downcast_ref::<crate::PublicRefusal>()
+                .expect("the terminal shows this error")
+                .to_string();
+            assert!(shown.contains(&addr), "{shown}");
+        }
         assert!(!local_paused());
     }
 
@@ -1879,6 +2005,46 @@ mod tests {
         assert!(remote_lanes(cut).is_err());
         let (lanes, truncated) = remote_lanes(PipelineView::default()).unwrap();
         assert!(lanes.is_empty() && !truncated);
+    }
+
+    #[test]
+    fn a_failed_remote_halt_never_reports_the_flag_as_set() {
+        for kind in [
+            HaltFailureKind::ConnectionFailed,
+            HaltFailureKind::DaemonResponse,
+            HaltFailureKind::OutcomeUnknown,
+        ] {
+            let error = remote_halt_error(kind, "build-host-1:7", &anyhow::anyhow!("down"));
+            let outcome = remote_failure_outcome(kind, &error);
+            assert_eq!(pause_exit_code(&outcome), super::super::EXIT_ERROR);
+            let json = serde_json::to_value(&outcome).unwrap();
+            assert_eq!(json["halted"], false);
+            assert_eq!(json["flag_set"], false);
+            assert_eq!(json["failure"], kind.as_str());
+            assert!(
+                json["error"].as_str().unwrap().contains("build-host-1:7"),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_remote_refusals_name_the_server_but_not_the_raw_error() {
+        for (kind, claim) in [
+            (HaltFailureKind::ConnectionFailed, "NOT paused"),
+            (HaltFailureKind::DaemonResponse, "may still be running"),
+            (HaltFailureKind::OutcomeUnknown, "may still be running"),
+        ] {
+            let text = remote_halt_refusal(kind, "build-host-1:7");
+            assert!(text.contains("build-host-1:7"), "{text}");
+            assert!(text.contains(claim), "{text}");
+        }
+        let text = remote_status_refusal("build-host-1:7", &anyhow::anyhow!("SENTINEL"));
+        assert!(text.contains("build-host-1:7"), "{text}");
+        assert!(!text.contains("SENTINEL"), "{text}");
+        let origin = "http://user:SENTINEL@build-host-1".to_string();
+        let text = selection_refusal(&crate::control_handle::SelectError::BadOrigin(origin));
+        assert!(!text.contains("SENTINEL"), "{text}");
     }
 
     #[test]

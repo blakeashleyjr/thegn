@@ -525,6 +525,107 @@ fn caffeinate_starts_with_the_job_pid_and_ends_with_the_job() {
 }
 
 #[test]
+fn the_doctor_line_flags_a_builder_below_its_disk_floor() {
+    let report = |free: &str, floor_mib: u64| CheckReport {
+        disk_floor_kb: floor_mib * 1024,
+        ..CheckReport::parse(&format!("WRITABLE\nGIT\nCARGO\n{free}"))
+    };
+    let low = report("FREE_KB 1048576\n", 10_240);
+    assert!(!low.healthy());
+    assert_eq!(
+        low.line("box", "h", 1),
+        "ssh runner box (h): reachable, bare repo writable, 1.0 GiB free, max_heavy 1, \
+         disk LOW: below the 10240 MiB floor (jobs are refused)"
+    );
+    let unknown = report("", 10_240);
+    assert!(!unknown.healthy());
+    assert!(unknown.line("box", "h", 1).contains("disk NOT CHECKED"));
+    // Exactly at the floor, or with no floor set, nothing is flagged.
+    for ok in [report("FREE_KB 1048576\n", 1024), report("FREE_KB 1\n", 0)] {
+        assert!(ok.healthy(), "{ok:?}");
+        assert!(!ok.line("box", "h", 1).contains("floor"), "{ok:?}");
+    }
+}
+
+#[test]
+fn the_doctor_probe_judges_the_configured_disk_floor() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let config = EnvBuilderConfig {
+        min_free_disk_mib: u64::MAX / 1024,
+        ..EnvBuilderConfig::default()
+    };
+    let report = rig.runner().with_builder_config(config).check();
+    assert!(report.reachable && !report.healthy(), "{report:?}");
+    assert!(report.line("box", "h", 1).contains("disk LOW"));
+    let by_limits = rig
+        .runner()
+        .with_limits(BuilderLimits::new(0, u64::MAX / 1024, 0.0))
+        .check();
+    assert!(!by_limits.healthy(), "{by_limits:?}");
+}
+
+#[test]
+fn the_health_probe_runs_over_the_runners_ssh() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let (code, output) = rig
+        .runner()
+        .health_probe(Duration::from_secs(20))
+        .expect("the probe runs");
+    assert_eq!(code, 0);
+    let sample = thegn_core::remote_health::parse_probe(&output).expect("a probe reply");
+    assert!(sample.disk_percent().is_some(), "{output}");
+
+    let down = rig.runner().with_programs("false", "git");
+    assert!(down.health_probe(Duration::from_secs(20)).is_err());
+}
+
+#[test]
+fn the_health_probe_never_forwards_the_agent() {
+    let rig = Rig::new(QUICK_CARGO);
+    let mut runner = rig.runner();
+    // Every way a target can ask for forwarding or a shared master.
+    runner.target.forward_agent = true;
+    runner.target.ssh_config = Some("/etc/forwarding.conf".to_owned());
+    runner.target.extra_args = ["-A", "-o", "ForwardAgent=yes", "-S/run/shared-master"]
+        .map(str::to_owned)
+        .to_vec();
+
+    let argv = runner.health_probe_argv();
+    let host = argv
+        .iter()
+        .position(|arg| *arg == runner.target.host)
+        .expect("a host argument");
+    // ssh applies `-A` / `-a` and `-S` in order, so the last of each decides,
+    // over any `-o` and the config file.
+    let last = |flags: &[&str]| {
+        argv[..host]
+            .iter()
+            .rfind(|arg| flags.iter().any(|flag| arg.starts_with(flag)))
+            .map(String::as_str)
+    };
+    assert_eq!(last(&["-A", "-a"]), Some("-a"), "{argv:?}");
+    assert_eq!(last(&["-S"]), Some("-Snone"), "{argv:?}");
+
+    // Other calls keep the target's own settings.
+    assert!(!runner.remote_argv("true", &[]).contains(&"-a".to_owned()));
+
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    runner
+        .health_probe(Duration::from_secs(20))
+        .expect("the probe runs");
+    let log = std::fs::read_to_string(&rig.ssh_log).unwrap();
+    assert!(log.contains(" -a -Snone tester@fake-builder -- "), "{log}");
+}
+
+#[test]
 fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
@@ -824,7 +925,7 @@ fn a_launch_reply_proves_a_start_only_when_it_says_so() {
 }
 
 #[test]
-fn a_dropped_launch_response_is_fenced_before_the_queue_slot_is_released() {
+fn a_dropped_launch_response_leaves_the_job_running_for_attach() {
     if cfg!(windows) {
         return;
     }
@@ -852,10 +953,18 @@ fn a_dropped_launch_response_is_fenced_before_the_queue_slot_is_released() {
     )
     .unwrap();
     assert_eq!(result.completion, SelectedCompletion::Indeterminate);
-    assert_eq!(
-        std::fs::read_dir(rig.base().join("queue")).unwrap().count(),
-        0,
-        "a confirmed stop releases the slot after the dropped response"
+    let id = result.attempt_id.expect("attempt id");
+    assert!(
+        result.log_tail.contains(&format!("thegn job attach {id}")),
+        "{}",
+        result.log_tail
+    );
+    assert!(
+        !rig.base()
+            .join("runs/demo")
+            .join(&id)
+            .join("cancel")
+            .exists()
     );
 }
 
@@ -955,7 +1064,8 @@ fn dropped_polls_leave_the_attempt_pending_with_its_remote_files() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
     }
-    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    // Short: nothing stops this job, so it ends by itself after the test.
+    let rig = Rig::new("#!/bin/sh\nsleep 5\n");
     rig.drop_poll_replies();
     let attempts = rig._dir.path().join("attempts");
     let mut timing = fast();
@@ -1427,6 +1537,53 @@ fn admission_follows_arrival_order_and_the_capacity() {
 }
 
 #[test]
+fn a_stale_entry_is_kept_only_while_its_job_runs() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let mut exited = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead = exited.id();
+    exited.wait().unwrap();
+    for (pid, alive) in [(std::process::id(), true), (dead, false)] {
+        let home = TempDir::new().unwrap();
+        let run = |script: String, args: &[&str]| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("t")
+                .args(args)
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let running = "00000000000000000001-a";
+        let waiting = "00000000000000000002-b";
+        run(scripts::enqueue(), &[running]);
+        run(scripts::enqueue(), &[waiting]);
+        let job = home.path().join(".thegn/jobs/runs/demo").join(running);
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("pid"), format!("{pid}\n")).unwrap();
+        std::fs::write(job.join("running"), "").unwrap();
+        let aged = std::process::Command::new("touch")
+            .args(["-t", "200001010000"])
+            .arg(home.path().join(".thegn/jobs/queue").join(running))
+            .status()
+            .unwrap();
+        assert!(aged.success());
+        let out = run(scripts::admit(), &[waiting, "1"]);
+        if alive {
+            assert!(out.contains("POS 1") && !out.contains("ADMIT"), "{out}");
+        } else {
+            assert!(out.contains("POS 0") && out.contains("ADMIT"), "{out}");
+        }
+    }
+}
+
+#[test]
 fn an_unreachable_builder_is_a_refusal_not_a_lost_job() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
@@ -1544,6 +1701,7 @@ fn configured_builder_disk_and_load_floors_refuse_before_recipe_launch() {
         (
             "#!/bin/sh\ncase \"$*\" in *LOAD1*) echo 'LOAD1 6.0';; *) exit 0;; esac\n",
             EnvBuilderConfig {
+                min_free_disk_mib: 0,
                 max_load: 6.0,
                 ..Default::default()
             },
@@ -1566,6 +1724,46 @@ fn configured_builder_disk_and_load_floors_refuse_before_recipe_launch() {
         assert!(reason.contains(expected), "{reason}");
         assert!(!rig.home.join("recipe-started").exists());
     }
+}
+
+#[test]
+fn an_unconfigured_builder_refuses_on_low_disk_and_an_explicit_zero_admits() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\ntouch \"$HOME/recipe-started\"\n");
+    // 1 GiB free, below the default floor.
+    write_exec(
+        &rig.home.join(".cargo/bin/awk"),
+        "#!/bin/sh\ncase \"$*\" in *NR==2*) echo 'FREE_KB 1048576';; *) exit 0;; esac\n",
+    );
+    let run = |config: EnvBuilderConfig| {
+        submit(
+            &rig.runner().with_builder_config(config),
+            &rig,
+            Duration::from_secs(60),
+            &SelectedCancel::new(),
+        )
+    };
+
+    let refusal = run(EnvBuilderConfig::default()).expect_err("the default disk floor refuses");
+    let RunnerRefusal::NotStarted(reason) = refusal else {
+        panic!("expected a pre-launch refusal, got {refusal:?}");
+    };
+    assert!(
+        reason.contains("free disk 1024 MiB is below the 10240 MiB floor"),
+        "{reason}"
+    );
+    assert!(reason.contains(EnvBuilderConfig::DISK_REMEDY), "{reason}");
+    assert!(!rig.home.join("recipe-started").exists());
+
+    let admitted = run(EnvBuilderConfig {
+        min_free_disk_mib: 0,
+        ..Default::default()
+    })
+    .expect("an explicit zero disables the floor");
+    assert_eq!(admitted.completion, SelectedCompletion::Exited(0));
+    assert!(rig.home.join("recipe-started").exists());
 }
 
 #[test]
@@ -1658,4 +1856,201 @@ fn the_gate_reply_parses_each_figure_and_drops_garbage() {
     );
     let junk = GateReading::parse("FREE_RAM_KB many\nFREE_KB\nLOAD1 nan\n");
     assert_eq!(junk, GateReading::default());
+}
+
+/// The runner a new process gets for `thegn job attach`.
+fn reopened(rig: &Rig, id: &str) -> SshSelectedRunner {
+    SshSelectedRunner::from_attempt(&rig.attempts, id)
+        .unwrap()
+        .with_programs(rig.ssh.display().to_string(), "git")
+        .with_timing(fast())
+}
+
+/// Submit with every poll dropped until contact is lost, then restore contact
+/// and return the attempt id.
+fn lose_contact(rig: &Rig) -> String {
+    rig.drop_poll_replies();
+    let mut timing = fast();
+    timing.lost_contact = Duration::from_millis(200);
+    let runner = rig
+        .runner()
+        .with_attempt_dir(rig.attempts.join("demo"))
+        .with_timing(timing);
+    let result = submit(
+        &runner,
+        rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("attempt id");
+    assert!(
+        result.log_tail.contains(&format!("thegn job attach {id}")),
+        "{}",
+        result.log_tail
+    );
+    std::fs::remove_file(rig.home.join("drop-poll")).unwrap();
+    id
+}
+
+#[test]
+fn lost_contact_leaves_the_job_running_and_attach_returns_its_result() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(
+        "#!/bin/sh\necho before\nwhile [ ! -e \"$HOME/go\" ]; do sleep 0.1; done\n\
+         echo after-reconnect\nexit 7\n",
+    );
+    let id = lose_contact(&rig);
+    let remote = rig.base().join("runs/demo").join(&id);
+    assert!(!remote.join("cancel").exists(), "the job was not stopped");
+    assert!(!remote.join("exit").exists(), "the job is still running");
+    std::fs::write(rig.home.join("go"), "").unwrap();
+    let (result, deadline_secs) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(7));
+    assert!(
+        result.log_tail.contains("after-reconnect"),
+        "{}",
+        result.log_tail
+    );
+    assert_eq!(deadline_secs, 60);
+}
+
+#[test]
+fn attach_reads_an_exit_file_and_then_the_recorded_outcome() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nexit 3\n");
+    let id = lose_contact(&rig);
+    let exit = rig.base().join("runs/demo").join(&id).join("exit");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !exit.is_file() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (result, _) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(3));
+    // The builder is gone; the recorded outcome still answers.
+    write_exec(&rig.ssh, "#!/bin/sh\nexit 255\n");
+    let (again, _) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(again.completion, SelectedCompletion::Exited(3));
+}
+
+#[test]
+fn attach_refuses_an_unknown_or_path_like_attempt_id() {
+    let dir = TempDir::new().unwrap();
+    for id in ["", "../x", "-1", "0001-a-0"] {
+        assert!(
+            SshSelectedRunner::from_attempt(dir.path(), id).is_err(),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn old_attempt_files_are_pruned_and_recent_ones_kept() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("0001-a-0.json");
+    let other = dir.path().join("notes.txt");
+    std::fs::write(&file, "{}").unwrap();
+    std::fs::write(&other, "keep").unwrap();
+    let day = Duration::from_secs(86_400);
+    let now = std::time::SystemTime::now();
+    // Unreadable as an attempt, so it counts as pending.
+    prune_attempts(dir.path(), now + day * 8);
+    assert!(file.is_file());
+    prune_attempts(dir.path(), now + day * 31);
+    assert!(!file.exists());
+    assert!(other.is_file());
+
+    // A recorded outcome expires sooner.
+    let rig = Rig::new(QUICK_CARGO);
+    let attempt = SshAttempt {
+        attempt_id: "0002-a-0".to_owned(),
+        runner: "ssh-mac-builder".to_owned(),
+        project: "demo".to_owned(),
+        target: Rig::target(None),
+        target_key: "demo-mac-builder".to_owned(),
+        remote_id: "0002-a-0".to_owned(),
+        recipe: Recipe::CargoBuild,
+        source: rig.digest(),
+        outcome: Some("exited:0".to_owned()),
+        deadline_secs: None,
+        deadline_at_ms: None,
+        stop_reason: None,
+    };
+    rig.runner().save_attempt(&attempt).unwrap();
+    let recorded = rig.attempts.join("0002-a-0.json");
+    let now = std::time::SystemTime::now();
+    prune_attempts(&rig.attempts, now + day * 6);
+    assert!(recorded.is_file());
+    prune_attempts(&rig.attempts, now + day * 8);
+    assert!(!recorded.exists());
+}
+
+#[test]
+fn attaching_to_a_dead_job_stays_indeterminate() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    let id = lose_contact(&rig);
+    let run = rig.base().join("runs/demo").join(&id);
+    let pid = std::fs::read_to_string(run.join("pid")).unwrap();
+    let signal = |script: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", script, "t", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(signal("kill -KILL \"-$1\""));
+    let until = Instant::now() + Duration::from_secs(30);
+    while signal("kill -0 \"$1\"") && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!run.join("exit").exists());
+    for _ in 0..2 {
+        let (result, _) = reopened(&rig, &id)
+            .attach(&id, &SelectedCancel::new())
+            .unwrap();
+        assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+        let record = reopened(&rig, &id).load_attempt(&id).unwrap();
+        assert!(record.outcome.is_none());
+    }
+    assert!(run.join("cancelled").is_file(), "the sweep left its marker");
+}
+
+#[test]
+fn attach_reports_a_lost_deadline_stop_as_a_timeout() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    rig.drop_stop_and_poll_replies();
+    let runner = rig.runner().with_attempt_dir(rig.attempts.join("demo"));
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(2),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("attempt id");
+    std::fs::rename(rig.ssh.with_file_name("ssh-real"), &rig.ssh).unwrap();
+    let (result, deadline_secs) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::TimedOut);
+    assert_eq!(deadline_secs, 2);
 }

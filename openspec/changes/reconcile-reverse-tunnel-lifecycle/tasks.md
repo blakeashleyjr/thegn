@@ -1,5 +1,7 @@
 - [x] Deduplicate requested ports before reconciling and preserve the first target.
 - [x] Reconcile configured tunnel identity on repeated starts and worktree return.
 - [x] Prune removed ports and release the exec writer on pump cancellation.
+- [x] Stop tunnels when a worktree is left, closed or destroyed, and on a provider 404 (THE-4684).
+- [x] Key tunnels on the selected worktree, stop them at the close request, and hold them off during provider teardown (THE-4684).
 - [ ] Run the host and service regression tests on the central runner.
 - [ ] Complete the central merge gates and archive this change.

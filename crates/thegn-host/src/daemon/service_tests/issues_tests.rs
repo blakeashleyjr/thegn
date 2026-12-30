@@ -70,6 +70,52 @@ async fn issue_repo_context_applies_overlay_for_registered_root_and_worktree() {
 }
 
 #[tokio::test]
+async fn issue_repo_context_uses_reloaded_issue_credentials() {
+    let (mut svc, _rx) = service(0);
+    svc.daemon_id = "the4588-live-issue-config".into();
+    let mut reloaded = (*svc.config).clone();
+    reloaded
+        .issues
+        .issue_accounts
+        .push(thegn_core::config::IssueAccount {
+            name: "linear-live".into(),
+            provider: thegn_core::config::IssueProviderKind::Linear,
+            enabled: true,
+            token: "keyring:linear-blakeashleyjr".into(),
+            ..Default::default()
+        });
+
+    crate::daemon::view_config::apply(&svc, Arc::new(reloaded));
+
+    let issues = svc.issue_config_for_repo(None).await.unwrap();
+    let token = issues
+        .issue_accounts
+        .iter()
+        .find(|account| account.name == "linear-live")
+        .map(|account| account.token.as_str());
+    assert_eq!(token, Some("keyring:linear-blakeashleyjr"));
+
+    let repo = tempfile::tempdir().unwrap();
+    let repo_path = repo.path().display().to_string();
+    let registered_path = repo_path.clone();
+    svc.with_db(move |db| {
+        use thegn_core::store::WorkspaceStore;
+        db.put_workspace(&registered_path, "repo", "repo")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let scoped = svc.issue_config_for_repo(Some(&repo_path)).await.unwrap();
+    let scoped_token = scoped
+        .issue_accounts
+        .iter()
+        .find(|account| account.name == "linear-live")
+        .map(|account| account.token.as_str());
+    assert_eq!(scoped_token, Some("keyring:linear-blakeashleyjr"));
+}
+
+#[tokio::test]
 async fn issue_repo_context_miss_is_uniform() {
     use crate::repo_issues::test_support::overlay_repo;
     let registered = overlay_repo();

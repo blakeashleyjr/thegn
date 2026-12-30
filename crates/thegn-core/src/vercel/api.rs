@@ -51,6 +51,9 @@ pub struct SandboxView {
     pub vcpus: Option<u32>,
     pub region: Option<String>,
     pub created_at_ms: Option<i64>,
+    /// When the current session times out: its `startedAt` plus its `timeout`.
+    /// `None` unless the reply carries both for that session.
+    pub expires_at_ms: Option<i64>,
     pub tags: BTreeMap<String, String>,
     pub cwd: Option<String>,
 }
@@ -154,6 +157,17 @@ fn str_of(v: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The expiry of `session` (`startedAt + timeout`, both ms). Only the session's
+/// own fields count: a sandbox-level `timeout` is the default for new sessions.
+/// `None` when `session` names a session other than `current`.
+fn session_expiry_ms(session: &serde_json::Value, current: Option<&str>) -> Option<i64> {
+    if str_of(session, "id").is_some_and(|id| Some(id.as_str()) != current) {
+        return None;
+    }
+    let positive = |key: &str| session.get(key).and_then(|x| x.as_i64()).filter(|n| *n > 0);
+    positive("startedAt")?.checked_add(positive("timeout")?)
+}
+
 /// Parse one sandbox object (bare, or wrapped as `{"sandbox": …}`). Tolerant
 /// on optional fields; a missing `name` is an error.
 pub fn parse_sandbox(v: &serde_json::Value) -> Result<SandboxView, ApiParseError> {
@@ -187,6 +201,7 @@ pub fn parse_sandbox(v: &serde_json::Value) -> Result<SandboxView, ApiParseError
                 .collect()
         })
         .unwrap_or_default();
+    let expires_at_ms = session.and_then(|s| session_expiry_ms(s, session_id.as_deref()));
     Ok(SandboxView {
         name,
         status: status_text
@@ -197,6 +212,7 @@ pub fn parse_sandbox(v: &serde_json::Value) -> Result<SandboxView, ApiParseError
         vcpus,
         region: str_of(o, "region"),
         created_at_ms: o.get("createdAt").and_then(|x| x.as_i64()),
+        expires_at_ms,
         tags,
         cwd: str_of(o, "cwd"),
     })
@@ -1055,6 +1071,33 @@ mod tests {
         let sb = parse_sandbox(&json!({"name": "m"})).unwrap();
         assert_eq!(sb.status, SessionStatus::Unknown);
         assert!(sb.tags.is_empty() && sb.session_id.is_none());
+    }
+
+    #[test]
+    fn sandbox_expiry_comes_from_the_current_session_only() {
+        let expiry = |session: serde_json::Value| {
+            parse_sandbox(&json!({
+                "sandbox": {"name": "n", "currentSessionId": "s1", "timeout": 999},
+                "session": session
+            }))
+            .unwrap()
+            .expires_at_ms
+        };
+        assert_eq!(
+            expiry(json!({"id": "s1", "startedAt": 1000, "timeout": 500})),
+            Some(1500)
+        );
+        // Another session, a missing field, and nonsense numbers are unknown.
+        for session in [
+            json!({"id": "s0", "startedAt": 1000, "timeout": 500}),
+            json!({"id": "s1", "startedAt": 1000}),
+            json!({"id": "s1", "timeout": 500}),
+            json!({"id": "s1", "startedAt": 0, "timeout": 500}),
+            json!({"id": "s1", "startedAt": 1000, "timeout": -5}),
+            json!({"id": "s1", "startedAt": i64::MAX, "timeout": 1}),
+        ] {
+            assert_eq!(expiry(session.clone()), None, "{session}");
+        }
     }
 
     #[test]

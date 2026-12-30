@@ -178,6 +178,16 @@ refused when targeted.
 refused without a worktree: thegn_core::device_policy::tests::session_without_worktree_uses_the_forbidden_target_refusal;
 source, not a test: crates/thegn-svc/src/control/http.rs device_target_gate calls check_target for session-targeted device requests -->
 
+`thegn pair phone --workspace <repo root>` stores a workspace in the policy. It
+grants every worktree registered under exactly that repository root, including
+worktrees registered after you paired the phone. They count as listed worktrees
+in the rest of this page. To keep a phone to fixed paths, use only `--worktree`.
+
+<!-- proof: registered later: thegn_svc::control::tests::device_snapshot_in_workspace_worktree_created_after_pairing_is_ok;
+other workspaces refused: thegn_svc::control::tests::device_snapshot_in_other_workspace_is_403;
+exact root: thegn_core::device_policy::tests::workspace_match_is_exact_never_prefix;
+listing: thegn_svc::control::tests::device_sessions_list_includes_workspace_worktree -->
+
 `sessions.list` and `overview.get` only return entries for listed worktrees.
 Sessions without a registered worktree are excluded from `sessions.list`;
 overview drops cross-worktree sections.

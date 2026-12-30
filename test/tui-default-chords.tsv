@@ -27,6 +27,7 @@ F1	help
 Alt i	jump-lead
 Ctrl Alt l	launch-menu
 Alt g	lazygit
+Alt I	lead-approvals
 Alt Shift R	mark-all-read
 Alt m ]	media-chapter-next
 Alt m [	media-chapter-prev

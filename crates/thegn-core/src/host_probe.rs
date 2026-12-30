@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::capacity::HostSpec;
 
+/// Free disk below which a host takes no new placements. A checkout, its image
+/// layers and one build do not fit in less, however much CPU and memory is idle.
+pub const PLACEMENT_DISK_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// One headroom sample, parsed from the script's KEY=VALUE output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Headroom {
@@ -30,6 +34,10 @@ pub struct Headroom {
     #[serde(default)]
     pub load1_available: bool,
     pub disk_free_bytes: u64,
+    /// Whether `DISK_FREE` was present in the probe output. A full disk
+    /// reports zero, so callers must distinguish it from an unavailable measurement.
+    #[serde(default)]
+    pub disk_free_available: bool,
     /// Running containers, when a runtime answered (`0` otherwise).
     pub containers_running: u32,
 }
@@ -41,6 +49,12 @@ impl Headroom {
             cpu_milli: self.cpus.saturating_mul(1000),
             mem_mb: self.mem_total_kb / 1024,
         }
+    }
+
+    /// Whether the measured free disk is under [`PLACEMENT_DISK_FLOOR_BYTES`].
+    /// An unmeasured disk is not evidence of a full one, so it reads `false`.
+    pub fn below_disk_floor(&self) -> bool {
+        self.disk_free_available && self.disk_free_bytes < PLACEMENT_DISK_FLOOR_BYTES
     }
 }
 
@@ -119,13 +133,15 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
         return Err("headroom: MEM_TOTAL_KB=0".into());
     }
     let load1_milli = count("LOAD1_MILLI");
+    let disk_free_bytes = num("DISK_FREE");
     Ok(Headroom {
         cpus,
         mem_total_kb,
         mem_available_kb,
         load1_milli: load1_milli.unwrap_or(0),
         load1_available: load1_milli.is_some(),
-        disk_free_bytes: num("DISK_FREE").unwrap_or(0),
+        disk_free_bytes: disk_free_bytes.unwrap_or(0),
+        disk_free_available: disk_free_bytes.is_some(),
         containers_running: count("CONTAINERS").unwrap_or(0),
     })
 }
@@ -276,6 +292,31 @@ mod tests {
     }
 
     #[test]
+    fn disk_floor_needs_a_measured_sample_below_the_boundary() {
+        let sample = |disk: &str| {
+            parse_headroom(&format!(
+                "NPROC=8\nMEM_TOTAL_KB=32768000\nMEM_AVAIL_KB=16384000\n{disk}"
+            ))
+            .unwrap()
+        };
+        let free = |bytes: u64| sample(&format!("DISK_FREE={bytes}\n"));
+        assert!(free(1024 * 1024 * 1024).below_disk_floor());
+        assert!(free(PLACEMENT_DISK_FLOOR_BYTES - 1).below_disk_floor());
+        assert!(!free(PLACEMENT_DISK_FLOOR_BYTES).below_disk_floor());
+        // A completely full disk is a measurement; a missing key is not.
+        assert!(free(0).below_disk_floor());
+        assert!(!sample("").below_disk_floor());
+        // Samples stored before the availability flag existed stay unmeasured.
+        let mut stored = serde_json::to_value(free(0)).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("disk_free_available");
+        let stored: Headroom = serde_json::from_value(stored).unwrap();
+        assert!(!stored.below_disk_floor());
+    }
+
+    #[test]
     fn missing_or_zero_required_keys_err() {
         for junk in [
             "",
@@ -398,6 +439,7 @@ mod tests {
             load1_milli: 0,
             load1_available: false,
             disk_free_bytes: 0,
+            disk_free_available: false,
             containers_running: 0,
         };
         let base_mem_mb = mem_total_kb / 1024;

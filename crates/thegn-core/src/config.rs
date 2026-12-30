@@ -171,9 +171,7 @@ pub fn expand_env_ref(value: &str) -> Option<String> {
         return None;
     }
     if let Some(var_name) = v.strip_prefix("env:") {
-        std::env::var(var_name)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        crate::secret_env::var(var_name).filter(|s| !s.trim().is_empty())
     } else if let Some(path) = v.strip_prefix("file:") {
         let path = expand_tilde(path.trim());
         match crate::fsperm::read_owner_only_secret_file(
@@ -5084,7 +5082,7 @@ impl SandboxConfig {
             .iter()
             .filter(|key| firewall.admits(key))
             .filter(|key| self.git.admits_env(key))
-            .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
+            .filter_map(|k| crate::secret_env::var(k).map(|v| (k.clone(), v)))
             .collect()
     }
 
@@ -6400,7 +6398,7 @@ pub trait EnvSource {
 pub struct ProcessEnv;
 impl EnvSource for ProcessEnv {
     fn get(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok().filter(|s| !s.trim().is_empty())
+        crate::secret_env::var(key).filter(|s| !s.trim().is_empty())
     }
 }
 
