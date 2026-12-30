@@ -26,6 +26,58 @@ pub fn process_start_ticks(pid: u32) -> Option<u64> {
     process_start_ticks_inner(pid)
 }
 
+/// A process pinned by its start time, so a recycled pid is not taken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// `None` when the platform cannot tell; the pid alone then identifies it.
+    pub start_ticks: Option<u64>,
+}
+
+impl ProcessIdentity {
+    /// The process listening on the Unix socket `path`, as the kernel reports
+    /// it. `None` when nothing listens or the platform does not say.
+    #[cfg(unix)]
+    pub async fn of_unix_listener(path: &std::path::Path) -> Option<Self> {
+        let stream = tokio::net::UnixStream::connect(path).await.ok()?;
+        let pid = u32::try_from(stream.peer_cred().ok()?.pid()?).ok()?;
+        // 0: the listener lives in a pid namespace this process cannot see.
+        (pid != 0).then(|| Self {
+            pid,
+            start_ticks: process_start_ticks(pid),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub async fn of_unix_listener(_path: &std::path::Path) -> Option<Self> {
+        None
+    }
+
+    /// Whether the process is certainly over. Anything unclear reads as alive.
+    pub fn is_gone(self) -> bool {
+        !super::pid_alive(i64::from(self.pid)) || self.replaced_or_dead()
+    }
+
+    /// The pid still exists: is it an unreaped corpse or another process?
+    #[cfg(target_os = "linux")]
+    fn replaced_or_dead(self) -> bool {
+        use thegn_metrics::procs_model::ProcState;
+        read_stat(self.pid).is_some_and(|stat| {
+            matches!(
+                stat.state,
+                ProcState::Zombie | ProcState::Dead | ProcState::DeadLower
+            ) || self
+                .start_ticks
+                .is_some_and(|ticks| ticks != stat.starttime)
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn replaced_or_dead(self) -> bool {
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn process_start_ticks_inner(pid: u32) -> Option<u64> {
     read_start_ticks(pid)
@@ -133,9 +185,14 @@ pub(super) fn start_secs_for_ticks(ticks: u64) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn read_start_ticks(pid: u32) -> Option<u64> {
+    read_stat(pid).map(|stat| stat.starttime)
+}
+
+#[cfg(target_os = "linux")]
+fn read_stat(pid: u32) -> Option<thegn_metrics::procs_model::Stat> {
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     let stat = thegn_metrics::procs_parse::parse_stat(&stat)?;
-    (stat.pid == pid).then_some(stat.starttime)
+    (stat.pid == pid).then_some(stat)
 }
 
 #[cfg(target_os = "linux")]
@@ -432,6 +489,47 @@ mod linux_tests {
         );
         child.0.kill().expect("kill sleep child");
         child.0.wait().expect("reap sleep child");
+    }
+
+    #[test]
+    fn an_identity_is_gone_once_its_process_is_dead_or_its_pid_is_reused() {
+        let mut child = ChildGuard(spawn_sleep());
+        let pid = child.0.id();
+        let ticks = process_start_ticks(pid).expect("read sleep child start ticks");
+        let identity = ProcessIdentity {
+            pid,
+            start_ticks: Some(ticks),
+        };
+        assert!(!identity.is_gone());
+        let predecessor = ProcessIdentity {
+            pid,
+            start_ticks: Some(ticks + 1),
+        };
+        assert!(predecessor.is_gone(), "the pid names another process");
+
+        // Killed but not reaped: the pid still answers a signal probe.
+        child.0.kill().expect("kill sleep child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !identity.is_gone() {
+            assert!(std::time::Instant::now() < deadline, "corpse reads alive");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        child.0.wait().expect("reap sleep child");
+        assert!(identity.is_gone());
+    }
+
+    #[tokio::test]
+    async fn a_unix_listener_is_identified_by_the_process_that_owns_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.sock");
+        assert_eq!(ProcessIdentity::of_unix_listener(&path).await, None);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let owner = ProcessIdentity::of_unix_listener(&path)
+            .await
+            .expect("listener identity");
+        assert_eq!(owner.pid, std::process::id());
+        assert!(!owner.is_gone());
+        drop(listener);
     }
 
     #[test]

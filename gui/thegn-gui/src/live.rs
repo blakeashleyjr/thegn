@@ -442,7 +442,8 @@ async fn yield_now() {
     .await;
 }
 
-/// The argv a new shell session runs: `$SHELL` where the GUI runs (the
+/// The argv a shell with no worktree runs (a worktree's shell is the daemon's
+/// `shell` launch entry): `$SHELL` where the GUI runs (the
 /// unix-socket daemon is on the same host), else `/bin/sh`.
 pub fn default_shell() -> Vec<String> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -452,7 +453,8 @@ pub fn default_shell() -> Vec<String> {
     vec!["/bin/sh".to_string()]
 }
 
-/// The argv a tool tab runs: lazygit by name, the editor from `$EDITOR`.
+/// The argv of a tool opened with no worktree: lazygit by name, the editor from
+/// `$EDITOR`. A worktree's tool is a launch entry (see `launch::open_tool`).
 fn tool_argv(tool: ToolKind) -> Vec<String> {
     match tool {
         ToolKind::Lazygit => vec!["lazygit".to_string()],
@@ -954,34 +956,16 @@ async fn open_task(
     mut cancel: oneshot::Receiver<()>,
 ) {
     ctx.status(pane, PaneStatus::Connecting);
-    let spec = match kind {
-        OpenKind::Shell => OpenSpec {
-            argv: ctx.shell.clone(),
-            cwd: worktree.clone(),
-            rows,
-            cols,
-            worktree,
-            ..Default::default()
-        },
-        OpenKind::Tui => crate::app::tui_mode::launch_spec(rows, cols, ctx.program_tui.get()),
-        OpenKind::Tool(tool) => OpenSpec {
-            argv: tool_argv(tool),
-            cwd: worktree.clone(),
-            rows,
-            cols,
-            worktree,
-            ..Default::default()
-        },
-    };
-    let opened = match or_stop(open_session(&ctx, &spec), &mut cancel).await {
+    let opening = launch::open_pane(&ctx, kind, worktree, rows, cols);
+    let opened = match or_stop(opening, &mut cancel).await {
         None => return,
         Some(r) => r,
     };
     match opened {
-        Ok(info) => {
+        Ok(session) => {
             ctx.sink.send(NetEvent::PaneSession {
                 pane,
-                session: info.id.clone(),
+                session: session.clone(),
             });
             ctx.request_refresh();
             attach_body(
@@ -989,7 +973,7 @@ async fn open_task(
                 pane,
                 generation,
                 &term,
-                &info.id,
+                &session,
                 true,
                 rows,
                 cols,
@@ -997,11 +981,11 @@ async fn open_task(
             )
             .await;
         }
-        Err(e) => {
+        Err(why) => {
             // A lost reply may still have started the session: the app has
             // been told to re-read the roster, and the pane says so; nothing
             // opens a second one.
-            ctx.status(pane, PaneStatus::Error(format!("open: {}", describe(&e))));
+            ctx.status(pane, PaneStatus::Error(format!("open: {why}")));
             ctx.release(pane, generation);
         }
     }
@@ -1019,18 +1003,7 @@ async fn open_drawer(
     cols: u16,
     tool: ToolKind,
 ) {
-    let spec = OpenSpec {
-        argv: tool_argv(tool),
-        cwd: Some(worktree.clone()),
-        rows,
-        cols,
-        worktree: Some(worktree),
-        ..Default::default()
-    };
-    let result = open_session(&ctx, &spec)
-        .await
-        .map(|info| info.id)
-        .map_err(|e| describe(&e));
+    let result = launch::open_tool(&ctx, tool, worktree, rows, cols).await;
     if result.is_ok() {
         ctx.request_refresh();
     }

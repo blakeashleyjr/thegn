@@ -178,8 +178,9 @@ entry path: the Lead tab is focused when it starts, setup opens when the Lead
 is not ready, and a launch failure leaves its recovery action on the Lead tab.
 The `LEAD` section is
 pinned at the very top of the sidebar, above
-every workspace, and shows "Lead — Enter to start" until it is first opened (or
-"Lead — set up" while no `[lead]` is configured).
+every workspace, and shows "Lead — Alt i to start" (the live `jump-lead` chord,
+or "click to start" when it is unbound) until it is first opened (or "Lead — set
+up" while no `[lead]` is configured).
 The first jump creates the group; later jumps focus it. The Lead is global:
 it stays listed when you switch workspace and survives detach and reattach.
 If the sidebar row says it is disabled, the one-line reason names the missing
@@ -228,13 +229,28 @@ applies:
 
 1. **error**: the last launch of the Lead was refused;
 2. **needs you**: at least one approval is waiting;
-3. **paused**: the kill switch is on;
-4. **unknown**: the pause flag could not be read;
-5. **working**: a Lead pane printed output on its own within the activity
+3. **unknown**: the pause flag could not be read;
+4. **working**: a Lead pane printed output on its own within the activity
    quiet grace, or a `lead.wake` automation run is started, unfinished and
    under six hours old;
-6. **idle**: the Lead is open and quiet;
-7. **not started**: the Lead has not been opened yet.
+5. **idle**: the Lead is open and quiet;
+6. **not started**: the Lead has not been opened yet.
+
+When the automation kill switch is on, an amber `automations paused` chip
+(`auto paused` on narrow and one-row footers) sits beside the state word.
+The state word still shows what the Lead itself is doing.
+
+Each state has its own mark:
+
+| State         | Unicode | ASCII |
+| ------------- | ------- | ----- |
+| working       | ●       | `*`   |
+| idle          | ○       | `o`   |
+| not started   | ▸       | `>`   |
+| needs you     | ✋      | `!`   |
+| unknown       | ◌       | `.`   |
+| error         | ✗       | `x`   |
+| off on stable | ·       | `-`   |
 
 The approval count covers every repo, the same list `approvals.list` returns;
 the chip is amber and inverse, and reads `99+` at the cap. Click it, or
@@ -249,14 +265,17 @@ a Lead rule or `lead.wake` run (skipped and dropped runs are ignored), or a
 pending request ("asked <issue> <stage>"). It never shows refusal text or
 arguments; see "Log" for those. The right side shows the chord for **Lead:
 Review pending approvals** and `review` while you are needed, `thegn lead
-resume` when paused or `thegn lead pause` otherwise (wide footers only), and
-the live chord for **Jump to the Lead**.
+resume` when automations are paused or `thegn lead pause` otherwise (wide
+footers only), and the live chord for **Jump to the Lead**. While the Lead is
+not started, the right side reads "Alt i to start" (or "click to start")
+instead.
 
 Limits: calls that only read are not recorded, so they never appear, and the
 line can lag a call by up to 15 seconds. The working mark is a static dot,
 with no spinner. The sidebar `LEAD` row also gains a suffix for working, needs
-you, paused, unknown and error ("Lead (1 tab) · working"); it stays "Lead —
-Enter to start" until first use.
+you, unknown and error ("Lead (1 tab) · working"), and an `automations paused`
+suffix while the kill switch is on. It stays "Lead — Alt i to start" until first
+use.
 
 ## Log
 
@@ -302,10 +321,13 @@ capped at `review`; their spawn templates cannot interpolate `{message}`.
 ## Approvals
 
 The Lead never grants an approval. It asks (`approvals_request`) and you
-answer: press `y` or `n` on the request in the Notifications section, check
+answer: press `y` or `n` on the request in the Notifications section to open its
+details and decide there, check
 `thegn lead status` for pending requests, or answer from your phone (see [[mobile-access]]). Calls
 that reach outside thegn, such as `issues.comment` and `issues.update`, ask
 you first unless the cap is listed in `[lead] outward_allow` (default empty).
+The Notifications section can only reject these outward requests: approve them
+from your phone or with `thegn api call approvals.resolve` (see [[notifications]]).
 
 ## Worker defaults
 

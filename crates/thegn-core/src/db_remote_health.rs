@@ -88,24 +88,25 @@ impl Db {
     /// [`EVENTS_PER_SANDBOX`] rows and drop every sandbox's rows older than
     /// [`EVENT_MAX_AGE_MS`]. The age trim is global so a destroyed or quiet
     /// sandbox, which never appends again, does not keep its rows forever.
+    /// Joins a transaction the caller already holds.
     pub fn add_remote_event(&self, key: &str, at_ms: i64, kind: &str, detail: &str) -> Result<()> {
         let cutoff = at_ms.saturating_sub(EVENT_MAX_AGE_MS);
-        let tx = self.conn().unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO remote_events(sandbox_key, at_ms, kind, detail) VALUES(?1,?2,?3,?4)",
-            params![key, at_ms, kind, detail],
-        )?;
-        tx.execute(
-            "DELETE FROM remote_events WHERE sandbox_key=?1 AND (at_ms < ?2 OR id NOT IN (
-               SELECT id FROM remote_events WHERE sandbox_key=?1 ORDER BY id DESC LIMIT ?3))",
-            params![key, cutoff, EVENTS_PER_SANDBOX],
-        )?;
-        tx.execute(
-            "DELETE FROM remote_events WHERE at_ms < ?1",
-            params![cutoff],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.transaction(|db| {
+            db.conn().execute(
+                "INSERT INTO remote_events(sandbox_key, at_ms, kind, detail) VALUES(?1,?2,?3,?4)",
+                params![key, at_ms, kind, detail],
+            )?;
+            db.conn().execute(
+                "DELETE FROM remote_events WHERE sandbox_key=?1 AND (at_ms < ?2 OR id NOT IN (
+                   SELECT id FROM remote_events WHERE sandbox_key=?1 ORDER BY id DESC LIMIT ?3))",
+                params![key, cutoff, EVENTS_PER_SANDBOX],
+            )?;
+            db.conn().execute(
+                "DELETE FROM remote_events WHERE at_ms < ?1",
+                params![cutoff],
+            )?;
+            Ok(())
+        })
     }
 
     /// The newest `limit` journal rows for `key`, newest first, no older

@@ -60,3 +60,27 @@ limit is in use SHALL NOT close the connection.
 - **WHEN** a direct-only Iroh transport is built for an address that names a
   relay URL
 - **THEN** construction fails without dialling anything
+
+### Requirement: The graphical client library redeems an invitation over Iroh
+
+With its `iroh` feature on a native target, `thegn-client` SHALL provide a
+pairing call that redeems a parsed invitation's code over Iroh with a
+caller-provided secret key. It SHALL send only `POST /v1/pair`, without a bearer
+token, and SHALL refuse an invalid invitation or a malformed code before
+dialling. It SHALL dial only the direct addresses and relays the invitation
+names. It SHALL return the control token, its approval state and, for a device
+pairing, the device kind and policy summary. The Iroh transport itself SHALL
+still refuse an empty token.
+
+#### Scenario: A phone onboards over Iroh
+
+- **WHEN** a client redeems a phone invitation, saves the secret key and the
+  returned token, and the operator approves the pairing
+- **THEN** a transport built from the saved key and token gets 200 from
+  `/v1/me`
+
+#### Scenario: The pairing is not approved yet
+
+- **WHEN** a client redeems a phone invitation
+- **THEN** the reply reports `approved` as false with the device policy, and the
+  token is refused until the operator approves it

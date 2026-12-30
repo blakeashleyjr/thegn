@@ -5,6 +5,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="$(cd "$root" && python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
 image="thegn-server:$version"
 container="thegn-server-smoke-$$"
+seal_sentinel="smoke-seal-sentinel-$$"
+token_sentinel="smoke-token-sentinel-$$"
 failure_container="thegn-server-failure-$$"
 second_container="thegn-server-second-$$"
 fresh_container="thegn-server-fresh-volume-$$"
@@ -15,6 +17,7 @@ fresh_data="$(mktemp -d)"
 owned_data="$(mktemp -d)"
 seed_data="$(mktemp -d)"
 logs="$(mktemp)"
+seed="$(mktemp)"
 image_loaded=false
 
 cleanup() {
@@ -30,7 +33,7 @@ cleanup() {
   podman unshare rm -rf -- "$fresh_data" >/dev/null 2>&1 || true
   podman unshare rm -rf -- "$owned_data" >/dev/null 2>&1 || true
   podman unshare rm -rf -- "$seed_data" >/dev/null 2>&1 || true
-  rm -rf -- "$data" "$fresh_data" "$owned_data" "$seed_data" "$logs"
+  rm -rf -- "$data" "$fresh_data" "$owned_data" "$seed_data" "$logs" "$seed"
 }
 trap cleanup EXIT
 
@@ -46,6 +49,7 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
   set -eu
   [ "$LANG" = C.UTF-8 ]
   [ -f "$LOCALE_ARCHIVE" ]
+  [ -f /etc/thegn/fly-server.toml ]
   mosh-server --version >/dev/null
   infocmp xterm-ghostty >/dev/null
   infocmp xterm-256color >/dev/null
@@ -57,8 +61,19 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
     exit 1
   }
 
+# The entrypoint selects /data as a non-default state root, and thegn refuses
+# such a layout unless its three roots carry the same instance marker. Seed them
+# so that this run reaches the secret check. The fresh and owned volumes below
+# stay unmarked: whether a new volume starts is a separate question.
+for instance_root in thegn .config/thegn .thegn; do
+  mkdir -p "$data/$instance_root"
+  echo "stable 00000000-0000-4000-8000-000000004634" >"$data/$instance_root/instance"
+done
+printf '[secrets]\nkey_source = "env:THEGN_SEAL_KEY"\n' >"$data/.config/thegn/config.toml"
+
 podman run --detach --name "$container" \
-  --userns=keep-id:uid=1000,gid=1000 \
+  --userns=keep-id:uid=1000,gid=1000 --env THEGN_INSTANCE=stable \
+  --env "THEGN_SEAL_KEY=$seal_sentinel" --env "SPRITES_TOKEN=$token_sentinel" \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 
 wait_ready() {
@@ -88,7 +103,11 @@ if grep -Eqi 'thegn://|pairing (url|credential)|pair-url' "$logs"; then
   exit 1
 fi
 
-podman exec --user 1000:1000 "$container" /bin/sh -c '
+# podman gives an exec session the container's own environment, which a pane
+# never gets. Every uid-1000 session therefore starts with the secrets blanked.
+no_secrets=(--env THEGN_SEAL_KEY= --env SPRITES_TOKEN=)
+
+podman exec --user 1000:1000 "${no_secrets[@]}" "$container" /bin/sh -c '
   set -eu
   [ "$(stat -c %a /data)" = 700 ]
   [ "$(stat -c %u /data)" = 1000 ]
@@ -144,6 +163,42 @@ ENVIRONMENT
   /bin/thegn-musl --version >/dev/null
 '
 
+# Panes share the server's uid, so nothing that uid can read may show the
+# container's secrets. The probe gets the sentinels on stdin to keep them out
+# of its argv and environment.
+printf '%s\n' "$seal_sentinel" "$token_sentinel" |
+  podman exec --interactive --user 1000:1000 "${no_secrets[@]}" "$container" /bin/sh -c '
+  set -eu
+  read -r seal
+  read -r token
+  server=false
+  for environ in /proc/[0-9]*/environ; do
+    environment="$(tr "\\000" "\\n" <"$environ" 2>/dev/null || true)"
+    case "$environment" in
+      *"$seal"* | *"$token"*)
+        echo "secret visible in $environ" >&2
+        exit 1
+        ;;
+      *THEGN_ENV_HANDOFF_FD=*) server=true ;;
+    esac
+  done
+  # Prove the scan read the server and did not pass on unreadable files.
+  [ "$server" = true ]
+' || {
+    echo "a uid-1000 process can read the server secrets from /proc" >&2
+    exit 1
+  }
+
+# Admin commands enter as root, where the wrapper can still hide the secrets. As
+# uid 1000 it works without them and refuses to run with them.
+podman exec --user 1000:1000 "${no_secrets[@]}" "$container" \
+  thegn-admin session list --json >/dev/null || {
+    echo "thegn-admin did not work as uid 1000 without secrets" >&2; exit 1
+  }
+if podman exec --user 1000:1000 "$container" thegn-admin session list >/dev/null 2>&1; then
+  echo "thegn-admin accepted an exposed secret as uid 1000" >&2
+  exit 1
+fi
 podman exec "$container" thegn-admin session list --json >/dev/null || {
   echo "thegn-admin session list did not reach the serve daemon" >&2; exit 1
 }
@@ -324,7 +379,7 @@ status="$(podman wait "$container")"
 }
 
 podman run --detach --name "$second_container" \
-  --userns=keep-id:uid=1000,gid=1000 \
+  --userns=keep-id:uid=1000,gid=1000 --env THEGN_INSTANCE=stable \
   --mount "type=bind,src=$data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 wait_ready "$second_container" "server image did not start over existing /data"
 podman stop --time 10 "$second_container" >/dev/null
@@ -334,6 +389,11 @@ status="$(podman wait "$second_container")"
   exit 1
 }
 
+# First-boot seeding, with a local seed so the smoke test never dials a relay.
+# World-readable because the service user reads it through the bind mount.
+printf '[daemon]\nidle_exit_secs = 0\n' >"$seed"
+chmod 0644 "$seed"
+
 # Model a root-owned fresh volume. Fly's exact initial ownership and mode are
 # not verified by this local fixture. Without keep-id, the host user is
 # container root, so the entrypoint must hand this mount to uid 1000. There is
@@ -342,6 +402,8 @@ chmod 0755 "$fresh_data"
 podman unshare chown 0:0 "$fresh_data"
 podman run --detach --name "$fresh_container" \
   --userns=host \
+  --env THEGN_SERVER_SEED_CONFIG=/tmp/seed.toml \
+  --mount "type=bind,src=$seed,dst=/tmp/seed.toml,ro" \
   --mount "type=bind,src=$fresh_data,dst=/data" "$image" >/dev/null
 wait_ready "$fresh_container" "fresh-volume server did not print its endpoint before the timeout"
 podman exec "$fresh_container" /bin/sh -c '
@@ -350,9 +412,13 @@ podman exec "$fresh_container" /bin/sh -c '
   [ "$(stat -c %g /data)" = 1000 ]
   [ "$(stat -c %a /data)" = 700 ]
   [ -e /data/thegn ]
+  config=/data/.config/thegn/config.toml
+  [ "$(cat "$config")" = "$(cat /tmp/seed.toml)" ]
+  [ "$(stat -c %u "$config")" = 1000 ]
+  [ "$(stat -c %a "$config")" = 600 ]
 ' || {
   cat "$logs" >&2
-  echo "server image did not take ownership of a root-owned /data" >&2
+  echo "server image did not take ownership of a root-owned /data and seed it" >&2
   exit 1
 }
 
@@ -477,12 +543,18 @@ podman stop --time 10 "$fresh_container" >/dev/null
 
 # An already-owned volume with a different group must keep its group and mode.
 # The server owner still has write access through the existing mode.
+# Its existing config must survive a boot that names a seed.
+existing_config='# operator-owned'
+mkdir -p "$owned_data/.config/thegn"
+printf '%s\n' "$existing_config" >"$owned_data/.config/thegn/config.toml"
 chmod 0750 "$owned_data"
 podman run --rm --userns=keep-id:uid=1000,gid=1000 \
   --entrypoint /bin/sh --mount "type=bind,src=$owned_data,dst=/data" "$image" \
   -c 'chown 1000:1001 /data'
 podman run --detach --name "$owned_container" \
   --userns=keep-id:uid=1000,gid=1000 \
+  --env THEGN_SERVER_SEED_CONFIG=/tmp/seed.toml \
+  --mount "type=bind,src=$seed,dst=/tmp/seed.toml,ro" \
   --mount "type=bind,src=$owned_data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 wait_ready "$owned_container" "owned-volume server did not print its endpoint before the timeout"
 podman exec "$owned_container" /bin/sh -c '
@@ -494,6 +566,10 @@ podman exec "$owned_container" /bin/sh -c '
 ' || {
   cat "$logs" >&2
   echo "server image changed the group or mode of an already-owned /data" >&2
+  exit 1
+}
+[ "$(cat "$owned_data/.config/thegn/config.toml")" = "$existing_config" ] || {
+  echo "server image overwrote an existing config with the seed" >&2
   exit 1
 }
 podman stop --time 10 "$owned_container" >/dev/null

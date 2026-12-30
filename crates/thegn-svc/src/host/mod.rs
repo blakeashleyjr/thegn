@@ -650,6 +650,7 @@ fn exec_argv_with_progress_interval(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    thegn_core::secret_env::hand_to_self_bridge(&mut command);
     let owns_process_group = argv[0] != "ssh";
     if owns_process_group {
         crate::plugin::proc::set_process_group(&mut command);
@@ -1304,10 +1305,16 @@ impl OciRunner {
 
     /// The full local argv that runs `cmd` in a shell ON the host (identity
     /// for local, control-plane ssh wrap for remote) — the seam the streaming
-    /// delivery uses to pipe stdin through.
+    /// delivery uses to pipe stdin through. A remote `cmd` runs after the shared
+    /// PATH prelude: `sh -l` skips `~/.zprofile`, where Homebrew sets its PATH.
     pub(crate) fn control_shell_argv(&self, cmd: &str) -> Vec<String> {
+        let script = if self.is_local() {
+            cmd.to_string()
+        } else {
+            format!("{}{cmd}", thegn_core::remote::REMOTE_PATH_PRELUDE)
+        };
         self.placement
-            .control_argv(&["sh".to_string(), "-lc".to_string(), cmd.to_string()])
+            .control_argv(&["sh".to_string(), "-lc".to_string(), script])
     }
 
     pub fn placement(&self) -> &Placement {
@@ -2064,6 +2071,53 @@ mod tests {
             thegn_core::placement::TransportKind::Ssh,
         );
         (OciRunner::new(Placement::Ssh(ssh)), dir, env)
+    }
+
+    #[test]
+    fn control_shell_uses_the_path_prelude_on_remote_hosts_only() {
+        // Regression: `sh -l` does not read ~/.zprofile, so a Mac's Homebrew
+        // podman was reported absent and provisioning found no runtime.
+        use thegn_core::remote::REMOTE_PATH_PRELUDE;
+        for script in [PROBE_SCRIPT, HEADROOM_SCRIPT] {
+            let local = OciRunner::new(Placement::Local).control_shell_argv(script);
+            assert_eq!(local, ["sh", "-lc", script]);
+
+            let k8s = OciRunner::new(Placement::K8s(thegn_core::placement::K8sPlacement {
+                kubectl: "kubectl".into(),
+                context: None,
+                namespace: None,
+                pod: "pod-1".into(),
+                container: None,
+                pod_template: None,
+                image: None,
+            }));
+            let remote = k8s.control_shell_argv(script);
+            let remote = remote.last().expect("remote command");
+            // The script is shell-quoted here, so check only its unquoted head.
+            assert!(
+                remote.contains(&format!("{REMOTE_PATH_PRELUDE}\nset -u\n")),
+                "{remote}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_control_shell_runs_with_the_prelude_path() {
+        // The fake ssh runs the wrapped remote command (its last argument), so
+        // this checks the PATH the decoded script really sees.
+        let (runner, _dir, _env) = fake_ssh_runner(
+            r#"for a in "$@"; do last=$a; done
+exec /bin/sh -c "$last""#,
+        );
+        let out = runner
+            .exec("set -u\nprintf %s \"$PATH\"", Duration::from_secs(20))
+            .expect("fake ssh runs");
+        assert!(out.ok, "stderr: {}", out.stderr);
+        let dirs: Vec<&str> = out.stdout.split(':').collect();
+        for dir in ["/opt/homebrew/bin", "/opt/podman/bin"] {
+            assert!(dirs.contains(&dir), "{dir} missing from {}", out.stdout);
+        }
     }
 
     #[test]

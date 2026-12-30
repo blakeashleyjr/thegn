@@ -85,6 +85,63 @@ pub(crate) fn acquire(
     }))
 }
 
+pub(crate) const MERGE_HELD: &str = "green and mergeable, not merged: own_prs_only needs fresh forge proof that you authored this PR (author, account, repository and head); merge it yourself";
+
+/// Own-only admission for a forge-side merge or auto-merge. Unlike [`acquire`]
+/// it puts no requirement on the local checkout: the merge runs on the forge,
+/// fenced to the reviewed head, and a queued PR may have no worktree at all.
+pub(crate) fn acquire_merge(
+    own_only: bool,
+    forge: &dyn Forge,
+    loc: &GitLoc,
+    selected_forge: &str,
+    expected_number: u64,
+    pr: &PrStatus,
+) -> Result<Option<PrAuthorship>, &'static str> {
+    if !own_only {
+        return Ok(None);
+    }
+    if expected_number == 0
+        || pr.number != expected_number
+        || selected_forge != forge.id()
+        || !forge.caps().pr_authorship
+    {
+        return Err(MERGE_HELD);
+    }
+    let read_origin = || {
+        loc.git_text(&["remote", "get-url", "origin"])
+            .map_err(|_| MERGE_HELD)
+    };
+    let origin = read_origin()?;
+    let repository = GithubRepository::from_origin(&origin).ok_or(MERGE_HELD)?;
+    let proof = forge
+        .pr_authorship(loc, expected_number)
+        .map_err(|_| MERGE_HELD)?;
+    if !proof.authorizes(selected_forge, &repository, pr) || read_origin()? != origin {
+        return Err(MERGE_HELD);
+    }
+    Ok(Some(proof))
+}
+
+/// Prove authorship again just before the forge mutation, against the freshly
+/// re-read PR. The account, PR, repository and head must all be unchanged.
+pub(crate) fn revalidate_merge(
+    before: Option<&PrAuthorship>,
+    forge: &dyn Forge,
+    loc: &GitLoc,
+    pr: &PrStatus,
+) -> Result<(), &'static str> {
+    let Some(before) = before else {
+        return Ok(());
+    };
+    let after =
+        acquire_merge(true, forge, loc, &before.provider, before.number, pr)?.ok_or(MERGE_HELD)?;
+    if !before.same_context(&after) || before.head != after.head {
+        return Err(MERGE_HELD);
+    }
+    Ok(())
+}
+
 /// The agent runner can use a local shell even for a remote control-plane
 /// location. Until that execution authority is verified, own-only automation
 /// must not authorize against a remote/provider proof or silently read a local

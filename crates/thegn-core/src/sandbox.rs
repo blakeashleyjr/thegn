@@ -3259,7 +3259,7 @@ fn build_spec(
         // credentials stay with thegn).
         .filter(|k| cfg.git.admits_env(k))
         .filter(|k| !(seal_agent && k.as_str() == "SSH_AUTH_SOCK"))
-        .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
+        .filter_map(|k| crate::secret_env::var(k).map(|v| (k.clone(), v)))
         // A dead agent socket is worse than none: every in-sandbox ssh would
         // waste a connect on it (and `AddKeysToAgent` errors per connection).
         .filter(|(k, v)| k != "SSH_AUTH_SOCK" || crate::ssh_creds::unix_socket_alive(v))
@@ -6220,7 +6220,7 @@ fn backend_enter_argv_guarded_with_env(
                 // carrier, so those values are omitted with a keys-only warning
                 // rather than exposed. Synthetic pairs (THEGN_SANDBOX,
                 // NIX_REMOTE) don't match and still ride --setenv.
-                if std::env::var(k).ok().as_deref() == Some(val.as_str()) {
+                if crate::secret_env::var(k).as_deref() == Some(val.as_str()) {
                     if !spec.placement.is_local() {
                         omitted_secrets.push(k.clone());
                     }
@@ -6542,7 +6542,8 @@ fn backend_enter_argv_guarded_with_env(
 type EnvPairs<'a> = Vec<(&'a String, &'a String)>;
 
 /// Split `spec.env` into inline and secret pairs. A pair whose value matches
-/// the launcher's own process env is a host-sourced passthrough secret
+/// the launcher's own process env, or a secret handed over outside it
+/// (`crate::secret_env`), is a host-sourced passthrough secret
 /// (GH_TOKEN, API keys — see `resolve`'s env_passthrough) and MUST NOT ride the
 /// world-readable argv (`-e K=V` / `--setenv K=V` are visible in
 /// `/proc/*/cmdline`). Local placements deliver it through a 0600 env-file;
@@ -6554,7 +6555,7 @@ fn partition_secret_env(spec: &SandboxSpec) -> (EnvPairs<'_>, EnvPairs<'_>) {
     let mut inline: EnvPairs = Vec::new();
     let mut secret: EnvPairs = Vec::new();
     for (k, val) in &spec.env {
-        if std::env::var(k).ok().as_deref() == Some(val) {
+        if crate::secret_env::var(k).as_deref() == Some(val) {
             secret.push((k, val));
         } else {
             inline.push((k, val));
@@ -6577,7 +6578,7 @@ fn stdin_oci_secret_env(spec: &SandboxSpec) -> EnvPairs<'_> {
     }
     spec.env
         .iter()
-        .filter(|(key, value)| std::env::var(key).ok().as_deref() == Some(value.as_str()))
+        .filter(|(key, value)| crate::secret_env::var(key).as_deref() == Some(value.as_str()))
         .map(|(key, value)| (key, value))
         .collect()
 }

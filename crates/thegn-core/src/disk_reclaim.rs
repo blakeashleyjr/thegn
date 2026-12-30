@@ -487,6 +487,25 @@ pub fn plan(candidates: &[Candidate], policy: &Policy, pressure: Option<Pressure
     out
 }
 
+/// One machine's candidates with that machine's own free space.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostCandidates {
+    /// Worktrees whose `target/` lives on this host.
+    pub candidates: Vec<Candidate>,
+    /// Free space on this host; `None` disables its pressure rule.
+    pub pressure: Option<Pressure>,
+}
+
+/// [`plan`] for several hosts, one result per input host in the same order.
+/// Hosts share no filesystem, so pressure on one never evicts from another and
+/// bytes freed on one never count towards another's target.
+pub fn plan_hosts(hosts: &[HostCandidates], policy: &Policy) -> Vec<Vec<Reclaim>> {
+    hosts
+        .iter()
+        .map(|host| plan(&host.candidates, policy, host.pressure))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +742,27 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].path, "/wt/stale");
         assert!(matches!(got[0].reason, Reason::Idle { .. }));
+    }
+
+    #[test]
+    fn pressure_on_one_host_evicts_only_that_hosts_targets() {
+        let mut p = policy();
+        p.idle_days = 0; // isolate the pressure rule
+        let roomy = HostCandidates {
+            // Older and larger than anything on the full host, so a global LRU
+            // would pick it first.
+            candidates: vec![cand("/wt/roomy", 200, 60)],
+            pressure: Some(pressure(60)),
+        };
+        let full = HostCandidates {
+            candidates: vec![cand("/wt/full-a", 80, 5), cand("/wt/full-b", 80, 4)],
+            pressure: Some(pressure(5)),
+        };
+        let got = plan_hosts(&[roomy, full], &p);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].is_empty(), "{got:?}");
+        let picked: Vec<&str> = got[1].iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(picked, ["/wt/full-a", "/wt/full-b"]);
     }
 
     #[test]
