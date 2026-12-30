@@ -1725,39 +1725,43 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[allow(dead_code)]
 fn install_credential_audit_sink() {
+    debug_assert!(
+        secret_seal::installed(),
+        "credential audit writer must start after the seal key source is installed"
+    );
     let (sender, receiver) = std::sync::mpsc::sync_channel(512);
     if !thegn_core::secret_audit::install_persistence_sink(sender) {
         return;
     }
-    let result = std::thread::Builder::new()
-        .name("credential-audit-writer".into())
-        .spawn(move || persist_audit_rows(&receiver, thegn_core::db::Db::open));
-    if let Err(error) = result {
+    if let Err(error) = thegn_core::thread_name::try_spawn_named("thegn-credaudit", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        run_credential_audit_writer(receiver, thegn_core::db::Db::open)
+    }) {
         tracing::warn!(%error, "could not start credential audit writer");
     }
 }
 
-/// Write audit rows until the sender goes away. The database opens on the first
-/// row, not at launch: this thread starts before `main` installs the migration
-/// policy and decides remote mode, so an open here would race the first
-/// migration of a fresh database and touch this machine's state on behalf of a
-/// remote client.
-fn persist_audit_rows(
-    receiver: &std::sync::mpsc::Receiver<thegn_core::db_credentials::CredentialAuditRow>,
-    open: impl Fn() -> anyhow::Result<thegn_core::db::Db>,
+/// Drain audit rows lazily. Remote clients skip local persistence, and a
+/// process that resolves no local secret never opens the state database.
+fn run_credential_audit_writer(
+    receiver: std::sync::mpsc::Receiver<thegn_core::db_credentials::CredentialAuditRow>,
+    open: impl FnOnce() -> anyhow::Result<thegn_core::db::Db>,
 ) {
+    let mut open = Some(open);
     let mut db = None;
     while let Ok(row) = receiver.recv() {
         if remote_mode::active() {
-            continue; // the audit trail lives in a database this client must not open
+            continue;
         }
         if db.is_none() {
+            let Some(open) = open.take() else {
+                return;
+            };
             match open() {
                 Ok(opened) => db = Some(opened),
                 Err(error) => {
-                    tracing::debug!(%error, "credential audit DB unavailable");
+                    tracing::warn!(%error, "credential audit DB unavailable; audit rows will be dropped");
                     return;
                 }
             }
@@ -1772,29 +1776,69 @@ fn persist_audit_rows(
 
 #[cfg(test)]
 mod credential_audit_writer_tests {
+    use super::run_credential_audit_writer;
     use std::cell::Cell;
+    use thegn_core::db_credentials::CredentialAuditRow;
 
-    fn row() -> thegn_core::db_credentials::CredentialAuditRow {
-        thegn_core::db_credentials::CredentialAuditRow {
+    fn row() -> CredentialAuditRow {
+        CredentialAuditRow {
             at: thegn_core::util::now(),
-            actor: "itest".into(),
+            actor: "provider:fixture".into(),
             action: "resolve".into(),
-            credential_id: None,
+            credential_id: Some("env:FIXTURE_TOKEN".into()),
             worktree: None,
             sandbox: None,
             outcome: "resolved".into(),
         }
     }
 
+    #[test]
+    fn credential_audit_writer_does_not_open_db_without_rows() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(sender);
+        let opened = Cell::new(false);
+        run_credential_audit_writer(receiver, || {
+            opened.set(true);
+            anyhow::bail!("must not open")
+        });
+        assert!(!opened.get());
+    }
+
+    #[test]
+    fn credential_audit_writer_stops_when_the_db_cannot_open() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        sender.send(row()).unwrap();
+        let opened = Cell::new(false);
+        run_credential_audit_writer(receiver, || {
+            opened.set(true);
+            anyhow::bail!("unavailable")
+        });
+        assert!(opened.get());
+        assert!(sender.try_send(row()).is_err());
+    }
+
+    #[test]
+    fn credential_audit_writer_persists_the_first_and_later_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        sender.send(row()).unwrap();
+        sender.send(row()).unwrap();
+        drop(sender);
+        run_credential_audit_writer(receiver, || thegn_core::db::Db::open_at(&path));
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        assert_eq!(db.credential_audit(0, 10).unwrap().len(), 2);
+    }
+
     /// Run the writer over `rows` to the end; returns how often it opened.
     fn opens_for(rows: usize, path: &std::path::Path) -> usize {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::channel();
         for _ in 0..rows {
-            tx.send(row()).unwrap();
+            sender.send(row()).unwrap();
         }
-        drop(tx);
+        drop(sender);
         let opens = Cell::new(0);
-        super::persist_audit_rows(&rx, || {
+        run_credential_audit_writer(receiver, || {
             opens.set(opens.get() + 1);
             thegn_core::db::Db::open_at(path)
         });
@@ -1820,11 +1864,18 @@ mod credential_audit_writer_tests {
         let _remote = crate::remote_mode::set_for_test();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.db");
-        assert_eq!(opens_for(2, &path), 0);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        sender.send(row()).unwrap();
+        drop(sender);
+        let opened = Cell::new(false);
+        run_credential_audit_writer(receiver, || {
+            opened.set(true);
+            thegn_core::db::Db::open_at(&path)
+        });
+        assert!(!opened.get());
         assert!(!path.exists());
     }
 }
-
 #[cfg(test)]
 mod user_error_tests {
     use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
@@ -2646,8 +2697,10 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
-    // A remote client never reads this machine's database, its schema included.
+    // Decide remote mode before any local audit writer can receive rows or any
+    // later startup path touches local state.
     let remote_launch = cli.command.is_none() && remote_mode::selected(cli.connect.as_deref());
+    remote_mode::set(remote_launch);
     if check_instance_coherence(read_only_state_command)?.is_none() {
         cmd::instance::mark_unmanaged();
     }
@@ -2661,14 +2714,10 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         cmd::instance::refuse_schema_mismatch(observed, thegn_core::db::SCHEMA_VERSION)?;
     }
 
-    // The credential-audit writer is the first thread the host starts. Its first row opens the DB, so it
-    // must follow every single-threaded env mutation (git scrub, completion reroot, seal-key
-    // scrub, profile reroot), the brand migration and the instance checks above, and a
-    // read-only command must not start it. Moving it earlier reintroduces getenv/setenv UB
-    // and writes audit rows into the wrong profile's DB (THE-4087). Only the first install
-    // takes effect, so there must be exactly one.
-    if !read_only_state_command {
-        cmd::creds::install_credential_audit_sink();
+    // Start the lazy credential-audit writer only after all environment and instance checks.
+    // Stdio bridges and read-only verbs must not open state read-write.
+    if !is_stdio_bridge && !read_only_state_command {
+        install_credential_audit_sink();
     }
 
     // Test-only: a deliberate panic to exercise the crash-report writer end to
@@ -2746,10 +2795,6 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
              (https://aka.ms/terminal); legacy conhost.exe is not supported"
         );
     }
-
-    // Decide remote mode before anything below touches local state: the profile
-    // lock, the configuration's host rows and the session all live in it.
-    remote_mode::set(remote_mode::selected(cli.connect.as_deref()));
 
     // The interactive compositor is long-lived and owns the semantic-index growth bound.
     thegn_core::db::enable_semantic_sweep();
@@ -3223,6 +3268,12 @@ mod startup_order_tests {
         assert!(audit_sink > migration);
         assert!(audit_sink > profile_reroot);
         assert!(audit_sink < runtime);
+        assert!(
+            run_main_body[..audit_sink]
+                .trim_end()
+                .ends_with("if !is_stdio_bridge && !read_only_state_command {"),
+            "bridges and read-only verbs must not start the read-write audit writer"
+        );
     }
 }
 

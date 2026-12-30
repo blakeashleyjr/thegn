@@ -31,6 +31,23 @@ reads SHALL enforce the retention boundary after idle periods.
 - **WHEN** a credential audit event is persisted or audit history is read
 - **THEN** records older than 90 days are pruned, including after an idle period
 
+#### Scenario: Audit persistence follows the active profile
+
+- **WHEN** a process running under a named profile resolves a credential
+- **THEN** its audit rows SHALL go to that profile's state DB, never the default
+  profile's
+
+#### Scenario: A process with no audit row does not open state
+
+- **WHEN** a process resolves no credential
+- **THEN** it SHALL NOT open the state DB for auditing
+
+#### Scenario: Bridges and read-only verbs have no audit sink
+
+- **WHEN** a process runs a stdio bridge or a state read-only verb
+- **THEN** it SHALL NOT install the persistence sink or open the state DB for
+  auditing
+
 ### Requirement: A typed SecretRef is the single secret-reference vocabulary
 
 Every configuration field that names a secret SHALL parse, once at config

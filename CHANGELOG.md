@@ -33,6 +33,7 @@ All notable changes to **thegn** are documented here. The format follows
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 - README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
 - The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.
+- `--profile` commands no longer open the default profile's state database for credential audit rows. Shell completion, stdio bridges, read-only verbs and commands that use no credential no longer open the state database for auditing at all.
 - A Vercel create that timed out or failed with a server error no longer forgets its sandbox when cleanup cannot see it yet. The pending record is kept until the reaper checks it.
 - Remote and provider worktrees no longer start a local language server; Symbols and hover say "no language server for remote worktrees".
 

@@ -12,10 +12,20 @@
 //! resolution already runs off the render loop, so this adds no wake source.
 
 use crate::secretref::SecretRef;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc::SyncSender};
 
 static PERSISTENCE_SINK: OnceLock<SyncSender<crate::db_credentials::CredentialAuditRow>> =
     OnceLock::new();
+
+/// Set once this process has warned about a dropped audit row.
+static DROP_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// True only for the first dropped row, so a dead or full sink warns once
+/// instead of once per resolution.
+fn should_warn_drop(warned: &AtomicBool) -> bool {
+    !warned.swap(true, Ordering::Relaxed)
+}
 
 /// Install the optional bounded audit queue. Producers use `try_send`, so
 /// credential resolution never waits for SQLite or queue capacity.
@@ -104,18 +114,31 @@ impl SecretAudit {
             "secret resolve",
         );
         if let Some(sender) = PERSISTENCE_SINK.get() {
-            let row = crate::db_credentials::CredentialAuditRow {
-                at: crate::util::now(),
-                actor: self.consumer.clone(),
-                action: "resolve".into(),
-                credential_id: Some(self.ref_name.clone()),
-                worktree: None,
-                sandbox: None,
-                outcome: self.outcome.as_str().into(),
-            };
-            if sender.try_send(row).is_err() {
-                tracing::debug!(target: "thegn::secret::audit", "credential audit sink unavailable or full");
-            }
+            self.persist(sender, &DROP_WARNED);
+        }
+    }
+
+    /// Queue the durable row without blocking; a failed send warns once per
+    /// `warned` latch.
+    fn persist(
+        &self,
+        sender: &SyncSender<crate::db_credentials::CredentialAuditRow>,
+        warned: &AtomicBool,
+    ) {
+        let row = crate::db_credentials::CredentialAuditRow {
+            at: crate::util::now(),
+            actor: self.consumer.clone(),
+            action: "resolve".into(),
+            credential_id: Some(self.ref_name.clone()),
+            worktree: None,
+            sandbox: None,
+            outcome: self.outcome.as_str().into(),
+        };
+        if sender.try_send(row).is_err() && should_warn_drop(warned) {
+            tracing::warn!(
+                target: "thegn::secret::audit",
+                "credential audit sink unavailable or full; dropping audit rows (logged once)"
+            );
         }
     }
 }
@@ -133,6 +156,54 @@ mod tests {
         assert!(!SecretOutcome::Missing.ok());
         assert_eq!(SecretOutcome::Unavailable.as_str(), "unavailable");
         assert_eq!(SecretOutcome::OutcomeUnknown.as_str(), "outcome_unknown");
+    }
+
+    #[test]
+    fn drop_warning_fires_once() {
+        let warned = AtomicBool::new(false);
+        assert!(should_warn_drop(&warned));
+        assert!(!should_warn_drop(&warned));
+        assert!(!should_warn_drop(&warned));
+    }
+
+    #[test]
+    fn rejected_audit_rows_emit_exactly_one_warning() {
+        #[derive(Clone)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let r = SecretRef::parse("keyring:work-linear", BareAs::EnvName);
+        let audit = SecretAudit::new(&r, "issues:linear", SecretOutcome::Resolved);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(receiver);
+        let warned = AtomicBool::new(false);
+
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                audit.persist(&sender, &warned);
+            }
+        });
+
+        let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("dropping audit rows"), "{log}");
     }
 
     #[test]
