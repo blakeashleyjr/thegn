@@ -267,12 +267,8 @@ mod tests {
 
         let invalid_placeholder = dir.path().join("placeholder.md");
         fs::write(&invalid_placeholder, "Hello {arbitrary sentinel text}").unwrap();
-        let error = resolve_brief(
-            "",
-            invalid_placeholder.to_str(),
-            &["name=lane".to_string()],
-        )
-        .unwrap_err();
+        let error = resolve_brief("", invalid_placeholder.to_str(), &["name=lane".to_string()])
+            .unwrap_err();
         let shown = crate::user_error_message(&error);
         assert!(shown.contains("placeholder"), "{shown}");
         assert!(shown.contains("placeholder.md"), "{shown}");

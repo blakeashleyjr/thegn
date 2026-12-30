@@ -106,27 +106,27 @@ ready to land.
 
 ## A day with thegn
 
-| Task | Plain Git and terminal tools | In thegn |
-| --- | --- | --- |
-| Create a branch workspace and start a program | `git worktree add -b feature ../feature`; start a shell or agent in a terminal | `Alt-w`, then choose a shell, configured agent, or tool |
-| See your open worktrees | Track terminal windows and directories yourself | Projects and worktrees appear in the sidebar; `Alt-1..9` jumps to a worktree |
-| Read the branch diff and PR state | `git diff`; open your forge separately | `Alt-.` opens the diff and PR panel |
-| Keep a process running while detached | In tmux, press `Ctrl-b d` | Open the command palette and choose `detach`; the pane daemon keeps processes available to reattach |
-| Isolate an interactive pane | Start it with `bwrap ...` or `podman run ...` | Set `[sandbox] profile = "standard"` for the default accident guard |
-| Land a finished branch | Run `git merge --no-ff feature` and your configured gate | Configure a `gate_command`, then run `thegn merge add` and `thegn merge drain` ([gate requirements](docs/help/merge-queue.md#the-gate)) |
+| Task                                          | Plain Git and terminal tools                                                   | In thegn                                                                                                                                |
+| --------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Create a branch workspace and start a program | `git worktree add -b feature ../feature`; start a shell or agent in a terminal | `Alt-w`, then choose a shell, configured agent, or tool                                                                                 |
+| See your open worktrees                       | Track terminal windows and directories yourself                                | Projects and worktrees appear in the sidebar; `Alt-1..9` jumps to a worktree                                                            |
+| Read the branch diff and PR state             | `git diff`; open your forge separately                                         | `Alt-.` opens the diff and PR panel                                                                                                     |
+| Keep a process running while detached         | In tmux, press `Ctrl-b d`                                                      | Open the command palette and choose `detach`; the pane daemon keeps processes available to reattach                                     |
+| Isolate an interactive pane                   | Start it with `bwrap ...` or `podman run ...`                                  | Set `[sandbox] profile = "standard"` for the default accident guard                                                                     |
+| Land a finished branch                        | Run `git merge --no-ff feature` and your configured gate                       | Configure a `gate_command`, then run `thegn merge add` and `thegn merge drain` ([gate requirements](docs/help/merge-queue.md#the-gate)) |
 
 The demo uses `Alt-p` for a smart split, `Alt-n` to split down, and `Alt-x` to close the focused
 pane or tab. `Alt-X` removes the worktree while keeping its branch.
 
 ## Features
 
-| | |
-| --- | --- |
-| **Worktrees and panes** — a project sidebar, worktree tabs, and split terminals in one session. | ![Parallel worktrees](docs/assets/demo/02-worktrees.png) |
-| **Review in context** — the focused branch's diff, pull request, and CI state. | ![Diff and pull request review](docs/assets/demo/04-review.png) |
-| **Sandboxed panes** — interactive processes run under a selected sandbox profile. | ![Sandbox admission and policy](docs/assets/demo/07-sandbox.png) |
-| **Local merge queue** — fold branches one at a time and advance the target only after the configured gate passes. | ![Merge queue](docs/assets/demo/05-merge-queue.png) |
-| **Search terminal output** — search across panes in the active worktree and jump to a match. | ![Cross-pane search](docs/assets/demo/08-search.png) |
+|                                                                                                                   |                                                                  |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Worktrees and panes** — a project sidebar, worktree tabs, and split terminals in one session.                   | ![Parallel worktrees](docs/assets/demo/02-worktrees.png)         |
+| **Review in context** — the focused branch's diff, pull request, and CI state.                                    | ![Diff and pull request review](docs/assets/demo/04-review.png)  |
+| **Sandboxed panes** — interactive processes run under a selected sandbox profile.                                 | ![Sandbox admission and policy](docs/assets/demo/07-sandbox.png) |
+| **Local merge queue** — fold branches one at a time and advance the target only after the configured gate passes. | ![Merge queue](docs/assets/demo/05-merge-queue.png)              |
+| **Search terminal output** — search across panes in the active worktree and jump to a match.                      | ![Cross-pane search](docs/assets/demo/08-search.png)             |
 
 ## Sandbox: what it does and does not stop
 
@@ -200,36 +200,45 @@ tarball (once published; see [Prebuilt binary](#prebuilt-binary-no-nix)).
 ```nix
 # flake.nix inputs: pin the SAME release tag in both (the latest release tag)
 thegn.url = "github:blakeashleyjr/thegn/v<version>";
-thegn-release.url = "github:blakeashleyjr/thegn/v<version>";
+thegn-release = {
+  url = "https://github.com/blakeashleyjr/thegn/releases/download/v<version>/thegn-v<version>-x86_64-unknown-linux-gnu.tar.gz";
+  flake = false;
+};
 
 # home-manager config
 imports = [ inputs.thegn.homeManagerModules.default ];
 programs.thegn = {
   enable = true;
   manageConfig = false;  # keep your hand-edited ~/.config/thegn/config.toml
-  package = inputs.thegn-release.legacyPackages.${pkgs.stdenv.hostPlatform.system}.releasePackage;
+  package = inputs.thegn.legacyPackages.${pkgs.stdenv.hostPlatform.system}.releasePackage inputs.thegn-release;
   worktreesDir = "/home/you/worktrees";
   repoRoots = [ "/home/you/code" "/home/you/src" ];  # scanned by the repo picker
   baseBranch = "auto";
 };
 ```
 
-`releasePackage` is the gnu release archive of a PUBLISHED release (not a
-draft). With `manageConfig = false` the module installs the package and desktop
+`releasePackage` is a function: it takes the unpacked gnu archive of a PUBLISHED
+release (not a draft) and wraps the prebuilt `thegn` with its runtime tools.
+`legacyPackages` exists only on `x86_64-linux`, so the recipe evaluates only
+there; gate it in your system flake.
+
+With `manageConfig = false` the module installs the package and desktop
 entry but does not generate or overwrite the config; leave it at its default
 (`true`) to have home-manager generate the config from the options above
 (`agents`, `keymap` and the rest).
 
-To move to a new release, bump the tag in both inputs and rebuild:
+To move to a new release, bump the tag in both inputs (three places: the `thegn`
+url and twice in the `thegn-release` archive URL), then update the lock and
+rebuild:
 
 ```sh
-nix flake lock --override-input thegn github:blakeashleyjr/thegn/v<version> \
-  --override-input thegn-release github:blakeashleyjr/thegn/v<version>
+# after editing both inputs in flake.nix to the new v<version>:
+nix flake update thegn thegn-release
 sudo nixos-rebuild switch --flake .#<host>
 ```
 
 The module installs a desktop entry, so the app launcher starts the stable
-`thegn`. The release archive is x86_64 Linux only; gate it in your system flake.
+`thegn`.
 
 Or just the binary: `nix profile install github:blakeashleyjr/thegn`.
 
@@ -653,7 +662,7 @@ you run `thegn voice setup` or set `[voice] enabled = true`. Native dictation is
 available in the Nix package and macOS Apple silicon release, but not in the
 Linux/musl tarballs.
 
-Enable them with `THEGN_CHANNEL=dev`, or install the dev build
+Enable them with `channel = "dev"` in `config.toml`, or install the dev build
 (`nix run github:blakeashleyjr/thegn#dev` / `nix profile install
 github:blakeashleyjr/thegn#dev`, which lands as `thegn-dev` alongside a stable
 install). `thegn doctor` prints which channel you are on and what is clamped. On

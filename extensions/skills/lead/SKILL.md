@@ -69,7 +69,16 @@ issue that is already active. Then:
 2. `sessions_open` with an `agent` and a `prompt` starts the worker in its
    worktree. The prompt is the task description; keep it self-contained.
 
-Concurrency is your judgement; start small.
+Use the coder, reviewer and base listed under "Worker defaults" at the end of
+this file, unless the human names others. Workers branch from the base, and
+reviews compare against it.
+
+Concurrency is bounded by the lane budget, which you share with automation and
+the operator's own launches: `[automations] max_concurrent_lanes` active lanes
+and `max_spawns_per_day` new lanes a day. The review and fix sessions of a lane
+that already ran do not use up daily spawns. A refusal names the key that caused
+it. Do not retry it in a loop: wait for a lane to finish, or tell the human which
+limit was reached.
 
 ### Answering a blocked worker
 

@@ -1,0 +1,13 @@
+{
+  "change": "ignore-thegn-metadata-when-pruning",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2783",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Worktree prune treats untracked paths under the worktree's own .thegn/ directory as clean, so merged worktrees prune without --force.",
+  "delivered_at": "2026-11-28"
+}

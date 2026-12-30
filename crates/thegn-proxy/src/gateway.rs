@@ -198,7 +198,9 @@ where
 {
     let major = u16::deserialize(deserializer)?;
     if major != GATEWAY_API_MAJOR {
-        return Err(serde::de::Error::custom("unsupported gateway hook API major"));
+        return Err(serde::de::Error::custom(
+            "unsupported gateway hook API major",
+        ));
     }
     Ok(major)
 }
@@ -261,7 +263,9 @@ where
             key.len() > MAX_RESPONSE_ANNOTATION_BYTES || value.len() > MAX_RESPONSE_ANNOTATION_BYTES
         })
     {
-        return Err(serde::de::Error::custom("response annotations exceed v1 bounds"));
+        return Err(serde::de::Error::custom(
+            "response annotations exceed v1 bounds",
+        ));
     }
     Ok(annotations)
 }
@@ -336,7 +340,10 @@ impl RequestRedactRequest {
     /// Validates the API version and concrete request-only locators.
     pub fn validate(&self) -> Result<(), String> {
         if self.api_major != GATEWAY_API_MAJOR {
-            return Err(format!("unsupported gateway hook API major {}", self.api_major));
+            return Err(format!(
+                "unsupported gateway hook API major {}",
+                self.api_major
+            ));
         }
         let mut paths = BTreeSet::new();
         for field in &self.fields {
@@ -437,14 +444,19 @@ impl ResponseObserveRequest {
     /// Validates the API version, HTTP status and allowlisted header names.
     pub fn validate(&self) -> Result<(), String> {
         if self.api_major != GATEWAY_API_MAJOR {
-            return Err(format!("unsupported gateway hook API major {}", self.api_major));
+            return Err(format!(
+                "unsupported gateway hook API major {}",
+                self.api_major
+            ));
         }
         if !(100..=599).contains(&self.status) {
             return Err("invalid response status".into());
         }
-        if self.headers.keys().any(|name| {
-            !RESPONSE_HEADER_ALLOWLIST.contains(&name.as_str())
-        }) {
+        if self
+            .headers
+            .keys()
+            .any(|name| !RESPONSE_HEADER_ALLOWLIST.contains(&name.as_str()))
+        {
             return Err("response observation contains a non-allowlisted header".into());
         }
         Ok(())
@@ -517,10 +529,14 @@ impl<'de> Deserialize<'de> for CompletionSinkResult {
         }
         let value = serde_json::Value::deserialize(deserializer)?;
         if !value.is_object() {
-            return Err(serde::de::Error::custom("completion result must be an object"));
+            return Err(serde::de::Error::custom(
+                "completion result must be an object",
+            ));
         }
         let wire: Wire = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self { acknowledged: wire.acknowledged })
+        Ok(Self {
+            acknowledged: wire.acknowledged,
+        })
     }
 }
 
@@ -577,16 +593,25 @@ mod tests {
                         .filter_map(serde_json::Value::as_str)
                         .any(|kind| schema_type_matches(kind, instance))
                 });
-            assert!(type_matches, "{instance} does not match schema type {expected}");
+            assert!(
+                type_matches,
+                "{instance} does not match schema type {expected}"
+            );
         }
         if let Some(expected) = schema.get("const") {
             assert_eq!(instance, expected);
         }
         if let Some(values) = schema.get("enum").and_then(serde_json::Value::as_array) {
-            assert!(values.contains(instance), "{instance} is not in enum {values:?}");
+            assert!(
+                values.contains(instance),
+                "{instance} is not in enum {values:?}"
+            );
         }
         if let Some(one_of) = schema.get("oneOf").and_then(serde_json::Value::as_array) {
-            let matches = one_of.iter().filter(|subschema| schema_matches(subschema, instance)).count();
+            let matches = one_of
+                .iter()
+                .filter(|subschema| schema_matches(subschema, instance))
+                .count();
             assert_eq!(matches, 1, "{instance} must match exactly one oneOf schema");
         }
         if let Some(all_of) = schema.get("allOf").and_then(serde_json::Value::as_array) {
@@ -605,16 +630,21 @@ mod tests {
         if let Some(object) = instance.as_object() {
             if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
                 for name in required.iter().filter_map(serde_json::Value::as_str) {
-                    assert!(object.contains_key(name), "missing schema-required property {name}");
+                    assert!(
+                        object.contains_key(name),
+                        "missing schema-required property {name}"
+                    );
                 }
             }
-            let properties = schema.get("properties").and_then(serde_json::Value::as_object);
+            let properties = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object);
             if schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
                 for name in object.keys() {
                     assert!(
-                    properties.is_some_and(|props| props.contains_key(name)),
-                    "unexpected property {name}"
-                );
+                        properties.is_some_and(|props| props.contains_key(name)),
+                        "unexpected property {name}"
+                    );
                 }
             }
             if let Some(properties) = properties {
@@ -624,7 +654,10 @@ mod tests {
                     }
                 }
             }
-            if let Some(maximum) = schema.get("maxProperties").and_then(serde_json::Value::as_u64) {
+            if let Some(maximum) = schema
+                .get("maxProperties")
+                .and_then(serde_json::Value::as_u64)
+            {
                 assert!(object.len() as u64 <= maximum);
             }
             if let Some(pattern) = schema
@@ -632,9 +665,16 @@ mod tests {
                 .and_then(|value| value.get("maxLength"))
                 .and_then(serde_json::Value::as_u64)
             {
-                assert!(object.keys().all(|key| key.chars().count() as u64 <= pattern));
+                assert!(
+                    object
+                        .keys()
+                        .all(|key| key.chars().count() as u64 <= pattern)
+                );
             }
-            if let Some(subschema) = schema.get("additionalProperties").filter(|schema| !schema.is_boolean()) {
+            if let Some(subschema) = schema
+                .get("additionalProperties")
+                .filter(|schema| !schema.is_boolean())
+            {
                 for value in object.values() {
                     assert_schema_accepts(subschema, value);
                 }
@@ -688,7 +728,10 @@ mod tests {
             {
                 return false;
             }
-            if let Some(properties) = schema.get("properties").and_then(serde_json::Value::as_object) {
+            if let Some(properties) = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            {
                 for (key, subschema) in properties {
                     if let Some(value) = object.get(key)
                         && !schema_matches(subschema, value)
@@ -711,7 +754,6 @@ mod tests {
         let typed: T = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(serde_json::to_value(typed).unwrap(), input);
     }
-
 
     #[test]
     fn gateway_config_rejects_unknown_versions_keys_capabilities_and_fields() {
@@ -774,38 +816,85 @@ mod tests {
     #[test]
     fn every_wire_fixture_validates_against_schema_and_rust_snapshot() {
         let groups = [
-            ("request-redact", "../schemas/request-redact-request-v1.schema.json", "../schemas/request-redact-result-v1.schema.json"),
-            ("route-advise", "../schemas/route-advise-request-v1.schema.json", "../schemas/route-advise-result-v1.schema.json"),
-            ("response-observe", "../schemas/response-observe-request-v1.schema.json", "../schemas/response-observe-result-v1.schema.json"),
-            ("completion-sink", "../schemas/completion-sink-request-v1.schema.json", "../schemas/completion-sink-result-v1.schema.json"),
+            (
+                "request-redact",
+                "../schemas/request-redact-request-v1.schema.json",
+                "../schemas/request-redact-result-v1.schema.json",
+            ),
+            (
+                "route-advise",
+                "../schemas/route-advise-request-v1.schema.json",
+                "../schemas/route-advise-result-v1.schema.json",
+            ),
+            (
+                "response-observe",
+                "../schemas/response-observe-request-v1.schema.json",
+                "../schemas/response-observe-result-v1.schema.json",
+            ),
+            (
+                "completion-sink",
+                "../schemas/completion-sink-request-v1.schema.json",
+                "../schemas/completion-sink-result-v1.schema.json",
+            ),
         ];
         for (fixture, request_schema, result_schema) in groups {
             let content = match fixture {
-                "request-redact" => include_str!("../tests/fixtures/gateway-v1/request-redact.ndjson"),
+                "request-redact" => {
+                    include_str!("../tests/fixtures/gateway-v1/request-redact.ndjson")
+                }
                 "route-advise" => include_str!("../tests/fixtures/gateway-v1/route-advise.ndjson"),
-                "response-observe" => include_str!("../tests/fixtures/gateway-v1/response-observe.ndjson"),
+                "response-observe" => {
+                    include_str!("../tests/fixtures/gateway-v1/response-observe.ndjson")
+                }
                 _ => include_str!("../tests/fixtures/gateway-v1/completion-sink.ndjson"),
             };
             let lines = fixture_lines(content);
             let request_schema = match request_schema {
-                "../schemas/request-redact-request-v1.schema.json" => include_str!("../schemas/request-redact-request-v1.schema.json"),
-                "../schemas/route-advise-request-v1.schema.json" => include_str!("../schemas/route-advise-request-v1.schema.json"),
-                "../schemas/response-observe-request-v1.schema.json" => include_str!("../schemas/response-observe-request-v1.schema.json"),
+                "../schemas/request-redact-request-v1.schema.json" => {
+                    include_str!("../schemas/request-redact-request-v1.schema.json")
+                }
+                "../schemas/route-advise-request-v1.schema.json" => {
+                    include_str!("../schemas/route-advise-request-v1.schema.json")
+                }
+                "../schemas/response-observe-request-v1.schema.json" => {
+                    include_str!("../schemas/response-observe-request-v1.schema.json")
+                }
                 _ => include_str!("../schemas/completion-sink-request-v1.schema.json"),
             };
             let result_schema = match result_schema {
-                "../schemas/request-redact-result-v1.schema.json" => include_str!("../schemas/request-redact-result-v1.schema.json"),
-                "../schemas/route-advise-result-v1.schema.json" => include_str!("../schemas/route-advise-result-v1.schema.json"),
-                "../schemas/response-observe-result-v1.schema.json" => include_str!("../schemas/response-observe-result-v1.schema.json"),
+                "../schemas/request-redact-result-v1.schema.json" => {
+                    include_str!("../schemas/request-redact-result-v1.schema.json")
+                }
+                "../schemas/route-advise-result-v1.schema.json" => {
+                    include_str!("../schemas/route-advise-result-v1.schema.json")
+                }
+                "../schemas/response-observe-result-v1.schema.json" => {
+                    include_str!("../schemas/response-observe-result-v1.schema.json")
+                }
                 _ => include_str!("../schemas/completion-sink-result-v1.schema.json"),
             };
             match fixture {
-                "request-redact" => { assert_snapshot::<RequestRedactRequest>(lines[0], request_schema); assert_snapshot::<RequestRedactResult>(lines[1], result_schema); }
-                "route-advise" => { assert_snapshot::<RouteAdviseRequest>(lines[0], request_schema); assert_snapshot::<RouteAdviseResult>(lines[1], result_schema); }
-                "response-observe" => { assert_snapshot::<ResponseObserveRequest>(lines[0], request_schema); assert_snapshot::<ResponseObserveResult>(lines[1], result_schema); }
-                _ => { assert_snapshot::<CompletionSinkRequest>(lines[0], request_schema); assert_snapshot::<CompletionSinkResult>(lines[1], result_schema); }
+                "request-redact" => {
+                    assert_snapshot::<RequestRedactRequest>(lines[0], request_schema);
+                    assert_snapshot::<RequestRedactResult>(lines[1], result_schema);
+                }
+                "route-advise" => {
+                    assert_snapshot::<RouteAdviseRequest>(lines[0], request_schema);
+                    assert_snapshot::<RouteAdviseResult>(lines[1], result_schema);
+                }
+                "response-observe" => {
+                    assert_snapshot::<ResponseObserveRequest>(lines[0], request_schema);
+                    assert_snapshot::<ResponseObserveResult>(lines[1], result_schema);
+                }
+                _ => {
+                    assert_snapshot::<CompletionSinkRequest>(lines[0], request_schema);
+                    assert_snapshot::<CompletionSinkResult>(lines[1], result_schema);
+                }
             }
-            assert_snapshot::<GatewayError>(lines[2], include_str!("../schemas/error-v1.schema.json"));
+            assert_snapshot::<GatewayError>(
+                lines[2],
+                include_str!("../schemas/error-v1.schema.json"),
+            );
         }
     }
 
@@ -848,34 +937,43 @@ mod tests {
         assert_eq!(result.replacements.len(), 1);
         assert_eq!(result.replacements[0].path, "request.messages[0].content");
         assert_eq!(result.replacements[0].value.as_deref(), Some("[redacted]"));
-        assert!(serde_json::from_str::<GrantedContentField>(
-            r#"{"path":"response.body","value":"private"}"#
-        )
-        .is_err());
-        assert!(serde_json::from_str::<ContentReplacement>(
-            r#"{"path":"request.messages[0].content"}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<GrantedContentField>(
+                r#"{"path":"response.body","value":"private"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ContentReplacement>(r#"{"path":"request.messages[0].content"}"#)
+                .is_err()
+        );
     }
 
     #[test]
     fn response_observation_rejects_secret_headers_and_unbounded_annotations() {
         let request: ResponseObserveRequest = serde_json::from_str(
-            fixture_lines(include_str!("../tests/fixtures/gateway-v1/response-observe.ndjson"))[0],
+            fixture_lines(include_str!(
+                "../tests/fixtures/gateway-v1/response-observe.ndjson"
+            ))[0],
         )
         .unwrap();
         request.validate().unwrap();
         let secret_header = r#"{"api_major":1,"request_id":"req","status":200,"headers":{"authorization":"secret"},"usage":{},"event_kinds":[]}"#;
         assert!(serde_json::from_str::<ResponseObserveRequest>(secret_header).is_err());
-        let oversized = serde_json::json!({"annotations":{"x":"a".repeat(MAX_RESPONSE_ANNOTATION_BYTES + 1)}});
+        let oversized =
+            serde_json::json!({"annotations":{"x":"a".repeat(MAX_RESPONSE_ANNOTATION_BYTES + 1)}});
         assert!(serde_json::from_value::<ResponseObserveResult>(oversized).is_err());
-        let too_many = serde_json::Value::Object((0..=MAX_RESPONSE_ANNOTATIONS)
-            .map(|index| (format!("k{index}"), serde_json::Value::String("v".into())))
-            .collect());
-        assert!(serde_json::from_value::<ResponseObserveResult>(
-            serde_json::json!({"annotations":too_many})
-        )
-        .is_err());
+        let too_many = serde_json::Value::Object(
+            (0..=MAX_RESPONSE_ANNOTATIONS)
+                .map(|index| (format!("k{index}"), serde_json::Value::String("v".into())))
+                .collect(),
+        );
+        assert!(
+            serde_json::from_value::<ResponseObserveResult>(
+                serde_json::json!({"annotations":too_many})
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -886,7 +984,13 @@ mod tests {
             {"class":"response.observe","executable":"hook","api_major":1,"failure_policy":"skip","capabilities":["response.observe"],"granted_fields":["response.body"]},
             {"class":"completion.sink","executable":"hook","api_major":1,"failure_policy":"retry-best-effort","capabilities":["completion.sink"],"granted_fields":["completion.content"]}
         ]}});
-        assert_eq!(GatewayConfig::from_proxy_document(&valid).unwrap().hooks.len(), 4);
+        assert_eq!(
+            GatewayConfig::from_proxy_document(&valid)
+                .unwrap()
+                .hooks
+                .len(),
+            4
+        );
         let config_schema: serde_json::Value =
             serde_json::from_str(include_str!("../schemas/gateway-config-v1.schema.json")).unwrap();
         assert_schema_accepts(&config_schema, &valid["gateway_hooks"]);
@@ -910,10 +1014,12 @@ mod tests {
 
     #[test]
     fn wire_decoders_reject_wrong_major_status_and_nested_sequences() {
-        assert!(serde_json::from_str::<RequestRedactRequest>(
-            r#"{"api_major":2,"request_id":"r","fields":[]}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<RequestRedactRequest>(
+                r#"{"api_major":2,"request_id":"r","fields":[]}"#
+            )
+            .is_err()
+        );
         assert!(serde_json::from_str::<RouteAdviseRequest>(
             r#"{"api_major":2,"request_id":"r","model_alias":"m","protocol":"p","features":[],"eligible_lane_ids":[]}"#
         )
@@ -922,15 +1028,16 @@ mod tests {
             r#"{"api_major":1,"request_id":"r","status":0,"headers":{},"usage":{},"event_kinds":[]}"#
         )
         .is_err());
-        assert!(serde_json::from_str::<CompletionSinkRequest>(
-            r#"{"api_major":2,"request_id":"r","outcome":"ok","route_id":"r","receipt_id":"x"}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<CompletionSinkRequest>(
+                r#"{"api_major":2,"request_id":"r","outcome":"ok","route_id":"r","receipt_id":"x"}"#
+            )
+            .is_err()
+        );
         assert!(serde_json::from_str::<CompletionSinkResult>("[true]").is_err());
-        assert!(GatewayConfig::from_proxy_document(
-            &serde_json::json!({"gateway_hooks":[[]]})
-        )
-        .is_err());
+        assert!(
+            GatewayConfig::from_proxy_document(&serde_json::json!({"gateway_hooks":[[]]})).is_err()
+        );
     }
 
     #[test]
@@ -976,7 +1083,10 @@ mod tests {
         .into_iter()
         .map(|code| serde_json::to_value(code).unwrap())
         .collect::<Vec<_>>();
-        assert_eq!(error_schema["properties"]["code"]["enum"], serde_json::json!(rust_error_codes));
+        assert_eq!(
+            error_schema["properties"]["code"]["enum"],
+            serde_json::json!(rust_error_codes)
+        );
 
         let redact = fixture_lines(include_str!(
             "../tests/fixtures/gateway-v1/request-redact.ndjson"

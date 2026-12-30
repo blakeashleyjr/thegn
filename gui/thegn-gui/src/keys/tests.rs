@@ -739,7 +739,10 @@ fn a_second_key_releases_the_first_with_its_own_modifiers() {
     g.on_modifiers(Mods::ALT);
     g.on_key(fact('1'), None, true);
     let first = g.on_key(fact('x'), None, true).unwrap();
-    assert_eq!(palette_feed(&first), Feed::Action(UiAction::SwitchTab(0)));
+    assert_eq!(
+        palette_feed(&first),
+        Feed::Action(UiAction::SummonWorktree(1))
+    );
     assert!(g.flush().is_some());
 }
 

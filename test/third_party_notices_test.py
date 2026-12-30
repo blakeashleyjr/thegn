@@ -142,6 +142,18 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertIn("cannot read cargo metadata", stderr.getvalue())
 
+    def test_cargo_metadata_covers_optional_features(self):
+        completed = mock.Mock(returncode=0, stdout=json.dumps(fixture_metadata()), stderr="")
+        with tempfile.TemporaryDirectory() as temporary:
+            output_path = Path(temporary) / "notices.md"
+            with mock.patch.object(notices.subprocess, "run", return_value=completed) as run:
+                self.assertEqual(notices.main(["--output", str(output_path)]), 0)
+
+        command = run.call_args.args[0]
+        self.assertEqual(command[:2], ["cargo", "metadata"])
+        for flag in ("--all-features", "--locked", "--offline"):
+            self.assertIn(flag, command)
+
     def test_script_never_shells_out_when_metadata_is_given(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -203,6 +215,14 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertEqual(sorted(by_name), ["ghost", "serde"])
         self.assertEqual(by_name["serde"]["license"], "MIT OR Apache-2.0")
         self.assertEqual(by_name["ghost"]["license"], "UNKNOWN")
+
+    def test_lock_packages_include_every_vendored_crate(self):
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+
+        by_name = {item["name"]: item for item in notices.lock_packages(lock, [])}
+
+        self.assertEqual(by_name["alacritty_terminal"]["license"], "Apache-2.0")
+        self.assertEqual(by_name["termwiz"]["license"], "MIT")
 
 
 if __name__ == "__main__":

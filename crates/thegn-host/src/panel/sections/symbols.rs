@@ -271,6 +271,12 @@ pub(crate) fn lsp_busy_note(what: &str) -> String {
     format!("{what}: language server busy (too many queued requests for this worktree); try again")
 }
 
+pub(crate) const LSP_REMOTE_NOTE: &str = "no language server for remote worktrees";
+
+pub(crate) fn lsp_remote_note(what: &str) -> String {
+    format!("{what}: {LSP_REMOTE_NOTE}")
+}
+
 pub(crate) fn picker_open(ui: &super::super::PanelUi, panel: &super::super::PanelData) -> bool {
     ui.symbols_picker || panel.symbols_file.is_empty()
 }
@@ -281,11 +287,14 @@ pub(crate) fn refs_note(
     server: bool,
     n: usize,
     overloaded: bool,
+    remote: bool,
 ) -> String {
     if overloaded {
         lsp_busy_note("References")
     } else if n > 0 {
         format!("{n} references to {label}")
+    } else if remote {
+        format!("no references ({LSP_REMOTE_NOTE})")
     } else if server {
         format!("no references to {label}")
     } else {
@@ -708,7 +717,7 @@ mod tests {
 
     #[test]
     fn empty_refs_without_server_names_the_extension() {
-        let note = refs_note("Widget", "src/widget.rs", false, 0, false);
+        let note = refs_note("Widget", "src/widget.rs", false, 0, false, false);
         assert!(note.contains("no language server for .rs"));
         assert!(!note.contains("no symbols in this file"));
         let model = FrameModel {
@@ -730,9 +739,22 @@ mod tests {
 
     #[test]
     fn refs_note_reports_a_busy_server_not_a_missing_one() {
-        let note = refs_note("f", "a.rs", false, 0, true);
+        let note = refs_note("f", "a.rs", false, 0, true, false);
         assert!(note.contains("busy"));
         assert!(!note.contains("no language server"));
+    }
+
+    #[test]
+    fn refs_note_names_remote_worktrees() {
+        assert_eq!(
+            refs_note("W", "a.rs", false, 0, false, true),
+            "no references (no language server for remote worktrees)"
+        );
+        assert!(refs_note("W", "a.rs", false, 0, true, true).contains("busy"));
+        assert_eq!(
+            lsp_remote_note("Hover"),
+            "Hover: no language server for remote worktrees"
+        );
     }
 
     #[test]

@@ -1,0 +1,16 @@
+{
+  "change": "pairing-device-columns",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-3141",
+      "project": "Client API & Remote Access"
+    },
+    {
+      "issue": "THE-3142",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "THE-3141 storage is integrated as schema v136 through THE-3142; the THE-3141 pair-list device column and JSON fields are implemented; remote verification remains open."
+}

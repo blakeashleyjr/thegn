@@ -343,8 +343,14 @@ mod tests {
             options: BTreeMap::new(),
         };
         let script = install_script(&f, "root");
-        assert!(script.contains("_tg_ref=ghcr.io/x/y@sha256:abc"), "{script}");
-        assert!(!script.contains("_tg_ref=ghcr.io/x/y:sha256:abc"), "{script}");
+        assert!(
+            script.contains("_tg_ref=ghcr.io/x/y@sha256:abc"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("_tg_ref=ghcr.io/x/y:sha256:abc"),
+            "{script}"
+        );
     }
 
     #[test]

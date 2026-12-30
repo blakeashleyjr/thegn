@@ -14,6 +14,6 @@ window "thegn"
       listboxoption "Resize pane left, Ctrl+Shift+Space Shift+Left" (actionable)
       listboxoption "Swap pane left, Ctrl+Shift+Space Ctrl+Left" (actionable)
       listboxoption "Quit, Ctrl+Shift+Q · Ctrl+Shift+Space Q" (actionable)
-      listboxoption "Command palette, Ctrl+Shift+P · Ctrl+K · F1 · Alt+P · Ctrl+Shift+Space P" (actionable)
+      listboxoption "Command palette, Ctrl+Shift+P · Ctrl+Space · F1 · Alt+P · Ctrl+Shift+Space P" (actionable)
       listboxoption "Zoom in (terminal font), Ctrl+Shift+Plus · Ctrl+Shift+= · Ctrl+= · Ctrl+Plus · Ctrl+Shift+Space = · Ctrl+Shift+Space Shift+Plus" (actionable)
       listboxoption "Focus pane left, Alt+Left · Ctrl+Shift+Space H · Ctrl+Shift+Space Left" (actionable)

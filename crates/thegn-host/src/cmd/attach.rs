@@ -243,10 +243,7 @@ async fn pump<W: std::io::Write>(
 }
 
 /// The bytes for one decoded key in the attached program's cursor-key mode.
-fn key_bytes_for_modes(
-    k: &KeyEvent,
-    modes: &crate::sprite_bridge::RemoteModes,
-) -> Option<Vec<u8>> {
+fn key_bytes_for_modes(k: &KeyEvent, modes: &crate::sprite_bridge::RemoteModes) -> Option<Vec<u8>> {
     crate::input::key_bytes_mode(&k.key, k.modifiers, modes.app_cursor)
 }
 
@@ -455,22 +452,22 @@ mod tests {
     async fn stdout_write_error_releases_full_input_queue_before_return() {
         let (frame_tx, mut frames) = tokio::sync::mpsc::channel(4);
         let (tty_tx, tty_rx) = tokio::sync::mpsc::channel::<FromTty>(256);
-        let (control, _control_rx) = tokio::sync::mpsc::channel(4);
+        // Nothing drains this queue and `select!` may take many keys before the
+        // frame, so it must hold them all: a full one parks the pump for good.
+        let (control, _control_rx) = tokio::sync::mpsc::channel(512);
         for _ in 0..256 {
             tty_tx
-                .try_send(FromTty::Key(key(
-                    KeyCode::Char('x'),
-                    Modifiers::NONE,
-                )))
+                .try_send(FromTty::Key(key(KeyCode::Char('x'), Modifiers::NONE)))
                 .expect("fill tty queue");
         }
         let restored = Arc::new(AtomicBool::new(false));
         let thread_restored = restored.clone();
         let input_thread = std::thread::spawn(move || {
-            let _ = tty_tx.blocking_send(FromTty::Key(key(
-                KeyCode::Char('y'),
-                Modifiers::NONE,
-            )));
+            // Refill whatever the pump took: only a dropped receiver ends this.
+            while tty_tx
+                .blocking_send(FromTty::Key(key(KeyCode::Char('y'), Modifiers::NONE)))
+                .is_ok()
+            {}
             thread_restored.store(true, Ordering::SeqCst);
         });
         frame_tx.send(delta(b"hello")).await.expect("queue frame");

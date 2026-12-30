@@ -1204,10 +1204,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             remaining,
-            vec![
-                ("process_failed".to_string(), 1),
-                ("unread".to_string(), 0),
-            ]
+            vec![("process_failed".to_string(), 1), ("unread".to_string(), 0),]
         );
     }
 

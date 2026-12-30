@@ -307,4 +307,3 @@ deadlines SHALL record global failure evidence.
 - **WHEN** the wizard adds a `github` forge
 - **THEN** its host and token are written empty
 - **AND** an existing entry of the same name that changes kind loses its previous host and token
-

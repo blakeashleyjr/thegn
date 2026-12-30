@@ -23,6 +23,27 @@ parallel background reads and clear `git_pending` in a later frame.
 - **THEN** the first body arrives with `git_pending` set on those rows before
   their Git reads finish, and later bodies clear it as facts are cached
 
+### Requirement: The sidebar body stays compact and readable by older clients
+
+The sidebar body SHALL carry each workspace's display name and kind once, in a
+`workspaces` table that rows reference by index. Every row SHALL carry its id,
+path, tab name, repository root and workspace slug, so a client that predates
+the table can build the full tree, and SHALL omit any other field that holds its
+default value. Rows SHALL be sent in manual order within each repository, and
+SHALL NOT carry a separate position or creation time.
+
+#### Scenario: A large fleet fits one frame
+
+- **WHEN** the daemon builds the sidebar for 2500 worktrees across ten
+  workspaces with typical managed paths, an observed sandbox backend on every
+  row, and Git, PR and CI facts
+- **THEN** the body fits one wire frame with every row and is not truncated
+
+#### Scenario: A body from an older daemon keeps its labels
+
+- **WHEN** a client reads a body with no `workspaces` table
+- **THEN** it takes the workspace name and kind from the row itself
+
 ### Requirement: Worktree name emphasis explains unread agent state
 
 Worktree-name bolding SHALL default to unread agent turns that have finished
@@ -398,6 +419,25 @@ drag, the drop-out happens when the gesture becomes real (the first pointer
 sample that moved), not on the press. `Esc` while a width drag is in flight
 MUST cancel it, restoring the pre-drag width and persisting nothing; Esc
 never half-applies.
+
+Below the sidebar's minimum window width (76 columns) the full tree
+auto-hides. There `focus-sidebar` SHALL open the full tree as a temporary
+overlay at a fixed readable width, with the panel stepping aside, whatever
+mode is saved. The overlay SHALL close when a row is activated, when focus
+leaves the sidebar, when the mode toggle is used, or when the window grows
+to the minimum. It MUST NOT change or persist the sidebar mode, and MUST
+refuse width adjustments.
+
+#### Scenario: A phone-width terminal shows worktree names
+
+- **WHEN** the user runs `focus-sidebar` on a 45x25 terminal
+- **THEN** the full tree is shown with readable worktree names
+- **AND** the saved sidebar mode is unchanged
+
+#### Scenario: Selecting a row closes the narrow overlay
+
+- **WHEN** the narrow overlay is open and the user activates a worktree row
+- **THEN** focus moves to the center and the overlay closes
 
 #### Scenario: Nudge, drag, and config agree on one width
 

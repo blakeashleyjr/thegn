@@ -21,9 +21,9 @@
 # and related confinement, egress, plugin, preset, and escalation features are
 # experimental. `thegn doctor` lists each feature's channel status.
 # To enable the experimental subsystems, run the dev build (`nix run .#dev`,
-# installed as `thegn-dev`) or set THEGN_CHANNEL=dev for one run. It prints the
-# resolved channel and which features it allows. There is no config
-# key for the channel — it is a property of the binary/env, not the config file.
+# installed as `thegn-dev`), the dev instance (`just live`), or set the root
+# `channel` key below. `thegn doctor` prints the resolved channel and which
+# features it allows. THEGN_CHANNEL cannot override an installed instance.
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
 # Nothing here is a config key — these are the four things that bite on macOS
@@ -75,6 +75,12 @@ branch_prefix = "tg/"
 # An explicit `wt new --folder` takes precedence; omit this to leave them unfiled.
 # default_folder = "Agents"
 
+# Release channel of this instance: "stable" | "dev". Omit it for the default
+# (the stable instance runs stable, the dev instance runs dev). Read only from
+# this file, at startup: profile overlays, --config, --set and .thegn.toml do
+# not change the channel, and a THEGN_CHANNEL that disagrees is ignored.
+# channel = "dev"
+
 # Picker UI: "auto" | "gum" | "fzf" | "select"
 picker = "auto"
 
@@ -95,9 +101,11 @@ auto_suspend_secs = 300
 
 # ── Overriding any setting at runtime ─────────────────────────────────────────
 # Precedence (low → high): built-in defaults < this file < THEGN_* env vars
-#   < CLI flags. Override any key for one run with THEGN_<SECTION>_<KEY>, e.g.
-#     THEGN_PICKER=fzf        THEGN_SANDBOX_BACKEND=docker
-#     THEGN_LOG_LEVEL=debug   THEGN_PR_TTL=10
+#   < CLI flags. Override a key for one run with THEGN__SECTION__KEY, e.g.
+#     THEGN__PICKER=fzf       THEGN__LOG__LEVEL=debug
+#     THEGN__PR__TTL_SECS=10  THEGN__THEME__ACCENT=cyan
+# Trust, credential, isolation and spending keys are refused there: use this
+# file or --set. Older names such as THEGN_SANDBOX_BACKEND still work.
 # `thegn config show` prints the effective merged config; `thegn config
 # get <dotted.key>` prints one value; `thegn config validate` checks it.
 
@@ -1756,10 +1764,8 @@ command = "git diff"
 # resolver scheme and thegn runs the command at launch (off-loop, never
 # persisted; a failure degrades to skipping the key):
 # [secrets]
-# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
-#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
-# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
 # key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key, or keychain:ACCOUNT (macOS login Keychain); seals the managed file store
+#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
 # [secrets.resolvers]
 # pass = "pass show {ref}"        # value "pass:work/anthropic" → runs `pass show work/anthropic`
 # op   = "op read {value}"        # {value} = the full "op://vault/item/field"
@@ -2323,8 +2329,10 @@ max_concurrent = 2          # bounded off-loop actions (1..16)
 queue_capacity = 64         # pending action plans before overflow drops (1..1024)
 action_timeout_secs = 300   # per-action deadline (1..3600)
 audit_retention_per_rule = 200 # newest audit rows retained per rule (1..10000)
-max_concurrent_lanes = 2    # automation-started lanes active at once (0..64; 0 = none)
-max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = none)
+# One lane budget for every launcher: automation, the Lead and tracked
+# `thegn agent run --track`. 0 stops automation and the Lead, not the operator.
+max_concurrent_lanes = 40   # lanes active at once (0..64)
+max_spawns_per_day = 200    # new lanes and sessions per rolling 24 h (0..1000); later stages are free
 
 # One rule is exactly one normalized event (`when`) and one catalog action
 # (`then.cap`). Rules run in file order. Unknown events/caps/params, duplicate or
@@ -2429,8 +2437,8 @@ max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = n
 # queue_capacity = 64
 # action_timeout_secs = 300
 # audit_retention_per_rule = 200
-# max_concurrent_lanes = 2
-# max_spawns_per_day = 12
+# max_concurrent_lanes = 40
+# max_spawns_per_day = 200
 # [[profiles.work.automations.rules]]
 # name = "profile-rule"
 # enabled = true
@@ -4940,9 +4948,8 @@ exclude = []        # path-safe skill names to withhold, e.g. ["mq"]
 # sorts THE-N values numerically. Registry JSON renders with two-space indent,
 # preserving object member order and ending in one newline.
 [merge.strategies]
-"delivery/*.json" = "json-array-union"
-"delivery/index.json" = { strategy = "json-array-union", array_path = "entries", identity_key = "change", sort_key = "change" }
-"delivery/issues.json" = { strategy = "json-array-union", array_path = "issues", identity_key = "issue", sort_key = "issue", sort_order = "issue-number" }
+# Illustrative registry path and fields for JSON array-union configuration.
+"registry/index.json" = { strategy = "json-array-union", array_path = "entries", identity_key = "id", sort_key = "id" }
 "CHANGELOG.md" = "union"
 
 # Native Windows rejects headless agent handoffs before any queue attempt;
@@ -5494,6 +5501,9 @@ poll_interval_secs = 3
 # macos_keychain = true              # macOS only: allow login-keychain access in the Lead Seatbelt sandbox
 # token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
 # outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
+# coder = "codex"                   # [[agents]] entry the Lead opens to write code (default: the "code"/"coder" pipeline stage's agent)
+# reviewer = "claude"               # [[agents]] entry the Lead opens to review (default: the "review"/"reviewer" pipeline stage's agent)
+# base = "main"                     # branch lanes start from and are reviewed against (default: each repo's default branch)
 # preview = false                   # written by the in-app setup flow: keeps [lead] active on the stable channel (preview)
 
 # ── Voice mode (stable, opt-in) ─────────────────────────────────────────────
@@ -5615,7 +5625,7 @@ history_days = 14
 # [[usage.accounts]]
 # name = "codex-pipeline"
 # provider = "codex"
-# dir = "~/.superzej/codex-pipeline"
+# dir = "~/.codex-pipeline"
 
 # Warn as an account approaches its limit. Same knob vocabulary as
 # [stats.alerts] — sustain/repeat/clear_margin/notify_clear mean exactly what

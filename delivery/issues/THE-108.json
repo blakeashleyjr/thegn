@@ -1,0 +1,7 @@
+{
+  "issue": "THE-108",
+  "project": "Plugin UI Platform",
+  "changes": [
+    "add-ui-component-contract"
+  ]
+}

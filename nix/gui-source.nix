@@ -19,6 +19,8 @@
 #   - `test/action-routes.tsv`       `thegn-proto`'s `action_authz` (the one shared
 #                                    action -> verb route table) `include_str!`s it
 #                                    in non-test code
+#   - `test/tui-default-chords.tsv`  the TUI's default chords, which the help
+#                                    rewrites to the GUI's (`actions/tui.rs`)
 # Nothing else in those crates `include_str!`s from outside itself outside
 # `#[cfg(test)]` (checked), and the bundled fonts are under
 # `gui/thegn-gfx/fonts`, so there is no further entry to list. If a non-test
@@ -42,6 +44,7 @@
     "crates/thegn-media"
     "vendor/alacritty_terminal"
     "test/action-routes.tsv"
+    "test/tui-default-chords.tsv"
     "docs/help"
   ];
   dropped = rel:

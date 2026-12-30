@@ -91,7 +91,6 @@ pub mod scrub;
 pub mod search;
 pub mod secret;
 pub mod session;
-pub(crate) mod secret_audit;
 pub mod session_brief;
 pub mod session_fork;
 pub mod session_move;
@@ -128,6 +127,21 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_RETRYABLE: i32 = 2;
 /// The named target (repo, worktree, branch, …) does not exist.
 pub const EXIT_NOT_FOUND: i32 = 3;
+/// `automations pause` / `lead pause` only: the pause flag is set, but the halt
+/// is incomplete or unconfirmed. Not 2, which `clap` also uses for usage errors.
+pub const EXIT_KILL_SWITCH_INCOMPLETE: i32 = 3;
+
+/// Typed [`EXIT_KILL_SWITCH_INCOMPLETE`] error, downcast in `main()`.
+#[derive(Debug)]
+pub struct KillSwitchIncomplete;
+
+impl std::fmt::Display for KillSwitchIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("automations kill switch incomplete")
+    }
+}
+
+impl std::error::Error for KillSwitchIncomplete {}
 
 /// Typed "target does not exist" error: `bail!`-compatible via `anyhow`, and
 /// downcast in `main()` to map the process exit code to [`EXIT_NOT_FOUND`]

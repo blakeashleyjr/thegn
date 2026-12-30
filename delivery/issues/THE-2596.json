@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2596",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "the-2596-connection-owner-actions"
+  ]
+}

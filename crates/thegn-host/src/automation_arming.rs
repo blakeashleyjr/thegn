@@ -418,7 +418,10 @@ mod tests {
             project: Some("core".into()),
             ..Default::default()
         };
-        assert_eq!(predicate_summary(&literal), "label=\"auto and project=core\"");
+        assert_eq!(
+            predicate_summary(&literal),
+            "label=\"auto and project=core\""
+        );
         assert_eq!(
             predicate_summary(&split),
             "label=\"auto\" and project=\"core\""

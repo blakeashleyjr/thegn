@@ -80,6 +80,12 @@ pub(crate) struct SidebarState {
     pub(crate) focus_detail_override: Option<thegn_core::config::FocusDetail>,
     /// Display mode cycled by `ToggleSidebar`: full panel, slim rail, hidden.
     pub(crate) mode: crate::layout::SidebarMode,
+    /// The full tree is temporarily open on a screen too narrow for it
+    /// (`FocusSidebar` below `SIDEBAR_MIN_COLS`). Overrides `mode` while set and
+    /// closes when focus leaves the sidebar. NEVER persisted: it says something
+    /// about this terminal's width, and the preferences file is shared with the
+    /// user's wide terminals.
+    pub(crate) overlay: bool,
     /// Top visible-row index of the scroll window. FIRST-CLASS state,
     /// independent of the cursor: `build_sidebar` only clamps it to
     /// `[0, max_sidebar_scroll]`, and revealing the cursor is
@@ -168,10 +174,7 @@ impl SidebarState {
     /// Remove deletion tombstones from an adoption snapshot without aging
     /// them. Adoption work can finish after a delete and may have read the
     /// registry before that delete reached the database.
-    pub(crate) fn filter_recently_deleted(
-        &self,
-        rows: &mut Vec<crate::sidebar::DbWorktree>,
-    ) {
+    pub(crate) fn filter_recently_deleted(&self, rows: &mut Vec<crate::sidebar::DbWorktree>) {
         rows.retain(|row| !self.recently_deleted.contains_key(&row.path));
     }
 
@@ -217,7 +220,9 @@ impl SidebarState {
             self.mode = crate::layout::SidebarMode::from_key(mode);
         }
         self.view.more_open.extend(prefs.more_open.iter().cloned());
-        self.view.batch_open.extend(prefs.batch_open.iter().cloned());
+        self.view
+            .batch_open
+            .extend(prefs.batch_open.iter().cloned());
         self.view.finished_cleared.extend(
             prefs
                 .finished_cleared
@@ -526,13 +531,7 @@ mod tests {
         sb.load(&prefs);
         assert_eq!(sb.width, usize::try_from(u32::MAX).ok());
 
-        let layout = crate::layout::compute_with_width(
-            80,
-            24,
-            true,
-            false,
-            sb.effective_cols(80),
-        );
+        let layout = crate::layout::compute_with_width(80, 24, true, false, sb.effective_cols(80));
         let sidebar = layout.sidebar.expect("sidebar remains visible");
         assert!(sidebar.cols < 80, "center keeps at least one column");
         assert!(layout.center.cols >= 1);

@@ -190,6 +190,18 @@ pub const DEFAULT_CRASH_RETENTION: usize = 10;
 static CRASH_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static CRASH_RETENTION: AtomicUsize = AtomicUsize::new(DEFAULT_CRASH_RETENTION);
 
+/// Per-process crash-report dedup (THE-4162): one full report per panic site
+/// and payload, so a panic loop cannot evict the report of its root cause.
+#[derive(Default)]
+struct PanicDedup {
+    /// Dedup key -> (report path, occurrences so far).
+    seen: std::collections::HashMap<String, (PathBuf, u64)>,
+    /// Basename of this run's first report; pruning never removes it.
+    first: Option<String>,
+}
+
+static PANIC_DEDUP: OnceLock<Mutex<PanicDedup>> = OnceLock::new();
+
 #[cfg(test)]
 thread_local! {
     static REPORT_PERMISSION_FAILURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -230,10 +242,81 @@ pub fn crash_retention() -> usize {
 
 /// Assemble and write a crash report for the current panic. Called by the panic
 /// hook. Captures a backtrace regardless of `RUST_BACKTRACE`, the ring tail, and
-/// the installation identity. Never panics; returns the report path or `None`.
+/// the installation identity. A repeat of a panic already reported by this
+/// process (same location and payload, any thread) skips all of that: it is
+/// counted in the existing report, whose path is returned. Never panics; returns
+/// the report path or `None`.
 pub fn report_panic(panic_line: &str, contained: bool) -> Option<PathBuf> {
     if !crash_enabled() {
         return None;
+    }
+    let dedup = PANIC_DEDUP.get_or_init(Default::default);
+    report_panic_in_with_contained(
+        &crash_dir(),
+        panic_line,
+        crash_retention(),
+        dedup,
+        contained,
+    )
+}
+
+/// Dedup key for a `thread '<name>' panicked at <loc>:\n<payload>` line:
+/// everything after the marker, so one site hit from different threads (tokio
+/// workers) collapses. The whole line when the marker is absent.
+fn panic_dedup_key(panic_line: &str) -> &str {
+    panic_line
+        .split_once(" panicked at ")
+        .map_or(panic_line, |(_, rest)| rest)
+}
+
+fn panic_dedup_key_owned(panic_line: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let detail = panic_dedup_key(panic_line);
+    let mut parts = detail.splitn(2, ":\n");
+    let location = parts.next().unwrap_or("");
+    let payload = parts.next().unwrap_or("");
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    payload.hash(&mut hasher);
+    format!("{location}:{:016x}", hasher.finish())
+}
+
+/// Dir- and state-explicit core of [`report_panic`].
+#[cfg(test)]
+fn report_panic_in(
+    dir: &Path,
+    panic_line: &str,
+    retain: usize,
+    dedup: &Mutex<PanicDedup>,
+) -> Option<PathBuf> {
+    report_panic_in_with_contained(dir, panic_line, retain, dedup, false)
+}
+
+fn report_panic_in_with_contained(
+    dir: &Path,
+    panic_line: &str,
+    retain: usize,
+    dedup: &Mutex<PanicDedup>,
+    contained: bool,
+) -> Option<PathBuf> {
+    // Held for the whole call so concurrent identical panics cannot both write.
+    let mut dedup = dedup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = panic_dedup_key_owned(panic_line);
+    if let Some((path, count)) = dedup.seen.get_mut(&key) {
+        *count += 1;
+        let path = path.clone();
+        match append_repeat(&path, *count) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Deleted or pruned since: report this occurrence in full.
+                dedup.seen.remove(&key);
+                if dedup.first.as_deref() == path.file_name().and_then(|n| n.to_str()) {
+                    dedup.first = None;
+                }
+            }
+            Ok(()) => return Some(path),
+            Err(_) => return None,
+        }
     }
     let thread = std::thread::current()
         .name()
@@ -249,7 +332,30 @@ pub fn report_panic(panic_line: &str, contained: bool) -> Option<PathBuf> {
         ring_tail: ring_snapshot(),
         contained,
     };
-    write_crash_report(&report, crash_retention())
+    let path = write_crash_report_at(
+        dir,
+        &report,
+        retain,
+        chrono::Utc::now(),
+        dedup.first.as_deref(),
+    )?;
+    dedup.seen.insert(key, (path.clone(), 1));
+    if dedup.first.is_none() {
+        dedup.first = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+    }
+    Some(path)
+}
+
+/// Note occurrence `count` at the end of an existing report. The file is opened
+/// every time, so a report that is gone is always noticed. Never creates it.
+fn append_repeat(path: &Path, count: u64) -> std::io::Result<()> {
+    let mut file = crate::fsperm::open_existing_log_append(path)?;
+    let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
+    file.write_all(format!("repeat: occurrence {count} at {at}\n").as_bytes())?;
+    Ok(())
 }
 
 /// A fully-formed crash report, pure over its inputs so [`CrashReport::render`]
@@ -337,7 +443,7 @@ pub fn write_crash_report(report: &CrashReport, retain: usize) -> Option<PathBuf
 
 /// Dir-explicit core used by tests without changing process environment.
 fn write_crash_report_to_dir(dir: &Path, report: &CrashReport, retain: usize) -> Option<PathBuf> {
-    write_crash_report_at(dir, report, retain, chrono::Utc::now())
+    write_crash_report_at(dir, report, retain, chrono::Utc::now(), None)
 }
 
 /// How many `-<n>` suffixed names to try when the timestamped report name is
@@ -345,11 +451,13 @@ fn write_crash_report_to_dir(dir: &Path, report: &CrashReport, retain: usize) ->
 const REPORT_NAME_ATTEMPTS: usize = 16;
 
 /// Write core with an explicit timestamp, so tests can force name collisions.
+/// Retention never prunes the report named `protect`.
 fn write_crash_report_at(
     dir: &Path,
     report: &CrashReport,
     retain: usize,
     now: chrono::DateTime<chrono::Utc>,
+    protect: Option<&str>,
 ) -> Option<PathBuf> {
     std::fs::create_dir_all(dir).ok()?;
     if !std::fs::symlink_metadata(dir)
@@ -385,7 +493,8 @@ fn write_crash_report_at(
         let _ = std::fs::remove_file(&path); // best-effort: cleanup: a truncated report must not count as a real one
         return None;
     }
-    prune_reports(dir, retain.max(1));
+    let created_name = path.file_name().and_then(|name| name.to_str());
+    prune_reports(dir, retain.max(1), protect, created_name);
     Some(path)
 }
 
@@ -413,7 +522,10 @@ fn report_suffix_for_base(name: &str, base: &str) -> Option<usize> {
         return Some(0);
     }
     let stem = base.strip_suffix(".txt")?;
-    let suffix = name.strip_prefix(stem)?.strip_prefix('-')?.strip_suffix(".txt")?;
+    let suffix = name
+        .strip_prefix(stem)?
+        .strip_prefix('-')?
+        .strip_suffix(".txt")?;
     suffix.parse().ok()
 }
 
@@ -489,18 +601,40 @@ fn report_names(dir: &Path) -> Vec<String> {
 }
 
 /// Which report basenames to prune to retain the newest `keep` (pure).
-pub fn reports_to_prune(mut names: Vec<String>, keep: usize) -> Vec<String> {
-    names.sort_by(|left, right| compare_report_names(left, right));
-    if names.len() <= keep {
-        return Vec::new();
-    }
-    let cut = names.len() - keep;
-    names.into_iter().take(cut).collect()
+pub fn reports_to_prune(names: Vec<String>, keep: usize) -> Vec<String> {
+    reports_to_prune_protecting(names, keep, None)
 }
 
-/// Remove all but the newest `keep` reports (and their `.ack` markers).
-fn prune_reports(dir: &Path, keep: usize) {
-    for name in reports_to_prune(report_names(dir), keep) {
+/// Like [`reports_to_prune`], but never prunes `protect`, which takes one of the
+/// `keep` places when present. The newest other report is always kept too, so a
+/// limit of 1 keeps two files: the protected report must not cost the caller the
+/// one it just wrote.
+pub fn reports_to_prune_protecting(
+    mut names: Vec<String>,
+    keep: usize,
+    protect: Option<&str>,
+) -> Vec<String> {
+    let total = names.len();
+    names.retain(|name| Some(name.as_str()) != protect);
+    let keep = if names.len() < total {
+        keep.saturating_sub(1).max(1)
+    } else {
+        keep
+    };
+    names.sort_by(|left, right| compare_report_names(left, right));
+    let cut = names.len().saturating_sub(keep);
+    names.truncate(cut);
+    names
+}
+
+/// Remove all but the newest `keep` reports (and their `.ack` markers), sparing
+/// `protect` and the just-written `created` (which sorts below older reports when
+/// the clock went back).
+fn prune_reports(dir: &Path, keep: usize, protect: Option<&str>, created: Option<&str>) {
+    for name in reports_to_prune_protecting(report_names(dir), keep, protect) {
+        if Some(name.as_str()) == created {
+            continue;
+        }
         let _ = std::fs::remove_file(dir.join(&name)); // best-effort: cleanup: crash-notice dismissal
         let _ = std::fs::remove_file(dir.join(format!("{name}.ack"))); // best-effort: cleanup: crash-notice dismissal
     }
@@ -862,9 +996,10 @@ mod tests {
         let dir = scratch_dir("same-ms");
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
         let now = chrono::Utc::now();
-        let first = write_crash_report_at(&dir, &sample_report(), 5, now).expect("first report");
-        let second =
-            write_crash_report_at(&dir, &sample_report(), 5, now).expect("second report kept");
+        let first =
+            write_crash_report_at(&dir, &sample_report(), 5, now, None).expect("first report");
+        let second = write_crash_report_at(&dir, &sample_report(), 5, now, None)
+            .expect("second report kept");
         assert_ne!(first, second);
         assert_eq!(report_names(&dir).len(), 2);
         let body = std::fs::read_to_string(&second).unwrap();
@@ -882,21 +1017,27 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
 
-        let first = write_crash_report_at(&dir, &sample_report(), 1, now).expect("first report");
+        let first =
+            write_crash_report_at(&dir, &sample_report(), 1, now, None).expect("first report");
         assert!(first.exists(), "first returned report must survive pruning");
         assert_eq!(
             first.file_name().unwrap().to_str().unwrap(),
             "20260102T030405000-hx7f3a.txt"
         );
 
-        let second = write_crash_report_at(&dir, &sample_report(), 1, now).expect("second report");
-        assert!(second.exists(), "second returned report must survive pruning");
+        let second =
+            write_crash_report_at(&dir, &sample_report(), 1, now, None).expect("second report");
+        assert!(
+            second.exists(),
+            "second returned report must survive pruning"
+        );
         assert_eq!(
             second.file_name().unwrap().to_str().unwrap(),
             "20260102T030405000-hx7f3a-1.txt"
         );
 
-        let third = write_crash_report_at(&dir, &sample_report(), 1, now).expect("third report");
+        let third =
+            write_crash_report_at(&dir, &sample_report(), 1, now, None).expect("third report");
         assert!(third.exists(), "third returned report must survive pruning");
         assert_eq!(
             third.file_name().unwrap().to_str().unwrap(),
@@ -905,6 +1046,15 @@ mod tests {
         assert_eq!(
             report_names(&dir),
             vec!["20260102T030405000-hx7f3a-2.txt".to_string()]
+        );
+
+        // The clock went back: the returned report sorts oldest but still survives.
+        let earlier = now - chrono::Duration::seconds(1);
+        let fourth = write_crash_report_at(&dir, &sample_report(), 1, earlier, None)
+            .expect("report from before the clock change");
+        assert!(
+            fourth.exists(),
+            "fourth returned report must survive pruning"
         );
 
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
@@ -968,6 +1118,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
+    const LOOPING_PANIC: &str =
+        "thread 'tokio-runtime-worker' panicked at src/a.rs:3:9:\ndaemon db lock";
+
+    /// THE-4162: a panic loop writes one report and counts its repeats there.
+    #[test]
+    fn report_panic_dedupes_same_site_into_one_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dedup = Mutex::new(PanicDedup::default());
+        let paths: Vec<_> = (0..20)
+            .map(|_| report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).expect("path"))
+            .collect();
+        assert!(paths.iter().all(|p| p == &paths[0]), "{paths:?}");
+        assert_eq!(report_names(tmp.path()).len(), 1);
+        let body = std::fs::read_to_string(&paths[0]).unwrap();
+        assert!(body.contains("repeat: occurrence 20 at "), "{body}");
+    }
+
+    #[test]
+    fn report_panic_same_site_other_thread_is_a_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dedup = Mutex::new(PanicDedup::default());
+        let other = LOOPING_PANIC.replace("tokio-runtime-worker", "main");
+        let first = report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).unwrap();
+        assert_eq!(report_panic_in(tmp.path(), &other, 10, &dedup), Some(first));
+        assert_eq!(report_names(tmp.path()).len(), 1);
+    }
+
+    #[test]
+    fn report_panic_different_payload_at_same_location_stays_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dedup = Mutex::new(PanicDedup::default());
+        let first = report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).unwrap();
+        let other = LOOPING_PANIC.replace("daemon db lock", "different failure");
+        let second = report_panic_in(tmp.path(), &other, 10, &dedup).unwrap();
+        assert_ne!(first, second);
+    }
+
+    /// THE-4162: the root cause outlives any number of later, distinct panics.
+    #[test]
+    fn first_report_survives_retention() {
+        // (limit, files kept): a limit of 1 still keeps first + newest.
+        for (retain, kept) in [(3, 3), (1, 2)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dedup = Mutex::new(PanicDedup::default());
+            let first = report_panic_in(tmp.path(), LOOPING_PANIC, retain, &dedup).unwrap();
+            for i in 0..10 {
+                let line = format!("thread 'main' panicked at src/b{i}.rs:1:1:\nboom");
+                let path = report_panic_in(tmp.path(), &line, retain, &dedup).unwrap();
+                assert!(path.exists(), "a returned report must survive pruning");
+            }
+            assert!(first.exists(), "first report evicted at retention {retain}");
+            assert_eq!(report_names(tmp.path()).len(), kept);
+        }
+    }
+
+    #[test]
+    fn report_panic_rewrites_after_report_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dedup = Mutex::new(PanicDedup::default());
+        let first = report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).unwrap();
+        // Third occurrence: not a power of two, so nothing would be appended.
+        report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).unwrap();
+        std::fs::remove_file(&first).unwrap();
+        let again = report_panic_in(tmp.path(), LOOPING_PANIC, 10, &dedup).unwrap();
+        let body = std::fs::read_to_string(&again).unwrap();
+        assert!(body.contains("thegn crash report"), "{body}");
+        assert_eq!(
+            dedup.lock().unwrap().first.as_deref(),
+            again.file_name().and_then(|n| n.to_str()),
+            "the rewritten report takes over the protected place"
+        );
+    }
+
+    #[test]
+    fn reports_to_prune_protecting_skips_protected() {
+        let names: Vec<String> = (1..=5)
+            .map(|i| format!("2026010{i}T000000000-run.txt"))
+            .collect();
+        assert_eq!(
+            reports_to_prune_protecting(names.clone(), 2, Some(&names[0])),
+            names[1..4].to_vec()
+        );
+    }
+
+    #[test]
+    fn panic_dedup_key_strips_thread() {
+        assert_eq!(
+            panic_dedup_key(LOOPING_PANIC),
+            "src/a.rs:3:9:\ndaemon db lock"
+        );
+        assert_eq!(panic_dedup_key("thegn panicked"), "thegn panicked");
+    }
+
     #[test]
     fn prune_and_ack_over_a_temp_dir() {
         // Exercise the on-disk prune/ack helpers over an explicit temp dir
@@ -979,7 +1222,7 @@ mod tests {
             let name = format!("2026010{}T000000000-run{i}.txt", i + 1);
             std::fs::write(dir.join(&name), b"x").unwrap();
         }
-        prune_reports(&dir, 2);
+        prune_reports(&dir, 2, None, None);
         assert_eq!(report_names(&dir).len(), 2, "pruned to newest 2");
 
         // Acknowledge the oldest remaining; the other stays unacknowledged.

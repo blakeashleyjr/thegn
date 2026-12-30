@@ -61,7 +61,13 @@ fn a_remote_peer_without_the_view_features_is_refused_with_the_server_version() 
     assert!(local.contains("restart the daemon"), "{local}");
     let remote = feature_refusal(&views_missing, TransportKind::Remote).unwrap();
     assert!(!remote.contains("restart the daemon"), "{remote}");
-    assert!(remote.contains("upgrade thegn on the server"), "{remote}");
+    assert!(
+        remote.contains(&format!(
+            "needs thegn >= {}",
+            crate::control_handle::VIEW_FEATURE_SERVER_VERSION
+        )),
+        "{remote}"
+    );
 
     assert_eq!(feature_refusal(&Skew::Ok, TransportKind::Remote), None);
 }
@@ -204,17 +210,17 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
     row.visible = false;
     let mut rows = vec![row];
     let body = SidebarView {
+        workspaces: Vec::new(),
         worktrees: vec![SidebarWorktreeView {
             id: "wt_0000000000000000".into(),
             path: "/repo/feat".into(),
+            workspace: None,
             workspace_slug: "app".into(),
             workspace_name: "repo".into(),
             workspace_kind: "repo".into(),
             tab_name: "app/a".into(),
             repo_root: "/repo".into(),
             branch: "feat".into(),
-            position: 7,
-            created_at: 12,
             location: String::new(),
             env_name: Some("dev".into()),
             sandbox_backend: Some("bwrap".into()),
@@ -413,14 +419,13 @@ fn sidebar_worktree(path: &str, branch: &str) -> SidebarWorktreeView {
     SidebarWorktreeView {
         id: path.into(),
         path: path.into(),
+        workspace: None,
         workspace_slug: "app".into(),
         workspace_name: "repo".into(),
         workspace_kind: "repo".into(),
         tab_name: format!("app/{branch}"),
         repo_root: "/repo".into(),
         branch: branch.into(),
-        position: 0,
-        created_at: 0,
         location: String::new(),
         env_name: None,
         sandbox_backend: None,
@@ -925,7 +930,60 @@ async fn a_usage_gather_reaches_the_loop_through_the_stream() {
     feed.set_wanted(Vec::new());
     assert!(matches!(feed.link, Link::Idle));
 }
+#[test]
+fn a_remote_client_lists_projects_from_the_stream_alone() {
+    let streamed = SidebarView {
+        worktrees: vec![
+            sidebar_worktree("/repo/a", "a"),
+            sidebar_worktree("/repo/b", "b"),
+        ],
+        ..SidebarView::default()
+    };
+    // A local client keeps the project list its own hydration built.
+    let mut local = crate::chrome::FrameModel::default();
+    assert!(apply_sidebar_tree_inputs(&mut local, &streamed));
+    assert!(local.sidebar_workspaces.is_empty());
 
+    let _remote = crate::remote_mode::set_for_test();
+    let mut model = crate::chrome::FrameModel::default();
+    assert!(apply_sidebar_tree_inputs(&mut model, &streamed));
+    assert_eq!(
+        model.sidebar_workspaces,
+        vec![("app".into(), "repo".into(), "repo".into(), "/repo".into())],
+        "one project for its two worktrees"
+    );
+    assert!(
+        !apply_sidebar_tree_inputs(&mut model, &streamed),
+        "the same body again is no change"
+    );
+
+    // A current server sends the labels once, in the workspace table.
+    let mut row = sidebar_worktree("/repo/a", "a");
+    row.workspace = Some(0);
+    row.workspace_name.clear();
+    row.workspace_kind.clear();
+    let tabled = SidebarView {
+        workspaces: vec![thegn_core::view::SidebarWorkspaceView {
+            repo_root: "/repo".into(),
+            name: "label".into(),
+            kind: "dir".into(),
+        }],
+        worktrees: vec![row],
+        ..SidebarView::default()
+    };
+    assert!(apply_sidebar_tree_inputs(&mut model, &tabled));
+    assert_eq!(
+        model.sidebar_workspaces,
+        vec![("app".into(), "label".into(), "dir".into(), "/repo".into())]
+    );
+}
+
+#[test]
+fn only_a_remote_client_asks_the_server_for_its_name() {
+    assert!(!wanted_topics(&bare_cfg()).contains(&TopicId::Status));
+    let _remote = crate::remote_mode::set_for_test();
+    assert!(wanted_topics(&bare_cfg()).contains(&TopicId::Status));
+}
 #[test]
 fn only_a_remote_tui_wants_the_service_hosts_containers() {
     assert!(!is_remote_origin(None, None));

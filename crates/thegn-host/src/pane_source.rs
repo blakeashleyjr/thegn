@@ -27,7 +27,8 @@ pub(crate) trait ExecSource: Send + Sync {
         false
     }
     /// Reattach to a persisted session id (the server replays scrollback or a
-    /// screen snapshot).
+    /// screen snapshot). The source itself delivers `cols` x `rows` to the
+    /// session when it may not have that size yet, so the relay never repeats it.
     fn attach<'a>(
         &'a self,
         session: &'a str,
@@ -52,6 +53,13 @@ pub(crate) trait ExecSource: Send + Sync {
     /// pane's explicit close ends its remote shell, as a local close does.
     fn kill_session<'a>(&'a self, _session: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
+    }
+    /// Whether the sessions behind this source keep running while it cannot be
+    /// reached, so a transport failure must be retried for as long as the
+    /// outage lasts. True for a selected remote peer; the default keeps the
+    /// bounded reconnect budget.
+    fn outlives_outage(&self) -> bool {
+        false
     }
     /// The session's PTY child pid on the *local* host, when the source can
     /// know it (the pane daemon). A same-host pid lets persist-time
