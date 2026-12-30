@@ -9,13 +9,15 @@
 //! termwiz `TerminalWaker` / `RefreshKind` directly, so the supervisor is
 //! unit-testable without a terminal and stays decoupled from the loop's channels.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
+use thegn_core::host::Arch;
 use thegn_core::placement::Placement;
 use thegn_core::remote::GitLoc;
 use thegn_svc::bridge::{self, BridgeClient};
@@ -429,32 +431,163 @@ pub const BRIDGE_MISSING_HINT: &str = "provider connects run without a resident 
      archives and Homebrew ship `thegn-musl` beside `thegn` — reinstall, place it next to the \
      thegn executable, or set THEGN_BRIDGE_BINARY to a static x86_64-linux-musl thegn";
 
-/// The local static-musl `thegn` to push into a remote env, or `None` to skip
-/// the push (the bridge then falls back to the per-op git path). Resolution:
-/// `THEGN_BRIDGE_BINARY` env (an explicit artifact path, e.g. set by the nix
-/// wrapper) → else a `thegn-musl` sitting next to the running executable → else
-/// none. We never push the running exe itself: it's likely a glibc/host-arch
-/// build, wrong for the env's musl/Firecracker target.
-pub fn bridge_binary_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("THEGN_BRIDGE_BINARY") {
-        let p = std::path::PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
+/// Any local static-musl `thegn` that could be pushed into a remote env, whatever
+/// its CPU: the "is a bridge available at all" question. An install picks its
+/// file with [`bridge_binary_for`]. Resolution: `THEGN_BRIDGE_BINARY` env (an
+/// explicit artifact path, e.g. set by the nix wrapper) → else a `thegn-musl`
+/// sitting next to the running executable → else a `thegn-musl-<arch>` there →
+/// else none. We never offer the running exe itself: it's likely a
+/// glibc/host-arch build, wrong for the env's musl/Firecracker target.
+pub fn bridge_binary_path() -> Option<PathBuf> {
+    let (explicit, dir) = bridge_sources();
+    if let Some(path) = explicit.filter(|path| path.is_file()) {
+        return Some(path);
     }
+    let dir = dir?;
+    std::iter::once("thegn-musl".to_string())
+        .chain([Arch::Amd64, Arch::Arm64].map(bridge_artifact_name))
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// The local bridge artifact that runs on `arch`, or `None` when there is none:
+/// a binary built for another CPU is never offered in its place.
+pub(crate) fn bridge_binary_for(arch: Arch) -> Option<PathBuf> {
+    let (explicit, dir) = bridge_sources();
+    bridge_binary_in(explicit.as_deref(), dir.as_deref(), arch)
+}
+
+/// `THEGN_BRIDGE_BINARY`, and the directory of the running executable.
+fn bridge_sources() -> (Option<PathBuf>, Option<PathBuf>) {
+    let explicit = std::env::var("THEGN_BRIDGE_BINARY").ok().map(PathBuf::from);
     // `self_exe_path`: a rebuilt-in-place binary reads back as `<path>
     // (deleted)`, whose `.parent()` is the right directory only by accident of
-    // the marker containing no separator — and whose sibling probe below then
-    // still works, but on a path we never validated. Resolve it properly.
-    if let Some(exe) = thegn_core::util::self_exe_path()
-        && let Some(dir) = exe.parent()
-    {
-        let cand = dir.join("thegn-musl");
-        if cand.is_file() {
-            return Some(cand);
+    // the marker containing no separator — and whose sibling probe would then
+    // still work, but on a path we never validated. Resolve it properly.
+    let dir = thegn_core::util::self_exe_path().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    (explicit, dir)
+}
+
+/// File name of the per-CPU bridge artifact, e.g. `thegn-musl-arm64`.
+fn bridge_artifact_name(arch: Arch) -> String {
+    format!("thegn-musl-{arch}")
+}
+
+/// Pick the artifact for `arch` from the explicit path, then `thegn-musl-<arch>`,
+/// then the unsuffixed `thegn-musl` in `dir`. The ELF header decides which CPU a
+/// file is for. A file without one counts as what its name says, and an
+/// unsuffixed or explicit path says x86_64, the CPU that name has always meant.
+fn bridge_binary_in(explicit: Option<&Path>, dir: Option<&Path>, arch: Arch) -> Option<PathBuf> {
+    let explicit = explicit.map(|path| (path.to_path_buf(), Arch::Amd64));
+    let adjacent = dir.into_iter().flat_map(|dir| {
+        [
+            (dir.join(bridge_artifact_name(arch)), arch),
+            (dir.join("thegn-musl"), Arch::Amd64),
+        ]
+    });
+    explicit
+        .into_iter()
+        .chain(adjacent)
+        .find(|(path, named)| {
+            path.is_file()
+                && match elf_machine(path) {
+                    Some(machine) => machine == elf_machine_of(arch),
+                    None => *named == arch,
+                }
+        })
+        .map(|(path, _)| path)
+}
+
+/// The ELF `e_machine` value of `arch`.
+fn elf_machine_of(arch: Arch) -> u16 {
+    match arch {
+        Arch::Amd64 => 0x3e,
+        Arch::Arm64 => 0xb7,
+    }
+}
+
+/// `e_machine` of a little-endian ELF file (both supported CPUs are), or `None`
+/// when the file is anything else.
+fn elf_machine(path: &Path) -> Option<u16> {
+    let mut header = [0_u8; 20];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .ok()?;
+    (header.starts_with(b"\x7fELF") && header[5] == 1)
+        .then(|| u16::from_le_bytes([header[18], header[19]]))
+}
+
+/// CPU of each `(env name, sandbox id)` already probed by this process.
+static REMOTE_ARCHES: Mutex<BTreeMap<(String, String), Arch>> = Mutex::new(BTreeMap::new());
+
+/// The bridge artifact for one sandbox, or `None` (with the reason logged) when
+/// nothing suitable can be pushed. `uname` runs `uname -m` in the sandbox and
+/// returns its exit code and output; a recognised answer is remembered for the
+/// life of the process, so each sandbox is probed, and a missing artifact
+/// reported, only once.
+pub(crate) fn bridge_binary_for_sandbox(
+    env_name: &str,
+    id: &str,
+    uname: impl FnOnce() -> anyhow::Result<(i32, String)>,
+) -> Option<PathBuf> {
+    // Nothing to push to any CPU: don't touch the sandbox to find that out.
+    bridge_binary_path()?;
+    match remote_arch(env_name, id, uname) {
+        Ok((arch, first_probe)) => {
+            let binary = bridge_binary_for(arch);
+            if binary.is_none() && first_probe {
+                thegn_core::msg::warn(&bridge_arch_missing_message(id, arch));
+            }
+            binary
+        }
+        Err(error) => {
+            thegn_core::msg::warn(&format!(
+                "resident bridge skipped for {id}: could not tell its CPU: {error:#}"
+            ));
+            None
         }
     }
-    None
+}
+
+/// The sandbox's CPU, and whether this call was the one that probed it. A failed
+/// probe is not remembered.
+fn remote_arch(
+    env_name: &str,
+    id: &str,
+    uname: impl FnOnce() -> anyhow::Result<(i32, String)>,
+) -> anyhow::Result<(Arch, bool)> {
+    let key = (env_name.to_string(), id.to_string());
+    if let Ok(arches) = REMOTE_ARCHES.lock()
+        && let Some(arch) = arches.get(&key)
+    {
+        return Ok((*arch, false));
+    }
+    let (code, output) = uname()?;
+    let arch = parse_remote_arch(code, &output)?;
+    if let Ok(mut arches) = REMOTE_ARCHES.lock() {
+        arches.insert(key, arch);
+    }
+    Ok((arch, true))
+}
+
+/// Read a `uname -m` run. The output may carry login-shell noise, so the last
+/// line that names a known CPU wins.
+fn parse_remote_arch(code: i32, output: &str) -> anyhow::Result<Arch> {
+    anyhow::ensure!(code == 0, "`uname -m` exited {code}");
+    output
+        .lines()
+        .rev()
+        .find_map(Arch::parse_uname)
+        .ok_or_else(|| anyhow::anyhow!("unsupported `uname -m` answer {:?}", output.trim()))
+}
+
+fn bridge_arch_missing_message(id: &str, arch: Arch) -> String {
+    format!(
+        "resident bridge skipped for {id}: the sandbox is {arch} and there is no {arch} bridge; \
+         place a static {arch} linux-musl thegn next to the thegn executable as `{}`, or point \
+         THEGN_BRIDGE_BINARY at one",
+        bridge_artifact_name(arch)
+    )
 }
 
 /// Read-only report of the local executable a provider connect would install.
@@ -989,6 +1122,109 @@ mod tests {
             resident_bridge_dir(&bridge),
             format!("{BRIDGE_ROOT}/{}", bridge.sha256())
         );
+    }
+
+    /// A 20-byte ELF header for `machine`, enough for the CPU check.
+    fn elf_header(machine: u16) -> Vec<u8> {
+        let mut header = vec![0_u8; 20];
+        header[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        header[18..].copy_from_slice(&machine.to_le_bytes());
+        header
+    }
+
+    #[test]
+    fn aarch64_gets_the_arm64_artifact_or_no_bridge() {
+        let arm = Arch::parse_uname("aarch64").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let x86 = dir.path().join("thegn-musl");
+        std::fs::write(&x86, elf_header(0x3e)).unwrap();
+
+        // Only the x86_64 file: no bridge for ARM, still the bridge for x86_64.
+        assert_eq!(bridge_binary_in(None, Some(dir.path()), arm), None);
+        assert_eq!(
+            bridge_binary_in(None, Some(dir.path()), Arch::Amd64),
+            Some(x86.clone())
+        );
+
+        let arm_path = dir.path().join("thegn-musl-arm64");
+        std::fs::write(&arm_path, elf_header(0xb7)).unwrap();
+        assert_eq!(
+            bridge_binary_in(None, Some(dir.path()), arm),
+            Some(arm_path)
+        );
+        assert_eq!(
+            bridge_binary_in(None, Some(dir.path()), Arch::Amd64),
+            Some(x86)
+        );
+    }
+
+    #[test]
+    fn the_elf_header_outranks_the_artifact_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let explicit = dir.path().join("override");
+        let unsuffixed = dir.path().join("thegn-musl");
+        let pick = |arch| bridge_binary_in(Some(&explicit), Some(dir.path()), arch);
+
+        // The nix wrapper always sets the override, to an x86_64 build.
+        std::fs::write(&explicit, elf_header(0x3e)).unwrap();
+        assert_eq!(pick(Arch::Amd64), Some(explicit.clone()));
+        assert_eq!(pick(Arch::Arm64), None);
+
+        // An ARM override serves ARM and leaves x86_64 to the adjacent file.
+        std::fs::write(&explicit, elf_header(0xb7)).unwrap();
+        std::fs::write(&unsuffixed, elf_header(0x3e)).unwrap();
+        assert_eq!(pick(Arch::Arm64), Some(explicit.clone()));
+        assert_eq!(pick(Arch::Amd64), Some(unsuffixed));
+
+        // A mislabelled artifact is refused; a file without a header is taken
+        // at its name.
+        let suffixed = dir.path().join("thegn-musl-arm64");
+        std::fs::write(&suffixed, elf_header(0x3e)).unwrap();
+        assert_eq!(bridge_binary_in(None, Some(dir.path()), Arch::Arm64), None);
+        std::fs::write(&suffixed, b"script").unwrap();
+        assert_eq!(
+            bridge_binary_in(None, Some(dir.path()), Arch::Arm64),
+            Some(suffixed)
+        );
+    }
+
+    #[test]
+    fn remote_arch_parsing_tolerates_noise_and_refuses_unknown_cpus() {
+        assert_eq!(parse_remote_arch(0, "aarch64\n").unwrap(), Arch::Arm64);
+        assert_eq!(
+            parse_remote_arch(0, "Welcome\r\nx86_64\r\n").unwrap(),
+            Arch::Amd64
+        );
+        assert!(parse_remote_arch(0, "riscv64\n").is_err());
+        assert!(parse_remote_arch(127, "x86_64\n").is_err());
+    }
+
+    #[test]
+    fn a_sandbox_cpu_is_probed_once_and_a_failed_probe_is_retried() {
+        let env = "the-4707-probe-once";
+        assert!(remote_arch(env, "box", || anyhow::bail!("offline")).is_err());
+        let arm = || Ok((0, "aarch64\n".to_string()));
+        assert_eq!(remote_arch(env, "box", arm).unwrap(), (Arch::Arm64, true));
+        assert_eq!(
+            remote_arch(env, "box", || panic!("probed twice")).unwrap(),
+            (Arch::Arm64, false)
+        );
+        // Another sandbox of the same environment gets its own answer.
+        let x86 = || Ok((0, "x86_64\n".to_string()));
+        assert_eq!(remote_arch(env, "box-2", x86).unwrap(), (Arch::Amd64, true));
+    }
+
+    #[test]
+    fn missing_arch_message_names_the_cpu_and_the_file_to_add() {
+        let message = bridge_arch_missing_message("box-1", Arch::Arm64);
+        for needle in [
+            "box-1",
+            "arm64",
+            "`thegn-musl-arm64`",
+            "THEGN_BRIDGE_BINARY",
+        ] {
+            assert!(message.contains(needle), "{needle}: {message}");
+        }
     }
 
     #[test]

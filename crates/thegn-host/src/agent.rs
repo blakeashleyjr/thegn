@@ -6714,13 +6714,13 @@ fn tail_lines(out: &str, n: usize) -> String {
 pub use crate::env_halt::{env_halt_reason, env_halt_reason_off_loop};
 
 /// Idempotently install and verify the resident bridge binary in a provider env
-/// before connecting to it. Work runs off-loop via `block_on_provider`; `None`
+/// before connecting to it. The binary is the one built for the sandbox's CPU;
+/// without one nothing is pushed. Work runs off-loop via `block_on_provider`; `None`
 /// means the caller must skip bridge setup and use the per-operation fallback.
 pub fn ensure_remote_bridge(
     cfg: &Config,
     worktree: &str,
     env_name: &str,
-    binary: &Path,
 ) -> Option<crate::bridge_sup::ResidentBridge> {
     let (provider, id, _) = provider_sync_target(cfg, worktree, env_name)?;
     // Vercel never runs a resident bridge (exec rides `vercel-exec`), and the
@@ -6728,7 +6728,11 @@ pub fn ensure_remote_bridge(
     if matches!(provider, thegn_svc::provider::Provider::Vercel(_)) {
         return None;
     }
-    let data = match std::fs::read(binary) {
+    let binary = crate::bridge_sup::bridge_binary_for_sandbox(env_name, &id, || {
+        let argv = ["uname".to_string(), "-m".to_string()];
+        block_on_provider(|| async { provider.run_exec(&id, &argv, None, &[]).await })
+    })?;
+    let data = match std::fs::read(&binary) {
         Ok(d) => d,
         Err(e) => {
             thegn_core::msg::warn(&format!(
