@@ -455,7 +455,8 @@ fn lead_postcheck_refuses_an_unsandboxed_resolution_naming_the_worktree() {
 
 #[test]
 fn lead_open_budget_refuses_over_budget_and_unreadable_usage() {
-    use thegn_core::automation_budget::{BudgetRefusal, BudgetUsage, Budgets};
+    use crate::automation_budget::decide;
+    use thegn_core::automation_budget::{BudgetRefusal, BudgetUsage, Budgets, SpawnKind};
     let budgets = Budgets {
         max_concurrent_lanes: 2,
         max_spawns_per_day: 3,
@@ -463,18 +464,19 @@ fn lead_open_budget_refuses_over_budget_and_unreadable_usage() {
     let usage = |active_lanes, spawns_24h| {
         Ok(BudgetUsage {
             active_lanes,
+            all_lanes: active_lanes,
             spawns_24h,
         })
     };
-    assert_eq!(lead_open_budget(&budgets, usage(0, 2)), Ok(()));
+    assert_eq!(decide(&budgets, usage(0, 2), SpawnKind::NewLane), Ok(()));
     // A session needs no lane slot, only a spawn.
-    assert_eq!(lead_open_budget(&budgets, usage(2, 0)), Ok(()));
+    assert_eq!(decide(&budgets, usage(2, 0), SpawnKind::Session), Ok(()));
     assert_eq!(
-        lead_open_budget(&budgets, usage(0, 3)),
+        decide(&budgets, usage(0, 3), SpawnKind::NewLane),
         Err(BudgetRefusal::SpawnsPerDay { limit: 3, used: 3 })
     );
     assert!(matches!(
-        lead_open_budget(&budgets, Err(anyhow::anyhow!("locked"))),
+        decide(&budgets, Err(anyhow::anyhow!("locked")), SpawnKind::NewLane),
         Err(BudgetRefusal::Unreadable { .. })
     ));
 }
@@ -491,10 +493,14 @@ fn lead_manual_open_is_budgeted_after_the_postcheck_and_before_the_launch() {
     let body = &production[start..];
     let body = &body[..body.find("\n    }\n").unwrap()];
     let postcheck = body.find("lead_open_postcheck(&spec").unwrap();
-    let budget = body.find("lead_open_budget(").unwrap();
-    let row = body.find("lead_manual_run(").unwrap();
+    let budget = body.find("admit_lead_open(").unwrap();
+    let admission = production.split_once("fn admit_lead_open(").unwrap().1;
+    let admission = admission.split_once("\n}").unwrap().0;
+    let check = admission.find("automation_budget::admit_at(").unwrap();
+    let row = admission.find("start_automation_run(&lead_manual_run(").unwrap();
+    assert!(check < row);
     let launch = body.find("spawn_session(").unwrap();
-    assert!(postcheck < budget && budget < row && row < launch);
+    assert!(postcheck < budget && budget < launch);
     // Only a Lead's own transport call is counted here; a Lead rule's
     // open was budgeted by the automation runtime.
     assert!(body.contains("(Some(caller), true) =>"));
@@ -505,7 +511,7 @@ fn lead_manual_open_row_is_counted_by_spawns_24h() {
     use thegn_core::store::AutomationStore;
     let db = thegn_core::db::Db::open_memory().unwrap();
     let now_ms = thegn_core::util::now_ms();
-    let run = lead_manual_run("s-1", now_ms);
+    let run = lead_manual_run("s-1", now_ms, false);
     assert_eq!(run.rule_id, "lead:manual");
     assert_eq!(run.trigger_kind, "lead");
     assert_eq!(run.action_cap, "sessions.open");

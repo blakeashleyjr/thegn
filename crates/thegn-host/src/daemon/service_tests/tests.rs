@@ -159,6 +159,7 @@ fn service_with_feed_capacity(
     let (events, rx) = broadcast::channel(capacity);
     let (idle_tx, _idle_rx) = mpsc::unbounded_channel();
     let svc = DaemonService {
+        lifecycle: Default::default(),
         daemon_id: "d0".into(),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shared_layouts: Arc::new(Mutex::new(HashMap::new())),

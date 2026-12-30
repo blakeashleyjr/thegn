@@ -93,6 +93,7 @@ impl Budgets {
 
     /// The limits as they bind the operator's own launch: the same shared
     /// caps, except that `0` only switches unattended spawning off.
+    #[must_use]
     pub fn for_operator(self) -> Self {
         let unattended_only = |limit: u32| if limit == 0 { u32::MAX } else { limit };
         Self {

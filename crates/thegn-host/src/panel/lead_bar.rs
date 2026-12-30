@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn disabled_footer_says_off_on_stable_with_enable_hint() {
         for (cols, rows, height) in [(80, 20, 3), (40, 20, 2), (60, 10, 1), (40, 10, 1)] {
-            let foot = footer(&LeadBar::disabled(), cols, rows, "Alt i");
+            let foot = footer(&LeadBar::disabled(), cols, rows, "Alt i", "Alt I");
             assert_eq!(foot.rows.len(), height);
             assert!(foot.approvals.is_none());
             for row in &foot.rows {
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn disabled_single_row_fits_narrow_panel() {
-        let foot = footer(&LeadBar::disabled(), 20, 10, "Alt i");
+        let foot = footer(&LeadBar::disabled(), 20, 10, "Alt i", "Alt I");
         assert_eq!(foot.rows.len(), 1);
         let Line::Segs(segs) = &foot.rows[0].line else {
             panic!("single row is not a segment line");

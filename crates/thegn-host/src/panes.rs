@@ -2518,7 +2518,7 @@ impl Panes {
                         &shell.sandbox_id,
                     )
                     .is_some();
-                    has_saved.then(|| (*shell, program))
+                    has_saved.then_some((*shell, program))
                 }
                 crate::provider_route::ProviderPaneRoute::PlainShell { reason } => {
                     let notice = format!(

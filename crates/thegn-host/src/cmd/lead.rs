@@ -1796,7 +1796,7 @@ mod tests {
             ))
             .unwrap();
 
-        pause(true).unwrap();
+        pause(PauseArgs::from_lead(true, false)).unwrap();
         assert!(server.paused(), "the selected server is paused");
         assert!(!local_paused(), "the local flag is untouched");
 
@@ -1832,7 +1832,7 @@ mod tests {
     #[test]
     fn status_without_the_lead_topic_grant_says_how_to_get_it() {
         let (_state, server) = RemoteServer::start(&[]);
-        pause(true).unwrap();
+        pause(PauseArgs::from_lead(true, false)).unwrap();
         assert!(server.paused(), "pause needs only the admin scope");
         let error = status(&Config::default(), false).unwrap_err().to_string();
         assert!(error.contains("--allow-topic lead"), "{error}");
@@ -1850,7 +1850,7 @@ mod tests {
             ("THEGN_CONNECT", addr.as_str()),
             ("THEGN_CONNECT_TOKEN", "tok"),
         ]);
-        let error = pause(false).unwrap_err().to_string();
+        let error = pause(PauseArgs::from_lead(false, false)).unwrap_err().to_string();
         assert!(error.contains("NOT paused"), "{error}");
         assert!(error.contains(&addr), "{error}");
         assert!(resume().is_err());
@@ -1864,7 +1864,7 @@ mod tests {
             &[("THEGN_CONNECT", "http://127.0.0.1:1")],
             &["THEGN_CONNECT_TOKEN", "THEGN_CONNECT_TOKEN_FILE"],
         );
-        assert!(pause(false).is_err());
+        assert!(pause(PauseArgs::from_lead(false, false)).is_err());
         assert!(!local_paused());
     }
 

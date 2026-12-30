@@ -15,7 +15,7 @@ pub(super) use thegn_core::control_dto::CiRunsQuery;
 
 /// Query parameters for the CI log endpoint. Kept local so the service's
 /// OpenAPI projection can register its schema.
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct CiLogsQuery {
     #[serde(default)]
     pub worktree: String,

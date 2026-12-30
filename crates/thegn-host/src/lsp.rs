@@ -2764,12 +2764,15 @@ mod tests {
             .client_with(&root, "rust", live_fake_client)
             .expect("local root starts");
         drop(client);
-        assert_eq!(inner.slot_counts(&root).unwrap().total_clients, 1);
+        assert_eq!(
+            inner.slot_counts(&root).unwrap(),
+            LspSlotCounts { live: 1, ..Default::default() }
+        );
         assert_eq!(
             inner.reconcile_placements(1, HashMap::from([(root.clone(), true)])),
             1
         );
-        assert_eq!(inner.slot_counts(&root).unwrap().total_clients, 0);
+        assert_eq!(inner.slot_counts(&root).unwrap(), LspSlotCounts::default());
     }
 
     #[test]

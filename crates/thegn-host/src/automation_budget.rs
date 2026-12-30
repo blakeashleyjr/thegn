@@ -92,7 +92,7 @@ pub(crate) fn admit_at(
 
 /// The pure decision over a usage read that may have failed (an unreadable
 /// usage is a refusal).
-fn decide(
+pub(crate) fn decide(
     budgets: &Budgets,
     usage: anyhow::Result<BudgetUsage>,
     kind: SpawnKind,

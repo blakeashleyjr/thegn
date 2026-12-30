@@ -716,6 +716,7 @@ fn safe_bare_word(value: &str) -> bool {
 
 /// The configured agent's executable when it is safe to use in `command -v`.
 /// Kept alongside `effective_agent_program`, which also handles backend pins.
+#[cfg(test)]
 pub(crate) fn agent_program(cfg: &Config, agent: &str) -> Option<String> {
     if agent.is_empty() || agent == "__shell__" {
         return None;
@@ -2996,6 +2997,7 @@ fn exited_session_observation(
 #[cfg(test)]
 mod tests {
     use super::{
+        CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY,
         QuotaRetryLauncher, ResultStatus, RetryCli, STOP_AFTER_EXIT_SCOPE, TAIL_BYTES, TAIL_LINES,
         TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_cli_preflight_with,
         agent_program, claim_stop_after_exit, cli_check_argv, cli_check_outcome,

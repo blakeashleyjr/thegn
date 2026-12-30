@@ -1721,6 +1721,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+#[allow(dead_code)]
 fn install_credential_audit_sink() {
     let (sender, receiver) = std::sync::mpsc::sync_channel(512);
     if !thegn_core::secret_audit::install_persistence_sink(sender) {

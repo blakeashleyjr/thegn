@@ -15416,11 +15416,11 @@ async fn event_loop<T: Terminal>(
             if generation != hydration_gen {
                 continue;
             }
-            if lead_approvals_hydration == Some(generation) {
-                if let Some(status) = complete_lead_approvals(&next_model.panel, &mut panel_ui) {
-                    model.status = status.to_string();
-                    lead_approvals_hydration = None;
-                }
+            if lead_approvals_hydration == Some(generation)
+                && let Some(status) = complete_lead_approvals(&next_model.panel, &mut panel_ui)
+            {
+                model.status = status.to_string();
+                lead_approvals_hydration = None;
             }
             if next_model.panel.reconcile_pending_reads(&model.panel) {
                 next_model

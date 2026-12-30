@@ -3981,6 +3981,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(ReachCell::new(SessionReach::Live)),
             None,
             None,
         ));
@@ -4043,6 +4044,7 @@ mod tests {
                 Arc::new(Mutex::new(None)),
                 Arc::new(std::sync::atomic::AtomicBool::new(detached)),
                 Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                Arc::new(ReachCell::new(SessionReach::Live)),
                 None,
                 Some(owner_gone),
             ));
@@ -4536,6 +4538,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(ReachCell::new(SessionReach::Live)),
             None,
             None,
         ));
@@ -4715,6 +4718,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(ReachCell::new(SessionReach::Live)),
             None,
             None,
         ));
