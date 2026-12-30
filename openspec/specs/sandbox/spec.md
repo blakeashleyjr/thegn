@@ -1553,6 +1553,12 @@ After a successful VPS create POST, thegn SHALL record the vendor instance id
 on the `creating` intent, SHALL retry transient readiness-poll failures within
 the readiness budget, and on a terminal readiness failure SHALL destroy the
 instance, keeping the ledger record only if that destroy fails.
+When an ensure finds a listed VPS whose ledger record is still `creating` for
+the same provider kind and account, thegn SHALL finish that create: it SHALL
+require this controller's label and any recorded vendor instance id to match the
+listed instance, wait for readiness, and publish the `ready` record and SSH
+custody only while the reservation is unchanged. A failed resume SHALL return
+an error and keep the ledger record.
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
 resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
@@ -1609,6 +1615,13 @@ empty).
   ledger record, regardless of its age
 - **THEN** a reaper pass quarantines it for reconciliation and does not delete
   it
+
+#### Scenario: Ensure finishes an interrupted VPS create
+
+- **WHEN** an ensure lists a VPS carrying this controller's label whose ledger
+  record is still `creating`, and one readiness poll answers 502
+- **THEN** the poll is retried, and the ledger record becomes `ready` with the
+  instance id and address before the ensure returns
 
 #### Scenario: Explicit destroy refuses a foreign ledger record
 
