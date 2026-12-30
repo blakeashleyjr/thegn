@@ -3501,14 +3501,14 @@ pub enum ProvisionCheck {
     Ready,
     /// Missing, or present but bare (no provision marker).
     Pending,
-    /// A Vercel sandbox that exists but is not running: probing its marker
-    /// would resume it (buying compute), so it is left parked. Prewarm still
-    /// skips it ([`provision_pending`] is true); the eager provisioner and the
+    /// A Vercel or Fly sandbox that exists but is not running: probing its
+    /// marker or provisioning it would buy compute, so it is left parked. Prewarm
+    /// still skips it ([`provision_pending`] is true); the eager provisioner and the
     /// spare claim do not act on it (only an explicit open resumes).
     Parked,
 }
 
-/// [`provision_pending`] with the parked-Vercel case split out.
+/// [`provision_pending`] with the parked case split out.
 pub fn provision_check(cfg: &Config, worktree: &str) -> ProvisionCheck {
     let Some(environment) = resolve_provider_env(cfg, worktree, "provision check") else {
         return ProvisionCheck::Ready;
@@ -3555,6 +3555,14 @@ pub fn provision_check(cfg: &Config, worktree: &str) -> ProvisionCheck {
                 if !live {
                     return ProvisionCheck::Parked;
                 }
+            }
+            // A failed marker read on a stopped Fly machine looks like a bare
+            // one, and provisioning would start it: ask the Machines API first.
+            // An unreadable state counts as parked, never as work to do.
+            if let thegn_svc::provider::Provider::Fly(fly) = &provider
+                && block_on_provider(|| async { fly.is_parked(&id).await }).unwrap_or(true)
+            {
+                return ProvisionCheck::Parked;
             }
             let workdir = crate::provider_workdir::resolve(&envc.provider, &id);
             let marker = thegn_core::envplan::EnvPlan::marker_path(&workdir);
