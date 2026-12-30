@@ -2173,10 +2173,7 @@ async fn extension_response_does_not_overwrite_a_replacement_session_estimate() 
         .expiry
         .lock()
         .unwrap()
-        .insert(
-            NAME.into(),
-            guessed("sess_old", now_ms() - 20 * 60 * 1000),
-        );
+        .insert(NAME.into(), guessed("sess_old", now_ms() - 20 * 60 * 1000));
 
     let task = {
         let provider = provider.clone();
