@@ -1210,7 +1210,7 @@ impl EgressSteps for ProviderEgressSteps<'_> {
     }
 
     fn destroy(&self, id: &str) -> Result<()> {
-        self.runtime.block_on(self.provider.destroy(id))
+        self.runtime.block_on(self.provider.destroy_new_create(id))
     }
 }
 

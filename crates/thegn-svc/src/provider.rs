@@ -200,6 +200,25 @@ enum MarkerState {
     Unproven(String),
 }
 
+/// Which sprites a destroy may delete when their creation marker settles
+/// nothing. No mode overrides a marker that names another controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestroyMode {
+    /// None.
+    Normal,
+    /// Any the ledger proves (`thegn env down --force`).
+    Forced,
+    /// Only one this host's own create just made (provisioning rollback).
+    Rollback,
+}
+
+/// Why a checkpoint restore did not succeed.
+struct RestoreFailure {
+    /// The provider definitely did not restore anything.
+    refused: bool,
+    error: anyhow::Error,
+}
+
 /// A Sprites 2 endpoint or policy that is not available in the selected API.
 #[derive(Debug)]
 pub struct SpritesUnsupportedError {
@@ -1526,9 +1545,10 @@ impl SpritesProvider {
 
     /// Recover a sprite another thegn instance created: read its creation
     /// marker and, when [`crate::sprites::marker::decide`] allows, record it as
-    /// ours (the ledger refuses any existing record, so a sprite recorded by
-    /// another controller, account or provider is never taken). Read-only on
-    /// the sprite apart from the best-effort marker refresh.
+    /// ours (the ledger refuses a record held by another controller, account or
+    /// provider, and one the user disowned). It is ours only once our own marker
+    /// is on the sprite: until then the ledger record proves nothing, and a
+    /// retry resumes the adoption.
     async fn adopt_marked(
         &self,
         dir: &std::path::Path,
@@ -1540,48 +1560,128 @@ impl SpritesProvider {
             .context("no creation marker")?;
         crate::sprites::marker::decide(&bytes, scope, name, thegn_core::util::now())
             .map_err(|reason| anyhow!(reason))?;
-        let own = crate::sprites::marker::is_own(&bytes, scope, name);
-        let (dir, scope_owned, owned_name, cap) = (
-            dir.to_path_buf(),
-            scope.clone(),
-            name.to_string(),
-            self.max_instances,
-        );
+        // A sprite we lost to another controller is ours to take back once that
+        // controller's lease lapsed, like any other lapsed sprite.
+        let take_back = !crate::sprites::marker::is_own(&bytes, scope, name);
+        let cap = self.max_instances;
+        {
+            let (dir, scope, name) = (dir.to_path_buf(), scope.clone(), name.to_string());
+            tokio::task::spawn_blocking(move || {
+                crate::sprites::ledger::begin_adoption_at(&dir, &scope, &name, cap, take_back)
+            })
+            .await
+            .context("sprites: ledger worker failed")??;
+        }
+        self.stamp_marker(name).await?;
+        let (dir, scope, name) = (dir.to_path_buf(), scope.clone(), name.to_string());
         tokio::task::spawn_blocking(move || {
-            // A sprite we lost to another controller is ours to take back once
-            // that controller's lease lapsed, like any other lapsed sprite. An
-            // explicit `env disown` before a handover (our own marker is still
-            // there) stays disowned.
-            if !own
-                && crate::sprites::ledger::readopt_disowned_at(
-                    &dir,
-                    &scope_owned,
-                    &owned_name,
-                    cap,
-                )?
-            {
-                return Ok(());
-            }
-            crate::sprites::ledger::adopt_at(&dir, &scope_owned, &owned_name, cap).map(|_| ())
+            crate::sprites::ledger::finish_adoption_at(&dir, &scope, &name)
         })
         .await
-        .context("sprites: ledger worker failed")??;
-        self.write_marker(name).await;
-        Ok(())
+        .context("sprites: ledger worker failed")?
     }
 
-    /// Stamp (or refresh the lease on) the creation marker. Best effort: a
-    /// failure only means another instance cannot auto-adopt this sprite.
-    pub(crate) async fn write_marker(&self, name: &str) {
-        let Some(scope) = self.scope.as_ref() else {
-            return;
-        };
+    /// Put our own creation marker, with a fresh lease, on the sprite. Settle
+    /// that the sprite is ours first: this overwrites whatever marker is there.
+    async fn stamp_marker(&self, name: &str) -> Result<()> {
+        let scope = self.scope.as_ref().ok_or_else(|| {
+            anyhow!("sprites: no controller id; refusing to stamp a marker on {name}")
+        })?;
         let bytes = crate::sprites::marker::encode(scope, name, thegn_core::util::now());
-        if let Err(error) =
-            ProviderFiles::write(self, name, crate::sprites::marker::MARKER_PATH, &bytes).await
-        {
-            tracing::debug!(target: "thegn::sprites", sprite = %name, "cannot write the creation marker: {error:#}");
+        ProviderFiles::write(self, name, crate::sprites::marker::MARKER_PATH, &bytes)
+            .await
+            .with_context(|| format!("sprites: cannot write the creation marker on {name}"))
+    }
+
+    /// [`Self::stamp_marker`], best effort: on a sprite that already carries our
+    /// marker, or none, a failure only means another instance adopts it sooner
+    /// or cannot adopt it on its own.
+    async fn write_marker(&self, name: &str) {
+        if let Err(error) = self.stamp_marker(name).await {
+            tracing::debug!(target: "thegn::sprites", sprite = %name, "marker not refreshed: {error:#}");
         }
+    }
+
+    /// Stamp a sprite its marker or a handover proved ours. While a handover is
+    /// pending the marker may still name the previous owner, so the stamp has to
+    /// land before the handover is settled.
+    async fn stamp_recorded(
+        &self,
+        scope: &crate::sprites::ledger::OwnerScope,
+        record: &crate::vps::registry::VpsRecord,
+    ) -> Result<()> {
+        if crate::sprites::ledger::handover(record).is_none() {
+            self.write_marker(&record.name).await;
+            return Ok(());
+        }
+        self.stamp_marker(&record.name).await?;
+        self.settle_handover(scope, record).await
+    }
+
+    /// Drop the pending handover of `record` after our marker landed.
+    async fn settle_handover(
+        &self,
+        scope: &crate::sprites::ledger::OwnerScope,
+        record: &crate::vps::registry::VpsRecord,
+    ) -> Result<()> {
+        let (dir, scope, record) = (self.ledger_dir(), scope.clone(), record.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::sprites::ledger::settle_handover_at(&dir, &scope, &record)
+        })
+        .await
+        .context("sprites: ledger worker failed")?
+    }
+
+    /// Reattach to a sprite that is already listed: prove it ours, then renew
+    /// its marker. The ledger alone is not enough, because another controller
+    /// that adopted the sprite could not touch it: a marker naming that
+    /// controller is never overwritten while its lease is live.
+    async fn attach_listed_sprite(&self, name: &str) -> Result<()> {
+        self.prove_listed_sprite(name).await?;
+        let scope = self.scope.clone().ok_or_else(|| {
+            anyhow!("sprites: no controller id; refusing to use sprite {name}")
+        })?;
+        let record = self.owned_record(&scope, name).await?.ok_or_else(|| {
+            anyhow!("sprites: the ledger record for {name} is gone; refusing to use it")
+        })?;
+        match self.marker_state(&scope, &record).await? {
+            // Contested only ever means a sprite handed to us, not yet stamped.
+            MarkerState::Ours | MarkerState::Contested => {
+                self.stamp_recorded(&scope, &record).await
+            }
+            MarkerState::TakenOver => {
+                self.disown_taken_over(&scope, &record).await;
+                self.adopt_marked(&self.ledger_dir(), &scope, name)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "sprites: another thegn instance has taken over {name}, so it is no longer recorded as ours; refusing to use it until that instance's lease has lapsed"
+                        )
+                    })
+            }
+            MarkerState::Unproven(reason) => {
+                use crate::sprites::marker::Handover;
+                if let Some(Handover::Adopted(_)) = crate::sprites::ledger::handover(&record) {
+                    return self.stamp_recorded(&scope, &record).await;
+                }
+                tracing::debug!(target: "thegn::sprites", sprite = %name, %reason, "marker left alone: it does not say who owns the sprite");
+                Ok(())
+            }
+        }
+    }
+
+    /// Stamp the marker after [`RemoteProvider::create`]. A create that found
+    /// the sprite already there is a reattach.
+    async fn stamp_created_sprite(&self, name: &str) -> Result<()> {
+        let scope = self.scope.clone().ok_or_else(|| {
+            anyhow!("sprites: no controller id; refusing to use sprite {name}")
+        })?;
+        let record = self.owned_record(&scope, name).await?;
+        if record.is_some_and(|record| crate::sprites::ledger::is_new_create(&record)) {
+            self.write_marker(name).await;
+            return Ok(());
+        }
+        self.attach_listed_sprite(name).await
     }
 
     /// Renew the creation-marker lease, only while the local ledger records the
@@ -1597,10 +1697,7 @@ impl SpritesProvider {
             anyhow!("sprites: {name} is not recorded as ours; its lease was not renewed")
         })?;
         match self.marker_state(&scope, &record).await? {
-            MarkerState::Ours => {
-                self.write_marker(name).await;
-                Ok(())
-            }
+            MarkerState::Ours => self.stamp_recorded(&scope, &record).await,
             MarkerState::TakenOver => {
                 self.disown_taken_over(&scope, &record).await;
                 Err(anyhow!(
@@ -1697,9 +1794,10 @@ impl SpritesProvider {
             }
         };
         use crate::sprites::marker::Claim;
+        let handover = crate::sprites::ledger::handover(record);
         let now = thegn_core::util::now();
         Ok(
-            match crate::sprites::marker::claim(&bytes, scope, name, record.created_at, now) {
+            match crate::sprites::marker::claim(&bytes, scope, name, handover, now) {
                 Ok(Claim::Ours) => MarkerState::Ours,
                 Ok(Claim::TakenOver) => MarkerState::TakenOver,
                 Ok(Claim::Contested) => MarkerState::Contested,
@@ -1729,23 +1827,25 @@ impl SpritesProvider {
 
     /// The marker half of the ownership proof before a DELETE (the ledger half
     /// has passed): refuse when another controller owns the sprite now.
-    ///
-    /// `force` covers only a marker that settles nothing. It never overrides a
-    /// marker that names another controller.
+    /// `Ok(false)` = the sprite is definitely gone, so there is nothing to
+    /// delete and only local records are left to clear.
     async fn check_marker_before_destroy(
         &self,
         scope: &crate::sprites::ledger::OwnerScope,
         name: &str,
-        force: bool,
-    ) -> Result<()> {
+        mode: DestroyMode,
+    ) -> Result<bool> {
         // Dropped by a concurrent teardown since the proof.
         let Some(record) = self.owned_record(scope, name).await? else {
+            if matches!(self.inspect(name).await, Ok(None)) {
+                return Ok(false);
+            }
             return Err(anyhow!(
                 "sprites: refusing to delete {name}: its ledger record is gone"
             ));
         };
         let reason = match self.marker_state(scope, &record).await? {
-            MarkerState::Ours => return Ok(()),
+            MarkerState::Ours => return Ok(true),
             MarkerState::TakenOver => {
                 self.disown_taken_over(scope, &record).await;
                 return Err(anyhow!(
@@ -1760,19 +1860,24 @@ impl SpritesProvider {
             }
             MarkerState::Unproven(reason) => reason,
         };
-        if force {
-            tracing::warn!(target: "thegn::sprites", sprite = %name, %reason, "sprites: deleting without a readable creation marker (--force)");
-            return Ok(());
-        }
-        // Nobody can have waited out a lease on a sprite recorded less than one
-        // lease ago, so a create that never came up can still be rolled back.
-        let age = thegn_core::util::now().saturating_sub(record.created_at);
-        if (0..crate::sprites::marker::LEASE_SECS).contains(&age) {
-            return Ok(());
-        }
         // A sprite that is gone has no marker to read. This GET never wakes it.
         if matches!(self.inspect(name).await, Ok(None)) {
-            return Ok(());
+            return Ok(false);
+        }
+        let allowed = match mode {
+            DestroyMode::Normal => false,
+            DestroyMode::Forced => true,
+            // Nobody can have waited out a lease on a sprite our own create made
+            // less than one lease ago, so one that never came up can go.
+            DestroyMode::Rollback => {
+                let age = thegn_core::util::now().saturating_sub(record.created_at);
+                crate::sprites::ledger::is_new_create(&record)
+                    && (0..crate::sprites::marker::LEASE_SECS).contains(&age)
+            }
+        };
+        if allowed {
+            tracing::warn!(target: "thegn::sprites", sprite = %name, %reason, ?mode, "sprites: deleting without a readable creation marker");
+            return Ok(true);
         }
         Err(SpriteMarkerUnreadable {
             sprite: name.to_string(),
@@ -1785,7 +1890,41 @@ impl SpritesProvider {
     /// sprite whose creation marker cannot be read. A sprite the ledger does not
     /// prove, or whose marker names another controller, is still refused.
     pub async fn destroy_forced(&self, id: &str) -> Result<()> {
-        Box::pin(self.destroy_confirmed(id, self.destroy_budget, self.destroy_poll, true)).await
+        Box::pin(self.destroy_confirmed(
+            id,
+            self.destroy_budget,
+            self.destroy_poll,
+            DestroyMode::Forced,
+        ))
+        .await
+    }
+
+    /// [`RemoteProvider::destroy`] for rolling back a sprite this process has
+    /// just created: also deletes it when it never came up far enough for its
+    /// creation marker to be read. Any other sprite gets the normal checks.
+    pub async fn destroy_new_create(&self, id: &str) -> Result<()> {
+        Box::pin(self.destroy_confirmed(
+            id,
+            self.destroy_budget,
+            self.destroy_poll,
+            DestroyMode::Rollback,
+        ))
+        .await
+    }
+
+    /// Clear what this host keeps about a sprite that is known to be gone.
+    async fn finish_destroy(
+        &self,
+        dir: &std::path::Path,
+        id: &str,
+        custody_account: Option<&str>,
+    ) -> Result<()> {
+        if let Some(account) = custody_account {
+            thegn_core::managed_ssh::record_revoked("sprites", account, id)
+                .context("sprites: retire managed SSH custody")?;
+        }
+        self.forget_record(dir, id).await;
+        Ok(())
     }
 
     /// A listed sprite is used only when this instance's ledger proves it
@@ -1831,7 +1970,7 @@ impl SpritesProvider {
         id: &str,
         budget: Duration,
         poll: Duration,
-        force: bool,
+        mode: DestroyMode,
     ) -> Result<()> {
         // Ownership before the irreversible delete: thegn never deletes a
         // sprite it cannot prove it created, or that another instance adopted.
@@ -1878,7 +2017,6 @@ impl SpritesProvider {
                 return Err(refusal.context(format!("sprites: refusing to delete {id}")));
             }
         }
-        Box::pin(self.check_marker_before_destroy(&scope, id, force)).await?;
         let _permit = CONTROL_GATE.acquire_priority(&self.authority()?).await?;
         // Validate custody before the irreversible remote delete. A corrupt
         // row may be the only evidence of an authorized key and must never
@@ -1894,6 +2032,14 @@ impl SpritesProvider {
         const ATTEMPTS: u32 = 3;
         let mut last_error = None;
         for attempt in 0..ATTEMPTS {
+            // Asked again right before every DELETE: another instance may have
+            // adopted the sprite while this one queued for the permit or backed
+            // off. (The marker read takes the transfer gate, not this permit.)
+            if !Box::pin(self.check_marker_before_destroy(&scope, id, mode)).await? {
+                return self
+                    .finish_destroy(&dir, id, custody_account.as_deref())
+                    .await;
+            }
             let resp = match self
                 .client
                 .delete(self.sprite_name_url(id)?)
@@ -1929,12 +2075,9 @@ impl SpritesProvider {
             }
             // 404 = already gone — idempotent teardown.
             if status == reqwest::StatusCode::NOT_FOUND {
-                if let Some(account) = custody_account.as_deref() {
-                    thegn_core::managed_ssh::record_revoked("sprites", account, id)
-                        .context("sprites: retire managed SSH custody")?;
-                }
-                self.forget_record(&dir, id).await;
-                return Ok(());
+                return self
+                    .finish_destroy(&dir, id, custody_account.as_deref())
+                    .await;
             }
             if status.is_success() {
                 let confirmed = match self.confirm_sprite_gone(id, budget, poll).await {
@@ -1950,12 +2093,9 @@ impl SpritesProvider {
                     }
                 };
                 if confirmed {
-                    if let Some(account) = custody_account.as_deref() {
-                        thegn_core::managed_ssh::record_revoked("sprites", account, id)
-                            .context("sprites: retire managed SSH custody")?;
-                    }
-                    self.forget_record(&dir, id).await;
-                    return Ok(());
+                    return self
+                        .finish_destroy(&dir, id, custody_account.as_deref())
+                        .await;
                 }
                 return Err(anyhow!(
                     "sprites: DELETE for {id} was accepted but the sprite still exists after {}s; its ledger record is kept so `thegn wt rm` or `thegn env reap --provider sprites` can finish it",
@@ -2064,6 +2204,8 @@ impl RemoteProvider for SpritesProvider {
             let mut last: Option<String> = None;
             let mut refused = false;
             let mut created: Option<String> = None;
+            // Whether this create made the sprite, not found it already there.
+            let mut fresh = true;
             let mut ambiguous = false;
             let first_post_ms = chrono::Utc::now().timestamp_millis();
             for attempt in 0..CONTROL_ATTEMPTS {
@@ -2138,6 +2280,7 @@ impl RemoteProvider for SpritesProvider {
                             if prior {
                                 // Ours from an earlier (ambiguous) attempt.
                                 created = Some(self.name.clone());
+                                fresh = false;
                                 break;
                             }
                             if ambiguous {
@@ -2208,7 +2351,11 @@ impl RemoteProvider for SpritesProvider {
             let committed = {
                 let (dir, scope, name) = (dir.clone(), scope.clone(), self.name.clone());
                 tokio::task::spawn_blocking(move || {
-                    crate::sprites::ledger::commit_at(&dir, &scope, &name)
+                    if fresh {
+                        crate::sprites::ledger::commit_new_at(&dir, &scope, &name)
+                    } else {
+                        crate::sprites::ledger::commit_at(&dir, &scope, &name)
+                    }
                 })
                 .await
                 .context("sprites: ledger worker failed")
@@ -2236,7 +2383,12 @@ impl RemoteProvider for SpritesProvider {
     }
 
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.destroy_confirmed(id, self.destroy_budget, self.destroy_poll, false))
+        Box::pin(self.destroy_confirmed(
+            id,
+            self.destroy_budget,
+            self.destroy_poll,
+            DestroyMode::Normal,
+        ))
     }
 
     fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<String>>> {
@@ -2962,7 +3114,7 @@ impl ProviderCheckpoints for SpritesProvider {
     fn restore<'a>(&'a self, id: &'a str, checkpoint: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.prove_listed_sprite(id).await?;
-            let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+            let permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let checkpoint_resp = self
                 .client
                 .get(self.checkpoint_url(id, checkpoint)?)
@@ -3011,34 +3163,173 @@ impl ProviderCheckpoints for SpritesProvider {
                     "sprites: checkpoint check failed ({checkpoint_status})"
                 ));
             }
-            let resp = self
-                .client
-                .post(self.restore_url(id, checkpoint)?)
-                .bearer_auth(&self.token)
-                .headers(self.request_headers())
-                .timeout(CONTROL_TIMEOUT)
-                .send()
-                .await
-                .map_err(|error| {
-                    redacted_transport_error("sprites", "POST /checkpoints/{id}/restore", &error)
-                })?;
-            let status = resp.status();
-            if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(anyhow::Error::new(sprites_rate_limit(&resp, "restore")));
-            }
-            if status.is_success() {
-                let text = response_text(resp, "sprites", "POST /checkpoints/{id}/restore").await?;
-                match Self::stream_outcome(&text) {
-                    Err(error) => Err(anyhow!("sprites restore failed: {error}")),
-                    Ok(false) => Err(anyhow!(
-                        "sprites restore of {checkpoint} ended without a completion event; the sprite's state is unknown"
-                    )),
-                    Ok(true) => Ok(()),
+            let (scope, before, record) = Box::pin(self.begin_restore(id)).await?;
+            let outcome = Box::pin(self.post_restore(id, checkpoint)).await;
+            drop(permit);
+            match outcome {
+                Ok(()) => Box::pin(self.reclaim_restored(&scope, &record)).await,
+                Err(RestoreFailure { refused, error }) => {
+                    if refused {
+                        self.undo_restore_note(&scope, &record, &before).await;
+                    } else {
+                        // It may have been restored, or still be. The note in the
+                        // ledger stays, so a marker that comes back later still
+                        // counts as our restore and not as a takeover.
+                        self.write_marker(id).await;
+                    }
+                    Err(error)
                 }
-            } else {
-                Err(anyhow!("sprites restore failed ({status})"))
             }
         })
+    }
+}
+
+impl SpritesProvider {
+    /// Settle that `id` is ours before a restore, which puts back the marker
+    /// saved in the checkpoint, and note the restore in the ledger. Returns the
+    /// scope and the record before and after that note.
+    async fn begin_restore(
+        &self,
+        id: &str,
+    ) -> Result<(
+        crate::sprites::ledger::OwnerScope,
+        crate::vps::registry::VpsRecord,
+        crate::vps::registry::VpsRecord,
+    )> {
+        let scope = self
+            .scope
+            .clone()
+            .ok_or_else(|| anyhow!("sprites: no controller id; refusing to restore {id}"))?;
+        let before = self.owned_record(&scope, id).await?.ok_or_else(|| {
+            anyhow!("sprites: the ledger record for {id} is gone; refusing to restore it")
+        })?;
+        match self.marker_state(&scope, &before).await? {
+            MarkerState::Ours => {}
+            MarkerState::TakenOver => {
+                self.disown_taken_over(&scope, &before).await;
+                return Err(anyhow!(
+                    "sprites: another thegn instance has taken over {id}; not restoring it, and it is no longer recorded as ours"
+                ));
+            }
+            MarkerState::Contested => {
+                return Err(anyhow!(
+                    "sprites: another thegn instance holds a live lease on {id}; not restoring it. Run `thegn env up` here first to take it over"
+                ));
+            }
+            MarkerState::Unproven(reason) => {
+                return Err(anyhow!(
+                    "sprites: cannot check who owns {id} now ({reason}); not restoring it"
+                ));
+            }
+        }
+        let (dir, ledger_scope, expected) = (self.ledger_dir(), scope.clone(), before.clone());
+        let record = tokio::task::spawn_blocking(move || {
+            crate::sprites::ledger::begin_restore_at(&dir, &ledger_scope, &expected)
+        })
+        .await
+        .context("sprites: ledger worker failed")??;
+        Ok((scope, before, record))
+    }
+
+    /// Send the restore itself. The caller holds the control permit.
+    async fn post_restore(
+        &self,
+        id: &str,
+        checkpoint: &str,
+    ) -> std::result::Result<(), RestoreFailure> {
+        let refused = |error| RestoreFailure {
+            refused: true,
+            error,
+        };
+        let unknown = |error| RestoreFailure {
+            refused: false,
+            error,
+        };
+        let url = self.restore_url(id, checkpoint).map_err(refused)?;
+        let resp = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .headers(self.request_headers())
+            .timeout(CONTROL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| {
+                unknown(redacted_transport_error(
+                    "sprites",
+                    "POST /checkpoints/{id}/restore",
+                    &error,
+                ))
+            })?;
+        let status = resp.status();
+        if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(refused(anyhow::Error::new(sprites_rate_limit(
+                &resp, "restore",
+            ))));
+        }
+        if !status.is_success() {
+            // A 5xx may still have restored it.
+            return Err(RestoreFailure {
+                refused: status.is_client_error(),
+                error: anyhow!("sprites restore failed ({status})"),
+            });
+        }
+        let text = response_text(resp, "sprites", "POST /checkpoints/{id}/restore")
+            .await
+            .map_err(unknown)?;
+        match Self::stream_outcome(&text) {
+            Err(error) => Err(unknown(anyhow!("sprites restore failed: {error}"))),
+            Ok(false) => Err(unknown(anyhow!(
+                "sprites restore of {checkpoint} ended without a completion event; the sprite's state is unknown"
+            ))),
+            Ok(true) => Ok(()),
+        }
+    }
+
+    /// Put our marker back on a sprite we just restored: the checkpoint may
+    /// carry an earlier owner's, or none.
+    async fn reclaim_restored(
+        &self,
+        scope: &crate::sprites::ledger::OwnerScope,
+        record: &crate::vps::registry::VpsRecord,
+    ) -> Result<()> {
+        let name = record.name.as_str();
+        let mut attempt = 1;
+        while let Err(error) = self.stamp_marker(name).await {
+            if attempt == CONTROL_ATTEMPTS {
+                return Err(error.context(format!(
+                    "sprites: {name} was restored, but its ownership marker could not be rewritten, so another thegn instance may claim it; run `thegn env up` to finish"
+                )));
+            }
+            attempt += 1;
+            tokio::time::sleep(CONTROL_BACKOFF).await;
+        }
+        self.settle_handover(scope, record).await
+    }
+
+    /// Take back the ledger note of a restore the provider refused. Best effort:
+    /// a leftover note excuses only markers older than that restore.
+    async fn undo_restore_note(
+        &self,
+        scope: &crate::sprites::ledger::OwnerScope,
+        record: &crate::vps::registry::VpsRecord,
+        before: &crate::vps::registry::VpsRecord,
+    ) {
+        let (dir, scope, noted, before) = (
+            self.ledger_dir(),
+            scope.clone(),
+            record.clone(),
+            before.clone(),
+        );
+        let undone = tokio::task::spawn_blocking(move || {
+            crate::sprites::ledger::undo_restore_at(&dir, &scope, &noted, &before)
+        })
+        .await
+        .context("sprites: ledger worker failed")
+        .and_then(|undone| undone);
+        if let Err(error) = undone {
+            tracing::warn!(target: "thegn::sprites", sprite = %record.name, error = %format!("{error:#}"), "sprites: the note of a refused restore was left in the ledger");
+        }
     }
 }
 
@@ -6593,6 +6884,15 @@ impl Provider {
         }
     }
 
+    /// [`Self::destroy`] for rolling back a sandbox this process has just
+    /// created. Only sprites differ: see [`SpritesProvider::destroy_new_create`].
+    pub async fn destroy_new_create(&self, id: &str) -> Result<()> {
+        match self {
+            Provider::Sprites(provider) => provider.destroy_new_create(id).await,
+            _ => self.destroy(id).await,
+        }
+    }
+
     pub async fn destroy(&self, id: &str) -> Result<()> {
         Box::pin(async move {
             self.remote()
@@ -6737,14 +7037,13 @@ impl Provider {
                 provider.adopt_listed_pending(&object).await?;
             }
             if let Provider::Sprites(provider) = self {
-                provider.prove_listed_sprite(&object).await?;
-                provider.write_marker(&object).await;
+                Box::pin(provider.attach_listed_sprite(&object)).await?;
             }
             return Ok((false, object));
         }
         let object = self.create().await?.id;
         if let Provider::Sprites(provider) = self {
-            provider.write_marker(&object).await;
+            Box::pin(provider.stamp_created_sprite(&object)).await?;
         }
         Ok((true, object))
     }
@@ -7633,6 +7932,11 @@ mod tests {
         let (base, server) = http_sequence_server(
             vec![
                 ("200 OK".into(), r#"{"hash":"abc"}"#.into()),
+                // The creation marker, read before the restore: there is none.
+                (
+                    "200 OK".into(),
+                    sprites_v2_exec_response("wc: No such file or directory\n", 1),
+                ),
                 (
                     "429 Too Many Requests\r\nRetry-After: 2".into(),
                     String::new(),
@@ -9269,11 +9573,18 @@ mod tests {
     }
 
     /// One sprite named `sprite` with a real marker file, shared by several
-    /// controllers. `marker_status` overrides the answer to a marker read.
+    /// controllers. `marker_status` and `write_status` override the answers to a
+    /// marker read and write.
     #[derive(Default)]
     struct MarkerSprite {
         marker: Option<Vec<u8>>,
         marker_status: Option<&'static str>,
+        write_status: Option<&'static str>,
+        /// The marker a checkpoint restore puts back (`None` = no marker).
+        checkpoint_marker: Option<Vec<u8>>,
+        /// A marker another controller stamps during the first DELETE, which
+        /// then fails with a 500.
+        rival_on_delete: Option<Vec<u8>>,
         deleted: bool,
         requests: Vec<String>,
     }
@@ -9323,20 +9634,39 @@ mod tests {
                 let (status, reply) = {
                     let mut state = shared.lock().unwrap();
                     state.requests.push(line.clone());
-                    if state.deleted {
+                    let marker_status = state.marker_status;
+                    if let Some(status) = marker_status.filter(|_| line.contains("/fs/read")) {
+                        (status, Vec::new())
+                    } else if state.deleted {
                         ("404 Not Found", Vec::new())
                     } else if line.starts_with("DELETE /sprites/sprite ") {
-                        state.deleted = true;
-                        ("204 No Content", Vec::new())
-                    } else if line.contains("/fs/write") {
-                        state.marker = Some(body);
-                        ("200 OK", Vec::new())
-                    } else if line.contains("/fs/read") {
-                        match (state.marker_status, state.marker.clone()) {
-                            (Some(status), _) => (status, Vec::new()),
-                            (None, Some(marker)) => ("200 OK", marker),
-                            (None, None) => ("404 Not Found", Vec::new()),
+                        if let Some(rival) = state.rival_on_delete.take() {
+                            state.marker = Some(rival);
+                            ("500 Internal Server Error", Vec::new())
+                        } else {
+                            state.deleted = true;
+                            ("204 No Content", Vec::new())
                         }
+                    } else if line.contains("/fs/write") {
+                        if let Some(status) = state.write_status {
+                            (status, Vec::new())
+                        } else {
+                            state.marker = Some(body);
+                            ("200 OK", Vec::new())
+                        }
+                    } else if line.contains("/fs/read") {
+                        match state.marker.clone() {
+                            Some(marker) => ("200 OK", marker),
+                            None => ("404 Not Found", Vec::new()),
+                        }
+                    } else if line.contains("/checkpoints/cp1/restore ") {
+                        state.marker = state.checkpoint_marker.clone();
+                        ("200 OK", b"{\"type\":\"complete\"}\n".to_vec())
+                    } else if line.starts_with("GET /sprites ")
+                        || line.starts_with("GET /sprites?")
+                    {
+                        let list = br#"{"sprites":[{"name":"sprite"}],"has_more":false}"#;
+                        ("200 OK", list.to_vec())
                     } else {
                         ("200 OK", br#"{"name":"sprite","status":"warm"}"#.to_vec())
                     }
@@ -9366,12 +9696,14 @@ mod tests {
             .with_destroy_confirm(Duration::from_secs(1), Duration::ZERO)
     }
 
-    /// Record `sprite` as `owner`'s, `age` seconds ago.
+    /// Record `sprite` as `owner`'s, `age` seconds ago, with no handover or
+    /// create evidence.
     fn record_aged(dir: &Path, owner: &str, age: i64) {
         crate::sprites::ledger::adopt_at(dir, &controller(owner), "sprite", 0).unwrap();
         crate::vps::registry::update_locked_at(dir, "sprite", |record| {
             Ok(record.map(|record| crate::vps::registry::VpsRecord {
                 created_at: record.created_at - age,
+                intent_id: None,
                 ..record
             }))
         })
@@ -9454,17 +9786,224 @@ mod tests {
         assert!(sprite.lock().unwrap().deleted);
     }
 
+    /// A's ledger is stale: reattaching must not stamp over B's live marker.
     #[tokio::test]
-    async fn sprites_explicit_disown_is_not_undone_by_our_own_marker() {
+    async fn sprites_reattach_never_overwrites_the_new_owners_marker() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (base, sprite) = marker_sprite_server().await;
+        let a = Provider::Sprites(controller_sprites(&base, dir_a.path(), "ctl-a"));
+        let b = Provider::Sprites(controller_sprites(&base, dir_b.path(), "ctl-b"));
+        record_aged(dir_a.path(), "ctl-a", 7200);
+        sprite.lock().unwrap().marker = Some(marker_aged("ctl-a", 7200));
+        assert_eq!(
+            b.ensure_exists_with_object("sprite").await.unwrap(),
+            (false, "sprite".to_string())
+        );
+        let stamped = sprite.lock().unwrap().marker.clone();
+
+        sprite.lock().unwrap().take("");
+        let error = a.ensure_exists_with_object("sprite").await.unwrap_err();
+        assert!(error.to_string().contains("has taken over"), "{error:#}");
+        assert_eq!(sprite.lock().unwrap().take("PUT "), 0);
+        assert_eq!(sprite.lock().unwrap().marker, stamped);
+        assert_eq!(record_state(dir_a.path()).as_deref(), Some("disowned"));
+
+        // The new owner still reattaches and renews.
+        b.ensure_exists_with_object("sprite").await.unwrap();
+        assert_eq!(sprite.lock().unwrap().take("PUT "), 1);
+    }
+
+    #[tokio::test]
+    async fn sprites_takeover_needs_its_own_marker_on_the_sprite() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let (base, sprite) = marker_sprite_server().await;
-        let a = controller_sprites(&base, dir.path(), "ctl-a");
+        let b = Provider::Sprites(controller_sprites(&base, dir.path(), "ctl-b"));
+        let theirs = Some(marker_aged("ctl-a", 7200));
+        {
+            let mut sprite = sprite.lock().unwrap();
+            sprite.marker = theirs.clone();
+            sprite.write_status = Some("500 Internal Server Error");
+        }
+        b.ensure_exists_with_object("sprite").await.unwrap_err();
+        assert_eq!(sprite.lock().unwrap().marker, theirs);
+        assert_eq!(record_state(dir.path()).as_deref(), Some("ambiguous"));
+        b.destroy("sprite").await.unwrap_err();
+        assert_eq!(sprite.lock().unwrap().take("DELETE "), 0);
+
+        // A retry finishes the takeover.
+        sprite.lock().unwrap().write_status = None;
+        b.ensure_exists_with_object("sprite").await.unwrap();
+        assert_ne!(sprite.lock().unwrap().marker, theirs);
+        assert_eq!(record_state(dir.path()).as_deref(), Some("ready"));
+    }
+
+    /// Clocks differ between controllers, so a stamp that looks older than our
+    /// record is not evidence that we took the sprite over after it.
+    #[tokio::test]
+    async fn sprites_an_older_foreign_stamp_is_not_a_handover() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (base, sprite) = marker_sprite_server().await;
         record_aged(dir.path(), "ctl-a", 0);
-        crate::sprites::ledger::disown_at(dir.path(), "sprite", "ctl-a").unwrap();
-        sprite.lock().unwrap().marker = Some(marker_aged("ctl-a", 7200));
-        a.prove_listed_sprite("sprite").await.unwrap_err();
+        sprite.lock().unwrap().marker = Some(marker_aged("ctl-b", 7200));
+        controller_sprites(&base, dir.path(), "ctl-a")
+            .destroy("sprite")
+            .await
+            .unwrap_err();
+        assert_eq!(sprite.lock().unwrap().take("DELETE "), 0);
         assert_eq!(record_state(dir.path()).as_deref(), Some("disowned"));
+    }
+
+    /// The account fingerprint includes a local credential name, so the same
+    /// account can look different on another controller.
+    #[tokio::test]
+    async fn sprites_forced_destroy_respects_an_owner_under_another_credential_name() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (base, sprite) = marker_sprite_server().await;
+        record_aged(dir.path(), "ctl-a", 7200);
+        let theirs = crate::sprites::ledger::OwnerScope {
+            owner: "ctl-b".into(),
+            account: "test-account-other-ref".into(),
+        };
+        sprite.lock().unwrap().marker = Some(crate::sprites::marker::encode(
+            &theirs,
+            "sprite",
+            thegn_core::util::now(),
+        ));
+        controller_sprites(&base, dir.path(), "ctl-a")
+            .destroy_forced("sprite")
+            .await
+            .unwrap_err();
+        assert_eq!(sprite.lock().unwrap().take("DELETE "), 0);
+        assert!(!sprite.lock().unwrap().deleted);
+    }
+
+    #[tokio::test]
+    async fn sprites_destroy_checks_the_owner_again_before_a_retry() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (base, sprite) = marker_sprite_server().await;
+        record_aged(dir.path(), "ctl-a", 7200);
+        {
+            let mut sprite = sprite.lock().unwrap();
+            sprite.marker = Some(marker_aged("ctl-a", 7200));
+            sprite.rival_on_delete = Some(marker_aged("ctl-b", 0));
+        }
+        let error = controller_sprites(&base, dir.path(), "ctl-a")
+            .destroy("sprite")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("refusing to delete"), "{error}");
+        assert_eq!(sprite.lock().unwrap().take("DELETE "), 1, "no retry");
+        assert_eq!(record_state(dir.path()).as_deref(), Some("disowned"));
+    }
+
+    #[tokio::test]
+    async fn sprites_destroy_of_an_absent_sprite_only_clears_the_record() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (base, sprite) = marker_sprite_server().await;
+        record_aged(dir.path(), "ctl-a", 7200);
+        {
+            let mut sprite = sprite.lock().unwrap();
+            sprite.deleted = true;
+            sprite.marker_status = Some("400 Bad Request");
+        }
+        controller_sprites(&base, dir.path(), "ctl-a")
+            .destroy("sprite")
+            .await
+            .unwrap();
+        assert_eq!(sprite.lock().unwrap().take("DELETE "), 0);
+        assert_eq!(record_state(dir.path()), None);
+    }
+
+    /// B adopts A's sprite, then restores a checkpoint that carries A's marker,
+    /// or none. The sprite stays B's.
+    #[tokio::test]
+    async fn sprites_restore_keeps_the_current_owner() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for saved in [Some(marker_aged("ctl-a", 7200)), None] {
+            let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (base, sprite) = marker_sprite_server().await;
+            let a = controller_sprites(&base, dir_a.path(), "ctl-a");
+            let b = controller_sprites(&base, dir_b.path(), "ctl-b");
+            record_aged(dir_a.path(), "ctl-a", 7200);
+            {
+                let mut sprite = sprite.lock().unwrap();
+                sprite.marker = Some(marker_aged("ctl-a", 7200));
+                sprite.checkpoint_marker = saved;
+            }
+            b.prove_listed_sprite("sprite").await.unwrap();
+
+            ProviderCheckpoints::restore(&b, "sprite", "cp1")
+                .await
+                .unwrap();
+            let marker = sprite.lock().unwrap().marker.clone().unwrap();
+            assert!(crate::sprites::marker::is_own(
+                &marker,
+                &controller("ctl-b"),
+                "sprite"
+            ));
+            a.destroy("sprite").await.unwrap_err();
+            assert_eq!(sprite.lock().unwrap().take("DELETE "), 0);
+            b.destroy("sprite").await.unwrap();
+            assert!(sprite.lock().unwrap().deleted);
+        }
+    }
+
+    #[tokio::test]
+    async fn sprites_restore_without_a_new_stamp_stays_pending() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (base, sprite) = marker_sprite_server().await;
+        let b = controller_sprites(&base, dir.path(), "ctl-b");
+        record_aged(dir.path(), "ctl-b", 7200);
+        {
+            let mut sprite = sprite.lock().unwrap();
+            sprite.marker = Some(marker_aged("ctl-b", 60));
+            sprite.checkpoint_marker = Some(marker_aged("ctl-a", 7200));
+            sprite.write_status = Some("500 Internal Server Error");
+        }
+        let error = ProviderCheckpoints::restore(&b, "sprite", "cp1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("was restored"), "{error:#}");
+        let record = || {
+            crate::vps::registry::read_checked_at(dir.path(), "sprite")
+                .unwrap()
+                .unwrap()
+        };
+        assert!(crate::sprites::ledger::handover(&record()).is_some());
+
+        // The old marker is not a takeover: the next renewal replaces it.
+        sprite.lock().unwrap().write_status = None;
+        b.renew_owned_marker("sprite").await.unwrap();
+        assert!(crate::sprites::ledger::handover(&record()).is_none());
+        let marker = sprite.lock().unwrap().marker.clone().unwrap();
+        assert!(crate::sprites::marker::is_own(
+            &marker,
+            &controller("ctl-b"),
+            "sprite"
+        ));
+    }
+
+    #[tokio::test]
+    async fn sprites_explicit_disown_is_never_undone_by_a_lapsed_marker() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for owner in ["ctl-a", "ctl-b"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, sprite) = marker_sprite_server().await;
+            let a = controller_sprites(&base, dir.path(), "ctl-a");
+            record_aged(dir.path(), "ctl-a", 0);
+            crate::sprites::ledger::disown_at(dir.path(), "sprite", "ctl-a").unwrap();
+            sprite.lock().unwrap().marker = Some(marker_aged(owner, 7200));
+            a.prove_listed_sprite("sprite").await.unwrap_err();
+            assert_eq!(sprite.lock().unwrap().take("PUT "), 0);
+            assert_eq!(record_state(dir.path()).as_deref(), Some("disowned"));
+        }
     }
 
     #[tokio::test]
@@ -9474,15 +10013,13 @@ mod tests {
         let (base, sprite) = marker_sprite_server().await;
         let b = controller_sprites(&base, dir.path(), "ctl-b");
         // `env adopt` writes only the ledger, so the marker still names A.
-        record_aged(dir.path(), "ctl-b", 0);
-        sprite.lock().unwrap().marker = Some(marker_aged("ctl-a", 60));
+        crate::sprites::ledger::adopt_at(dir.path(), &controller("ctl-b"), "sprite", 0).unwrap();
+        let theirs = Some(marker_aged("ctl-a", 60));
+        sprite.lock().unwrap().marker = theirs.clone();
         b.renew_owned_marker("sprite").await.unwrap_err();
         b.destroy("sprite").await.unwrap_err();
         assert_eq!(sprite.lock().unwrap().take("DELETE "), 0);
-        assert_eq!(
-            sprite.lock().unwrap().marker,
-            Some(marker_aged("ctl-a", 60))
-        );
+        assert_eq!(sprite.lock().unwrap().marker, theirs);
         assert_eq!(
             record_state(dir.path()).as_deref(),
             Some("ready"),
@@ -9524,16 +10061,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sprites_unreadable_marker_does_not_block_rolling_back_a_new_create() {
+    async fn sprites_unreadable_marker_only_allows_rolling_back_a_new_create() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
         let (base, sprite) = marker_sprite_server().await;
-        record_aged(dir.path(), "ctl-a", 60);
+        let a = controller_sprites(&base, dir.path(), "ctl-a");
         sprite.lock().unwrap().marker_status = Some("400 Bad Request");
-        controller_sprites(&base, dir.path(), "ctl-a")
-            .destroy("sprite")
-            .await
-            .unwrap();
+
+        // A young record alone is not enough, not even for a rollback: the
+        // sprite was not made by our create.
+        record_aged(dir.path(), "ctl-a", 60);
+        a.destroy("sprite").await.unwrap_err();
+        a.destroy_new_create("sprite").await.unwrap_err();
+
+        // Nor is a new create outside its rollback.
+        let scope = controller("ctl-a");
+        crate::sprites::ledger::forget_at(dir.path(), &scope, "sprite").unwrap();
+        crate::sprites::ledger::reserve_at(dir.path(), &scope, "sprite", 0)
+            .unwrap()
+            .preserve();
+        crate::sprites::ledger::commit_new_at(dir.path(), &scope, "sprite").unwrap();
+        a.destroy("sprite").await.unwrap_err();
+        assert_eq!(sprite.lock().unwrap().take("DELETE "), 0);
+
+        a.destroy_new_create("sprite").await.unwrap();
         assert!(sprite.lock().unwrap().deleted);
     }
 
@@ -9575,7 +10126,12 @@ mod tests {
         let provider = ledgered_sprites(&base, ledger.path(), "sprite");
 
         provider
-            .destroy_confirmed("sprite", Duration::from_secs(1), Duration::ZERO, false)
+            .destroy_confirmed(
+                "sprite",
+                Duration::from_secs(1),
+                Duration::ZERO,
+                DestroyMode::Normal,
+            )
             .await
             .unwrap();
 
@@ -9636,7 +10192,7 @@ mod tests {
                 "sprite",
                 Duration::from_millis(30),
                 Duration::from_millis(15),
-                false,
+                DestroyMode::Normal,
             )
             .await
             .unwrap_err();
@@ -9681,12 +10237,22 @@ mod tests {
         .await;
         let provider = ledgered_sprites(&base, ledger.path(), "sprite");
         let first = provider
-            .destroy_confirmed("sprite", Duration::from_nanos(1), Duration::ZERO, false)
+            .destroy_confirmed(
+                "sprite",
+                Duration::from_nanos(1),
+                Duration::ZERO,
+                DestroyMode::Normal,
+            )
             .await
             .unwrap_err();
         assert!(first.to_string().contains("still exists"));
         provider
-            .destroy_confirmed("sprite", Duration::from_secs(1), Duration::ZERO, false)
+            .destroy_confirmed(
+                "sprite",
+                Duration::from_secs(1),
+                Duration::ZERO,
+                DestroyMode::Normal,
+            )
             .await
             .unwrap();
 
@@ -9721,7 +10287,12 @@ mod tests {
             http_sequence_server(vec![("404 Not Found".into(), String::new()); 2], None).await;
         let provider = ledgered_sprites(&base, ledger.path(), "sprite");
         provider
-            .destroy_confirmed("sprite", Duration::ZERO, Duration::ZERO, false)
+            .destroy_confirmed(
+                "sprite",
+                Duration::ZERO,
+                Duration::ZERO,
+                DestroyMode::Normal,
+            )
             .await
             .unwrap();
         assert!(server.await.unwrap()[1].starts_with("DELETE /sprites/sprite HTTP/1.1\r\n"));

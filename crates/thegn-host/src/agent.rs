@@ -4653,7 +4653,7 @@ fn provision_provider_env_inner_run(
                                     anyhow::anyhow!("provider could not be rebuilt for destroy")
                                 })?;
                             block_on_provider(|| async move {
-                                destroy_provider.destroy(sandbox_name).await
+                                destroy_provider.destroy_new_create(sandbox_name).await
                             })
                         }),
                     );
@@ -7063,9 +7063,9 @@ fn auto_provision_sandbox(
                         .ok_or_else(|| {
                             anyhow::anyhow!("provider could not be rebuilt for destroy")
                         })?;
-                    block_on_provider(
-                        || async move { destroy_provider.destroy(sandbox_name).await },
-                    )
+                    block_on_provider(|| async move {
+                        destroy_provider.destroy_new_create(sandbox_name).await
+                    })
                 }),
             );
             if let Some(mut attempt) = initial_attempt {
