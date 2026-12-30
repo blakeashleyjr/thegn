@@ -92,7 +92,7 @@ pub fn checkpoint_on_close_with(
         return;
     }
     let outcome = if matches!(provider, thegn_svc::provider::Provider::Sprites(_)) {
-        auto_checkpoint::on_close(&provider, &name)
+        auto_checkpoint::on_close(&provider, &name, &pc.workdir)
     } else {
         block_on_provider(|| async {
             provider
@@ -352,6 +352,18 @@ pub(crate) mod auto_checkpoint {
     const STAMP: &str = ".thegn-auto-checkpoint";
     const UNCHANGED: &str = "thegn-auto-checkpoint=unchanged";
 
+    /// `find -path` patterns the sweep skips: kernel filesystems, temporary
+    /// files, logs, and the insides of immutable Nix store paths.
+    const SKIPPED: [&str; 7] = [
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/tmp",
+        "/var/log",
+        "/nix/store/*",
+    ];
+
     // mechanism: bounds one filesystem sweep; an overrun only costs a checkpoint
     const SWEEP_DEADLINE: Duration = Duration::from_secs(90);
     // mechanism: refuses a corrupt record; a real one is a few hundred bytes
@@ -412,12 +424,32 @@ pub(crate) mod auto_checkpoint {
     }
 
     /// Checkpoint sprite `name` on close unless nothing changed since the last
-    /// automatic checkpoint.
-    pub(crate) fn on_close(provider: &Provider, name: &str) -> anyhow::Result<Outcome> {
-        on_close_with(&mut LiveOps { provider, name }, name)
+    /// automatic checkpoint. `workdir` is the configured one (may be empty).
+    pub(crate) fn on_close(
+        provider: &Provider,
+        name: &str,
+        workdir: &str,
+    ) -> anyhow::Result<Outcome> {
+        on_close_with(&mut LiveOps { provider, name }, name, workdir)
     }
 
-    fn on_close_with(ops: &mut dyn CheckpointOps, name: &str) -> anyhow::Result<Outcome> {
+    /// Whether the sweep looks inside `workdir`. One under a skipped path would
+    /// hide edits to the checkout, so such a sprite is never "unchanged".
+    fn sweep_covers(workdir: &str) -> bool {
+        let path = std::path::Path::new(workdir.trim());
+        !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+            && !SKIPPED
+                .iter()
+                .any(|skipped| path.starts_with(skipped.trim_end_matches("/*")))
+    }
+
+    fn on_close_with(
+        ops: &mut dyn CheckpointOps,
+        name: &str,
+        workdir: &str,
+    ) -> anyhow::Result<Outcome> {
         let mut entries = load(name);
         if let Some(Entry {
             id,
@@ -428,6 +460,7 @@ pub(crate) mod auto_checkpoint {
                 Ok(listed) => {
                     entries.retain(|entry| listed.iter().any(|info| info.id == entry.id));
                     if entries.last().is_some_and(|last| last.id == id)
+                        && sweep_covers(workdir)
                         && unchanged(ops, name, &nonce)
                     {
                         return Ok(Outcome::Unchanged(id));
@@ -493,10 +526,8 @@ pub(crate) mod auto_checkpoint {
 
     /// Print `UNCHANGED` only when the stamp holds `nonce` and a complete sweep
     /// of `root` finds no entry whose inode changed after it (`-cnewer`: also
-    /// catches preserved mtimes, and a deletion through its directory). Kernel
-    /// filesystems, temporary files and logs are skipped, as are the insides of
-    /// immutable Nix store paths. A sweep that hits an error never reports
-    /// "unchanged".
+    /// catches preserved mtimes, and a deletion through its directory), leaving
+    /// out `SKIPPED`. A sweep that hits an error never reports "unchanged".
     fn sweep_script(nonce: &str, root: &str, elevate: bool) -> String {
         let elevate = if elevate {
             "if [ \"$(id -u)\" != 0 ] && sudo -n true 2>/dev/null; then as='sudo -n'; fi"
@@ -504,13 +535,14 @@ pub(crate) mod auto_checkpoint {
             ":"
         };
         let root = thegn_core::util::sh_quote(root);
+        let skipped = SKIPPED.map(|path| format!("-path '{path}'")).join(" -o ");
         format!(
             r#"PATH="$PATH:/usr/local/bin:/usr/bin:/bin:/run/current-system/sw/bin"
 stamp="$HOME/{STAMP}"
 if [ "$(cat "$stamp" 2>/dev/null)" != '{nonce}' ]; then echo 'changed: stamp'; exit 0; fi
 as=
 {elevate}
-hit=$($as find {root} \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /tmp -o -path /var/log -o -path '/nix/store/*' \) -prune -o -cnewer "$stamp" ! -name '{STAMP}' -print -quit 2>/dev/null)
+hit=$($as find {root} \( {skipped} \) -prune -o -cnewer "$stamp" ! -name '{STAMP}' -print -quit 2>/dev/null)
 code=$?
 if [ -n "$hit" ]; then echo "changed: $hit"
 elif [ "$code" != 0 ]; then echo "sweep incomplete: exit $code"
@@ -605,7 +637,7 @@ fi"#
         }
 
         fn close(sprite: &mut FakeSprite) -> Outcome {
-            on_close_with(sprite, "tg-a").unwrap()
+            on_close_with(sprite, "tg-a", "").unwrap()
         }
 
         #[test]
@@ -650,6 +682,22 @@ fi"#
         }
 
         #[test]
+        fn a_workdir_the_sweep_skips_always_gets_a_checkpoint() {
+            let _state = crate::testenv::IsolatedState::new();
+            let mut sprite = FakeSprite::default();
+            for id in ["v1", "v2"] {
+                let outcome = on_close_with(&mut sprite, "tg-a", "/tmp/work").unwrap();
+                assert_eq!(outcome, Outcome::Created(id.into()));
+            }
+            for hidden in ["/tmp", "/run/a", " /tmp/a ", "/nix/store/a", "/home/../tmp/a"] {
+                assert!(!sweep_covers(hidden), "{hidden}");
+            }
+            for covered in ["", "/workspace", "/home/sprite/tmp", "/tmpfiles"] {
+                assert!(sweep_covers(covered), "{covered}");
+            }
+        }
+
+        #[test]
         fn only_recorded_checkpoints_are_automatic() {
             let _state = crate::testenv::IsolatedState::new();
             let mut sprite = FakeSprite::default();
@@ -669,6 +717,10 @@ fi"#
         }
 
         #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only: runs the sweep script on a temp dir, no event loop"
+        )]
         fn sweep_script_sees_edits_deletions_and_a_foreign_stamp() {
             if !std::path::Path::new("/bin/sh").exists() {
                 return; // the script runs in the sprite, never on this host

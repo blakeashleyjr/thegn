@@ -150,9 +150,12 @@ broken.
 
 With `auto_checkpoint = true`, closing a worktree checkpoints its sprite only
 when files changed since the last automatic checkpoint. Temporary files, `/run`
-and `/var/log` do not count as changes. If thegn cannot check, it creates the
-checkpoint. `thegn env snapshots` marks these checkpoints `(automatic)`. thegn
-does not delete old checkpoints.
+and `/var/log` do not count as changes. If thegn cannot check, or the
+configured provider `workdir` is under one of the ignored paths, it creates the
+checkpoint. With `data = "sync"`, opening the worktree uploads its files, which
+counts as a change, so the next close creates a checkpoint even without edits.
+`thegn env snapshots` marks these checkpoints `(automatic)`. thegn does not
+delete old checkpoints.
 
 On the dev channel, and for Sprites and Vercel environments on stable,
 opening a worktree against an existing provider sandbox with egress control

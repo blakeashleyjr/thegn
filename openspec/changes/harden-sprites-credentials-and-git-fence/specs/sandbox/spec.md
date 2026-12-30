@@ -79,8 +79,9 @@ Closing a worktree SHALL capture its location, repo root and env before deleting
 With `auto_checkpoint` enabled, closing a worktree SHALL NOT checkpoint its
 sprite when the last automatic checkpoint is still listed and a complete sweep
 of the sprite finds nothing changed since it, ignoring temporary files, `/run`
-and `/var/log`. If any part of that check fails or is inconclusive, thegn SHALL
-create the checkpoint. thegn SHALL record the id of each automatic checkpoint,
+and `/var/log`. If any part of that check fails or is inconclusive, or the
+configured workdir is under an ignored path, thegn SHALL create the checkpoint.
+thegn SHALL record the id of each automatic checkpoint,
 and `thegn env snapshots` SHALL mark recorded ones as automatic.
 
 #### Scenario: Idle closes do not accumulate checkpoints
