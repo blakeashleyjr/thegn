@@ -60,6 +60,13 @@ The server image and its per-host recipes share one contract:
   reaches the serve daemon rather than starting a second one as root. A root
   shell can use the wrapper through `su-exec`; when already running as uid
   1000, the wrapper runs `thegn` directly.
+- Run everything else that writes under `/data` (`git`, `gh`, config edits)
+  through `thegn-admin-shell`. It opens a shell as the same user with the same
+  environment, and passes its arguments to that shell, so
+  `thegn-admin-shell -c '<command>'` runs one command. Bare commands in a root
+  shell leave root-owned files that the server cannot write, and a restart does
+  not repair them. Repair any that exist from a root shell with
+  `chown -R 1000:1000 <path>`.
 - Server configuration sets `[daemon] idle_exit_secs = 0`. `thegn serve` never
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.
@@ -102,28 +109,55 @@ command).
 
 ## First boot
 
+Run these from a root shell in the container (`fly ssh console` or
+`podman exec`). Every command goes through `thegn-admin` or
+`thegn-admin-shell`, so everything under `/data` belongs to the server user.
+
 1. Start the image with an empty `/data` volume. On Fly, `THEGN_CONFIG_SEED` in
    `fly.toml` writes `/data/.config/thegn/config.toml` with
    `[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`, and
    `[secrets] key_source = "env:THEGN_SEAL_KEY"`, so the health checks have a
-   listener and the seal key is selected before any secret is stored. Edit that
-   file for anything else, such as `[serve] bind`, then restart. On a host with
-   no seed, write the file yourself (or run `thegn setup` while attached to the
-   TUI).
+   listener and the seal key is selected before any secret is stored. For other
+   hosts, write the config with `thegn-admin config set`, or run
+   `thegn-admin setup` while attached to the TUI. For example:
+
+   ```sh
+   thegn-admin config set daemon.idle_exit_secs 0
+   thegn-admin config set serve.bind 127.0.0.1:5380
+   thegn-admin config set serve.health_bind '[::]:8080'   # on Fly
+   ```
+
+   To edit the file by hand, open `thegn-admin-shell` first; the image has no
+   text editor, so write it with `cat` and a here-document. On Fly, edit the
+   seeded file for anything else, such as `[serve] bind`, then restart.
 2. Validate the configuration and posture with `thegn-admin config validate`
    and `thegn-admin doctor`.
-3. Clone repositories onto the volume, for example `mkdir -p /data/repos` and
-   `git clone <url> /data/repos/<name>`, then set `projects_dir = "/data/repos"`
-   (and optionally `worktrees_dir = "/data/worktrees"`).
+3. Sign in to GitHub if you need private repositories, clone onto the volume,
+   and point thegn at the clones (`worktrees_dir` is optional):
+
+   ```sh
+   thegn-admin-shell -c 'gh auth login'
+   thegn-admin-shell -c 'mkdir -p /data/repos && git clone <url> /data/repos/<name>'
+   thegn-admin config set projects_dir /data/repos
+   thegn-admin config set worktrees_dir /data/worktrees
+   ```
+
 4. Create the Sprites environment from the host secret source:
-   `thegn env create sprites --provider sprites --token-env SPRITES_TOKEN`,
-   then `thegn env test sprites`.
+
+   ```sh
+   thegn-admin env create sprites --provider sprites --token-env SPRITES_TOKEN
+   thegn-admin env test sprites
+   ```
+
 5. Set the spend caps before unattended work: `max_instances` under
    `[env.sprites.provider]`, `warn_hourly` and `max_hourly` under
    `[placement.fleet_budget.sprites]`, and a Fly org spend alert. The instance
    cap is not a dollar budget.
-6. Start `thegn serve` under supervision, wait for `/health` and `/ready` on the
-   private network, then mint client pairings with `thegn pair new --scope`.
+6. Restart the container so the server reads its `[serve]` settings, then wait
+   until `thegn-admin session list --json` succeeds; it fails while no server is
+   running. If you set `serve.health_bind`, as on Fly, also wait for `/health` and
+   `/ready` on that address; without it neither endpoint exists. Then mint client
+   pairings with `thegn-admin pair new --scope read,write`.
 
 The secrets checklist is:
 
@@ -138,11 +172,11 @@ The secrets checklist is:
   GitHub and agent credentials live as files on `/data` or in the managed
   secret store.
 - Never put tokens in `fly.toml`, repository config, or shell history. Use
-  `fly secrets set` or `thegn secret set`; `thegn secret seal` seals existing
-  managed file entries.
+  `fly secrets set` or `thegn-admin secret set`; `thegn-admin secret seal`
+  seals existing managed file entries.
 - The server image already passes `--no-pair-url`; mint and revoke client
-  tokens deliberately (`thegn pair list`, `thegn pair revoke`) and prefer read
-  or write scope over admin.
+  tokens deliberately (`thegn-admin pair list`, `thegn-admin pair revoke`) and
+  prefer read or write scope over admin.
 
 ## Upgrading the server
 
@@ -160,9 +194,9 @@ client:
 3. Replace the server image and restart it under supervision (on Fly, deploy
    the new versioned image tag). The always-restart supervisor brings the new
    server back with the existing `/data` state.
-4. Wait for `/health` and `/ready` to succeed on the private network and check
-   the startup log for the expected version and endpoints before connecting or
-   upgrading any client.
+4. Wait for `thegn-admin session list --json` to succeed, and for `/health` and
+   `/ready` when `serve.health_bind` is set. Check the startup log for the
+   expected version and endpoints before connecting or upgrading any client.
 5. Upgrade clients only after the new server is ready; server first is the
    supported compatibility order.
 6. Only then resume agents and pane work.
