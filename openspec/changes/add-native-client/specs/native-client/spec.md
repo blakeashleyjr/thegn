@@ -377,9 +377,11 @@ only when the daemon is reached over a local socket. For `--connect`, a
 forwarded socket and the browser it MUST NOT send either value. It SHALL ask
 such a daemon for its own programs (`launch.open` ids `shell` and
 `tool:editor`) when the daemon advertises `launch.v1` and the session has a
-worktree, and SHALL open `/bin/sh` or `vi` otherwise, when the token may not
-launch, or when the daemon has no `editor` tool. Any other launch failure MUST
-be reported, not retried as a plain open. A local
+worktree, and SHALL open `/bin/sh` or `vi` otherwise, when the token lacks the
+exec scope, or when the daemon has no `editor` tool. An open requested before
+the daemon's greeting SHALL wait for it. Any other launch failure, including a
+policy refusal, an unregistered worktree and a lost reply whose replay is
+refused, MUST be reported, not retried as a plain open. A local
 `$EDITOR` SHALL be split into arguments by shell quoting rules, without
 expansion.
 
@@ -388,6 +390,20 @@ expansion.
 - **WHEN** a client with `SHELL` and `EDITOR` set opens a shell or an editor
   over `--connect` or a forwarded socket
 - **THEN** no request carries either path
+
+#### Scenario: A shell is opened before the daemon greets
+
+- **WHEN** a shell is opened for a worktree over `--connect` before the greeting
+  arrives, and the greeting lists `launch.v1`
+- **THEN** the shell opens through `launch.open`
+- **AND** no plain open is sent
+
+#### Scenario: The daemon refuses a launch by policy
+
+- **WHEN** `launch.open` is refused by a device policy, or because the worktree
+  is not registered
+- **THEN** the client reports the refusal
+- **AND** no plain open follows
 
 #### Scenario: A local editor with arguments
 

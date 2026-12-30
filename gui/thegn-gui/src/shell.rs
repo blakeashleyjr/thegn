@@ -75,6 +75,29 @@ impl std::fmt::Debug for RemoteTarget {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl RemoteTarget {
+    /// The `--connect` target of `args`, if any, with the plaintext policy and
+    /// the token settled. `allow_plaintext_env` and `token_env` are what the
+    /// environment says about each.
+    pub fn from_args(
+        args: &crate::cli::Args,
+        allow_plaintext_env: bool,
+        token_env: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let Some(origin) = args.connect.as_deref().filter(|_| !args.demo) else {
+            return Ok(None);
+        };
+        let allow_plaintext_remote = args.allow_plaintext_remote || allow_plaintext_env;
+        crate::cli::check_remote(origin, allow_plaintext_remote)?;
+        Ok(Some(Self {
+            origin: origin.to_string(),
+            token: crate::cli::read_token(args.token_file.as_deref(), token_env)?,
+            allow_plaintext_remote,
+        }))
+    }
+}
+
 /// How the shell starts.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -149,6 +172,43 @@ pub struct Options {
     /// Native first-run profile detected by the launcher.
     #[cfg(not(target_arch = "wasm32"))]
     pub setup_first_run: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Options {
+    /// Options naming only the daemon to reach: `remote` and `socket` as
+    /// resolved from `args`.
+    pub fn connecting(
+        args: &crate::cli::Args,
+        remote: Option<RemoteTarget>,
+        socket: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            demo: args.demo,
+            socket,
+            // An inherited pane socket belongs to a daemon on this machine.
+            socket_forwarded: args.forwarded_socket.is_some(),
+            remote,
+            ..Self::default()
+        }
+    }
+
+    /// The network driver these options select.
+    pub(crate) fn net_kind(&self) -> crate::net_native::NetKind {
+        use crate::net_native::NetKind;
+        match (&self.remote, &self.socket, self.demo) {
+            (Some(r), _, false) => NetKind::Remote {
+                origin: r.origin.clone(),
+                token: r.token.clone(),
+                allow_plaintext_remote: r.allow_plaintext_remote,
+            },
+            (None, Some(s), false) => NetKind::Live {
+                socket: s.clone(),
+                forwarded: self.socket_forwarded,
+            },
+            _ => NetKind::Demo,
+        }
+    }
 }
 
 /// Export a cast captured at action invocation, written beside the recordings.
@@ -1405,21 +1465,8 @@ impl Shell {
         if self.net_started {
             return;
         }
-        use crate::net_native::{NetKind, NetThread};
         let (sink, rx) = NetSink::new(self.waker.clone());
-        let kind = match (&self.opts.remote, &self.opts.socket, self.opts.demo) {
-            (Some(r), _, false) => NetKind::Remote {
-                origin: r.origin.clone(),
-                token: r.token.clone(),
-                allow_plaintext_remote: r.allow_plaintext_remote,
-            },
-            (None, Some(s), false) => NetKind::Live {
-                socket: s.clone(),
-                forwarded: self.opts.socket_forwarded,
-            },
-            _ => NetKind::Demo,
-        };
-        match NetThread::spawn(kind, sink) {
+        match crate::net_native::NetThread::spawn(self.opts.net_kind(), sink) {
             Ok(t) => {
                 self.net = Box::new(t.driver());
                 self.net_thread = Some(t);

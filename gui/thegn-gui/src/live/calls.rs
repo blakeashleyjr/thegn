@@ -123,12 +123,12 @@ async fn once(
             .call_json_with(method, path.clone(), body, budget.options(retry_key))
             .await;
         return match retried {
-            Err(ClientError::Transport(_)) if mutating => {
+            Err(ClientError::Transport(_) | ClientError::Connect(_)) => {
                 Err(ClientError::OutcomeUnknown { capability })
             }
-            Err(ClientError::Http {
-                code: Some(code), ..
-            }) if matches!(code.as_str(), "in_progress" | "outcome_unknown") => {
+            Err(ClientError::Http { status, code, .. })
+                if !settles_the_first(status, code.as_deref()) =>
+            {
                 Err(ClientError::OutcomeUnknown { capability })
             }
             other => other,
@@ -142,6 +142,17 @@ async fn once(
         }
         other => other,
     }
+}
+
+/// Whether a refused same-key replay says how the FIRST request ended. The
+/// daemon records and replays an answer for a key only outside these statuses
+/// (`thegn_core::idempotency::classify_reply`): it refuses a token, a scope or a
+/// rate before it looks the key up, and a gateway (which sends no code) never
+/// asks it. Such a refusal is about the replay alone, so the first request may
+/// still have been applied.
+fn settles_the_first(status: u16, code: Option<&str>) -> bool {
+    !matches!(status, 401 | 403 | 408 | 429 | 500..=599)
+        && !matches!(code, None | Some("in_progress" | "outcome_unknown"))
 }
 
 /// Only routes marked `by-key` in `test/mutating-verbs.tsv` may be replayed.
@@ -252,6 +263,28 @@ mod tests {
         assert!(Budget::Quick.timeout() < Budget::Search.timeout());
         assert!(Budget::Search.timeout() < Budget::Slow.timeout());
         assert!(Budget::Slow.timeout() < Budget::Git.timeout());
+    }
+
+    #[test]
+    fn a_refused_replay_settles_the_first_request_only_when_the_daemon_recorded_it() {
+        for (status, code) in [
+            (400, "bad_request"),
+            (404, "not_found"),
+            (412, "failed_precondition"),
+        ] {
+            assert!(settles_the_first(status, Some(code)), "{status}");
+            assert!(!settles_the_first(status, None), "{status} from a gateway");
+        }
+        for (status, code) in [
+            (401, "unauthorized"),
+            (403, "no_scope"),
+            (409, "in_progress"),
+            (429, "rate_limited"),
+            (500, "internal"),
+            (503, "outcome_unknown"),
+        ] {
+            assert!(!settles_the_first(status, Some(code)), "{status}");
+        }
     }
 
     #[test]

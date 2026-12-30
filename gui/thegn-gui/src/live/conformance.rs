@@ -77,6 +77,12 @@ struct State {
     open_argvs: Vec<Vec<String>>,
     /// Advertise `launch.v1`.
     launch: bool,
+    /// Advertise `idempotency.v1`.
+    idempotency: bool,
+    /// Hold every event feed for this long before greeting it.
+    feed_delay: Duration,
+    /// The server side of the latest event feed.
+    feed_tx: Option<mpsc::UnboundedSender<WsIncoming>>,
     /// One scripted answer per matching request, consumed in order.
     faults: Vec<Fault>,
     /// Every HTTP request seen: method, route, and the deadline the client
@@ -414,9 +420,12 @@ impl Daemon {
 
     fn ws(&self, path: &str) -> Box<dyn WsConnection> {
         let (tx, rx) = mpsc::unbounded();
-        let (views, sidebar, launch) = {
-            let state = self.0.lock().unwrap();
-            (state.views, state.sidebar, state.launch)
+        let (views, sidebar, launch, idempotency) = {
+            let mut state = self.0.lock().unwrap();
+            if route(path) == "/v1/events" {
+                state.feed_tx = Some(tx.clone());
+            }
+            (state.views, state.sidebar, state.launch, state.idempotency)
         };
         let mut features = vec![thegn_proto::features::FEATURE_OBSERVER_READONLY.to_string()];
         if views {
@@ -427,6 +436,9 @@ impl Daemon {
         }
         if launch {
             features.push(thegn_proto::features::FEATURE_LAUNCH_V1.into());
+        }
+        if idempotency {
+            features.push(thegn_proto::features::FEATURE_IDEMPOTENCY_V1.into());
         }
         let hello = EventFrame::Hello(Hello {
             proto: PROTO_VERSION,
@@ -641,6 +653,8 @@ impl Transport for Scripted {
             let st = self.0.0.lock().unwrap();
             if path.contains("/attach") && !st.attaches.is_empty() {
                 st.attach_delay
+            } else if route(&path) == "/v1/events" {
+                st.feed_delay
             } else {
                 Duration::ZERO
             }

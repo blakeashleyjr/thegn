@@ -86,26 +86,42 @@ impl Program {
             Self::Tool(ToolKind::Lazygit | ToolKind::Yazi) => None,
         }
     }
+}
 
-    /// Whether `e` says this program cannot be had through `launch.open`, so
-    /// that opening it by name is right: the token lacks the exec scope (a
-    /// write token may still open an argv), or the server's config has no
-    /// `editor` tool. Any other refusal is the answer: a sandbox that cannot
-    /// start must not be stepped around.
-    fn not_launchable(self, e: &ClientError) -> bool {
-        match e {
-            ClientError::Http { status: 403, .. } => true,
-            ClientError::Http { status: 404, .. } => self != Self::Shell,
-            _ => false,
+/// Whether `e` says the catalog entry `id` cannot be had through `launch.open`,
+/// so that opening the program by name is right: the token lacks the exec scope
+/// (a write token may still open an argv), or the server's config has no such
+/// tool. Any other refusal is the answer: a sandbox that cannot start must not
+/// be stepped around.
+///
+/// The words are compared because the codes are shared: a device policy and the
+/// Lead confinement also answer `no_scope`, and an unregistered worktree also
+/// answers `not_found`. A daemon that words them differently is reported, never
+/// stepped around.
+fn not_launchable(id: &str, e: &ClientError) -> bool {
+    let ClientError::Http {
+        status,
+        code: Some(code),
+        message,
+    } = e
+    else {
+        return false;
+    };
+    match (*status, code.as_str()) {
+        (403, "no_scope") => message == "missing required scope: exec",
+        (404, "not_found") => {
+            id != "shell" && *message == format!("not found: unknown launch catalog id `{id}`")
         }
+        _ => false,
     }
 }
 
 /// Open a session running `what` and return its id.
 ///
 /// A daemon that may be elsewhere chooses its own shell and editor when it can
-/// (it advertises `launch.v1` and the session has a worktree). A lost reply is
-/// never followed by a second open.
+/// (it advertises `launch.v1` and the session has a worktree); until it has
+/// greeted, that is not known and the open waits. A lost reply is never followed
+/// by a second open.
 pub(super) async fn open(
     ctx: &Ctx,
     what: Program,
@@ -114,8 +130,8 @@ pub(super) async fn open(
     cols: u16,
 ) -> Result<String, ClientError> {
     if ctx.programs.daemon_chooses
-        && ctx.launch_v1.get()
         && let (Some(id), Some(worktree)) = (what.catalog_id(), &worktree)
+        && ctx.daemon_launches().await?
     {
         let body = LaunchOpenReq {
             id: id.into(),
@@ -125,7 +141,7 @@ pub(super) async fn open(
             env: Vec::new(),
         };
         match once_typed(ctx, api::launch_open(&body), Budget::Slow).await {
-            Err(e) if what.not_launchable(&e) => {}
+            Err(e) if not_launchable(id, &e) => {}
             Err(e) => {
                 announce_unknown(ctx, &e, Affects::Sessions, "open session");
                 return Err(e);
@@ -151,17 +167,22 @@ pub(super) async fn open(
 
 /// Split a command line by the shell's quoting rules, with no expansion:
 /// `'..'` is literal, `".."` groups (`\` escapes `"`, `\`, `$` and `` ` ``
-/// inside it), and a bare `\` escapes the next character. On Windows `\` is
+/// inside it), and a bare `\` escapes the next character. A `\` before a newline
+/// joins the lines, so both are dropped, except inside `'..'`. On Windows `\` is
 /// an ordinary character, as it separates paths there. `None` when a quote is
-/// not closed.
+/// not closed or a bare `\` ends the line.
 fn split_words(line: &str) -> Option<Vec<String>> {
     let escapes = !cfg!(windows);
     let mut words = Vec::new();
     let mut word: Option<String> = None;
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if c.is_whitespace() {
             words.extend(word.take());
+            continue;
+        }
+        // Before a word is begun: a continuation alone is not an empty word.
+        if escapes && c == '\\' && chars.next_if_eq(&'\n').is_some() {
             continue;
         }
         let word = word.get_or_insert_default();
@@ -176,13 +197,14 @@ fn split_words(line: &str) -> Option<Vec<String>> {
                 match chars.next()? {
                     '"' => break,
                     '\\' if escapes => match chars.next()? {
+                        '\n' => {}
                         c @ ('"' | '\\' | '$' | '`') => word.push(c),
                         c => word.extend(['\\', c]),
                     },
                     c => word.push(c),
                 }
             },
-            '\\' if escapes => word.push(chars.next().unwrap_or('\\')),
+            '\\' if escapes => word.push(chars.next()?),
             c => word.push(c),
         }
     }
@@ -231,6 +253,30 @@ mod tests {
             split_words(r"C:\bin\ed.exe -w").unwrap(),
             [r"C:\bin\ed.exe", "-w"]
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_newline_joins_lines_as_the_shell_does() {
+        for (line, words) in [
+            ("co\\\nde -w", ["code", "-w"]),
+            ("code \\\n -w", ["code", "-w"]),
+            ("code -w\\\n", ["code", "-w"]),
+            ("\"co\\\nde\" -w", ["code", "-w"]),
+            ("ed 'a\\\nb'", ["ed", "a\\\nb"]),
+        ] {
+            assert_eq!(split_words(line).unwrap(), words, "{line:?}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_trailing_backslash_is_malformed_and_falls_back() {
+        for bad in ["code \\", "code\\", "\"code\\"] {
+            assert_eq!(split_words(bad), None, "{bad:?}");
+            assert_eq!(local("/bin/zsh", bad).argv(EDITOR), ["vi"], "{bad:?}");
+        }
+        assert_eq!(split_words(r"code \\").unwrap(), ["code", r"\"]);
     }
 
     #[test]
