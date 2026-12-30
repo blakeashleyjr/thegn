@@ -6119,6 +6119,16 @@ mod unwrap_ratchet_tests {
                 include_str!("../daemon/service/automations.rs"),
                 0,
             ),
+            (
+                "daemon/service/ci.rs",
+                include_str!("../daemon/service/ci.rs"),
+                0,
+            ),
+            (
+                "daemon/service/git.rs",
+                include_str!("../daemon/service/git.rs"),
+                0,
+            ),
             ("cmd/dispatch.rs", include_str!("dispatch.rs"), 1),
             (
                 "svc/forge/native.rs",
