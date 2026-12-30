@@ -91,6 +91,11 @@ pub(crate) fn spawn(
     gate: std::sync::Arc<HealGate>,
     workspaces_dir: Option<PathBuf>,
 ) {
+    if crate::remote_mode::active() {
+        // Nothing local to heal; release anyone who waits for it.
+        gate.complete();
+        return;
+    }
     let failure_gate = std::sync::Arc::clone(&gate);
     let spawned = thegn_core::thread_name::try_spawn_named("thegn-heal", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);

@@ -406,6 +406,7 @@ pub fn compute_full(
         want_sidebar,
         want_panel,
         panel_forced,
+        false,
         panel_width,
         sidebar_cols,
         want_strip,
@@ -421,6 +422,11 @@ pub fn compute_full(
 /// fullscreen can hide the masthead and/or statusbar (`want_masthead` /
 /// `want_statusbar` = false), and the band below reclaims the freed row. Every
 /// other caller keeps both bars via [`compute_full`].
+///
+/// `sidebar_forced` is the sidebar's twin of `panel_forced`: below
+/// [`SIDEBAR_MIN_COLS`] it shows the full tree anyway. There is no room for two
+/// forced surfaces on such a screen, so the panel steps aside while it is set.
+/// At or above the threshold it changes nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_full_bars(
     cols: usize,
@@ -428,6 +434,7 @@ pub fn compute_full_bars(
     want_sidebar: bool,
     want_panel: bool,
     panel_forced: bool,
+    sidebar_forced: bool,
     panel_width: PanelWidth,
     sidebar_cols: usize,
     want_strip: bool,
@@ -444,9 +451,10 @@ pub fn compute_full_bars(
     // left over on a hidden (toggled-off or auto-hidden) panel must not take
     // the sidebar down with it.
     let rail = sidebar_cols <= RAIL_COLS;
-    let show_panel = want_panel && (cols >= PANEL_MIN_COLS || panel_forced);
+    let sidebar_overlay = want_sidebar && sidebar_forced && cols < SIDEBAR_MIN_COLS;
+    let show_panel = want_panel && (cols >= PANEL_MIN_COLS || panel_forced) && !sidebar_overlay;
     let show_sidebar = want_sidebar
-        && (rail || cols >= SIDEBAR_MIN_COLS)
+        && (rail || cols >= SIDEBAR_MIN_COLS || sidebar_overlay)
         && !(show_panel && panel_width == PanelWidth::Full);
 
     // The top/bottom bars are normally always up (1 row each). Pane fullscreen
@@ -1215,6 +1223,42 @@ mod tests {
         );
     }
 
+    /// A forced sidebar shows below the threshold at its readable width, even
+    /// over a forced full-width panel, and is a no-op on a wide screen.
+    #[test]
+    fn forced_sidebar_shows_on_a_phone_and_the_panel_steps_aside() {
+        let at = |cols: usize, forced: bool| {
+            compute_full_bars(
+                cols,
+                25,
+                true,
+                true,
+                true,
+                forced,
+                PanelWidth::Full,
+                SIDEBAR_COLS,
+                false,
+                0.0,
+                0,
+                false,
+                true,
+                true,
+            )
+        };
+        let phone = at(45, true);
+        assert_eq!(phone.sidebar.map(|r| r.cols), Some(SIDEBAR_COLS));
+        assert!(phone.panel.is_none());
+        assert_eq!(SIDEBAR_COLS + 1 + phone.center.cols, 45);
+
+        // Narrower than the sidebar itself: the center keeps its one column.
+        let tiny = at(MIN_TERMINAL_COLS, true);
+        assert_eq!(tiny.center.cols, 1);
+        assert!(tiny.sidebar.is_some());
+
+        assert!(at(45, false).sidebar.is_none());
+        assert_eq!(at(160, true), at(160, false));
+    }
+
     /// `compute_full_bars` with both bars kept must be identical to `compute`.
     #[test]
     fn compute_full_bars_keeps_both_bars_by_default() {
@@ -1224,6 +1268,7 @@ mod tests {
             40,
             true,
             true,
+            false,
             false,
             PanelWidth::Normal,
             SIDEBAR_COLS,
@@ -1242,6 +1287,7 @@ mod tests {
         let full = compute_full_bars(
             160,
             40,
+            false,
             false,
             false,
             false,
@@ -1274,6 +1320,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             PanelWidth::Normal,
             SIDEBAR_COLS,
             false,
@@ -1294,6 +1341,7 @@ mod tests {
         let full = compute_full_bars(
             160,
             40,
+            false,
             false,
             false,
             false,

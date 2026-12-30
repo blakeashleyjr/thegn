@@ -139,7 +139,7 @@ pub mod size {
     pub const TOUCH_ROW_H: f32 = 32.0;
     /// Width of a touch accessory key.
     pub const TOUCH_KEY_W: f32 = 44.0;
-    /// Width of the touch accessory modifier key.
+    /// Width of the touch accessory's wider keys (Ctrl, Paste).
     pub const TOUCH_MOD_W: f32 = 52.0;
     /// Pane header strip.
     pub const PANE_HEADER_H: f32 = 28.0;

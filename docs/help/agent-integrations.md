@@ -166,7 +166,9 @@ With `thegn agent run --wait`, a recognized nonzero quota exit from Claude,
 Codex, or Pi is the automatic failover trigger. Thegn retries at most once, on
 the next distinct configured backend with known headroom. A pinned
 `--backend <name>` is never switched. A timeout, ordinary nonzero exit, or
-unknown headroom does not trigger a retry.
+unknown headroom does not trigger a retry. If the next backend's CLI is missing
+from the SSH host, thegn warns and skips the retry. In a provider sandbox it
+warns and retries anyway.
 
 When usage data reports a future reset for the account that hit quota, thegn
 records that reset as the backend's cooldown. Later automatic selections skip

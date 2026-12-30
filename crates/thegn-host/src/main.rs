@@ -287,6 +287,7 @@ mod recorder;
 mod refresh_schedule;
 mod remote_enqueue_auth;
 mod remote_health_sampler;
+mod remote_mode;
 mod remote_poll;
 mod remote_session_reaper;
 mod remote_sync;
@@ -468,7 +469,7 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::automations::Action,
     },
-    /// The Lead kill switch: pause (and halt), resume, or show status.
+    /// The automations kill switch (pause, resume), and the Lead's status.
     Lead {
         #[command(subcommand)]
         action: cmd::lead::Action,
@@ -931,13 +932,14 @@ pub enum Command {
     /// portable-pty sessions so they survive UI clients detaching. Spawned
     /// lazily by the first attach (`[daemon] enabled`, `thegn serve`, or the
     /// `session` verbs); the unix socket is the single-instance lock. Bare
-    /// `thegn daemon` runs it; `thegn daemon stop` stops a running one.
+    /// `thegn daemon` runs it in the foreground; `thegn daemon
+    /// start|status|restart|stop` control the background one.
     #[command(hide = true)]
     Daemon {
         /// Control-socket override (defaults per `[daemon] socket`).
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
-        /// A daemon control verb (`stop`); omit to RUN the daemon.
+        /// A daemon control verb; omit to RUN the daemon in the foreground.
         #[command(subcommand)]
         action: Option<cmd::daemon::DaemonAction>,
     },
@@ -1537,10 +1539,15 @@ fn is_control_endpoint_unavailable(error: &anyhow::Error) -> bool {
 }
 
 fn notification_endpoint_message(in_sandbox: bool) -> String {
+    let hint = crate::daemon::client::START_HINT;
     if in_sandbox {
-        "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`.".to_string()
+        format!(
+            "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path, or {hint} on the host."
+        )
     } else {
-        "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`.".to_string()
+        format!(
+            "The daemon notification endpoint is unavailable; check daemon health and retry, or {hint}."
+        )
     }
 }
 
@@ -1669,6 +1676,8 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             let code = if error.downcast_ref::<cmd::NotFound>().is_some() {
                 cmd::EXIT_NOT_FOUND
+            } else if error.downcast_ref::<cmd::KillSwitchIncomplete>().is_some() {
+                cmd::EXIT_KILL_SWITCH_INCOMPLETE
             } else if error.downcast_ref::<cmd::Retryable>().is_some() {
                 cmd::EXIT_RETRYABLE
             } else {
@@ -1728,26 +1737,34 @@ fn install_credential_audit_sink() {
         tracing::warn!(%error, "could not start credential audit writer");
     }
 }
-/// Drain credential audit rows into the active profile's DB. The DB opens on
-/// the first row, so a process that resolves no secret never touches state.
+
+/// Drain audit rows lazily. Remote clients skip local persistence, and a
+/// process that resolves no local secret never opens the state database.
 fn run_credential_audit_writer(
     receiver: std::sync::mpsc::Receiver<thegn_core::db_credentials::CredentialAuditRow>,
     open: impl FnOnce() -> anyhow::Result<thegn_core::db::Db>,
 ) {
-    let Ok(first) = receiver.recv() else {
-        return;
-    };
-    let db = match open() {
-        Ok(db) => db,
-        Err(error) => {
-            // Returning drops the receiver, so later sends fail and the
-            // producer's once-per-process drop warning covers them.
-            tracing::warn!(%error, "credential audit DB unavailable; audit rows will be dropped");
-            return;
+    let mut open = Some(open);
+    let mut db = None;
+    while let Ok(row) = receiver.recv() {
+        if remote_mode::active() {
+            continue;
         }
-    };
-    for row in std::iter::once(first).chain(receiver) {
-        if let Err(error) = db.record_credential_audit(&row) {
+        if db.is_none() {
+            let Some(open) = open.take() else {
+                return;
+            };
+            match open() {
+                Ok(opened) => db = Some(opened),
+                Err(error) => {
+                    tracing::warn!(%error, "credential audit DB unavailable; audit rows will be dropped");
+                    return;
+                }
+            }
+        }
+        if let Some(db) = &db
+            && let Err(error) = db.record_credential_audit(&row)
+        {
             tracing::warn!(%error, "could not persist credential audit row");
         }
     }
@@ -1788,7 +1805,6 @@ mod credential_audit_writer_tests {
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
         sender.send(row()).unwrap();
         let opened = Cell::new(false);
-        // The sender stays alive: a failed open must return, not keep draining.
         run_credential_audit_writer(receiver, || {
             opened.set(true);
             anyhow::bail!("unavailable")
@@ -1809,8 +1825,50 @@ mod credential_audit_writer_tests {
         let db = thegn_core::db::Db::open_at(&path).unwrap();
         assert_eq!(db.credential_audit(0, 10).unwrap().len(), 2);
     }
-}
 
+    /// Run the writer over `rows` to the end; returns how often it opened.
+    fn opens_for(rows: usize, path: &std::path::Path) -> usize {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for _ in 0..rows {
+            sender.send(row()).unwrap();
+        }
+        drop(sender);
+        let opens = Cell::new(0);
+        run_credential_audit_writer(receiver, || {
+            opens.set(opens.get() + 1);
+            thegn_core::db::Db::open_at(path)
+        });
+        opens.get()
+    }
+
+    #[test]
+    fn the_database_opens_on_the_first_row_and_not_at_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        assert_eq!(opens_for(0, &path), 0);
+        assert!(!path.exists(), "a launch with nothing to audit opens nothing");
+        assert_eq!(opens_for(2, &path), 1);
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        assert_eq!(db.credential_audit(0, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_remote_client_never_opens_the_audit_database() {
+        let _remote = crate::remote_mode::set_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        sender.send(row()).unwrap();
+        drop(sender);
+        let opened = Cell::new(false);
+        run_credential_audit_writer(receiver, || {
+            opened.set(true);
+            thegn_core::db::Db::open_at(&path)
+        });
+        assert!(!opened.get());
+        assert!(!path.exists());
+    }
+}
 #[cfg(test)]
 mod user_error_tests {
     use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
@@ -2184,7 +2242,7 @@ mod user_error_tests {
         let transport = anyhow::Error::new(thegn_svc::control::client::ControlTransportError);
         let message = user_error_message(&transport);
         assert!(message.contains("sandbox cannot reach the daemon notification endpoint"));
-        assert!(message.contains("allowed host path") && message.contains("thegn daemon"));
+        assert!(message.contains("allowed host path") && message.contains("`thegn daemon start`"));
 
         let authorization = thegn_svc::control::client::ControlRequestError::with_code(
             403,
@@ -2610,10 +2668,17 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
+    // Decide remote mode before any local audit writer can receive rows or any
+    // later startup path touches local state.
+    let remote_launch = cli.command.is_none() && remote_mode::selected(cli.connect.as_deref());
+    remote_mode::set(remote_launch);
     if check_instance_coherence(read_only_state_command)?.is_none() {
         cmd::instance::mark_unmanaged();
     }
-    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if !remote_launch
+        && std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
             Some(db) => Some(db.schema_version()?),
             None => None,
@@ -2712,16 +2777,16 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // refusal would break running thegn inside thegn). The default profile is
     // silent for compatibility. The guard is held for the whole process
     // (released on exit/death, never stale).
-    let _profile_lock = thegn_core::profile::acquire_singleton();
+    let _profile_lock = (!remote_mode::active()).then(thegn_core::profile::acquire_singleton);
     if matches!(
         _profile_lock,
-        thegn_core::profile::Singleton::MigrationInProgress
+        Some(thegn_core::profile::Singleton::MigrationInProgress)
     ) {
         anyhow::bail!("the active profile is migrating a session; retry after it completes");
     }
     if matches!(
         _profile_lock,
-        thegn_core::profile::Singleton::AlreadyRunning(_)
+        Some(thegn_core::profile::Singleton::AlreadyRunning(_))
     ) && !thegn_core::profile::active().is_default()
     {
         thegn_core::msg::warn(&format!(
@@ -2774,10 +2839,12 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     if !client_prefs::flush(std::time::Duration::from_secs(2)) {
         tracing::warn!("client preferences did not flush at shutdown");
     }
-    let db_flush = db_task::shutdown_flush(std::time::Duration::from_secs(2));
-    if let Some(notice) = db_task::shutdown_notice(&db_flush) {
-        tracing::warn!(%notice, "database writes did not all flush at shutdown");
-        report_db_shutdown(&notice);
+    if !remote_mode::active() {
+        let db_flush = db_task::shutdown_flush(std::time::Duration::from_secs(2));
+        if let Some(notice) = db_task::shutdown_notice(&db_flush) {
+            tracing::warn!(%notice, "database writes did not all flush at shutdown");
+            report_db_shutdown(&notice);
+        }
     }
     // A daemon-disabled resurrect fire-and-forgets kills for the daemon
     // sessions it claimed; their pane_sessions records are already consumed,
@@ -2801,6 +2868,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     rt.block_on(crate::media_art::shutdown(
         std::time::Duration::from_millis(500),
     ));
+    remote_mode::report();
     rt.shutdown_background();
     report_kept_sessions(handlers::daemon_lifecycle::kept_sessions());
     // The outer process wrapper prints the error after the compositor has torn
@@ -3544,13 +3612,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     }
     // Neutralise experimental toggles a stable build doesn't ship (see run.rs).
     // Keep the outcome for actionable tracker refusals and config inspection;
-    // the WARN reaches the always-on diagnostics ring and optional THEGN_LOG
-    // sink without adding per-invocation stderr output.
+    // the WARN (once per config generation) reaches the always-on diagnostics
+    // ring and optional THEGN_LOG sink without adding per-invocation stderr output.
     let clamped = crate::channel_state::clamp_and_record(&mut cfg, channel);
-    if !clamped.is_empty() {
-        tracing::warn!(channel = channel.as_str(), clamped = ?clamped,
-            "release channel neutralised configured experimental features");
-    }
+    crate::channel_state::warn_clamped_once(channel, &clamped);
     let cfg = cfg;
     // Soft `[[presets]]` and `[[pipeline.stages]]` warnings never reach stderr
     // from an ordinary verb (that corrupts `--json` consumers on every call).

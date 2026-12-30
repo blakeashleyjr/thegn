@@ -118,6 +118,8 @@ pub enum TouchKey {
     Up,
     /// Right arrow.
     Right,
+    /// Paste the system clipboard.
+    Paste,
 }
 
 impl SurfaceHit {
