@@ -65,6 +65,9 @@ const LOCAL_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// The bound on removing this bridge's login dir at TTY exit.
 const REMOVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often an open in progress checks for a shutdown signal.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(20);
+
 /// Run `cmd` inside Vercel sandbox `id`. Empty `cmd` is a login shell.
 pub fn run(cfg: &Config, id: &str, cmd: &[String]) -> Result<()> {
     anyhow::ensure!(
@@ -669,10 +672,10 @@ fn run_tty(
     let rt = bridge_runtime()?;
     let done = Arc::new(AtomicBool::new(false));
     let wake_noticed = Cell::new(false);
-    // With an upload planned, SIGTERM/SIGHUP are caught from before the first
-    // credential byte leaves, so the bridge always reaches the login removal
-    // below instead of dying with the dir still in the sandbox.
-    if upload.is_some() {
+    // Closing a pane sends SIGTERM/SIGHUP. Catch them for every session, from
+    // before the first credential byte leaves, so the bridge reaches the
+    // cleanup below: end the remote command and remove the login dir.
+    {
         let _enter = rt.enter();
         crate::platform::install_shutdown_signal(done.clone(), term.waker());
     }
@@ -708,7 +711,10 @@ fn run_tty(
     };
 
     // Open BEFORE raw mode so an open failure never leaves the tty altered.
-    let (hosts, opened) = rt.block_on(with_slow_notice(
+    // The signal no longer kills the process, so a shutdown must interrupt the
+    // open (a resume can take minutes). Dropping it is safe: the remote process
+    // starts only after the open has returned.
+    let open = with_slow_notice(
         provider.open_exec_reported(id, &spec),
         WAKE_NOTICE_AFTER,
         || {
@@ -716,7 +722,11 @@ fn run_tty(
                 note(&vercel_wake_line(id));
             }
         },
-    ));
+    );
+    let Some((hosts, opened)) = rt.block_on(unless_shutdown(&done, open)) else {
+        remove_login_bounded(&rt, &provider, id, login.as_ref());
+        return Ok(EXIT_LOCAL_CLOSED);
+    };
     if let Some(line) = interactive_host_line(hosts.as_ref(), opened.is_ok()) {
         tracing::info!(target: "thegn::provider", "{line}");
         note(&line);
@@ -731,6 +741,7 @@ fn run_tty(
                 note(&line);
             }
             tracing::debug!(target: "thegn::provider", error = %e, "vercel /interactive unavailable");
+            // Not interruptible: dropping it could orphan a started command.
             let session = match rt.block_on(Arc::clone(&provider).open_stream(id, &spec)) {
                 Ok(session) => session,
                 Err(e) => {
@@ -742,6 +753,10 @@ fn run_tty(
             (session, Mode::Stream)
         }
     };
+
+    // From here the session may leave commits in the sandbox: flag them for
+    // pull now, because a SIGKILL can end the bridge before the end of `run_tty`.
+    crate::vercel_pull_marker::mark(id);
 
     // Never in capture mode: only a live tty session extends the timeout.
     let mut keep = KeepAlive::start(Arc::clone(&provider), id.to_string(), rt.handle().clone());
@@ -772,7 +787,8 @@ fn run_tty(
     tty.stop();
     keep.stop();
     remove_login_bounded(&rt, &provider, id, login.as_ref());
-    // The session may have left commits in the sandbox: flag them for pull.
+    // Again: a pull during the session cleared the marker, and the session may
+    // have committed since.
     crate::vercel_pull_marker::mark(id);
     Ok(match outcome {
         Some(code) => code,
@@ -787,6 +803,20 @@ fn run_tty(
             EXIT_STOPPED
         }
     })
+}
+
+/// `work`'s output, or `None` (dropping `work`) once `done` is set.
+async fn unless_shutdown<T>(done: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
+    let shutdown = async {
+        while !done.load(Ordering::SeqCst) {
+            tokio::time::sleep(SHUTDOWN_POLL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown => None,
+        out = work => Some(out),
+    }
 }
 
 /// Pump the session to its end. `Some(code)` to exit with; `None` when the

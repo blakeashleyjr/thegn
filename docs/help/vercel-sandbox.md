@@ -345,7 +345,7 @@ work before `--apply`.
 
 ## Unpulled results
 
-When a terminal session ends, thegn writes a marker under
+When a terminal session opens, and again when it ends, thegn writes a marker under
 `$XDG_STATE_HOME/thegn/vercel/unpulled/<name>`. The Environments panel row and `thegn doctor` (a count) show it. Press `p` on the row (or run
 `thegn env pull <worktree>`) to pull; a successful pull clears the marker.
 Confirmed sandbox deletion through `thegn env down`, `thegn wt rm`, or
