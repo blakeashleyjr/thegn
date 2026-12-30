@@ -10842,7 +10842,7 @@ mod tests {
     /// Send one stdin chunk and the EOF, drop the socket either
     /// before or after the server read the EOF, and return the verdict.
     async fn verdict_after_stdin(read_eof: bool) -> ExecVerdict {
-        use futures_util::StreamExt;
+        use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{Message, protocol::Role};
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -10884,8 +10884,8 @@ mod tests {
                 server.next().await.unwrap().unwrap(),
                 Message::Ping(EXEC_EOF_PING.to_vec().into())
             );
-            // The automatic pong is flushed by the close.
-            server.close(None).await.unwrap();
+            // Send the queued automatic pong; a close would go out before it.
+            server.flush().await.unwrap();
         }
         drop(server);
         assert_eq!(frames_rx.recv().await, None);
