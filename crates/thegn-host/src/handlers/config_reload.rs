@@ -285,6 +285,7 @@ fn sidebar(plan: &ReloadPlan, ctx: &mut ReloadCtx<'_>) {
     ctx.sb.view.lead_enabled = crate::lead::enabled(ctx.new_cfg);
     ctx.sb.view.lead_setup_row = !ctx.sb.view.lead_enabled;
     ctx.sb.view.lead_disabled_reason = crate::lead::disabled_reason(ctx.new_cfg);
+    ctx.sb.view.lead_start_chord = crate::keymap::chord_hint_for(ctx.new_cfg, "jump-lead");
     crate::sidebar_freeze::set_enabled(ctx.sb, ui.sidebar_freeze_sort, &ctx.model.sidebar_status);
     ctx.sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(ctx.new_cfg);
     let changed = plan

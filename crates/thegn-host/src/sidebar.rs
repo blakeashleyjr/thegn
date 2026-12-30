@@ -665,6 +665,8 @@ pub struct ViewState {
     /// Reason the Lead row cannot launch, if the current channel or host is
     /// missing a requirement. The row remains available to open setup.
     pub lead_disabled_reason: Option<String>,
+    /// The live `jump-lead` chord, named by the not-started Lead row.
+    pub lead_start_chord: Option<String>,
     /// Flat cross-workspace layout (`g`): drop per-repo grouping and show one
     /// recency-ordered list of every worktree, each tagged with its repo.
     /// Persisted as the `sidebar_flat` ui_state key; independent of `sort`.
@@ -998,6 +1000,7 @@ fn push_lead_section(
     db_terminals: &[thegn_core::models::TerminalRow],
     lead: Option<&thegn_core::lead_bar::LeadBar>,
     disabled_reason: Option<&str>,
+    start_chord: Option<&str>,
 ) {
     use crate::lead::group::LEAD_GROUP_NAME;
     rows.push(SidebarRow::base(RowKind::SectionHeading, 0, "LEAD", "lead"));
@@ -1012,14 +1015,16 @@ fn push_lead_section(
             format!("Lead ({n} {})", if n == 1 { "tab" } else { "tabs" })
         }
         None if registered => "Lead".to_string(),
-        None => "Lead \u{2014} Enter to start".to_string(),
+        None => format!(
+            "Lead \u{2014} {}",
+            thegn_core::lead_bar::start_cta(start_chord)
+        ),
     };
     let state = lead.map(|bar| bar.state).filter(|state| {
         matches!(
             state,
             thegn_core::lead_bar::LeadState::Working
                 | thegn_core::lead_bar::LeadState::WaitingOnYou
-                | thegn_core::lead_bar::LeadState::Paused
                 | thegn_core::lead_bar::LeadState::Unknown
                 | thegn_core::lead_bar::LeadState::Error
         )
@@ -1032,6 +1037,14 @@ fn push_lead_section(
             " {} {}",
             crate::caps::active_glyphs().middot,
             state.word()
+        )
+        .expect("writing to String cannot fail");
+    }
+    if (live.is_some() || registered) && lead.is_some_and(|bar| bar.automations_paused) {
+        write!(
+            label,
+            " {} automations paused",
+            crate::caps::active_glyphs().middot
         )
         .expect("writing to String cannot fail");
     }
@@ -1147,6 +1160,7 @@ pub fn build_rows(
             db_terminals,
             status.lead.as_ref(),
             view.lead_disabled_reason.as_deref(),
+            view.lead_start_chord.as_deref(),
         );
     } else if view.lead_setup_row {
         push_lead_setup_section(&mut rows, view.lead_disabled_reason.as_deref());
@@ -3200,6 +3214,7 @@ mod tests {
     fn bar_with(state: thegn_core::lead_bar::LeadState) -> thegn_core::lead_bar::LeadBar {
         thegn_core::lead_bar::LeadBar {
             state,
+            automations_paused: false,
             tabs: 1,
             approvals: Some(0),
             first_request: None,
@@ -4687,7 +4702,7 @@ mod tests {
         );
         // Not yet registered: still shown, with the start hint.
         let none = build_rows(&s, &[], &view, &no_activity(), &[], &[], &[]);
-        assert!(none[1].label.contains("Enter to start"));
+        assert!(none[1].label.contains("click to start"));
     }
 
     #[test]
@@ -4736,6 +4751,30 @@ mod tests {
         status.lead = Some(bar_with(thegn_core::lead_bar::LeadState::Idle));
         let rows = build_rows(&session, &[], &view, &status, &[], &[], &[]);
         assert_eq!(rows[1].label, "Lead (1 tab)");
+
+        let mut paused = bar_with(thegn_core::lead_bar::LeadState::Idle);
+        paused.automations_paused = true;
+        status.lead = Some(paused);
+        let rows = build_rows(&session, &[], &view, &status, &[], &[], &[]);
+        assert!(rows[1].label.contains("automations paused"));
+    }
+
+    #[test]
+    fn not_started_lead_row_uses_the_shared_start_phrase() {
+        let s = session(vec![tab("app/home", "/wt/home")], 0);
+        let view = ViewState {
+            lead_enabled: true,
+            lead_start_chord: Some("Alt i".into()),
+            ..Default::default()
+        };
+        let rows = build_rows(&s, &[], &view, &no_activity(), &[], &[], &[]);
+        assert_eq!(
+            rows[1].label,
+            format!(
+                "Lead \u{2014} {}",
+                thegn_core::lead_bar::start_cta(Some("Alt i"))
+            )
+        );
     }
 
     #[test]

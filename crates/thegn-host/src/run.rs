@@ -9129,6 +9129,7 @@ async fn event_loop<T: Terminal>(
     sb.view.lead_enabled = crate::lead::enabled(keymap.config());
     sb.view.lead_setup_row = !sb.view.lead_enabled;
     sb.view.lead_disabled_reason = crate::lead::disabled_reason(keymap.config());
+    sb.view.lead_start_chord = crate::keymap::chord_hint_for(keymap.config(), "jump-lead");
     sb.freeze_sort = keymap.config().ui.sidebar_freeze_sort;
     sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(keymap.config());
     let mut panel_ui = crate::panel::PanelUi::default();

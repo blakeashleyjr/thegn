@@ -31,40 +31,22 @@ pub(crate) fn footer(
     }
 
     let g = crate::caps::active_glyphs();
-    let (mark, mark_tok, word_tok) = match bar.state {
-        LeadState::Working => (
-            g.dot_filled,
-            Tok::Slot(S::ActivityActive),
-            Tok::Slot(S::Text),
-        ),
-        LeadState::Idle => (g.dot_hollow, Tok::Slot(S::Dim), Tok::Slot(S::Text)),
-        LeadState::NotStarted => (g.dot_hollow, Tok::Slot(S::Ghost2), Tok::Slot(S::Ghost2)),
+    let mark = bar.state.mark(g);
+    let (mark_tok, word_tok) = match bar.state {
+        LeadState::Working => (Tok::Slot(S::ActivityActive), Tok::Slot(S::Text)),
+        LeadState::Idle | LeadState::NotStarted => (Tok::Slot(S::Dim), Tok::Slot(S::Text)),
         LeadState::Disabled => {
             return LeadFoot {
                 rows: foot_rows(disabled_lines(cols, height, jump_chord, g)),
                 approvals: None,
             };
         }
-        LeadState::WaitingOnYou => (
-            g.attention,
-            Tok::State(StateRole::Warn),
-            Tok::State(StateRole::Warn),
-        ),
-        LeadState::Paused => (
-            g.dot_hollow,
-            Tok::State(StateRole::Stale),
-            Tok::State(StateRole::Stale),
-        ),
+        LeadState::WaitingOnYou => (Tok::State(StateRole::Warn), Tok::State(StateRole::Warn)),
         LeadState::Unknown => (
-            g.warn,
             Tok::State(StateRole::Unknown),
             Tok::State(StateRole::Unknown),
         ),
-        LeadState::Error => (
-            g.cross,
-            Tok::State(StateRole::Crit),
-            Tok::State(StateRole::Crit),
-        ),
+        LeadState::Error => (Tok::State(StateRole::Crit), Tok::State(StateRole::Crit)),
     };
 
     let narrow = cols < 60;
@@ -95,6 +77,9 @@ pub(crate) fn footer(
     if let Some(chip) = chip {
         status.extend([sp(2), chip]);
     }
+    if let Some(pause) = pause_chip(bar, narrow) {
+        status.extend([sp(2), pause]);
+    }
     status.extend([sp(2)]);
     status.extend(lanes);
     let lanes_end = status.len();
@@ -120,12 +105,12 @@ pub(crate) fn footer(
         hint_segs(bar, jump_chord, review_chord, narrow, g),
     );
     let (single, single_approvals) = single_line(
-        mark,
-        mark_tok,
+        seg(mark_tok, mark),
         seg(word_tok, bar.state.word()),
         lanes_for_single(bar),
         all_lanes_seg(bar),
         chip_for_single(bar, g),
+        pause_chip(bar, true),
         cols,
     );
     let lines = match height {
@@ -181,7 +166,7 @@ fn disabled_lines(
     let ghost = Tok::Slot(S::Ghost2);
     let status = vec![
         sp(1),
-        seg(ghost, g.dot_hollow),
+        seg(ghost, LeadState::Disabled.mark(g)),
         sp(1),
         seg(ghost, LeadState::Disabled.word()),
     ];
@@ -245,6 +230,18 @@ fn approval_seg(bar: &LeadBar, g: &thegn_core::termcaps::GlyphSet, narrow: bool)
     }
 }
 
+/// The amber kill-switch chip shown beside the Lead's own state word.
+fn pause_chip(bar: &LeadBar, narrow: bool) -> Option<Seg> {
+    bar.automations_paused.then(|| {
+        let text = if narrow {
+            " auto paused "
+        } else {
+            " automations paused "
+        };
+        Seg::chip(Tok::State(StateRole::Warn), text)
+    })
+}
+
 fn spawn_segs(bar: &LeadBar, narrow: bool) -> Vec<Seg> {
     let Some(meter) = bar.spawns else {
         return if narrow {
@@ -305,6 +302,14 @@ fn hint_segs(
     narrow: bool,
     g: &thegn_core::termcaps::GlyphSet,
 ) -> Vec<Seg> {
+    if bar.state == LeadState::NotStarted {
+        // `FrameModel::chord` yields the action id when nothing is bound.
+        let chord = (jump_chord != "jump-lead").then_some(jump_chord);
+        return vec![
+            seg(Tok::Slot(S::Text), thegn_core::lead_bar::start_cta(chord)),
+            sp(1),
+        ];
+    }
     let mut out = Vec::new();
     if bar.state == LeadState::WaitingOnYou {
         out.extend([
@@ -313,7 +318,7 @@ fn hint_segs(
             seg(Tok::Slot(S::Ghost3), format!(" {} ", g.middot)),
         ]);
     } else if !narrow {
-        let command = if bar.state == LeadState::Paused {
+        let command = if bar.automations_paused {
             "thegn lead resume"
         } else {
             "thegn lead pause"
@@ -375,22 +380,22 @@ fn chip_for_single(bar: &LeadBar, g: &thegn_core::termcaps::GlyphSet) -> Option<
     }
 }
 
-/// The one-row footer: `LEAD`, mark, state word, approvals chip, lanes
-/// (docs/help/lead.md "The indicator").
+/// The one-row footer: `LEAD`, mark, state word, approvals chip, pause chip,
+/// lanes (docs/help/lead.md "The indicator").
 fn single_line(
-    mark: &str,
-    mark_tok: Tok,
+    mark: Seg,
     word: Seg,
     lanes: Vec<Seg>,
     all_lanes: Option<Seg>,
     chip: Option<Seg>,
+    pause: Option<Seg>,
     cols: usize,
 ) -> (Vec<Seg>, Option<std::ops::Range<usize>>) {
     let mut out = vec![
         sp(1),
         seg(Tok::Slot(S::Dim), "LEAD").bold(),
         sp(1),
-        seg(mark_tok, mark),
+        mark,
         sp(1),
     ];
     let prefix_width = seg::seg_width(&out);
@@ -405,6 +410,14 @@ fn single_line(
     } else {
         cols.saturating_sub(prefix_width)
     };
+    // The pause chip takes room from the word's slack, never from the word.
+    let pause_width = pause
+        .as_ref()
+        .map_or(0, |pause| seg::seg_width(std::slice::from_ref(pause)) + 1);
+    let word_len = seg::seg_width(std::slice::from_ref(&word));
+    let word_width = word_width
+        .saturating_sub(pause_width)
+        .max(word_len.min(word_width));
     out.extend(seg::cut(std::slice::from_ref(&word), word_width));
     let approvals = if let Some(chip) = chip {
         out.push(sp(1));
@@ -414,11 +427,16 @@ fn single_line(
         out.push(sp(1));
         Some(start..start + width)
     } else {
-        if !lanes.is_empty() {
+        if pause.is_some() || !lanes.is_empty() {
             out.push(sp(1));
         }
         None
     };
+    if let Some(pause) = pause {
+        let room = cols.saturating_sub(seg::seg_width(&out));
+        out.extend(seg::cut(std::slice::from_ref(&pause), room));
+        out.push(sp(1));
+    }
     let used = seg::seg_width(&out);
     out.extend(seg::cut(&lanes, cols.saturating_sub(used)));
     if let Some(all_lanes) = all_lanes
@@ -440,6 +458,7 @@ mod tests {
     fn bar(state: LeadState, approvals: Option<u32>) -> LeadBar {
         LeadBar {
             state,
+            automations_paused: false,
             tabs: 1,
             approvals,
             first_request: Some("THE-1 review".into()),
@@ -564,7 +583,6 @@ mod tests {
                     LeadState::Idle,
                     LeadState::NotStarted,
                     LeadState::WaitingOnYou,
-                    LeadState::Paused,
                     LeadState::Unknown,
                     LeadState::Error,
                 ] {
@@ -620,7 +638,7 @@ mod tests {
     /// hollow dot. The approvals hit range must still cover the chip.
     #[test]
     fn single_row_footer_shows_state_word_and_tracks_the_chip() {
-        for state in [LeadState::Idle, LeadState::Paused, LeadState::NotStarted] {
+        for state in [LeadState::Idle, LeadState::NotStarted] {
             let foot = footer(&bar(state, Some(0)), 44, 12, "Alt i", "Alt I");
             assert_eq!(foot.rows.len(), 1);
             assert!(
@@ -666,11 +684,12 @@ mod tests {
     fn single_row_footer_separates_mark_from_state_word() {
         with_unicode(UnicodeLevel::Ascii, || {
             let g = crate::caps::active_glyphs();
-            for (state, mark) in [
-                (LeadState::Idle, g.dot_hollow),
-                (LeadState::Working, g.dot_filled),
-                (LeadState::WaitingOnYou, g.attention),
+            for state in [
+                LeadState::Idle,
+                LeadState::Working,
+                LeadState::WaitingOnYou,
             ] {
+                let mark = state.mark(g);
                 let foot = footer(&bar(state, Some(0)), 44, 12, "Alt i", "Alt I");
                 let line = text(&foot.rows[0].line);
                 let expected = format!(" LEAD {mark} {}", state.word());
@@ -733,6 +752,76 @@ mod tests {
                 Some(PanelHit::LeadJump)
             );
         });
+    }
+
+    #[test]
+    fn not_started_footer_offers_start_matching_the_sidebar() {
+        let cta = thegn_core::lead_bar::start_cta(Some("Alt i"));
+        let lead = bar(LeadState::NotStarted, Some(0));
+        for cols in [44, 80] {
+            let foot = footer(&lead, cols, 40, "Alt i", "Alt I");
+            let line = text(&foot.rows.last().expect("hint row").line);
+            assert!(line.contains(&cta), "{cols}: {line:?}");
+            assert!(!line.contains("thegn lead pause"), "{line:?}");
+        }
+        let unbound = footer(&lead, 80, 40, "jump-lead", "Alt I");
+        assert!(text(&unbound.rows[2].line).contains("click to start"));
+    }
+
+    #[test]
+    fn paused_working_lead_shows_state_and_chip() {
+        let mut lead = bar(LeadState::Working, Some(2));
+        let unpaused = footer(&lead, 80, 40, "Alt i", "Alt I");
+        lead.automations_paused = true;
+        let foot = footer(&lead, 80, 40, "Alt i", "Alt I");
+        let status = text(&foot.rows[1].line);
+        assert!(status.contains("working"), "{status:?}");
+        assert!(status.contains("automations paused"), "{status:?}");
+        assert_eq!(foot.approvals, unpaused.approvals);
+        assert!(text(&foot.rows[2].line).contains("thegn lead resume"));
+    }
+
+    #[test]
+    fn paused_not_started_lead_shows_state_and_chip() {
+        let mut lead = bar(LeadState::NotStarted, Some(0));
+        lead.automations_paused = true;
+        let wide = text(&footer(&lead, 80, 40, "Alt i", "Alt I").rows[1].line);
+        assert!(wide.contains("not started"), "{wide:?}");
+        assert!(wide.contains("automations paused"), "{wide:?}");
+
+        lead.approvals = Some(2);
+        let foot = footer(&lead, 44, 12, "Alt i", "Alt I");
+        let line = text(&foot.rows[0].line);
+        assert!(line.contains("not started"), "{line:?}");
+        assert!(line.contains("auto paused"), "{line:?}");
+        let (_, range) = foot.approvals.expect("approval chip");
+        let Line::Segs(segs) = &foot.rows[0].line else {
+            panic!("single row is not a segment line");
+        };
+        let mut x = 0;
+        let chip: String = segs
+            .iter()
+            .filter_map(|s| {
+                let start = x;
+                x += seg::seg_width(std::slice::from_ref(s));
+                (start >= range.start && x <= range.end).then_some(s.text.as_str())
+            })
+            .collect();
+        assert!(chip.contains('2'), "{chip:?} in {line:?}");
+    }
+
+    #[test]
+    fn not_started_word_is_normal_contrast() {
+        let lead = bar(LeadState::NotStarted, Some(0));
+        let foot = footer(&lead, 80, 40, "Alt i", "Alt I");
+        let Line::Segs(segs) = &foot.rows[1].line else {
+            panic!("status row is not a segment line");
+        };
+        let word = segs
+            .iter()
+            .find(|s| s.text == "not started")
+            .expect("state word");
+        assert_eq!(word.fg, Tok::Slot(S::Text));
     }
 
     #[test]
