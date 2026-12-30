@@ -691,11 +691,27 @@ pub(crate) struct PluginsHost {
     retry_runtime: tokio::runtime::Handle,
 }
 
+/// The only way the UI starts the plugin host, at launch and on a config reload.
+/// A remote client gets `None`: it must not run this machine's plugins or draw
+/// their contributions on a screen that shows the server.
+pub(crate) fn spawn_plugins_host_unless_remote(
+    supervisor: ResidentSupervisor,
+    specs: Vec<PluginSpec>,
+    daemon: thegn_core::config::DaemonConfig,
+    config_dir: PathBuf,
+    tx: PluginTx,
+    waker: TerminalWaker,
+) -> Option<PluginsHost> {
+    crate::remote_mode::unless_remote(|| {
+        spawn_plugins_host(supervisor, specs, daemon, config_dir, tx, waker)
+    })
+}
+
 /// Start the plugin host. A SETUP thread does discovery (fs I/O) and spawns
 /// resident sessions, then becomes the SCHEDULER servicing
 /// `CadenceHint::Interval` contributions. Call this only after the first frame
 /// has flushed (see the wiring in `run.rs`).
-pub(crate) fn spawn_plugins_host(
+fn spawn_plugins_host(
     supervisor: ResidentSupervisor,
     specs: Vec<PluginSpec>,
     daemon: thegn_core::config::DaemonConfig,

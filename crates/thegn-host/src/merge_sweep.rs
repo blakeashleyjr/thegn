@@ -880,6 +880,9 @@ pub(crate) fn sweep_root(dir: &Path) -> Option<std::path::PathBuf> {
 /// at startup, an arbitrary worktree path after a fold); a non-repo path is a
 /// no-op.
 pub fn spawn(cfg: Config, dir: std::path::PathBuf, notify: SweepNotify) {
+    if crate::remote_mode::active() {
+        return;
+    }
     tokio::task::spawn_blocking(move || {
         let report = sweep_from(&cfg, &dir, false).unwrap_or_default();
         let lines = report_lines(&report);

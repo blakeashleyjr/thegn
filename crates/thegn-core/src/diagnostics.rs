@@ -352,7 +352,7 @@ fn report_panic_in_with_contained(
 /// Note occurrence `count` at the end of an existing report. The file is opened
 /// every time, so a report that is gone is always noticed. Never creates it.
 fn append_repeat(path: &Path, count: u64) -> std::io::Result<()> {
-    let mut file = crate::fsperm::open_log_append(path)?;
+    let mut file = crate::fsperm::open_existing_log_append(path)?;
     let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ");
     file.write_all(format!("repeat: occurrence {count} at {at}\n").as_bytes())?;
     Ok(())
@@ -494,7 +494,7 @@ fn write_crash_report_at(
         return None;
     }
     let created_name = path.file_name().and_then(|name| name.to_str());
-    prune_reports(dir, retain.max(1), protect.or(created_name));
+    prune_reports(dir, retain.max(1), protect, created_name);
     Some(path)
 }
 
@@ -628,9 +628,13 @@ pub fn reports_to_prune_protecting(
 }
 
 /// Remove all but the newest `keep` reports (and their `.ack` markers), sparing
-/// `protect`.
-fn prune_reports(dir: &Path, keep: usize, protect: Option<&str>) {
+/// `protect` and the just-written `created` (which sorts below older reports when
+/// the clock went back).
+fn prune_reports(dir: &Path, keep: usize, protect: Option<&str>, created: Option<&str>) {
     for name in reports_to_prune_protecting(report_names(dir), keep, protect) {
+        if Some(name.as_str()) == created {
+            continue;
+        }
         let _ = std::fs::remove_file(dir.join(&name)); // best-effort: cleanup: crash-notice dismissal
         let _ = std::fs::remove_file(dir.join(format!("{name}.ack"))); // best-effort: cleanup: crash-notice dismissal
     }
@@ -1044,6 +1048,15 @@ mod tests {
             vec!["20260102T030405000-hx7f3a-2.txt".to_string()]
         );
 
+        // The clock went back: the returned report sorts oldest but still survives.
+        let earlier = now - chrono::Duration::seconds(1);
+        let fourth = write_crash_report_at(&dir, &sample_report(), 1, earlier, None)
+            .expect("report from before the clock change");
+        assert!(
+            fourth.exists(),
+            "fourth returned report must survive pruning"
+        );
+
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
@@ -1209,7 +1222,7 @@ mod tests {
             let name = format!("2026010{}T000000000-run{i}.txt", i + 1);
             std::fs::write(dir.join(&name), b"x").unwrap();
         }
-        prune_reports(&dir, 2, None);
+        prune_reports(&dir, 2, None, None);
         assert_eq!(report_names(&dir).len(), 2, "pruned to newest 2");
 
         // Acknowledge the oldest remaining; the other stays unacknowledged.

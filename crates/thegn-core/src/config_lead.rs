@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{config_enum, config_warn};
+use crate::config_pipeline::PipelineStage;
 use crate::control::{Scope, ScopeSet};
 
 config_enum! {
@@ -60,6 +61,18 @@ pub struct LeadConfig {
     /// without a per-call owner approval. Default empty: every outward call
     /// asks first.
     pub outward_allow: Vec<String>,
+    /// `[[agents]]` entry the Lead opens to write code. Unset = the agent of
+    /// the `[[pipeline.stages]]` entry named `code` or `coder`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coder: Option<String>,
+    /// `[[agents]]` entry the Lead opens to review. Unset = the agent of the
+    /// `[[pipeline.stages]]` entry named `review` or `reviewer`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    /// Branch lanes start from and are reviewed against. Unset = each
+    /// repository's default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// Preview marker written by the in-app setup flow (never hand-edited).
     /// On the stable channel `[lead]` is ignored unless this is `true`, so the
     /// Lead runs there only after the user set it up explicitly.
@@ -79,6 +92,9 @@ impl Default for LeadConfig {
             macos_keychain: true,
             token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
             outward_allow: Vec::new(),
+            coder: None,
+            reviewer: None,
+            base: None,
             preview: false,
         }
     }
@@ -88,6 +104,15 @@ fn valid_slug(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The agent of the first stage carrying one of `names`.
+fn stage_agent<'a>(stages: &'a [PipelineStage], names: &[&str]) -> Option<&'a str> {
+    stages
+        .iter()
+        .find(|s| s.stage_name().is_some_and(|name| names.contains(&name)))
+        .map(|s| s.agent.trim())
+        .filter(|agent| !agent.is_empty())
 }
 
 impl LeadConfig {
@@ -137,6 +162,18 @@ impl LeadConfig {
                 ));
             }
         }
+        for (key, name) in [("coder", &self.coder), ("reviewer", &self.reviewer)] {
+            if let Some(name) = name
+                && !agents.iter().any(|a| &a.name == name)
+            {
+                errs.push(format!("[lead] {key} {name:?} names no [[agents]] entry"));
+            }
+        }
+        if let Some(base) = &self.base
+            && !crate::project::is_valid_branch_name(base)
+        {
+            errs.push(format!("[lead] base {base:?} is not a valid branch name"));
+        }
         if let Some(dir) = &self.notes_dir {
             let expanded = crate::util::expand_tilde(&dir.to_string_lossy());
             if !std::path::Path::new(&expanded).is_absolute() {
@@ -147,6 +184,22 @@ impl LeadConfig {
             }
         }
         errs
+    }
+
+    /// The agent the Lead opens to write code: `coder`, else the pipeline's
+    /// `code`/`coder` stage agent.
+    pub fn coder_agent<'a>(&'a self, stages: &'a [PipelineStage]) -> Option<&'a str> {
+        self.coder
+            .as_deref()
+            .or_else(|| stage_agent(stages, &["code", "coder"]))
+    }
+
+    /// The agent the Lead opens to review: `reviewer`, else the pipeline's
+    /// `review`/`reviewer` stage agent.
+    pub fn reviewer_agent<'a>(&'a self, stages: &'a [PipelineStage]) -> Option<&'a str> {
+        self.reviewer
+            .as_deref()
+            .or_else(|| stage_agent(stages, &["review", "reviewer"]))
     }
 
     /// The configured scopes as a [`ScopeSet`]; `admin`/`exec` and unknown
@@ -199,6 +252,7 @@ mod tests {
         assert!(d.macos_keychain);
         assert_eq!(d.token_ttl_secs, 43_200);
         assert!(d.outward_allow.is_empty());
+        assert!(d.coder.is_none() && d.reviewer.is_none() && d.base.is_none());
         assert!(!d.preview);
     }
 
@@ -283,6 +337,47 @@ mod tests {
             ..Default::default()
         };
         assert!(c.validate(&agents())[0].contains("no [[agents]]"));
+    }
+
+    #[test]
+    fn worker_default_errors_name_the_key() {
+        let c = LeadConfig {
+            coder: Some("claude".into()),
+            reviewer: Some("claude".into()),
+            base: Some("release/next".into()),
+            ..ok()
+        };
+        assert!(c.validate(&agents()).is_empty());
+        let c = LeadConfig {
+            coder: Some("nope".into()),
+            reviewer: Some(String::new()),
+            base: Some("bad branch".into()),
+            ..ok()
+        };
+        let errs = c.validate(&agents());
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert!(errs[0].contains("[lead] coder"));
+        assert!(errs[1].contains("[lead] reviewer"));
+        assert!(errs[2].contains("[lead] base"));
+    }
+
+    #[test]
+    fn workers_default_to_the_matching_pipeline_stage() {
+        let stage = |name: &str, agent: &str| PipelineStage {
+            name: name.into(),
+            agent: agent.into(),
+            ..Default::default()
+        };
+        let stages = [stage("code", "codex"), stage("review", "claude")];
+        let unset = ok();
+        assert_eq!(unset.coder_agent(&stages), Some("codex"));
+        assert_eq!(unset.reviewer_agent(&stages), Some("claude"));
+        assert_eq!(unset.coder_agent(&[]), None);
+        let set = LeadConfig {
+            coder: Some("mine".into()),
+            ..ok()
+        };
+        assert_eq!(set.coder_agent(&stages), Some("mine"));
     }
 
     #[test]

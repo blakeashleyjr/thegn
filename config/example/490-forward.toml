@@ -1,0 +1,655 @@
+# ── Automatic port forwarding / browser preview (`[forward]`) ───────────────
+# The outbound-localhost sibling of [share]: when a dev server binds a port INSIDE
+# a worktree's local container sandbox (podman or docker), thegn auto-detects it
+# and forwards it to the host so it's previewable at http://localhost:<port>.
+# Active forwards appear in the System panel; press `o` to open the focused one in
+# your browser. Forwards use `bind` (loopback by default); non-loopback binds are
+# refused unless `allow_external_bind = true`.
+[forward]
+auto = true            # auto-detect + forward newly-bound sandbox ports
+range = "8000-8999"    # host-port range for remaps when a port's own number is taken
+reverse_max_connections = 256 # concurrent connections per reverse tunnel run; 0 rejects all
+reverse_max_connections_total = 1024 # process-wide host cap, latched at first start; restart to change
+# Deadlines are read when a tunnel starts or reconnects; a running tunnel keeps its starting values.
+reverse_write_stall_secs = 60 # close a tunnelled connection whose writes stall this long; 0 runs as 60
+reverse_idle_secs = 7200 # close a tunnelled connection after this long without traffic; 0 disables
+reverse_lifetime_secs = 86400 # close a tunnelled connection after this long in total; 0 disables
+ignore = []            # container ports never to forward, e.g. [5432, 22]
+only = []              # if non-empty, ONLY forward these container ports
+bind = "127.0.0.1"     # host interface to bind forwards on (loopback = host-local)
+allow_external_bind = false # permit a non-loopback bind (exposes forwarded ports on that interface)
+poll_secs = 2          # how often the sandbox is scanned for new listening ports
+browser = ""           # argv template, quoted args, `%s` = URL (appended if absent), no shell, e.g. "firefox --new-window %s".
+                       # An explicit value is final (no fallback). "" = $BROWSER (':'-separated fallback list), then the OS opener.
+                       # Also used by open_on_detect. Only http/https URLs are opened.
+open_on_detect = false # auto-open the browser (via `browser` above) when a new forward comes up
+# Conflict handling: if a detected port's own number is already bound on the host,
+# the forward is remapped to the next free port in `range` and a notification shows
+# the real URL (e.g. "port 3000 in use → forwarded at localhost:8001").
+
+# ── Named execution environments (`[env.<name>]`) ───────────────────────────
+# A reusable *library* of execution environments. Each bundles three orthogonal
+# axes: a PLACEMENT (where processes run — local / ssh / k8s / provider), an
+# isolation OVERLAY on top of `[sandbox]` (`[env.<name>.sandbox]`), and a DATA
+# mode (where the worktree files live). A workspace/repo/worktree then selects
+# one by name. Selection precedence (most specific wins):
+#   worktree `env_name` (DB) → workspace `env_name` (DB) → repo `.thegn.*`
+#   `env = "…"` → global `default_env` (below) → the implicit `"default"`.
+#   Repo env hints that would weaken user policy are ignored with a warning.
+# The `"default"` env is this `[sandbox]` + `[sandbox.remote]` block — so with
+# no `[env.*]` defined, nothing changes. Manage selections with `thegn env`.
+#
+# Pick the default env for every worktree that hasn't chosen one (empty ⇒
+# "default"). Lives under `[sandbox]`; shown here for context.
+# default_env = ""
+#
+# Example 1 — custom local containers (a pinned image, sealed hardening):
+# [env.local-containers]
+# placement = "local"
+# [env.local-containers.sandbox]
+# backend = "podman"
+# image = "registry.example.com/dev:latest"
+# profile = "sealed"
+#
+# Example 2 — a company Kubernetes cluster (exec into a pod via kubectl):
+# [env.company-k8s]
+# placement = "k8s"
+# data = "in_env"            # files live in the pod
+# [env.company-k8s.sandbox]
+# backend = "none"           # the pod IS the isolation boundary
+# [env.company-k8s.k8s]
+# kubectl = ""               # kubectl binary (empty ⇒ `kubectl` on PATH)
+# context = "company-prod"
+# namespace = "dev-blake"
+# pod = "tg-dev"             # target pod name (exec'd into)
+# container = ""             # optional `-c <container>`
+# pod_template = "~/.tg/dev-pod.yaml"   # `thegn env up` applies this (spawn custom env)
+# image = "registry.example.com/dev:latest"  # OR template-less `kubectl run`
+# remote_access = true       # `thegn env forward 8080:80` (kubectl port-forward)
+# # `thegn env up` spawns the pod + waits Ready; `env down` deletes it.
+#
+# Example 3 — a hosted agent sandbox provider (e.g. Daytona). Two modes:
+# (a) static/CLI — `exec_command` is an argv template, `{id}` → the sandbox id:
+# [env.daytona]
+# placement = "provider"
+# [env.daytona.provider]
+# provider = "daytona"
+# id = "sb-1234"
+# # Daytona is in maintenance (closed-core upstream). Its CLI split into
+# # `daytona-v0` (legacy) and `daytona` (v2 alpha); thegn ships no verified CLI
+# # recipe. Vendor-documented legacy verbs, not executed by thegn's tests:
+# # exec_command = ["daytona-v0", "exec", "{id}", "--"]
+# # up_command = ["daytona-v0", "create", "--name", "{id}"]
+# # down_command = ["daytona-v0", "delete", "{id}"]
+# # (b) API — `thegn env provision` creates a sandbox over Daytona's REST API
+# # (then set `id` to attach); `thegn env deprovision <id>` destroys it:
+# # api_base = "https://app.daytona.io/api"
+# # api_key_env = "DAYTONA_API_KEY"    # env var holding the Bearer token
+# # template = "debian:stable"         # snapshot/image to create from
+#
+# Example 4 — a remote box over ssh/mosh with a dedicated ssh config + bastion:
+# [env.gpu-box]
+# placement = "ssh"
+# data = "in_env"            # in_env (files on the remote) | sshfs | sync | local_exec
+# failover = "halt"          # per-env override of [sandbox] failover:
+# agent_failover = "local"   # headless agent run only: retry in a configured local env
+#                            #   "halt" | "ask" (prompt) | "auto" (silent host drop)
+# notify_ready = true        # record (+ route: toast/sound per [notifications]) a
+#                            #   "worktree <branch> ready" notification when a
+#                            #   worktree on this env finishes bring-up. Off by
+#                            #   default on every env — opt in where bring-up is
+#                            #   slow enough to walk away from. The status line
+#                            #   reports readiness either way; the kind stays
+#                            #   "info" priority unless promoted in
+#                            #   [notifications.priority].
+# placement_mode = "auto"    # placement-engine class for this env (auto | packed |
+#                            #   dedicated); omit ⇒ inherit [placement] mode
+# [env.gpu-box.resources]    # declared ask the placement engine RESERVES (falls
+# cpu = "2"                  #   back per-field to [placement.default_resources])
+# memory = "4g"
+# cpu_max = "4"              # optional container limits: feed --cpus/--memory when
+# memory_max = "8g"          #   the resolved sandbox declares none of its own
+# [env.gpu-box.ssh]
+# host = "user@gpu-box"      # empty ⇒ inherit the worktree's own target / [sandbox.remote]
+# port = 22
+# transport = "mosh"         # mosh | ssh
+# forward_agent = true
+# ssh_config = "~/.ssh/work.config"   # ssh -F
+# jump_host = "bastion.example.com"   # ssh -J
+# identity = "~/.ssh/id_work"         # ssh -i
+# extra_args = []
+# [env.gpu-box.builder]    # optional; only valid for placement = "ssh"
+# min_free_ram_mib = 4096  # fail closed if free RAM is unknown or below 4 GiB
+# min_free_disk_mib = 10240 # fail closed if free disk is unknown or below 10 GiB
+# max_load = 8.0           # require 1-minute load below 8; 0.0 disables this gate
+# # data = "sshfs" FUSE-mounts [sandbox.remote] remote_dir at
+# # <thegn-dir>/mounts/<host-slug>; data = "sync" keeps a local working copy
+# # there, kept coherent with the remote via an rsync delta. BOTH now mount/sync
+# # AUTOMATICALLY on pane spawn and unmount/push on close (no manual `env up`),
+# # and run the pane LOCALLY at the mountpoint. `thegn env up/down` still works
+# # for an explicit one-off. Intended with `backend = "none"`/host.
+#
+# ── [host_discovery] — find machines you already own (inbound) ────────────────
+# Your machine is already on a mesh VPN that knows every device you own — so
+# instead of hand-typing host/port/identity into [host.<name>] below, discover
+# them. `thegn host discover` enumerates your tailnet's peers as remote-host
+# candidates (from the LOCAL `tailscale status --json` — thegn shells out to
+# your tailscale client, it does NOT embed a datapath), and `--promote <name>`
+# saves one as a [host.<name>]-shaped target. This is the INBOUND direction and
+# is unrelated to [sandbox.vpn] (a sandbox's own egress tunnel): it never mints
+# an identity, reads a TS_AUTHKEY, or stores ANY credential. A promoted host
+# authenticates at connect time via Tailscale SSH (tailnet ACLs) or the target's
+# own sshd — membership is not authorization. Discovery runs only on explicit
+# action (no background scanning). `thegn doctor` shows the tailnet probe.
+# [host_discovery]
+# kind = "tailnet"             # discovery backend. `tailnet` (also serves a
+#                              #   headscale login_server — same client, same
+#                              #   kind); `mdns`/`consul` are reserved.
+# [host_discovery.tailnet]
+# enabled = true               # offer tailnet discovery (read-only, on-demand)
+# online_only = true           # list only online peers (`--all` overrides once)
+# tag_filter = ""              # keep only peers with a tag matching this glob,
+#                              #   e.g. "tag:server" or "tag:prod-*"; "" = all
+# tailscale_bin = "tailscale"  # the tailscale client (name on PATH, or a path)
+#
+# ── [host.<name>] — machines as first-class resources ────────────────────────
+# A host is a machine that can run OCI containers, provisioned ONCE (connect →
+# probe podman/docker → optionally install it with consent → deliver the baked
+# multi-arch base image by digest → seed warm /nix + cargo volumes → Ready) and
+# then shared by EVERY env/worktree that lands on it — the 20-minute-class
+# setup cost is paid per host, not per sandbox. `[env.<name>] host = "<name>"`
+# binds an env to a host; several envs may share one. Hosts are GLOBAL config
+# only (a repo .thegn.toml can select a host-backed env, never define a
+# host). Inspect + drive with `thegn host list|status|provision|probe`.
+#
+# [host.gpu-box]
+# reach = "ssh"                # ssh | iroh | cloud | local
+# image = ""                   # base-image override (name[:tag][@sha256:…]);
+#                              #   empty = your LOCAL sandbox base ([sandbox]
+#                              #   image, else debian:stable), transferred to
+#                              #   the host — so a plain [host.*] works OOTB.
+#                              #   NOTE: a LOCAL sandbox inherits your dev
+#                              #   toolchain by bind-mounting the host's /nix; a
+#                              #   REMOTE host CAN'T (different machine). For a
+#                              #   remote shell seeded with nix + your shell +
+#                              #   agents (Claude Code) like a local sprite, use
+#                              #   the baked toolchain image: build it with
+#                              #   `nix build .#sandbox-image` and point either
+#                              #   this key or [sandbox] image at it (delivery
+#                              #   streams/builds it onto the host). A bare
+#                              #   debian:stable base gives a toolchain-less
+#                              #   container.
+# install_runtime = "ask"      # never | ask | auto — consent for installing
+#                              #   podman on the machine; NEVER silent. `ask`
+#                              #   raises a confirm modal (or `host provision --yes`);
+#                              #   the answer persists per host.
+# delivery = []                # preference order: "ssh-stream" (registry-less
+#                              #   resumable transfer, the default), "rsync",
+#                              #   "registry", "skopeo", "build"; empty = auto
+# volumes = ["nix-store", "cargo"]   # warm volumes seeded once and mounted into
+#                              #   every sandbox; omit for both, [] for none
+# probe_ttl_secs = 900         # Ready hosts re-verify (one cheap exec) after this
+# capacity = { cpu = "8", memory = "16g" }  # declared machine size for the
+#                              #   [placement] engine's capacity index; omitted =
+#                              #   unknown size (dedicated placements only, never
+#                              #   packed). Engine-created hosts get their spec
+#                              #   from the autoscale template instead. For a
+#                              #   user-owned host the probe caps this claim:
+#                              #   ceiling = min(declared, probed) x overcommit
+#                              #   x independent_safety_pct.
+# trust_egress_enforced = false # ATTESTATION (taken on faith, never verified):
+#                              #   the owner asserts this box's container
+#                              #   runtime/userns posture matches a thegn-built
+#                              #   host, restoring the one-notch trust drop for
+#                              #   packing. No thegn image enforces network
+#                              #   egress; this key does not imply egress
+#                              #   control.
+# tailnet_node_id = ""         # stable Tailscale node id, pinned by an explicit
+#                              #   tailnet promotion so a renamed peer cannot
+#                              #   take over this host name. Leave unset for an
+#                              #   ordinary ssh host.
+# [host.gpu-box.ssh]           # same knobs as [env.<name>.ssh]
+# host = "user@gpu-box"
+# port = 22
+# transport = "ssh"            # the host control plane always uses plain ssh
+# forward_agent = true
+# ssh_config = "~/.ssh/work.config"   # ssh -F
+# jump_host = ""               # ssh -J bastion
+# identity = "~/.ssh/id_work"  # ssh -i
+# extra_args = []
+#
+# # A NAT'd machine over an iroh (dumbpipe) tunnel: run
+# #   dumbpipe listen-tcp --host 127.0.0.1:22
+# # on it once and paste the ticket (env:/file: secret refs supported).
+# [host.nat-laptop]
+# reach = "iroh"
+# [host.nat-laptop.iroh]
+# ticket = "env:TG_LAPTOP_TICKET"
+# ssh_port = 22
+# user = "me"
+#
+# # An idle Windows box (on your tailnet, running Docker) as a worktree host.
+# # thegn's remote path is POSIX (/bin/sh, git, dtach, …), so point the ssh
+# # endpoint at a WSL2 distro — a real Linux shell with the Windows Docker
+# # daemon exposed (Docker Desktop WSL integration, or docker-ce inside WSL).
+# # Two entry methods, same landing: run sshd INSIDE the distro, or set the
+# # Windows OpenSSH server's DefaultShell to C:\Windows\System32\wsl.exe so a
+# # session drops straight into Linux. Use the Tailscale MagicDNS name as host.
+# # install_runtime = "never" (Docker is already there — do not install podman);
+# # the bound env sets backend = "docker" so the container runs on that daemon.
+# # Worktrees live under ~/thegn-worktrees in the WSL FS — NOT /mnt/c (a git
+# # worktree needs a real Linux filesystem for symlinks/inodes/perf).
+# [host.win1]
+# reach = "ssh"
+# install_runtime = "never"
+# capacity = { cpu = "8", memory = "16g" }   # omit for manual (pinned) placement
+# [host.win1.ssh]
+# host = "me@win1"             # Tailscale MagicDNS name
+# transport = "mosh"           # or "ssh"; mosh survives the box napping (apt install mosh dtach)
+# forward_agent = true         # remote `git push` uses your local keys
+# [env.win1]                   # MANUAL: pin an env per box, pick it at worktree-create
+# placement = "ssh"
+# host = "win1"
+# [env.win1.sandbox]
+# backend = "docker"
+# # AUTO-SPREAD across win1/win2 instead: give each [host.*] a capacity, enable
+# # [placement] (mode = "packed", pack_strategy = "spread"), and leave an env
+# # UNPINNED (no `host =`) so the broker chooses — see the [placement] section.
+#
+# # Bind envs to hosts: both of these pay gpu-box's setup once, share its
+# # digest-pinned image + warm volumes, and spawn sandboxes near-instantly.
+# [env.gpu]
+# placement = "ssh"
+# host = "gpu-box"
+# [env.gpu-heavy]
+# placement = "ssh"
+# host = "gpu-box"
+#
+# # A provider-managed host (the cloud lowering: "provisioning" registers the
+# # base image as the provider's bootable template/snapshot):
+# [host.sprites-us]
+# reach = "cloud"
+# [host.sprites-us.cloud]
+# provider = "sprites"         # sprites | daytona
+# api_base = ""                # empty = the provider's default endpoint
+# api_key_env = "SPRITES_TOKEN"   # env var holding the API token
+# template = "thegn-base"   # template/snapshot the base image registers under
+#
+# Example 5 — a managed sandbox provider: Sprites (sprites.dev, Firecracker
+# microVMs with a persistent fs + ~300ms checkpoints). One-time setup:
+#   1. Generate a token at sprites.dev/account; export it (the REST API and the
+#      `sprite` CLI both read it):  export SPRITES_TOKEN="my-org/token-id/secret"
+#   2. Install + auth the CLI (used for the pane exec bridge):
+#        curl -fsSL https://sprites.dev/install.sh | sh
+#        sprite auth setup --token "$SPRITES_TOKEN"
+#   3. Create the sprite once:  thegn env provider create --env sprites
+#      (or `sprite create my-worktree`), then set `id` below to its name.
+# [env.sprites]
+# placement = "provider"
+# data = "in_env"            # in_env: work in the sprite's persistent fs (default)
+#                            # sync:   push the local worktree into the sprite on
+#                            #         pane spawn, pull changes back on close.
+# #                          # FULL LOCAL PARITY (in_env): a fresh sprite clones
+# #                          # origin AND replays your local state on top —
+# #                          # unpushed commits (a thin git bundle), uncommitted
+# #                          # tracked changes (git diff HEAD), and untracked
+# #                          # non-ignored files — so the sprite matches your
+# #                          # working tree, not just origin. Automatic + best-
+# #                          # effort (a capture/replay failure leaves the pristine
+# #                          # origin checkout). Runs once on first provision (and
+# #                          # on a warm-pool claim); re-opens reuse the fs.
+# [env.sprites.provider]
+# provider = "sprites"       # selects the SpritesProvider REST adapter
+# id = "{repo}-{worktree}-{hash}"   # sprite name; tokens give a PER-WORKTREE sprite.
+#                            #   {repo}=repo dir name, {worktree}=worktree dir basename
+#                            #   (the branch slug), {hash}=stable digest of the full
+#                            #   worktree path (the collision-defuser: two same-named
+#                            #   branches in different repos still differ), {slug}=full
+#                            #   path. Empty ⇒ this default (conflict-free across repos,
+#                            #   org-wide). A literal with no token = one SHARED sprite.
+#                            #   Clamped to a DNS-safe length, keeping the hash suffix.
+# api_key_env = "SPRITES_TOKEN"        # empty ⇒ defaults to SPRITES_TOKEN
+# api_version = 1                    # Sprites API generation: 1 (default) or 2
+# # api_base = "https://api.sprites.dev/v1"   # empty ⇒ this default
+# # Sprites have a fixed 8 vCPU: size, min_vcpu, gpu and nvme are ignored
+# # (`config validate` warns). min_ram_gb > 0 sets the sprite memory limit to
+# # min_ram_gb x 1024 MiB (unit unverified). max_lifetime_secs is reported by
+# # `thegn env reap --provider sprites`; it is enforced in the background only
+# # with lifetime_reap = true (below).
+# # max_lifetime_secs = 0    # lifetime ceiling in seconds (0 = none)
+# # lifetime_reap = false    # opt-in: destroy sprites thegn created (or adopted
+# #                          #   with `thegn env adopt`) once older than
+# #                          #   max_lifetime_secs, in the background while a
+# #                          #   client is up; never a `running` sprite. Needs
+# #                          #   max_lifetime_secs > 0. Deletes paid resources.
+# # login_homes = { claude = "/srv/agent-logins/claude", codex = "/srv/agent-logins/codex" }
+# #                          # claude/codex only: upload the login found in this
+# #                          #   host dir (a dedicated account) instead of the
+# #                          #   live host login. Your own config only; a repo
+# #                          #   overlay cannot set it. Unset = the host login.
+# # A provider table needs placement = "provider" on its env, or it runs locally.
+# # workdir = "/workspace"   # data = "sync" pushes/pulls the worktree here
+# # auto_provision = false   # create the sprite on first open if missing (8-E
+# #                          #   warm-on-open) — over the REST API, so creation is
+# #                          #   CLI-free (no `up_command`). Off by default —
+# #                          #   creating a paid sandbox is opt-in. (The
+# #                          #   `backend=sprites` launcher scaffolds it `true`.)
+# # auto_checkpoint = false  # checkpoint the sprite on worktree close (suspend-on-
+# #                          #   close, fast resume) — over the API, CLI-free. Off
+# #                          #   by default (storage cost). Launcher scaffolds `true`.
+# # --- provisioning speedups (make the one-time nix install + devShell faster) ---
+# # nix_installer = "official"      # "official" (nixos.org --no-daemon, default +
+# #                                 #   fallback) or "determinate" (faster Rust
+# #                                 #   installer; falls back to official on failure)
+# # nix_parallel_downloads = 0      # >0 sets http-connections + max-substitution-jobs
+# #                                 #   (clamped 1..=256, e.g. 100) so the devShell's
+# #                                 #   deps download in parallel — the biggest win
+# # binary_cache_url = ""           # extra Nix substituter so the devShell is a
+# # binary_cache_key = ""           #   download not a build (needs the public key)
+# # binary_cache_push = false       # push the built devShell closure to the cache
+# #                                 #   during provisioning (needs a signing key).
+# #                                 #   ALSO used by [sandbox.home] strategy =
+# #                                 #   "host-parity": the host pushes your dotfiles'
+# #                                 #   /nix/store closure here so the sandbox
+# #                                 #   substitutes it (pure-nixpkgs paths need no
+# #                                 #   push — they come from cache.nixos.org). The
+# #                                 #   sandbox must have EGRESS to the cache host
+# #                                 #   (allow it in [sandbox] network_allow if the
+# #                                 #   env filters egress).
+# # host_cache = false              # Serve your HOST /nix/store as a LIVE binary cache
+# #                                 #   (substituter) reachable from the sprite over the
+# #                                 #   reverse tunnel, so in-sprite `nix develop`/`direnv`
+# #                                 #   SUBSTITUTE prebuilt store paths from your host
+# #                                 #   instead of building from source. It serves only host
+# #                                 #   store paths signed by this installation's key (today
+# #                                 #   the host-parity home closure). The sandbox trusts that
+# #                                 #   key and keeps Nix signature checks enabled. The host
+# #                                 #   serves it from the thegn process;
+# #                                 #   needs a resident-bridge provider (sprites).
+# # push_devshell = false           # Deprecated and ignored: host-side devShell
+# #                                 #   evaluation and closure transfer are disabled.
+# # skip_devshell_warm = false      # skip the blocking devShell BUILD during
+# #                                 #   provisioning. The repo's devShell then builds
+# #                                 #   lazily in-pane on first `direnv`/`nix develop`
+# #                                 #   instead of gating the loading screen on a
+# #                                 #   multi-minute toolchain build → the shell comes
+# #                                 #   up immediately. Trades a prebuilt (checkpointed)
+# #                                 #   devShell for instant launch. No-op without nix.
+# # connect = "exec"         # how the pane CONNECTS: "exec" (native WSS PTY relay,
+# #                          #   default) or "ssh" (run sshd in the sandbox and attach
+# #                          #   a local `ssh` client over the provider's TCP-over-WS
+# #                          #   proxy — unlocks scp/sshfs/agent forwarding)
+# # exec = "auto"            # how the interactive pane attaches:
+# #                          #   auto — native API exec (PTY-over-WebSocket, NO
+# #                          #          `sprite` CLI) when the provider supports it
+# #                          #          (Sprites does), else the CLI. The default.
+# #                          #   api  — force native API exec (error if unsupported).
+# #                          #   cli  — always use the `*_command` CLI bridge below.
+# #                          # Native exec also persists its session id, so a restart
+# #                          # reattaches the live sprite session and replays scrollback.
+# # The vendor CLI bridge, used only for exec = "cli". PTY-capable. Under
+# # exec = "auto"/"api" these two keys are IGNORED (the native API and
+# # `thegn sprite-exec` carry panes, headless sessions and chrome reads), and
+# # `thegn doctor` warns when they are set. Uncomment only with exec = "cli":
+# # exec_command = ["sprite", "exec", "-s", "{id}", "--"]                      # (only with exec = "cli")
+# # interactive_command = ["sprite", "exec", "-s", "{id}", "--tty", "--"]      # (only with exec = "cli")
+# up_command = ["sprite", "create", "{id}", "--skip-console"]
+# down_command = ["sprite", "destroy", "-s", "{id}", "--force"]
+# # Wired axes (capability-gated, generic across providers):
+# #  • EGRESS — [sandbox] network_allow/network_block are lowered to the sprite's
+# #    DNS policy (POST /policy/network {rules:[{domain,action}]}) automatically
+# #    on `thegn env provider create`.
+# #  • SNAPSHOT — `thegn env snapshot [--label]` / `env snapshots` / `env restore <id>`
+# #    (Sprites checkpoints).
+# #  • FILE-SYNC — `data = "sync"` pushes the worktree into `workdir` on spawn and
+# #    pulls it back on close (via the sprite /fs API; `.git` is skipped).
+# #  • DATA PLANE — a provider worktree's git/diff/branches/files resolve INTO the
+# #    sandbox (the chrome shows real state); a fresh sprite is repo-provisioned on
+# #    open (clone for data=in_env, upload for data=sync).
+# #  • RESIDENT BRIDGE — when a static-musl `thegn` is available (build:
+# #    `nix build .#thegn-musl` or `just build-musl`; point THEGN_BRIDGE_BINARY
+# #    at it), it's pushed into the sprite and run as `thegn bridge`, so git is
+# #    fast (no per-op latency), file edits stream back live (fs.watch), activity
+# #    dots reflect in-env CPU, and tests/jobs run in the sandbox.
+# #  • NATIVE EXEC — with `exec = "auto"` (default) the interactive pane attaches
+# #    over the Sprites WSS exec API directly (no `sprite` CLI), and reattaches its
+# #    live session (replaying scrollback) across restarts. Set `exec = "cli"` to
+# #    use the `interactive_command` bridge (the only case it is used).
+# # FAILOVER — if the sprite can't be brought up (bad/expired token, API down,
+# #   quota), the worktree's pane HALTS with a warning modal (the real cause + a
+# #   retry) rather than silently dropping to a host shell (see [sandbox]
+# #   failover). Set "ask" to offer an explicit retry / run-on-host choice:
+# # failover = "ask"           # "halt" | "ask" (prompt: retry / run-on-host) | "auto" (halts like halt)
+#
+# ── Example: Hetzner Cloud (experimental; live lifecycle unverified) ────────
+# The budget alternative to a managed sandbox provider: thegn provisions a VPS
+# via the vendor API, reaches it over plain ssh (a `thegn vps-ssh`
+# self-bridge — no vendor CLI), and runs the same provisioning pipeline on it.
+# THE COST MODEL DIFFERS FROM SPRITES: a VPS has no suspend/checkpoint — a
+# powered-off instance still bills — so the only free state is DESTROYED.
+# thegn therefore: never offers stop-on-idle (idle pool spares are
+# destroyed, not suspended), ledgers every create before the API call, and
+# runs a label-scoped reaper that destroys orphans/over-lifetime instances.
+# Speed comes from a baked base image + (optionally) the warm pool:
+#   cold, stock image   ~2-4 min  (create ~10s + nix install + repo steps)
+#   cold, baked image   ~30-90 s  (`thegn env image-bake` → template below)
+#   warm-pool claim     ~5 s      ([lifecycle.pool] size = 1; the spare bills
+#                                  ~€4/mo while idle — the speed/budget knob)
+#
+#   1. Create an API token in the Hetzner Cloud console (project scope).
+#   2. export HCLOUD_TOKEN=...
+#   3. Optional but recommended: thegn env image-bake  → paste the template.
+#
+# [env.hetzner]
+# placement = "provider"
+# data = "in_env"              # the repo lives in the VPS (cloned from origin,
+#                              #   local-parity overlay on open)
+# [env.hetzner.provider]
+# provider = "hetzner"
+# # api_key_env = "HCLOUD_TOKEN"   # token env var (this is the default)
+# # region = "fsn1"                # Hetzner location (fsn1/nbg1/hel1/ash/hil/sin)
+# # size = "cx23"                  # server type (cx23 = 2 vCPU / 4 GB, ≈ €4/mo)
+# # template = ""                  # image: "" ⇒ ubuntu-24.04 (docker + nix
+# #                                #   prereqs installed via cloud-init on first
+# #                                #   boot), or "snapshot:<id>" from image-bake
+# # auto_provision = false         # create on first open (opt-in: real money)
+# # max_instances = 5              # hard cap on concurrently-managed instances
+# #                                #   (0 ⇒ this default) — the spend guardrail
+# # max_active = 0                 # agent-only envs: active cloud-worker cap
+# #                                #   (0 ⇒ only [workers] max_active)
+# # max_lifetime_secs = 0          # destroy instances older than this (0 = off);
+# #                                #   the hard ceiling for forgotten sandboxes
+# # hibernate = "auto"             # snapshot-then-destroy when idle: auto (ON
+# #                                #   for VPS — it bills while it exists) | on
+# #                                #   | off. See [lifecycle] hibernate_after_secs
+# #                                #   + [lifecycle.snapshot]
+# # hibernate_idle_secs = 0        # per-env idle TTL override; 0 ⇒ the global
+# #                                #   [lifecycle] hibernate_after_secs
+# # nix_installer = "determinate"  # the faster installer is a good VPS default
+# # The workload runs directly on the VPS by default (the VPS is the isolation
+# # boundary, like a sprite). To containerize INSIDE it instead (docker is on
+# # every image thegn boots):
+# # [env.hetzner.sandbox]
+# # backend = "docker"
+# # NOT available on a VPS (no provider support): checkpoints/snapshot-restore
+# # (`auto_checkpoint` is ignored; bake an image instead), native WSS exec
+# # (`connect`/`exec` are ignored — attach is always the ssh self-bridge), and
+# # egress translation (use an in-VPS backend's network controls).
+#
+# ── DigitalOcean (another commodity VPS — same model, cost, and caveats) ────
+# Identical lifecycle to Hetzner (REST create → ssh self-bridge → ledger +
+# reaper → image-bake; no checkpoints). Only the vendor knobs differ.
+#   1. Create a personal access token in the DigitalOcean control panel
+#      (API → Tokens, write scope).
+#   2. export DIGITALOCEAN_TOKEN=...   (or point api_key_env at your own var,
+#      e.g. DIGITALOCEAN_ACCESS_TOKEN that `doctl` uses)
+#
+# [env.digitalocean]
+# placement = "provider"
+# data = "in_env"
+# [env.digitalocean.provider]
+# provider = "digitalocean"
+# # api_key_env = "DIGITALOCEAN_TOKEN"  # token env var (this is the default)
+# # region = "nyc3"                     # DO region slug (nyc3/sfo3/ams3/fra1/…)
+# # size = "s-1vcpu-2gb"                # Droplet size slug (≈ $18/mo; s-1vcpu-1gb
+# #                                     #   is cheaper but tight for a nix build)
+# # template = ""                       # image: "" ⇒ ubuntu-24-04-x64, or
+# #                                     #   "snapshot:<id>" from `env image-bake`
+# # auto_provision = false
+# # max_instances = 5
+# # max_lifetime_secs = 0
+#
+# ── Fly.io machines (CLI-free — no flyctl) ─────────────────────────────────
+# A Fly machine is container-native (NOT a VPS): thegn drives the Machines
+# REST API directly and reaches the machine over plain ssh to a per-app
+# dedicated IPv4 (no WireGuard, no flyctl). Unlike a VPS, a stopped machine
+# is near-free, so it is treated as SCALE-TO-ZERO (idle spares park via
+# stop/start instead of destroy).
+#   1. Create a deploy/org token: `fly tokens create org` (or the dashboard).
+#   2. export FLY_API_TOKEN=...
+#
+# thegn reaches the machine over ssh on a per-app dedicated IPv4 (~$2/mo,
+# prorated, released when the sandbox is destroyed): each sandbox is its own Fly
+# app, so destroy = delete the app (cascades the machine + IP).
+#
+# TWO speeds, via `template`:
+#   - stock "" ⇒ ubuntu:24.04, and thegn installs sshd + prereqs at boot
+#     (~40-90s cold — the convenient default).
+#   - baked "image:<ref>" ⇒ boot STRAIGHT into a reachable shell with the whole
+#     toolchain (nix + rust + just) already in the image — no per-VM install, the
+#     fast path. Build + publish once: `just fly-image-publish registry=ghcr.io/you`
+#     (nix/fly-sandbox-image.nix: sshd entrypoint + baked toolchain), then set the
+#     printed template below. A stopped machine is scale-to-zero (rootfs-only cost).
+#
+# [env.fly]
+# placement = "provider"
+# data = "in_env"
+# [env.fly.provider]
+# provider = "fly"
+# # api_key_env = "FLY_API_TOKEN"   # token env var (this is the default)
+# # region = "iad"                  # Fly region (iad/lax/ams/syd/…)
+# # size = "shared-cpu-2x"          # preset → guest cpu/memory (shared-cpu-1x…8x,
+# #                                 #   performance-1x…4x)
+# # template = ""                   # "" ⇒ ubuntu:24.04 (install sshd at boot), or
+# #                                 #   "image:<ref>" to boot from the baked image
+# #                                 #   (the fast path — see `just fly-image-publish`)
+# # auto_provision = false
+# # max_instances = 5
+# # max_lifetime_secs = 0
+# # Org defaults to "personal"; non-personal orgs are a follow-up config addition.
+#
+# ── machine0 VMs (MCP-native — NO `machine0` CLI binary) + NixOS ────────────
+# machine0 (https://machine0.io) is a cloud-VM platform driven entirely through
+# its remote MCP endpoint: thegn calls the MCP tools directly over HTTP
+# (`vm_create`/`vm_list`/`vm_destroy`/`vm_suspend`, `image_*` snapshots,
+# `ssh_key_*`, `sizes`) — no vendor CLI is installed. The interactive pane, exec,
+# and file sync ride plain ssh with thegn's managed key (machine0's MCP `ssh_exec`
+# is one-shot with no PTY, so a terminal must use real ssh — the VPS-shaped
+# model), so a machine0 VM needs a reachable public address. A stopped VM
+# `vm_suspend`s to a storage-only cost, so it is treated as SCALE-TO-ZERO (idle
+# spares park via suspend/start, like Fly).
+#
+# NixOS is a first-class image: create with `template = "nixos-25-11-loaded"`,
+# then thegn applies your flake with `nixos-rebuild switch --flake <ref>` over ssh
+# (there is no provider tool for it) — see `provision_flake` below. Snapshots use
+# `machine0 images` (checkpoint/restore recreates the VM from the saved image).
+#   1. Create an API key in the machine0 dashboard (or `machine0 keys` if you use
+#      the CLI elsewhere — thegn itself does not need it).
+#   2. export MACHINE0_API_KEY=...
+#
+# [env.machine0]
+# placement = "provider"
+# data = "in_env"
+# [env.machine0.provider]
+# provider = "machine0"
+# # api_key_env = "MACHINE0_API_KEY"      # x-api-key env var (this is the default)
+# # api_base = "https://app.machine0.io/mcp"  # the MCP endpoint (empty ⇒ this default).
+# #                                       #   USED (unlike the CLI providers) — thegn
+# #                                       #   POSTs JSON-RPC tools/call here.
+# # region = "us-east"                    # machine0 region (us-east/us-west/uk/eu/asia;
+# #                                       #   required — no default)
+# # template = ""                         # imageName at create. Empty ⇒ the default
+# #                                       #   "nixos-25-11-loaded" (NixOS 25.11 + modern
+# #                                       #   shell & dev tools). Or set any machine0 image
+# #                                       #   (e.g. "ubuntu-24-04") or a checkpoint image name.
+# # --- size: explicit OR dynamic multidimensional ---------------------------
+# # size = "large"                        # explicit machine0 size (see `machine0 sizes`).
+# #                                       #   Empty or "auto" ⇒ resolve the CHEAPEST size
+# #                                       #   meeting the requirements below (default: "large").
+# # min_vcpu = 0                          # dynamic-size floor: min vCPUs (0 ⇒ any)
+# # min_ram_gb = 0                        # min RAM GiB (0 ⇒ any)
+# # min_disk_gb = 0                       # min disk GiB (0 ⇒ any)
+# # gpu = false                           # require a GPU size
+# # nvme = false                          # require NVMe-backed local disk
+# #                                       #   e.g. size="auto", min_vcpu=4, min_ram_gb=8,
+# #                                       #   nvme=true ⇒ picks the cheapest xl-nvme-class box.
+# # provision_flake = "/absolute/path/to/flake.nix#host"  # NixOS ONLY: applied post-create via
+# #                                       #   `nixos-rebuild switch --flake <ref>` over
+# #                                       #   ssh. A local path#attr is uploaded to the
+# #                                       #   VM first; remote refs must pin a 40- or
+# #                                       #   64-digit revision, e.g. github:owner/repo/<rev>#host.
+# #                                       #   Empty ⇒ no NixOS apply.
+# # transport = "mosh"                    # interactive-pane transport: mosh (default —
+# #                                       #   roaming/latency-resilient; auto-falls-back to
+# #                                       #   ssh when the VM lacks mosh-server or its network
+# #                                       #   blocks mosh UDP) | ssh. Control reads always ssh.
+# # auto_provision = false                # create the VM on first open if missing
+# # auto_checkpoint = false               # snapshot (machine0 images) on worktree close
+# # max_instances = 5                     # hard cap on concurrently-managed VMs
+# # max_lifetime_secs = 0                 # NOT enforced for machine0 (no lifetime reaper;
+# #                                       #   `config validate` warns)
+# # Wired axes: FILE-SYNC (`data = "sync"` over ssh), SNAPSHOT (`thegn env snapshot`
+# # → machine0 images; restore recreates from the image), SCALE-TO-ZERO (idle
+# # suspend). NOT available: native WSS exec / egress translation (the pane is ssh).
+#
+# ── Vercel Sandbox (HTTP API — NO vendor CLI, NO ssh) ──────────────────────
+# Vercel Sandbox microVMs driven over Vercel's REST API. Panes, exec and chrome
+# reads ride the hidden `thegn vercel-exec <id> --` self-bridge (the command API
+# plus the `/interactive` WebSocket PTY). Sandboxes are persistent: a session
+# stops at its timeout (compute bills $0 while stopped, the filesystem is kept)
+# and resumes by name on the next open. Only a live pane/session extends the
+# timeout, never an idle thegn. No host credential (agent logins, dotfiles,
+# atuin, git token) ever enters the sandbox: the repo goes in as a git bundle
+# and results come back through `thegn env pull`.
+#   1. Create a Vercel access token (or use an OIDC token) and note the team id
+#      (`team_…`) and project id (`prj_…`) from the dashboard.
+#   2. export VERCEL_TOKEN=...   (or api_key_env = "keyring:vercel" / "file:…")
+#
+# WARNING: no ssh/mosh; host_cache unsupported; sessions stop at their timeout
+# and resume on open.
+#
+# [env.vercel]
+# placement = "provider"
+# data = "in_env"
+# [env.vercel.provider]
+# provider = "vercel"
+# # api_key_env = "VERCEL_TOKEN"          # secret ref for the API token (this is the default)
+# team_id = "team_XXXXXXXXXXXXXXXXXXXXXXXX"   # required; not a secret
+# project_id = "prj_XXXXXXXXXXXXXXXXXXXXXXXX" # required; not a secret
+# # size = "2"                            # vCPUs: 1|2|4|8|16|32 (default 2; "auto"/empty
+# #                                       #   ⇒ min_vcpu rounded up to a legal value)
+# # region = ""                           # empty ⇒ Vercel's default (iad1)
+# # template = ""                         # sandbox image; empty ⇒ Vercel's universal default
+# # max_instances = 0                     # hard cap on concurrent sandboxes (0 ⇒ 2)
+# # max_lifetime_secs = 0                 # lifetime ceiling (0 ⇒ 24h for vercel, never
+# #                                       #   unbounded): the reaper STOPS the sandbox,
+# #                                       #   and deletes it 7 days later
+# # auto_provision = false                # create the sandbox on first open if missing
+# model_credentials = "none"   # none | upload (vercel: tmpfs login; sprites: forward creds; unset sprites = forward) | proxy, inject (refused)
+# interactive_host_suffixes = []   # empty = vercel.run, vercel.sh, vercel.com
+# egress = "deny"   # vercel sandbox network: deny (default) | registries (deny + crates.io, npm, PyPI, GitHub) | allow-all
+# egress_allow = []   # extra hosts for deny/registries, e.g. ["example.com", "*.cdn.example.org"]
+# # login_homes = { claude = "/srv/agent-logins/claude" }   # with model_credentials =
+# #                                       #   "upload": upload the login in this host dir
+# #                                       #   (a dedicated account) instead of the live
+# #                                       #   host login. Your own config only.
+#
+# # Native pane credentials are denied unless explicitly granted in trusted
+# # provider config. The account is the effective token reference, never its value.
+# [[env.sprites.provider.native_pane_credential_grants]]
+# provider = "sprites"
+# account = "SPRITES_TOKEN"
+# categories = ["passthrough", "nix-config", "uploaded-account"]
+# # Categories may be granted independently. Repo overlays cannot grant these;
+# # removing the entry revokes them.
+
