@@ -429,6 +429,102 @@ fn the_doctor_line_names_reachability_the_repo_and_the_disk() {
 }
 
 #[test]
+fn the_doctor_line_warns_only_when_system_sleep_is_enabled() {
+    let base = "WRITABLE\nGIT\nCARGO\nFREE_KB 1048576\n";
+    let sleepy = CheckReport::parse(&format!("{base}SLEEP_MIN 10\n"));
+    assert!(sleepy.healthy(), "sleep is a warning, not a refusal");
+    let line = sleepy.line("mac", "h", 1);
+    assert!(
+        line.contains("WARNING: system sleep enabled (after 10 idle min"),
+        "{line}"
+    );
+    for quiet in ["", "SLEEP_MIN 0\n", "SLEEP_MIN junk\n"] {
+        let line = CheckReport::parse(&format!("{base}{quiet}")).line("mac", "h", 1);
+        assert!(!line.contains("sleep"), "{quiet:?}: {line}");
+    }
+}
+
+#[test]
+fn the_doctor_probe_reads_the_sleep_setting_from_pmset() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    for (settings, expected) in [
+        (
+            " displaysleep 5\n disksleep 10\n sleep 1 (sleep prevented by caffeinate)",
+            Some(1),
+        ),
+        (" sleep 0\n displaysleep 5", Some(0)),
+        (
+            "System-wide power settings:\n SleepDisabled 1\n sleep 1",
+            Some(0),
+        ),
+        (" SleepDisabled 0\n sleep 15", Some(15)),
+        (" displaysleep 5", None),
+    ] {
+        write_exec(
+            &rig.home.join(".cargo/bin/pmset"),
+            &format!("#!/bin/sh\n[ \"$*\" = -g ] || exit 1\ncat <<'END'\n{settings}\nEND\n"),
+        );
+        assert_eq!(rig.runner().check().sleep_min, expected, "{settings}");
+    }
+}
+
+#[test]
+fn caffeinate_starts_with_the_job_pid_and_ends_with_the_job() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    // The recipe's parent is the job process. It waits for the fake to start
+    // and records whether it is alive while the recipe runs.
+    let rig = Rig::new(
+        "#!/bin/sh\nn=0\nwhile [ ! -s \"$HOME/caf.pid\" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n + 1)); done\n\
+         echo \"parent=$PPID\"\nkill -0 \"$(cat \"$HOME/caf.pid\")\" && echo held-awake\nexit 0\n",
+    );
+    // Like the real one: `-i -w PID` lives until PID exits.
+    write_exec(
+        &rig.home.join(".cargo/bin/caffeinate"),
+        "#!/bin/sh\necho \"$*\" >\"$HOME/caf.args\"\necho $$ >\"$HOME/caf.pid.tmp\"\n\
+         mv \"$HOME/caf.pid.tmp\" \"$HOME/caf.pid\"\n\
+         n=0\nwhile kill -0 \"$3\" 2>/dev/null && [ $n -lt 200 ]; do sleep 0.1; n=$((n + 1)); done\n\
+         kill -0 \"$3\" 2>/dev/null || : >\"$HOME/caf.done\"\n",
+    );
+    let result = submit(
+        &rig.runner(),
+        &rig,
+        Duration::from_secs(60),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(0));
+    let job = std::fs::read_dir(rig.base().join("runs/demo"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pid = std::fs::read_to_string(job.join("pid")).unwrap();
+    let pid = pid.trim();
+    let args = std::fs::read_to_string(rig.home.join("caf.args")).expect("caffeinate started");
+    assert_eq!(args.trim(), format!("-i -w {pid}"));
+    assert!(
+        result.log_tail.contains(&format!("parent={pid}"))
+            && result.log_tail.contains("held-awake"),
+        "{}",
+        result.log_tail
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    while !rig.home.join("caf.done").exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        rig.home.join("caf.done").exists(),
+        "caffeinate ends with the job"
+    );
+}
+
+#[test]
 fn the_doctor_line_flags_a_builder_below_its_disk_floor() {
     let report = |free: &str, floor_mib: u64| CheckReport {
         disk_floor_kb: floor_mib * 1024,

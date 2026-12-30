@@ -61,6 +61,11 @@ and load limits after queue admission and refuses to start when a measurement
 is unavailable, free RAM or disk is below its floor, or load reaches its
 ceiling.
 
+While a job runs on a Mac, thegn holds `caffeinate` so idle sleep does not
+suspend it. `thegn doctor` warns when the Mac has system sleep enabled, since
+it cannot accept a job while asleep; `sudo pmset -a sleep 0` turns idle sleep
+off. Closing a laptop's lid still sleeps the Mac.
+
 When a job is refused for low disk, free space on the builder or lower the
 floor. Thegn keeps build output in `~/.thegn/jobs/target` on the builder. You
 can delete a directory there while no job is running; the next build then

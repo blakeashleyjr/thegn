@@ -8,6 +8,7 @@
 # tailnet; the readiness probe answers 200; the sealed store unlocks with the
 # key from the login Keychain. --restart-check also kills the server and waits
 # for launchd to bring it back ready (a short outage, so it is opt-in).
+# It warns, without failing, when the Mac may go to sleep while idle.
 #
 # THEGN_SMOKE_READY_PATH overrides the probe path (default /ready, served by the
 # host-neutral server core). Run it again after a reboot and login to confirm
@@ -22,7 +23,7 @@ for arg in "$@"; do
   case "$arg" in
   --restart-check) restart_check=true ;;
   -h | --help)
-    sed -n '2,15p' "$0"; exit 0
+    sed -n '2,16p' "$0"; exit 0
     ;;
   *)
     echo "smoke.sh: unknown option $arg" >&2; exit 2
@@ -123,6 +124,15 @@ if grep -q "key source is unavailable\|sealing is unavailable" "$log_dir/serve.e
   echo "warning: $log_dir/serve.err.log reports an unavailable seal key at some earlier start" >&2
 fi
 pass "sealed store unlocks with the login Keychain key ($keychain_service / $account)"
+
+# 0 is never; `SleepDisabled 1` overrides the timer. A sleeping Mac serves nobody
+# and suspends its jobs, but it is the owner's setting, so only warn.
+sleep_min="$(pmset -g 2>/dev/null | awk '$1 == "SleepDisabled" && $2 == 1 { off = 1 } $1 == "sleep" { m = $2 } END { if (off) m = 0; print m }' || true)"
+case "$sleep_min" in
+0) pass "system sleep is disabled" ;;
+'' | *[!0-9]*) echo "warning: could not read the system sleep setting from pmset -g" >&2 ;;
+*) echo "warning: this Mac sleeps after $sleep_min idle minutes; run: sudo pmset -a sleep 0" >&2 ;;
+esac
 
 if [ "$restart_check" = true ]; then
   kill -TERM "$pid"
