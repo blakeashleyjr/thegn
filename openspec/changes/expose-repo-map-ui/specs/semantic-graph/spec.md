@@ -15,6 +15,12 @@ structured map result.
 - **THEN** Symbols shows the typed repo map for the selected worktree
 - **AND** the action is discoverable by `map`, `thegn map`, and `semantic.map`
 
+#### Scenario: A loaded map survives background refresh
+
+- **WHEN** a panel hydration lands for the worktree whose map is loaded
+- **THEN** the map stays visible without another palette action
+- **AND** a map loaded for one worktree is never shown for a different one
+
 #### Scenario: Scope the map to a file
 
 - **WHEN** the user scopes the selected map row to its file

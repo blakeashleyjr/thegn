@@ -1154,6 +1154,37 @@ impl PanelData {
         true
     }
 
+    /// Carry the fields the event loop owns from the on-screen panel into a
+    /// freshly hydrated one. Hydration leaves all of them at their defaults, so
+    /// this must run before the two panels are compared.
+    ///
+    /// Clones rather than moves: `prev` is still the left side of that
+    /// comparison, and blanking it would make every hydration look like a
+    /// change. The log ring is bounded and the repo map is behind an `Arc`.
+    ///
+    /// The repo map and the Symbols note belong to one worktree. They carry
+    /// only while `worktree`, the active one, is the worktree they were
+    /// requested for. An empty `repo_map_worktree` means no map was requested
+    /// since the last switch, which itself clears the note.
+    pub(crate) fn carry_loop_owned_from(&mut self, prev: &PanelData, worktree: &std::path::Path) {
+        self.media = prev.media.clone();
+        self.task_last_runs = prev.task_last_runs.clone();
+        self.log_lines_structured = prev.log_lines_structured.clone();
+        self.log_first_seq = prev.log_first_seq;
+        self.diagnostics = prev.diagnostics.clone();
+        self.symbols_file = prev.symbols_file.clone();
+        self.symbols = prev.symbols.clone();
+        if prev.repo_map_worktree.is_empty()
+            || std::path::Path::new(&prev.repo_map_worktree) == worktree
+        {
+            self.symbols_note = prev.symbols_note.clone();
+            self.repo_map = prev.repo_map.clone();
+            self.repo_map_has_indexable_files = prev.repo_map_has_indexable_files;
+            self.repo_map_worktree = prev.repo_map_worktree.clone();
+            self.repo_map_budget = prev.repo_map_budget;
+        }
+    }
+
     /// Recompute `alert_notifications` / `unread_notifications` from the rows
     /// in hand (the hydration path computes them over the full scoped set
     /// before capping the list; after a clear the two agree).

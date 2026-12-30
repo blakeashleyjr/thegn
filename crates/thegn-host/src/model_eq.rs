@@ -238,6 +238,112 @@ mod tests {
         assert!(!base.hydration_eq(&loc_changed), "loc change must repaint");
     }
 
+    /// An on-screen model with every loop-owned panel field set.
+    fn model_with_loop_owned_panel(worktree: &str) -> FrameModel {
+        let mut model = FrameModel::default();
+        let panel = &mut model.panel;
+        panel.branch = "main".into();
+        panel.media = Some(Default::default());
+        panel
+            .task_last_runs
+            .insert("build".into(), Default::default());
+        panel.log_lines_structured = vec![thegn_core::log::parser::parse_log("a log line")];
+        panel.log_first_seq = 7;
+        panel.diagnostics = vec![crate::panel::DiagnosticItem {
+            file: "src/lib.rs".into(),
+            line: 1,
+            col: None,
+            severity: crate::panel::Severity::Error,
+            message: "broken".into(),
+            source: "cargo check".into(),
+            code: None,
+        }];
+        panel.symbols_file = "src/lib.rs".into();
+        panel.symbols = vec![crate::panel::SymbolRow {
+            kind: "fn".into(),
+            name: "run".into(),
+            file: "src/lib.rs".into(),
+            line: 1,
+            col: 0,
+            depth: 0,
+        }];
+        panel.symbols_note = "note".into();
+        panel.repo_map = Some(std::sync::Arc::new(thegn_core::repo_map::RepoMap::new(
+            Vec::new(),
+            false,
+        )));
+        panel.repo_map_has_indexable_files = true;
+        panel.repo_map_worktree = worktree.into();
+        panel.repo_map_budget = 40;
+        model
+    }
+
+    /// What `build_model` returns for the same git/db state: the loop-owned
+    /// fields are at their defaults.
+    fn hydrated_model() -> FrameModel {
+        let mut model = FrameModel::default();
+        model.panel.branch = "main".into();
+        model
+    }
+
+    /// Regression (THE-4810): non-empty loop-owned panel fields made every
+    /// hydration compare as changed, forcing a repaint and a hunk refetch.
+    #[test]
+    fn loop_owned_panel_fields_do_not_trip_the_idle_guard() {
+        let current = model_with_loop_owned_panel("/repo/a");
+        let mut next = hydrated_model();
+        assert!(!current.hydration_eq(&next), "fixture must need the carry");
+
+        next.panel
+            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/a"));
+        assert!(current.hydration_eq(&next));
+        assert!(current.panel == next.panel, "hunk previews must be kept");
+
+        next.panel.branch = "feature".into();
+        assert!(
+            !current.hydration_eq(&next),
+            "a real change must still repaint"
+        );
+    }
+
+    /// Regression (THE-4810): the first hydration after a map loaded erased it.
+    #[test]
+    fn repo_map_carries_only_within_its_worktree() {
+        let current = model_with_loop_owned_panel("/repo/a");
+
+        let mut same = hydrated_model();
+        same.panel
+            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/a"));
+        assert!(same.panel.repo_map.is_some());
+        assert!(same.panel.repo_map_has_indexable_files);
+        assert_eq!(same.panel.repo_map_worktree, "/repo/a");
+        assert_eq!(same.panel.repo_map_budget, 40);
+        assert_eq!(same.panel.symbols_note, "note");
+
+        let mut other = hydrated_model();
+        other
+            .panel
+            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/b"));
+        assert!(other.panel.repo_map.is_none());
+        assert!(!other.panel.repo_map_has_indexable_files);
+        assert!(other.panel.repo_map_worktree.is_empty());
+        assert_eq!(other.panel.repo_map_budget, 0);
+        assert!(other.panel.symbols_note.is_empty());
+        assert_eq!(other.panel.task_last_runs, current.panel.task_last_runs);
+    }
+
+    /// A references note exists without any map request and must survive too.
+    #[test]
+    fn symbols_note_carries_when_no_map_was_requested() {
+        let mut current = hydrated_model();
+        current.panel.symbols_note = "no references".into();
+        let mut next = hydrated_model();
+        next.panel
+            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/a"));
+        assert!(current.hydration_eq(&next));
+        assert_eq!(next.panel.symbols_note, "no references");
+    }
+
     /// Regression: `build_model` populates the isolation pin/profile (tab-bar
     /// `(backend:profile)` chip) and the connectivity snapshot (offline chip);
     /// a hydration changing only one of them must not take the no-repaint path.
