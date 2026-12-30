@@ -901,6 +901,28 @@ established.
   security-relevant field and the reply does not list it in `honoured`
 - **THEN** the client kills the new session and returns its daemon-skew error
 
+### Requirement: A client-composed launch stays on the client's machine
+
+The terminal UI SHALL build an open request from a locally composed launch only for the local control socket.
+For any other address it SHALL send no open request and SHALL show the reason in the pane.
+For a peer that did not arrive over the local socket, the local pipe or the owner's in-process handle, the server SHALL ignore `already_capped` and SHALL refuse `secret_env_file_path`, in `sessions.open` and in the `new-terminal` action.
+
+#### Scenario: A new pane against a remote server
+
+- **WHEN** the terminal UI opens a new pane while connected to a TCP, HTTP-origin or Iroh address
+- **THEN** no request carrying the client's argv, cwd or env is sent
+- **AND** the pane shows why the open was refused
+
+#### Scenario: A non-local peer claims its argv is capped
+
+- **WHEN** a non-local peer sends `already_capped: true`
+- **THEN** the server applies its own cap as if the field were absent
+
+#### Scenario: A non-local peer names a secret env file
+
+- **WHEN** a non-local peer sends `secret_env_file_path`
+- **THEN** the server refuses the open and adopts no file
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
