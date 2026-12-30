@@ -382,14 +382,15 @@ impl IrohTransport {
         let req = ws_request(IROH_HOST, &path, Some(&self.token))?;
         let priority = websocket_priority(&path);
         let mut used_connection = None;
+        let started = tokio::time::Instant::now();
         let handshake = async {
             let stream = self.open_stream(priority, &mut used_connection).await?;
             let result = ws_handshake(req, stream.io).await;
             match &result {
                 // An open WebSocket ends with its own close handshake.
-                Ok(_) => stream.reset_on_drop.store(false, Ordering::Release),
+                Ok(Ok(_)) => stream.reset_on_drop.store(false, Ordering::Release),
                 Err(ClientError::Connect(_)) => self.check_liveness(&stream.connection),
-                Err(_) => {}
+                Ok(Err(_)) | Err(_) => {}
             }
             result
         };
@@ -403,6 +404,13 @@ impl IrohTransport {
                     "timed out after {:?}",
                     self.connect_timeout
                 )));
+            }
+        };
+        let ws = match ws {
+            Ok(ws) => ws,
+            Err(refused) => {
+                let budget = self.connect_timeout.saturating_sub(started.elapsed());
+                return Err(refused.into_error(budget).await);
             }
         };
         // QUIC has its own idle timeout, but a host that stops answering

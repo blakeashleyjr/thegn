@@ -283,6 +283,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_partial_body_says_whether_it_is_complete() {
         let part = |raw: &[u8], length, chunked| {

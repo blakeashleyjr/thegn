@@ -45,8 +45,8 @@ const READ_IDLE: Duration = client_timeouts::READ_IDLE;
 /// Cap on the body read from a refused WebSocket upgrade (the daemon's error
 /// envelope is far smaller).
 const MAX_REFUSAL_BODY: usize = 64 * 1024;
-/// How long to wait for the rest of that body. Well inside the connect bound,
-/// so a peer that stalls mid-body still yields its status.
+/// How long to wait for the rest of that body, within what is left of the
+/// connect bound.
 const REFUSAL_BODY_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -210,6 +210,7 @@ impl NativeTransport {
     async fn open_ws(&self, path: String) -> Result<Box<dyn WsConnection>, ClientError> {
         let token = self.checked_token()?;
         let req = ws_request(&self.host(), &path, token)?;
+        let started = Instant::now();
         let handshake = async {
             let io = self.dial().await?;
             ws_handshake(req, io).await
@@ -219,7 +220,13 @@ impl NativeTransport {
             .map_err(|_| {
                 ClientError::Connect(format!("timed out after {:?}", self.connect_timeout))
             })??;
-        Ok(ws_connection(ws, self.remote()))
+        match ws {
+            Ok(ws) => Ok(ws_connection(ws, self.remote())),
+            Err(refused) => {
+                let budget = self.connect_timeout.saturating_sub(started.elapsed());
+                Err(refused.into_error(budget).await)
+            }
+        }
     }
 }
 
@@ -323,62 +330,87 @@ impl AsyncWrite for Lent {
     }
 }
 
-/// Run the client upgrade over `io`. A refused upgrade is the daemon's HTTP
-/// error (its status, stable code and message, as for an ordinary call), not a
-/// connect failure.
+/// Run the client upgrade over `io`. A refused upgrade is not a connect failure:
+/// it comes back as the inner error. The caller bounds this future by its
+/// connect timeout, then reads the refusal outside that bound (with
+/// [`RefusedUpgrade::into_error`]), so a slow body cannot cost the status.
 pub(super) async fn ws_handshake(
     req: tungstenite::http::Request<()>,
     io: BoxIo,
-) -> Result<tokio_tungstenite::WebSocketStream<BoxIo>, ClientError> {
+) -> Result<Result<tokio_tungstenite::WebSocketStream<BoxIo>, RefusedUpgrade>, ClientError> {
     let (back, mut returned) = oneshot::channel();
     let lent: BoxIo = Box::new(Lent {
         io,
         back: Some(back),
     });
     match tokio_tungstenite::client_async_with_config(req, lent, Some(ws_config())).await {
-        Ok((ws, _)) => Ok(ws),
-        Err(tungstenite::Error::Http(resp)) => {
-            let io = returned.try_recv().ok().flatten();
-            Err(refused_upgrade(*resp, io).await)
-        }
+        Ok((ws, _)) => Ok(Ok(ws)),
+        Err(tungstenite::Error::Http(resp)) => Ok(Err(RefusedUpgrade {
+            resp,
+            io: returned.try_recv().ok().flatten(),
+        })),
         Err(other) => Err(ClientError::Connect(format!(
             "websocket handshake: {other}"
         ))),
     }
 }
 
-/// The error for a refused upgrade. `resp` carries the body bytes that arrived
-/// with the headers; the rest comes from `io`, up to [`MAX_REFUSAL_BODY`] bytes
-/// and [`REFUSAL_BODY_WAIT`]. Whatever cuts the body short, the status stands.
-async fn refused_upgrade(
-    resp: tungstenite::http::Response<Option<Vec<u8>>>,
+/// The daemon's HTTP answer to a refused upgrade. `resp` carries the body bytes
+/// that arrived with the headers; the rest is still to be read from `io`.
+pub(super) struct RefusedUpgrade {
+    resp: Box<tungstenite::http::Response<Option<Vec<u8>>>>,
     io: Option<BoxIo>,
-) -> ClientError {
-    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
-    let length = header("content-length").and_then(|v| v.trim().parse().ok());
-    let chunked = header("transfer-encoding").is_some_and(|v| {
-        v.split(',')
-            .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
-    });
-    let status = resp.status().as_u16();
-    let mut raw = resp.into_body().unwrap_or_default();
-    if let Some(mut io) = io {
-        let rest = async {
-            while raw.len() < MAX_REFUSAL_BODY && !partial_body(&raw, length, chunked).1 {
+}
+
+impl RefusedUpgrade {
+    /// The daemon's HTTP error (its status, stable code and message, as for an
+    /// ordinary call). Reads at most `MAX_REFUSAL_BODY` bytes, for at most
+    /// `budget` (what is left of the connect timeout) and `REFUSAL_BODY_WAIT`.
+    /// Whatever cuts the body short, the status stands; but an incomplete body
+    /// is only text, never a source of the stable code.
+    pub(super) async fn into_error(self, budget: Duration) -> ClientError {
+        let Self { resp, io } = self;
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
+        // An unreadable length can never be satisfied: the body stays incomplete.
+        let length =
+            header("content-length").map(|v| v.trim().parse::<usize>().unwrap_or(usize::MAX));
+        let chunked = header("transfer-encoding").is_some_and(|v| {
+            v.split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
+        });
+        let status = resp.status().as_u16();
+        let mut raw = resp.into_body().unwrap_or_default();
+        raw.truncate(MAX_REFUSAL_BODY);
+        let mut eof = false;
+        if let Some(mut io) = io {
+            let rest = async {
                 let mut buf = [0; 4096];
-                match io.read(&mut buf).await {
-                    Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
-                    // EOF or a broken stream: report what arrived.
-                    _ => break,
+                while raw.len() < MAX_REFUSAL_BODY && !partial_body(&raw, length, chunked).1 {
+                    let room = buf.len().min(MAX_REFUSAL_BODY - raw.len());
+                    match io.read(&mut buf[..room]).await {
+                        Ok(0) => return true,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        Err(_) => return false,
+                    }
                 }
-            }
-        };
-        // A timeout keeps what arrived so far, like EOF.
-        drop(tokio::time::timeout(REFUSAL_BODY_WAIT, rest).await);
+                false
+            };
+            // A timeout keeps what arrived so far.
+            eof = tokio::time::timeout(budget.min(REFUSAL_BODY_WAIT), rest)
+                .await
+                .unwrap_or(false);
+        }
+        let (body, framed) = partial_body(&raw, length, chunked);
+        // Without framing, a clean EOF is what ends the body.
+        if framed || (eof && length.is_none() && !chunked) {
+            return error_for(&HttpResponse { status, body });
+        }
+        ClientError::Http {
+            status,
+            code: None,
+            message: String::from_utf8_lossy(&body).trim().to_string(),
+        }
     }
-    raw.truncate(MAX_REFUSAL_BODY);
-    let (body, _) = partial_body(&raw, length, chunked);
-    error_for(&HttpResponse { status, body })
 }
 
 /// Wrap an upgraded stream; a `remote` peer is pinged and read-idle bounded.
@@ -870,10 +902,25 @@ mod tests {
         );
     }
 
+    /// What the listener does with the connection once it has answered.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        /// Only the framing or a bound can end the body.
+        Hold,
+        Close,
+    }
+
     /// The client's error when a real listener answers the upgrade with
-    /// `parts`, each written on its own. The listener then holds the
-    /// connection open, so only the framing or a bound can end the body.
+    /// `parts`, each written on its own, and then holds the connection open.
     async fn refused_by_a_listener(parts: Vec<Vec<u8>>) -> ClientError {
+        refused_with(parts, Then::Hold, DEFAULT_CONNECT_TIMEOUT).await
+    }
+
+    async fn refused_with(
+        parts: Vec<Vec<u8>>,
+        then: Then,
+        connect_timeout: Duration,
+    ) -> ClientError {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -891,12 +938,15 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
-            std::future::pending::<()>().await;
+            if then == Then::Hold {
+                std::future::pending::<()>().await;
+            }
         });
-        let transport = NativeTransport::new(Endpoint::Tcp {
+        let mut transport = NativeTransport::new(Endpoint::Tcp {
             addr,
             token: "tgc1_abc".into(),
         });
+        transport.connect_timeout = connect_timeout;
         let error = transport.websocket("/v1/events".into()).await.err();
         daemon.abort();
         error.expect("the upgrade was refused")
@@ -981,6 +1031,68 @@ mod tests {
                 code: None,
                 message: "part".into()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connect_deadline_during_a_stalled_refusal_body_keeps_the_status() {
+        let connect_timeout = Duration::from_secs(1);
+        assert!(connect_timeout < REFUSAL_BODY_WAIT);
+        let started = Instant::now();
+        let error = refused_with(
+            vec![b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 50\r\n\r\npart".to_vec()],
+            Then::Hold,
+            connect_timeout,
+        )
+        .await;
+        assert_eq!(
+            error,
+            ClientError::Http {
+                status: 401,
+                code: None,
+                message: "part".into()
+            }
+        );
+        assert!(started.elapsed() < REFUSAL_BODY_WAIT, "the deadline holds");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_refusal_never_yields_a_stable_code() {
+        let short = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{CODED}",
+            CODED.len() + 5
+        );
+        let unfinished = format!(
+            "HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{CODED}\r\n",
+            CODED.len()
+        );
+        // No framing: only EOF, which never comes here, would complete it.
+        let unframed = format!("HTTP/1.1 401 Unauthorized\r\n\r\n{CODED}");
+        for (answer, then) in [
+            (&short, Then::Close),
+            (&short, Then::Hold),
+            (&unfinished, Then::Close),
+            (&unframed, Then::Hold),
+        ] {
+            let parts = vec![answer.clone().into_bytes()];
+            assert_eq!(
+                refused_with(parts, then, DEFAULT_CONNECT_TIMEOUT).await,
+                ClientError::Http {
+                    status: 401,
+                    code: None,
+                    message: CODED.into()
+                },
+                "{answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_completes_a_close_delimited_refusal() {
+        let answer = format!("HTTP/1.1 401 Unauthorized\r\n\r\n{CODED}").into_bytes();
+        assert_eq!(
+            refused_with(vec![answer], Then::Close, DEFAULT_CONNECT_TIMEOUT).await,
+            unauthorized()
         );
     }
 
