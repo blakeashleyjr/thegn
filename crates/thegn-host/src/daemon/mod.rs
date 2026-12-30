@@ -32,6 +32,7 @@ pub(crate) mod info_rows;
 pub(crate) mod iroh_advert;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
+pub(crate) mod lifecycle_record;
 pub(crate) mod native_actions;
 pub(crate) mod native_connections;
 pub(crate) mod native_rows;
@@ -1866,6 +1867,12 @@ async fn run(
     let legacy_scope = state_dir.to_str();
     {
         let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Before any sweep deletes them: a row whose process is gone was never
+        // torn down (THE-4618).
+        lifecycle_record::record_vanished(
+            &dead_scope_rows(&*db, &scope, legacy_scope, pid_alive),
+            now_ms(),
+        );
         if let Some(reason) =
             startup_registry_block_after_sweep(&*db, &scope, legacy_scope, pid_alive)?
         {
@@ -2105,7 +2112,14 @@ async fn run(
         endpoint: std::sync::RwLock::new(ep.display()),
         workers: Default::default(),
         shares: Default::default(),
+        lifecycle: Default::default(),
     });
+    lifecycle_record::append(&svc.lifecycle.start(
+        &daemon_id,
+        daemon_row.pid,
+        &daemon_row.version,
+        daemon_row.started_at,
+    ));
     // The view publisher builds topics through the service it lives in.
     svc.views
         .bind(Arc::new(views::ServiceBuilder(Arc::downgrade(&svc))));
@@ -2197,7 +2211,13 @@ async fn run(
         // SIGTERM/SIGINT (console-close on Windows) → the same graceful-shutdown
         // path as the shutdown RPC, so `kill <daemon>` still deregisters and
         // unlinks the socket.
-        crate::platform::spawn_shutdown_notifier(shutdown.clone(), shutdown_signal);
+        let signalled = svc.clone();
+        crate::platform::spawn_shutdown_notifier(shutdown.clone(), async move {
+            let signal = shutdown_signal.await;
+            signalled
+                .lifecycle
+                .cause(lifecycle_record::Reason::from_signal(signal));
+        });
         // Heartbeat (registry freshness for discovery).
         tokio::spawn(heartbeat_loop(db.clone(), daemon_id.clone()));
         // Lease bookkeeping: idle/busy transitions + expiry reaping.
@@ -2608,6 +2628,10 @@ async fn with_daemon_teardown(
     // coordinator call ensures they share the same actor/process teardown as
     // the shutdown RPC before registry/lease state is retired.
     svc.shutdown_sessions().await;
+    // Written before the row goes, so a kill from here on is not "vanished".
+    if let Some(record) = svc.lifecycle.exit(now_ms()) {
+        lifecycle_record::append(&record);
+    }
     // The service's merge-queue workers (THE-3713) saw the cancel through
     // their probe; give a running gate or fold a bounded time to stop.
     match tokio::task::spawn_blocking(|| {
@@ -2735,6 +2759,39 @@ fn boot_sweep_targets(
         })
         .map(|r| r.daemon_id.clone())
         .collect()
+}
+
+/// Registry rows of this state directory whose process is gone, from the same
+/// bounded windows the startup sweeps delete from.
+fn dead_scope_rows(
+    store: &dyn ControlStore,
+    scope: &str,
+    legacy_scope: Option<&str>,
+    pid_alive: impl Fn(i64) -> bool,
+) -> Vec<DaemonRow> {
+    let cutoff = now_ms().saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
+    // A failed read loses the vanished evidence, never the start.
+    let unreadable = |error: &dyn std::fmt::Display| {
+        tracing::debug!(target: "thegn::daemon", %error, "could not read dead daemon rows");
+    };
+    let mut rows = match scoped_registry_rows(store, scope, legacy_scope) {
+        Ok(registry) => registry.rows,
+        Err(error) => {
+            unreadable(&error);
+            Vec::new()
+        }
+    };
+    for candidate in [Some(scope), legacy_scope.filter(|legacy| *legacy != scope)]
+        .into_iter()
+        .flatten()
+    {
+        match store.expired_daemons_in_scope(candidate, cutoff, MAX_SCOPE_REGISTRY_ROWS) {
+            Ok(expired) => rows.extend(expired),
+            Err(error) => unreadable(&error),
+        }
+    }
+    rows.retain(|row| !pid_alive(row.pid));
+    rows
 }
 
 /// The registry rows a starting daemon decides on: its own scope plus the legacy path scope (THE-295 slice f).
@@ -3176,6 +3233,7 @@ async fn idle_exit_loop(
         }
         let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
         if since.elapsed() >= idle_exit && close_admission_if_idle(&svc, seen_opens).await {
+            svc.lifecycle.cause(lifecycle_record::Reason::Idle);
             tracing::info!(target: "thegn::daemon", "idle for {:?}; exiting", idle_exit);
             shutdown.cancel();
             return;
