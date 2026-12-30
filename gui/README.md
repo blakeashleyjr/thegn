@@ -704,7 +704,7 @@ built. Not done: clipboard copy/paste and text selection, IME preedit
 display, DPI-aware cursor-blink (there is no
 blink), sidebar virtualisation (all rows are one list; fine to a few hundred),
 terminal scrollback is line-wise (not pixel-smooth), tab overflow is reachable
-only through the palette, battery detection,
+only through the palette, battery detection off Linux,
 `extended_keys` (Shift+Enter sends Enter), a view-model stream (lists are
 re-fetched on feed hints).
 
@@ -791,8 +791,9 @@ canvas calls `preventDefault` on key events.
 - **Down-clocking.** PowerSaver, battery, or an unfocused window cap
   output-driven frames at 30 Hz; an occluded or minimised (0×0) window
   presents nothing and keeps its damage for when it is visible again.
-  TODO: battery detection (UPower / IOPowerSources / `navigator.getBattery`)
-  — the seam is `FramePacer::set_on_battery`.
+  Battery is detected on Linux (UPower, or `/sys/class/power_supply`).
+  TODO: IOPowerSources on macOS, `navigator.getBattery` on web — the seam is
+  `FramePacer::set_on_battery`.
 
 Per-platform seams (TODO, not implemented in this cut):
 
