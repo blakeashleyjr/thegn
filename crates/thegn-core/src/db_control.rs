@@ -659,6 +659,36 @@ impl ControlStore for Db {
         Ok(row)
     }
 
+    fn replace_parked_phone_token(
+        &self,
+        code_id: &str,
+        peer: &str,
+        token_hash: &str,
+        expires_at: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Option<PairingRow>> {
+        // Every guard sits in the single UPDATE: a racing approval or revoke
+        // either lands first (zero rows here) or acts on the replaced row.
+        let row = self
+            .conn()
+            .query_row(
+                &format!(
+                    "UPDATE pairings SET token_hash = ?3, expires_at = ?4 \
+                     WHERE parent_id = ?1 AND kind = 'token' AND device_kind = 'phone' \
+                       AND bound_peer = ?2 AND approved_at IS NULL AND revoked_at IS NULL \
+                       AND EXISTS (SELECT 1 FROM pairings parent \
+                         WHERE parent.pairing_id = ?1 AND parent.kind = 'code' \
+                           AND parent.revoked_at IS NULL \
+                           AND (parent.expires_at IS NULL OR parent.expires_at > ?5)) \
+                     RETURNING {PAIRING_COLS}"
+                ),
+                params![code_id, peer, token_hash, expires_at, now_ms],
+                pairing_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE pairings SET approved_at = ?2 \
@@ -1821,6 +1851,51 @@ mod tests {
         db.put_pairing(&pairing("tok1", "token", "h", None))
             .unwrap();
         assert!(db.redeem_pairing_code("tok1", 1_000).unwrap().is_none());
+    }
+
+    #[test]
+    fn replace_parked_phone_token_needs_a_live_code_the_same_peer_and_no_decision() {
+        let db = Db::open_memory().unwrap();
+        db.put_pairing(&pairing("code-r", "code", "hash-c", Some(10_000)))
+            .unwrap();
+        let mut token = pairing("tok-r", "token", "hash-1", Some(5_000));
+        token.parent_id = Some("code-r".into());
+        token.approved_at = None;
+        token.device_kind = Some("phone".into());
+        token.bound_peer = Some("peer-a".into());
+        db.put_pairing(&token).unwrap();
+        let replace = |peer: &str, now_ms: i64| {
+            db.replace_parked_phone_token("code-r", peer, "hash-2", Some(8_000), now_ms)
+                .unwrap()
+        };
+
+        assert!(replace("peer-b", 2_000).is_none(), "another endpoint");
+        assert!(replace("peer-a", 10_000).is_none(), "expired code");
+        assert_eq!(
+            pairing_by_id(&db, "tok-r"),
+            token,
+            "refusals change nothing"
+        );
+
+        let replaced = replace("peer-a", 2_000).expect("same endpoint, still parked");
+        let mut expected = token.clone();
+        expected.token_hash = "hash-2".into();
+        expected.expires_at = Some(8_000);
+        assert_eq!(replaced, expected);
+        assert_eq!(pairing_by_id(&db, "tok-r"), expected);
+
+        assert!(db.approve_pairing("tok-r", 3_000).unwrap());
+        assert!(replace("peer-a", 3_100).is_none(), "approved token");
+
+        // A token the operator refused stays refused.
+        db.put_pairing(&token).unwrap();
+        assert!(db.revoke_pairing("tok-r", 3_200).unwrap());
+        assert!(replace("peer-a", 3_300).is_none(), "revoked token");
+
+        // Revoking the code ends the retry window too.
+        db.put_pairing(&token).unwrap();
+        assert!(db.revoke_pairing("code-r", 3_400).unwrap());
+        assert!(replace("peer-a", 3_500).is_none(), "revoked code");
     }
 
     #[test]

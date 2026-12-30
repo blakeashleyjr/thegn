@@ -296,6 +296,13 @@ pub struct Minted {
     pub device_policy: Option<thegn_core::device_policy::DevicePolicy>,
 }
 
+/// A fresh random secret half for a credential.
+fn mint_secret() -> String {
+    let mut secret_bytes = [0u8; TOKEN_SECRET_HEX / 2];
+    getrandom::fill(&mut secret_bytes).expect("csprng for control token secret");
+    hex(&secret_bytes)
+}
+
 /// Mint a credential of `kind` with `scope`, returning the plaintext token and
 /// the (hashed) row for [`ControlStore::put_pairing`]. `expires_at` is unix ms.
 /// The row is minted pre-approved; the `require_approval` redeem path parks it
@@ -309,11 +316,9 @@ pub fn mint(
     now_ms: i64,
 ) -> Minted {
     let mut id_bytes = [0u8; TOKEN_ID_HEX / 2];
-    let mut secret_bytes = [0u8; TOKEN_SECRET_HEX / 2];
     getrandom::fill(&mut id_bytes).expect("csprng for control token id");
-    getrandom::fill(&mut secret_bytes).expect("csprng for control token secret");
     let id = hex(&id_bytes);
-    let secret = hex(&secret_bytes);
+    let secret = mint_secret();
     let token = format_token(kind, &id, &secret);
     let row = PairingRow {
         pairing_id: id,
@@ -740,6 +745,11 @@ impl std::error::Error for IrohRedeemRequired {}
 /// [`Minted`] row is already persisted. With `require_approval` the token is
 /// parked (`approved_at` NULL) — unusable until `approve_pairing`. A live phone
 /// code presented without an Iroh `peer` fails with [`IrohRedeemRequired`].
+///
+/// A reply can be lost after the code is consumed, so the endpoint a phone
+/// token is bound to may redeem the same live code again until the token is
+/// approved or revoked. That replaces the parked token's secret in place: the
+/// row keeps its id and first label, and the earlier token stops working.
 pub fn redeem(
     store: &dyn ControlStore,
     code: &str,
@@ -799,9 +809,29 @@ pub fn redeem(
     } else {
         None
     };
+    let device_expires_at = i64::try_from(device_idle_secs)
+        .ok()
+        .filter(|secs| *secs > 0)
+        .and_then(|secs| secs.checked_mul(1000))
+        .map(|idle_ms| now_ms.saturating_add(idle_ms));
     // Atomic single-use consume (rejects expired/revoked/already-redeemed).
     let Some(code_row) = store.redeem_pairing_code(&parts.id, now_ms)? else {
-        return Ok(None);
+        let Some(peer) = phone_peer else {
+            return Ok(None);
+        };
+        let secret = mint_secret();
+        let replaced = store.replace_parked_phone_token(
+            &parts.id,
+            &peer,
+            &hash_secret(&secret),
+            device_expires_at,
+            now_ms,
+        )?;
+        return Ok(replaced.map(|row| Minted {
+            token: format_token(TokenKind::Control, &row.pairing_id, &secret),
+            row,
+            device_policy,
+        }));
     };
     let mut minted = mint(
         TokenKind::Control,
@@ -818,13 +848,7 @@ pub fn redeem(
         minted.row.device_kind = code_row.device_kind;
         minted.row.device_policy = code_row.device_policy;
         minted.row.bound_peer = phone_peer;
-        if device_idle_secs > 0
-            && let Some(idle_ms) = i64::try_from(device_idle_secs)
-                .ok()
-                .and_then(|secs| secs.checked_mul(1000))
-        {
-            minted.row.expires_at = Some(now_ms.saturating_add(idle_ms));
-        }
+        minted.row.expires_at = device_expires_at;
         minted.row.approved_at = None;
         minted.device_policy = device_policy;
     }
@@ -1147,6 +1171,17 @@ pub(super) mod tests {
             now_ms: i64,
         ) -> anyhow::Result<Option<PairingRow>> {
             self.0.redeem_pairing_code(pairing_id, now_ms)
+        }
+        fn replace_parked_phone_token(
+            &self,
+            code_id: &str,
+            peer: &str,
+            token_hash: &str,
+            expires_at: Option<i64>,
+            now_ms: i64,
+        ) -> anyhow::Result<Option<PairingRow>> {
+            self.0
+                .replace_parked_phone_token(code_id, peer, token_hash, expires_at, now_ms)
         }
         fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<bool> {
             self.0.revoke_pairing(pairing_id, now_ms)
@@ -1498,6 +1533,85 @@ pub(super) mod tests {
         assert_eq!(
             minted.row.bound_peer.as_deref(),
             Some("authenticated-endpoint")
+        );
+    }
+
+    /// THE-4750: the first reply can be lost after the code is consumed.
+    #[test]
+    fn redeem_device_code_again_from_the_same_endpoint_replaces_the_parked_token() {
+        let db = Db::open_memory().unwrap();
+        let code = stored_phone_code(&db, &["/work/alpha"]);
+        let peer = PeerIdentity::IrohEndpointId("phone-endpoint".into());
+
+        let first = redeem(&db, &code.token, "my phone", false, 60, Some(&peer), 2_000)
+            .unwrap()
+            .expect("first redeem");
+        let second = redeem(&db, &code.token, "renamed", false, 60, Some(&peer), 3_000)
+            .unwrap()
+            .expect("same endpoint redeems again before approval");
+        assert!(second.device_policy.is_some());
+
+        let tokens: Vec<_> = db
+            .pairings()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == "token")
+            .collect();
+        assert_eq!(tokens, vec![second.row.clone()], "one parked row");
+        assert_eq!(second.row.pairing_id, first.row.pairing_id);
+        assert_eq!(second.row.label, "my phone");
+        assert_eq!(second.row.device_policy, code.row.device_policy);
+        assert_eq!(second.row.bound_peer.as_deref(), Some("phone-endpoint"));
+        assert_eq!(second.row.approved_at, None);
+        assert_eq!(second.row.expires_at, Some(63_000));
+
+        assert_eq!(
+            verify_detailed(&db, &first.token, 3_100).err(),
+            Some(AuthFailure::Invalid)
+        );
+        assert_eq!(
+            verify_detailed(&db, &second.token, 3_100).err(),
+            Some(AuthFailure::PendingApproval)
+        );
+        assert!(db.approve_pairing(&second.row.pairing_id, 3_200).unwrap());
+        assert!(verify(&db, &first.token, 3_300).is_none());
+        assert!(verify(&db, &second.token, 3_300).is_some());
+    }
+
+    #[test]
+    fn redeem_device_code_again_is_refused_for_other_peers_dead_codes_and_decided_tokens() {
+        let db = Db::open_memory().unwrap();
+        let peer = PeerIdentity::IrohEndpointId("phone-endpoint".into());
+        let other = PeerIdentity::IrohEndpointId("other-endpoint".into());
+        let redeem_at = |code: &Minted, peer: Option<&PeerIdentity>, now_ms: i64| {
+            redeem(&db, &code.token, "phone", false, 0, peer, now_ms).unwrap()
+        };
+
+        let code = stored_phone_code(&db, &["/work/alpha"]);
+        let minted = redeem_at(&code, Some(&peer), 2_000).expect("first redeem");
+        for (peer, now_ms, why) in [
+            (Some(&other), 2_100, "different endpoint"),
+            (None, 2_100, "no Iroh endpoint"),
+            (Some(&peer), 60_000, "expired code"),
+        ] {
+            assert!(redeem_at(&code, peer, now_ms).is_none(), "{why}");
+        }
+        assert!(db.approve_pairing(&minted.row.pairing_id, 2_200).unwrap());
+        assert!(
+            redeem_at(&code, Some(&peer), 2_300).is_none(),
+            "approved token"
+        );
+        assert!(
+            verify(&db, &minted.token, 2_400).is_some(),
+            "refused retries leave the approved token working"
+        );
+
+        let code = stored_phone_code(&db, &["/work/alpha"]);
+        let minted = redeem_at(&code, Some(&peer), 2_000).expect("first redeem");
+        assert!(db.revoke_pairing(&minted.row.pairing_id, 2_100).unwrap());
+        assert!(
+            redeem_at(&code, Some(&peer), 2_200).is_none(),
+            "revoked token"
         );
     }
 

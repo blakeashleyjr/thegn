@@ -477,6 +477,24 @@ frame. Ordinary pairing codes retain their configured approval behavior on
 each listener and do not require an Iroh identity; their replies omit the
 device-specific fields.
 
+Because a reply can be lost after the code is consumed, the endpoint a phone
+token is bound to SHALL be able to redeem the same code again while the code is
+unexpired and unrevoked and the token is neither approved nor revoked. The
+repeat SHALL atomically replace the parked token's secret, keep its pairing id
+and label, and leave exactly one token row for the code. The replaced token
+SHALL stop working. Any other repeat SHALL get the generic refusal and change
+nothing.
+
+#### Scenario: A phone redeems again after a lost reply
+
+- **WHEN** the same Iroh endpoint redeems its phone code again before the token is approved
+- **THEN** it receives a new token for the same parked pairing, and the earlier token no longer works
+
+#### Scenario: Another repeat of a phone code is refused
+
+- **WHEN** a redeemed phone code is presented by a different endpoint, after the code expired, or after its token was approved or revoked
+- **THEN** redemption is refused and the existing token is unchanged
+
 #### Scenario: Phone code without an authenticated peer remains usable
 
 - **WHEN** a phone pairing code is redeemed without an authenticated Iroh endpoint identity
@@ -2333,8 +2351,9 @@ echoed in peer metadata on both human and JSON paths.
 
 #### Scenario: Direct pairing is revoked or cannot be redeemed
 
-- **WHEN** a code is expired, already redeemed, or presented to a different
-  endpoint, or a redeemed token is revoked
+- **WHEN** a code is expired, already redeemed (except a phone code its bound
+  endpoint may still redeem again), or presented to a different endpoint, or a
+  redeemed token is revoked
 - **THEN** the normal pairing/authentication path refuses it and does not grant
   broader local administrator authority
 
