@@ -405,7 +405,11 @@ impl SshSelectedRunner {
     /// The full local argv of one remote script run: `ssh <base> <host> --
     /// <sh -c script args>`.
     pub fn remote_argv(&self, script: &str, args: &[String]) -> Vec<String> {
-        let mut argv = self.ssh_prefix();
+        self.script_argv(self.ssh_prefix(), script, args)
+    }
+
+    /// [`SshSelectedRunner::remote_argv`] behind another ssh prefix.
+    fn script_argv(&self, mut argv: Vec<String>, script: &str, args: &[String]) -> Vec<String> {
         argv.push(self.target.host.clone());
         argv.push("--".to_owned());
         let mut remote = vec![
@@ -461,18 +465,59 @@ impl SshSelectedRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<ExecOut, exec::ExecError> {
-        let argv = self.remote_argv(script, args);
+        Self::exec_argv(&self.remote_argv(script, args), timeout)
+    }
+
+    fn exec_argv(argv: &[String], timeout: Duration) -> Result<ExecOut, exec::ExecError> {
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);
         exec::run_bounded(cmd, timeout, EXEC_CAP)
     }
 
-    /// Probe the builder for `thegn doctor`.
+    /// The local argv of [`SshSelectedRunner::health_probe`]. The probe runs
+    /// unattended, so it must never expose the local ssh agent to the host. The
+    /// last `-a` and `-S` on the command line win over the ssh config, the
+    /// target's extra args and every `-o`: no agent forwarding, and a
+    /// connection of its own rather than a shared master that may forward.
+    fn health_probe_argv(&self) -> Vec<String> {
+        let mut prefix = self.ssh_prefix();
+        prefix.extend(["-a".to_owned(), "-Snone".to_owned()]);
+        self.script_argv(prefix, thegn_core::remote_health::PROBE_SCRIPT, &[])
+    }
+
+    /// Probe the builder for `thegn doctor`, judged against the disk floor a
+    /// job would be refused under.
     pub fn check(&self) -> CheckReport {
-        match self.exec(&scripts::check(), &[], self.timing.exec_timeout) {
+        let report = match self.exec(&scripts::check(), &[], self.timing.exec_timeout) {
             Ok(out) if out.ok() => CheckReport::parse(&out.stdout_text()),
             Ok(out) => CheckReport::unreachable(out.failure()),
             Err(error) => CheckReport::unreachable(error.to_string()),
+        };
+        CheckReport {
+            disk_floor_kb: self.disk_floor_kib(),
+            ..report
+        }
+    }
+
+    /// The strictest configured free-disk floor, KiB (0 = none).
+    fn disk_floor_kib(&self) -> u64 {
+        let config = self
+            .builder_config
+            .as_ref()
+            .map_or(0, |config| config.min_free_disk_mib.saturating_mul(1024));
+        self.limits.min_free_disk_kib.max(config)
+    }
+
+    /// Run the read-only health probe
+    /// ([`thegn_core::remote_health::PROBE_SCRIPT`]) on the host: its exit code
+    /// and stdout, or why ssh gave neither within `deadline`. It never forwards
+    /// the ssh agent, whatever the target is set to. Blocking.
+    pub fn health_probe(&self, deadline: Duration) -> Result<(i32, String), String> {
+        let out = Self::exec_argv(&self.health_probe_argv(), deadline)
+            .map_err(|error| error.to_string())?;
+        match out.code {
+            Some(0) if !out.timed_out => Ok((0, out.stdout_text())),
+            _ => Err(out.failure()),
         }
     }
 
@@ -1329,6 +1374,8 @@ pub struct CheckReport {
     pub git: bool,
     pub cargo: bool,
     pub free_kb: Option<u64>,
+    /// The configured free-disk floor, KiB; 0 when none is set.
+    pub disk_floor_kb: u64,
     pub error: Option<String>,
 }
 
@@ -1362,9 +1409,28 @@ impl CheckReport {
         report
     }
 
-    /// True when a job can run: reachable, writable, git present.
+    /// True when a job can run: reachable, writable, git present, and free
+    /// disk at or above the configured floor.
     pub fn healthy(&self) -> bool {
-        self.reachable && self.writable && self.git
+        self.reachable && self.writable && self.git && self.disk_warning().is_none()
+    }
+
+    /// Why the builder misses its disk floor; `None` without a floor or when it
+    /// is met. An unknown figure misses it, as it does at job admission.
+    fn disk_warning(&self) -> Option<String> {
+        if self.disk_floor_kb == 0 {
+            return None;
+        }
+        let floor = self.disk_floor_kb / 1024;
+        match self.free_kb {
+            None => Some(format!(
+                "disk NOT CHECKED against the {floor} MiB floor (jobs are refused)"
+            )),
+            Some(kb) if kb < self.disk_floor_kb => Some(format!(
+                "disk LOW: below the {floor} MiB floor (jobs are refused)"
+            )),
+            Some(_) => None,
+        }
     }
 
     /// The one doctor line for this builder.
@@ -1386,6 +1452,10 @@ impl CheckReport {
         );
         let mut line =
             format!("ssh runner {env} ({host}): reachable, {repo}, {free}, max_heavy {max_heavy}");
+        if let Some(low) = self.disk_warning() {
+            line.push_str(", ");
+            line.push_str(&low);
+        }
         if !self.git {
             line.push_str(", git MISSING");
         }

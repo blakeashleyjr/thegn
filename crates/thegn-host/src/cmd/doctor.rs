@@ -6411,7 +6411,9 @@ const SSH_ENV_RUNTIMES: [&str; 2] = ["podman", "docker"];
 /// Every `[env.X] placement = "ssh"` as `(name, placement, mosh transport)`.
 /// Named hosts use the same resolved binding as launch; inline targets retain
 /// `[remote]` inheritance.
-fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
+pub(crate) fn ssh_env_placements(
+    cfg: &Config,
+) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
     use thegn_core::placement::SshPlacement;
     let mut names: Vec<&String> = cfg.env.keys().collect();
     names.sort();
