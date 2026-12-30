@@ -84,6 +84,99 @@ Use an account and hostname that your SSH config can resolve. Keep private keys
 in your SSH agent or SSH configuration; the thegn config stores only the
 connection settings.
 
+## Linux VM on a Mac
+
+A Mac can host a Linux VM that builds for you. The VM usually has no address of
+its own on your network: its sshd is forwarded to a port on the Mac's loopback
+interface. Thegn then reaches it in two hops, first the Mac and then the VM.
+
+```toml
+[host.mac-vm]
+reach = "ssh"
+install_runtime = "never"
+
+[host.mac-vm.ssh]
+host = "build@127.0.0.1"
+port = 60022
+jump_host = "me@mac.example"
+transport = "ssh"
+
+[env.mac-vm]
+placement = "ssh"
+host = "mac-vm"
+
+[env.mac-vm.builder]
+min_free_ram_mib = 4096
+min_free_disk_mib = 20480
+max_load = 8.0
+```
+
+- **`host` and `port`** are the VM's login as seen from the Mac. `127.0.0.1` is
+  the Mac's loopback, not yours. `port` is the Mac port that your VM tool
+  forwards to port 22 in the VM. Set a fixed port in the VM tool, because a port
+  chosen at each start breaks this config.
+- **`jump_host`** is your login on the Mac (`user@host` or `user@host:port`).
+  Turn on Remote Login in the Mac's Sharing settings.
+- **`transport = "ssh"`** matches what a jump host can carry. The default, mosh,
+  needs a direct UDP connection to the VM.
+- **Keys:** both the Mac and the VM must accept your key without a prompt. Load
+  it in your SSH agent or name it in your SSH configuration. `identity` applies
+  to the VM only, not to the jump host.
+
+Run this once from the machine that runs thegn, to check both logins and accept
+both host keys:
+
+```sh
+ssh -J me@mac.example -p 60022 build@127.0.0.1 true
+```
+
+A recreated VM has a new host key. Remove the old one with
+`ssh-keygen -R '[127.0.0.1]:60022'` and run the check again.
+
+### Prepare the VM
+
+- **Disk size:** choose it when you create the VM, because Rust build output
+  fills a small disk quickly. Allow 100 GiB or more for a large workspace, and
+  keep that much room free on the Mac.
+- **`dtach`:** SSH panes need it to survive a disconnect, and thegn refuses to
+  start an SSH pane without it. On Debian or Ubuntu, run
+  `sudo apt install dtach`.
+- **Toolchain:** jobs run what is installed in the VM. Install `git`, a C
+  compiler and linker, and Rust through rustup, plus `cargo-nextest` if you run
+  that recipe. Thegn looks in `~/.cargo/bin` as well as the login `PATH`.
+- **Container runtime:** install Podman or Docker in the VM for sandboxed
+  worktrees.
+- **Architecture:** a VM on an Apple silicon Mac is normally arm64 Linux, so its
+  builds are arm64 too.
+
+`min_free_disk_mib` is the disk floor. A job is refused, not started, when the
+VM has less free space than that. Thegn keeps build output in
+`~/.thegn/jobs/target` in the VM. Delete directories there while no job is
+running to free space.
+
+### When the Mac sleeps
+
+The VM pauses with the Mac and both hops stop answering. A job that loses its
+connection is reported as indeterminate, so check it before you run it again.
+Panes lose their connection too, but `dtach` keeps their shells in the VM for
+when the Mac wakes. A Mac restart or a VM stop ends them.
+
+Keep a build Mac awake while it is plugged in with `sudo pmset -c sleep 0`, and
+set the VM to start again after a restart. Thegn does not start or stop the VM.
+
+### When the VM does not answer
+
+For a target with a `jump_host`, `thegn doctor` checks the jump host on its own
+when the target fails, and names the hop:
+
+- `jump host not reachable`: the Mac is asleep, off the network or refused the
+  login. The VM could not be checked.
+- `jump host reachable, target not reachable behind it`: the Mac is fine. Start
+  the VM, then check its forwarded port and that it accepts your key.
+
+`thegn doctor --json` has the same answer as `jump_host_reachable` in the
+target's `ssh_persistence` row.
+
 ## Check builder status
 
 Run `thegn host provision <name>` to provision the configured host and save

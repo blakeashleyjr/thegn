@@ -1143,7 +1143,9 @@ ssh target over a short, bounded ssh probe: whether the host is reachable, and
 whether `mosh-server`, `dtach`, `podman` and `docker` are present. When the
 configured pane transport has no usable persistence tool, doctor warns that
 the pane will be refused and names the install commands above. Named-host SSH
-envs use the same host connection settings as launch. If no container runtime is found, the launch
+envs use the same host connection settings as launch. When a target with a
+`jump_host` is unreachable, doctor also checks the jump host alone and says
+which of the two hops failed. If no container runtime is found, the launch
 halts and names the fix: install podman or docker there, or set
 `[env.<name>.sandbox] backend = "none"`
 to run bare on that host with no sandbox. The halt also offers
