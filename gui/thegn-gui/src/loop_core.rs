@@ -53,6 +53,9 @@ pub enum PresentFailure {
 pub enum PresentOutcome {
     /// The frame is on screen.
     Presented,
+    /// The frame is on screen, but the surface reported it suboptimal:
+    /// reconfigure before the next present.
+    Suboptimal,
     /// Nothing was shown; the damage must be retried.
     Failed(PresentFailure),
 }
@@ -152,7 +155,8 @@ pub trait Painter {
         }
     }
     /// Reconfigure the surface (after [`PresentFailure::Outdated`] or
-    /// [`PresentFailure::Lost`]).
+    /// [`PresentFailure::Lost`], or after a [`PresentOutcome::Suboptimal`]
+    /// frame).
     fn reconfigure(&mut self) {}
 }
 
@@ -456,13 +460,16 @@ impl LoopCore {
             self.retry.reconfigure = false;
             painter.reconfigure();
         }
-        match painter.present_outcome() {
-            PresentOutcome::Presented => {
+        let outcome = painter.present_outcome();
+        match outcome {
+            PresentOutcome::Presented | PresentOutcome::Suboptimal => {
                 self.counters.presents += 1;
                 self.damage.clear();
                 self.urgency_input = false;
                 self.pacer.presented(now);
                 self.retry.reset();
+                // After the reset, which clears the flag.
+                self.retry.reconfigure = outcome == PresentOutcome::Suboptimal;
             }
             PresentOutcome::Failed(f) => self.present_failed(f, now),
         }
@@ -528,6 +535,8 @@ mod tests {
         reconfigures: u32,
         /// While set, every present fails with this.
         fail: Option<PresentFailure>,
+        /// While set, every present succeeds but reports suboptimal.
+        suboptimal: bool,
     }
     impl Painter for Mock {
         fn rebuild_full(&mut self) {
@@ -546,7 +555,11 @@ mod tests {
                 Some(f) => PresentOutcome::Failed(f),
                 None => {
                     self.presents += 1;
-                    PresentOutcome::Presented
+                    if self.suboptimal {
+                        PresentOutcome::Suboptimal
+                    } else {
+                        PresentOutcome::Presented
+                    }
                 }
             }
         }
@@ -881,6 +894,32 @@ mod tests {
         c.schedule(t1);
         c.frame(t1, &mut m);
         assert_eq!((m.reconfigures, c.counters().presents), (1, 1));
+    }
+
+    #[test]
+    fn a_suboptimal_present_reconfigures_once_before_the_next() {
+        let mut c = core();
+        let mut m = Mock {
+            suboptimal: true,
+            ..Mock::default()
+        };
+        let t0 = Instant::now();
+        c.input([1]);
+        c.schedule(t0);
+        c.frame(t0, &mut m);
+        assert_eq!((m.reconfigures, c.counters().presents), (0, 1));
+        assert!(!c.pending(), "the frame is on screen");
+        m.suboptimal = false;
+        let t1 = t0 + Duration::from_millis(16);
+        c.input([1]);
+        c.schedule(t1);
+        c.frame(t1, &mut m);
+        assert_eq!((m.reconfigures, c.counters().presents), (1, 2));
+        let t2 = t1 + Duration::from_millis(16);
+        c.input([1]);
+        c.schedule(t2);
+        c.frame(t2, &mut m);
+        assert_eq!((m.reconfigures, c.counters().presents), (1, 3));
     }
 
     #[test]
