@@ -2415,6 +2415,27 @@ existing remote target, the env SHALL fall back to the global
   `forward_agent` plus all four connection knobs, and an env-set knob such as
   `identity` overrides only its corresponding target field
 
+### Requirement: Panes behind a jump host use ssh
+
+An interactive pane on an SSH placement whose resolved `jump_host` is set SHALL
+use plain ssh whatever `transport` is configured, because a jump host cannot
+carry mosh's UDP session. `thegn doctor` SHALL report the effective transport
+and note each target where this replaces mosh.
+
+#### Scenario: Default transport with a jump host
+
+- **WHEN** an SSH env or named SSH host sets `jump_host` and leaves `transport`
+  at its default
+- **THEN** the pane argv is `ssh -J <jump_host> ... -t <host>`, not mosh
+- **AND** `thegn doctor` reports transport `ssh` with a note naming `jump_host`
+
+#### Scenario: Explicit mosh with a jump host
+
+- **WHEN** an `[env.<name>.ssh]` or `[host.<name>.ssh]` table sets both
+  `transport = "mosh"` and a non-blank `jump_host`
+- **THEN** `thegn config validate` warns that the transport is ignored, without
+  rejecting the config
+
 ### Requirement: SSH remote scripts are opaque to the login shell
 
 SSH control-plane commands, remote worktree commands, SSH build jobs, remote

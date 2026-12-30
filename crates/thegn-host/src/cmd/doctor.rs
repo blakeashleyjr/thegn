@@ -5790,6 +5790,25 @@ struct StrictViolation {
     next_step: &'static str,
 }
 
+/// Whether panes on this placement use mosh once a jump host is accounted for.
+fn pane_uses_mosh(placement: &Placement) -> bool {
+    matches!(
+        placement,
+        Placement::Ssh(ssh)
+            if ssh.pane_transport() == thegn_core::placement::TransportKind::Mosh
+    )
+}
+
+/// Record on a persistence row why its panes do not use the configured mosh.
+fn with_transport_note(mut row: serde_json::Value, placement: &Placement) -> serde_json::Value {
+    if let Placement::Ssh(ssh) = placement
+        && let Some(note) = ssh.pane_transport_note()
+    {
+        row["transport_note"] = note.into();
+    }
+    row
+}
+
 fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
     // A `[host.*]` and the env bound to it share a jump host: ask it once.
     let mut asked = std::collections::HashMap::new();
@@ -5800,10 +5819,7 @@ fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
     };
     let mut rows = Vec::new();
     for (name, placement) in remote_ssh_placements(cfg) {
-        let mosh_transport = matches!(
-            &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
+        let mosh_transport = pane_uses_mosh(&placement);
         rows.push(with_jump_host_answer(
             ssh_persistence_row("host", &name, &placement, mosh_transport),
             &placement,
@@ -5819,10 +5835,7 @@ fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
         ));
     }
     if let Some(placement) = sandbox_remote_placement(cfg) {
-        let mosh_transport = matches!(
-            &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
+        let mosh_transport = pane_uses_mosh(&placement);
         rows.push(with_jump_host_answer(
             ssh_persistence_row("sandbox.remote", "default", &placement, mosh_transport),
             &placement,
@@ -5871,20 +5884,20 @@ fn failed_hop_line(row: &serde_json::Value) -> Option<&'static str> {
 fn ssh_persistence_unverified(cfg: &Config) -> serde_json::Value {
     let mut rows = Vec::new();
     for (name, placement) in remote_ssh_placements(cfg) {
-        let mosh = matches!(
+        let mosh = pane_uses_mosh(&placement);
+        rows.push(with_transport_note(
+            ssh_persistence_unverified_row("host", &name, mosh),
             &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
-        rows.push(ssh_persistence_unverified_row("host", &name, mosh));
+        ));
     }
-    for (name, _, mosh) in ssh_env_placements(cfg) {
-        rows.push(ssh_persistence_unverified_row("env", &name, mosh));
+    for (name, ssh, mosh) in ssh_env_placements(cfg) {
+        rows.push(with_transport_note(
+            ssh_persistence_unverified_row("env", &name, mosh),
+            &Placement::Ssh(ssh),
+        ));
     }
     if let Some(placement) = sandbox_remote_placement(cfg) {
-        let mosh = matches!(
-            &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
+        let mosh = pane_uses_mosh(&placement);
         rows.push(ssh_persistence_unverified_row(
             "sandbox.remote",
             "default",
@@ -5942,6 +5955,9 @@ fn ssh_persistence_report(report: &serde_json::Value) {
             row["mosh_client"].as_str().unwrap_or("unknown"),
             row["mosh_server"].as_str().unwrap_or("unknown"),
         );
+        if let Some(note) = row["transport_note"].as_str() {
+            outln!("    note: {note}");
+        }
         if let Some(line) = failed_hop_line(row) {
             outln!("    {line}");
         }
@@ -5978,7 +5994,7 @@ fn ssh_persistence_row(
     let mosh_client = thegn_core::util::which_path("mosh").is_some();
     let reachable = dtach != RuntimeProbe::Unreachable;
     let status = ssh_persistence_status(mosh_transport, dtach, mosh_client, mosh);
-    serde_json::json!({
+    let row = serde_json::json!({
         "source": source,
         "name": name,
         "transport": if mosh_transport { "mosh" } else { "ssh" },
@@ -5988,7 +6004,8 @@ fn ssh_persistence_row(
         "reachable": reachable,
         "verified": status != "unverified",
         "status": status,
-    })
+    });
+    with_transport_note(row, placement)
 }
 
 fn ssh_persistence_status(
@@ -6458,94 +6475,85 @@ fn host_runtime_probes(
 /// Container runtimes probed on each ssh env's host.
 const SSH_ENV_RUNTIMES: [&str; 2] = ["podman", "docker"];
 
-/// Every `[env.X] placement = "ssh"` as `(name, placement, mosh transport)`.
-/// Named hosts use the same resolved binding as launch; inline targets retain
-/// `[remote]` inheritance.
+/// The checkout doctor runs from, as a launch there would see it. An env with a
+/// blank SSH destination inherits this worktree's recorded target, including
+/// its jump host.
+struct LaunchTarget {
+    repo_root: std::path::PathBuf,
+    worktree: std::path::PathBuf,
+    loc: thegn_core::remote::GitLoc,
+}
+
+impl LaunchTarget {
+    fn current() -> Self {
+        use thegn_core::store::WorkspaceStore as _;
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let worktree = current_worktree_root().unwrap_or_else(|| cwd.clone());
+        let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| worktree.clone());
+        let path = worktree.to_string_lossy().into_owned();
+        // Read-only: doctor never creates or migrates the state DB.
+        let location = doctor_db()
+            .ready()
+            .and_then(|db| db.location_for(&path).ok().flatten());
+        let loc = thegn_core::remote::GitLoc::from_db(&path, location.as_deref());
+        Self {
+            repo_root,
+            worktree,
+            loc,
+        }
+    }
+}
+
+/// Every `[env.X] placement = "ssh"` as `(name, placement, panes use mosh)`.
 pub(crate) fn ssh_env_placements(
     cfg: &Config,
 ) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
-    use thegn_core::placement::SshPlacement;
+    ssh_env_placements_at(cfg, &LaunchTarget::current())
+}
+
+/// [`ssh_env_placements`] for a given launch target. Each env is resolved as
+/// launch resolves it; one with no usable destination there is left out.
+fn ssh_env_placements_at(
+    cfg: &Config,
+    target: &LaunchTarget,
+) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
     let mut names: Vec<&String> = cfg.env.keys().collect();
     names.sort();
     names
         .into_iter()
         .filter_map(|name| {
-            let e = &cfg.env[name];
-            if e.placement != thegn_core::config::PlacementMode::Ssh {
+            if cfg.env[name].placement != thegn_core::config::PlacementMode::Ssh {
                 return None;
             }
-            // Named hosts share the exact resolved SSH placement used by launch.
-            if !e.host.trim().is_empty() {
-                let binding = cfg.resolve_host_binding(name, e)?;
-                return match binding.reach {
-                    // The destination comes from the named `[host.*]`, or from
-                    // the env's inline `[env.*.ssh]` when the name is undefined.
-                    // Either way it becomes an ssh argv word ahead of `--`.
-                    thegn_core::host::Reach::Ssh(ssh)
-                        if thegn_core::config_validate::validate_ssh_host_setting(
-                            &format!("env.{name}.ssh.host"),
-                            &ssh.host,
-                        )
-                        .is_ok() =>
-                    {
-                        let mosh = ssh.kind == thegn_core::placement::TransportKind::Mosh;
-                        Some((name.clone(), ssh, mosh))
-                    }
-                    _ => None,
-                };
-            }
-            let inherited_remote = e.ssh.host.trim().is_empty() && cfg.sandbox.remote.is_remote();
-            let host = if inherited_remote {
-                cfg.sandbox.remote.host.trim()
-            } else {
-                e.ssh.host.trim()
+            let selected = thegn_core::sandbox_pin::EnvSelection {
+                name: Some(name.clone()),
+                profile: None,
             };
-            if host.is_empty()
+            let environment = cfg.resolve_env_loop_safe(
+                &target.repo_root,
+                &target.loc,
+                &target.worktree,
+                &selected,
+            );
+            let Placement::Ssh(mut ssh) = environment.placement else {
+                return None;
+            };
+            ssh.host = ssh.host.trim().to_string();
+            if ssh.port == 0 {
+                ssh.port = 22;
+            }
+            // The destination becomes an ssh argv word ahead of `--`.
+            if ssh.host.is_empty()
                 || thegn_core::config_validate::validate_ssh_host_setting(
                     &format!("env.{name}.ssh.host"),
-                    host,
+                    &ssh.host,
                 )
                 .is_err()
             {
                 return None;
             }
-            let opt = |s: &str| {
-                let t = s.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            };
-            let transport = e.ssh.transport;
-            Some((
-                name.clone(),
-                SshPlacement {
-                    host: host.to_string(),
-                    port: if inherited_remote {
-                        if cfg.sandbox.remote.port == 0 {
-                            22
-                        } else {
-                            cfg.sandbox.remote.port
-                        }
-                    } else if e.ssh.port == 0 {
-                        22
-                    } else {
-                        e.ssh.port
-                    },
-                    forward_agent: if inherited_remote {
-                        cfg.sandbox.remote.forward_agent
-                    } else {
-                        e.ssh.forward_agent
-                    },
-                    kind: if transport == thegn_core::config::RemoteTransport::Mosh {
-                        thegn_core::placement::TransportKind::Mosh
-                    } else {
-                        thegn_core::placement::TransportKind::Ssh
-                    },
-                    ssh_config: opt(&e.ssh.ssh_config),
-                    jump_host: opt(&e.ssh.jump_host),
-                    identity: opt(&e.ssh.identity),
-                    extra_args: e.ssh.extra_args.clone(),
-                },
-                transport == thegn_core::config::RemoteTransport::Mosh,
-            ))
+            let mosh = ssh.pane_transport() == thegn_core::placement::TransportKind::Mosh;
+            Some((name.clone(), ssh, mosh))
         })
         .collect()
 }
@@ -10724,6 +10732,88 @@ mod tests {
             lines.join("\n").contains("refusing to start this ssh pane"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn jump_host_rows_report_ssh_with_a_note() {
+        let cfg: Config = toml::from_str(
+            "[env.inline]\nplacement = \"ssh\"\n\n\
+             [env.inline.ssh]\nhost = \"me@build-host-1\"\njump_host = \"bastion\"\n\n\
+             [env.direct]\nplacement = \"ssh\"\n\n\
+             [env.direct.ssh]\nhost = \"me@build-host-2\"\n\n\
+             [env.named]\nplacement = \"ssh\"\nhost = \"vm\"\n\n\
+             [host.vm]\nreach = \"ssh\"\n\n\
+             [host.vm.ssh]\nhost = \"me@build-host-1\"\njump_host = \"bastion\"\n",
+        )
+        .expect("jump-host config parses");
+        let rows = ssh_persistence_unverified(&cfg);
+        let row = |source: &str, name: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["source"] == source && row["name"] == name)
+                .unwrap_or_else(|| panic!("no {source} {name} row in {rows}"))
+        };
+        for (source, name) in [("env", "inline"), ("env", "named"), ("host", "vm")] {
+            let row = row(source, name);
+            assert_eq!(row["transport"], "ssh", "{row}");
+            assert_eq!(
+                row["transport_note"],
+                thegn_core::placement::JUMP_HOST_SSH_NOTE,
+                "{row}"
+            );
+        }
+        let direct = row("env", "direct");
+        assert_eq!(direct["transport"], "mosh");
+        assert!(direct.get("transport_note").is_none(), "{direct}");
+    }
+
+    #[test]
+    fn ssh_env_placements_follow_the_launch_target() {
+        let cfg: Config = toml::from_str(
+            "[env.inherits]\nplacement = \"ssh\"\n\n\
+             [env.overlay]\nplacement = \"ssh\"\n\n\
+             [env.overlay.ssh]\njump_host = \"bastion\"\n\n\
+             [env.overlay.sandbox.remote]\nhost = \"me@build-host-2\"\n",
+        )
+        .expect("inherited-target config parses");
+        let dir = tempfile::tempdir().unwrap();
+        let target = |loc| LaunchTarget {
+            repo_root: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            loc,
+        };
+        let noted = |ssh: &thegn_core::placement::SshPlacement, mosh: bool| {
+            assert!(!mosh);
+            assert_eq!(ssh.jump_host.as_deref(), Some("bastion"));
+            assert_eq!(
+                ssh.pane_transport_note(),
+                Some(thegn_core::placement::JUMP_HOST_SSH_NOTE)
+            );
+        };
+
+        // A destination that only `[env.*.sandbox.remote]` supplies.
+        let local = target(thegn_core::remote::GitLoc::Local(dir.path().to_path_buf()));
+        let found = ssh_env_placements_at(&cfg, &local);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "overlay");
+        assert_eq!(found[0].1.host, "me@build-host-2");
+        noted(&found[0].1, found[0].2);
+
+        // A destination and jump host inherited from the worktree.
+        let mut ssh = thegn_core::remote::SshTarget::plain("me@build-host-1".into(), 22, false);
+        ssh.jump_host = Some("bastion".into());
+        let remote = target(thegn_core::remote::GitLoc::Remote {
+            ssh,
+            path: "/srv/repo/dev".into(),
+        });
+        let found = ssh_env_placements_at(&cfg, &remote);
+        let inherits = found
+            .iter()
+            .find(|(name, ..)| name == "inherits")
+            .expect("inherited env is listed");
+        assert_eq!(inherits.1.host, "me@build-host-1");
+        noted(&inherits.1, inherits.2);
     }
 
     #[test]

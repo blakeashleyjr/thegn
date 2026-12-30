@@ -115,6 +115,18 @@ pub(crate) fn collect(main_path: &Path, repo_context: Option<&Path>) -> ConfigHe
                 let source = warning_source(&health, main_path, table);
                 add_warning(&mut health, &source, warning);
             }
+            // THE-4670: a mosh + jump_host pair split across layers.
+            let bodies: Vec<String> = std::iter::once(main_path)
+                .chain(health.profile_path.as_deref())
+                .filter_map(read_layer)
+                .collect();
+            for (table, warning) in thegn_core::config_validate::layered_jump_host_mosh_warnings(
+                &effective_config,
+                &bodies,
+            ) {
+                let source = warning_source(&health, main_path, table);
+                add_warning(&mut health, &source, warning);
+            }
         }
         Err(detail) if health.problems() == 0 => add_problem(
             &mut health,
@@ -213,11 +225,7 @@ fn warning_source(health: &ConfigHealth, main_path: &Path, table: &str) -> PathB
     let Some(profile) = &health.profile_path else {
         return main_path.to_path_buf();
     };
-    let defines = crate::platform::config_file_capture::startup_reader()
-        .read_bounded(profile, thegn_core::config_budget::MAX_SOURCE_BYTES)
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
+    let defines = read_layer(profile)
         .and_then(|body| toml::from_str::<toml::Value>(&body).ok())
         .is_some_and(|value| value.get(table).is_some());
     if defines {
@@ -225,6 +233,15 @@ fn warning_source(health: &ConfigHealth, main_path: &Path, table: &str) -> PathB
     } else {
         main_path.to_path_buf()
     }
+}
+
+/// One config file's text, when it is present and readable.
+fn read_layer(path: &Path) -> Option<String> {
+    crate::platform::config_file_capture::startup_reader()
+        .read_bounded(path, thegn_core::config_budget::MAX_SOURCE_BYTES)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {

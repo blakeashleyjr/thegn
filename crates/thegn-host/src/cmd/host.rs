@@ -35,7 +35,8 @@ pub enum Action {
         /// SSH jump host (`ssh -J`).
         #[arg(long)]
         jump_host: Option<String>,
-        /// SSH pane transport: `ssh` or `mosh` (default: `mosh`).
+        /// SSH pane transport: `ssh` or `mosh` (default: `mosh`; always `ssh`
+        /// with a jump host).
         #[arg(long)]
         transport: Option<String>,
         /// Runtime-install consent for this host: never | ask | auto.

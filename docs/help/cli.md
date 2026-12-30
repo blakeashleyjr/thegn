@@ -923,7 +923,10 @@ already used by another host, thegn adds a short digest of the host authority.
 and `--transport ssh|mosh`; an explicit `--port` overrides a port in the target.
 For an SSH environment, `thegn env create <name> --provider ssh --ssh-host
 user@host[:port]` accepts the same `--port`, `--jump-host`, and `--transport`
-options. The default pane transport is mosh.
+options. The default pane transport is mosh, except with `--jump-host`: a jump
+host carries ssh but not mosh's UDP session, so those panes always use ssh and
+need `dtach` on the target. `--transport mosh` has no effect with
+`--jump-host`; `thegn config validate` warns when a config file sets both.
 
 `thegn forward list` and `thegn forward stop` report an error if they cannot
 read recorded state, instead of showing an empty result. `thegn forward stop

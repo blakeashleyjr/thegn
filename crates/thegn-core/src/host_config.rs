@@ -372,7 +372,8 @@ fn ssh_placement(ssh: &EnvSshConfig) -> Option<SshPlacement> {
         // plane always wraps with batch ssh regardless (see `control_argv`). So
         // honour the host's `transport` here — a host-pinned env's pane reaches
         // the box exactly as configured (e.g. `transport = "ssh"` for a box with
-        // no mosh), instead of silently defaulting to mosh.
+        // no mosh), instead of silently defaulting to mosh. A jump host still
+        // forces ssh; `SshPlacement::pane_transport` decides that.
         kind: match ssh.transport {
             RemoteTransport::Ssh => TransportKind::Ssh,
             RemoteTransport::Mosh => TransportKind::Mosh,

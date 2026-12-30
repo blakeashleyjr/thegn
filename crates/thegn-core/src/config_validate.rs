@@ -544,6 +544,12 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        diagnostics.extend(jump_host_mosh_warnings(&raw).into_iter().map(|message| {
+            ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message: locator.locate_diagnostic(message),
+            }
+        }));
         for message in invalid_deny_ref_patterns(&cfg) {
             diagnostics.push(ValidationDiagnostic {
                 severity: ValidationSeverity::Error,
@@ -906,6 +912,86 @@ fn value_span_at_path(
             value_span_at_path(value.as_array()?.get(*index)?, rest)
         }
     }
+}
+
+/// Warn on an explicit `transport = "mosh"` next to a `jump_host` in an
+/// `[env.<n>.ssh]` or `[host.<n>.ssh]` table: such panes always use ssh. Reads
+/// the raw tree because mosh is also the default, which needs no warning.
+fn jump_host_mosh_warnings(raw: &serde_json::Value) -> Vec<String> {
+    use crate::config::RemoteTransport;
+    let mut out = Vec::new();
+    for section in ["env", "host"] {
+        let Some(entries) = raw.get(section).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for name in entries.keys() {
+            let text = |key: &str| raw_ssh_text(raw, section, name, key);
+            let mosh = text("transport").is_some_and(|t| {
+                RemoteTransport::from_str_validated(t) == Ok(RemoteTransport::Mosh)
+            });
+            if mosh && text("jump_host").is_some_and(|jump| !jump.trim().is_empty()) {
+                out.push(jump_host_mosh_message(section, name));
+            }
+        }
+    }
+    out
+}
+
+/// The same warning for a pair that only the merged layers spell, e.g.
+/// `transport = "mosh"` in the main file and `jump_host` in a profile. `cfg` is
+/// the effective configuration and `bodies` the file layers it came from; a
+/// table that one layer spells alone is left to the per-file pass. Returns
+/// `(section, message)`.
+pub fn layered_jump_host_mosh_warnings(
+    cfg: &Config,
+    bodies: &[String],
+) -> Vec<(&'static str, String)> {
+    use crate::config::RemoteTransport;
+    let layers: Vec<serde_json::Value> = bodies
+        .iter()
+        .filter_map(|body| {
+            let normalized = crate::config_compat::normalize(body).ok()?;
+            toml::from_str(&normalized.body).ok()
+        })
+        .collect();
+    let reported: Vec<String> = layers.iter().flat_map(jump_host_mosh_warnings).collect();
+    let envs = cfg.env.iter().map(|(name, env)| ("env", name, &env.ssh));
+    let hosts = cfg
+        .host
+        .iter()
+        .map(|(name, host)| ("host", name, &host.ssh));
+    let mut out = Vec::new();
+    for (section, name, ssh) in envs.chain(hosts) {
+        let explicit = layers
+            .iter()
+            .any(|raw| raw_ssh_text(raw, section, name, "transport").is_some());
+        if explicit && ssh.transport == RemoteTransport::Mosh && !ssh.jump_host.trim().is_empty() {
+            let message = jump_host_mosh_message(section, name);
+            if !reported.contains(&message) {
+                out.push((section, message));
+            }
+        }
+    }
+    out
+}
+
+/// The string at `<section>.<name>.ssh.<key>` of a raw config tree.
+fn raw_ssh_text<'a>(
+    raw: &'a serde_json::Value,
+    section: &str,
+    name: &str,
+    key: &str,
+) -> Option<&'a str> {
+    raw.get(section)?.get(name)?.get("ssh")?.get(key)?.as_str()
+}
+
+fn jump_host_mosh_message(section: &str, name: &str) -> String {
+    format!(
+        "{}.ssh.transport: \"mosh\" is ignored because jump_host is set; {}. \
+         Set transport = \"ssh\" or remove the key",
+        join_key(section, name),
+        crate::placement::JUMP_HOST_SSH_NOTE
+    )
 }
 
 /// `network_audit` subscribes the podman `network` event stream (container
@@ -3139,6 +3225,65 @@ mod tests {
             cfg.sandbox.backend_chain = chain.iter().map(|name| name.to_string()).collect();
         }
         cfg
+    }
+
+    #[test]
+    fn validate_warns_on_explicit_mosh_with_a_jump_host() {
+        let warnings = |section: &str, knobs: &str| {
+            let body = format!("[{section}.ssh]\nhost = \"me@build-host-1\"\n{knobs}");
+            let found: Vec<_> = validate_diagnostics(&body)
+                .into_iter()
+                .filter(|d| d.message.contains("jump_host"))
+                .collect();
+            found
+        };
+        for section in ["env.vm", "host.vm"] {
+            let found = warnings(section, "transport = \"mosh\"\njump_host = \"bastion\"\n");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].severity, ValidationSeverity::Warning);
+            let message = &found[0].message;
+            assert!(
+                message.starts_with(&format!("{section}.ssh.transport: ")),
+                "{message}"
+            );
+            assert!(message.contains("line 3"), "{message}");
+            // The default transport, an ssh transport and a blank jump host
+            // are all fine as written.
+            for knobs in [
+                "jump_host = \"bastion\"\n",
+                "transport = \"ssh\"\njump_host = \"bastion\"\n",
+                "transport = \"mosh\"\njump_host = \" \"\n",
+                "transport = \"mosh\"\n",
+            ] {
+                assert!(warnings(section, knobs).is_empty(), "{section}: {knobs}");
+            }
+        }
+    }
+
+    #[test]
+    fn layered_mosh_and_jump_host_warn_once() {
+        let main = "[env.vm.ssh]\nhost = \"me@build-host-1\"\ntransport = \"mosh\"\n\
+                    [host.vm.ssh]\nhost = \"me@build-host-1\"\n";
+        let profile = "[env.vm.ssh]\njump_host = \"bastion\"\n\
+                       [host.vm.ssh]\njump_host = \"bastion\"\n";
+        let merged: Config = toml::from_str(
+            "[env.vm.ssh]\nhost = \"me@build-host-1\"\ntransport = \"mosh\"\n\
+             jump_host = \"bastion\"\n\
+             [host.vm.ssh]\nhost = \"me@build-host-1\"\njump_host = \"bastion\"\n",
+        )
+        .expect("merged config parses");
+        let found = layered_jump_host_mosh_warnings(&merged, &[main.into(), profile.into()]);
+        // The env spells mosh explicitly; the host only has the default.
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "env");
+        assert!(
+            found[0].1.starts_with("env.vm.ssh.transport: "),
+            "{found:?}"
+        );
+
+        // A pair one file spells alone belongs to the per-file pass.
+        let both = "[env.vm.ssh]\ntransport = \"mosh\"\njump_host = \"bastion\"\n";
+        assert!(layered_jump_host_mosh_warnings(&merged, &[both.into()]).is_empty());
     }
 
     #[test]
