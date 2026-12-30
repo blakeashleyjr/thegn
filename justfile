@@ -846,14 +846,19 @@ ci-local: ci e2e
 
 # Shared integration and pre-tag gate. Without a candidate, build one from this
 # checkout; pre-tag callers supply the release-configured candidate they built.
+# Pre-tag callers also run `serve-tcp-release` (THE-3001), the release-profile
+# process test. Batch and merge-queue callers skip it (THE-4246).
 [positional-arguments]
 release-gate *args:
     #!/usr/bin/env bash
     set -euo pipefail
     candidate="${1:-}"
+    pre_tag=0
     if [ -z "$candidate" ]; then
       CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked -p thegn-host --bin thegn --features iroh
       candidate=target/release/thegn
+    else
+      pre_tag=1
     fi
     candidate="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.getcwd()))' "$candidate")"
     case "$candidate" in
@@ -865,6 +870,9 @@ release-gate *args:
     cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
     just check-host-cross
     just _test-shell
+    if [ "$pre_tag" = 1 ]; then
+      just serve-tcp-release
+    fi
     just smoke
     just release-smoke "$candidate"
 
@@ -1455,6 +1463,8 @@ test: _test-shell
 
 # THE-3001: CARGO_BIN_EXE_thegn follows the test profile, so this explicit
 # release-profile invocation proves the process test launches the release CLI.
+# Run only by `release-gate` when a pre-tag candidate is supplied, not by
+# `just test` (THE-4246).
 serve-tcp-release:
     cargo nextest run --release -p thegn-host --test serve_tcp_process -E 'test(cli_serve_tcp_pairs_and_requires_a_token)'
 
