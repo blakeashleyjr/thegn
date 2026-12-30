@@ -390,7 +390,7 @@ async fn non_tty_streaming_owner_drop_half_closes_and_preserves_report() {
     );
     assert_eq!(stderr.total(), 5);
     assert_eq!(stderr.render(), "warn\n");
-    assert_eq!(verdict.await.unwrap().fault, None);
+    assert_eq!(verdict.await.unwrap(), None);
     assert_eq!(
         requests(&mock).len(),
         1,
@@ -431,7 +431,7 @@ async fn non_tty_streaming_owner_drop_preserves_typed_protocol_report() {
     assert_eq!(frames.recv().await, Some(ExecFrame::Exit(7)));
     assert_eq!(frames.recv().await, None);
     assert_eq!(
-        verdict.await.unwrap().fault,
+        verdict.await.unwrap(),
         Some(ExecProtocolError::DuplicateExit)
     );
 }
@@ -755,7 +755,7 @@ async fn non_tty_streaming_reattach_resumes_after_the_delivered_offset() {
         received,
         vec![ExecFrame::Stdout(b"part2\n".to_vec()), ExecFrame::Exit(0)]
     );
-    assert_eq!(verdict.await.unwrap().fault, None);
+    assert_eq!(verdict.await.unwrap(), None);
     assert_eq!(resumed_stderr.total(), 4, "stderr spans both attachments");
     assert_eq!(resumed_stderr.render(), "w\nx\n");
 

@@ -2668,8 +2668,8 @@ impl SpritesSelectedRunner {
         }
         if exit.is_none() && !timed_out && !cancelled && !fenced {
             record.error = match tokio::time::timeout(VERDICT_WAIT, verdict).await {
-                Ok(Ok(verdict)) => verdict.fault.map(|error| error.to_string()),
-                Ok(Err(_)) | Err(_) => None,
+                Ok(Ok(Some(error))) => Some(error.to_string()),
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => None,
             };
         }
         // A fenced run never overwrites the row whoever settled it wrote: the

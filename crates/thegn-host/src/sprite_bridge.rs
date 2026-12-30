@@ -687,8 +687,9 @@ async fn explain_stream_end(provider: &Provider, env: &str, id: &str) -> Option<
     crate::remote_health_sampler::explain_lost_stream(provider, "sprites", env, id).await
 }
 
-/// The error for a stream that dropped when piped stdin may have been lost. The
-/// exec protocol has no stdin offset, so a reattach would continue after a gap.
+/// The error for a stream that dropped after piped stdin was sent. The exec
+/// protocol has no stdin offset or acknowledgement, so a reattach could continue
+/// after a gap.
 fn stdin_lost_message(session_id: Option<&str>) -> String {
     let session = match session_id {
         Some(session) => format!(
@@ -698,7 +699,7 @@ fn stdin_lost_message(session_id: Option<&str>) -> String {
         None => String::new(),
     };
     format!(
-        "exec stream dropped before the sandbox confirmed all piped stdin; some input may be lost, so not reattaching{session}"
+        "exec stream dropped after piped stdin was sent; some input may be lost, so not reattaching{session}"
     )
 }
 
@@ -744,7 +745,7 @@ impl Drop for TtyGuard {
 /// exec session with the same backoff as the TTY path, resuming the output after
 /// the bytes already delivered. Progress notices go to stderr only; stdout stays
 /// the remote's exact byte stream. A reattach never re-runs the command. A drop
-/// that may have lost piped stdin is an error instead (THE-4665).
+/// after any piped stdin was sent is an error instead (THE-4665).
 async fn run_streaming(provider: &Provider, env: &str, id: &str, argv: Vec<String>) -> Result<i32> {
     let spec = ExecSpec {
         argv,
@@ -765,11 +766,11 @@ async fn stream_attached(
     provider: &Provider,
     env: &str,
     id: &str,
-    current: StreamingExec,
+    mut current: StreamingExec,
     session_id: Option<String>,
     forward_stdin: bool,
 ) -> Result<i32> {
-    let stdin_rx = if !forward_stdin || std::io::stdin().is_terminal() {
+    let mut stdin_rx = if !forward_stdin || std::io::stdin().is_terminal() {
         None
     } else {
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
@@ -798,23 +799,10 @@ async fn stream_attached(
         });
         Some(stdin_rx)
     };
-    stream_with_stdin(provider, env, id, current, session_id, stdin_rx).await
-}
-
-/// The reattach loop of [`stream_attached`], with local stdin as a queue.
-async fn stream_with_stdin(
-    provider: &Provider,
-    env: &str,
-    id: &str,
-    mut current: StreamingExec,
-    session_id: Option<String>,
-    mut stdin_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
-) -> Result<i32> {
     let mut pending_stdin: Option<Vec<u8>> = None;
-    // Both span every attachment: whether any session accepted stdin, and
-    // whether one confirmed reading all of it.
+    // Whether any attachment accepted stdin. The exec protocol never confirms
+    // that the process read it, not even after the EOF, so this never resets.
     let mut stdin_sent = false;
-    let mut stdin_delivered = false;
     let mut delivered: u64 = 0;
     let mut session_id = session_id;
     let mut attempt = 0usize;
@@ -848,10 +836,7 @@ async fn stream_with_stdin(
             session_id = announced;
         }
         let fault = match tokio::time::timeout(Duration::from_secs(3), verdict).await {
-            Ok(Ok(verdict)) => {
-                stdin_delivered |= verdict.stdin_delivered;
-                verdict.fault
-            }
+            Ok(Ok(Some(fault))) => Some(fault),
             _ => None,
         };
         match (frame_result, fault) {
@@ -859,8 +844,10 @@ async fn stream_with_stdin(
             (Err(error), None) if error == STREAM_ENDED => {}
             (other, None) => break 'session (other.map_err(anyhow::Error::msg), stderr),
         }
-        if stdin_sent && !stdin_delivered {
+        if stdin_sent {
             let message = stdin_lost_message(session_id.as_deref());
+            // `main` prints no error for a stdio bridge, so say it here.
+            stderr_line(&format!("thegn: {message}"));
             break 'session (Err(anyhow!(message)), stderr);
         }
 
@@ -1773,77 +1760,6 @@ mod tests {
         let seen = remote.await.unwrap();
         assert_eq!(seen.first(), Some(&ExecControl::Stdin(b"keep".to_vec())));
         assert_eq!(pending, None);
-    }
-
-    /// Run the reattach loop over one attachment that takes `accepts` stdin
-    /// chunks, drops without an exit and reports `stdin_delivered`. Every
-    /// reattach fails locally ("a/b" is not one URL segment), so an error that
-    /// mentions a failed reattach proves one was attempted.
-    async fn drop_after_stdin(accepts: usize, local_eof: bool, stdin_delivered: bool) -> String {
-        let provider = thegn_svc::provider::Provider::Sprites(
-            thegn_svc::provider::SpritesProvider::new("http://127.0.0.1:1/v1", "t", "dev"),
-        );
-        let (frames_tx, frames) = tokio::sync::mpsc::channel(1);
-        let (control, mut control_rx) = tokio::sync::mpsc::channel(256);
-        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("a/b".to_string()));
-        let (verdict_tx, verdict) = tokio::sync::oneshot::channel();
-        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(16);
-        for n in 0..accepts {
-            stdin_tx.send(vec![n as u8]).await.unwrap();
-        }
-        let mut stdin_tx = Some(stdin_tx);
-        if local_eof {
-            stdin_tx = None;
-        }
-        let driver = async move {
-            // Wait until the chunks (and the half-close) are queued, unread.
-            while control_rx.len() < accepts || (local_eof && !control_rx.is_closed()) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            control_rx.close();
-            verdict_tx
-                .send(thegn_svc::provider::ExecVerdict {
-                    fault: None,
-                    stdin_delivered,
-                })
-                .unwrap();
-            drop(frames_tx);
-        };
-        let current = thegn_svc::provider::StreamingExec {
-            session: ExecSession {
-                frames,
-                control,
-                session_id,
-            },
-            stderr: Default::default(),
-            verdict,
-        };
-        let run = super::stream_with_stdin(&provider, "env", "dev", current, None, Some(stdin_rx));
-        let (result, ()) = tokio::join!(run, driver);
-        drop(stdin_tx);
-        format!("{:#}", result.unwrap_err())
-    }
-
-    /// THE-4665: chunks the dead session had accepted are gone, so a reattach
-    /// would leave a hole in the remote's stdin.
-    #[tokio::test(start_paused = true)]
-    async fn a_drop_after_queued_stdin_fails_without_reattaching() {
-        for local_eof in [false, true] {
-            let error = drop_after_stdin(3, local_eof, false).await;
-            assert!(error.contains("piped stdin"), "{error}");
-            assert!(!error.contains("reattach failed"), "{error}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_drop_without_stdin_at_risk_still_reattaches() {
-        // Nothing sent (stdin open, then at EOF); everything sent and confirmed.
-        for (accepts, local_eof, delivered) in
-            [(0, false, false), (0, true, false), (3, true, true)]
-        {
-            let error = drop_after_stdin(accepts, local_eof, delivered).await;
-            assert!(error.contains("reattach failed"), "{error}");
-        }
     }
 
     #[test]

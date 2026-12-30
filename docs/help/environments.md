@@ -1028,13 +1028,13 @@ When a non-tty stream drops without an exit status, `sprite-exec` reattaches to
 the session the server announced, after 1, 2, 4, 8 and 15 s, printing one line
 per attempt on stderr. It asks the server to resume after the stdout and stderr
 bytes already received, so stdout is not repeated, and it never runs the command
-again. The exec protocol cannot resume stdin, so if the stream drops after some
-piped stdin was sent and before the sandbox confirmed all of it, `sprite-exec`
-does not reattach: it exits nonzero and says that some input may be lost. The
-remote command may still be running with incomplete input, so check it before you
-run the pipe again. A drop before any stdin was sent, or after all of it was
-confirmed, still reattaches. When every attempt fails it exits with `exec stream ended without an exit status` and the
-last reattach error.
+again. The exec protocol cannot resume stdin or confirm that the command read
+it, so if the stream drops after any piped stdin was sent, even all of it,
+`sprite-exec` does not reattach: it exits nonzero and says on stderr that some
+input may be lost. The remote command may still be running with incomplete
+input, so check it before you run the pipe again. A drop before any stdin was
+sent still reattaches. When every attempt fails it exits with
+`exec stream ended without an exit status` and the last reattach error.
 
 ## Parity run summary
 

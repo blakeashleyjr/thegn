@@ -4465,7 +4465,6 @@ impl StderrTail {
 }
 
 /// Bounded tail (last `STDERR_TAIL_CAP` bytes) of a streaming exec's stderr.
-#[derive(Default)]
 pub struct ExecStderr(StderrSink);
 
 impl ExecStderr {
@@ -4490,23 +4489,12 @@ impl ExecStderr {
 pub struct StreamingExec {
     pub session: ExecSession,
     pub stderr: ExecStderr,
-    /// How the driver ended, sent before `session.frames` closes.
-    pub verdict: tokio::sync::oneshot::Receiver<ExecVerdict>,
-}
-
-/// How the driver of one exec attachment ended.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExecVerdict {
-    /// The protocol violation that ended the session, if any.
-    pub fault: Option<ExecProtocolError>,
-    /// The peer confirmed that it read the stdin EOF, and so every stdin byte
-    /// before it. A successful socket write is not proof: the bytes may still
-    /// be in a buffer when the socket dies.
-    pub stdin_delivered: bool,
+    /// `Some(error)` when the driver ended on a protocol violation.
+    pub verdict: tokio::sync::oneshot::Receiver<Option<ExecProtocolError>>,
 }
 
 type StderrSink = Arc<Mutex<StderrTail>>;
-type ExecDone = tokio::sync::oneshot::Receiver<ExecVerdict>;
+type ExecDone = tokio::sync::oneshot::Receiver<Option<ExecProtocolError>>;
 type CapturedExec = (ExecSession, StderrSink, ExecDone);
 
 /// Remove ESC and C0 controls except \n and \t; lossy UTF-8.
@@ -4723,10 +4711,6 @@ const EXEC_PROBE_DEAD: Duration = Duration::from_secs(5);
 /// idle intermediary never reaps a quiet long-running command's stream
 /// (THE-2710; the Sprites Go SDK pings every 15 s for the same reason).
 const EXEC_KEEPALIVE_EVERY: Duration = Duration::from_secs(15);
-const EXEC_PING: &[u8] = b"thegn";
-/// The ping payload used once a non-tty stdin EOF is sent; its pong confirms
-/// that the peer read all of stdin (THE-4665).
-const EXEC_EOF_PING: &[u8] = b"thegn-stdin-eof";
 /// A peer that has answered a Ping before and then sends nothing at all for
 /// this long is gone: the session ends as dropped so the caller can reattach.
 /// A peer that never answers pings is never judged by silence.
@@ -5329,9 +5313,7 @@ impl SpritesProvider {
         }
         // No verdict (driver gone or still draining) falls through to the
         // exit-status check below; the driver's own drain bound ends it.
-        if let Ok(Ok(ExecVerdict {
-            fault: Some(fault), ..
-        })) = tokio::time::timeout_at(
+        if let Ok(Ok(Some(fault))) = tokio::time::timeout_at(
             until.min(tokio::time::Instant::now() + EXEC_EXIT_DRAIN + Duration::from_secs(1)),
             done,
         )
@@ -5482,7 +5464,7 @@ impl SpritesProvider {
         url: String,
         tty: bool,
         stderr: Option<StderrSink>,
-        done: Option<tokio::sync::oneshot::Sender<ExecVerdict>>,
+        done: Option<tokio::sync::oneshot::Sender<Option<ExecProtocolError>>>,
     ) -> Result<ExecSession> {
         Box::pin(self.connect_exec(url, tty, true, stderr, done)).await
     }
@@ -5495,7 +5477,7 @@ impl SpritesProvider {
         tty: bool,
         cold_open: bool,
         stderr: Option<StderrSink>,
-        done: Option<tokio::sync::oneshot::Sender<ExecVerdict>>,
+        done: Option<tokio::sync::oneshot::Sender<Option<ExecProtocolError>>>,
     ) -> Result<ExecSession> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let auth: tokio_tungstenite::tungstenite::http::HeaderValue =
@@ -5735,7 +5717,7 @@ async fn drive_exec<S>(
     mut control_rx: tokio::sync::mpsc::Receiver<ExecControl>,
     sid_tx: tokio::sync::watch::Sender<Option<String>>,
     stderr: Option<StderrSink>,
-    done: Option<tokio::sync::oneshot::Sender<ExecVerdict>>,
+    done: Option<tokio::sync::oneshot::Sender<Option<ExecProtocolError>>>,
 ) -> Option<ExecProtocolError>
 where
     S: futures_util::Sink<tokio_tungstenite::tungstenite::Message>
@@ -5760,11 +5742,6 @@ where
     let mut pong_seen = false;
     let mut probe_disabled_logged = false;
     let mut control_closed = false;
-    // Frames are read in order, so a pong to a ping sent after the stdin EOF
-    // proves the peer read the EOF. Later keepalives carry the same payload
-    // because a peer may answer only the most recent ping.
-    let mut ping_payload: &[u8] = EXEC_PING;
-    let mut stdin_delivered = false;
     let mut fault = None;
     let mut keepalive_at = tokio::time::Instant::now() + EXEC_KEEPALIVE_EVERY;
     let mut last_inbound = tokio::time::Instant::now();
@@ -5796,7 +5773,7 @@ where
     }
 
     let initial_ping_failed = write
-        .send(Message::Ping(ping_payload.to_vec().into()))
+        .send(Message::Ping(b"thegn".to_vec().into()))
         .await
         .is_err();
     if initial_ping_failed {
@@ -5834,7 +5811,7 @@ where
                     probed = false;
                 } else if !probed {
                     if write
-                        .send(Message::Ping(ping_payload.to_vec().into()))
+                        .send(Message::Ping(b"thegn".to_vec().into()))
                         .await
                         .is_err()
                     {
@@ -5861,7 +5838,7 @@ where
                     break;
                 }
                 if write
-                    .send(Message::Ping(ping_payload.to_vec().into()))
+                    .send(Message::Ping(b"thegn".to_vec().into()))
                     .await
                     .is_err()
                 {
@@ -5934,16 +5911,6 @@ where
                             {
                                 tracing::debug!(target: "thegn::provider", "provider exec stdin EOF could not be sent");
                                 break;
-                            }
-                            if !tty {
-                                ping_payload = EXEC_EOF_PING;
-                                if write
-                                    .send(Message::Ping(ping_payload.to_vec().into()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
                             }
                             control_closed = true;
                         }
@@ -6121,9 +6088,8 @@ where
                         tracing::debug!(target: "thegn::provider", "provider exec pong could not be sent");
                     }
                 }
-                Some(Ok(Message::Pong(payload))) => {
+                Some(Ok(Message::Pong(_))) => {
                     pong_seen = true;
-                    stdin_delivered |= payload.as_ref() == EXEC_EOF_PING;
                 }
                 Some(Ok(Message::Close(_))) | None => {
                     break;
@@ -6150,12 +6116,7 @@ where
         "sprites exec wire stats"
     );
     if let Some(done) = done
-        && done
-            .send(ExecVerdict {
-                fault: fault.clone(),
-                stdin_delivered,
-            })
-            .is_err()
+        && done.send(fault.clone()).is_err()
     {
         tracing::debug!(target: "thegn::provider", "provider exec verdict receiver was dropped");
     }
@@ -10427,7 +10388,7 @@ mod tests {
         assert_eq!(frames_rx.recv().await, Some(ExecFrame::Exit(0)));
         assert_eq!(frames_rx.recv().await, None);
         assert_eq!(
-            done_rx.await.unwrap().fault,
+            done_rx.await.unwrap(),
             Some(ExecProtocolError::DuplicateExit)
         );
         assert_eq!(
@@ -10837,70 +10798,6 @@ mod tests {
             .to_string();
         assert!(transport_error.len() <= 256);
         assert!(transport_error.ends_with('界'));
-    }
-
-    /// Send one stdin chunk and the EOF, drop the socket either
-    /// before or after the server read the EOF, and return the verdict.
-    async fn verdict_after_stdin(read_eof: bool) -> ExecVerdict {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::{Message, protocol::Role};
-
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let client =
-            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
-                .await;
-        let mut server =
-            tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None)
-                .await;
-        let (frames_tx, mut frames_rx) = tokio::sync::mpsc::channel(4);
-        let (control_tx, control_rx) = tokio::sync::mpsc::channel(4);
-        let (sid_tx, _sid_rx) = tokio::sync::watch::channel(None);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        control_tx
-            .send(ExecControl::Stdin(b"x".to_vec()))
-            .await
-            .unwrap();
-        drop(control_tx);
-        let driver = tokio::spawn(drive_exec(
-            client,
-            false,
-            frames_tx,
-            control_rx,
-            sid_tx,
-            None,
-            Some(done_tx),
-        ));
-
-        assert_eq!(
-            next_non_ping(&mut server).await,
-            Some(Message::Binary(vec![0, b'x'].into()))
-        );
-        if read_eof {
-            assert_eq!(
-                next_non_ping(&mut server).await,
-                Some(Message::Binary(vec![4].into()))
-            );
-            assert_eq!(
-                server.next().await.unwrap().unwrap(),
-                Message::Ping(EXEC_EOF_PING.to_vec().into())
-            );
-            // Send the queued automatic pong; a close would go out before it.
-            server.flush().await.unwrap();
-        }
-        drop(server);
-        assert_eq!(frames_rx.recv().await, None);
-        driver.await.unwrap();
-        done_rx.await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn drive_exec_confirms_stdin_only_after_the_peer_read_the_eof() {
-        let confirmed = verdict_after_stdin(true).await;
-        assert_eq!(confirmed.fault, None);
-        assert!(confirmed.stdin_delivered);
-
-        // The chunk and the EOF were accepted, but the peer never read the EOF.
-        assert_eq!(verdict_after_stdin(false).await, ExecVerdict::default());
     }
 
     #[tokio::test]
