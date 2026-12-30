@@ -4,17 +4,20 @@
 //!
 //! stdout and stderr are merged into [`ExecFrame::Stdout`] in log order.
 //! `Close` (or the caller dropping the control sender) kills the command with
-//! SIGTERM, then SIGKILL after `KILL_GRACE`. The driver calls the control
-//! plane after `open_stream` returns, so it needs an owned provider: the
-//! receiver is `Arc<Self>`.
+//! SIGTERM, then SIGKILL after `KILL_GRACE`. Cancelling the stop token does the
+//! same at once: it waits behind no queued or in-flight stdin, output or log
+//! request, because a pane owner force-kills the bridge soon after its SIGTERM.
+//! The driver calls the control plane after `open_stream` returns, so it needs
+//! an owned provider: the receiver is `Arc<Self>`.
 
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use thegn_core::vercel::admit::valid_sandbox_name;
 use thegn_core::vercel::api::{self, LogLine};
+use tokio_util::sync::CancellationToken;
 
 use super::VercelProvider;
 use super::client::{LogStream, WAIT_COMMAND_DEADLINE};
@@ -70,27 +73,63 @@ impl StreamOps for ClientOps {
     }
 }
 
+/// `work`'s output, or `None` (dropping `work`) once `stop` is cancelled.
+pub async fn unless_stopped<T>(
+    stop: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        out = work => Some(out),
+    }
+}
+
+fn stopped_before_start() -> anyhow::Error {
+    anyhow!("vercel: the session was closed before its command started")
+}
+
 impl VercelProvider {
     /// Open a stream-mode session: run `spec.argv` detached and follow its
     /// logs. Resumes a stopped sandbox. `spec.tty`, `cols` and `rows` are
     /// ignored (there is no PTY). `spec.env` passes the provider allowlist.
-    pub async fn open_stream(self: Arc<Self>, name: &str, spec: &ExecSpec) -> Result<ExecSession> {
+    ///
+    /// `started` runs once the command is known to be running, before the log
+    /// request. Cancelling `stop` before the start request is an error and
+    /// starts nothing; from then on it kills the command, even while the log
+    /// request is still unanswered.
+    pub async fn open_stream(
+        self: Arc<Self>,
+        name: &str,
+        spec: &ExecSpec,
+        stop: CancellationToken,
+        started: impl FnOnce(),
+    ) -> Result<ExecSession> {
         anyhow::ensure!(valid_sandbox_name(name), "vercel: invalid sandbox name");
         let body = self.command_body(&spec.argv, spec.cwd.as_deref(), &spec.env, false)?;
         let body = api::with_attach_stdin(body);
-        let mut session = self.interactive_session(name).await?;
+        let mut session = unless_stopped(&stop, self.interactive_session(name))
+            .await
+            .ok_or_else(stopped_before_start)??;
+        // Not interruptible: dropping a sent start request could orphan its
+        // command, whose id only the response carries.
         let cmd = match self.api().run_detached(&session, &body).await {
             Ok(cmd) => cmd,
             Err(error) if Self::is_session_stopped(&error) => {
                 self.forget_session(name);
-                session = self.interactive_session(name).await?;
+                session = unless_stopped(&stop, self.interactive_session(name))
+                    .await
+                    .ok_or_else(stopped_before_start)??;
                 self.api().run_detached(&session, &body).await?
             }
             Err(error) => return Err(error),
         };
-        let logs = match self.api().logs(&session, &cmd).await {
-            Ok(logs) => logs,
-            Err(e) => {
+        started();
+        let logs = match unless_stopped(&stop, self.api().logs(&session, &cmd)).await {
+            Some(Ok(logs)) => logs,
+            // The driver sees the stop first and kills the command by its id.
+            None => LogStream::empty(),
+            Some(Err(e)) => {
                 // Nothing will ever read this command: don't leave it running.
                 if let Err(kill) = self.client.kill(&session, &cmd, SIGKILL).await {
                     tracing::debug!(target: "thegn::provider", error = %kill, "vercel orphan kill failed");
@@ -103,7 +142,7 @@ impl VercelProvider {
             session: session.clone(),
             cmd,
         };
-        Ok(spawn_stream(ops, logs, session))
+        Ok(spawn_stream(ops, logs, session, stop))
     }
 }
 
@@ -112,11 +151,12 @@ pub(super) fn spawn_stream<O: StreamOps>(
     ops: O,
     logs: LogStream,
     session_id: String,
+    stop: CancellationToken,
 ) -> ExecSession {
     let (frames_tx, frames_rx) = tokio::sync::mpsc::channel::<ExecFrame>(CHANNEL_CAPACITY);
     let (control_tx, control_rx) = tokio::sync::mpsc::channel::<ExecControl>(256);
     let session_rx = tokio::sync::watch::channel(Some(session_id)).1;
-    tokio::spawn(drive_stream(ops, logs, frames_tx, control_rx));
+    tokio::spawn(drive_stream(ops, logs, frames_tx, control_rx, stop));
     ExecSession {
         frames: frames_rx,
         control: control_tx,
@@ -156,30 +196,48 @@ async fn send_exit(frames_tx: &tokio::sync::mpsc::Sender<ExecFrame>, code: i32) 
     }
 }
 
-/// Pump one detached command: log lines → frames, stdin → `POST …/stdin`,
-/// resize ignored, close → SIGTERM then SIGKILL. A log stream that ends
-/// cleanly asks [`StreamOps::wait_exit`] for the code; an errored log stream
-/// SIGKILLs the still-running command and closes the frames without an exit
-/// (the bridge reports the stream lost).
+/// Drive one detached command until it ends, or until a close or a cancelled
+/// `stop`, which send SIGTERM then SIGKILL. `stop` drops whatever `relay` is
+/// waiting for, so a stalled stdin request cannot delay the kill.
 pub(super) async fn drive_stream<O: StreamOps>(
     ops: O,
     mut logs: LogStream,
     frames_tx: tokio::sync::mpsc::Sender<ExecFrame>,
     mut control_rx: tokio::sync::mpsc::Receiver<ExecControl>,
+    stop: CancellationToken,
 ) {
+    let pumped = relay(&ops, &mut logs, &frames_tx, &mut control_rx);
+    let ended = unless_stopped(&stop, pumped).await.unwrap_or(false);
+    // No more input is read: release a bridge waiting to queue some.
+    drop(control_rx);
+    if !ended {
+        terminate(&ops, logs.receiver_mut(), &frames_tx).await;
+    }
+}
+
+/// Pump log lines → frames and stdin → `POST …/stdin` (resize ignored). `true`
+/// when the session is over; `false` when the command must be terminated. A
+/// log stream that ends cleanly asks [`StreamOps::wait_exit`] for the code; an
+/// errored log stream SIGKILLs the still-running command and closes the frames
+/// without an exit (the bridge reports the stream lost).
+async fn relay<O: StreamOps>(
+    ops: &O,
+    logs: &mut LogStream,
+    frames_tx: &tokio::sync::mpsc::Sender<ExecFrame>,
+    control_rx: &mut tokio::sync::mpsc::Receiver<ExecControl>,
+) -> bool {
     loop {
         tokio::select! {
             line = logs.receiver_mut().recv() => match line.map(log_step) {
                 Some(LogStep::Output(bytes)) => {
-                    if !send_chunked(&frames_tx, bytes).await {
+                    if !send_chunked(frames_tx, bytes).await {
                         // The consumer is gone: stop the command.
-                        terminate(&ops, logs.receiver_mut(), &frames_tx).await;
-                        return;
+                        return false;
                     }
                 }
                 Some(LogStep::Exit(code)) => {
-                    send_exit(&frames_tx, code).await;
-                    return;
+                    send_exit(frames_tx, code).await;
+                    return true;
                 }
                 Some(LogStep::Lost) => {
                     // The detached command is still running and nothing can
@@ -187,7 +245,7 @@ pub(super) async fn drive_stream<O: StreamOps>(
                     if let Err(e) = ops.kill(SIGKILL).await {
                         tracing::debug!(target: "thegn::provider", error = %e, "vercel stream orphan kill failed");
                     }
-                    return;
+                    return true;
                 }
                 Some(LogStep::Ignore) => {}
                 None => {
@@ -199,8 +257,8 @@ pub(super) async fn drive_stream<O: StreamOps>(
                             EXEC_EXIT_STATUS_UNKNOWN
                         }
                     };
-                    send_exit(&frames_tx, code).await;
-                    return;
+                    send_exit(frames_tx, code).await;
+                    return true;
                 }
             },
             ctrl = control_rx.recv() => match ctrl {
@@ -210,10 +268,7 @@ pub(super) async fn drive_stream<O: StreamOps>(
                     }
                 }
                 Some(ExecControl::Resize { .. }) => {}
-                Some(ExecControl::Close) | None => {
-                    terminate(&ops, logs.receiver_mut(), &frames_tx).await;
-                    return;
-                }
+                Some(ExecControl::Close) | None => return false,
             },
         }
     }
@@ -283,6 +338,7 @@ mod tests {
         calls: Arc<Mutex<Vec<Call>>>,
         exit: Option<i32>,
         wait_fails: bool,
+        stdin_hangs: bool,
     }
 
     impl Fake {
@@ -297,6 +353,9 @@ mod tests {
     impl StreamOps for Fake {
         async fn stdin(&self, data: Vec<u8>) -> Result<()> {
             self.push(Call::Stdin(data));
+            if self.stdin_hangs {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
         async fn kill(&self, signal: i32) -> Result<()> {
@@ -310,6 +369,11 @@ mod tests {
             }
             Ok(self.exit)
         }
+    }
+
+    /// A stream that only its control channel can stop.
+    fn spawn_stream(ops: Fake, logs: LogStream, session_id: String) -> ExecSession {
+        super::spawn_stream(ops, logs, session_id, CancellationToken::new())
     }
 
     async fn drain(sess: &mut ExecSession) -> (Vec<u8>, Option<i32>) {
@@ -464,6 +528,43 @@ mod tests {
         // The command never ends: the paused clock auto-advances past the grace.
         assert_eq!(drain(&mut sess).await, (Vec::new(), None));
         assert_eq!(fake.calls(), vec![Call::Kill(15), Call::Kill(9)]);
+        drop(log_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_kills_the_command_while_a_stdin_request_hangs() {
+        let fake = Fake {
+            stdin_hangs: true,
+            ..Fake::default()
+        };
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let stop = CancellationToken::new();
+        let mut sess = super::spawn_stream(
+            fake.clone(),
+            LogStream::from_receiver(log_rx),
+            "s".into(),
+            stop.clone(),
+        );
+        for bytes in [b"a".to_vec(), b"b".to_vec()] {
+            sess.control
+                .send(ExecControl::Stdin(bytes))
+                .await
+                .expect("stdin");
+        }
+        for _ in 0..10_000 {
+            if !fake.calls().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.calls(), vec![Call::Stdin(b"a".to_vec())]);
+        stop.cancel();
+        assert_eq!(drain(&mut sess).await, (Vec::new(), None));
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Stdin(b"a".to_vec()), Call::Kill(15), Call::Kill(9)],
+            "neither the hanging nor the queued stdin delays the kill"
+        );
         drop(log_tx);
     }
 

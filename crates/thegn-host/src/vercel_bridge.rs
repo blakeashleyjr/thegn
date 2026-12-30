@@ -31,7 +31,9 @@ use termwiz::terminal::{Terminal, new_terminal};
 use thegn_core::config::{Config, EnvConfig, EnvProviderKind, ModelCredentials};
 use thegn_core::vercel::api::SessionStatus;
 use thegn_svc::provider::{ExecControl, ExecFrame, ExecSession, ExecSpec};
+use thegn_svc::vercel::stream::unless_stopped;
 use thegn_svc::vercel::{VercelProvider, Wake};
+use tokio_util::sync::CancellationToken;
 
 use crate::sprite_bridge::{
     FromTty, RemoteModes, WAKE_NOTICE_AFTER, encode_input, pty_size, with_slow_notice,
@@ -64,9 +66,6 @@ const LOCAL_CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 /// The bound on removing this bridge's login dir at TTY exit.
 const REMOVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How often an open in progress checks for a shutdown signal.
-const SHUTDOWN_POLL: Duration = Duration::from_millis(20);
 
 /// Run `cmd` inside Vercel sandbox `id`. Empty `cmd` is a login shell.
 pub fn run(cfg: &Config, id: &str, cmd: &[String]) -> Result<()> {
@@ -675,10 +674,26 @@ fn run_tty(
     // Closing a pane sends SIGTERM/SIGHUP. Catch them for every session, from
     // before the first credential byte leaves, so the bridge reaches the
     // cleanup below: end the remote command and remove the login dir.
-    {
+    let signalled = {
         let _enter = rt.enter();
-        crate::platform::install_shutdown_signal(done.clone(), term.waker());
-    }
+        crate::platform::install_shutdown_signal(done.clone(), term.waker())
+    };
+    // The pane owner force-kills the bridge soon after the signal. So the
+    // marker (which a pull during the session may have cleared) and the remote
+    // kill hang off the signal itself, not off the tty queue or the cleanup.
+    let stop = CancellationToken::new();
+    let running = Arc::new(AtomicBool::new(false));
+    rt.spawn({
+        let (stop, running, id) = (stop.clone(), Arc::clone(&running), id.to_string());
+        async move {
+            if signalled.await.unwrap_or(false) {
+                if running.load(Ordering::SeqCst) {
+                    crate::vercel_pull_marker::mark(&id);
+                }
+                stop.cancel();
+            }
+        }
+    });
     // `model_credentials = "upload"`: resume, narrow egress, upload, BEFORE the
     // PTY opens. A failure is one line; the session still opens without it.
     let login = upload.as_ref().and_then(|plan| {
@@ -723,7 +738,7 @@ fn run_tty(
             }
         },
     );
-    let Some((hosts, opened)) = rt.block_on(unless_shutdown(&done, open)) else {
+    let Some((hosts, opened)) = rt.block_on(unless_stopped(&stop, open)) else {
         remove_login_bounded(&rt, &provider, id, login.as_ref());
         return Ok(EXIT_LOCAL_CLOSED);
     };
@@ -731,8 +746,18 @@ fn run_tty(
         tracing::info!(target: "thegn::provider", "{line}");
         note(&line);
     }
-    let (session, mode) = match opened {
-        Ok(session) => (session, Mode::Pty),
+    // From here the session may leave commits in the sandbox: flag them for
+    // pull now, because a SIGKILL can end the bridge before the end of `run_tty`.
+    // `running` first, so a signal in between still marks.
+    let mark_running = || {
+        running.store(true, Ordering::SeqCst);
+        crate::vercel_pull_marker::mark(id);
+    };
+    let (mut session, mode) = match opened {
+        Ok(session) => {
+            mark_running();
+            (session, Mode::Pty)
+        }
         Err(e) => {
             if hosts.is_none() && format!("{e:#}").contains("is not an allowed Vercel host") {
                 let line = format!("vercel: interactive host refused by the pin: {e:#}")
@@ -741,11 +766,17 @@ fn run_tty(
                 note(&line);
             }
             tracing::debug!(target: "thegn::provider", error = %e, "vercel /interactive unavailable");
-            // Not interruptible: dropping it could orphan a started command.
-            let session = match rt.block_on(Arc::clone(&provider).open_stream(id, &spec)) {
+            // Takes `stop` instead of being dropped by it, which could orphan a
+            // started command.
+            let open = Arc::clone(&provider).open_stream(id, &spec, stop.clone(), mark_running);
+            let session = match rt.block_on(open) {
                 Ok(session) => session,
                 Err(e) => {
                     remove_login_bounded(&rt, &provider, id, login.as_ref());
+                    if stop.is_cancelled() {
+                        tracing::debug!(target: "thegn::provider", error = %e, "vercel-exec: closed during the open");
+                        return Ok(EXIT_LOCAL_CLOSED);
+                    }
                     return Err(e);
                 }
             };
@@ -754,15 +785,13 @@ fn run_tty(
         }
     };
 
-    // From here the session may leave commits in the sandbox: flag them for
-    // pull now, because a SIGKILL can end the bridge before the end of `run_tty`.
-    crate::vercel_pull_marker::mark(id);
-
     // Never in capture mode: only a live tty session extends the timeout.
     let mut keep = KeepAlive::start(Arc::clone(&provider), id.to_string(), rt.handle().clone());
 
-    // On error `keep` drops here, which stops and joins it.
+    // On error `keep` drops here, which stops and joins it. The tty may be gone
+    // because the pane closed: the command still has to end.
     if let Err(e) = term.set_raw_mode().context("raw mode") {
+        rt.block_on(close(&mut session, mode, &stop));
         keep.stop();
         remove_login_bounded(&rt, &provider, id, login.as_ref());
         return Err(e);
@@ -782,14 +811,14 @@ fn run_tty(
         thread: Some(thread),
     };
 
-    let outcome = rt.block_on(drive(session, tty_rx, mode));
+    let outcome = rt.block_on(drive(session, tty_rx, mode, &stop));
+    // Again, before any cleanup a SIGKILL could cut short: a pull during the
+    // session cleared the marker, and the session may have committed since.
+    crate::vercel_pull_marker::mark(id);
     // Restore the tty first, then stop the keep-alive, then clean up, then report.
     tty.stop();
     keep.stop();
     remove_login_bounded(&rt, &provider, id, login.as_ref());
-    // Again: a pull during the session cleared the marker, and the session may
-    // have committed since.
-    crate::vercel_pull_marker::mark(id);
     Ok(match outcome {
         Some(code) => code,
         None => {
@@ -805,37 +834,33 @@ fn run_tty(
     })
 }
 
-/// `work`'s output, or `None` (dropping `work`) once `done` is set.
-async fn unless_shutdown<T>(done: &AtomicBool, work: impl Future<Output = T>) -> Option<T> {
-    let shutdown = async {
-        while !done.load(Ordering::SeqCst) {
-            tokio::time::sleep(SHUTDOWN_POLL).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        () = shutdown => None,
-        out = work => Some(out),
-    }
-}
-
 /// Pump the session to its end. `Some(code)` to exit with; `None` when the
 /// stream was lost without an exit (no reattach on Vercel).
 async fn drive(
     mut session: ExecSession,
     mut tty_rx: tokio::sync::mpsc::Receiver<FromTty>,
     mode: Mode,
+    stop: &CancellationToken,
 ) -> Option<i32> {
     match pump(&mut session, &mut tty_rx, mode).await {
         StreamEnd::Exit(code) => Some(code),
         StreamEnd::Dropped => None,
-        StreamEnd::LocalGone => {
+        StreamEnd::LocalGone => Some(close(&mut session, mode, stop).await),
+    }
+}
+
+/// End the remote command and wait (bounded) for its exit code.
+async fn close(session: &mut ExecSession, mode: Mode, stop: &CancellationToken) -> i32 {
+    match mode {
+        // Not `ExecControl::Close`: that queues behind unsent stdin.
+        Mode::Stream => stop.cancel(),
+        Mode::Pty => {
             if session.control.send(ExecControl::Close).await.is_err() {
                 tracing::debug!(target: "thegn::provider", "vercel-exec: driver already gone");
             }
-            Some(await_exit(&mut session).await.unwrap_or(EXIT_LOCAL_CLOSED))
         }
     }
+    await_exit(session).await.unwrap_or(EXIT_LOCAL_CLOSED)
 }
 
 async fn await_exit(session: &mut ExecSession) -> Option<i32> {

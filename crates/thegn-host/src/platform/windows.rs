@@ -1638,8 +1638,12 @@ mod tests {
 
 /// Compositor shutdown: on Ctrl+C / console close / system shutdown set `flag`
 /// and pulse `waker` so the blocking `poll_input` returns and the loop exits
-/// gracefully. Must be called inside a tokio runtime.
-pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::TerminalWaker) {
+/// gracefully. Must be called inside a tokio runtime. The returned task ends
+/// with `true` once the event arrived.
+pub fn install_shutdown_signal(
+    flag: Arc<AtomicBool>,
+    waker: termwiz::terminal::TerminalWaker,
+) -> tokio::task::JoinHandle<bool> {
     tokio::spawn(async move {
         use tokio::signal::windows;
         let (mut ctrl_c, mut close, mut shut) = keep_console_events(
@@ -1663,7 +1667,8 @@ pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::
         }
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-    });
+        true
+    })
 }
 
 /// Register daemon console-control events synchronously before the pipe bind.

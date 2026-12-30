@@ -14,6 +14,11 @@ use thegn_core::testenv::{IsolatedState, state_env_all};
 const SANDBOX: &str = "tg-sigterm";
 const START_DEADLINE: Duration = Duration::from_secs(60);
 const EXIT_DEADLINE: Duration = Duration::from_secs(20);
+/// What a pane owner waits between SIGTERM and SIGKILL (`pty_term_grace` in
+/// `src/platform/mod.rs`, which an integration test cannot reach).
+const PANE_TERM_GRACE: Duration = Duration::from_millis(300);
+/// The bridge's `EXIT_LOCAL_CLOSED`.
+const EXIT_LOCAL_CLOSED: u32 = 1;
 
 /// The response head and first line of a log follow that stays open.
 const LOG_HEAD: &str = concat!(
@@ -22,13 +27,19 @@ const LOG_HEAD: &str = concat!(
     "\n"
 );
 
-/// Which request the fake control plane leaves unanswered.
+/// Which request the fake control plane leaves unanswered. Unless it is
+/// `/interactive`, that one is refused and the bridge falls back to stream mode.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hold {
-    /// `/interactive` is refused, so the bridge falls back to stream mode.
     Nothing,
     /// `/interactive` never answers: the bridge stays in its open.
     Interactive,
+    /// The command starts, but its log request gets no response headers.
+    LogHeaders,
+    /// A stdin write never completes.
+    Stdin,
+    /// The log follow never reports the exit, even after a kill.
+    Exit,
 }
 
 /// Every request seen, as `METHOD path body`.
@@ -97,12 +108,19 @@ fn serve(mut stream: TcpStream, requests: &Requests, hold: Hold) {
         String::from_utf8_lossy(&body)
     ));
 
+    let held = match hold {
+        Hold::Interactive => path.ends_with("/interactive"),
+        Hold::LogHeaders => path.ends_with("/logs"),
+        Hold::Stdin => path.ends_with("/stdin"),
+        Hold::Nothing | Hold::Exit => false,
+    };
+    if held {
+        // Held until the bridge hangs up.
+        let _closed = reader.read(&mut [0]);
+        return;
+    }
+
     if path.ends_with("/interactive") {
-        if hold == Hold::Interactive {
-            // Held until the bridge hangs up.
-            let _closed = reader.read(&mut [0]);
-            return;
-        }
         respond(
             &mut stream,
             "403 Forbidden",
@@ -111,7 +129,9 @@ fn serve(mut stream: TcpStream, requests: &Requests, hold: Hold) {
     } else if path.ends_with("/logs") {
         // An open log follow: output now, the exit only once a kill arrives.
         let _sent = stream.write_all(LOG_HEAD.as_bytes());
-        if requests.wait("/kill", START_DEADLINE) {
+        if hold == Hold::Exit {
+            let _closed = reader.read(&mut [0]);
+        } else if requests.wait("/kill", START_DEADLINE) {
             let _sent = writeln!(stream, r#"{{"command":{{"id":"cmd_1","exitCode":143}}}}"#);
         }
     } else if path.ends_with("/kill") {
@@ -147,6 +167,7 @@ fn control_plane(hold: Hold) -> (String, Requests) {
 struct Bridge {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _master: Box<dyn portable_pty::MasterPty + Send>,
+    input: Box<dyn std::io::Write + Send>,
     output: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -166,19 +187,32 @@ impl Bridge {
         false
     }
 
-    /// SIGTERM the bridge and wait for it; `None` when it did not exit.
+    /// Signal the bridge, which must not have been reaped yet.
     #[expect(
         clippy::disallowed_methods,
-        reason = "the process test signals and reaps its own bridge child"
+        reason = "the process test signals its own bridge child"
     )]
-    fn terminate(&mut self) -> Option<portable_pty::ExitStatus> {
+    fn signal(&self, signal: &str) {
         let pid = self.child.process_id().expect("bridge pid");
         let sent = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+            .args([signal, &pid.to_string()])
             .status()
             .expect("run kill");
-        assert!(sent.success(), "SIGTERM did not reach the bridge");
-        let deadline = Instant::now() + EXIT_DEADLINE;
+        assert!(sent.success(), "{signal} did not reach the bridge");
+    }
+
+    /// Close the pane as its owner does: SIGTERM, then SIGKILL after the grace.
+    fn close_pane(&mut self) {
+        if self.terminate(PANE_TERM_GRACE).is_none() {
+            self.signal("-KILL");
+            self.child.wait().expect("reap bridge");
+        }
+    }
+
+    /// SIGTERM the bridge and wait for it; `None` when it did not exit in time.
+    fn terminate(&mut self, timeout: Duration) -> Option<portable_pty::ExitStatus> {
+        self.signal("-TERM");
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait().expect("poll bridge") {
                 return Some(status);
@@ -191,9 +225,11 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        // Already reaped on the success path.
-        let _killed = self.child.kill();
-        let _reaped = self.child.wait();
+        // Only a child that still runs: a reaped child's pid may be reused.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _killed = self.child.kill();
+            let _reaped = self.child.wait();
+        }
     }
 }
 
@@ -245,11 +281,35 @@ fn open_bridge(root: &Path, api_base: &str) -> Bridge {
                 .extend_from_slice(&buffer[..count]);
         }
     });
+    let input = pair.master.take_writer().expect("open PTY writer");
     Bridge {
         child,
         _master: pair.master,
+        input,
         output,
     }
+}
+
+/// Open a bridge and wait until its stream-mode session shows output.
+fn open_stream_bridge(root: &Path, hold: Hold) -> (Bridge, Requests) {
+    let (api_base, requests) = control_plane(hold);
+    let bridge = open_bridge(root, &api_base);
+    assert!(
+        bridge.wait_output("remote-ready"),
+        "stream mode never started; requests: {:?}; output: {}",
+        requests.all(),
+        bridge.output()
+    );
+    (bridge, requests)
+}
+
+fn assert_killed(requests: &Requests) {
+    let seen = requests.all();
+    assert!(
+        seen.iter()
+            .any(|line| line.contains("/cmd/cmd_1/kill") && line.contains(r#""signal":15"#)),
+        "no kill reached the remote command: {seen:?}"
+    );
 }
 
 fn marker(root: &Path) -> PathBuf {
@@ -259,30 +319,73 @@ fn marker(root: &Path) -> PathBuf {
 #[test]
 fn sigterm_without_an_upload_plan_keeps_the_marker_and_kills_the_command() {
     let state = IsolatedState::new();
-    let (api_base, requests) = control_plane(Hold::Nothing);
-    let mut bridge = open_bridge(state.root(), &api_base);
-    assert!(
-        bridge.wait_output("remote-ready"),
-        "stream mode never started; requests: {:?}; output: {}",
-        requests.all(),
-        bridge.output()
-    );
+    let (mut bridge, requests) = open_stream_bridge(state.root(), Hold::Nothing);
     assert!(
         marker(state.root()).is_file(),
         "the marker is written when the session opens"
     );
 
-    let status = bridge.terminate().expect("the bridge exits after SIGTERM");
+    let status = bridge
+        .terminate(EXIT_DEADLINE)
+        .expect("the bridge exits after SIGTERM");
     assert_eq!(status.exit_code(), 143, "the remote command's exit code");
-    let seen = requests.all();
-    assert!(
-        seen.iter()
-            .any(|line| line.contains("/cmd/cmd_1/kill") && line.contains(r#""signal":15"#)),
-        "no kill reached the remote command: {seen:?}"
-    );
+    assert_killed(&requests);
     assert!(
         marker(state.root()).is_file(),
         "the marker survives SIGTERM"
+    );
+}
+
+#[test]
+fn closing_the_pane_kills_the_command_while_a_stdin_write_hangs() {
+    let state = IsolatedState::new();
+    let (mut bridge, requests) = open_stream_bridge(state.root(), Hold::Stdin);
+    bridge.input.write_all(b"x").expect("type a key");
+    bridge.input.flush().expect("flush the key");
+    assert!(
+        requests.wait("/stdin", START_DEADLINE),
+        "the key never reached the control plane: {:?}",
+        requests.all()
+    );
+
+    bridge.close_pane();
+    assert_killed(&requests);
+    assert!(marker(state.root()).is_file(), "the marker survives");
+}
+
+#[test]
+fn closing_the_pane_kills_a_command_whose_log_request_is_unanswered() {
+    let state = IsolatedState::new();
+    let (api_base, requests) = control_plane(Hold::LogHeaders);
+    let mut bridge = open_bridge(state.root(), &api_base);
+    assert!(
+        requests.wait("/logs", START_DEADLINE),
+        "the command never started; requests: {:?}; output: {}",
+        requests.all(),
+        bridge.output()
+    );
+    assert!(
+        marker(state.root()).is_file(),
+        "the marker is written once the command runs"
+    );
+
+    bridge.close_pane();
+    assert_killed(&requests);
+    assert!(marker(state.root()).is_file(), "the marker survives");
+}
+
+#[test]
+fn closing_the_pane_restores_a_marker_a_pull_cleared() {
+    let state = IsolatedState::new();
+    let (mut bridge, requests) = open_stream_bridge(state.root(), Hold::Exit);
+    // What a successful `thegn env pull` does during the session.
+    std::fs::remove_file(marker(state.root())).expect("clear the marker");
+
+    bridge.close_pane();
+    assert_killed(&requests);
+    assert!(
+        marker(state.root()).is_file(),
+        "commits made after the pull are flagged although the exit never came"
     );
 }
 
@@ -297,7 +400,19 @@ fn sigterm_during_the_open_exits_without_starting_a_command() {
         requests.all(),
         bridge.output()
     );
-    bridge.terminate().expect("the bridge exits after SIGTERM");
+    let status = bridge
+        .terminate(EXIT_DEADLINE)
+        .expect("the bridge exits after SIGTERM");
+    // Compared whole: a child that SIGTERM killed also reports code 1, but
+    // carries the signal.
+    assert_eq!(
+        format!("{status:?}"),
+        format!(
+            "{:?}",
+            portable_pty::ExitStatus::with_exit_code(EXIT_LOCAL_CLOSED)
+        ),
+        "a normal exit with the local-close code"
+    );
     let seen = requests.all();
     assert!(
         !seen.iter().any(|line| line.contains("/cmd")),
