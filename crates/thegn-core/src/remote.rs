@@ -960,7 +960,8 @@ impl GitLoc {
     /// exits even if a `ControlPersist` mux master it spawned keeps the
     /// inherited stdio pipes open. `Err` is for the caller to warn about.
     /// Nothing retries: a checkout that could not be renamed, or trash whose
-    /// detached delete was interrupted (a host reboot), stays on the host until
+    /// detached delete was interrupted (a host reboot, or systemd-logind with
+    /// `KillUserProcesses=yes` ending the ssh session), stays on the host until
     /// it is removed by hand. `host rm-cache` only forgets database state.
     pub fn remove_remote_dir(&self) -> Result<(), String> {
         let path = self.path();
@@ -3585,7 +3586,7 @@ mod tests {
         let script = trash_checkout_script(checkout.to_str().unwrap()).unwrap();
         Command::new("sh")
             .args(["-c", &script])
-            .env("HOME", home)
+            .envs(crate::testenv::state_env_all(home))
             .env("PATH", path_env)
             .output()
             .unwrap()
