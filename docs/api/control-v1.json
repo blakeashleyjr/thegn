@@ -10508,6 +10508,13 @@
           },
           "description": "Session ids killed, sorted."
         },
+        "kill_failed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Session ids that could not be killed and may still run, sorted. Omitted\nwhen empty."
+        },
         "validations_cancelled": {
           "type": "integer",
           "format": "uint",
