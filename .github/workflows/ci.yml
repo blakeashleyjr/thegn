@@ -41,7 +41,7 @@ name: ci
 # cargo-deny/cargo-machete + openspec + cross targets) comes from the flake.
 #
 # `just ci` locally = lint (fmt + guards + ratchets) deps-audit build
-# check-cross-gate check-features check-msrv test doc-check openspec-validate
+# check-cross check-cross-gate check-features check-msrv test doc-check openspec-validate
 # coverage smoke sandbox-e2e-db term-check nix-build — and
 # `just ci-local` adds e2e. Stages NOT in the routine gate:
 #  - security-e2e (GitHub-hosted only; required mode fails on missing prerequisites).
