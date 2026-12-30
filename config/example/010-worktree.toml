@@ -1,0 +1,12 @@
+[worktree]
+# Suspend a worktree after this many idle seconds; 0 disables auto-suspend.
+auto_suspend_secs = 300
+
+# ── Overriding any setting at runtime ─────────────────────────────────────────
+# Precedence (low → high): built-in defaults < this file < THEGN_* env vars
+#   < CLI flags. Override any key for one run with THEGN_<SECTION>_<KEY>, e.g.
+#     THEGN_PICKER=fzf        THEGN_SANDBOX_BACKEND=docker
+#     THEGN_LOG_LEVEL=debug   THEGN_PR_TTL=10
+# `thegn config show` prints the effective merged config; `thegn config
+# get <dotted.key>` prints one value; `thegn config validate` checks it.
+

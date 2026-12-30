@@ -314,6 +314,8 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         reconnect.me().await.unwrap()["scopes"].as_str(),
         Some("read")
     );
+    // Redemption has already recorded its pairing publish.
+    let calls_before = r.api.calls();
     let shutdown_error = reconnect
         .call_raw("POST", "/v1/daemon/shutdown", None)
         .await
@@ -325,8 +327,9 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         Some(403),
         "read-only direct pairing must receive a forbidden response"
     );
-    assert!(
-        r.api.calls().is_empty(),
+    assert_eq!(
+        r.api.calls(),
+        calls_before,
         "unauthorized direct shutdown must not reach the API"
     );
 
@@ -757,7 +760,10 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
                     tokio::io::join(recv, send),
                     "POST",
                     "/v1/pair",
-                    None,
+                    crate::control::client::RequestPeer {
+                        host: "thegn-iroh",
+                        token: None,
+                    },
                     Some(serde_json::json!({ "code": code, "label": "phone" })),
                     std::time::Duration::from_secs(5),
                     64 * 1024,
@@ -1103,4 +1109,49 @@ async fn relay_policy_custom_rejects_empty_url_list() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("at least one relay URL"), "{err}");
+}
+
+/// THE-4630: `serve` hands the Iroh listener a copy of the TCP listener's
+/// state, Host policy included. That policy knows only the TCP names, so it
+/// used to refuse every request of our own client with 421. The TCP and Lead
+/// listeners must go on refusing the Iroh name.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_listener_admits_its_own_host_and_tcp_does_not() {
+    use crate::control::client::{ControlAddr, ControlClient};
+    use crate::control::http::EventStreamMetrics;
+    use crate::control::ws_policy::HostPolicy;
+
+    let mut r = rig(false);
+    r.state.event_streams =
+        EventStreamMetrics::with_host_policy(HostPolicy::new(["box.example".to_string()]));
+    let endpoint = crate::control::iroh::bind_direct([25; 32]).await.unwrap();
+    let address = crate::control::iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(crate::control::iroh::serve(
+        endpoint.clone(),
+        r.state.clone(),
+    ));
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: crate::control::iroh::RelayPolicy::Disabled,
+        token: String::new(),
+    });
+    client
+        .health()
+        .await
+        .expect("the client's own Host is served over Iroh");
+
+    let mut lead = r.state.clone();
+    lead.event_streams = EventStreamMetrics::with_host_policy(HostPolicy::default());
+    for (listener, state) in [("TCP", r.state.clone()), ("Lead", lead)] {
+        let request = Request::builder()
+            .uri("/health")
+            .header("host", "thegn-iroh")
+            .body(Body::empty())
+            .unwrap();
+        let status = router(state).oneshot(request).await.unwrap().status();
+        assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{listener}");
+    }
+    server.abort();
+    endpoint.close().await;
 }

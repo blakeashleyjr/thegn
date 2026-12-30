@@ -1,0 +1,161 @@
+# Trusted event → catalog-action automations. Rules are disabled by default and
+# are accepted only from this global file or a trusted profile config. A repo's
+# checked-in `.thegn.toml/.yaml/.json` can never install them and is warned.
+[automations]
+enabled = false
+max_concurrent = 2          # bounded off-loop actions (1..16)
+queue_capacity = 64         # pending action plans before overflow drops (1..1024)
+action_timeout_secs = 300   # per-action deadline (1..3600)
+audit_retention_per_rule = 200 # newest audit rows retained per rule (1..10000)
+max_concurrent_lanes = 2    # automation-started lanes active at once (0..64; 0 = none)
+max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = none)
+
+# One rule is exactly one normalized event (`when`) and one catalog action
+# (`then.cap`). Rules run in file order. Unknown events/caps/params, duplicate or
+# empty names, invalid globs/regexes/templates, and out-of-range limits are
+# rejected by `thegn config validate`.
+# [[automations.rules]]
+# name = "tell-me-when-a-coder-is-blocked" # unique, non-empty, <=128 bytes
+# enabled = true
+# when = "agent_needs_you" # notification | agent_needs_you | agent_finished |
+#                          # agent_failed | pr_checks | pr_review_requested |
+#                          # merge_landed | worktree_idle | disk_low |
+#                          # schedule_due | issue_matched | session_exited |
+#                          # inbox_item (inbox_item has no producer yet)
+# debounce_secs = 60       # minimum seconds between plans for this rule (0..86400)
+# idle_secs = 300          # required only for worktree_idle (60..86400)
+# schedule = "0 9 * * 1-5" # schedule_due only: 5-field cron in local time; exactly
+#                          #   one of schedule/every. Runs in the daemon; with
+#                          #   [daemon] enabled = false schedules are inert. No
+#                          #   catch-up: a missed slot is skipped, not replayed
+# every = "1h"             # schedule_due only: interval <n>s|m|h|d (60s..7d),
+#                          #   counted from daemon start
+# autonomy = "review"      # propose | review | merge (default review): how far an
+#                          #   unattended run may go. propose = raise an approval and
+#                          #   start nothing; review = start, a human lands; merge =
+#                          #   the pipeline may land. WARNING: a rule matching free
+#                          #   text (if.message_regex; for issue_matched that is the
+#                          #   issue title) is capped at review, with a warning
+# once_per_key = true      # fire once for the producer's stable event/entity key;
+#                          #   always on for issue_matched (one issue fires once)
+# max_per_hour = 30        # per-rule sliding-window bound (1..1000)
+# max_action_per_hour = 30 # action-wide bound shared by every rule using this cap
+#
+# Every present selector below is ANDed; a missing event field never matches.
+# Glob fields support only `*` (any run) and `?` (one character).
+# [automations.rules.if]
+# workspace = "product*"
+# repo = "thegn"
+# worktree = "*/thegn"
+# branch = "tg/*"
+# agent_role = "coder"
+# notification_kind = "test_failed" # exact built-in kind; notification events only
+# priority = "alert"       # minimum: info | notice | alert
+# source_prefix = "session:"
+# message_regex = "needs (review|input)$"
+# session_id = "daemon-session-1"
+# pr_checks_passed = true
+# pr_review_requested = false
+# pr_merged = false
+# Issue selectors match only issue_matched events (false on every other kind):
+# account = "work"         # tracker account, exact
+# project = "proj-id"      # one of the issue's project/sprint/milestone ids, exact
+# label = "automate"       # one of the issue's labels, case-insensitive
+# assignee = "me"          # "me" = assigned to the account's own user (provenance,
+#                          #   never a display name); otherwise an exact assignee
+# status = "todo"          # issue status, case-insensitive
+# Inbox selectors match only inbox_item events (false on every other kind):
+# inbox_account = "work"   # [[inbox.accounts]] name, exact
+# inbox_kind = "imap"      # command | todoist | imap, exact
+# inbox_label = "urgent"   # one of the item's labels, case-insensitive
+#
+# Action ids are typed strings validated against the v1 catalog set. Parameter
+# templates may use: {event_id}, {event_key}, {event_kind}, {event_time},
+# {workspace}, {repo}, {worktree}, {branch}, {agent_role}, {notification_kind}, {priority},
+# {source_ref}, {message}, {session_id}, {pr_checks_passed},
+# {pr_review_requested}, {pr_merged}, {issue_id}, {issue_number}, {issue_url},
+# {issue_status}, {account}, {exit_code}, {inbox_account} and {inbox_kind}. The
+# issue and inbox titles are never variables of their own (they reach rules only
+# as {message}). An inbox_item rule may not put {message} into a spawn
+# (pipeline.start, sessions.open, lead.wake) and runs at most at review autonomy. Values are prose/data
+# substitution, never shell expansion. `agent`, `stage` and tool `name` must be
+# literal configured names.
+# [automations.rules.then]
+# cap = "notify.push"       # notify.push: body required; title/urgency optional
+# title = "Coder needs attention"
+# body = "{message} on {branch}"
+# urgency = "alert"         # info | notice | alert
+#
+# Other supported action shapes (one `then` table per rule):
+# cap = "sessions.open"     # agent required; prompt optional
+# agent = "claude"
+# prompt = "Handle {source_ref}: {message}"
+# cap = "merge.add"         # no parameters; worktree comes from the event
+# cap = "tools.run"         # name required; resolves trusted global/profile [[tools]]
+# name = "release-check"
+# cap = "merge.drain"       # no parameters; drains the event worktree's merge queue
+# cap = "pipeline.start"    # when = "issue_matched" only; stage/agent optional
+# stage = "code"            #   configured [[pipeline.stages]] name to start at
+# cap = "lead.wake"         # prompt required; wakes the Lead with the event attached.
+#                           #   The prompt may NOT use {message}: untrusted event text
+#                           #   reaches the Lead only inside the delimited event block
+# cap = "autopilot.run"     # when = "issue_matched" only; no parameters. Runs issue
+#                           #   autopilot for the matched issue; config rules only
+#                           #   (a Lead rule naming it is refused); at most review.
+# pipeline.start, lead.wake and autopilot.run are rule-only actions: not catalog
+# capabilities, so nothing but a rule (no MCP tool, HTTP route or CLI verb) can
+# invoke them.
+#
+# A named profile may refine the settings and replace the rule list:
+# [profiles.work.automations]
+# enabled = false
+# max_concurrent = 4
+# queue_capacity = 64
+# action_timeout_secs = 300
+# audit_retention_per_rule = 200
+# max_concurrent_lanes = 2
+# max_spawns_per_day = 12
+# [[profiles.work.automations.rules]]
+# name = "profile-rule"
+# enabled = true
+# when = "agent_needs_you"
+# debounce_secs = 60
+# idle_secs = 300
+# schedule = "0 9 * * 1-5"
+# every = "1h"
+# autonomy = "review"
+# once_per_key = true
+# max_per_hour = 30
+# max_action_per_hour = 30
+# [profiles.work.automations.rules.if]
+# workspace = "product*"
+# repo = "thegn"
+# worktree = "*/thegn"
+# branch = "tg/*"
+# agent_role = "coder"
+# notification_kind = "test_failed"
+# priority = "alert"
+# source_prefix = "session:"
+# message_regex = "needs (review|input)$"
+# session_id = "daemon-session-1"
+# pr_checks_passed = true
+# pr_review_requested = false
+# pr_merged = false
+# account = "work"
+# project = "proj-id"
+# label = "automate"
+# assignee = "me"
+# status = "todo"
+# inbox_account = "work"   # inbox_item events only: [[inbox.accounts]] name, exact
+# inbox_kind = "imap"      # command | todoist | imap, exact
+# inbox_label = "urgent"   # one of the item's labels, case-insensitive
+# [profiles.work.automations.rules.then]
+# cap = "notify.push"
+# title = "Profile rule"
+# body = "{message}"
+# urgency = "alert"
+# agent = "claude"
+# prompt = "Handle {source_ref}: {message}"
+# name = "release-check"
+# stage = "code"
+

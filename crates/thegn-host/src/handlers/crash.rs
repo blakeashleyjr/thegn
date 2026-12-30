@@ -49,8 +49,9 @@ pub(crate) fn respawn_action(crashes: u32, failed: bool) -> RespawnAction {
 ///   gone, so a warm reattach could only degrade via `SessionFallback` (an
 ///   extra relay round-trip) — UNLESS this was a transport-loss exit
 ///   (`transport_loss`, i.e. `PaneEvent::Exit(id, None)` minted after the
-///   reconnect ladder exhausted), where the daemon/provider session and its
-///   child may still be ALIVE, merely unreachable. There we KEEP the record so
+///   reconnect ladder or the initial attach exhausted), where the
+///   daemon/provider session and its child may still be ALIVE, merely
+///   unreachable. There we KEEP the record so
 ///   switch-back materialize's warm-reattach ladder can recover the live
 ///   session (or cleanly degrade via `SessionFallback` if it is truly gone);
 ///   dropping it would orphan a still-running daemon session while a duplicate
@@ -65,7 +66,8 @@ pub(crate) fn respawn_action(crashes: u32, failed: bool) -> RespawnAction {
 /// - the scrollback snapshot is refreshed with the tail captured just before
 ///   the pane left the table, so the respawned pane repaints what the user
 ///   actually last saw instead of the last-persist snapshot (an empty tail —
-///   e.g. an instant crash with no output — keeps the richer persisted entry).
+///   e.g. an instant crash with no output — keeps the richer persisted entry;
+///   the caller passes `None` for a pane that never reached its session).
 ///
 /// Deliberately does NOT touch `tab.center`: the dead id staying in the tree is
 /// what makes it a missing leaf for `panes.missing_leaves`.

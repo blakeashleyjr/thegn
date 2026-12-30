@@ -1021,6 +1021,46 @@ or the startup log SHALL also remain single-line and terminal-safe.
   `POST /v1/daemon/shutdown`
 - **THEN** the request is rejected before any shutdown begins
 
+### Requirement: The CLI controls the background daemon
+
+`thegn daemon start` SHALL start the pane daemon in the background, or report
+the one already running. `thegn daemon status` SHALL report the live daemon's
+pid, version, uptime, live session count and last recorded exit, and SHALL exit
+non-zero when none is running or when that cannot be determined.
+`thegn daemon restart` SHALL stop the daemon and start it again. It SHALL ask
+for confirmation when sessions are live or cannot be counted, and SHALL refuse
+without a terminal unless `--yes` is given. It SHALL stop nothing when an
+endpoint cannot be checked, when the daemon is a `thegn serve`, or when the
+command runs in a terminal the daemon hosts.
+
+`thegn agent run` SHALL start the daemon when `[daemon] enabled` is true and no
+listener is present. It SHALL refuse and name the reason when `[daemon] enabled`
+is false, when `THEGN_NO_DAEMON` is set, or inside a sandbox. It SHALL NOT start
+a daemon beside an endpoint it could not check. Every message that reports a
+missing daemon to a CLI user SHALL give the same start command.
+
+#### Scenario: Start, then status
+
+- **WHEN** no daemon is running and the user runs `thegn daemon start`, then
+  `thegn daemon status`
+- **THEN** status reports the started daemon as running and exits zero
+
+#### Scenario: A headless run starts the daemon
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is true
+- **THEN** it starts the daemon and opens the session on it
+
+#### Scenario: A disabled daemon is not started for a headless run
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is false
+- **THEN** it exits non-zero, names that setting, and starts nothing
+
+#### Scenario: Restart would end live sessions
+
+- **WHEN** `thegn daemon restart` runs without `--yes` and without a terminal
+  while the daemon hosts a live session
+- **THEN** it exits non-zero and the daemon and its sessions keep running
+
 ### Requirement: The pairing web-redeem page is served
 
 `GET /pair` SHALL serve a static, fully self-contained HTML page (no external
@@ -2355,7 +2395,10 @@ its own bidirectional stream of that connection, so later requests make no new
 handshake. Clones of a client SHALL share the session. When the connection is
 closed or a stream cannot be opened on it, the next request SHALL dial again
 with the same endpoint identity; a request that was already in flight on the
-lost connection SHALL fail and SHALL NOT be replayed. The client SHALL treat a
+lost connection SHALL fail and SHALL NOT be replayed. A dial SHALL have its own
+time limit, shorter than the default connect timeout. When a dial fails,
+expires, or is cancelled by its caller, the client SHALL discard its endpoint,
+and the next request SHALL bind a new one with the same endpoint identity. The client SHALL treat a
 wall-clock advance that exceeds the monotonic-clock advance by more than five
 seconds between uses as a resume from suspend. The client SHALL detect that
 clock jump while the session is live, invalidate the old connection before any
@@ -2396,6 +2439,18 @@ only.
   with the same identity
 - **THEN** the client's next request dials once more, succeeds, and presents
   the same client endpoint ID as before
+
+#### Scenario: A dial gets no answer
+
+- **WHEN** a dial's packets vanish without an error until the dial limit passes
+- **THEN** the request fails as a connect timeout, and the next request binds a
+  new endpoint that presents the same client endpoint ID
+
+#### Scenario: A caller gives up during a dial
+
+- **WHEN** a caller's own time limit cancels a dial before the dial limit passes
+- **THEN** the next request binds a new endpoint that presents the same client
+  endpoint ID
 
 #### Scenario: The client machine resumes from suspend
 
@@ -2572,6 +2627,31 @@ authorize replacement, and checking absence MUST NOT start another daemon.
 
 - **WHEN** attachment or roster access fails without authoritative absence
 - **THEN** no fresh shell is opened and recovery retains the exact session identity
+
+#### Scenario: The first attach after launch runs out of retries
+
+- **WHEN** a restored pane, in a sole, split or terminal tab, exhausts its attach budget without authoritative absence
+- **THEN** its layout slot, saved session record, remembered command and scrollback survive, including when the layout is saved during the outage, no exit is recorded for it, its worktree's session-end hook does not run, and a later attach reaches the original session without a fresh open
+
+#### Scenario: The first attach is still pending at the startup-shell deadline
+
+- **WHEN** a pane is still attaching its saved session when the startup-shell watchdog deadline passes
+- **THEN** the watchdog does not replace the pane, and its deadline counts from the moment the session is reached
+
+#### Scenario: A replacement for an absent session has an unknown outcome
+
+- **WHEN** a session is proven absent and the open of its replacement fails without proof that nothing was started
+- **THEN** the absent session's record is not kept, and a split or terminal tab does not retry it
+
+#### Scenario: A saved native session is restored during a provider's failure cooldown
+
+- **WHEN** a pane with a saved session in its worktree's provider sandbox is restored while `exec = "auto"` is backing off from native exec
+- **THEN** the pane reattaches over native exec, and panes without a saved session keep using the fallback route
+
+#### Scenario: A split pane's attach is refused immediately and repeatedly
+
+- **WHEN** a split pane's saved session is refused at once three times in a row
+- **THEN** automatic retries stop for that tab and the saved session record is kept
 
 ### Requirement: Session recovery is bounded and cancellation-aware
 

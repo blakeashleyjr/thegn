@@ -1,0 +1,92 @@
+# The calendar popup behind the date/clock widgets (click either, or Alt-d):
+# a month grid, a per-day agenda, and world clocks. The grid and clocks need no
+# provider at all — only the agenda depends on [[calendar.accounts]].
+[calendar]
+enabled = true              # false stops event fetching; grid + clocks remain
+week_start = "auto"         # "auto" (CLDR 48 / ICU 78.3 territory of $LC_TIME; Monday if unknown) | "monday" | "sunday" | "saturday"
+time_format = "auto"        # "auto" (CLDR 48 / ICU 78.3; 24-hour if unknown) | "12" | "24" — agenda times and inherited world clocks
+home_zone = ""              # IANA zone treated as "home"; "" = the system zone
+show_week_numbers = false   # configured-start week-number gutter; week 1 contains Jan 4
+# Monday-first is ISO-8601; Sunday/Saturday (including auto-resolved starts)
+# use that configured row boundary with the same four-day minimum.
+# Always render six week-rows. On by default: a popup that changes height as you
+# page Feb→Mar forces a full-frame repaint and visibly jitters the box.
+show_six_weeks = true
+show_agenda = true          # the per-day event list under the grid
+agenda_rows = 6             # rows before the agenda scrolls
+show_event_markers = true   # dot days that have events
+ttl_secs = 900              # cache lifetime before a re-fetch is worthwhile
+# Default seconds between syncs. Floored at 60 no matter what is written here,
+# so a stray 0 can't spin a poll loop against a provider's rate limit.
+refresh_interval_secs = 900
+# Admission budget per account, 1..=10000: events (plus deletions) inside the
+# sync horizon; the account's byte budget scales with it. A source over the
+# budget is refused whole — the previous cache and sync cursor are kept and a
+# warning names the account — never truncated. 0 is rejected, not "unlimited".
+max_events = 2000
+horizon_past_days = 90      # how far back to fetch and keep
+horizon_future_days = 365   # how far ahead to fetch
+reminders_enabled = true    # raise notifications ahead of events
+# Reminder offsets (minutes before start) for events whose source supplies none.
+# At most 40320 (28 days); a larger lead could never fire and fails validation.
+# Delivery is the ordinary notification path, so [[notifications.rules]] can
+# route, mute, or re-prioritize kind = "calendar_reminder" like anything else.
+reminder_default_mins = [10]
+
+# World clocks, in display order. An unknown zone warns and is skipped rather
+# than failing startup; `thegn config validate` reports it with a did-you-mean.
+# The home row is synthesized, so the block is never empty.
+# [[calendar.clocks]]
+# zone = "Asia/Tokyo"       # IANA name — required
+# label = "tokyo"           # "" derives one from the zone ("New_York" → "New York")
+# format = ""               # per-row minute-safe strftime; "" inherits time_format
+# enabled = true
+# show_date = false         # YYYY-MM-DD instead of weekday/signed day marker
+#                            # seconds-bearing formats are rejected/normalized
+
+# Where events come from. `name` is the cache key, so it must be unique and
+# renaming an account orphans its rows until the next sync.
+#
+#   provider = "ics"      — a .ics file, or a DIRECTORY of them (the vdir layout
+#                           vdirsyncer and khal already write). Needs `path`.
+#   provider = "ics_url"  — a subscribed .ics/webcal URL, refreshed with ETag so
+#                           an unchanged calendar costs one 304. Needs `url`.
+#                           Google, Outlook, Fastmail, Nextcloud and Proton all
+#                           publish these, which is why there is no OAuth here.
+#   provider = "caldav"   — a CalDAV collection. Needs `url`.
+#   provider = "command"  — a trusted program (runs as you) printing
+#                           newline-delimited JSON; see docs/help/calendar.md.
+#
+# Sources are read-only: thegn never writes back to a provider.
+# [[calendar.accounts]]
+# name = "work"
+# provider = "ics_url"
+# url = "https://calendar.google.com/calendar/ical/…/basic.ics"
+# enabled = true
+# color = "teal"            # semantic hue name, resolved by the theme (never RGB)
+# refresh_interval_secs = 0 # 0 inherits [calendar]; always floored at 60
+# token = ""                # "keyring:NAME" / "env:VAR" / "file:PATH" — note the URL is a secret too
+# username = ""             # caldav: Basic-auth user
+# allow_private_network = false # trusted LAN opt-in; ambient proxies are never used
+# read_only = true
+# calendar_ids = []         # caldav: only events in these collections (name or path tail, e.g. "work"); [] = all
+#
+# A local file, or a DIRECTORY of .ics files — the vdir layout vdirsyncer and
+# khal already write, so an existing setup needs no extra configuration.
+# [[calendar.accounts]]
+# name = "personal"
+# provider = "ics"
+# path = "~/.local/share/calendars/personal"
+#
+# [[calendar.accounts]]
+# name = "khal"
+# provider = "command"
+# command = ["thegn-cal-khal"]   # argv, not a shell string — no quoting rules
+# cwd = ""
+# timeout_secs = 20              # then the child's process group is killed
+# # Capabilities the plugin's manifest may declare, as "kind:target". A manifest
+# # declaring one not listed fails the run; this is not a sandbox (runs as you).
+# capabilities = ["run:khal"]
+# [calendar.accounts.env]
+# KHAL_CONFIG = "~/.config/khal/config"
+

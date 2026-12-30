@@ -320,6 +320,25 @@ they run in an interactive pane and are not sent to its program.
 - **THEN** the pane's visible screen is copied to the clipboard
 - **AND** the chord is not sent to the PTY
 
+### Requirement: The Android shell uses the system clipboard
+
+On Android the graphical client SHALL read and write the operating system's
+clipboard for paste and copy, off the event loop. The touch accessory row SHALL
+offer a Paste key that behaves as the ordinary paste action. A read or write
+that fails SHALL be reported to the user as a notice.
+
+#### Scenario: Paste text copied in another app
+
+- **WHEN** the user copies text in another app, returns to an interactive pane
+  and taps Paste in the accessory row
+- **THEN** the text is pasted into the focused pane
+- **AND** it is bracketed when the pane's program enabled bracketed paste
+
+#### Scenario: Copy a pane selection to another app
+
+- **WHEN** the user copies a pane selection
+- **THEN** the text is on the system clipboard and pastes into another app
+
 ### Requirement: The GUI selects and persists a local monospace family
 
 The GUI SHALL offer locally discovered monospace families through the
@@ -473,3 +492,30 @@ attachments.
 - **WHEN** a frontend hides and reopens the worktree drawer
 - **THEN** the drawer keeps its selected occupant and daemon pane session
 - **AND** keyboard focus remains local to the frontend that moved focus
+
+### Requirement: The Android client survives a second activity
+
+The Android client SHALL stop its shell and let Android complete the destroy
+when its activity is destroyed. An activity that starts in a process whose
+shell has stopped SHALL be restarted in a new process. An activity SHALL NOT
+end the process while another activity's shell is running in it, and a repeated
+launch SHALL reuse the running activity. Starting the entry point in a process
+that already has a logger SHALL NOT panic. Orientation, screen size, smallest
+screen size, screen layout, density, font and locale changes SHALL be handled
+without recreating the activity.
+
+#### Scenario: Android destroys the activity in the background
+
+- **WHEN** the user leaves the app, Android destroys its activity, and the user
+  opens the app again
+- **THEN** the app starts in a new process and shows its window
+
+#### Scenario: The app is launched while it is running
+
+- **WHEN** the launcher or another app starts the activity again
+- **THEN** the running activity comes to the front and keeps its state
+
+#### Scenario: The app enters split screen
+
+- **WHEN** the user moves the app into split screen
+- **THEN** the same activity resizes and keeps its state

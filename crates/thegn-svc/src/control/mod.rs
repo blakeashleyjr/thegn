@@ -57,13 +57,13 @@ pub mod lead_audit;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
+pub mod openapi;
 mod promotion;
 pub mod route_docs;
 pub mod route_types;
 pub mod routes;
 pub mod stream_guard;
 #[cfg(test)]
-#[path = "tests.rs"]
 pub(super) mod tests;
 pub mod ws_policy;
 pub mod ws_ticket;

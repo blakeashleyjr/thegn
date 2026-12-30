@@ -248,6 +248,44 @@ where
     }
 }
 
+/// What the CLI preflights say about a quota-retry backend.
+#[derive(Debug, PartialEq, Eq)]
+enum RetryCli {
+    Ready,
+    /// The provider probe missed the CLI. It runs without the launch
+    /// environment or sandbox init script, so this never blocks the retry.
+    Warn(String),
+    /// The SSH host does not have the CLI.
+    Refuse(String),
+}
+
+/// Open a quota retry: wait for the credential gate, then preflight the CLI of
+/// the backend it cleared. A refusal preserves the first session's result.
+async fn retry_cli_gate(
+    current_backend: &str,
+    credential_gate: impl std::future::Future<Output = Option<String>>,
+    preflight: impl FnOnce(&str) -> RetryCli + Send + 'static,
+) -> Option<String> {
+    let next_backend = credential_gate.await?;
+    let candidate = next_backend.clone();
+    let outcome = tokio::task::spawn_blocking(move || preflight(&candidate))
+        .await
+        .unwrap_or(RetryCli::Ready);
+    match outcome {
+        RetryCli::Ready => Some(next_backend),
+        RetryCli::Warn(warning) => {
+            thegn_core::msg::warn(&warning);
+            Some(next_backend)
+        }
+        RetryCli::Refuse(reason) => {
+            thegn_core::msg::warn(&format!(
+                "agent run: quota limit on backend {current_backend}; not retrying on {next_backend}: {reason}"
+            ));
+            None
+        }
+    }
+}
+
 /// The per-project model-credential answer remembered for `wt`'s project and
 /// `provider`. A failed read is logged and treated as no answer, so the
 /// refusal stands (fail closed).
@@ -696,6 +734,8 @@ fn safe_bare_word(value: &str) -> bool {
 }
 
 /// The configured agent's executable when it is safe to use in `command -v`.
+/// Kept alongside `effective_agent_program`, which also handles backend pins.
+#[cfg(test)]
 pub(crate) fn agent_program(cfg: &Config, agent: &str) -> Option<String> {
     if agent.is_empty() || agent == "__shell__" {
         return None;
@@ -759,7 +799,12 @@ fn ssh_cli_preflight_error(
     })
 }
 
+/// The executable an `agent run` launch starts, following the selected
+/// backend's harness, when it is safe to use in `command -v`.
 fn effective_agent_program(cfg: &Config, agent: &str, backend: Option<&str>) -> Option<String> {
+    if agent.is_empty() || agent == "__shell__" {
+        return None;
+    }
     let command = if let Some(backend_name) = backend {
         let role = cfg.agents.iter().find(|role| role.name == agent)?;
         let backend = role
@@ -774,6 +819,10 @@ fn effective_agent_program(cfg: &Config, agent: &str, backend: Option<&str>) -> 
             .ok()?
             .command
     };
+    // A blank command names no program; do not probe the role name instead.
+    if command.trim().is_empty() {
+        return None;
+    }
     let program = crate::pane::agent_program_name(&command, agent);
     safe_bare_word(&program).then_some(program)
 }
@@ -819,9 +868,72 @@ fn wait_failure_json(error: &anyhow::Error) -> serde_json::Value {
     })
 }
 
-fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
-    let program = agent_program(cfg, agent)?;
-    let (env, sandbox) = match crate::provision_gate::provider_target(cfg, wt) {
+fn agent_cli_preflight_blocking(
+    cfg: &Config,
+    wt: &str,
+    agent: &str,
+    backend: Option<&str>,
+) -> Option<String> {
+    agent_cli_preflight_with(
+        cfg,
+        wt,
+        agent,
+        backend,
+        || crate::provision_gate::provider_target(cfg, wt),
+        |env, sandbox, argv| provider_probe(cfg, env, sandbox, argv),
+    )
+}
+
+/// Run a preflight probe in a provider sandbox; `None` when no provider can.
+fn provider_probe(
+    cfg: &Config,
+    env: &str,
+    sandbox: &str,
+    argv: &[String],
+) -> Option<Result<(i32, String)>> {
+    let envc = cfg.env.get(env)?;
+    let provider = crate::agent::provider_for_named(&envc.provider, sandbox)?;
+    Some(crate::agent::block_on_provider(|| async {
+        provider
+            .run_exec_within(sandbox, argv, None, &[], Duration::from_secs(60))
+            .await
+    }))
+}
+
+/// Both CLI preflights for a quota-retry backend, with their outside effects
+/// injected: `ssh` is the SSH preflight for a backend, and `target` and `exec`
+/// are those of `agent_cli_preflight_with`.
+fn retry_cli_preflight_with(
+    cfg: &Config,
+    wt: &str,
+    agent: &str,
+    backend: &str,
+    ssh: impl FnOnce(&str) -> Option<SshAgentExecutableMissing>,
+    target: impl FnOnce() -> Result<Option<(String, String)>>,
+    exec: impl FnOnce(&str, &str, &[String]) -> Option<Result<(i32, String)>>,
+) -> RetryCli {
+    if let Some(error) = ssh(backend) {
+        return RetryCli::Refuse(error.to_string());
+    }
+    match agent_cli_preflight_with(cfg, wt, agent, Some(backend), target, exec) {
+        Some(warning) => RetryCli::Warn(warning),
+        None => RetryCli::Ready,
+    }
+}
+
+/// The provider preflight with its two outside effects injected: `target`
+/// resolves the worktree's `(env, sandbox)`, and `exec` runs the probe argv
+/// there (`None` when no provider can run it).
+fn agent_cli_preflight_with(
+    cfg: &Config,
+    wt: &str,
+    agent: &str,
+    backend: Option<&str>,
+    target: impl FnOnce() -> Result<Option<(String, String)>>,
+    exec: impl FnOnce(&str, &str, &[String]) -> Option<Result<(i32, String)>>,
+) -> Option<String> {
+    let program = effective_agent_program(cfg, agent, backend)?;
+    let (env, sandbox) = match target() {
         Ok(Some(target)) => target,
         Ok(None) => return None,
         Err(error) => {
@@ -833,19 +945,7 @@ fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<S
             return None;
         }
     };
-    let envc = cfg.env.get(&env)?;
-    let provider = crate::agent::provider_for_named(&envc.provider, &sandbox)?;
-    let result = crate::agent::block_on_provider(|| async {
-        provider
-            .run_exec_within(
-                &sandbox,
-                &cli_check_argv(&program),
-                None,
-                &[],
-                Duration::from_secs(60),
-            )
-            .await
-    });
+    let result = exec(&env, &sandbox, &cli_check_argv(&program))?;
     match cli_check_outcome(result) {
         CliCheck::Missing => Some(cli_missing_warning(&program, &sandbox, &env, wt)),
         CliCheck::Unknown(reason) => {
@@ -1182,7 +1282,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Err(error.into());
     }
-    let client = match crate::cmd::session::connect(cfg).await {
+    let client = match crate::cmd::session::connect_or_start(cfg).await {
         Ok(c) => c,
         Err(e) => {
             if json {
@@ -1280,9 +1380,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         None
     } else {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
-        tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
-            .await
-            .unwrap_or(None)
+        let backend = backend.clone();
+        tokio::task::spawn_blocking(move || {
+            agent_cli_preflight_blocking(&cfg, &wt, &agent, backend.as_deref())
+        })
+        .await
+        .unwrap_or(None)
     };
     if let Some(w) = warn {
         thegn_core::msg::warn(&w);
@@ -1440,25 +1543,49 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             })
             .await
             .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
-            // The retry may start a different harness (pi → claude): run the
-            // logged-out refusal for it, and skip the retry rather
-            // than start it logged out.
+            // The retry may start a different harness (pi → claude): check
+            // whether its credentials will be available, then preflight its
+            // CLI before retrying. Remote daemons own their credentials and
+            // skip this host-local refusal check.
             let next = match next {
                 Some(next_backend) => {
                     let next_harness = run_harness(cfg, &agent, Some(&next_backend));
-                    quota_retry_gate(
+                    let (probe_cfg, probe_wt, probe_agent) =
+                        (cfg.clone(), wt.clone(), agent.clone());
+                    retry_cli_gate(
                         current,
-                        next_backend.clone(),
-                        current_harness,
-                        observed.status,
-                        &output_tail(&observed.output),
-                        pinned_backend.is_some(),
-                        async {
-                            if remote.is_some() {
-                                Ok(None)
-                            } else {
-                                credential_refusal(cfg, &wt, next_harness).await
-                            }
+                        quota_retry_gate(
+                            current,
+                            next_backend.clone(),
+                            current_harness,
+                            observed.status,
+                            &output_tail(&observed.output),
+                            pinned_backend.is_some(),
+                            async {
+                                if remote.is_some() {
+                                    Ok(None)
+                                } else {
+                                    credential_refusal(cfg, &wt, next_harness).await
+                                }
+                            },
+                        ),
+                        move |candidate| {
+                            retry_cli_preflight_with(
+                                &probe_cfg,
+                                &probe_wt,
+                                &probe_agent,
+                                candidate,
+                                |backend| {
+                                    ssh_agent_cli_preflight_blocking(
+                                        &probe_cfg,
+                                        &probe_wt,
+                                        &probe_agent,
+                                        Some(backend),
+                                    )
+                                },
+                                || crate::provision_gate::provider_target(&probe_cfg, &probe_wt),
+                                |env, sandbox, argv| provider_probe(&probe_cfg, env, sandbox, argv),
+                            )
                         },
                     )
                     .await
@@ -3227,18 +3354,18 @@ fn exited_session_observation(
 mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY,
-        QuotaRetryLauncher, ReattachPolicy, ResultStatus, STOP_AFTER_EXIT_SCOPE, StopAfterExit,
-        TAIL_BYTES, TAIL_LINES, TailRing,
-        TrackedClose, WaitStatus, add_pane_refusal_json, agent_program, claim_stop_after_exit,
-        add_wait_lost_json, cli_check_argv, cli_check_outcome, cli_missing_warning, close_lost_row,
-        close_result, close_tracked_row, credential_refusal, credential_refusal_blocking,
-        dispatch_run_evidence,
-        effective_agent_program, emit_wait_failure, env_choice, exit_hint,
-        exited_session_observation, fallback_json, local_fallback_env, model_credentials_required,
-        observe_until_exit, other_live_sessions, output_tail, pane_refused_outcome, pin_env_for_run,
-        process_exit_code, progress_line, project_wait_result_warning, provider_sandbox_summary,
-        pull_completed_for_stop, pull_result, quota_retry_gate, record_stop_after_exit,
-        recorded_exit_code, refusal_evidence, remembered_consent, reserve_quota_retry,
+        QuotaRetryLauncher, ReattachPolicy, ResultStatus, RetryCli, STOP_AFTER_EXIT_SCOPE,
+        StopAfterExit, TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, WaitStatus,
+        add_pane_refusal_json, add_wait_lost_json, agent_cli_preflight_with, agent_program,
+        claim_stop_after_exit, cli_check_argv, cli_check_outcome, cli_missing_warning,
+        close_lost_row, close_result, close_tracked_row, credential_refusal,
+        credential_refusal_blocking, dispatch_run_evidence, effective_agent_program,
+        emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
+        local_fallback_env, model_credentials_required, observe_until_exit, other_live_sessions,
+        output_tail, pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
+        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop,
+        pull_result, quota_retry_gate, record_stop_after_exit, recorded_exit_code, refusal_evidence,
+        remembered_consent, reserve_quota_retry, retry_cli_gate, retry_cli_preflight_with,
         row_result_target, run_harness, sandbox_launch_warning, settle_quota_retry,
         should_record_stop_after_exit,
         should_stop_after_run, ssh_cli_preflight_error, start_quota_retry, status_from_sessions,
@@ -4298,6 +4425,39 @@ mod tests {
     }
 
     #[test]
+    fn effective_agent_program_accepts_bare_words_only() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "claude"
+                command = "claude --model sonnet"
+
+                [[agents]]
+                name = "path"
+                command = "$HOME/x"
+            "#,
+        )
+        .expect("config parses");
+        assert_eq!(
+            effective_agent_program(&cfg, "claude", None),
+            Some("claude".into())
+        );
+        assert_eq!(
+            effective_agent_program(&cfg, "path", None),
+            Some("path".into())
+        );
+        assert_eq!(effective_agent_program(&cfg, "__shell__", None), None);
+
+        let mut blank_cfg = cfg.clone();
+        blank_cfg.agents[0].command = "  ".into();
+        assert_eq!(effective_agent_program(&blank_cfg, "claude", None), None);
+
+        let mut unsafe_cfg = cfg.clone();
+        unsafe_cfg.agents[0].command = "-x".into();
+        assert_eq!(effective_agent_program(&unsafe_cfg, "claude", None), None);
+    }
+
+    #[test]
     fn agent_program_accepts_bare_words_only() {
         let cfg: Config = toml::from_str(
             r#"
@@ -4315,9 +4475,108 @@ mod tests {
         assert_eq!(agent_program(&cfg, "path"), Some("path".into()));
         assert_eq!(agent_program(&cfg, "__shell__"), None);
 
-        let mut unsafe_cfg = cfg.clone();
+        let mut unsafe_cfg = cfg;
         unsafe_cfg.agents[0].command = "-x".into();
         assert_eq!(agent_program(&unsafe_cfg, "claude"), None);
+    }
+
+    #[test]
+    fn provider_preflight_probes_selected_backend_harness() {
+        let cfg: Config = toml::from_str(
+            "[[agents]]\nname = 'worker'\ncommand = 'pi'\n\
+             [[agents.backends]]\nname = 'claude-seat'\nharness = 'claude'\n",
+        )
+        .expect("config parses");
+        for (backend, program) in [(Some("claude-seat"), "claude"), (None, "pi")] {
+            let mut probed = None;
+            let warning = agent_cli_preflight_with(
+                &cfg,
+                "/tmp/wt",
+                "worker",
+                backend,
+                || Ok(Some(("cloud".into(), "sandbox-1".into()))),
+                |_, _, argv| {
+                    probed = Some(argv.to_vec());
+                    Some(Ok((127, String::new())))
+                },
+            )
+            .expect("a missing CLI warns");
+            assert_eq!(probed, Some(cli_check_argv(program)), "{backend:?}");
+            assert!(warning.contains(&format!("`{program}`")), "{warning}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_retry_preflights_the_next_backend_after_the_credential_gate() {
+        use std::sync::{Arc, Mutex};
+        use thegn_core::placement::RuntimeProbe;
+
+        let cfg: Config = toml::from_str(
+            "[[agents]]\nname = 'worker'\ncommand = 'pi'\n\
+             [[agents.backends]]\nname = 'pi-seat'\nharness = 'pi'\n\
+             [[agents.backends]]\nname = 'claude-seat'\nharness = 'claude'\n",
+        )
+        .expect("config parses");
+        // (SSH probe answer, provider exit code, warns, retry opens)
+        for (ssh_probe, code, warns, opens) in [
+            (RuntimeProbe::Present, 0, false, true),
+            (RuntimeProbe::Present, 127, true, true),
+            (RuntimeProbe::Present, 2, false, true),
+            (RuntimeProbe::Absent, 0, false, false),
+        ] {
+            let steps = Arc::new(Mutex::new(Vec::<String>::new()));
+            let outcome = Arc::new(Mutex::new(None));
+            let (gate_steps, probe_steps) = (steps.clone(), steps.clone());
+            let (probe_outcome, cfg) = (outcome.clone(), cfg.clone());
+            let next = retry_cli_gate(
+                "pi-seat",
+                async move {
+                    gate_steps.lock().unwrap().push("credentials".into());
+                    Some("claude-seat".to_string())
+                },
+                move |candidate| {
+                    let result = retry_cli_preflight_with(
+                        &cfg,
+                        "/tmp/wt",
+                        "worker",
+                        candidate,
+                        |backend| {
+                            probe_steps.lock().unwrap().push(format!("ssh {backend}"));
+                            ssh_cli_preflight_error("claude", "devvm-arm", ssh_probe)
+                        },
+                        || Ok(Some(("cloud".into(), "sandbox-1".into()))),
+                        |_, _, argv| {
+                            probe_steps.lock().unwrap().push(argv[2].clone());
+                            Some(Ok((code, String::new())))
+                        },
+                    );
+                    let seen = (
+                        matches!(result, RetryCli::Warn(_)),
+                        matches!(result, RetryCli::Refuse(_)),
+                    );
+                    *probe_outcome.lock().unwrap() = Some(seen);
+                    result
+                },
+            )
+            .await;
+
+            assert_eq!(next, opens.then(|| "claude-seat".to_string()));
+            assert_eq!(*outcome.lock().unwrap(), Some((warns, !opens)));
+            let mut expected = vec!["credentials".to_string(), "ssh claude-seat".into()];
+            if opens {
+                expected.push(cli_check_argv("claude")[2].clone());
+            }
+            assert_eq!(*steps.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_retry_refused_by_the_credential_gate_is_not_preflighted() {
+        let next = retry_cli_gate("pi-seat", async { None }, |_| {
+            panic!("preflight ran without a cleared backend")
+        })
+        .await;
+        assert_eq!(next, None);
     }
 
     #[test]

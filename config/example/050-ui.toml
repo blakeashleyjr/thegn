@@ -1,0 +1,137 @@
+[ui]
+# TUI language: a BCP-47 code (e.g. "en-US", "ja-JP") or "auto". Selection
+# happens once at startup (restart to apply changes). Precedence is an explicit
+# value here, then non-empty LC_ALL, then non-empty LC_MESSAGES, then non-empty
+# LANG, then en-US. This does not localize CLI or machine-readable output.
+language = "auto"
+# Ask before removing a project (Alt+Shift+X, or the sidebar "Remove
+# project" action — both share one modal). The modal pre-selects the safe
+# "remove from thegn — keep all files"; deleting the branch worktree dirs
+# from disk is the explicit second choice. Set false to skip the prompt
+# (removal then keeps files; it never silently deletes from disk).
+confirm_delete_project = true
+# Ask before Ctrl+Q / quit closes thegn (daemon panes keep running). Signals and the CLI never ask.
+confirm_quit = true
+# Whether to display the full word for the mode chip (e.g., "Normal" instead of "N").
+full_mode_chip = true
+# Left-click outside an open detail popup (a stat/badge overlay, e.g. the
+# disk-usage popup) to dismiss it, just like pressing Escape. Set false to
+# require Esc.
+dismiss_overlay_on_click_outside = true
+# Sidebar project (repo) ordering: "manual" keeps your persisted order
+# (Ctrl+Alt+↑/↓); "attention" bubbles the project whose worktrees most need
+# you to the top (stable within a tier — equal-urgency projects keep their
+# manual order, so rows only move on a real state change). Worktree ordering
+# *within* a project is the separate sidebar sort mode (`s` opens the sort
+# menu: manual/name/recent/attention; manual — rows stay where you put them —
+# is the default).
+sidebar_project_sort = "manual"
+# Hold the sidebar's worktree order steady while you navigate it: for as long as
+# the sidebar has focus, and for ~2s after an Alt+↑/↓ (or Alt+<digit>) jump made
+# from a pane. Only the *computed* sorts can move a row on their own — attention
+# (tier ranks) and live (last-active time) — so this is a no-op under
+# manual/name/recent. The header chip appends "hold" while the order is frozen,
+# and it thaws the moment focus leaves the sidebar. Off = rows re-rank the
+# instant the underlying signal changes, including mid-keystroke.
+sidebar_freeze_sort = true
+# Sidebar TERMINALS section: "always" keeps the banner visible (with a
+# "no terminals" hint when empty) so the entry point never vanishes;
+# "nonempty" hides the whole section until a terminal exists.
+sidebar_terminals_section = "always"
+# Shift+Alt+↑/↓ (previous/next project) steps one ring: every project in
+# sidebar order, then every terminal host. By default the ring steps *past* any
+# project or host you have collapsed — a folded group is one you are not
+# working in, so navigation neither stops on it nor expands it. Set false to
+# visit every group, folded or not (the old behaviour, which un-collapsed the
+# group it landed on). When every other stop is collapsed the step still lands
+# on the immediate neighbour, so the keybind never goes dead.
+sidebar_nav_skips_collapsed = true
+sidebar_dividers = true  # alternate the background tint per project block, so two
+                         # abutting projects read as two (off = one uniform tint)
+# Pane fullscreen (Ctrl+Alt+z cycles tiled → maximize-in-chrome → full-window):
+# in the full-window stop the sidebar/panel/strip are hidden. These keep the
+# top masthead and bottom status bars respectively — set either false for a
+# more immersive (or fully borderless) fullscreen.
+fullscreen_keep_masthead = true
+fullscreen_keep_statusbar = true
+# Tab chips show the focused pane's terminal title (spinner glyphs stripped,
+# bare folder paths ignored) while the tab keeps its default numeric name; a
+# custom tab name always wins. Set false to keep numeric labels.
+tab_title_from_terminal = true
+# Worktree-row display in the sidebar. The main line is the dynamic name (the
+# OSC window title a running agent/shell sets), falling back to the branch name.
+# The right cluster carries, in order: the dirty status icon, the uncommitted
+# working-tree line stat (+adds in green / -dels in red, from [theme.hues]
+# green/red), the ↑ahead / ↓behind upstream counts, and a compact open-PR chip
+# (⬡N). Each is an independent toggle:
+sidebar_show_status_icon = true
+sidebar_show_diff_stat = true
+sidebar_show_ahead_behind = true
+sidebar_show_pr_chip = true
+sidebar_show_jj = true   # jujutsu-colocation marker (ĵ) when a repo has .jj/ beside .git/
+sidebar_show_submodules = true  # separate marker for dirty/moved submodule pointers
+# The detail line (branch name + more) hangs under a worktree row. "all" expands
+# every worktree row; "cursor" expands only
+# the highlighted row; "off" never shows it. The default is "all".
+sidebar_focus_detail = "all"
+# Show the detail line only while the sidebar is focused, or always (the default).
+sidebar_detail_when = "always"
+# Row badges count commits ahead of the repository's default branch; behind is
+# opt-in. `{n}` is replaced by the count and large counts render as 999+.
+sidebar_show_commits = true
+sidebar_show_behind_base = false
+sidebar_commit_badge = "{n}c"
+sidebar_behind_badge = "{n}b"
+# Ordered detail fields. The default is every field but stage and activity:
+# branch, commits, dirty, branch_stat, pr, ci (latest cached CI run:
+# pass/fail/run/pend, hidden while no run is cached), issue (the newest linked
+# issue id, +N when more are linked; read from the local link table, no fetch),
+# author (last commit's author), stash (repo-wide stash count, hidden at zero),
+# subject, age, upstream, env, sandbox, devcontainer, hibernated, mq, unread,
+# disk. Opt-in names are stage and activity. Narrow rows drop optional fields
+# first (see the sidebar help page for the exact elision order). Unknown entries warn and are
+# ignored; duplicates are ignored. Empty keeps only the branch fallback. Prefer
+# this list over the legacy toggles below.
+sidebar_detail_fields = ["branch", "commits", "dirty", "branch_stat", "pr", "ci", "issue", "author", "stash", "subject", "age", "upstream", "env", "sandbox", "devcontainer", "hibernated", "mq", "unread", "disk"]
+sidebar_detail_branch = true
+sidebar_detail_branch_stat = true
+sidebar_detail_pr = true
+# Override the marker glyphs. Empty = the built-ins (↑ / ↓ / ●, which degrade to
+# ^ / v / * under ASCII caps). A non-empty override is used verbatim and does NOT
+# ASCII-degrade — pick glyphs your terminal renders.
+sidebar_icon_ahead = ""
+sidebar_icon_behind = ""
+sidebar_icon_status = ""
+# Resting sidebar width in columns (clamped 12–200; default 32). Three other
+# things adjust it at runtime and all of them beat this key: `<` / `>` while the
+# sidebar is focused, Ctrl+Alt+, / Ctrl+Alt+. from anywhere, and dragging the
+# sidebar's right-hand separator with the mouse. All three share one ceiling of
+# ~half the window, and all persist — so this key sets the width a fresh install
+# starts at, not a cap.
+# sidebar_width = 32
+# Fraction of the window the Wide expand (`e`, sidebar focused) takes (clamped
+# 0.20–0.90; default 0.5). Never narrower than the resting width.
+# sidebar_wide_ratio = 0.5
+# External worktrees: git worktrees of a registered repo that thegn did not
+# create (outside its checkout layout and every [project.<slug>] worktree_roots
+# entry, and not filed into a folder). "group" folds them under one collapsible
+# "Other (N)" row per project (the default); "show" lists them among the
+# project's own rows; "hide" omits them. The active worktree is never hidden.
+sidebar_external_worktrees = "group"
+# Label of that group row, and whether it starts collapsed (toggling it is
+# remembered per project).
+sidebar_other_group_label = "Other"
+sidebar_other_group_collapsed = true
+# Additional harness-owned worktree patterns (`path:<glob>` or `branch:<glob>`).
+# Claude Code's `.claude/worktrees/agent-*` and `worktree-agent-*` are built in.
+# sidebar_harness_worktree_patterns = ["path:**/.codex/lanes/worker-*", "branch:agent/pi-*"]
+# Rows a sidebar group shows before "show more"; 0 = no limit. Per-group
+# overrides are keyed by the folder or group label.
+sidebar_group_row_limit = 7
+# sidebar_group_row_limits = { Other = 5 }
+# Loose worktrees sharing a batch token fold into one row once this many share it; 0 = off.
+sidebar_batch_group_min = 2
+# Days a finished pipeline stays in the sidebar's Pipelines section; 0 = never age out.
+# The worktree is never deleted (`wt prune` does that).
+sidebar_finished_pipeline_days = 7
+
