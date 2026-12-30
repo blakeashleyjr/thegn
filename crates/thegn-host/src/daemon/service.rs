@@ -2115,6 +2115,57 @@ impl DaemonService {
         let _ = self.events.send(Arc::new(frame)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
     }
 
+    /// Admit a session open in `worktree` (else `cwd`) against a removal or
+    /// rename holding that path exclusively. Keep the guard until the session
+    /// is registered: a rename then either refuses, or finds it in the table.
+    pub(crate) fn admit_session_open(
+        worktree: Option<&str>,
+        cwd: Option<&str>,
+    ) -> ControlResult<crate::worktree_admission::PaneAdmission> {
+        let root = worktree.or(cwd).filter(|path| !path.is_empty());
+        crate::worktree_admission::admit_pane_open(root.map(std::path::Path::new))
+            .map_err(|_| ControlError::Conflict("the worktree is being removed or renamed".into()))
+    }
+
+    /// Point every live session of a renamed worktree at its new path: the
+    /// table entry and its fork recipe under the sessions lock, a launch's
+    /// retained replay answer, then each actor's own copy.
+    pub(crate) async fn rekey_worktree_sessions(&self, rekey: super::session::WorktreeRekey) {
+        let rekey = Arc::new(rekey);
+        let mut actors = Vec::new();
+        {
+            let mut sessions = self.sessions.lock().await;
+            for entry in sessions.values_mut() {
+                if let Some(recipe) = entry.recipe.as_mut() {
+                    use thegn_core::session_fork::{DaemonRecipe, RawLaunchRecipe};
+                    let (DaemonRecipe::Raw(RawLaunchRecipe { cwd, worktree, .. })
+                    | DaemonRecipe::Agent { cwd, worktree, .. }) = recipe;
+                    rekey.apply(worktree, cwd);
+                }
+                if rekey.apply(&mut entry.meta.worktree, &mut entry.meta.cwd) {
+                    actors.push(entry.msg_tx.clone());
+                }
+            }
+        }
+        self.launches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .rekey_worktree(&rekey);
+        if actors.is_empty() {
+            return;
+        }
+        self.emit(EventFrame::Sessions);
+        // Not under the sessions lock: an actor tearing down takes that lock,
+        // so waiting for room in its mailbox there could deadlock.
+        for actor in actors {
+            // best-effort: a closed mailbox is an actor that already ended; its
+            // tombstone took the path from the table entry.
+            let _ = actor
+                .send(SessionMsg::RekeyWorktree(Arc::clone(&rekey)))
+                .await;
+        }
+    }
+
     /// Open a relay lease for a now-idle session (the actor signaled the last
     /// subscriber left). Called from the daemon run loop's idle listener.
     /// `grace_ms == 0` opens an UNTIMED lease (`expires_at: None`) — the
@@ -2945,6 +2996,9 @@ impl DaemonService {
                 fence_worktree,
             )
             .map_err(|error| ControlError::Conflict(error.to_string()))?;
+            // The same, for a worktree being removed or renamed.
+            let _admission =
+                Self::admit_session_open(spec.worktree.as_deref(), spec.cwd.as_deref())?;
 
             // The in-memory launch registry handles a lost response only
             // while this daemon lives. Once the stage row has a published

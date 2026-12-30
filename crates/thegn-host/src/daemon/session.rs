@@ -232,6 +232,8 @@ pub(crate) enum SessionMsg {
         pid: u32,
         reply: oneshot::Sender<Result<(), crate::pane_pty::PtyProcessRefusal>>,
     },
+    /// The session's worktree directory moved (`worktrees.rename`): follow it.
+    RekeyWorktree(Arc<WorktreeRekey>),
     Kill,
 }
 
@@ -326,7 +328,50 @@ pub(crate) struct LiveMeta {
     pub last_output_unix_secs: Option<i64>,
 }
 
-/// The static identity of a session, fixed at open.
+/// One completed worktree move, applied to every record that names the old path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeRekey {
+    /// Every spelling of the path the worktree had (registered, canonical).
+    pub old: Vec<String>,
+    pub new: String,
+}
+
+impl WorktreeRekey {
+    /// Rewrite a session's `worktree` when it names the moved one, and its
+    /// `cwd` when that lies in the moved directory. Returns whether either
+    /// changed.
+    pub(crate) fn apply(&self, worktree: &mut Option<String>, cwd: &mut Option<String>) -> bool {
+        let mut changed = false;
+        if let Some(path) = worktree
+            && self.old.contains(path)
+        {
+            path.clone_from(&self.new);
+            changed = true;
+        }
+        if let Some(path) = cwd
+            && let Some(rest) = self
+                .old
+                .iter()
+                .find_map(|old| std::path::Path::new(path.as_str()).strip_prefix(old).ok())
+        {
+            // Joining an empty remainder would leave a trailing separator.
+            let moved = if rest.as_os_str().is_empty() {
+                self.new.clone()
+            } else {
+                std::path::Path::new(&self.new)
+                    .join(rest)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            *path = moved;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// The identity of a session, fixed at open except for `worktree` and `cwd`,
+/// which follow a renamed worktree ([`WorktreeRekey`]).
 #[derive(Debug, Clone)]
 pub(crate) struct SessionMeta {
     pub id: String,
@@ -473,6 +518,10 @@ pub(crate) struct SessionActor {
     /// Separate from `attention_gen` because an answered hand must
     /// still leave its audit row: the trail records the ask.
     attention_raise_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Paths the worktree had while the current hand was up. The opt-in audit
+    /// row keeps the path it was written with, so lowering the hand resolves it
+    /// under these too.
+    attention_prior_worktrees: Vec<String>,
     osc: OscAttentionScanner,
     /// Scratch for the OSC scanner, reused so a hot output path allocates
     /// nothing in the overwhelmingly common no-signal case.
@@ -578,6 +627,7 @@ impl SessionActor {
             attention: None,
             attention_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             attention_raise_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            attention_prior_worktrees: Vec::new(),
             osc: OscAttentionScanner::new(),
             osc_signals: Vec::new(),
             last_state: PaneAgentState::Idle,
@@ -807,6 +857,7 @@ impl SessionActor {
                         let result = Self::on_resume(self.owned_process(&session_id, pid), pid).await;
                         let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
+                    Some(SessionMsg::RekeyWorktree(rekey)) => self.on_rekey_worktree(&rekey),
                     Some(SessionMsg::Kill) | None => break (None, false),
                 },
             }
@@ -910,13 +961,21 @@ impl SessionActor {
             let _ = reached.send(());
             let _ = release.await;
         }
-        let exit_result = self
-            .sessions
-            .lock()
-            .await
-            .get(&self.meta.id)
-            .map(|entry| Arc::clone(&entry.exit_result));
-        if let Some(exit_result) = exit_result {
+        let entry = self.sessions.lock().await.get(&self.meta.id).map(|entry| {
+            (
+                Arc::clone(&entry.exit_result),
+                entry.meta.worktree.clone(),
+                entry.meta.cwd.clone(),
+            )
+        });
+        if let Some((exit_result, worktree, cwd)) = entry {
+            // A worktree rename during teardown updates the table, but its
+            // message is never read: bury the session under its current path.
+            if self.meta.worktree != worktree {
+                let before = std::mem::replace(&mut self.meta.worktree, worktree);
+                self.attention_prior_worktrees.extend(before);
+            }
+            self.meta.cwd = cwd;
             *exit_result
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(exit_code);
@@ -1618,7 +1677,7 @@ impl SessionActor {
     /// Lower this session's raised hand in the shared `session_attention`
     /// table. Off-thread for the same reason the write is: the byte funnel and
     /// the actor loop must never block on SQLite.
-    fn clear_attention_row(&self) {
+    fn clear_attention_row(&mut self) {
         // Claim a generation on the actor loop BEFORE the delete is queued, so a
         // raise still waiting for a blocking slot sees the counter has moved and
         // declines to write. See [`Self::attention_gen`].
@@ -1626,17 +1685,72 @@ impl SessionActor {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let db = self.db.clone();
         let session = self.meta.id.clone();
-        let worktree = self.meta.worktree.clone().unwrap_or_default();
+        let mut worktrees = std::mem::take(&mut self.attention_prior_worktrees);
+        worktrees.push(self.meta.worktree.clone().unwrap_or_default());
         tokio::task::spawn_blocking(move || {
             use thegn_core::store::NotificationStore;
             let db = db.lock().expect("daemon db lock");
             if let Err(e) = db.clear_session_attention(&session) {
                 tracing::warn!(target: "thegn::daemon", "attention state clear failed: {e}");
             }
-            if let Err(e) =
-                db.mark_notification_read_by_source("agent_attention", &session, &worktree)
+            for worktree in &worktrees {
+                if let Err(e) =
+                    db.mark_notification_read_by_source("agent_attention", &session, worktree)
+                {
+                    tracing::warn!(target: "thegn::daemon", "attention notification resolve failed: {e}");
+                }
+            }
+        });
+    }
+
+    /// The worktree directory moved: follow it in the actor's own identity and
+    /// in the state it published under the old path.
+    fn on_rekey_worktree(&mut self, rekey: &WorktreeRekey) {
+        let before = self.meta.worktree.clone();
+        rekey.apply(&mut self.meta.worktree, &mut self.meta.cwd);
+        if self.meta.worktree == before {
+            return;
+        }
+        if self.error_state.error_active {
+            super::agent_error_cache::set(&self.meta.id, self.meta.worktree.clone(), true);
+        }
+        let Some(sig) = &self.attention else {
+            return;
+        };
+        // Re-file the raised hand. Claiming a generation makes a raise still
+        // queued with the old path decline its write, and a later answer makes
+        // this one decline: see [`Self::attention_gen`].
+        self.attention_prior_worktrees.extend(before);
+        let generation = self
+            .attention_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let mut row = thegn_core::osc_attention::SessionAttention {
+            session: self.meta.id.clone(),
+            worktree_path: self.meta.worktree.clone().unwrap_or_default(),
+            title: sig.title.clone().unwrap_or_default(),
+            body: sig.body.clone(),
+            since: thegn_core::util::now(),
+        };
+        let db = self.db.clone();
+        let attention_gen = self.attention_gen.clone();
+        tokio::task::spawn_blocking(move || {
+            use thegn_core::store::NotificationStore;
+            let db = db.lock().expect("daemon db lock");
+            if attention_gen.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
+            // Keep how long the hand has been up.
+            if let Some(filed) = db
+                .list_session_attention()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|filed| filed.session == row.session)
             {
-                tracing::warn!(target: "thegn::daemon", "attention notification resolve failed: {e}");
+                row.since = filed.since;
+            }
+            if let Err(e) = db.put_session_attention(&row) {
+                tracing::warn!(target: "thegn::daemon", "attention state re-file failed: {e}");
             }
         });
     }
@@ -5207,6 +5321,82 @@ mod tests {
             (0, 0),
             "stdin lowers the hand, inbox quiet"
         );
+    }
+
+    /// THE-4894: a raised hand follows its session to the renamed worktree, and
+    /// an answer still resolves the audit row filed under the old path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_raised_hand_follows_a_renamed_worktree() {
+        use thegn_core::store::NotificationStore;
+        let mut cfg = Config::default();
+        cfg.notifications.agent_attention_inbox = true;
+        let mut h = spawn_actor_cfg(
+            r"printf '\033]9;pick a branch\007'; cat",
+            None,
+            "claude",
+            cfg,
+        );
+        await_state(&mut h.feed, "blocked")
+            .await
+            .expect("OSC 9 must raise a blocked state");
+        assert_eq!(await_rows(&h, |rows| rows == (1, 1)).await, (1, 1));
+
+        h.msg_tx
+            .send(SessionMsg::RekeyWorktree(Arc::new(WorktreeRekey {
+                old: vec!["/wt/a".into()],
+                new: "/wt/b".into(),
+            })))
+            .await
+            .expect("actor alive");
+        let filed_under = |h: &Harness| {
+            h.db.lock()
+                .expect("db lock")
+                .list_session_attention()
+                .unwrap()
+                .into_iter()
+                .map(|row| row.worktree_path)
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while filed_under(&h) != ["/wt/b"] && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(filed_under(&h), ["/wt/b"]);
+
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"main\n".to_vec()))
+            .await
+            .expect("actor alive");
+        assert_eq!(await_rows(&h, |rows| rows == (0, 0)).await, (0, 0));
+    }
+
+    /// Only the moved worktree's own paths follow it: a sibling whose name
+    /// merely starts the same stays, and a cwd inside keeps its remainder.
+    #[test]
+    fn a_worktree_rekey_moves_whole_path_components_only() {
+        let rekey = WorktreeRekey {
+            old: vec!["/link/a".into(), "/wt/a".into()],
+            new: "/wt/b".into(),
+        };
+        let moved = |worktree: Option<&str>, cwd: Option<&str>| {
+            let (mut worktree, mut cwd) = (worktree.map(str::to_owned), cwd.map(str::to_owned));
+            let changed = rekey.apply(&mut worktree, &mut cwd);
+            (changed, worktree, cwd)
+        };
+        let some = |path: &str| Some(path.to_owned());
+        assert_eq!(
+            moved(Some("/wt/a"), Some("/wt/a/src")),
+            (true, some("/wt/b"), some("/wt/b/src"))
+        );
+        assert_eq!(
+            moved(Some("/link/a"), Some("/link/a")),
+            (true, some("/wt/b"), some("/wt/b"))
+        );
+        assert_eq!(
+            moved(Some("/wt/a-2"), Some("/wt/a-2/src")),
+            (false, some("/wt/a-2"), some("/wt/a-2/src"))
+        );
+        assert_eq!(moved(None, None), (false, None, None));
     }
 
     /// With the opt-in audit trail on, repeated signals from one session leave

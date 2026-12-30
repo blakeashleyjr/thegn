@@ -342,6 +342,12 @@ fn run_with_writer<'a>(
         let plan = thegn_core::session_fork::ForkRequest { source, options }
             .plan()
             .map_err(|error| ControlError::Conflict(error.to_string()))?;
+        // As `sessions.open`: held until the child is registered.
+        let _admission = {
+            let (thegn_core::session_fork::ForkPlan::Raw { worktree, cwd, .. }
+            | thegn_core::session_fork::ForkPlan::Harness { worktree, cwd, .. }) = &plan;
+            DaemonService::admit_session_open(worktree.as_deref(), cwd.as_deref())?
+        };
         let history = if spec.scrollback {
             if let Some(tx) = source_tx {
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();

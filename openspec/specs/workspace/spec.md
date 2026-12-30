@@ -492,6 +492,34 @@ rename proceeds.
 - **THEN** recovery rolls `tg` back to its old branch, clears the journal, and
   the requested rename to `tg/new` succeeds
 
+### Requirement: Live sessions follow a renamed worktree
+
+When the control API renames a worktree, the service SHALL hold the old path
+exclusively from before the move until its live sessions are updated. A session
+open or fork on the old path in that time MUST be refused as a conflict, and a
+rename MUST be refused as a conflict, changing nothing, while a session is
+still opening there. After the registry records the new path, every live session
+of the worktree MUST report the new path as its worktree, with a working
+directory inside the old path moved along, and the service SHALL publish the
+sessions event. A failed rename MUST leave session metadata unchanged.
+
+#### Scenario: A session follows the rename and ends with the worktree
+
+- **WHEN** a session is live in a worktree that is renamed, and the worktree is
+  then removed by its new path
+- **THEN** the session is listed under the new path after the rename and ends
+  with the removal
+
+#### Scenario: Open on the old path during a rename
+
+- **WHEN** a session is opened on the old path while the rename is in progress
+- **THEN** the open is refused as a conflict and the rename completes
+
+#### Scenario: Rename fails
+
+- **WHEN** the rename is refused or fails before the registry is updated
+- **THEN** every session still reports the worktree path it had
+
 ### Requirement: Failed creation placeholders restore a nearby focus
 
 When a focused worktree creation placeholder is removed after failure, thegn

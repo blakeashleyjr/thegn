@@ -208,6 +208,16 @@ impl LaunchRegistry {
         }
     }
 
+    /// Follow a renamed worktree in the answers a retry would be given. The
+    /// entry's own `worktree` stays: it identifies the original request.
+    pub(crate) fn rekey_worktree(&mut self, rekey: &super::session::WorktreeRekey) {
+        for entry in self.entries.values_mut() {
+            if let LaunchState::Opened(info) = &mut entry.state {
+                rekey.apply(&mut info.worktree, &mut info.cwd);
+            }
+        }
+    }
+
     fn commit(&mut self, id: &str, info: &SessionInfo) {
         if let Some(entry) = self.entries.get_mut(id) {
             entry.state = LaunchState::Opened(info.clone());

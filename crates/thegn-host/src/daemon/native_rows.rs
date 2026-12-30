@@ -963,10 +963,22 @@ impl DaemonService {
 
     /// `worktrees.rename`: `handlers::worktree_rename::rename_checked`, the
     /// blocking body of the TUI's rename, then the registry rewrite its
-    /// completion queues (`db.rename_worktree`).
+    /// completion queues (`db.rename_worktree`), then the live sessions follow
+    /// the worktree to its new path.
     pub(crate) async fn native_worktree_rename(
         &self,
         req: WorktreeRenameReq,
+    ) -> ControlResult<WorktreeInfo> {
+        self.rename_worktree_with(req, || {}).await
+    }
+
+    /// [`Self::native_worktree_rename`]; `before_move` runs on the blocking
+    /// thread once the old path is held and before anything moves, so a test
+    /// can hold the rename there.
+    async fn rename_worktree_with(
+        &self,
+        req: WorktreeRenameReq,
+        before_move: impl FnOnce() + Send + 'static,
     ) -> ControlResult<WorktreeInfo> {
         require_absolute(&req.worktree, "worktrees.rename")?;
         let to = req.to.trim().to_owned();
@@ -977,20 +989,7 @@ impl DaemonService {
             ));
         }
         check_ref(&to, "the new name")?;
-        let wanted = req.worktree.clone();
-        let (row, observed) = self
-            .with_db(move |db| {
-                let row = find_worktree(&db.worktrees()?, &wanted).cloned();
-                let observed = row.as_ref().map(|r| db.observe_merge_claim(&r.worktree));
-                Ok((row, observed))
-            })
-            .await?;
-        let row = row.ok_or_else(|| {
-            ControlError::NotFound(format!(
-                "worktree not registered with thegn: {}",
-                req.worktree
-            ))
-        })?;
+        let row = self.registered_worktree(&req.worktree).await?;
         if is_home(&row) {
             return Err(ControlError::InvalidArgument(
                 "the home worktree can't be renamed".into(),
@@ -1002,10 +1001,44 @@ impl DaemonService {
                 "renaming a remote worktree is not supported".into(),
             ));
         }
-        let observed = observed.unwrap_or_else(|| Ok(None));
+        // Hold the old path (registered and canonical spelling) exclusively from
+        // here until the sessions are rekeyed: no session opens on it meanwhile,
+        // and one still opening refuses the rename.
+        let registered = PathBuf::from(&row.worktree);
+        let canonical =
+            tokio::task::spawn_blocking(move || registered.canonicalize().unwrap_or(registered))
+                .await
+                .map_err(|e| join_error("worktrees.rename", e))?;
+        let admission = crate::worktree_admission::DestroyLock::try_acquire(&[
+            Path::new(&row.worktree),
+            &canonical,
+        ])
+        .map_err(|_| {
+            ControlError::Conflict(
+                "a session is opening in this worktree, or it is being removed or renamed; \
+                 nothing was changed"
+                    .into(),
+            )
+        })?;
+        let wanted = row.worktree.clone();
+        // Read under the hold: another rename or removal may have just finished.
+        let (row, observed) = self
+            .with_db(move |db| {
+                let row = db.worktrees()?.into_iter().find(|r| r.worktree == wanted);
+                let observed = row.as_ref().map(|r| db.observe_merge_claim(&r.worktree));
+                Ok(row.zip(observed))
+            })
+            .await?
+            .ok_or_else(|| {
+                ControlError::NotFound(format!(
+                    "worktree not registered with thegn: {}",
+                    req.worktree
+                ))
+            })?;
         let cfg = self.config.clone();
         let (root, old_path) = (PathBuf::from(&row.repo_root), row.worktree.clone());
-        let renamed = tokio::task::spawn_blocking(move || {
+        let (renamed, _admission) = tokio::task::spawn_blocking(move || {
+            before_move();
             // The live branch, as the TUI passes it: the registry's is only what
             // the worktree was created with.
             let old_branch = thegn_core::util::git_out_result(
@@ -1016,9 +1049,11 @@ impl DaemonService {
                 "worktrees.rename: the worktree has a detached HEAD, so there is no branch to rename"
                     .to_owned()
             })?;
-            Ok::<_, String>(crate::handlers::worktree_rename::rename_checked(
+            let renamed = crate::handlers::worktree_rename::rename_checked(
                 &root, &old_path, &old_branch, &to, &cfg, observed,
-            ))
+            );
+            // The hold rides with the move, so it outlasts a caller that leaves.
+            Ok::<_, String>((renamed, admission))
         })
         .await
         .map_err(|e| join_error("worktrees.rename", e))?
@@ -1043,6 +1078,14 @@ impl DaemonService {
             let (old, new, branch) = (row.worktree.clone(), new_path_s.clone(), want.clone());
             self.with_db(move |db| db.rename_worktree(&old, &new, &tab, &branch))
                 .await?;
+            self.rekey_worktree_sessions(super::session::WorktreeRekey {
+                old: vec![
+                    row.worktree.clone(),
+                    canonical.to_string_lossy().into_owned(),
+                ],
+                new: new_path_s.clone(),
+            })
+            .await;
         }
         self.views.roster_changed();
         Ok(WorktreeInfo {
@@ -2206,6 +2249,179 @@ mod tests {
             matches!(error, ControlError::NotFound(_)),
             "closed: {error:?}"
         );
+    }
+
+    /// [`rig`] with a registered `feat` checkout and renamed checkouts kept in
+    /// the fixture's own directory. Returns the feature checkout's path.
+    async fn rig_with_feature() -> (Rig, String) {
+        let mut r = rig().await;
+        let base = r.repo.parent().unwrap().to_path_buf();
+        let mut cfg = (*r.svc.config).clone();
+        cfg.worktrees_dir = base.join("checkouts").display().to_string();
+        r.svc.config = std::sync::Arc::new(cfg);
+        let wt = base.join("app-feat").display().to_string();
+        git(&r.repo, &["worktree", "add", "-q", "-b", "feat", &wt]);
+        let (root, row) = (r.root(), wt.clone());
+        r.svc
+            .with_db(move |db| db.put_worktree("app/feat", &root, &row, "feat", None, None))
+            .await
+            .unwrap();
+        (r, wt)
+    }
+
+    fn idle_shell(worktree: &str) -> thegn_svc::control::OpenSpec {
+        thegn_svc::control::OpenSpec {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "while :; do sleep 1; done".into(),
+            ],
+            cwd: Some(worktree.into()),
+            worktree: Some(worktree.into()),
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        }
+    }
+
+    fn rename_to(worktree: &str, to: &str) -> WorktreeRenameReq {
+        WorktreeRenameReq {
+            worktree: worktree.into(),
+            to: to.into(),
+        }
+    }
+
+    /// The listed `(worktree, cwd)` of the only session.
+    async fn only_session_paths(svc: &DaemonService) -> (Option<String>, Option<String>) {
+        let sessions = svc.list_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        (sessions[0].worktree.clone(), sessions[0].cwd.clone())
+    }
+
+    /// THE-4894: a live session follows its worktree through a rename, so a
+    /// later remove of the new path ends it.
+    #[tokio::test]
+    async fn a_live_session_follows_a_renamed_worktree_and_ends_with_it() {
+        use thegn_core::control_wire::EventFrame;
+        let (r, wt) = rig_with_feature().await;
+        let opened = r.svc.open(idle_shell(&wt)).await.unwrap();
+        let mut feed = r.svc.events.subscribe();
+
+        let renamed = r
+            .svc
+            .worktree_rename(rename_to(&wt, "renamed"))
+            .await
+            .unwrap();
+        assert_ne!(renamed.path, wt);
+        let new = Some(renamed.path.clone());
+        assert_eq!(only_session_paths(&r.svc).await, (new.clone(), new.clone()));
+        let mut published = false;
+        while let Ok(frame) = feed.try_recv() {
+            published |= matches!(*frame, EventFrame::Sessions);
+        }
+        assert!(published, "the sessions event is published");
+        {
+            use thegn_core::session_fork::{DaemonRecipe, RawLaunchRecipe};
+            let sessions = r.svc.sessions.lock().await;
+            let Some(DaemonRecipe::Raw(RawLaunchRecipe { cwd, worktree, .. })) =
+                &sessions[&opened.id].recipe
+            else {
+                panic!("raw recipe retained");
+            };
+            assert_eq!((worktree, cwd), (&new, &new), "a later fork starts there");
+        }
+
+        r.svc
+            .worktree_remove(WorktreeRemoveReq {
+                worktree: renamed.path,
+                delete_files: false,
+                force: false,
+            })
+            .await
+            .unwrap();
+        let ended = r
+            .svc
+            .wait(
+                &opened.id,
+                thegn_svc::control::WaitCondition::Exited,
+                Some(10_000),
+            )
+            .await
+            .unwrap();
+        assert!(ended.matched, "removing the new path ends the session");
+        assert_eq!(only_session_paths(&r.svc).await.0, new, "buried there too");
+    }
+
+    #[tokio::test]
+    async fn an_open_on_the_old_path_during_a_rename_is_a_conflict() {
+        let (r, wt) = rig_with_feature().await;
+        let source = r.svc.open(idle_shell(&wt)).await.unwrap();
+        let (held_tx, held) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let rename = r
+            .svc
+            .rename_worktree_with(rename_to(&wt, "renamed"), move || {
+                held_tx.send(()).unwrap();
+                released
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the test releases the rename");
+            });
+        let during = async {
+            held.await.unwrap();
+            assert!(Path::new(&wt).exists(), "held before the move");
+            let open = r.svc.open(idle_shell(&wt)).await;
+            let fork = r
+                .svc
+                .fork(thegn_svc::control::ForkSpec {
+                    session: source.id.clone(),
+                    ..Default::default()
+                })
+                .await;
+            release.send(()).unwrap();
+            (open, fork)
+        };
+        let (renamed, (open, fork)) = tokio::join!(rename, during);
+        assert!(matches!(open, Err(ControlError::Conflict(_))), "{open:?}");
+        assert!(matches!(fork, Err(ControlError::Conflict(_))), "{fork:?}");
+        let new = renamed.unwrap().path;
+        assert_eq!(only_session_paths(&r.svc).await.0, Some(new.clone()));
+        let reopened = r.svc.open(idle_shell(&new)).await.unwrap();
+        for id in [reopened.id, source.id] {
+            r.svc.kill(&id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_rename_leaves_session_metadata_unchanged() {
+        let (r, wt) = rig_with_feature().await;
+        let opened = r.svc.open(idle_shell(&wt)).await.unwrap();
+        let before = only_session_paths(&r.svc).await;
+        assert_eq!(before, (Some(wt.clone()), Some(wt.clone())));
+
+        // `main` is an ancestor of `main/x`, which Git cannot store beside it.
+        let error = r
+            .svc
+            .worktree_rename(rename_to(&wt, "main/x"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ControlError::FailedPrecondition(_)),
+            "{error:?}"
+        );
+        assert_eq!(only_session_paths(&r.svc).await, before);
+
+        // A session still opening refuses the rename before anything moves.
+        let opening = DaemonService::admit_session_open(Some(&wt), None).unwrap();
+        let error = r
+            .svc
+            .worktree_rename(rename_to(&wt, "renamed"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ControlError::Conflict(_)), "{error:?}");
+        drop(opening);
+        assert!(Path::new(&wt).exists());
+        assert_eq!(only_session_paths(&r.svc).await, before);
+        r.svc.kill(&opened.id).await.unwrap();
     }
 
     #[tokio::test]
