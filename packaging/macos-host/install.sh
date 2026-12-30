@@ -87,6 +87,22 @@ if [ "$mode" = uninstall ]; then
   exit 0
 fi
 
+# Preflight, before anything is created or changed. Over SSH the gui domain may
+# not exist and the login Keychain is usually locked for the SSH session.
+launchctl print "$domain" >/dev/null 2>&1 ||
+  die "no GUI login session for $(id -un) ($domain); nothing was changed.
+Log in as this user at the Mac's screen or by Screen Sharing and stay logged in. Then, if
+installing over SSH, unlock the login Keychain in the same SSH session and run this again:
+  security unlock-keychain \"$login_keychain\""
+# Only install writes to the Keychain. The upgrade lookup works while it is locked.
+if [ "$mode" = install ]; then
+  keychain_error="$(security show-keychain-info "$login_keychain" 2>&1 >/dev/null)" ||
+    die "the login Keychain is locked or unavailable: $keychain_error
+Nothing was changed. Log in as this user at the Mac's screen or by Screen Sharing, unlock the
+Keychain in the session that runs this script, and run it again:
+  security unlock-keychain \"$login_keychain\""
+fi
+
 if [ -z "$binary" ]; then
   binary="$(command -v thegn || true)"
 fi

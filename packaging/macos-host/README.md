@@ -63,9 +63,10 @@ bash packaging/macos-host/install.sh
 bash packaging/macos-host/smoke.sh
 ```
 
-`install.sh` creates the directories, stores a new seal key if the login Keychain has none, writes
-`~/.thegn-serve/config/config.toml` if it does not exist, renders and lints the plist, then
-bootstraps, enables and starts the agent. Options:
+`install.sh` first checks that the user has a GUI login session and that the login Keychain is
+unlocked, and stops without changing anything if not. It then creates the directories, stores a new
+seal key if the login Keychain has none, writes `~/.thegn-serve/config/config.toml` if it does not
+exist, renders and lints the plist, then bootstraps, enables and starts the agent. Options:
 
 - `--binary PATH`: the thegn to run. The default is `command -v thegn`. Prefer a stable path such
   as `/opt/homebrew/bin/thegn` over a versioned Cellar or Nix store path.
@@ -74,6 +75,29 @@ bootstraps, enables and starts the agent. Options:
 
 Pair a client from the Mac with `thegn pair new`, using the same `THEGN_CONFIG_DIR`,
 `XDG_STATE_HOME` and `THEGN_DIR` as the agent.
+
+### Installing over SSH
+
+The agent loads into `gui/<uid>`, which exists only while the serving user is logged in to the
+desktop. An SSH login does not create it, and the login Keychain is usually locked for an SSH
+session. On a headless Mac:
+
+1. Log in as the serving user at the screen or by Screen Sharing, and stay logged in. Locking the
+   screen is fine; logging out stops the agent.
+2. In the SSH session, check the login session, unlock the Keychain and install:
+
+   ```sh
+   launchctl print "gui/$(id -u)" >/dev/null && echo "GUI session present"
+   security unlock-keychain ~/Library/Keychains/login.keychain-db
+   bash packaging/macos-host/install.sh
+   bash packaging/macos-host/smoke.sh
+   ```
+
+`security unlock-keychain` prompts for the Keychain password, normally the user's login password.
+Do not pass it with `-p`, which puts it on a command line. `--upgrade` needs the GUI session too, but
+does not write to the Keychain, so it does not check that the Keychain is unlocked. For reboots, see
+the automatic login steps under
+[Why a LaunchAgent and not a LaunchDaemon](#why-a-launchagent-and-not-a-launchdaemon).
 
 ### Reaching it from the tailnet
 

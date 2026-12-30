@@ -22,6 +22,24 @@ recipe SHALL NOT change the serve contract.
 - **WHEN** the Mac reboots and the serving user logs in, automatically or by hand
 - **THEN** launchd starts the agent without manual steps
 
+### Requirement: Login session preflight
+
+Install and upgrade SHALL check that the user's `gui/<uid>` launchd domain
+exists, and install SHALL also check that the login Keychain is unlocked,
+before creating or changing anything. A failed check SHALL exit non-zero with
+instructions to log in at the screen or by Screen Sharing and to run
+`security unlock-keychain`.
+
+#### Scenario: Install over SSH without a GUI session
+
+- **WHEN** the operator installs over SSH and the user has no GUI login session
+- **THEN** the installer exits non-zero with that guidance and leaves no files behind
+
+#### Scenario: Install over SSH with a locked Keychain
+
+- **WHEN** the GUI session exists but the login Keychain is locked
+- **THEN** the installer exits non-zero with that guidance and leaves no files behind
+
 ### Requirement: Health bind stays on loopback or the tailnet
 
 The recipe renderer SHALL accept a bind only on a loopback address or, with an
