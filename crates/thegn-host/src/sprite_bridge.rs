@@ -1476,7 +1476,10 @@ async fn drive<L: ExecLink>(
             }
             StreamEnd::Dropped => {}
         }
-        let Some(sid) = session_id.as_deref().filter(|sid| is_valid_exec_session_id(sid)) else {
+        let Some(sid) = session_id
+            .as_deref()
+            .filter(|sid| is_valid_exec_session_id(sid))
+        else {
             return Err(Lost {
                 kind: LostKind::NoSession,
                 cause: format!("{STREAM_ENDED_PREFIX}; no exec session id to reattach to"),
@@ -2015,10 +2018,7 @@ mod tests {
                 "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n",
                 false,
             ),
-            (
-                "HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n",
-                false,
-            ),
+            ("HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n", false),
             (
                 "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n",
                 false,
@@ -2207,10 +2207,7 @@ mod tests {
         }
         for kind in [LostKind::Gone, LostKind::Stopped] {
             let line = tty_lost_line("d", &lost(kind, Some("s-1")), None);
-            assert!(
-                line.ends_with("thegn sprite-exec d --attach s-1"),
-                "{line}"
-            );
+            assert!(line.ends_with("thegn sprite-exec d --attach s-1"), "{line}");
         }
         for long in [false, true] {
             assert!(tty_reattach_notice("dev-1", "s-1", long).contains("session s-1"));

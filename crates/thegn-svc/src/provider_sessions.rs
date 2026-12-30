@@ -3,8 +3,8 @@
 //! <https://sprites.dev/api/sprites/exec> (GET /v1/sprites/{name}/exec).
 
 use super::{
-    CONTROL_TIMEOUT, ExecControl, ExecFrame, ExecSpec, ExecStderr, Provider, SpritesProvider, StderrTail,
-    StreamingExec, redacted_transport_error,
+    CONTROL_TIMEOUT, ExecControl, ExecFrame, ExecSpec, ExecStderr, Provider, SpritesProvider,
+    StderrTail, StreamingExec, redacted_transport_error,
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -478,8 +478,10 @@ mod tests {
         (provider, server)
     }
 
-    const ROSTER_DOWN: &str = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-    const ROSTER_WITHOUT_TTY: &str = "HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\n[{\"id\":\"s-1\"}]";
+    const ROSTER_DOWN: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    const ROSTER_WITHOUT_TTY: &str =
+        "HTTP/1.1 200 OK\r\ncontent-length: 14\r\nconnection: close\r\n\r\n[{\"id\":\"s-1\"}]";
 
     /// THE-4683: `--attach` on a lost pane must not decode its raw output as
     /// tagged frames, nor type a stdin-EOF byte (Ctrl-D) into its shell.
