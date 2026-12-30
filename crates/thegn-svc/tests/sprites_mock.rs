@@ -248,6 +248,8 @@ fn serve_delete_mock(
                 return;
             }
             let method = line.split_whitespace().next().unwrap_or("").to_string();
+            // No creation marker on these sprites.
+            let marker_read = line.contains("/fs/read");
             // Drain the headers so the client's request completes cleanly.
             loop {
                 let mut h = String::new();
@@ -267,7 +269,7 @@ fn serve_delete_mock(
                     *a.lock().unwrap() = true;
                     ("204 No Content", b"")
                 }
-            } else if *a.lock().unwrap() {
+            } else if marker_read || *a.lock().unwrap() {
                 ("404 Not Found", b"no route")
             } else if get_status.starts_with("200") {
                 (get_status, b"{}")
@@ -847,7 +849,12 @@ fn transport_errors_never_echo_the_endpoint_url() {
             ))
             .unwrap_err(),
         ),
+        // Refused on the unreadable creation marker, then forced past it.
         ("destroy", rt.block_on(p.destroy("tgtest1")).unwrap_err()),
+        (
+            "forced destroy",
+            rt.block_on(p.destroy_forced("tgtest1")).unwrap_err(),
+        ),
     ];
     let (fresh, _fresh_ledger) = scoped(&base, "newone");
     let create = rt.block_on(fresh.create()).unwrap_err();
@@ -1209,10 +1216,12 @@ fn sprites2_core_create_exec_and_write_use_the_versioned_contract() {
     assert_eq!(output, "v2 output\n");
     rt().block_on(provider.write_exec("tgtest1", "/workspace/run", b"script"))
         .unwrap();
+    // The mock's exec answers every marker read with an unrelated failure, so
+    // only the rollback of this new create may delete it.
     rt().block_on(
         provider
             .with_destroy_confirm(Duration::from_secs(1), Duration::from_millis(1))
-            .destroy("tgtest1"),
+            .destroy_new_create("tgtest1"),
     )
     .unwrap();
 

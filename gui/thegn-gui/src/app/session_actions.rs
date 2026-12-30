@@ -116,32 +116,30 @@ impl App {
     }
 
     /// The answer to a profile read: it opens the picker it was asked for, or
-    /// is a drawer's gate (see `drawer_ops`), or is stale and dropped.
+    /// is stale and dropped.
     pub(super) fn on_sandbox_profile_read(
         &mut self,
         req: u64,
-        worktree: String,
+        worktree: &str,
         result: Result<Option<String>, String>,
-        fx: &mut Vec<Effect>,
     ) {
         let wanted = self.sandbox_pick.clone().filter(|(r, path, _)| {
             *r == req && *path == worktree && self.surfaces.reqs.accepts(ReqKind::SandboxPick, req)
         });
-        if let Some((_, path, branch)) = wanted {
-            self.sandbox_pick = None;
-            // Whatever the user opened while the read was out stays.
-            if self.dialog.is_some() || self.palette.is_some() || self.surfaces.overlay.is_some() {
-                return;
-            }
-            let current = match result {
-                Ok(Some(profile)) => SandboxCurrent::Pinned(profile),
-                Ok(None) => SandboxCurrent::Unpinned,
-                Err(_) => SandboxCurrent::Unknown,
-            };
-            self.open_dialog(Dialog::sandbox_profile(&path, &branch, current));
+        let Some((_, path, branch)) = wanted else {
+            return;
+        };
+        self.sandbox_pick = None;
+        // Whatever the user opened while the read was out stays.
+        if self.dialog.is_some() || self.palette.is_some() || self.surfaces.overlay.is_some() {
             return;
         }
-        self.on_drawer_gate(req, &worktree, &result, fx);
+        let current = match result {
+            Ok(Some(profile)) => SandboxCurrent::Pinned(profile),
+            Ok(None) => SandboxCurrent::Unpinned,
+            Err(_) => SandboxCurrent::Unknown,
+        };
+        self.open_dialog(Dialog::sandbox_profile(&path, &branch, current));
     }
 
     /// The picker's Apply: nothing for "no change"; a change that lowers

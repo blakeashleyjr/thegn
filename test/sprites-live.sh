@@ -759,7 +759,7 @@ checkpoint_restored() {
     if [ -f "$err" ]; then sed 's/^/  /' "$err" >&2; fi
     return 1
   fi
-  if ! out="$(in_repo "$THEGN_BIN" "${MIN_RAM_SET[@]}" env restore "$CHECKPOINT_ID" 2>"$err")"; then
+  if ! out="$(in_repo "$THEGN_BIN" "${MIN_RAM_SET[@]}" env restore --force "$CHECKPOINT_ID" 2>"$err")"; then
     echo "env restore stderr:" >&2
     sed 's/^/  /' "$err" >&2
     return 1

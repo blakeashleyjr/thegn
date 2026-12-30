@@ -7,9 +7,9 @@
 // `pair_via` works over any transport.
 mod browser;
 pub use browser::{
-    PAIR_PATH, PairedToken, PairingLink, TICKET_SUBPROTOCOL_PREFIX, WS_SUBPROTOCOL, WS_TICKET_PATH,
-    WebOrigin, WsTicket, pair_request, pair_via, parse_pair_response, parse_ws_ticket,
-    ticket_subprotocols, ws_ticket_request,
+    PAIR_PATH, PairedDevicePolicy, PairedToken, PairingLink, TICKET_SUBPROTOCOL_PREFIX,
+    WS_SUBPROTOCOL, WS_TICKET_PATH, WebOrigin, WsTicket, pair_request, pair_via,
+    parse_pair_response, parse_ws_ticket, ticket_subprotocols, ws_ticket_request,
 };
 
 // Pure guards and decisions the transports and the app share (see each
@@ -108,7 +108,7 @@ pub use native::{
 
 // The control API over a persistent Iroh connection (`--features iroh`).
 #[cfg(all(feature = "iroh", not(target_arch = "wasm32")))]
-mod iroh_transport;
+pub mod iroh_transport;
 #[cfg(all(feature = "iroh", not(target_arch = "wasm32")))]
 pub use iroh_transport::{IROH_CONTROL_ALPN, IrohRelay, IrohTransport, iroh_transport};
 

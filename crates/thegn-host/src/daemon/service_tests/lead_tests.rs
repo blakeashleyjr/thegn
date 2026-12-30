@@ -482,6 +482,74 @@ fn lead_open_budget_refuses_over_budget_and_unreadable_usage() {
 }
 
 #[test]
+fn a_leads_review_and_fix_opens_draw_no_daily_spawn() {
+    use thegn_core::automation_budget::{BudgetRefusal, Budgets};
+    use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+    use thegn_core::store::AutomationStore;
+    let db = Db::open_memory().unwrap();
+    let now_ms = thegn_core::util::now_ms();
+    let budgets = Budgets {
+        max_concurrent_lanes: 1,
+        max_spawns_per_day: 1,
+    };
+    let put = |issue: &str, worktree: &str| {
+        db.put_agent_dispatch(NewDispatch::new(issue, worktree, "coder"))
+            .unwrap()
+    };
+    // One Lead open: recorded, admitted, spawned, bound, finished.
+    let run_stage = |session: &str| {
+        let row = put("linear:THE-1", "/wt/1");
+        let run = admit_lead_open(&db, &budgets, Some(row), session, now_ms)
+            .unwrap()
+            .unwrap_or_else(|refusal| panic!("{session}: {refusal}"));
+        db.finish_automation_run(run, "succeeded", None, None, now_ms / 1000)
+            .unwrap();
+        assert!(db.bind_dispatch_session(row, session).unwrap());
+        row
+    };
+    for session in ["coder", "review", "fix"] {
+        let row = run_stage(session);
+        assert_eq!(db.automation_budget_usage(now_ms).unwrap().spawns_24h, 1);
+        db.update_dispatch_status(row, AgentDispatchStatus::Done)
+            .unwrap();
+    }
+    // The lane is finished, so only the daily limit refuses a second one.
+    let other = put("linear:THE-2", "/wt/2");
+    assert_eq!(
+        admit_lead_open(&db, &budgets, Some(other), "other", now_ms).unwrap(),
+        Err(BudgetRefusal::SpawnsPerDay { limit: 1, used: 1 })
+    );
+}
+
+#[test]
+fn a_leads_new_lane_shares_the_cap_with_manual_launches() {
+    use thegn_core::automation_budget::{BudgetRefusal, Budgets};
+    use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+    let db = Db::open_memory().unwrap();
+    let now_ms = thegn_core::util::now_ms();
+    let manual = db
+        .put_agent_dispatch(NewDispatch::new("linear:THE-1", "/wt/1", "coder"))
+        .unwrap();
+    db.update_dispatch_status(manual, AgentDispatchStatus::Running)
+        .unwrap();
+    let budgets = Budgets {
+        max_concurrent_lanes: 1,
+        max_spawns_per_day: 9,
+    };
+    let refusal = admit_lead_open(&db, &budgets, None, "s", now_ms)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        refusal,
+        BudgetRefusal::ConcurrentLanes {
+            limit: 1,
+            active: 1
+        }
+    );
+    assert!(refusal.to_string().contains("max_concurrent_lanes"));
+}
+
+#[test]
 fn lead_manual_open_is_budgeted_after_the_postcheck_and_before_the_launch() {
     let source = include_str!("../service.rs");
     // Split at the test module: test-only impls sit above it.
