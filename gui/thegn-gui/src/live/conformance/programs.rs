@@ -236,7 +236,11 @@ fn any_other_launch_failure_is_reported_and_opens_nothing() {
         for (why, reply) in [
             (
                 "no sandbox",
-                refusal(412, "failed_precondition", "failed precondition: no sandbox"),
+                refusal(
+                    412,
+                    "failed_precondition",
+                    "failed precondition: no sandbox",
+                ),
             ),
             (
                 "device policy",
