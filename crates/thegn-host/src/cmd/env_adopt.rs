@@ -41,6 +41,11 @@ pub struct AdoptArgs {
 pub(crate) trait AdoptApi {
     /// The ownership scope (`None` = no controller id or account fingerprint).
     fn scope(&self) -> Option<OwnerScope>;
+    /// The account this env's older records may still be under
+    /// (`SpritesProvider::unversioned_account`).
+    fn unversioned_account(&self) -> Option<String> {
+        None
+    }
     /// `GET /v1/sprites/{name}` (`None` = 404).
     fn inspect(&self, name: &str) -> Result<Option<SpriteInfo>>;
 }
@@ -50,6 +55,10 @@ struct LiveAdopt(thegn_svc::provider::SpritesProvider);
 impl AdoptApi for LiveAdopt {
     fn scope(&self) -> Option<OwnerScope> {
         self.0.scope().cloned()
+    }
+
+    fn unversioned_account(&self) -> Option<String> {
+        self.0.unversioned_account().map(str::to_string)
     }
 
     fn inspect(&self, name: &str) -> Result<Option<SpriteInfo>> {
@@ -156,10 +165,22 @@ pub(crate) fn adopt(
     let Some(info) = api.inspect(name)? else {
         bail!("no sprite named {name} in this Sprites account");
     };
+    // This host's own record from before the account named the API version does
+    // not say which version made the sprite; the confirmation settles it.
+    let from = api
+        .unversioned_account()
+        .unwrap_or_else(|| scope.account.clone());
+    let older = ledger::older_record(&scope, &from, name)
+        .with_context(|| format!("env adopt: cannot adopt {}", cell(name)))?;
     // A record held by another controller, account or provider (or an
     // unreadable one) makes `ledger::adopt` refuse: refuse here, before the
     // typed confirmation, rather than after it.
-    let already = ledger::check_adoptable(&scope, name).map_err(|error| {
+    let check = if older.is_some() {
+        Ok(false)
+    } else {
+        ledger::check_adoptable(&scope, name)
+    };
+    let already = check.map_err(|error| {
         let detail = format!("{error:#}");
         if detail.contains("another controller/account")
             || detail.contains("another provider")
@@ -204,10 +225,20 @@ pub(crate) fn adopt(
             bail!("env adopt: the typed name does not match {name}; nothing adopted");
         }
     }
+    let settled = match &older {
+        Some(record) => {
+            if !ledger::claim_unversioned(&scope, &from, record)? {
+                bail!("env adopt: the record for {name} changed meanwhile; run the command again");
+            }
+            true
+        }
+        None => false,
+    };
     let cap = usize::try_from(max_instances).unwrap_or(usize::MAX);
+    // Also upgrades a settled record whose create had an ambiguous outcome.
     let outcome = match ledger::adopt(&scope, name, cap)? {
-        AdoptOutcome::Adopted => "adopted",
-        AdoptOutcome::AlreadyOurs => "already_ours",
+        AdoptOutcome::AlreadyOurs if !settled => "already_ours",
+        AdoptOutcome::Adopted | AdoptOutcome::AlreadyOurs => "adopted",
     };
     Ok(AdoptReport {
         name: info.name,
@@ -251,12 +282,17 @@ mod tests {
 
     struct Fake {
         scope: Option<OwnerScope>,
+        unversioned: Option<String>,
         sprite: Option<SpriteInfo>,
     }
 
     impl AdoptApi for Fake {
         fn scope(&self) -> Option<OwnerScope> {
             self.scope.clone()
+        }
+
+        fn unversioned_account(&self) -> Option<String> {
+            self.unversioned.clone()
         }
 
         fn inspect(&self, name: &str) -> Result<Option<SpriteInfo>> {
@@ -274,6 +310,7 @@ mod tests {
     fn fake() -> Fake {
         Fake {
             scope: Some(scope()),
+            unversioned: None,
             sprite: Some(SpriteInfo {
                 name: "sx-dash".into(),
                 status: "cold\x1b[2J".into(),
@@ -366,6 +403,40 @@ mod tests {
         let (result, _, asked) = run_with(&fake(), &args(false), 0, None);
         assert_eq!(result.unwrap().outcome, "already_ours");
         assert_eq!(asked, 0, "already ours needs no confirmation");
+    }
+
+    /// THE-4682: adoption is the explicit way to say which API version an older
+    /// record belongs to, and it needs the confirmation.
+    #[test]
+    fn adopt_settles_an_older_record_under_the_chosen_api_version() {
+        let versioned = OwnerScope {
+            account: "acct1-adopt-v2".into(),
+            ..scope()
+        };
+        for target in [scope(), versioned] {
+            let _state = thegn_core::testenv::IsolatedState::new();
+            ledger::adopt(&scope(), "sx-dash", 0).unwrap();
+            let mut older = registry::read_checked("sx-dash").unwrap().unwrap();
+            older.intent_id = None;
+            registry::write(&older).unwrap();
+            let mut api = fake();
+            api.unversioned = (target != scope()).then(|| scope().account);
+            api.scope = Some(target.clone());
+
+            let (result, _, asked) = run_with(&api, &args(false), 0, None);
+            assert!(result.is_err(), "no confirmation, no change");
+            assert_eq!(asked, 1);
+            assert_eq!(
+                registry::read_checked("sx-dash").unwrap().as_ref(),
+                Some(&older)
+            );
+
+            let (result, _, _) = run_with(&api, &args(false), 0, Some("sx-dash\n"));
+            assert_eq!(result.unwrap().outcome, "adopted");
+            let settled = registry::read_checked("sx-dash").unwrap().unwrap();
+            assert_eq!(settled.account, target.account);
+            assert!(!ledger::is_unresolved(&settled));
+        }
     }
 
     #[test]

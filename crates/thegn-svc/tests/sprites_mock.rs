@@ -1607,25 +1607,103 @@ fn create_refuses_an_echoed_name_that_differs() {
     assert_eq!(ledger_state(&ledger, "newone"), None);
 }
 
-/// THE-4682: a record written before the account named the API version is moved
-/// to API version 2's account once that version is seen to hold the sprite.
-#[test]
-fn api_version_2_claims_its_older_record_before_reuse() {
-    let mock = start_mock();
-    let (older, ledger) = scoped(&mock.base_url, "tgtest1");
-    let base = scope().account;
-    thegn_svc::sprites::ledger::adopt_at(ledger.path(), &scope(), "tgtest1", 0).unwrap();
-    let versioned = OwnerScope {
+/// The account API version 2 has when `scope()`'s is the one without a version.
+fn versioned_scope() -> OwnerScope {
+    OwnerScope {
         owner: scope().owner,
         account: "acct1-sprites-mock-v2".into(),
-    };
+    }
+}
+
+/// Write `name`'s record as a build from before the account named the API
+/// version did, and return it.
+fn write_older_record(
+    ledger: &std::path::Path,
+    name: &str,
+) -> thegn_svc::vps::registry::VpsRecord {
+    use thegn_svc::vps::registry;
+    thegn_svc::sprites::ledger::adopt_at(ledger, &scope(), name, 0).unwrap();
+    let mut record = registry::read_checked_at(ledger, name).unwrap().unwrap();
+    record.intent_id = None;
+    registry::write_at(ledger, &record).unwrap();
+    assert!(thegn_svc::sprites::ledger::is_unresolved(&record));
+    record
+}
+
+/// THE-4682: a record written before the account named the API version moves to
+/// version 2's account on the sprite's own creation marker, and only then.
+///
+/// The mock serves files over version 1's endpoints only; the decision depends
+/// on the scope, not on the transport.
+#[test]
+fn api_version_2_claims_its_older_record_only_on_the_sprites_own_marker() {
+    // Another controller's marker is no proof even once its lease has lapsed.
+    let own = scope().owner;
+    for (marker, claimed) in [
+        (Some(own.as_str()), true),
+        (Some("ctl-other-instance"), false),
+        (None, false),
+    ] {
+        let mock = start_mock();
+        if let Some(owner) = marker {
+            stamp_marker(&mock.base_url, "tgtest1", owner, 0);
+        }
+        let (older, ledger) = scoped(&mock.base_url, "tgtest1");
+        let record = write_older_record(ledger.path(), "tgtest1");
+        let provider = older
+            .with_scope(versioned_scope())
+            .with_unversioned_account(scope().account);
+        let result = rt().block_on(Provider::Sprites(provider).ensure_exists("tgtest1"));
+        assert_eq!(result.is_ok(), claimed, "{marker:?}: {result:?}");
+        let after = thegn_svc::vps::registry::read_checked_at(ledger.path(), "tgtest1")
+            .unwrap()
+            .unwrap();
+        if claimed {
+            assert_eq!(after.account, versioned_scope().account);
+        } else {
+            assert_eq!(after, record, "{marker:?}: the record stays put");
+        }
+    }
+}
+
+/// THE-4682: version 2 has an unrelated sprite of the recorded name. Destroying
+/// it through version 2 is refused and the record is not touched.
+#[test]
+fn api_version_2_never_deletes_a_same_name_sprite_on_an_older_record() {
+    let (base_url, deletes) = start_delete_mock_get(0, "200 OK");
+    let (older, ledger) = scoped(&base_url, "sx-v1");
+    let record = write_older_record(ledger.path(), "sx-v1");
     let provider = older
         .with_api_version(2)
-        .with_scope(versioned.clone())
-        .with_unversioned_account(base);
+        .with_scope(versioned_scope())
+        .with_unversioned_account(scope().account);
+    rt().block_on(provider.destroy("sx-v1"))
+        .expect_err("a name is no proof of ownership");
+    assert_eq!(*deletes.lock().unwrap(), 0, "no DELETE without proof");
+    assert_eq!(
+        thegn_svc::vps::registry::read_checked_at(ledger.path(), "sx-v1").unwrap(),
+        Some(record)
+    );
+}
+
+/// THE-4682: reusing a sprite on an older record alone must not stamp it, or
+/// the stamp would later pass for proof of the record's API version.
+#[test]
+fn reuse_on_an_unresolved_record_writes_no_marker() {
+    let mock = start_mock();
+    let (provider, ledger) = scoped(&mock.base_url, "tgtest1");
+    let record = write_older_record(ledger.path(), "tgtest1");
     rt().block_on(Provider::Sprites(provider).ensure_exists("tgtest1"))
         .unwrap();
-    thegn_svc::sprites::ledger::prove_owned_at(ledger.path(), &versioned, "tgtest1", &[]).unwrap();
+    let requests = mock.recorded.lock().unwrap().clone();
+    assert!(
+        requests.iter().all(|request| request.method == "GET"),
+        "{requests:?}"
+    );
+    assert_eq!(
+        thegn_svc::vps::registry::read_checked_at(ledger.path(), "tgtest1").unwrap(),
+        Some(record)
+    );
 }
 
 /// THE-4682: markers stamped before the account named the API version still
@@ -1636,12 +1714,7 @@ fn api_version_2_accepts_its_older_creation_marker() {
         let mock = start_mock();
         stamp_marker(&mock.base_url, "tgtest1", "ctl-other-instance", 0);
         let (older, ledger) = scoped(&mock.base_url, "tgtest1");
-        let versioned = OwnerScope {
-            owner: scope().owner,
-            account: "acct1-sprites-mock-v2".into(),
-        };
-        // The mock serves files over version 1's endpoints only; the marker
-        // decision depends on the scope, not on the transport.
+        let versioned = versioned_scope();
         let provider = older
             .with_scope(versioned.clone())
             .with_unversioned_account(base);
@@ -1660,13 +1733,10 @@ fn api_version_2_accepts_its_older_creation_marker() {
 fn api_version_2_leaves_an_older_record_whose_sprite_it_lacks() {
     let (base_url, deletes) = start_delete_mock_get(0, "404 Not Found");
     let (older, ledger) = scoped(&base_url, "sx-v1");
-    thegn_svc::sprites::ledger::adopt_at(ledger.path(), &scope(), "sx-v1", 0).unwrap();
+    write_older_record(ledger.path(), "sx-v1");
     let provider = older
         .with_api_version(2)
-        .with_scope(OwnerScope {
-            owner: scope().owner,
-            account: "acct1-sprites-mock-v2".into(),
-        })
+        .with_scope(versioned_scope())
         .with_unversioned_account(scope().account);
     rt().block_on(provider.destroy("sx-v1")).unwrap();
     assert_eq!(*deletes.lock().unwrap(), 0, "no DELETE without proof");

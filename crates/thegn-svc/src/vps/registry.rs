@@ -321,6 +321,8 @@ pub struct VpsRecord {
     /// Unix seconds at intent time (the reaper's stale-`creating` clock).
     pub created_at: i64,
     /// Optional identity distinguishing this reservation from same-second replacements.
+    /// Sprites records keep a prefix of it once ready, which says that their
+    /// account names the API version (see `sprites::ledger::is_unresolved`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]

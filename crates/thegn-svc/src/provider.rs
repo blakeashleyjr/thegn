@@ -1083,50 +1083,89 @@ impl SpritesProvider {
             .filter(|base| *base != scope.account)
     }
 
-    /// Move `name`'s record from the unversioned account to this one when this
-    /// API generation has the sprite. A record whose sprite is not here may be
-    /// another generation's and is left alone. Best effort: on any failure the
-    /// record stays put and the ownership proof that follows refuses.
-    async fn claim_unversioned_record(&self, name: &str) {
-        let (Some(scope), Some(from)) = (self.scope.clone(), self.unversioned_account()) else {
-            return;
-        };
-        let (dir, from) = (self.ledger_dir(), from.to_string());
-        let older = crate::sprites::ledger::OwnerScope {
-            owner: scope.owner.clone(),
-            account: from.clone(),
-        };
-        let recorded = {
-            let (dir, name) = (dir.clone(), name.to_string());
+    /// The account an older record of this provider would be under.
+    fn older_account(&self, scope: &crate::sprites::ledger::OwnerScope) -> String {
+        self.unversioned_account()
+            .unwrap_or(&scope.account)
+            .to_string()
+    }
+
+    /// The record an older build wrote for `name`, when the sprite this API
+    /// generation holds under that name carries this controller's own creation
+    /// marker. The name alone proves nothing: another generation, or another
+    /// person, may have a sprite of the same name. `None` also when the marker
+    /// cannot be read. Reads one file on the sprite, and only when there is such
+    /// a record; never writes.
+    pub async fn older_record_evidence(
+        &self,
+        name: &str,
+    ) -> Option<crate::vps::registry::VpsRecord> {
+        let scope = self.scope.clone()?;
+        let from = self.older_account(&scope);
+        let record = {
+            let (dir, scope, from, name) = (
+                self.ledger_dir(),
+                scope.clone(),
+                from.clone(),
+                name.to_string(),
+            );
             tokio::task::spawn_blocking(move || {
-                crate::sprites::ledger::scoped_record_at(&dir, &older, &name)
+                crate::sprites::ledger::older_record_at(&dir, &scope, &from, &name)
             })
             .await
+            .ok()?
+            .ok()??
         };
-        if !matches!(recorded, Ok(Ok(Some(_)))) {
-            return;
+        if record.state != "ready" {
+            return None;
         }
-        match self.inspect(name).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return,
+        match ProviderFiles::read(self, name, crate::sprites::marker::MARKER_PATH).await {
+            Ok(bytes) => crate::sprites::marker::stamped_by(
+                &bytes,
+                &scope.owner,
+                &[from.as_str(), scope.account.as_str()],
+                name,
+            )
+            .then_some(record),
             Err(error) => {
-                tracing::debug!(target: "thegn::sprites", sprite = %name, "older ledger record not claimed: {error:#}");
-                return;
+                tracing::debug!(target: "thegn::sprites", sprite = %name, "older ledger record has no readable creation marker: {error:#}");
+                None
             }
         }
-        let owned_name = name.to_string();
+    }
+
+    /// Settle `record`, returned by [`Self::older_record_evidence`], as this
+    /// account's. `false` = it was left alone (replaced meanwhile, or the ledger
+    /// could not be written).
+    pub async fn claim_older_record(&self, record: crate::vps::registry::VpsRecord) -> bool {
+        let Some(scope) = self.scope.clone() else {
+            return false;
+        };
+        let from = self.older_account(&scope);
+        let (dir, name) = (self.ledger_dir(), record.name.clone());
         let claimed = tokio::task::spawn_blocking(move || {
-            crate::sprites::ledger::claim_unversioned_at(&dir, &scope, &from, &owned_name)
+            crate::sprites::ledger::claim_unversioned_at(&dir, &scope, &from, &record)
         })
         .await;
         match claimed {
-            Ok(Ok(_)) => {}
+            Ok(Ok(moved)) => moved,
             Ok(Err(error)) => {
                 tracing::warn!(target: "thegn::sprites", sprite = %name, error = %format!("{error:#}"), "sprites: older ledger record could not be moved to its API version's account");
+                false
             }
             Err(error) => {
                 tracing::warn!(target: "thegn::sprites", %error, "sprites: ledger worker failed");
+                false
             }
+        }
+    }
+
+    /// Settle `name`'s older record as this account's when the sprite proves it.
+    /// Otherwise the record stays put and the ownership proof that follows
+    /// decides.
+    async fn resolve_older_record(&self, name: &str) {
+        if let Some(record) = self.older_record_evidence(name).await {
+            self.claim_older_record(record).await;
         }
     }
 
@@ -1632,6 +1671,19 @@ impl SpritesProvider {
         let Some(scope) = self.scope.as_ref() else {
             return;
         };
+        // The marker is what settles an older record's API generation, so it is
+        // never written on the strength of such a record.
+        let (dir, owned_name) = (self.ledger_dir(), name.to_string());
+        let recorded = tokio::task::spawn_blocking(move || {
+            crate::vps::registry::read_checked_at(&dir, &owned_name)
+        })
+        .await;
+        if let Ok(Ok(Some(record))) = &recorded
+            && crate::sprites::ledger::is_unresolved(record)
+        {
+            tracing::debug!(target: "thegn::sprites", sprite = %name, "creation marker not written: the ledger record's API version is unknown");
+            return;
+        }
         let bytes = crate::sprites::marker::encode(scope, name, thegn_core::util::now());
         if let Err(error) =
             ProviderFiles::write(self, name, crate::sprites::marker::MARKER_PATH, &bytes).await
@@ -1657,7 +1709,7 @@ impl SpritesProvider {
                 "sprites: no controller id; refusing to use sprite {name}, which this host cannot prove it created"
             )
         })?;
-        self.claim_unversioned_record(name).await;
+        self.resolve_older_record(name).await;
         let dir = self.ledger_dir();
         let error_name = name.to_string();
         let (ledger, name, legacy) = (dir, error_name.clone(), self.legacy_ids.clone());
@@ -1693,7 +1745,9 @@ impl SpritesProvider {
         let scope = self.scope.clone().ok_or_else(|| {
             anyhow!("sprites: no controller id; refusing to delete {id}, which this host cannot prove it created")
         })?;
-        self.claim_unversioned_record(id).await;
+        if self.unversioned_account().is_some() {
+            self.resolve_older_record(id).await;
+        }
         let dir = self.ledger_dir();
         {
             let (ledger, name, legacy) = (dir.clone(), id.to_string(), self.legacy_ids.clone());
@@ -1868,6 +1922,10 @@ impl RemoteProvider for SpritesProvider {
             let scope = self.scope.clone().ok_or_else(|| {
                 anyhow!("sprites: no controller id; refusing to create an unrecorded sprite")
             })?;
+            // Before the permit: reading the marker may need one.
+            if self.unversioned_account().is_some() {
+                self.resolve_older_record(&self.name).await;
+            }
             let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             if self.name.is_empty() {
                 return Err(anyhow!(
@@ -1875,7 +1933,6 @@ impl RemoteProvider for SpritesProvider {
                 ));
             }
             let dir = self.ledger_dir();
-            self.claim_unversioned_record(&self.name).await;
             // Proven before the reserve, so a 409 can tell "ours from an earlier
             // attempt" from "someone else's name": the fresh intent written
             // below must never be what proves a foreign sprite ours.
@@ -1920,6 +1977,8 @@ impl RemoteProvider for SpritesProvider {
             let mut refused = false;
             let mut created: Option<String> = None;
             let mut ambiguous = false;
+            // Whether the sprite existed and only the earlier record claims it.
+            let mut existing = false;
             let first_post_ms = chrono::Utc::now().timestamp_millis();
             for attempt in 0..CONTROL_ATTEMPTS {
                 match self
@@ -1992,6 +2051,7 @@ impl RemoteProvider for SpritesProvider {
                         if status == reqwest::StatusCode::CONFLICT {
                             if prior {
                                 // Ours from an earlier (ambiguous) attempt.
+                                existing = true;
                                 created = Some(self.name.clone());
                                 break;
                             }
@@ -2063,7 +2123,11 @@ impl RemoteProvider for SpritesProvider {
             let committed = {
                 let (dir, scope, name) = (dir.clone(), scope.clone(), self.name.clone());
                 tokio::task::spawn_blocking(move || {
-                    crate::sprites::ledger::commit_at(&dir, &scope, &name)
+                    if existing {
+                        crate::sprites::ledger::commit_existing_at(&dir, &scope, &name)
+                    } else {
+                        crate::sprites::ledger::commit_at(&dir, &scope, &name)
+                    }
                 })
                 .await
                 .context("sprites: ledger worker failed")

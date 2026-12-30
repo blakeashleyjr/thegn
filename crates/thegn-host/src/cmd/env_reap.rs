@@ -1010,16 +1010,16 @@ mod sprites {
 
         // 3. The ledger (all providers: a name another provider records is
         //    never treated as an unclaimed sprite record).
-        let mut view = registry::list_checked().map_err(|error| {
+        let view = registry::list_checked().map_err(|error| {
             anyhow::anyhow!(
                 "env reap: the ledger is unreadable ({error:#}); refusing to judge sprites"
             )
         })?;
-        // A record from before the account named the Sprites API version is
-        // judged under the account that lists its sprite. In memory only: the
-        // destroy and the background reaper move the record itself.
-        {
-            use crate::sprites_reaper::{AccountListing, unversioned_claims};
+        // A record from before the account named the Sprites API version is not
+        // judged while another version may hold its sprite: a listed name does
+        // not say whose sprite it is.
+        let contested: BTreeSet<String> = {
+            use crate::sprites_reaper::{AccountListing, may_be_another_versions};
             let unversioned: Vec<Option<String>> = listed
                 .iter()
                 .map(|(group, _)| group.api.and_then(|api| api.unversioned_account()))
@@ -1038,12 +1038,12 @@ mod sprites {
                     })
                 })
                 .collect();
-            for (index, name) in unversioned_claims(&view.records, &views) {
-                for record in view.records.iter_mut().filter(|r| r.name == name) {
-                    record.account = views[index].scope.account.clone();
-                }
-            }
-        }
+            view.records
+                .iter()
+                .filter(|record| may_be_another_versions(record, &views))
+                .map(|record| record.name.clone())
+                .collect()
+        };
         let unreadable: BTreeSet<String> = view.unreadable.iter().cloned().collect();
         let mut notes = Vec::new();
         if !unreadable.is_empty() {
@@ -1098,6 +1098,9 @@ mod sprites {
 
             // Our records.
             for record in &mine {
+                if contested.contains(&record.name) {
+                    continue; // noted under the version that lists the sprite
+                }
                 match by_name.get(record.name.as_str()) {
                     Some(row) => {
                         let ambiguous = record.state == ledger::AMBIGUOUS_STATE;
@@ -1172,7 +1175,12 @@ mod sprites {
                             created_ms: created,
                             age: crate::cmd::fleet::age(created, now_ms),
                             proof: "ledger",
-                            note: Some("the sprite is gone".into()),
+                            note: Some(if ledger::is_unresolved(record) {
+                                "not in this listing; the record is older than separate Sprites API versions, so check the other version before --apply"
+                                    .into()
+                            } else {
+                                "the sprite is gone".into()
+                            }),
                             cpu_hours_30d: None,
                             gb_hours_30d: None,
                             usage_error: false,
@@ -1195,6 +1203,8 @@ mod sprites {
                 let age = crate::cmd::fleet::age(row.created_at_ms, now_ms);
                 let note = if unreadable.contains(&row.id) {
                     "its ledger record is unreadable"
+                } else if contested.contains(&row.id) {
+                    "an older record does not say which Sprites API version it is for; if this sprite is yours: thegn env adopt <name> --env <env>"
                 } else if any_record.contains(row.id.as_str()) {
                     "recorded by another controller, account or provider"
                 } else {
@@ -1730,21 +1740,29 @@ mod sprites {
             }
         }
 
-        /// THE-4682: a version 2 sprite whose record predates versioned accounts
-        /// is not an orphan of the version 1 account.
+        /// THE-4682: version 2 lists a sprite of an older record's name. The
+        /// record is no orphan of version 1, and no proof for version 2 either.
         #[test]
-        fn an_older_record_is_judged_under_the_api_version_that_lists_it() {
+        fn an_older_record_is_not_judged_while_another_api_version_lists_its_name() {
             let _state = crate::testenv::IsolatedState::new();
             let old_s = NOW_MS / 1000 - 7200;
-            write("sx-one", "ready", old_s, "ctl-a");
-            write("sx-two", "ready", old_s, "ctl-a");
-            let one = fake(Listing::Complete(vec![row("sx-one", None)]));
-            let two = fake(Listing::Complete(vec![row("sx-two", None)]));
+            for name in ["sx-one", "sx-two", "sx-both"] {
+                write(name, "ready", old_s, "ctl-a");
+            }
+            let one = fake(Listing::Complete(vec![
+                row("sx-one", None),
+                row("sx-both", None),
+            ]));
+            let two = fake(Listing::Complete(vec![
+                row("sx-two", None),
+                row("sx-both", None),
+            ]));
             let mut envs = envs(&one, 0);
             envs.push(SpritesEnv {
                 name: "two".into(),
                 api: Some(Box::new(Versioned(two)) as Box<dyn SpritesReapApi>),
-                max_lifetime_secs: 0,
+                // Over its lifetime, were the record taken for this account's.
+                max_lifetime_secs: 60,
                 stale_create_secs: 3600,
             });
             let report = reap(
@@ -1755,12 +1773,29 @@ mod sprites {
                 NOW_MS,
             )
             .unwrap();
-            assert_eq!(report.accounts.len(), 2);
-            for account in &report.accounts {
-                assert_eq!(account.recorded, 1, "{account:?}");
-                assert!(account.entries.is_empty(), "{account:?}");
+            let [first, second] = report.accounts.as_slice() else {
+                panic!("two accounts");
+            };
+            assert_eq!(first.recorded, 3);
+            assert!(first.entries.is_empty(), "{first:?}");
+            assert_eq!(second.recorded, 0);
+            let listed: Vec<_> = second
+                .entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.class, entry.proof))
+                .collect();
+            assert_eq!(
+                listed,
+                [
+                    ("sx-both", Class::Unrecorded, "none"),
+                    ("sx-two", Class::Unrecorded, "none"),
+                ]
+            );
+            assert!(report.results.is_empty(), "nothing is deleted");
+            for name in ["sx-one", "sx-two", "sx-both"] {
+                let record = registry::read_checked(name).unwrap().unwrap();
+                assert_eq!(record.account, "acct1-a", "{name}");
             }
-            assert!(registry::read_checked("sx-two").unwrap().is_some());
         }
 
         fn no_tty(_: &str) -> Option<String> {
