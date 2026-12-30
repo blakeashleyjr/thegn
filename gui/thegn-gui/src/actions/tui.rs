@@ -42,13 +42,19 @@ pub const MAIN_PENDING: &[&str] = &[
 /// recorder records the GUI's composed view, the first-run walkthrough writes
 /// this seat's own `gui.toml` (no daemon verb), and replay and cast export act
 /// on the GUI's own recordings, where the TUI replays a pane's retained PTY
-/// output. They retain their audited route. Counted as implemented, and said
+/// output. The layout actions apply the GUI's built-in presets and copy the
+/// focused tab's split tree as JSON through the clipboard, where the TUI
+/// applies saved layouts (DB) and reads and writes `LayoutSpec` files with pane
+/// commands. They retain their audited route. Counted as implemented, and said
 /// to be native equivalents, never full parity.
 pub const NATIVE_EQUIVALENTS: &[&str] = &[
     "toggle-recorder",
     "setup-wizard",
     "enter-replay",
     "export-cast",
+    "apply-layout",
+    "import-layout",
+    "export-layout",
 ];
 
 /// TUI actions the GUI implements as the same feature with stated limits, each
@@ -69,6 +75,14 @@ pub const PARTIAL: &[(&str, &str)] = &[
     ("yazi", "as `files-drawer`"),
     ("drawer-cycle", "as `files-drawer`"),
     ("drawer-pick", "as `files-drawer`"),
+    (
+        "new-worktree-from-template",
+        "the daemon takes only the template's `base`; its branch prefix, sandbox, agent, layout, commands, preset and pins are not applied",
+    ),
+    (
+        "toggle-sidebar",
+        "shows or hides the sidebar only: no rail mode, and the state is this window's, not persisted as `sidebar_mode`",
+    ),
 ];
 
 /// The implemented ids that are native equivalents, in table order.
@@ -219,8 +233,10 @@ mod tests {
             assert!(all.contains(id), "{id}");
             assert!(!limit.is_empty(), "{id} names its limit");
         }
-        // 136 implemented: 4 native equivalents, 6 partial, 126 the TUI's own.
-        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 126);
+        // 136 implemented: 7 native equivalents, 8 partial, 121 the TUI's own.
+        assert_eq!(native_equivalent().len(), 7);
+        assert_eq!(partial().len(), 8);
+        assert_eq!(all.len() - native_equivalent().len() - partial().len(), 121);
     }
 
     /// Prints the coverage table (`cargo test -p thegn-gui tui_coverage -- --nocapture`).
