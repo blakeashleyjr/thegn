@@ -1693,12 +1693,7 @@ fn geom(d: &Dialog, window: Rect, s: f32) -> DialogGeom {
     };
     let fixed = fixed_at(v, text.len());
     let row_h = (ROW_H * v).max(MIN_ROW_H * s).round();
-    let least = fixed
-        + if d.pick.is_some() {
-            row_h + gap
-        } else {
-            0.0
-        };
+    let least = fixed + if d.pick.is_some() { row_h + gap } else { 0.0 };
     // Too short even squeezed: every pixel counts, so the margin goes too.
     let (edge, avail) = if least > avail {
         (0.0, window.h.floor())
