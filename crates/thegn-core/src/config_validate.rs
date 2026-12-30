@@ -956,16 +956,16 @@ pub fn layered_jump_host_mosh_warnings(
         .collect();
     let reported: Vec<String> = layers.iter().flat_map(jump_host_mosh_warnings).collect();
     let envs = cfg.env.iter().map(|(name, env)| ("env", name, &env.ssh));
-    let hosts = cfg.host.iter().map(|(name, host)| ("host", name, &host.ssh));
+    let hosts = cfg
+        .host
+        .iter()
+        .map(|(name, host)| ("host", name, &host.ssh));
     let mut out = Vec::new();
     for (section, name, ssh) in envs.chain(hosts) {
         let explicit = layers
             .iter()
             .any(|raw| raw_ssh_text(raw, section, name, "transport").is_some());
-        if explicit
-            && ssh.transport == RemoteTransport::Mosh
-            && !ssh.jump_host.trim().is_empty()
-        {
+        if explicit && ssh.transport == RemoteTransport::Mosh && !ssh.jump_host.trim().is_empty() {
             let message = jump_host_mosh_message(section, name);
             if !reported.contains(&message) {
                 out.push((section, message));
