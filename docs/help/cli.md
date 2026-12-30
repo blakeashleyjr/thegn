@@ -148,7 +148,9 @@ rewrite.
 the selected env. `--all` requires confirmation, and noninteractive use must
 pass `--yes`. `env down --stop` parks supported machines so a later `env up`
 resumes them. `env down --force` permits destruction after a failed pull-back
-and can lose commits that were not pulled back. `env up --shell-ready` and
+and can lose commits that were not pulled back. It also deletes a sprite whose
+creation marker cannot be read, but never one another thegn instance has taken
+over. `env up --shell-ready` and
 `env up --wait` are mutually exclusive ways to choose when the command returns.
 
 Before reclaiming pages, `thegn db vacuum` removes semantic-index rows for

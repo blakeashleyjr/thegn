@@ -88,7 +88,9 @@ pub enum Action {
         #[arg(long)]
         stop: bool,
         /// Provider envs: destroy even when the pull-back fails (commits made
-        /// inside the sandbox that were not pulled back are lost).
+        /// inside the sandbox that were not pulled back are lost), or when a
+        /// sprite's creation marker cannot be read. A sprite another thegn
+        /// instance has taken over is never destroyed.
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -1212,7 +1214,7 @@ impl EgressSteps for ProviderEgressSteps<'_> {
     }
 
     fn destroy(&self, id: &str) -> Result<()> {
-        self.runtime.block_on(self.provider.destroy(id))
+        self.runtime.block_on(self.provider.destroy_new_create(id))
     }
 }
 
@@ -1652,8 +1654,14 @@ fn down_provider(
         result
     };
     let mut destroy = || {
-        let result = crate::agent::block_on_provider(|| async { provider.destroy(id).await })
-            .map_err(|e| anyhow::anyhow!("env down failed: destroy {id} failed: {e}"));
+        let result = crate::agent::block_on_provider(|| async {
+            if opts.force {
+                provider.destroy_forced(id).await
+            } else {
+                provider.destroy(id).await
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("env down failed: destroy {id} failed: {e}"));
         if result.is_err() {
             reset_deferred_journal(id, wt, env_name);
         }

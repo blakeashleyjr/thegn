@@ -469,7 +469,8 @@ workspace selection.
 `env up [--shell-ready | --wait]` starts the environment; the options conflict.
 `env down --stop` parks supported machines so a later `up` resumes them.
 `env down --force` permits destruction after pull-back failure and can lose
-commits that were not pulled back. `env deprovision <id> [--env NAME]` destroys
+commits that were not pulled back. It also deletes a sprite whose creation
+marker cannot be read, but never one another thegn instance has taken over. `env deprovision <id> [--env NAME]` destroys
 one managed sandbox; `env deprovision --all [--env NAME] [--yes]` destroys
 eligible sandboxes in that environment. `--all` requires confirmation, and
 noninteractive use must pass `--yes`.

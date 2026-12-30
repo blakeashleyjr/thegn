@@ -336,12 +336,38 @@ Sprites is paid, thegn is strict about what it creates and deletes.
   and its lease is ours or has lapsed, so stable can pick up a sprite
   dev made (and the reverse) without `env adopt`. A live lease held by another
   instance, or a missing marker (sprites made before this release), still
-  refuses with the `env adopt` line. The check reads the sprite and, on
-  reattach, writes the marker, which wakes a cold sprite.
+  refuses with the `env adopt` line. The sprite becomes yours only once this
+  instance's own marker is on it. If that write fails, thegn does not use or
+  delete the sprite, and the next `thegn env up` tries again. The check reads
+  the sprite and, on reattach, writes the marker, which wakes a cold sprite.
+- **Destroy checks the marker too.** The instance that lost a sprite this way
+  still has its old ledger record, so right before every delete request
+  (`env down`, `wt rm`, `env reap --apply`, the lifetime reaper) thegn reads the
+  marker, which wakes a cold sprite. If the marker names another instance,
+  thegn refuses, sends no delete and marks its own record `disowned`, even if
+  that lease has lapsed or this instance uses another credential name. Delete
+  the sprite from the other instance, or take it back with `thegn env up` after
+  that instance's lease lapses. After an explicit `env adopt`, a delete waits
+  for the previous owner's lease to lapse, or for `env up` here. Reattach and
+  lease renewal make the same check and never overwrite the live marker of an
+  instance that took the sprite over. A missing marker does not block a delete.
+- **`env disown` is final.** thegn never takes back a sprite you disowned
+  yourself, whatever its marker says.
+- **When the marker cannot be read,** thegn keeps the sprite and its record and
+  tells you. Retry, or use `thegn env down --force` to delete it anyway.
+  `--force` never deletes a sprite whose marker names another instance. Only the
+  rollback of a sprite that thegn has just created skips this, so a create that
+  never came up is not left behind. The lifetime reaper retries such a sprite
+  after 6 hours, so it is not woken on every pass.
 - **Checkpoint and restore need a record too.** `thegn env snapshot` and
   `thegn env restore` run the same ledger proof first. Without a record they
   refuse with the `thegn env adopt` line. A sprite made before the ledger
   existed needs `env adopt` once before it can be checkpointed or restored.
+- **Restore keeps the current owner.** A checkpoint can hold an earlier owner's
+  marker, or none, so `env restore` checks the marker first and writes this
+  instance's marker back afterwards. It refuses if another instance owns the
+  sprite or the marker cannot be read. If only the last write fails, it says so;
+  run `thegn env up` to finish.
 - **Create pins URL auth.** Create sends `"url_settings": {"auth": "sprite"}`,
   the documented default, so the sprite's URL never depends on that default.
   If create answers with a different name than the one asked for, thegn errors
