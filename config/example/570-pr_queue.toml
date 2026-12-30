@@ -61,8 +61,8 @@ reset_attempts_on_push = true # with pause_on_foreign_push disabled, a new head 
                               #   refills it, so an agent can't top up its own budget by pushing.
 pause_on_foreign_push = true  # if the head moved and thegn didn't move it, someone else pushed —
                               #   stop and ask for a human rather than racing them
-own_prs_only = true           # never let the agent write to a PR you didn't author (watching and
-                              #   displaying someone else's PR is still fine)
+own_prs_only = true           # never let the agent write to, merge or arm auto-merge for a PR you
+                              #   didn't author, or delete its branch (watching it is fine)
 #
 # Merging. The default hands the decision to the forge on purpose.
 merge_mode = "auto_merge"     # auto_merge | thegn | ready
