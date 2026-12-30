@@ -963,6 +963,10 @@ fn start_error_state_bridge(client: &ControlClient) {
     });
 }
 
+/// Why a launch resolved on this machine does not open on a remote server.
+pub(crate) const REMOTE_LAUNCH_REFUSED: &str =
+    "a remote server opens only its own configured launches";
+
 /// A daemon-backed exec source for one worktree's panes. `sandbox_id` on the
 /// `ExecSource` contract maps to the daemon session id; persistence reuses
 /// the existing `pane_sessions` capture verbatim with `provider = "daemon"`.
@@ -1113,31 +1117,34 @@ impl Drop for HistoryClaim {
 }
 
 impl DaemonSource {
-    /// Open the launch this client resolved: its argv, cwd and env as given.
-    async fn open_resolved(&self, spec: &ExecSpec) -> Result<SessionInfo> {
-        self.client
-            .open(&OpenSpec {
-                argv: spec.argv.clone(),
-                cwd: spec.cwd.clone(),
-                env: spec.env.clone(),
-                rows: spec.rows,
-                cols: spec.cols,
-                worktree: self.worktree.clone(),
-                pane_request_id: self.pane_request_id,
-                secret_env_file_path: self.secret_env_file_path.clone(),
-                // The compositor composed this argv through
-                // `sandbox::enter_argv`, which already applied the pane CPU
-                // cap. Without this the daemon would wrap it a second time.
-                already_capped: true,
-                // A `thegn` hosted in a daemon session opens its panes as
-                // sessions of their own; name the session it runs in so the
-                // roster can group them and closing it closes them.
-                parent_session: std::env::var("THEGN_SESSION_ID")
-                    .ok()
-                    .filter(|id| !id.is_empty()),
-                ..Default::default()
-            })
-            .await
+    /// The request that opens the launch this client resolved: its argv, cwd
+    /// and env as given. All of it, and the claims beside it, describe this
+    /// machine, so only a daemon on the local socket may receive it.
+    fn resolved_open(&self, spec: &ExecSpec) -> Result<OpenSpec> {
+        if !matches!(self.client.addr(), ControlAddr::Unix(_)) {
+            return Err(anyhow!(REMOTE_LAUNCH_REFUSED));
+        }
+        Ok(OpenSpec {
+            argv: spec.argv.clone(),
+            cwd: spec.cwd.clone(),
+            env: spec.env.clone(),
+            rows: spec.rows,
+            cols: spec.cols,
+            worktree: self.worktree.clone(),
+            pane_request_id: self.pane_request_id,
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            // The compositor composed this argv through
+            // `sandbox::enter_argv`, which already applied the pane CPU
+            // cap. Without this the daemon would wrap it a second time.
+            already_capped: true,
+            // A `thegn` hosted in a daemon session opens its panes as
+            // sessions of their own; name the session it runs in so the
+            // roster can group them and closing it closes them.
+            parent_session: std::env::var("THEGN_SESSION_ID")
+                .ok()
+                .filter(|id| !id.is_empty()),
+            ..Default::default()
+        })
     }
 
     /// Ask the server to resolve and open catalog entry `id` in its own
@@ -1196,7 +1203,7 @@ impl DaemonSource {
     async fn open_and_attach(&self, spec: &ExecSpec) -> Result<ExecSession> {
         let info = match self.server_launch.as_deref() {
             Some(id) => self.open_server_launch(id, spec).await?,
-            None => self.open_resolved(spec).await?,
+            None => self.client.open(&self.resolved_open(spec)?).await?,
         };
         if let Some(owner) = self.secret_env_file.clone() {
             owner.disarm();
@@ -1661,9 +1668,7 @@ impl ExecSource for LazyDaemonSource {
             // The argv, env and paths in `spec` were resolved on this machine;
             // none of them may reach another one.
             if self.control_addr.is_some() && self.server_launch.is_none() {
-                return Err(anyhow!(
-                    "a remote server opens only its own configured launches"
-                ));
+                return Err(anyhow!(REMOTE_LAUNCH_REFUSED));
             }
             let result = source.open_and_attach(spec).await;
             phase.finish();
@@ -3065,11 +3070,14 @@ mod tests {
         // No attach route: the websocket handshake is refused after the open.
         let app = Router::new()
             .route(
-                "/v1/sessions",
+                "/v1/launch/open",
                 post(|| async {
-                    axum::Json(SessionInfo {
-                        id: "opened".into(),
-                        ..Default::default()
+                    axum::Json(thegn_svc::control::LaunchOpenReply {
+                        sessions: vec![SessionInfo {
+                            id: "opened".into(),
+                            ..Default::default()
+                        }],
+                        split: false,
                     })
                 }),
             )
@@ -3091,11 +3099,11 @@ mod tests {
                 addr: address.to_string(),
                 token: "fixture".into(),
             }),
-            worktree: None,
+            worktree: Some("/srv/app/wt".into()),
             pane_request_id: None,
             secret_env_file_path: None,
             secret_env_file: None,
-            server_launch: None,
+            server_launch: Some("shell".into()),
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
@@ -3128,11 +3136,14 @@ mod tests {
         // DELETE is observed but never answered to model a stalled daemon.
         let app = Router::new()
             .route(
-                "/v1/sessions",
+                "/v1/launch/open",
                 post(|| async {
-                    axum::Json(SessionInfo {
-                        id: "opened".into(),
-                        ..Default::default()
+                    axum::Json(thegn_svc::control::LaunchOpenReply {
+                        sessions: vec![SessionInfo {
+                            id: "opened".into(),
+                            ..Default::default()
+                        }],
+                        split: false,
                     })
                 }),
             )
@@ -3154,11 +3165,11 @@ mod tests {
                 addr: address.to_string(),
                 token: "fixture".into(),
             }),
-            worktree: None,
+            worktree: Some("/srv/app/wt".into()),
             pane_request_id: None,
             secret_env_file_path: None,
             secret_env_file: None,
-            server_launch: None,
+            server_launch: Some("shell".into()),
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
@@ -3188,6 +3199,65 @@ mod tests {
         );
         assert_eq!(*deleted.lock().unwrap(), vec!["opened".to_string()]);
         server.abort();
+    }
+
+    /// THE-4789: the request carrying this machine's argv, env, paths and
+    /// claims is built for the local socket and for no other address, however
+    /// the source came to hold one.
+    #[test]
+    fn a_launch_resolved_here_is_built_only_for_the_local_socket() {
+        let source = |addr| DaemonSource {
+            client: ControlClient::new(addr),
+            worktree: Some("/client/wt".into()),
+            pane_request_id: Some(7),
+            secret_env_file_path: Some("/client/state/pane.env".into()),
+            secret_env_file: None,
+            server_launch: None,
+            attached_once: Default::default(),
+            gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["/client/bin/zsh".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: vec![("CLIENT_ONLY".into(), "value".into())],
+            cwd: Some("/client/home".into()),
+        };
+        let remotes = vec![
+            ControlAddr::Tcp {
+                addr: "192.0.2.1:5380".into(),
+                token: "fixture".into(),
+            },
+            ControlAddr::HttpOrigin {
+                origin: "https://thegn.example.test".into(),
+                token: "fixture".into(),
+            },
+            #[cfg(feature = "iroh")]
+            ControlAddr::Iroh {
+                endpoint: iroh::EndpointAddr::new(iroh::SecretKey::from_bytes(&[7; 32]).public()),
+                relay: thegn_svc::control::iroh::RelayPolicy::Disabled,
+                token: "fixture".into(),
+            },
+        ];
+        for addr in remotes {
+            let error = source(addr).resolved_open(&spec).unwrap_err();
+            assert_eq!(error.to_string(), REMOTE_LAUNCH_REFUSED);
+        }
+
+        let local = source(ControlAddr::Unix("/run/thegn/daemon.sock".into()))
+            .resolved_open(&spec)
+            .unwrap();
+        assert_eq!(local.argv, spec.argv);
+        assert_eq!(local.env, spec.env);
+        assert_eq!(local.cwd, spec.cwd);
+        assert_eq!(local.worktree.as_deref(), Some("/client/wt"));
+        assert_eq!(
+            local.secret_env_file_path.as_deref(),
+            Some("/client/state/pane.env")
+        );
+        assert!(local.already_capped);
     }
 
     /// THE-4605: a pane on a selected server posts only the catalog id, the

@@ -58,6 +58,7 @@ pub mod lead_audit;
 mod locality_ratchet_tests;
 pub mod open_fields;
 pub mod openapi;
+mod peer_open;
 mod promotion;
 pub mod route_docs;
 pub mod route_types;

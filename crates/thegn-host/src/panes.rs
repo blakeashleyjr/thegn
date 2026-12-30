@@ -1871,7 +1871,7 @@ impl Panes {
             None if self.remote_server_selected() => {
                 anyhow::ensure!(
                     attach.is_some(),
-                    "a remote server opens only its own configured launches"
+                    crate::daemon::client::REMOTE_LAUNCH_REFUSED
                 );
                 Some("shell")
             }

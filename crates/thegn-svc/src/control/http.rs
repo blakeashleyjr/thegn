@@ -2385,7 +2385,7 @@ pub(super) async fn actions_invoke(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let req: super::ActionInvokeReq = match serde_json::from_slice(&body) {
+    let mut req: super::ActionInvokeReq = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(error) => return bad_request(&format!("invalid ActionInvokeReq: {error}")),
     };
@@ -2418,6 +2418,9 @@ pub(super) async fn actions_invoke(
             audit(&ctx, verb, target, outcome);
         })
     {
+        return error.into_response();
+    }
+    if let Err(error) = super::peer_open::guard_action_args(&ctx, &mut req.args) {
         return error.into_response();
     }
     match state.api.invoke_action(req).await {
@@ -2615,7 +2618,7 @@ pub(super) async fn leases(State(state): State<ControlState>, headers: HeaderMap
 pub(super) async fn open_session(
     State(state): State<ControlState>,
     headers: HeaderMap,
-    body: axum::Json<OpenSpec>,
+    mut body: axum::Json<OpenSpec>,
 ) -> Response {
     let ctx = match authed_shaped(
         &state,
@@ -2629,6 +2632,9 @@ pub(super) async fn open_session(
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
+    if let Err(error) = super::peer_open::guard_spec(&ctx, &mut body.0) {
+        return error.into_response();
+    }
     let opened = if ctx.lead_confined {
         // `lead_open_shape` predates the daemon-resolved `program` and the
         // `parent_session` lineage hint, so the transport refuses both for a
