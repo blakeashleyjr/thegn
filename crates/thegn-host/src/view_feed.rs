@@ -792,10 +792,11 @@ fn streamed_projects(view: &SidebarView) -> Vec<(String, String, String, String)
             .iter()
             .any(|(slug, ..)| *slug == row.workspace_slug)
         {
+            let (name, kind) = view.workspace_of(row);
             projects.push((
                 row.workspace_slug.clone(),
-                row.workspace_name.clone(),
-                row.workspace_kind.clone(),
+                name.to_owned(),
+                kind.to_owned(),
                 row.repo_root.clone(),
             ));
         }

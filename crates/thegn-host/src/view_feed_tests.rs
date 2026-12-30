@@ -956,6 +956,26 @@ fn a_remote_client_lists_projects_from_the_stream_alone() {
         !apply_sidebar_tree_inputs(&mut model, &streamed),
         "the same body again is no change"
     );
+
+    // A current server sends the labels once, in the workspace table.
+    let mut row = sidebar_worktree("/repo/a", "a");
+    row.workspace = Some(0);
+    row.workspace_name.clear();
+    row.workspace_kind.clear();
+    let tabled = SidebarView {
+        workspaces: vec![thegn_core::view::SidebarWorkspaceView {
+            repo_root: "/repo".into(),
+            name: "label".into(),
+            kind: "dir".into(),
+        }],
+        worktrees: vec![row],
+        ..SidebarView::default()
+    };
+    assert!(apply_sidebar_tree_inputs(&mut model, &tabled));
+    assert_eq!(
+        model.sidebar_workspaces,
+        vec![("app".into(), "label".into(), "dir".into(), "/repo".into())]
+    );
 }
 
 #[test]

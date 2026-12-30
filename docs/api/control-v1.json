@@ -939,7 +939,7 @@
       "method": "GET",
       "path": "/v1/ci/logs",
       "req": {
-        "inline": "{worktree, run, job, tail_lines}"
+        "$ref": "#/types/CiLogsQuery"
       },
       "reply": {
         "$ref": "#/types/CiLogsReply"
@@ -1595,6 +1595,9 @@
     },
     "CiRunsReply": {
       "$ref": "#/definitions/CiRunsReply"
+    },
+    "CiLogsQuery": {
+      "$ref": "#/definitions/CiLogsQuery"
     },
     "EmptyRequest": {
       "$ref": "#/definitions/EmptyRequest"
@@ -4093,6 +4096,34 @@
         }
       },
       "description": "Provider operations advertised to a CI view consumer."
+    },
+    "CiLogsQuery": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "default": ""
+        },
+        "run": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string"
+        },
+        "tail_lines": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "run",
+        "job"
+      ],
+      "description": "Query parameters for `ci.logs`."
     },
     "EmptyRequest": {
       "type": "object",
