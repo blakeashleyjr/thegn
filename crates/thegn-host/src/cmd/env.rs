@@ -1260,10 +1260,16 @@ fn snapshots(cfg: &Config, worktree: Option<String>) -> Result<()> {
     if list.is_empty() {
         outln!("no checkpoints for {id}");
     }
+    let automatic = crate::agent_teardown::auto_checkpoint::automatic_ids(&id, &list);
     for c in list {
+        let mark = if automatic.contains(&c.id) {
+            "  (automatic)"
+        } else {
+            ""
+        };
         match c.label {
-            Some(l) => outln!("{}  {l}", c.id),
-            None => outln!("{}", c.id),
+            Some(l) => outln!("{}  {l}{mark}", c.id),
+            None => outln!("{}{mark}", c.id),
         }
     }
     Ok(())
