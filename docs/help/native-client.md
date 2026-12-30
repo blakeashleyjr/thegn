@@ -36,10 +36,16 @@ the `/pair#t=CODE` page printed by `thegn serve`, choose **Redeem code**, and
 save the bearer token it displays once to an owner-only file. On Unix, restrict
 the file to its owner (for example, `chmod 600 PATH`). Pass that file to
 `thegn-gui --connect http://127.0.0.1:5380 --token-file PATH`; it contains a
-reusable bearer credential. The GUI client does not provide TLS: it refuses
-plaintext connections to non-loopback addresses unless
-`--allow-plaintext-remote` is set. Use that opt-in only on a trusted private
-network. See [[daemon-and-sessions]] for serving, pairing scopes, and approval.
+reusable bearer credential.
+
+A daemon served with `[serve] topology = "tls-terminated"` needs no forward:
+pass its public origin, `thegn-gui --connect https://HOST --token-file PATH`.
+The port defaults to 443. The certificate must name that host and chain to a
+public certificate authority in the client's bundled list. A self-signed or
+private-CA certificate is refused and there is no option to skip the check;
+use an SSH forward for such a host. The GUI refuses plaintext `http://`
+connections to non-loopback addresses unless `--allow-plaintext-remote` is set.
+Use that opt-in only on a trusted private network. See [[daemon-and-sessions]] for serving, pairing scopes, and approval.
 
 With `--connect` or `--forwarded-socket`, new terminals do not use this
 machine's `$SHELL` or `$EDITOR`, whose paths may not exist on the server. New

@@ -1,7 +1,7 @@
 //! A reconnecting thegn control-plane client for graphical frontends.
 //!
 //! ```text
-//! Client ──► Transport (trait) ──► platform::native  (tokio: unix socket / TCP + bearer)
+//! Client ──► Transport (trait) ──► platform::native  (tokio: unix socket / TCP + bearer; TLS with `tls`)
 //!   │                         ├──► platform::IrohTransport (`iroh` feature: one Iroh
 //!   │                         │      QUIC connection, a stream per request + bearer)
 //!   │                         └──► platform::web     (browser: fetch + WebSocket)
