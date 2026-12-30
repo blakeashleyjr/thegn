@@ -28680,7 +28680,9 @@ async fn event_loop<T: Terminal>(
                                             )
                                             .cloned();
                                             let approval = selected.as_ref().filter(|n| {
-                                                crate::panel::sections::notifications::is_approval(n)
+                                                crate::panel::sections::notifications::is_approval(
+                                                    n,
+                                                )
                                             });
                                             if approval.is_some()
                                                 && lead_approvals_hydration.is_some()
