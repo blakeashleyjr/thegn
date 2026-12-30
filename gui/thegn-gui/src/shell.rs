@@ -520,14 +520,10 @@ pub struct Shell {
     /// holds the other end and sends nothing until it arrives).
     #[cfg(target_arch = "wasm32")]
     pair_reply: Option<futures::channel::oneshot::Sender<bool>>,
-    /// Browser: the saved layout, held until the daemon has greeted AND sent
-    /// its first live sessions roster (`restore_gate`). Nothing is written to
-    /// storage while it is held, so a page closed before then cannot replace
-    /// the layout with an empty one.
-    #[cfg(target_arch = "wasm32")]
-    restore_doc: Option<String>,
-    #[cfg(target_arch = "wasm32")]
-    restore_gate: crate::app::layout_restore::RestoreGate,
+    /// The saved layout, held until the daemon has greeted AND sent its first
+    /// live sessions roster. Nothing is saved while it is held, so a window
+    /// closed before then cannot replace the layout with an empty one.
+    restore: crate::app::layout_restore::LayoutRestore,
     /// Browser: a storage failure is reported once, not on every debounced save.
     #[cfg(target_arch = "wasm32")]
     layout_report: crate::app::layout_restore::ReportOnce,
@@ -804,6 +800,12 @@ impl Shell {
                 None => None,
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let restore_doc = opts.session_doc.clone().filter(|_| !opts.demo);
+        let restore = crate::app::layout_restore::LayoutRestore::new(restore_doc);
+        if restore.pending() {
+            app.await_restore();
+        }
         #[cfg(target_arch = "wasm32")]
         if let Some(window) = web_sys::window()
             && let Ok(Some(query)) = window.match_media("(pointer: coarse)")
@@ -904,10 +906,7 @@ impl Shell {
             pending_gfx: Default::default(),
             #[cfg(target_arch = "wasm32")]
             pair_reply: None,
-            #[cfg(target_arch = "wasm32")]
-            restore_doc,
-            #[cfg(target_arch = "wasm32")]
-            restore_gate: Default::default(),
+            restore,
             #[cfg(target_arch = "wasm32")]
             layout_report: Default::default(),
             #[cfg(target_arch = "wasm32")]
@@ -1240,31 +1239,19 @@ impl Shell {
             self.update_no_loop(ev);
         }
         self.start_net();
-        self.restore_session();
         self.core.geometry();
         self.refresh_facts(1);
     }
-
-    /// Resume the session the last run saved (desktop, live mode).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn restore_session(&mut self) {
-        if self.opts.demo {
-            return;
-        }
-        if let Some(doc) = self.opts.session_doc.take() {
-            let fx = self.app.restore_session(&doc);
-            self.apply(fx, None);
-        }
-    }
-
-    /// The browser keeps no session between visits.
-    #[cfg(target_arch = "wasm32")]
-    fn restore_session(&mut self) {}
 
     /// Write the session where the next run finds it. The write is small and
     /// debounced by the app, but a failure must never take the window down.
     #[cfg(not(target_arch = "wasm32"))]
     fn save_session(&self, doc: &str) {
+        // A layout still waiting for the daemon's roster (or for a daemon that
+        // never answers) is not overwritten by what this run shows meanwhile.
+        if self.restore.pending() {
+            return;
+        }
         let Some(path) = &self.opts.session_file else {
             return;
         };
@@ -1278,7 +1265,7 @@ impl Shell {
         // Demo mode stores nothing; neither does a page still waiting to
         // restore (it would overwrite the layout it has not applied), nor one
         // whose layout was just forgotten.
-        if self.opts.demo || self.restore_doc.is_some() || self.layout_frozen {
+        if self.opts.demo || self.restore.pending() || self.layout_frozen {
             return;
         }
         let Some(w) = &self.opts.web else { return };
@@ -2095,11 +2082,10 @@ impl Shell {
                 crate::web::forget_token(&w.origin);
                 self.layout_frozen = true;
             }
-            #[cfg(target_arch = "wasm32")]
-            self.restore_gate.observe(&ev);
+            self.restore.observe(&ev);
             self.update(UiEvent::Net(ev), event_loop);
-            #[cfg(target_arch = "wasm32")]
-            self.restore_web_when_ready(event_loop);
+            let fx = self.app.restore_when_ready(&mut self.restore);
+            self.apply(fx, Some(event_loop));
         }
         self.update(
             UiEvent::PaneOutput {
@@ -2107,22 +2093,6 @@ impl Shell {
             },
             event_loop,
         );
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn restore_web_when_ready(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.restore_gate.ready() {
-            return;
-        }
-        let Some(doc) = self.restore_doc.take() else {
-            return;
-        };
-        let (fx, dropped) = self.app.restore_session_for_sessions(&doc);
-        self.apply(fx, Some(event_loop));
-        if let Some(notice) = crate::app::layout_restore::dropped_notice(dropped) {
-            let fx = self.app.update(UiEvent::Notice(notice));
-            self.apply(fx, Some(event_loop));
-        }
     }
 
     /// Remember where the window was (desktop), for the next start.

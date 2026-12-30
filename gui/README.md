@@ -265,6 +265,12 @@ origin>` (a different daemon has a different key; the token is never part of
   layout; a private window or a full disk is reported once, not on every save.
   Nothing is written until the restore has run, so closing the page early
   cannot replace the saved layout with an empty one.
+- **Saved layout (desktop).** The same document is kept in the profile's
+  `gui-session.json` and restored by the same rules: only after the greeting
+  and the first live sessions roster, with vanished panes dropped under one
+  notice and nothing written until then. A restore only re-attaches: it never
+  starts a shell or a drawer program, on a local or a remote daemon.
+  `--session` attaches on top of the restored layout.
 - **Reconnects.** While a pane's stream reconnects, typed input is held, not
   queued for later: when the connection is back only what was typed within 3 s
   is sent, the rest is dropped with one notice. A reconnect sends no resize of

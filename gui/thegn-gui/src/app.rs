@@ -270,7 +270,7 @@ pub enum Effect {
     LoadHelp,
     /// Save the session (the shared model and this client's view of it) to the
     /// client's own storage: a file on the desktop, `localStorage` in the
-    /// browser. The text is JSON; [`App::restore_session`] reads it back.
+    /// browser. The text is JSON; [`App::restore_when_ready`] reads it back.
     PersistSession(String),
     /// Run a seat-local media transport command (desktop builds only).
     Media(MediaCommand),
@@ -651,6 +651,8 @@ pub struct App {
     urgent: bool,
     /// A session to attach once the roster arrives (`--session`).
     pending_attach: Option<(String, bool)>,
+    /// A saved layout waits for the roster; `pending_attach` waits for it.
+    awaiting_restore: bool,
     /// A worktree picked in the sidebar; the panel shows it until the pane
     /// focus moves.
     explicit_wt: Option<String>,
@@ -851,6 +853,7 @@ impl App {
             },
             urgent: true,
             pending_attach: None,
+            awaiting_restore: false,
             explicit_wt: None,
             fixed_wall_ms: None,
             calendar_due: None,
@@ -2351,12 +2354,8 @@ impl App {
                 }
                 self.rebuild_rows();
                 self.damage.chrome = true;
-                if let Some((id, interactive)) = self.pending_attach.take() {
-                    if self.sessions.iter().any(|s| s.id == id) {
-                        self.attach(&id, interactive, fx);
-                    } else {
-                        self.notice = Some(format!("session {id} is not on this daemon"));
-                    }
+                if let Some(why) = self.settle_queued_attach(fx) {
+                    self.notice = Some(why);
                 }
             }
             Topic::Status => self.input_bars(),
