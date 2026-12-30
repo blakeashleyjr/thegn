@@ -1552,7 +1552,9 @@ async fn stream_retries_a_stopped_detached_command_once() {
     let stop = tokio_util::sync::CancellationToken::new();
     let _session = p
         .clone()
-        .open_stream(NAME, &stream_spec(), stop, || started.set(started.get() + 1))
+        .open_stream(NAME, &stream_spec(), stop, || {
+            started.set(started.get() + 1)
+        })
         .await
         .unwrap();
     assert_eq!(started.get(), 1, "only the command that runs is reported");
