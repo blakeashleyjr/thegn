@@ -293,8 +293,9 @@ pub struct PairedToken {
     /// Comma-separated scopes (`read`, `write`, …).
     #[serde(default)]
     pub scopes: String,
-    /// `false` while the daemon's `require_approval` holds the token until an
-    /// operator approves it; requests fail with `unauthorized` until then.
+    /// `false` while the token awaits an operator's approval; requests fail
+    /// with `unauthorized` until then. A phone pairing always starts that way,
+    /// other pairings only under the daemon's `require_approval`.
     #[serde(default = "approved_default")]
     pub approved: bool,
     /// The kind of device the code was issued for (`phone`), when it was.

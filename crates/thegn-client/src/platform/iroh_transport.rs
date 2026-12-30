@@ -813,6 +813,30 @@ mod tests {
         );
 
         invitation.code = format!("tgp1_{}_{}", "a".repeat(8), "b".repeat(64));
+        // `relay_urls` is public: a disallowed relay added after parsing is
+        // refused locally, even with a direct address beside it.
+        for bad in [
+            "http://relay.example/",
+            "https://relay.example/#fragment",
+            "https://user:secret@relay.example/",
+            "https://relay.example/?token=secret",
+        ] {
+            invitation.relay_urls = vec![bad.into()];
+            assert!(
+                matches!(
+                    pair(&invitation, "phone", key()).await,
+                    Err(ClientError::InvalidRequest(m))
+                        if m.contains("relay URL at index 0") && !m.contains("secret")
+                ),
+                "{bad}"
+            );
+        }
+        assert!(
+            host.connections.lock().unwrap().is_empty(),
+            "a disallowed relay is refused before dialling"
+        );
+        invitation.relay_urls.clear();
+
         // The fake host answers `{}`, which carries no token.
         assert!(matches!(
             pair(&invitation, "phone", key()).await,
