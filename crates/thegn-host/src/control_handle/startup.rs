@@ -27,6 +27,7 @@
 use std::sync::Arc;
 
 use thegn_core::config::Config;
+use thegn_core::secret_env;
 use thegn_core::secretref::{BareAs, SecretRef};
 use thegn_svc::control::client::{ControlAddr, ControlClient};
 use thegn_ui_core::Waker;
@@ -70,7 +71,7 @@ pub(crate) fn ambient_connect_inputs(connect_flag: Option<&str>) -> ConnectInput
     ConnectInputs {
         connect_flag: connect_flag.map(str::to_owned),
         connect_env: std::env::var("THEGN_CONNECT").ok(),
-        alias: crate::cmd::session::env_control_addr(&|key| std::env::var(key).ok()),
+        alias: crate::cmd::session::env_control_addr(&|key| secret_env::var(key)),
     }
 }
 
@@ -84,8 +85,8 @@ pub(crate) fn resolve_ambient_connect(
         &ambient_connect_inputs(connect_flag),
         || {
             read_connect_token(
-                std::env::var("THEGN_CONNECT_TOKEN").ok(),
-                std::env::var_os("THEGN_CONNECT_TOKEN_FILE"),
+                secret_env::var("THEGN_CONNECT_TOKEN"),
+                secret_env::var_os("THEGN_CONNECT_TOKEN_FILE"),
             )
             .unwrap_or_else(|error| {
                 token_error = Some(error);

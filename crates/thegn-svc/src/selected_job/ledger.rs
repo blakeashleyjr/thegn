@@ -45,13 +45,18 @@ const RESERVE_LOCK: &str = ".reserve.lock";
 const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// The per-provider record an [`AttemptStore`] holds.
-pub trait LedgerRecord: Serialize + DeserializeOwned + Clone + PartialEq {
+pub trait LedgerRecord:
+    Serialize + DeserializeOwned + Clone + PartialEq + Send + Sync + 'static
+{
     /// The provider name, which prefixes every ledger error
     /// (`<provider> job ledger: ...`).
     const PROVIDER: &'static str;
     /// The directory under `<state home>/thegn/` holding this provider's
     /// per-project ledgers.
     const LEDGER_DIR: &'static str;
+    /// How long this provider's cleanup calls may take in a live owner. Part of
+    /// the staleness rule, so it differs with what each cleanup does.
+    const CLEANUP_BUDGET: Duration;
     /// What a ledger directory is pinned to.
     type Binding: Serialize + DeserializeOwned;
 
@@ -61,6 +66,12 @@ pub trait LedgerRecord: Serialize + DeserializeOwned + Clone + PartialEq {
     fn set_lease(&mut self, lease: OwnerLease);
     /// True when no further provider call can change the verdict.
     fn is_terminal(&self) -> bool;
+    /// False only for a non-terminal row that proves no command or sandbox was
+    /// left at the provider, so a recovery pass has nothing to settle.
+    fn may_have_reached_provider(&self) -> bool;
+    fn deadline_ms(&self) -> i64;
+    /// The transfer budget the reserving runner pinned in the row.
+    fn transfer_budget_secs(&self) -> u64;
     /// What this attempt counts against the project's spend envelope.
     fn committed_micros(&self) -> u64;
     fn cleanup(&self) -> Cleanup;
@@ -500,24 +511,26 @@ pub(crate) mod contention {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde::Deserialize;
 
     use super::contention::spawn_contending;
     use super::*;
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    struct TestRow {
-        attempt: u64,
-        lease: Option<OwnerLease>,
-        terminal: bool,
-        cleanup: Cleanup,
-        spent: u64,
+    pub(crate) struct TestRow {
+        pub(crate) attempt: u64,
+        pub(crate) lease: Option<OwnerLease>,
+        pub(crate) terminal: bool,
+        pub(crate) reached_provider: bool,
+        pub(crate) cleanup: Cleanup,
+        pub(crate) spent: u64,
     }
 
     impl LedgerRecord for TestRow {
         const PROVIDER: &'static str = "test";
         const LEDGER_DIR: &'static str = "test-jobs";
+        const CLEANUP_BUDGET: Duration = Duration::from_secs(7);
         type Binding = String;
 
         fn attempt(&self) -> u64 {
@@ -532,6 +545,15 @@ mod tests {
         fn is_terminal(&self) -> bool {
             self.terminal
         }
+        fn may_have_reached_provider(&self) -> bool {
+            self.reached_provider
+        }
+        fn deadline_ms(&self) -> i64 {
+            0
+        }
+        fn transfer_budget_secs(&self) -> u64 {
+            30
+        }
         fn committed_micros(&self) -> u64 {
             self.spent
         }
@@ -543,17 +565,18 @@ mod tests {
         }
     }
 
-    fn row(attempt: u64) -> TestRow {
+    pub(crate) fn row(attempt: u64) -> TestRow {
         TestRow {
             attempt,
             lease: None,
             terminal: false,
+            reached_provider: true,
             cleanup: Cleanup::NotNeeded,
             spent: 0,
         }
     }
 
-    fn store() -> (tempfile::TempDir, AttemptStore<TestRow>) {
+    pub(crate) fn store() -> (tempfile::TempDir, AttemptStore<TestRow>) {
         let dir = tempfile::tempdir().unwrap();
         let store = AttemptStore::at(dir.path().join("ledger"));
         (dir, store)

@@ -817,6 +817,100 @@ impl VpsProvider {
         }
     }
 
+    /// Finish a create that was cut short after the vendor accepted it: when
+    /// the listed instance `name` still has this account's `creating` row, wait
+    /// until it is usable, then publish the ready row and SSH custody. Any other
+    /// row state is left alone. A failure keeps the row, so a later ensure can
+    /// retry and the reaper can still reconcile it.
+    pub(crate) async fn resume_listed_create(&self, name: &str) -> Result<()> {
+        registry::checked_name(name)?;
+        let read_name = name.to_owned();
+        let pending = off_runtime("resume ledger read", move || {
+            registry::read_checked(&read_name)
+        })
+        .await?;
+        let kind = self.spec.kind.as_str();
+        let Some(pending) =
+            pending.filter(|record| record.state == "creating" && record.provider == kind)
+        else {
+            return Ok(());
+        };
+        let account = self.account()?;
+        if !may_write_resolve_cache(Some(&pending), &account) {
+            return Ok(());
+        }
+        let listed = self
+            .find_by_name(name)
+            .await?
+            .ok_or_else(|| anyhow!("vps: instance {name} not found at the provider"))?;
+        anyhow::ensure!(
+            pending.instance_id.is_empty() || pending.instance_id == listed.id,
+            "vps: the pending create of {name} recorded vendor id {}, but the provider lists {}; destroy it before retrying",
+            pending.instance_id,
+            listed.id
+        );
+        let controller = off_runtime("controller id", controller::controller_id).await?;
+        anyhow::ensure!(
+            controller::classify_ownership(&listed.labels, &controller, &host_label())
+                == controller::Ownership::Ours,
+            "vps: listed instance {name} does not carry this controller's label; refusing to finish its pending create"
+        );
+        let ready = if self.spec.skip_ready_wait {
+            listed
+        } else {
+            self.wait_usable(name, &listed.id)
+                .await
+                .with_context(|| format!("vps: resume the pending create of {name}"))?
+        };
+        let ip = ready.ip.unwrap_or_default();
+        let record = registry::VpsRecord {
+            state: "ready".into(),
+            instance_id: ready.id,
+            ip: ip.clone(),
+            created_at: ready.created.unwrap_or(pending.created_at),
+            intent_id: None,
+            owner: if pending.owner.is_empty() {
+                self.owner.clone().unwrap_or_default()
+            } else {
+                pending.owner.clone()
+            },
+            account,
+            ..pending.clone()
+        };
+        self.finalize_with(record, move |ready| {
+            registry::update_locked_at(&registry::dir(), &ready.name, |current| match current {
+                // The original create (or an address lookup) finished first.
+                Some(row)
+                    if row.state == "ready"
+                        && row.provider == ready.provider
+                        && row.instance_id == ready.instance_id =>
+                {
+                    Ok(None)
+                }
+                // The original create may have added the vendor id meanwhile, so
+                // match the reservation rather than the whole row.
+                Some(row)
+                    if row.state == "creating"
+                        && row.provider == pending.provider
+                        && row.account == pending.account
+                        && row.intent_id == pending.intent_id
+                        && row.created_at == pending.created_at =>
+                {
+                    Ok(Some(ready.clone()))
+                }
+                _ => Err(anyhow!(
+                    "vps: the ledger record for {} changed while its pending create was being finished",
+                    ready.name
+                )),
+            })
+        })
+        .await?;
+        if !ip.is_empty() {
+            self.ips.lock().unwrap().insert(name.to_owned(), ip);
+        }
+        Ok(())
+    }
+
     fn resolve_epoch(&self, name: &str) -> u64 {
         *self
             .resolve_epochs
@@ -1362,6 +1456,14 @@ impl VpsProvider {
         ))
     }
 
+    /// Wait until instance `id` is running with an address and accepts ssh.
+    async fn wait_usable(&self, name: &str, id: &str) -> Result<VpsInstance> {
+        let ready = self.wait_running(id).await?;
+        self.wait_reachable(name, ready.ip.as_deref().unwrap_or_default())
+            .await?;
+        Ok(ready)
+    }
+
     /// Wait for sshd (TCP :22) then for cloud-init to settle, so `create()`
     /// only returns an instance the pipeline can actually exec into.
     async fn wait_reachable(&self, name: &str, ip: &str) -> Result<()> {
@@ -1511,12 +1613,21 @@ impl VpsProvider {
     /// Once queued, cancellation of the create future cannot leave only one
     /// half of the local finalization behind.
     async fn finalize_create(&self, ready: registry::VpsRecord) -> Result<()> {
+        self.finalize_with(ready, registry::write).await
+    }
+
+    /// [`Self::finalize_create`] with the ledger write supplied by the caller.
+    async fn finalize_with(
+        &self,
+        ready: registry::VpsRecord,
+        publish: impl FnOnce(&registry::VpsRecord) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let kind = self.spec.kind.as_str();
         let custody_name = ready.name.clone();
         let key_path = self.spec.key_path.clone();
         let pubkey = self.spec.pubkey.clone();
         off_runtime("create finalization", move || {
-            registry::write(&ready).context("vps: publish ready registry record")?;
+            publish(&ready).context("vps: publish ready registry record")?;
             thegn_core::managed_ssh::record_authorized(
                 kind,
                 &thegn_core::managed_ssh::account_label(&key_path),
@@ -1936,19 +2047,12 @@ impl RemoteProvider for VpsProvider {
                 {
                     tracing::debug!(target: "thegn::vps", error = %error, "intent id write failed");
                 }
-                let readiness = async {
-                    let ready = self.wait_running(&inst.id).await?;
-                    let ip = ready.ip.clone().unwrap_or_default();
-                    self.wait_reachable(&name, &ip).await?;
-                    Ok::<_, anyhow::Error>((
-                        ip,
+                match self.wait_usable(&name, &inst.id).await {
+                    Ok(ready) => (
+                        ready.ip.unwrap_or_default(),
                         ready.id,
                         ready.created.unwrap_or_else(thegn_core::util::now),
-                    ))
-                }
-                .await;
-                match readiness {
-                    Ok(values) => values,
+                    ),
                     Err(error) => return Err(self.roll_back_create(&name, error).await),
                 }
             };
@@ -4244,6 +4348,89 @@ mod tests {
         assert_eq!(row.state, "ready");
         assert_eq!(row.instance_id, "42");
         assert!(POLLS.load(Ordering::SeqCst) >= 2);
+    }
+
+    /// A complete one-row listing of server 42 as `name`, labelled `controller`.
+    fn listed_page(name: &str, controller: &str) -> String {
+        serde_json::json!({
+            "servers": [{
+                "id": 42,
+                "name": name,
+                "status": "initializing",
+                "public_net": {"ipv4": {"ip": "192.0.2.42"}},
+                "labels": {"tg-ctl": controller}
+            }],
+            "meta": {"pagination": {"page": 1, "next_page": null, "total_entries": 1}}
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn ensure_exists_finalizes_a_listed_creating_row() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static POLLS: AtomicUsize = AtomicUsize::new(0);
+        static LISTED: OnceLock<String> = OnceLock::new();
+        fn route(method: &str, path: &str) -> (u16, String) {
+            if method == "GET" && path.starts_with("/servers?") {
+                return (200, LISTED.get().cloned().unwrap_or_default());
+            }
+            if method == "GET" && path == "/servers/42" && POLLS.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return (502, "{}".to_owned());
+            }
+            readiness_route(method, path, (200, RUNNING_BODY), 204)
+        }
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-ensure-resume";
+        LISTED
+            .set(listed_page(name, &controller::controller_id().unwrap()))
+            .unwrap();
+        write_destroy_test_record(name);
+        let (base, _server) = fake_json_server(route).await;
+        let provider = crate::provider::Provider::Vps(readiness_test_provider(name, base));
+
+        assert!(!provider.ensure_exists(name).await.unwrap());
+
+        let row = registry::read(name).expect("ready row");
+        assert_eq!(row.state, "ready");
+        assert_eq!(row.instance_id, "42");
+        assert_eq!(row.ip, "192.0.2.42");
+        assert_eq!(POLLS.load(Ordering::SeqCst), 2, "the 502 is retried once");
+        let custody = thegn_core::managed_ssh::read(
+            "hetzner",
+            &thegn_core::managed_ssh::account_label(std::path::Path::new(
+                "/tmp/nonexistent-managed-key",
+            )),
+            name,
+        )
+        .unwrap();
+        assert!(custody.is_some(), "the resumed create records SSH custody");
+    }
+
+    #[tokio::test]
+    async fn ensure_exists_refuses_to_finalize_another_controllers_instance() {
+        fn route(method: &str, path: &str) -> (u16, String) {
+            if method == "GET" && path.starts_with("/servers?") {
+                return (
+                    200,
+                    listed_page("tg-vps-ensure-foreign", "another-controller"),
+                );
+            }
+            readiness_route(method, path, (200, RUNNING_BODY), 204)
+        }
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-ensure-foreign";
+        write_destroy_test_record(name);
+        let (base, _server) = fake_json_server(route).await;
+        let provider = crate::provider::Provider::Vps(readiness_test_provider(name, base));
+
+        let error = provider.ensure_exists(name).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("this controller's label"),
+            "{error:#}"
+        );
+        assert_eq!(registry::read(name).unwrap().state, "creating");
     }
 
     #[tokio::test]

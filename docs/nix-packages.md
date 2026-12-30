@@ -53,6 +53,28 @@ The server image and its per-host recipes share one contract:
   from that directory. The server runs as uid 1000, and the entrypoint init
   (`tini`) forwards SIGTERM/SIGINT to `thegn serve` and preserves its exit
   status, so a failed server exits non-zero.
+- Secrets never stay in an environment that uid 1000 can read. Linux keeps the
+  environment a process started with visible in `/proc/<pid>/environ` to every
+  process of the same uid, and panes share the server's uid. While still root,
+  the entrypoint therefore moves every credential-shaped variable into an
+  inherited pipe, which `thegn` reads once at startup and closes. A name counts
+  when it contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`,
+  `PRIVATE_KEY` or `ACCESS_KEY`, or ends in `_KEY`, `_APIKEY`, `_AUTH`,
+  `AUTHKEY`, `_PASS` or `_PASSPHRASE`. Give any other secret variable, such as a
+  custom `key_source = "env:NAME"`, a name of that shape. `env:NAME` references
+  keep working unchanged.
+- The server keeps the handed-over values in its own memory and does not put
+  them in its environment, so its children do not inherit them. Three children
+  get some on purpose. `gh` takes a token only from its environment, so
+  `GH_TOKEN`, `GITHUB_TOKEN` and their `ENTERPRISE` forms are visible to uid 1000
+  while a `gh` command runs; keep the `gh` login on `/data` instead to avoid
+  that. `thegn`'s own provider commands get the values through a private
+  descriptor. A pane or sandbox gets a variable that your configuration passes
+  through by name. Any other helper, such as a custom provider command or a Git
+  credential helper, no longer sees them: give it a credential file.
+- This covers environments only. A same-uid process that may trace the server
+  can still read its memory and descriptors, so run untrusted agents in a
+  sandbox.
 - Run admin verbs from `fly ssh console`, `podman exec` or a mosh shell through
   `thegn-admin` (also in `$THEGN_ADMIN_WRAPPER`), for example
   `thegn-admin session list` or `thegn-admin doctor`. It runs `thegn` as uid
@@ -60,6 +82,13 @@ The server image and its per-host recipes share one contract:
   reaches the serve daemon rather than starting a second one as root. A root
   shell can use the wrapper through `su-exec`; when already running as uid
   1000, the wrapper runs `thegn` directly.
+- Credentials for an admin command must enter as root. A plain `podman exec` or
+  `fly ssh console` starts `thegn-admin` as root with the container's secrets,
+  and the wrapper hands them over the same way as the entrypoint. Started as uid
+  1000 with a secret in its environment, `thegn-admin` refuses to run, because
+  every pane can already read it. Start such a session with each secret blanked,
+  for example with `podman exec --user 1000:1000 --env THEGN_SEAL_KEY=`. Running
+  `thegn` itself gives no such protection.
 - Run everything else that writes under `/data` (`git`, `gh`, config edits)
   through `thegn-admin-shell`. It opens a shell as the same user with the same
   environment, and passes its arguments to that shell, so
@@ -110,30 +139,49 @@ command).
 ## First boot
 
 Run these from a root shell in the container (`fly ssh console` or
-`podman exec`). Every command goes through `thegn-admin` or
-`thegn-admin-shell`, so everything under `/data` belongs to the server user.
+`podman exec`). Use `thegn-admin` for server commands and
+`thegn-admin-shell -c '<command>'` for other commands that write under `/data`.
+This keeps files owned by the server user.
 
-1. Start the image with an empty `/data` volume. On Fly, `THEGN_CONFIG_SEED` in
-   `fly.toml` writes `/data/.config/thegn/config.toml` with
-   `[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`, and
-   `[secrets] key_source = "env:THEGN_SEAL_KEY"`, so the health checks have a
-   listener and the seal key is selected before any secret is stored. For other
-   hosts, write the config with `thegn-admin config set`, or run
-   `thegn-admin setup` while attached to the TUI. For example:
+The Fly recipe needs no hand-written config.
+`packaging/fly-server/fly.toml` sets both `THEGN_SERVER_SEED_CONFIG` and
+`THEGN_CONFIG_SEED`. On an empty `/data` volume, the image copies
+`packaging/fly-server/config.toml` to `/data/.config/thegn/config.toml` first;
+the inline seed is a matching fallback for hosts that configure the image
+directly.
+That seed sets `idle_exit_secs = 0`, the `THEGN_SEAL_KEY` key source, the health
+bind, `projects_dir = "/data/repos"`, and one remote listener,
+`[serve.iroh] listen = "relay"`.
+Operators may add `[serve] bind` or `worktrees_dir = "/data/worktrees"` to the
+config as needed. On hosts without a seed, write the config yourself or run
+`thegn setup` while attached to the TUI.
+The recipe also sets `THEGN_CHANNEL = "dev"`, because relay mode is dev-channel
+only until the listener graduates.
+An existing config is never overwritten.
+To move an older volume to relay mode, add those settings to its config yourself.
+The image must be built from a release that ships the seed.
 
-   ```sh
-   thegn-admin config set daemon.idle_exit_secs 0
-   thegn-admin config set serve.bind 127.0.0.1:5380
-   thegn-admin config set serve.health_bind '[::]:8080'   # on Fly
-   ```
+The seed uses n0's public relays (`relay = "n0"`).
+They are third-party servers that see connection metadata (IP addresses, timing,
+volume) but not content, which stays end-to-end encrypted.
+Set `relay = "custom"` with `relay_urls` to use your own relay.
 
-   To edit the file by hand, open `thegn-admin-shell` first; the image has no
-   text editor, so write it with `cat` and a here-document. On Fly, edit the
-   seeded file for anything else, such as `[serve] bind`, then restart.
+For hosts without the Fly seed, set the required values with `thegn-admin config set`,
+or run `thegn-admin setup` while attached to the TUI. For example:
 
-2. Validate the configuration and posture with `thegn-admin config validate`
-   and `thegn-admin doctor`.
-3. Sign in to GitHub if you need private repositories, clone onto the volume,
+```sh
+thegn-admin config set daemon.idle_exit_secs 0
+thegn-admin config set serve.bind 127.0.0.1:5380
+thegn-admin config set serve.health_bind '[::]:8080'   # on Fly
+```
+
+To edit the file by hand, open `thegn-admin-shell` first; the image has no text
+editor, so write it with `cat` and a here-document. On Fly, add any extra
+settings to the seeded file, such as `[serve] bind`, then restart.
+
+1. After deploy (or after updating config on another host), validate with
+   `thegn-admin config validate` and `thegn-admin doctor`.
+2. Sign in to GitHub if you need private repositories, clone onto the volume,
    and point thegn at the clones (`worktrees_dir` is optional):
 
    ```sh
@@ -143,22 +191,73 @@ Run these from a root shell in the container (`fly ssh console` or
    thegn-admin config set worktrees_dir /data/worktrees
    ```
 
-4. Create the Sprites environment from the host secret source:
+   The Fly seed already sets `projects_dir = "/data/repos"`.
+
+3. Create the Sprites environment from the host secret source:
 
    ```sh
    thegn-admin env create sprites --provider sprites --token-env SPRITES_TOKEN
    thegn-admin env test sprites
    ```
 
-5. Set the spend caps before unattended work: `max_instances` under
+4. Set the spend caps before unattended work: `max_instances` under
    `[env.sprites.provider]`, `warn_hourly` and `max_hourly` under
    `[placement.fleet_budget.sprites]`, and a Fly org spend alert. The instance
    cap is not a dollar budget.
-6. Restart the container so the server reads its `[serve]` settings, then wait
+5. Restart the container so the server reads its `[serve]` settings, then wait
    until `thegn-admin session list --json` succeeds; it fails while no server is
-   running. If you set `serve.health_bind`, as on Fly, also wait for `/health` and
-   `/ready` on that address; without it neither endpoint exists. Then mint client
-   pairings with `thegn-admin pair new --scope read,write`.
+   running. If you set `serve.health_bind`, as on Fly, also wait for `/health`
+   and `/ready` on that address; without it neither endpoint exists. Then mint
+   client pairings with `thegn-admin pair new --scope read,write`.
+
+On another host, write `/data/.config/thegn/config.toml` as that host's recipe
+says, then follow the same steps.
+
+## Pairing a laptop with the Fly server
+
+The laptop needs `flyctl` and a `thegn` build with Iroh support (the Nix
+packages have it).
+It can be on any network with outbound access to the relay, and the Fly app
+keeps no public IPs.
+
+1. Find the invitation command in the server's startup log
+   (`fly logs --app thegn-server`).
+   It follows `create a protected direct invitation:` and looks like this, with
+   the real peer ID, addresses and relay URL filled in:
+
+   ```sh
+   '/bin/thegn-admin' --profile 'default' pair direct new \
+     --endpoint-id '<peer-id>' --address '<ip:port>' --relay-url '<relay-url>' \
+     --scope read,write,git,exec --label desktop --ttl-mins 10 \
+     --out /data/tmp/desktop.invite
+   ```
+
+2. Run that command, as printed, inside `fly ssh console --app thegn-server`.
+   The code is single-use and expires after 10 minutes.
+   `--out` never overwrites, so remove an old invitation file first.
+3. On the laptop, fetch the file over Fly's private channel, keep it owner-only
+   (redeem refuses a world-readable file) and redeem it:
+
+   ```sh
+   fly ssh sftp get /data/tmp/desktop.invite desktop.invite --app thegn-server
+   chmod 600 desktop.invite
+   thegn pair direct redeem fly --invitation-file desktop.invite
+   thegn pair direct me fly
+   ```
+
+   `me` prints the paired identity and the path it used.
+
+4. Delete both copies of the invitation:
+
+   ```sh
+   rm desktop.invite
+   fly ssh console --app thegn-server -C "rm /data/tmp/desktop.invite"
+   ```
+
+The saved profile dials only the relay URLs in its invitation.
+If `me` stops connecting after a redeploy, compare the `relay URL:` line in the
+startup log with the one you paired with, and pair again if it changed.
+Revoke a client with `thegn-admin pair revoke <pairing-id>`.
 
 The secrets checklist is:
 
@@ -169,7 +268,7 @@ The secrets checklist is:
   Secrets Manager (AWS), or systemd-creds or an owner-only 0600 file
   (`file:PATH`) on plain Linux. Keep the source available across restarts or
   sealed entries cannot be read.
-- Fly secrets carry `SPRITES_TOKEN`, `THEGN_SEAL_KEY`, and optional `TS_AUTHKEY`.
+- Fly secrets carry `SPRITES_TOKEN` and `THEGN_SEAL_KEY`.
   GitHub and agent credentials live as files on `/data` or in the managed
   secret store.
 - Never put tokens in `fly.toml`, repository config, or shell history. Use
@@ -201,6 +300,34 @@ client:
 5. Upgrade clients only after the new server is ready; server first is the
    supported compatibility order.
 6. Only then resume agents and pane work.
+
+## After an unplanned restart
+
+A crash, an out-of-memory kill or host maintenance ends the running agents
+without step 1 above. The dispatch roster in `/data/thegn/thegn.db` survives, so
+tracked agents can be recovered:
+
+1. Wait for `/health` and `/ready`, then run `thegn dispatch list`. The new
+   server records each lost worker as exited, with the note
+   `daemon restarted; worker lost`. About a minute later it closes finished rows
+   and parks interrupted ones in `waiting_human`.
+2. Run `thegn dispatch status <row>` to read the row's notes in full; the list
+   shortens them. For a worker whose harness accepts a session id at launch
+   (today a headless `claude` run), the newest note ends in a
+   `thegn session open … --resume <id>` command. If the note names an env, check
+   that the worktree still uses it, because the conversation lives there.
+3. Run that command on the server. It continues the same conversation, with the
+   sandbox and credentials of a normal launch. The row does not record
+   per-launch grants, so add `--permissions` again if the original launch
+   narrowed them. The resumed session is not tied to the old row, so close that
+   row yourself when the work is done (`thegn dispatch set-status`).
+4. A row without a command has no recorded conversation. Check the worktree for
+   uncommitted work, then dispatch it again. A pipeline row can use
+   `thegn session open --resume-work <row>`.
+
+Output that a lost agent had printed is not kept: `thegn agent result` reports
+the exit but has no output tail after a restart. Sessions opened without
+`--track` or a stage have no roster row and leave no note.
 
 ### Back up the running server
 
@@ -395,6 +522,11 @@ The host checks `THEGN_BRIDGE_BINARY` first, then looks for an adjacent
 without a resident bridge. `thegn doctor` reports `artifact none` and says
 provider connects run without a resident bridge, with a hint to set
 `THEGN_BRIDGE_BINARY` or install `thegn-musl` beside `thegn`.
+
+Before a push the host runs `uname -m` in the sandbox and uses only a bridge
+built for that CPU: `THEGN_BRIDGE_BINARY`, then `thegn-musl-amd64` or
+`thegn-musl-arm64` beside `thegn`, then `thegn-musl`. With no match it logs a
+warning and pushes nothing. No arm64 bridge is shipped yet.
 
 The dev package uses the explicit environment-variable reference to the Nix
 store path of the bridge. The default package uses the adjacent binary. These

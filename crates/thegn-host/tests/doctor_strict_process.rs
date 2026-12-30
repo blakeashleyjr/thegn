@@ -194,3 +194,77 @@ fn plain_ssh_with_only_remote_mosh_server_fails_the_production_strict_path() {
         strict_snapshot("ssh-no-persistence")["violations"][0]
     );
 }
+
+/// The documented "Linux VM on a Mac" config, taken from the help page itself.
+fn documented_vm_config() -> String {
+    let page = include_str!("../../../docs/help/builders.md");
+    let section = page
+        .split("## Linux VM on a Mac\n")
+        .nth(1)
+        .expect("VM section");
+    let block = section.split("```toml\n").nth(1).expect("VM config block");
+    block.split("```").next().unwrap().to_owned()
+}
+
+#[test]
+fn documented_vm_config_validates() {
+    let fixture = Fixture::new();
+    let config = fixture.config("vm.toml", &documented_vm_config());
+    // An empty directory as the repo keeps this checkout's own overlay out.
+    let repo = fixture.root.join("home");
+    let output = fixture.run(
+        &config,
+        &["config", "validate", "--repo", repo.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn doctor_tells_a_stopped_vm_from_an_unreachable_jump_host() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const VM_DOWN: &str = "jump host reachable, target not reachable behind it";
+    const JUMP_DOWN: &str = "jump host not reachable";
+
+    let fixture = Fixture::new();
+    let config = fixture.config(
+        "vm.toml",
+        &format!(
+            "[update]\ncheck = false\n\n[sandbox]\nenabled = false\n\n{}",
+            documented_vm_config()
+        ),
+    );
+    let ssh = fixture.root.join("bin/ssh");
+    for (script, jump_reachable, shown, absent) in [
+        // Only connections that go through the jump host fail.
+        (
+            "#!/bin/sh\ncase \" $* \" in *\" -J \"*) exit 255 ;; esac\nexit 0\n",
+            true,
+            VM_DOWN,
+            JUMP_DOWN,
+        ),
+        ("#!/bin/sh\nexit 255\n", false, JUMP_DOWN, VM_DOWN),
+    ] {
+        std::fs::write(&ssh, script).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = fixture.run(&config, &["doctor"]);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains(shown), "{text}");
+        assert!(!text.contains(absent), "{text}");
+
+        let output = fixture.run(&config, &["doctor", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = report["ssh_persistence"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(row["reachable"], false, "{row}");
+            assert_eq!(row["jump_host_reachable"], jump_reachable, "{row}");
+        }
+    }
+}

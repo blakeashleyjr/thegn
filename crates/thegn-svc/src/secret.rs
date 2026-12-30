@@ -78,7 +78,7 @@ pub fn resolve_ref(reference: &SecretRef, consumer: &str) -> Option<String> {
 /// plaintext or another backend.
 fn resolve_local(reference: &SecretRef) -> Option<String> {
     match reference {
-        SecretRef::Env { var } => std::env::var(var).ok(),
+        SecretRef::Env { var } => thegn_core::secret_env::var(var),
         SecretRef::File { path } => {
             let path = thegn_core::util::expand_tilde(path);
             match thegn_core::fsperm::read_owner_only_secret_file(

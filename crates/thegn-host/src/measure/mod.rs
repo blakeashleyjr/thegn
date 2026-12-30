@@ -13,9 +13,11 @@
 //! 1. **Never on the loop.** A cold `du` is seconds; a tokei walk on a large
 //!    tree is longer. Each runs on its own named `Background` lane, outside the
 //!    shared background permits.
-//! 2. **Never wake a sleeping sandbox.** Remote/provider worktrees are skipped
+//! 2. **Never wake a sleeping sandbox.** Provider worktrees are skipped
 //!    outright — measuring them on a timer would fight `[lifecycle]`
 //!    hibernation, and their host path is a stub whose size would be a lie.
+//!    Worktrees seeded onto an SSH host are sized on that host, by a separate
+//!    pass on its own lane (`disk::spawn_ssh_round`), never from the host path.
 //! 3. **One round at a time.** A round outliving its pump used to mean
 //!    overlapping full scans double-measuring everything and queueing redundant
 //!    work in the dedicated measurement lane.
@@ -291,6 +293,9 @@ pub(crate) fn shape_fingerprint(parts: &[u64]) -> u64 {
 }
 
 pub(crate) static DISK_LANE: Lane = Lane::new("thegn-msr-disk");
+/// SSH-host disk pass. Separate from `DISK_LANE` so an unreachable host never
+/// delays a local scan.
+pub(crate) static SSH_DISK_LANE: Lane = Lane::new("thegn-msr-sshdu");
 pub(crate) static LOC_LANE: Lane = Lane::new("thegn-msr-loc");
 
 /// Kick both scans now: startup, a worktree created, a workspace added, a
@@ -319,7 +324,8 @@ pub(crate) fn kick(tx: &tokio::sync::mpsc::UnboundedSender<crate::hydrate::Refre
 /// sidebar workspace row (which does carry `worktree_path = repo_path`) and the
 /// bottom-bar `disk` chip on a home tab permanently blank.
 ///
-/// Remote/provider worktrees are excluded: see the module docs, rule 2.
+/// Remote/provider worktrees are excluded: see the module docs, rule 2. Seeded
+/// SSH worktrees get their own pass (`disk::spawn_ssh_round`).
 fn candidate_paths(db: &Db) -> anyhow::Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for row in db.worktrees()? {

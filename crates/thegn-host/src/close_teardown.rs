@@ -163,6 +163,8 @@ pub(crate) fn background_close_with(
     path: &str,
     snap: CloseSnapshot,
 ) {
+    // Reverse tunnels were stopped when the close was requested. This runs later
+    // and only has the path, so a stop here could hit a reopened worktree.
     crate::agent::deregister_vpn(path);
     crate::agent::deproject(path);
     if let Err(error) = crate::agent::deprovision_sync(path) {
@@ -217,13 +219,49 @@ pub(crate) fn background_close_with(
 #[cfg(test)]
 mod tests {
     use super::{
-        CloseSnapshot, Route, capture, close_location, close_selection, placed_teardown_warning,
-        route, selection_for_close, snapshot_location, sync_failure_warning, warn_visible_with,
+        CloseSnapshot, Route, background_close_with, capture, close_location, close_selection,
+        placed_teardown_warning, route, selection_for_close, snapshot_location,
+        sync_failure_warning, warn_visible_with,
     };
     use thegn_core::db::Db;
     use thegn_core::placement::{Placement, ProviderPlacement, SshPlacement, TransportKind};
     use thegn_core::remote::GitLoc;
     use thegn_core::store::WorkspaceStore;
+
+    #[tokio::test]
+    async fn a_delayed_close_keeps_the_reopened_worktrees_tunnels() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::global_for_test();
+        let path = "/wt/close-then-reopen";
+        let closing = tunnels.activate(path);
+        let old = tokio::spawn(std::future::pending());
+        let old_abort = old.abort_handle();
+        assert!(tunnels.arm_for_test(&closing, 8484, old));
+
+        // The close is requested, then the path is opened again before the
+        // queued cleanup runs.
+        crate::revtunnel::stop_worktree(path);
+        crate::revtunnel::wait_finished(&old_abort).await;
+        let reopened = tunnels.activate(path);
+        let new = tokio::spawn(std::future::pending());
+        assert!(tunnels.arm_for_test(&reopened, 8484, new));
+
+        let snap = CloseSnapshot {
+            location: Ok(None),
+            repo_root: None,
+            env: Ok(None),
+        };
+        tokio::task::spawn_blocking(move || background_close_with(None, path, snap))
+            .await
+            .unwrap();
+
+        assert!(tunnels.has(path, 8484), "the new tunnel survives");
+        assert!(
+            tunnels.arm_for_test(&reopened, 5432, tokio::spawn(std::future::pending())),
+            "the new activation is still current"
+        );
+        tunnels.stop_worktree(path);
+    }
 
     #[test]
     fn ssh_placement_routes_to_the_placed_teardown() {

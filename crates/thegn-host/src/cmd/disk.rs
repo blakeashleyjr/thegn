@@ -1070,6 +1070,16 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
             vec![(path, key, branch)]
         };
 
+    // This command walks local directories, so a worktree that lives on another
+    // machine is left out rather than reported with its local checkout's size.
+    // best-effort: `worktrees()` already succeeded or was tolerated above.
+    let locations =
+        thegn_core::remote::WorktreeLocations::from_rows(&db.worktrees().unwrap_or_default());
+    let (remote, targets): (Vec<_>, Vec<_>) = targets.into_iter().partition(|(path, key, _)| {
+        let registered = key.as_deref().map_or(path.as_path(), std::path::Path::new);
+        locations.loc(registered).is_remote()
+    });
+
     let mut rows: Vec<(String, String, disk::DiskUsage)> = targets
         .into_iter()
         .filter_map(|(path, key, branch)| {
@@ -1088,7 +1098,17 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.2.total_bytes));
 
+    let skipped = (!remote.is_empty()).then(|| {
+        format!(
+            "{} remote worktree(s) not measured: this command sizes local checkouts only.",
+            remote.len()
+        )
+    });
     if json {
+        // stderr, so the JSON on stdout keeps its shape.
+        if let Some(note) = &skipped {
+            thegn_core::msg::write_stderr_line(note);
+        }
         #[derive(serde::Serialize)]
         struct DiskJson<'a> {
             worktree: &'a str,
@@ -1108,6 +1128,9 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
         return super::emit_json(&out);
     }
 
+    if let Some(note) = &skipped {
+        outln!("{note}");
+    }
     if rows.is_empty() {
         outln!("No worktrees found.");
         return Ok(());

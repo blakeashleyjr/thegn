@@ -49,6 +49,10 @@ pub struct HostSnapshot {
     pub host: HostId,
     pub ownership: HostOwnership,
     pub capacity: HostCapacity,
+    /// The host's measured free disk is under the placement floor
+    /// ([`crate::host_probe::PLACEMENT_DISK_FLOOR_BYTES`]): it has no capacity
+    /// for a new tenant, whatever its CPU and memory.
+    pub disk_low: bool,
     /// `Ready` in the host state machine (preferred in ranking; a non-ready
     /// usable host is still eligible — `ensure_ready` drives it).
     pub ready: bool,
@@ -79,6 +83,7 @@ pub enum Ineligible {
     DedicatedOccupied,
     Occupied,
     NoCapacity,
+    DiskFloor,
     WrongArch,
     UnknownSpec,
 }
@@ -93,6 +98,7 @@ impl Ineligible {
             Ineligible::DedicatedOccupied => "dedicated_occupied",
             Ineligible::Occupied => "occupied",
             Ineligible::NoCapacity => "no_capacity",
+            Ineligible::DiskFloor => "disk_floor",
             Ineligible::WrongArch => "wrong_arch",
             Ineligible::UnknownSpec => "unknown_spec",
         }
@@ -131,6 +137,9 @@ pub fn pack_eligible(h: &HostSnapshot, r: &PlacementRequest) -> Result<(), Ineli
     if h.tenant_zones.iter().any(|z| z != &r.zone) {
         return Err(Ineligible::ZoneCoTenancy);
     }
+    if h.disk_low {
+        return Err(Ineligible::DiskFloor);
+    }
     if h.capacity.spec.is_none() {
         return Err(Ineligible::UnknownSpec);
     }
@@ -146,11 +155,15 @@ pub fn pack_eligible(h: &HostSnapshot, r: &PlacementRequest) -> Result<(), Ineli
 /// guarantee — but a host whose EFFECTIVE capacity (declared or probe-derived
 /// spec, with overcommit, headroom and safety haircuts) cannot hold the
 /// request's floor is out: the reservation is guarded by those same ceilings,
-/// so choosing it would fail every round and starve the autoscale lane.)
+/// so choosing it would fail every round and starve the autoscale lane. A host
+/// under its disk floor is out even without a spec: exclusivity frees no disk.)
 pub fn dedicated_eligible(h: &HostSnapshot, r: &PlacementRequest) -> Result<(), Ineligible> {
     base_eligible(h, r)?;
     if h.tenants > 0 || h.has_dedicated_tenant {
         return Err(Ineligible::Occupied);
+    }
+    if h.disk_low {
+        return Err(Ineligible::DiskFloor);
     }
     if h.capacity.spec.is_some() && !fits(&h.capacity, &r.req) {
         return Err(Ineligible::NoCapacity);
@@ -484,6 +497,7 @@ mod tests {
                 reserved: ReservedTotals::default(),
                 measured: None,
             },
+            disk_low: false,
             ready: true,
             failed: false,
             draining: false,
@@ -659,6 +673,30 @@ mod tests {
             out.decision
         );
         assert_eq!(out.candidates[0].1, Some(Ineligible::NoCapacity));
+    }
+
+    #[test]
+    fn a_host_under_its_disk_floor_takes_no_placement() {
+        let mut low = snap("low");
+        low.disk_low = true;
+        assert_eq!(pack_eligible(&low, &req()), Err(Ineligible::DiskFloor));
+        assert_eq!(dedicated_eligible(&low, &req()), Err(Ineligible::DiskFloor));
+        // No spec means no fits check for dedicated, but the disk still gates.
+        low.capacity.spec = None;
+        assert_eq!(dedicated_eligible(&low, &req()), Err(Ineligible::DiskFloor));
+        assert_eq!(pack_eligible(&low, &req()), Err(Ineligible::DiskFloor));
+
+        // The auto-mode fallback to an empty host must not pick it either.
+        let out = decide_placement(&req(), &inputs(vec![low.clone()]), 100, 100);
+        assert_eq!(out.decision, PlacementDecision::Queue);
+        assert_eq!(
+            out.candidates,
+            vec![(low.host.clone(), Some(Ineligible::DiskFloor))]
+        );
+
+        // Isolation is still reported ahead of any resource reason.
+        low.trust = TrustClass::T0HostShell;
+        assert_eq!(pack_eligible(&low, &req()), Err(Ineligible::TrustClass));
     }
 
     // ── ranking ─────────────────────────────────────────────────────────────

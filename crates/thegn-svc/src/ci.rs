@@ -712,7 +712,7 @@ fn command_secrets(cmd: &Command) -> Vec<String> {
             .map(|(_, value)| value.map(std::ffi::OsStr::to_os_string));
         let value = match explicit {
             Some(value) => value,
-            None => std::env::var_os(name),
+            None => thegn_core::secret_env::var_os(name),
         };
         if let Some(value) = value.and_then(|value| value.into_string().ok())
             && value.len() >= MIN_LITERAL_SECRET_LEN
@@ -1670,7 +1670,7 @@ fn gh_credential_fingerprint() -> String {
         "GITHUB_ENTERPRISE_TOKEN",
     ] {
         hash.update([0]);
-        if let Some(value) = std::env::var_os(var) {
+        if let Some(value) = thegn_core::secret_env::var_os(var) {
             hash.update(value.as_encoded_bytes());
         }
     }
