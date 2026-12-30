@@ -962,6 +962,89 @@ fn restore_reports_a_stream_error() {
     assert!(err.to_string().contains("boom"), "{err:#}");
 }
 
+/// A tokio mock (so the paused clock drives it) whose checkpoint and restore
+/// streams send one event, then complete after `gap`, or never when `None`.
+async fn start_slow_stream_mock(gap: Option<Duration>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            break;
+                        }
+                    }
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                stream.write_all(head.as_bytes()).await.unwrap();
+                if request.starts_with(b"GET ") {
+                    stream.write_all(br#"{"id":"v1"}"#).await.unwrap();
+                } else {
+                    let info = concat!(r#"{"type":"info","data":"ID: v1"}"#, "\n");
+                    stream.write_all(info.as_bytes()).await.unwrap();
+                    match gap {
+                        Some(gap) => tokio::time::sleep(gap).await,
+                        None => std::future::pending().await,
+                    }
+                    let complete = concat!(r#"{"type":"complete"}"#, "\n");
+                    stream.write_all(complete.as_bytes()).await.unwrap();
+                }
+                stream.shutdown().await.unwrap();
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test(start_paused = true)]
+async fn checkpoint_and_restore_outlast_the_control_timeout() {
+    let base = start_slow_stream_mock(Some(Duration::from_secs(40))).await;
+    let (p, _ledger) = recorded(&base, "tgtest1");
+    let started = tokio::time::Instant::now();
+    assert_eq!(p.checkpoint("tgtest1", None).await.unwrap(), "v1");
+    p.restore("tgtest1", "v1").await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(80));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_checkpoint_or_restore_stream_hits_the_idle_limit() {
+    let base = start_slow_stream_mock(None).await;
+    let (p, _ledger) = recorded(&base, "tgtest1");
+
+    let checkpoint = p.checkpoint("tgtest1", None).await.unwrap_err();
+    assert!(
+        checkpoint.to_string().contains("no stream event"),
+        "{checkpoint:#}"
+    );
+    let restore = p.restore("tgtest1", "v1").await.unwrap_err();
+    assert!(
+        restore
+            .downcast_ref::<thegn_svc::provider::RestoreOutcomeUnknown>()
+            .is_some(),
+        "{restore:#}"
+    );
+    assert!(
+        restore.to_string().contains("no stream event"),
+        "{restore:#}"
+    );
+}
+
 #[test]
 fn restore_refuses_an_unhealthy_checkpoint() {
     let mock = start_mock();

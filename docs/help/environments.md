@@ -146,7 +146,10 @@ successful `env restore` reports the verified counts. Before it restores a
 Sprites checkpoint, thegn reads the checkpoint: a missing one (404) refuses with
 "no checkpoint", a non-empty `health` refuses as unhealthy, and any other failed
 read refuses too, so nothing is rolled back to a checkpoint that is gone or
-broken. On the dev channel, and for Sprites and Vercel environments on stable,
+broken.
+A Sprites checkpoint or restore may run for up to 10 minutes, and fails sooner if its progress stream is silent for 2 minutes.
+If a restore does not report a result, `thegn env restore` still checks the network policy, then fails and says the sandbox's state is unknown.
+On the dev channel, and for Sprites and Vercel environments on stable,
 opening a worktree against an existing provider sandbox with egress control
 also verifies its non-empty network policy and reapplies it if it drifted. If
 the policy cannot be verified, opening is refused and the sandbox is left in

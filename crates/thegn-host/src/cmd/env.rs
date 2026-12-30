@@ -1293,8 +1293,9 @@ fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
         }
     }
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(provider.restore(&id, cp))?;
-    let egress = crate::egress_admit::reverify_restored_egress(
+    let restored = rt.block_on(provider.restore(&id, cp));
+    let egress = reverify_after_restore(
+        restored,
         &ProviderEgressSteps {
             provider: &provider,
             runtime: &rt,
@@ -1324,6 +1325,54 @@ fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Re-verify egress after a restore. A restore whose outcome is unknown (timed
+/// out, stream cut off) may still have rolled the sandbox back, so the policy is
+/// checked then too and the restore is still reported as failed.
+fn reverify_after_restore(
+    restored: Result<()>,
+    steps: &dyn EgressSteps,
+    caps_egress: bool,
+    id: &str,
+    cp: &str,
+    allow: &[String],
+    block: &[String],
+) -> Result<crate::egress_admit::RestoredEgress> {
+    let Err(error) = restored else {
+        return crate::egress_admit::reverify_restored_egress(
+            steps,
+            caps_egress,
+            id,
+            cp,
+            allow,
+            block,
+        );
+    };
+    if error
+        .downcast_ref::<thegn_svc::provider::RestoreOutcomeUnknown>()
+        .is_none()
+    {
+        return Err(error);
+    }
+    let policy = match crate::egress_admit::egress_admission(false, caps_egress, allow, block) {
+        crate::egress_admit::EgressAdmission::Skip => "no network policy is declared".to_owned(),
+        crate::egress_admit::EgressAdmission::SkipUnsupported => {
+            "the declared network lists are not enforced by this provider".to_owned()
+        }
+        crate::egress_admit::EgressAdmission::AdmitFresh
+        | crate::egress_admit::EgressAdmission::VerifyExisting => {
+            match crate::egress_admit::verify_existing_egress(steps, id, allow, block) {
+                Ok(()) => "its network policy was re-verified".to_owned(),
+                Err(check) => format!(
+                    "its network policy could not be re-verified ({check:#}); it may be running WITHOUT the verified egress policy"
+                ),
+            }
+        }
+    };
+    Err(error.context(format!(
+        "restore of {id} to checkpoint {cp} did not finish; the sandbox's state is unknown; {policy}"
+    )))
 }
 
 /// How `env down` leaves a provider sandbox.
@@ -3179,6 +3228,32 @@ mod egress_tests {
 
     fn policy_lists() -> (Vec<String>, Vec<String>) {
         (vec!["allowed.test".into()], vec!["blocked.test".into()])
+    }
+
+    #[test]
+    fn unknown_restore_outcome_still_checks_egress() {
+        let (allow, block) = policy_lists();
+        let steps = ScriptedEgress::new(Ok(()), Ok(rules_from(&allow, &block).unwrap()), Ok(()));
+        let timed_out = anyhow::Error::new(thegn_svc::provider::RestoreOutcomeUnknown(
+            "timed out".into(),
+        ));
+
+        let error = super::reverify_after_restore(
+            Err(timed_out),
+            &steps,
+            true,
+            "sandbox-1",
+            "cp-1",
+            &allow,
+            &block,
+        )
+        .unwrap_err();
+
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("state is unknown"), "{rendered}");
+        assert!(rendered.contains("was re-verified"), "{rendered}");
+        // The policy already matches, so it is read and not re-applied.
+        assert_eq!(steps.calls(), ["read:sandbox-1"]);
     }
 
     #[test]
