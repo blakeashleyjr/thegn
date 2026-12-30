@@ -316,6 +316,35 @@ struct SshAttempt {
     /// When that limit runs out, in Unix milliseconds.
     #[serde(default)]
     deadline_at_ms: Option<i64>,
+    /// Why thegn asked the builder to stop the job, saved before asking: the
+    /// remote `cancelled` marker alone does not say.
+    #[serde(default)]
+    stop_reason: Option<StopReason>,
+}
+
+/// Why thegn stopped a job's process group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StopReason {
+    Cancel,
+    Deadline,
+    /// The job ended or never started without an exit status; thegn only
+    /// swept up after it.
+    Dead,
+}
+
+impl StopReason {
+    /// The completion a confirmed stop proves, and the receipt note for it.
+    fn verdict(self) -> (SelectedCompletion, &'static str) {
+        match self {
+            Self::Cancel => (SelectedCompletion::Cancelled, ""),
+            Self::Deadline => (SelectedCompletion::TimedOut, ""),
+            Self::Dead => (
+                SelectedCompletion::Indeterminate,
+                "thegn: the job ended without an exit status",
+            ),
+        }
+    }
 }
 
 /// An attempt id has the shape `new_job_id` gives it; anything else is never
@@ -766,6 +795,23 @@ impl SshSelectedRunner {
         out.ok().then(|| Polled::parse(&out.stdout))?
     }
 
+    /// Save why the job is about to be stopped and return the reason that
+    /// stands: a job already found dead cannot be cancelled or timed out later.
+    fn record_stop(&self, job: &str, reason: StopReason) -> StopReason {
+        let saved = self.load_attempt(job).and_then(|mut attempt| {
+            if attempt.stop_reason == Some(StopReason::Dead) {
+                return Ok(StopReason::Dead);
+            }
+            attempt.stop_reason = Some(reason);
+            self.save_attempt(&attempt)?;
+            Ok(reason)
+        });
+        saved.unwrap_or_else(|error| {
+            tracing::error!(%error, job, "ssh job: could not persist the stop reason");
+            reason
+        })
+    }
+
     fn stop(&self, job: &str) -> bool {
         let args = [self.project.clone(), job.to_owned()];
         match self.exec(&scripts::kill(), &args, self.timing.kill_timeout) {
@@ -911,6 +957,7 @@ impl SshSelectedRunner {
         };
         loop {
             if cancel.is_cancelled() {
+                let reason = self.record_stop(job, StopReason::Cancel);
                 let stopped = self.stop(job);
                 let polled = self.poll(job).or(last);
                 if let Some(polled) = polled.as_ref()
@@ -936,10 +983,8 @@ impl SshSelectedRunner {
                         .as_ref()
                         .is_some_and(|p| p.state == RunState::Cancelled)
                 {
-                    return (
-                        finish(SelectedCompletion::Cancelled, polled.as_ref(), ""),
-                        true,
-                    );
+                    let (completion, note) = reason.verdict();
+                    return (finish(completion, polled.as_ref(), note), true);
                 }
                 return (
                     finish(
@@ -951,6 +996,7 @@ impl SshSelectedRunner {
                 );
             }
             if started.elapsed() >= deadline {
+                let reason = self.record_stop(job, StopReason::Deadline);
                 let stopped = self.stop(job);
                 let polled = self.poll(job).or(last);
                 if let Some(polled) = polled.as_ref()
@@ -976,10 +1022,8 @@ impl SshSelectedRunner {
                         .as_ref()
                         .is_some_and(|p| p.state == RunState::Cancelled)
                 {
-                    return (
-                        finish(SelectedCompletion::TimedOut, polled.as_ref(), ""),
-                        true,
-                    );
+                    let (completion, note) = reason.verdict();
+                    return (finish(completion, polled.as_ref(), note), true);
                 }
                 return (
                     finish(
@@ -1032,6 +1076,7 @@ impl SshSelectedRunner {
                             );
                         }
                         RunState::Dead => {
+                            self.record_stop(job, StopReason::Dead);
                             let stopped = self.stop(job);
                             return (
                                 finish(
@@ -1043,23 +1088,30 @@ impl SshSelectedRunner {
                             );
                         }
                         RunState::Missing => {
-                            let stopped = self.stop(job);
+                            // No stop: there is no pid to kill, and `kill`
+                            // would recreate the run directory.
                             return (
                                 finish(
                                     SelectedCompletion::Indeterminate,
                                     last.as_ref(),
                                     "thegn: the builder lost the job's run directory",
                                 ),
-                                stopped,
+                                false,
                             );
                         }
                         RunState::Cancelled => {
-                            return (
-                                finish(SelectedCompletion::Cancelled, Some(&polled), ""),
-                                true,
+                            let reason = self.load_attempt(job).ok().and_then(|a| a.stop_reason);
+                            let (completion, note) = reason.map_or(
+                                (
+                                    SelectedCompletion::Indeterminate,
+                                    "thegn: the job was stopped, but why was not recorded",
+                                ),
+                                StopReason::verdict,
                             );
+                            return (finish(completion, Some(&polled), note), true);
                         }
                         RunState::Starting if started.elapsed() > START_GRACE => {
+                            self.record_stop(job, StopReason::Dead);
                             let stopped = self.stop(job);
                             return (
                                 finish(
@@ -1209,9 +1261,7 @@ impl Polled {
             Some(polled)
         }
     }
-}
 
-impl Polled {
     /// The log tail as text, and whether earlier output is missing from it.
     fn log(&self) -> (String, bool) {
         (
@@ -1393,6 +1443,7 @@ impl SshSelectedRunner {
             recipe,
             source: source.clone(),
             outcome: None,
+            stop_reason: None,
             deadline_secs: Some(deadline.as_secs()),
             deadline_at_ms: Some(
                 thegn_core::util::now_ms()

@@ -867,7 +867,8 @@ fn dropped_polls_leave_the_attempt_pending_with_its_remote_files() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script
     }
-    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    // Short: nothing stops this job, so it ends by itself after the test.
+    let rig = Rig::new("#!/bin/sh\nsleep 5\n");
     rig.drop_poll_replies();
     let attempts = rig._dir.path().join("attempts");
     let mut timing = fast();
@@ -1678,4 +1679,87 @@ fn old_attempt_files_are_pruned_and_recent_ones_kept() {
     prune_attempts(dir.path(), now + day * 31);
     assert!(!file.exists());
     assert!(other.is_file());
+
+    // A recorded outcome expires sooner.
+    let rig = Rig::new(QUICK_CARGO);
+    let attempt = SshAttempt {
+        attempt_id: "0002-a-0".to_owned(),
+        runner: "ssh-mac-builder".to_owned(),
+        project: "demo".to_owned(),
+        target: Rig::target(None),
+        target_key: "demo-mac-builder".to_owned(),
+        remote_id: "0002-a-0".to_owned(),
+        recipe: Recipe::CargoBuild,
+        source: rig.digest(),
+        outcome: Some("exited:0".to_owned()),
+        deadline_secs: None,
+        deadline_at_ms: None,
+        stop_reason: None,
+    };
+    rig.runner().save_attempt(&attempt).unwrap();
+    let recorded = rig.attempts.join("0002-a-0.json");
+    let now = std::time::SystemTime::now();
+    prune_attempts(&rig.attempts, now + day * 6);
+    assert!(recorded.is_file());
+    prune_attempts(&rig.attempts, now + day * 8);
+    assert!(!recorded.exists());
+}
+
+#[test]
+fn attaching_to_a_dead_job_stays_indeterminate() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    let id = lose_contact(&rig);
+    let run = rig.base().join("runs/demo").join(&id);
+    let pid = std::fs::read_to_string(run.join("pid")).unwrap();
+    let signal = |script: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", script, "t", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(signal("kill -KILL \"-$1\""));
+    let until = Instant::now() + Duration::from_secs(30);
+    while signal("kill -0 \"$1\"") && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!run.join("exit").exists());
+    for _ in 0..2 {
+        let (result, _) = reopened(&rig, &id)
+            .attach(&id, &SelectedCancel::new())
+            .unwrap();
+        assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+        let record = reopened(&rig, &id).load_attempt(&id).unwrap();
+        assert!(record.outcome.is_none());
+    }
+    assert!(run.join("cancelled").is_file(), "the sweep left its marker");
+}
+
+#[test]
+fn attach_reports_a_lost_deadline_stop_as_a_timeout() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nsleep 60\n");
+    rig.drop_stop_and_poll_replies();
+    let runner = rig.runner().with_attempt_dir(rig.attempts.join("demo"));
+    let result = submit(
+        &runner,
+        &rig,
+        Duration::from_secs(2),
+        &SelectedCancel::new(),
+    )
+    .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("attempt id");
+    std::fs::rename(rig.ssh.with_file_name("ssh-real"), &rig.ssh).unwrap();
+    let (result, deadline_secs) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::TimedOut);
+    assert_eq!(deadline_secs, 2);
 }

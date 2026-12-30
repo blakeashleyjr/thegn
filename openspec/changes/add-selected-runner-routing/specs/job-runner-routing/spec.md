@@ -79,6 +79,19 @@ performs.
   and the operator runs `thegn job attach` with the receipt's attempt ID
 - **THEN** the command reports the job's real exit code and log tail
 
+The runner SHALL record why it stops a job before asking the builder to. The
+builder's cancel marker alone MUST NOT be reported as a cancellation.
+
+#### Scenario: Attach after a job died
+
+- **WHEN** a job ended without an exit status and the operator attaches twice
+- **THEN** both receipts are indeterminate
+
+#### Scenario: Attach after a lost deadline stop
+
+- **WHEN** the deadline stop took effect but its reply was lost
+- **THEN** attaching reports the job as timed out
+
 ### Requirement: Results identify the submitted operation
 
 The route MUST validate returned runner, recipe and source identity. A successful

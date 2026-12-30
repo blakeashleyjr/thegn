@@ -564,6 +564,8 @@ fn completion_text(completion: SelectedCompletion, deadline_secs: u64) -> String
     match completion {
         SelectedCompletion::Exited(code) => format!("exited {code}"),
         SelectedCompletion::Cancelled => "cancelled".to_owned(),
+        // An attempt file from before deadlines were saved has none to name.
+        SelectedCompletion::TimedOut if deadline_secs == 0 => "timed out".to_owned(),
         SelectedCompletion::TimedOut => format!("timed out (deadline {deadline_secs}s)"),
         SelectedCompletion::Signalled(signal) => format!("killed by signal {signal}"),
         SelectedCompletion::Indeterminate => "indeterminate".to_owned(),
