@@ -304,6 +304,16 @@ refuses the topic, the error SHALL name that grant.
   `thegn lead pause`
 - **THEN** the command exits non-zero and names the server
 - **AND** the local pause flag is unchanged
+- **AND** with `--json` it still emits one document, with `halted` and `flag_set`
+  false and an `error` that names the server
+
+#### Scenario: An unresolved selection is not reported as paused
+
+- **WHEN** `THEGN_CONNECT` is set without a token and the user runs
+  `thegn lead pause --json`
+- **THEN** the command exits 1 and emits one document, with `halted` and
+  `flag_set` false and an `error` that says what is missing
+- **AND** the local pause flag is unchanged
 
 #### Scenario: Status without the topic grant explains the fix
 
