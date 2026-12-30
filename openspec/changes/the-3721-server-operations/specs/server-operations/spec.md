@@ -8,12 +8,13 @@
 default and validated by `config validate` and serve startup. When non-empty,
 `thegn serve` SHALL bind a separate listener serving only `GET /health` and
 `GET /ready`; every other path, including control API, browser bundle, pairing,
-and gRPC routes, SHALL be absent from that listener. The listener SHALL stop on
-the serve shutdown token.
+and gRPC routes, SHALL be absent from that listener. The listener SHALL start
+before the Iroh relay setup, so it can report a relay that is down at boot, and
+SHALL stop on the serve shutdown token.
 
 `GET /health` SHALL report liveness. `GET /ready` SHALL return HTTP 503 unless
-the state database answers a query, the daemon is accepting sessions and not
-shutting down, and every configured Iroh relay is connected; an unconfigured or
+the state database answers a query, the control listeners have finished
+starting, the daemon is accepting sessions and not shutting down, and every configured Iroh relay is connected; an unconfigured or
 disabled relay is not a readiness failure. The probe listener SHALL never grant
 access to privileged control handlers or pairing credentials.
 
@@ -34,6 +35,13 @@ access to privileged control handlers or pairing credentials.
 - **WHEN** the database and daemon are ready and the relay is ready or not
   configured
 - **THEN** `/ready` returns HTTP 200
+
+#### Scenario: Not ready while the control listeners start
+
+- **WHEN** the health listener is up but a control listener is still starting,
+  for example while the Iroh identity is being read
+- **THEN** `/health` returns HTTP 200 and `/ready` returns HTTP 503 with the
+  daemon marked not ready
 
 ### Requirement: Host-neutral server operating contract
 

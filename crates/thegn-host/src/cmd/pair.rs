@@ -621,24 +621,9 @@ fn parse_invitation(bytes: &[u8]) -> Result<Invitation> {
 
 #[cfg(feature = "iroh")]
 fn relay_policy(urls: &[String]) -> Result<thegn_svc::control::iroh::RelayPolicy> {
-    use thegn_svc::control::iroh::RelayPolicy;
-
-    if urls.is_empty() {
-        return Ok(RelayPolicy::Disabled);
-    }
-    let urls = urls
-        .iter()
-        .enumerate()
-        .map(|(index, url)| {
-            anyhow::ensure!(
-                thegn_core::control_invite::is_valid_relay_url(url),
-                "invalid relay URL at index {index}: expected HTTPS without credentials, query, or fragment"
-            );
-            iroh::RelayUrl::from_str(url)
-                .with_context(|| format!("invalid relay URL at index {index}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RelayPolicy::Custom(urls))
+    // Validate with the persisted profile type, then convert to the runtime
+    // policy used to dial the invitation endpoint.
+    ProfileRelay::from_urls(urls)?.policy()
 }
 
 #[cfg(feature = "iroh")]
