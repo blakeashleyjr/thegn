@@ -252,12 +252,14 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
-   draft: `releasePackage` fetches the published gnu archive), bump the tag in
-   both thegn inputs of the system flake and rebuild:
+   draft: `thegn-release` fetches the published gnu archive), edit both thegn
+   inputs of the system flake to the new tag: the `thegn` url and both places in
+   the `thegn-release` archive URL (input shape in the
+   [README](README.md#nix--home-manager-recommended)). Then update the lock and
+   rebuild:
 
    ```sh
-   nix flake lock --override-input thegn github:blakeashleyjr/thegn/v<version> \
-     --override-input thegn-release github:blakeashleyjr/thegn/v<version>
+   nix flake update thegn thegn-release
    sudo nixos-rebuild switch --flake .#<host>
    ```
 
