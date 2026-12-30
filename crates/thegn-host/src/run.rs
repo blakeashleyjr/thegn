@@ -1994,6 +1994,23 @@ impl SidebarState {
         !keep && std::mem::take(&mut self.overlay)
     }
 
+    /// Adopt the `jump-lead` chord the footer draws (`model.chord_hints`: live
+    /// mode and keybind layers) for the not-started Lead row, so the two can't
+    /// disagree. Rebuilds rows and returns `true` only when it changed.
+    pub(crate) fn sync_lead_start_chord(
+        &mut self,
+        model: &mut FrameModel,
+        session: &crate::session::Session,
+    ) -> bool {
+        let chord = model.chord_hints.get("jump-lead");
+        if chord == self.view.lead_start_chord.as_ref() {
+            return false;
+        }
+        self.view.lead_start_chord = chord.cloned();
+        self.rebuild(model, session);
+        true
+    }
+
     /// Rederive `model.sidebar_rows` from its data carriers + this view state,
     /// then mirror interaction fields into the model for the renderer.
     pub(crate) fn rebuild(&mut self, model: &mut FrameModel, session: &crate::session::Session) {
@@ -2719,17 +2736,27 @@ fn reconcile_tunnels_before_bridge_return(
 fn connect_worktree_bridge(
     sup: &crate::bridge_sup::BridgeSupervisor,
     rsup: &crate::revtunnel::ReverseTunnelSupervisor,
-    worktree: &std::path::Path,
+    session: &crate::session::Session,
     cfg: &thegn_core::config::Config,
     host_cache_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 ) {
+    let wt = active_tab_path(session);
     // Reserve the close-race ticket before dispatching work that may block on
     // Git location or environment/provider preparation.
-    let ticket = sup.begin_connect(&worktree.to_string_lossy());
+    let ticket = sup.begin_connect(&wt.to_string_lossy());
+    // Every switch passes through here: this stops the tunnels of the worktree
+    // being left, whatever its placement. Not keyed on `wt`: for a terminal
+    // that is the process cwd, which can be the worktree being left.
+    let tunnel_ticket = match crate::hydrate::selected_worktree_path(session) {
+        Some(selected) => Some(rsup.activate(selected)),
+        None => {
+            rsup.deactivate();
+            None
+        }
+    };
     let sup = sup.clone();
     let rsup = rsup.clone();
     let cfg = cfg.clone();
-    let wt = worktree.to_path_buf();
     tokio::task::spawn_blocking(move || {
         // Everything below is off-loop, INCLUDING the location resolve: this
         // runs on every worktree switch, and `GitLoc::for_worktree` opens the
@@ -2811,11 +2838,8 @@ fn connect_worktree_bridge(
         // For a managed provider, install and verify the resident bridge before
         // tunneling or connecting; a failed or unverified install skips both.
         let bridge = if matches!(env.placement, thegn_core::placement::Placement::Provider(_)) {
-            let Some(bin) = crate::bridge_sup::bridge_binary_path() else {
-                return;
-            };
             let Some(bridge) =
-                crate::agent::ensure_remote_bridge(&cfg, &wt.to_string_lossy(), &env.name, &bin)
+                crate::agent::ensure_remote_bridge(&cfg, &wt.to_string_lossy(), &env.name)
             else {
                 return;
             };
@@ -2847,13 +2871,16 @@ fn connect_worktree_bridge(
                 }
             }
             if reconcile_tunnels_before_bridge_return(bridge_was_connected, || {
+                let Some(ticket) = &tunnel_ticket else {
+                    return;
+                };
                 rsup.start_all(crate::revtunnel::StartAllArgs {
                     handle: &tokio::runtime::Handle::current(),
                     cfg: &cfg,
                     env: &env,
                     sandbox_id: &p.id,
                     bridge,
-                    worktree: &wt.to_string_lossy(),
+                    ticket,
                     tunnels,
                 });
             }) {
@@ -9323,8 +9350,10 @@ async fn event_loop<T: Terminal>(
         tokio_mpsc::unbounded_channel::<crate::preview_watch::ScanResult>();
     let (probe_tx, mut probe_rx) = tokio_mpsc::unbounded_channel::<crate::preview::ProbeResult>();
     // Reverse host→sandbox tunnels (P0b model-proxy-by-default, P1 host services):
-    // per-worktree, started in `connect_worktree_bridge`, stopped on close.
+    // per-worktree, started in `connect_worktree_bridge`, stopped on switch, close
+    // and destroy.
     let reverse_tunnel_supervisor = crate::revtunnel::ReverseTunnelSupervisor::new();
+    crate::revtunnel::set_global(reverse_tunnel_supervisor.clone());
     let (forward_tx, mut forward_rx) =
         tokio_mpsc::unbounded_channel::<crate::forward::ForwardEvent>();
     let forward_target: crate::forward::DetectTarget =
@@ -11983,6 +12012,11 @@ async fn event_loop<T: Terminal>(
         // dir: every terminal resolves to the same cwd, so a terminal→terminal
         // switch was invisible here and the env chips stayed stale.
         let current_key = crate::hydrate::active_slice_key(&session);
+        // An empty session keys on the process cwd, so losing the last group of
+        // a worktree thegn was launched in is not a key change below.
+        if crate::hydrate::selected_worktree_path(&session).is_none() {
+            reverse_tunnel_supervisor.deactivate();
+        }
         if !crate::remote_mode::active()
             && last_active_worktree.as_deref() != Some(current_key.as_path())
         {
@@ -12005,7 +12039,7 @@ async fn event_loop<T: Terminal>(
             connect_worktree_bridge(
                 &bridge_sup,
                 &reverse_tunnel_supervisor,
-                &current_worktree,
+                &session,
                 keymap.config(),
                 std::sync::Arc::clone(&host_cache_port),
             );
@@ -18940,6 +18974,10 @@ async fn event_loop<T: Terminal>(
                     .map(|c| ((*id).to_string(), c))
             })
             .collect();
+        if sb.sync_lead_start_chord(&mut model, &session) {
+            sidebar_dirty = true;
+            dirty = true;
+        }
         // The ticker samples at live (500ms) cadence while the telemetry
         // section is on screen, so its graphs actually move.
         let telemetry_now =
@@ -19352,8 +19390,6 @@ async fn event_loop<T: Terminal>(
                             }
                         });
                     }
-                    // Tear down the reverse model-proxy/host tunnels too.
-                    reverse_tunnel_supervisor.stop_worktree(prev);
                     model.forwards = current_forward_views(&forward_supervisor, &session);
                     model.preview = session
                         .active_group()
@@ -25606,6 +25642,25 @@ async fn event_loop<T: Terminal>(
                                 continue;
                             }
                             if let menu::MenuChoice::Confirm {
+                                tag: tag @ ("approval-approve" | "approval-reject"),
+                                arg,
+                            } = &choice
+                            {
+                                crate::handlers::approvals::resolve(
+                                    &mut model,
+                                    arg,
+                                    if *tag == "approval-approve" {
+                                        thegn_core::approval_request::Decision::Approve
+                                    } else {
+                                        thegn_core::approval_request::Decision::Reject
+                                    },
+                                    &refresh_tx,
+                                    &waker,
+                                );
+                                dirty = true;
+                                continue;
+                            }
+                            if let menu::MenuChoice::Confirm {
                                 tag: "notifications-clear-filtered",
                                 arg,
                             } = &choice
@@ -28660,7 +28715,29 @@ async fn event_loop<T: Terminal>(
                                                 &panel_ui,
                                             )
                                             .cloned();
-                                            if let Some(notification) = selected {
+                                            let approval = selected.as_ref().filter(|n| {
+                                                crate::panel::sections::notifications::is_approval(
+                                                    n,
+                                                )
+                                            });
+                                            if approval.is_some()
+                                                && lead_approvals_hydration.is_some()
+                                            {
+                                                // Rows of the previous scope are inert,
+                                                // as they are for `y` and `n`.
+                                                model.status = "approvals are still loading".into();
+                                            } else if let Some(n) = approval {
+                                                crate::handlers::approvals::open(
+                                                    &mut model,
+                                                    &mut active_menu,
+                                                    n,
+                                                    None,
+                                                    current_config
+                                                        .pipeline
+                                                        .supervisor
+                                                        .approval_ttl_secs,
+                                                );
+                                            } else if let Some(notification) = selected {
                                                 let groups: Vec<(String, usize)> = session
                                                     .worktrees
                                                     .iter()
@@ -30309,7 +30386,7 @@ async fn event_loop<T: Terminal>(
                             },
                         ),
                         // `y` / `n` approve / reject the cursor row when it is an
-                        // approval request (b155 6a); `y`/`n` were free here.
+                        // approval request (b155 6a), through the detail modal.
                         (Section::Notifications, KeyCode::Char(c @ ('y' | 'n'))) => {
                             let picked = if lead_approvals_hydration.is_some() {
                                 None
@@ -30327,17 +30404,16 @@ async fn event_loop<T: Terminal>(
                                 .cloned()
                             };
                             match picked {
-                                Some(n) => crate::handlers::approvals::request_resolve(
+                                Some(n) => crate::handlers::approvals::open(
                                     &mut model,
-                                    &mut confirm_guard,
+                                    &mut active_menu,
                                     &n,
-                                    if c == 'y' {
+                                    Some(if c == 'y' {
                                         thegn_core::approval_request::Decision::Approve
                                     } else {
                                         thegn_core::approval_request::Decision::Reject
-                                    },
-                                    &refresh_tx,
-                                    &waker,
+                                    }),
+                                    current_config.pipeline.supervisor.approval_ttl_secs,
                                 ),
                                 None => model.status = "not an approval request".into(),
                             }
@@ -37054,7 +37130,74 @@ mod terminal_tests;
 
 #[cfg(test)]
 mod bridge_tunnel_reconcile_tests {
-    use super::reconcile_tunnels_before_bridge_return;
+    use super::{connect_worktree_bridge, reconcile_tunnels_before_bridge_return};
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    #[tokio::test]
+    async fn switching_worktrees_aborts_the_left_worktrees_tunnels() {
+        let _state = crate::testenv::IsolatedState::new();
+        let bridges = crate::bridge_sup::BridgeSupervisor::new(std::sync::Arc::new(|| {}));
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::new();
+        let cfg = thegn_core::config::Config::default();
+        let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let mut session = Session::default();
+        for name in ["provider", "other"] {
+            let path = format!("/wt/{name}");
+            session.add_group(WorktreeGroup::new(name, GroupKind::Branch, path));
+        }
+        let switch_to = |session: &mut Session, index: usize| {
+            session.switch_to(index);
+            connect_worktree_bridge(&bridges, &tunnels, session, &cfg, port.clone());
+        };
+
+        switch_to(&mut session, 0);
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        tunnels.track_for_test("/wt/provider", 8484, task);
+
+        switch_to(&mut session, 0);
+        assert!(
+            tunnels.has("/wt/provider", 8484),
+            "reselecting keeps the tunnel"
+        );
+
+        switch_to(&mut session, 1);
+        assert!(!tunnels.has("/wt/provider", 8484));
+        crate::revtunnel::wait_finished(&abort).await;
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_terminal_aborts_tunnels_of_the_launch_dir_worktree() {
+        let _state = crate::testenv::IsolatedState::new();
+        let bridges = crate::bridge_sup::BridgeSupervisor::new(std::sync::Arc::new(|| {}));
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::new();
+        let cfg = thegn_core::config::Config::default();
+        let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        // thegn was launched inside the provider worktree, so the terminal's
+        // fallback directory is that worktree.
+        let cwd = std::env::current_dir().unwrap();
+        let path = cwd.to_string_lossy().into_owned();
+        let mut session = Session::default();
+        session.add_group(WorktreeGroup::new(
+            "provider",
+            GroupKind::Branch,
+            path.clone(),
+        ));
+        session.add_group(WorktreeGroup::terminal("shell"));
+
+        session.switch_to(0);
+        connect_worktree_bridge(&bridges, &tunnels, &session, &cfg, port.clone());
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        tunnels.track_for_test(&path, 8484, task);
+
+        session.switch_to(1);
+        assert_eq!(super::active_tab_path(&session), cwd);
+        connect_worktree_bridge(&bridges, &tunnels, &session, &cfg, port);
+
+        assert!(!tunnels.has(&path, 8484));
+        crate::revtunnel::wait_finished(&abort).await;
+    }
 
     #[test]
     fn connected_bridge_is_kept_after_tunnel_reconciliation() {

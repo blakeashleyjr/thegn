@@ -2158,7 +2158,7 @@ impl App {
                 req,
                 worktree,
                 result,
-            } => self.on_sandbox_profile_read(req, worktree, result, fx),
+            } => self.on_sandbox_profile_read(req, &worktree, result),
             NetEvent::InfoRead {
                 req,
                 worktree,
@@ -2196,12 +2196,22 @@ impl App {
             }
             NetEvent::PaneStatus { pane, status } => {
                 let mut first_attach = false;
+                let mut not_opened = None;
                 if let Some(p) = self.panes.get_mut(&pane) {
                     first_attach = matches!(p.status, PaneStatus::Connecting);
                     if p.status != status {
                         p.status = status.clone();
                         self.damage.chrome = true;
+                        // Still no session: the open itself failed, and the
+                        // pane stays blank.
+                        if let (None, PaneStatus::Error(why)) = (&p.session, &status) {
+                            not_opened = Some(why.clone());
+                        }
                     }
+                }
+                // A narrow pane header has no status text, so a toast says it.
+                if let Some(why) = not_opened {
+                    self.notify(crate::surfaces::toast::Level::Warn, &why);
                 }
                 // Only the FIRST screen of an attach is reconciled with what
                 // the pane asked for (a resize lost before the attach). A

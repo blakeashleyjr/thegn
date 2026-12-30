@@ -1630,25 +1630,6 @@ async fn dispatch_put_identity_keeps_a_canonical_request_unchanged() {
     assert_eq!(row.status, AgentDispatchStatus::Queued);
 }
 
-fn dispatch_put_http_state(svc: Arc<DaemonService>) -> thegn_svc::control::http::ControlState {
-    thegn_svc::control::http::ControlState {
-        api: svc.clone(),
-        store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
-        shutdown: svc.shutdown.clone(),
-        local_admin: true,
-        daemon_euid: thegn_svc::ipc::effective_uid(),
-        require_approval: false,
-        server_label: "test thegn".into(),
-        cors_origins: Vec::new(),
-        event_streams: Default::default(),
-        input_idempotency: Default::default(),
-        lead_listener: false,
-        lead_token_ttl_secs: 0,
-        device_token_idle_secs: 0,
-        device_token_max_secs: 0,
-    }
-}
-
 #[tokio::test]
 async fn dispatch_put_http_route_canonicalizes_every_alias_spelling() {
     let (svc, _rx) = service(0);

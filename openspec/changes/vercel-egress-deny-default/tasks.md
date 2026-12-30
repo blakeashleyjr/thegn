@@ -4,3 +4,5 @@
 - [x] 4. Wizard choice, `env create --egress`
 - [x] 5. Help pages and config example
 - [ ] 6. Verify create and resume against the live Vercel API
+- [x] 7. One effective policy (THE-4664): network lists recorded per sandbox, no
+      policy sent to a session merely found running

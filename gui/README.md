@@ -547,7 +547,7 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   scope: pane, tab, worktree). Replay and export work on the GUI's own recordings
   (desktop only; native equivalents, not the TUI's pane-history replay); the
   drawer is a pane docked above the status bar whose program runs in a daemon PTY
-  (refused in a sealed worktree). Pane search and the drawer are partial. Details
+  (it needs a `[[tools]]` entry, `yazi` or `lazygit`). Pane search and the drawer are partial. Details
   and limits: `openspec/changes/add-native-client/action-routes.md`.
 - **File search and replace** (`gui-search-files`, `Ctrl+Alt+F`, a GUI-only action,
   distinct from the TUI's `search-global` pane-history search above;

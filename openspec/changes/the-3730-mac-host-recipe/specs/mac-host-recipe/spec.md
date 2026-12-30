@@ -9,8 +9,9 @@ as a per-user LaunchAgent in the user's `gui/<uid>` domain with `RunAtLoad`
 and `KeepAlive` set, a restart throttle, an owner-only umask, dedicated state
 (`XDG_STATE_HOME`), config (`THEGN_CONFIG_DIR`) and app-home (`THEGN_DIR`)
 directories of mode 0700, and stdout and stderr log paths under
-`~/Library/Logs/thegn-serve`. The
-recipe SHALL NOT change the serve contract.
+`~/Library/Logs/thegn-serve`. The agent's `ProcessType` SHALL be `Standard`,
+not `Background`, because the server hosts interactive panes, agents and
+builds. The recipe SHALL NOT change the serve contract.
 
 #### Scenario: Agent survives a restart
 
@@ -21,6 +22,11 @@ recipe SHALL NOT change the serve contract.
 
 - **WHEN** the Mac reboots and the serving user logs in, automatically or by hand
 - **THEN** launchd starts the agent without manual steps
+
+#### Scenario: Agent is not a background job
+
+- **WHEN** the recipe renders the LaunchAgent plist
+- **THEN** its `ProcessType` is `Standard`
 
 ### Requirement: Health bind stays on loopback or the tailnet
 

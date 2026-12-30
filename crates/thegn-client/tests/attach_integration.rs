@@ -261,9 +261,20 @@ async fn daemon(via: Via, scripts: Vec<Script>) -> Daemon {
         scripts: Mutex::new(scripts.into()),
         ..Default::default()
     });
-    let state = ControlState {
-        api: api.clone(),
-        store: Arc::new(Mutex::new(Db::open_memory().unwrap())),
+    let state = control_state(
+        api.clone(),
+        Arc::new(Mutex::new(Db::open_memory().unwrap())),
+    );
+    Daemon {
+        api,
+        served: serve(via, state).await,
+    }
+}
+
+fn control_state(api: Arc<MockApi>, store: Arc<Mutex<Db>>) -> ControlState {
+    ControlState {
+        api,
+        store,
         local_admin: true,
         daemon_euid: thegn_svc::ipc::effective_uid(),
         require_approval: false,
@@ -276,10 +287,6 @@ async fn daemon(via: Via, scripts: Vec<Script>) -> Daemon {
         device_token_max_secs: 0,
         shutdown: Default::default(),
         input_idempotency: Default::default(),
-    };
-    Daemon {
-        api,
-        served: serve(via, state).await,
     }
 }
 
@@ -1037,4 +1044,101 @@ over_each_transport! {
     chaos_input_queued_during_a_blackout_is_not_replayed_stale,
     chaos_cancelling_next_mid_send_keeps_queued_input,
     attach_input_queue_is_bounded_by_bytes,
+}
+
+/// The onboarding path of a phone: an invitation is redeemed with no token,
+/// then the ordinary transport is rebuilt from the saved key and token.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn a_phone_code_redeemed_over_iroh_authenticates_after_approval() {
+    use thegn_client::platform::iroh_transport::pair;
+    use thegn_client::platform::{IrohRelay, IrohTransport};
+    use thegn_client::{HttpRequest, Transport as _};
+    use thegn_core::control::{ScopeSet, TokenKind};
+    use thegn_core::store::ControlStore as _;
+    use thegn_svc::control::{auth, iroh as svc_iroh};
+
+    let me = || HttpRequest {
+        method: "GET",
+        path: "/v1/me".into(),
+        body: None,
+        timeout: Some(Duration::from_secs(10)),
+        idempotency_key: None,
+    };
+
+    let mut code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    code.row.device_kind = Some("phone".into());
+    code.row.device_policy = Some(
+        thegn_core::device_policy::DevicePolicy::phone_default(["/work/a"])
+            .to_json()
+            .unwrap(),
+    );
+    let store = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+    store.lock().unwrap().put_pairing(&code.row).unwrap();
+    let state = control_state(Arc::new(MockApi::default()), store.clone());
+
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).unwrap();
+    let endpoint = svc_iroh::bind_direct(secret).await.unwrap();
+    let addr = svc_iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(svc_iroh::serve(endpoint, state));
+
+    let addresses: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+    let invitation = thegn_client::invitation::parse_invitation(
+        &serde_json::json!({
+            "v": 2,
+            "endpoint_id": addr.id.to_string(),
+            "addresses": addresses,
+            "code": code.token,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let saved_key = [31u8; 32];
+    let key = || ::iroh::SecretKey::from_bytes(&saved_key);
+    let paired = pair(&invitation, "my phone", key()).await.unwrap();
+    assert!(!paired.approved, "phone pairings wait for approval");
+    assert_eq!(paired.device_kind.as_deref(), Some("phone"));
+    let policy = paired.device_policy.as_ref().unwrap();
+    assert_eq!(policy.worktree_count, 1);
+    assert!(!policy.capability_ids.is_empty());
+
+    // The code is single use.
+    assert!(matches!(
+        pair(&invitation, "my phone", key()).await,
+        Err(ClientError::Http { status: 401, .. })
+    ));
+
+    let transport = |key| {
+        IrohTransport::new(addr.clone(), paired.token.clone(), IrohRelay::Disabled, key).unwrap()
+    };
+    let rebuilt = transport(key());
+    let pending = rebuilt.request(me()).await.unwrap();
+    assert_eq!(pending.status, 401, "not approved yet");
+
+    let approved = store
+        .lock()
+        .unwrap()
+        .approve_pairing(&paired.pairing_id, 2_000)
+        .unwrap();
+    assert!(approved);
+    let reply = rebuilt.request(me()).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.status, 200, "{body}");
+    assert_eq!(body["pairing_id"], paired.pairing_id.as_str());
+    assert_eq!(body["label"], "my phone");
+
+    // The token is bound to the key it was paired with.
+    let other = transport(::iroh::SecretKey::from_bytes(&[32; 32]));
+    assert_ne!(other.request(me()).await.unwrap().status, 200);
+
+    server.abort();
 }

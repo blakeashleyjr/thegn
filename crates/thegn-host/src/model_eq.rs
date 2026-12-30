@@ -81,7 +81,8 @@ impl FrameModel {
     /// Disk row inputs receive a semantic revision without cloning either map.
     pub fn carry_monitor_state_from(&mut self, current: &mut Self) {
         let disk_changed = self.sidebar_status.disk_sizes != current.sidebar_status.disk_sizes
-            || self.sidebar_status.disk_stamps != current.sidebar_status.disk_stamps;
+            || self.sidebar_status.disk_stamps != current.sidebar_status.disk_stamps
+            || self.sidebar_status.disk_remote != current.sidebar_status.disk_remote;
         self.monitor_disk_revision = current.monitor_disk_revision.advanced(disk_changed);
         if self.procs_disabled {
             self.invalidate_processes();
@@ -362,7 +363,7 @@ mod revision_tests {
     }
 
     #[test]
-    fn disk_revision_tracks_both_input_maps_and_never_reuses_exhausted_keys() {
+    fn disk_revision_tracks_every_input_and_never_reuses_exhausted_keys() {
         let mut prior = FrameModel::default();
         let initial = prior.monitor_disk_revision;
         let mut next = prior.clone();
@@ -379,6 +380,11 @@ mod revision_tests {
             .insert("fixture".into(), 100);
         stamp.carry_monitor_state_from(&mut next);
         assert!(!sizes.same_cacheable(stamp.monitor_disk_revision));
+        let stamps = stamp.monitor_disk_revision;
+        let mut remote = stamp.clone();
+        remote.sidebar_status.disk_remote.insert("fixture".into());
+        remote.carry_monitor_state_from(&mut stamp);
+        assert!(!stamps.same_cacheable(remote.monitor_disk_revision));
         let exhausted = ContentRevision {
             value: u64::MAX,
             exhausted: false,
