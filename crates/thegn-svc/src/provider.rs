@@ -227,7 +227,7 @@ fn sprites_rate_limit(
 
 #[path = "provider_sessions.rs"]
 mod sessions;
-pub use sessions::ExecSessionState;
+pub use sessions::{ExecSessionState, is_valid_exec_session_id};
 
 /// Per-request deadline for the small JSON **control-plane** calls (create,
 /// list, destroy, fs list, network policy, checkpoint metadata). The shared

@@ -18,10 +18,9 @@
 //!   backoff (THE-2047), then every 15 s for as long as the sprite is
 //!   unreachable (THE-4683), showing a one-line notice; the held stream is also
 //!   what keeps the sprite awake while a thegn session runs. It stops when the
-//!   provider says the session is gone or refuses the client, or on Ctrl-C
-//!   during a long outage: one line on stdout, with the `--attach` command when
-//!   the remote process may still be alive, and exit [`EXIT_REMOTE_LOST`], which
-//!   `session list` renders as `cause:remote-exec-lost`.
+//!   provider says the session is gone, or on Ctrl-C during a long outage: one
+//!   line on stdout with the `--attach` command, and exit [`EXIT_REMOTE_LOST`],
+//!   which `session list` renders as `cause:remote-exec-lost`.
 //!
 //! Resolves the sprites provider from the WSS-native env whose account owns the
 //! sprite, built named with THIS id (exec takes the id as an argument).
@@ -40,7 +39,7 @@ use thegn_core::config_env_tables::wss_native_provider_kind;
 use thegn_core::sprite_hold::{HOLD_ENV, ceiling_secs, hold_name, wrap_argv};
 use thegn_svc::provider::{
     ExecControl, ExecFrame, ExecSession, ExecSessionState, ExecSpec, Provider, StreamingExec,
-    is_definite_exec_rejection, is_sprites_exec_handshake_status,
+    is_sprites_exec_handshake_status, is_valid_exec_session_id,
 };
 
 /// Exit code when the remote exec stream was lost and could not be reattached
@@ -267,7 +266,14 @@ pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
     );
-    if local_tty && attach_is_tty(rt.block_on(provider.exec_session_tty(id, session))) {
+    let pty = if local_tty {
+        // The terminal is only measured here; `run_tty` opens its own.
+        let (cols, rows) = open_local_terminal()?.1;
+        rt.block_on(provider.exec_session_is_pty(id, session, cols, rows))?
+    } else {
+        false
+    };
+    if pty {
         drop(rt);
         let start = TtyStart::Attach(session.to_owned());
         let code = run_tty(&provider, &env_name, id, start)?;
@@ -286,18 +292,6 @@ pub fn run_attach(cfg: &Config, id: &str, session: &str) -> Result<()> {
         .await
     })?;
     std::process::exit(process_exit_code(code));
-}
-
-/// Whether `--attach` should attach interactively. Only a roster that says the
-/// session is a PTY does; an unreadable roster keeps the stream framing.
-fn attach_is_tty(roster: Result<Option<bool>>) -> bool {
-    match roster {
-        Ok(tty) => tty == Some(true),
-        Err(error) => {
-            tracing::debug!(target: "thegn::provider", error = %error, "sprite-exec: session kind unknown; attaching as a stream");
-            false
-        }
-    }
 }
 
 /// `thegn sprite-exec <id> --status <session>`: print whether a detached
@@ -497,15 +491,6 @@ fn printable(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// Whether `session` can be attached at all. The provider client refuses any
-/// other id locally, which would look like an outage and be retried forever.
-fn attachable(session: &str) -> bool {
-    !session.is_empty()
-        && session
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-}
-
 /// The command that reattaches to `session` by hand.
 pub(crate) fn attach_command(id: &str, session: &str) -> String {
     format!(
@@ -516,16 +501,17 @@ pub(crate) fn attach_command(id: &str, session: &str) -> String {
 }
 
 /// The one-line notice shown while a TTY session reattaches. Once the outage is
-/// `long`, Ctrl-C stops the retries, so the notice says so.
+/// `long`, Ctrl-C stops the retries, so the notice says so. The action comes
+/// first and the sprite last, because a narrow pane cuts the end off.
 pub(crate) fn tty_reattach_notice(id: &str, session: &str, long: bool) -> String {
     let (id, session) = (printable(id, 64), printable(session, 128));
     if long {
         format!(
-            "thegn: sprite {id} unreachable, Ctrl-C to stop; retrying session {session} every {}s",
+            "thegn: Ctrl-C to stop retrying every {}s; cannot reattach to session {session} on sprite {id}",
             tty_reattach_delay(usize::MAX).as_secs()
         )
     } else {
-        format!("thegn: sprite {id} connection lost; reattaching to session {session}...")
+        format!("thegn: reattaching to session {session}; connection to sprite {id} lost")
     }
 }
 
@@ -534,20 +520,10 @@ pub(crate) fn tty_reattach_notice(id: &str, session: &str, long: bool) -> String
 pub(crate) enum LostKind {
     /// The provider says the session no longer exists.
     Gone,
-    /// The provider refused this client; the session may still be running.
-    Refused,
     /// The user stopped the retries; the session may still be running.
     Stopped,
-    /// No session id was announced, so there is nothing to reattach to.
+    /// No usable session id was announced, so there is nothing to reattach to.
     NoSession,
-}
-
-impl LostKind {
-    /// Whether to probe the sprite for a restart that explains the loss
-    /// (THE-2712). After a user stop it is unreachable: a probe only delays.
-    fn wants_restart_probe(self) -> bool {
-        self != LostKind::Stopped
-    }
 }
 
 /// A TTY session lost for good, with what is needed to explain it.
@@ -559,26 +535,19 @@ pub(crate) struct Lost {
 }
 
 /// The final line for a lost TTY session. `warning` is the restart a probe
-/// found, which proves the remote process is dead.
+/// found, which explains a loss that has no session to name.
 pub(crate) fn tty_lost_line(id: &str, lost: &Lost, warning: Option<&str>) -> String {
     let session = lost.session.as_deref().unwrap_or_default();
-    if let Some(warning) = warning {
-        let line = explained_lost_line(warning);
-        return if session.is_empty() {
-            line
-        } else {
-            format!("{line} (session {})", printable(session, 128))
-        };
-    }
     let cause = printable(&lost.cause, usize::MAX);
     match lost.kind {
-        LostKind::NoSession => lost_line(id, &cause),
+        LostKind::NoSession => warning.map_or_else(|| lost_line(id, &cause), explained_lost_line),
         LostKind::Gone => format!(
-            "thegn: exec session {} on sprite {} is gone ({cause}); the remote process did not survive",
+            "thegn: exec session {} on sprite {} is gone ({cause}); the remote process did not survive; to check again: {}",
             printable(session, 128),
-            printable(id, 64)
+            printable(id, 64),
+            attach_command(id, session)
         ),
-        LostKind::Refused | LostKind::Stopped => format!(
+        LostKind::Stopped => format!(
             "thegn: sprite {} exec stream lost ({cause}); the remote process may still be running, reattach with: {}",
             printable(id, 64),
             attach_command(id, session)
@@ -586,34 +555,76 @@ pub(crate) fn tty_lost_line(id: &str, lost: &Lost, warning: Option<&str>) -> Str
     }
 }
 
+/// End a TTY session: the code to exit with, after printing the final line of a
+/// lost one. `probe` looks for a sprite restart that explains the loss
+/// (THE-2712). It is a remote command that can take seconds, so it only runs
+/// when nothing else explains the loss: a session the provider calls gone, or
+/// one the user stopped, ends at once.
+async fn finish_tty(
+    outcome: std::result::Result<i32, Lost>,
+    id: &str,
+    probe: impl std::future::Future<Output = Option<String>>,
+    out: &mut dyn std::io::Write,
+) -> i32 {
+    let lost = match outcome {
+        Ok(code) => return code,
+        Err(lost) => lost,
+    };
+    let warning = if lost.kind == LostKind::NoSession {
+        probe.await
+    } else {
+        None
+    };
+    let line = tty_lost_line(id, &lost, warning.as_deref());
+    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+        tracing::debug!(target: "thegn::provider", "sprite-exec: the pane is already gone");
+    }
+    EXIT_REMOTE_LOST
+}
+
 /// Local input typed while no stream is up, already encoded for the remote and
-/// sent as the first messages of the next one. Bounded well under the control
-/// channel's capacity, so handing it over never waits; more is dropped.
+/// sent as the first messages of the next one. Bounded in bytes, and in messages
+/// well under the control channel's capacity so handing it over never waits.
+/// Each push is kept or dropped whole, so a paste is never cut, and nothing
+/// after a dropped push is kept: a later Enter must not run half of the input.
 #[derive(Debug, Default)]
-struct HeldInput(Vec<Vec<u8>>);
+struct HeldInput {
+    messages: Vec<Vec<u8>>,
+    bytes: usize,
+    full: bool,
+}
 
 impl HeldInput {
     // mechanism: must stay below the exec control channel's capacity (256)
     const MAX_MESSAGES: usize = 64;
+    // mechanism: memory bound for input nobody is reading during an outage
+    const MAX_BYTES: usize = 256 << 10;
 
     fn push(&mut self, bytes: Vec<u8>) {
+        if self.full {
+            return;
+        }
         // A lone Escape stays its own message, as in `coalesce_input`.
         let lone = |b: &[u8]| b == [0x1b];
-        if let Some(last) = self.0.last_mut()
-            && !lone(last)
-            && !lone(&bytes)
-            && last.len() + bytes.len() <= STDIN_COALESCE_MAX
+        let joins = self.messages.last().is_some_and(|last| {
+            !lone(last) && !lone(&bytes) && last.len() + bytes.len() <= STDIN_COALESCE_MAX
+        });
+        if bytes.len() > Self::MAX_BYTES - self.bytes
+            || (!joins && self.messages.len() >= Self::MAX_MESSAGES)
         {
-            last.extend_from_slice(&bytes);
-        } else if self.0.len() < Self::MAX_MESSAGES {
-            self.0.push(bytes);
-        } else {
-            tracing::debug!(target: "thegn::provider", "sprite-exec: too much input typed while reattaching; dropping it");
+            self.full = true;
+            tracing::debug!(target: "thegn::provider", "sprite-exec: too much input while reattaching; dropping the rest");
+            return;
+        }
+        self.bytes += bytes.len();
+        match self.messages.last_mut() {
+            Some(last) if joins => last.extend_from_slice(&bytes),
+            _ => self.messages.push(bytes),
         }
     }
 
     fn deliver(&mut self, session: &ExecSession) {
-        for bytes in self.0.drain(..) {
+        for bytes in std::mem::take(self).messages {
             if session.control.try_send(ExecControl::Stdin(bytes)).is_err() {
                 tracing::debug!(target: "thegn::provider", "sprite-exec: held input not delivered; the stream is ending");
             }
@@ -1148,11 +1159,8 @@ enum TtyStart {
     Attach(String),
 }
 
-/// Stream a PTY exec in sprite `id` with the local tty in raw mode.
-/// Returns the code to exit with (the remote's, or [`EXIT_REMOTE_LOST`]); the
-/// tty is restored before this returns on every path. Subprocess/network seam
-/// (`cov_ignore`).
-fn run_tty(provider: &Provider, env: &str, id: &str, start: TtyStart) -> Result<i32> {
+/// The local terminal, still in cooked mode, and its size as a PTY size.
+fn open_local_terminal() -> Result<(impl Terminal, (u16, u16))> {
     // Mouse + bracketed paste stay the REMOTE app's call: its own output sets
     // those modes on the outer terminal, so termwiz must not force them on.
     let hints = ProbeHints::new_from_env()
@@ -1161,7 +1169,15 @@ fn run_tty(provider: &Provider, env: &str, id: &str, start: TtyStart) -> Result<
     let caps = Capabilities::new_with_hints(hints).context("term capabilities")?;
     let mut term = new_terminal(caps).context("open terminal")?;
     let size = term.get_screen_size().context("screen size")?;
-    let (cols, rows) = pty_size(size.cols, size.rows);
+    Ok((term, pty_size(size.cols, size.rows)))
+}
+
+/// Stream a PTY exec in sprite `id` with the local tty in raw mode.
+/// Returns the code to exit with (the remote's, or [`EXIT_REMOTE_LOST`]); the
+/// tty is restored before this returns on every path. Subprocess/network seam
+/// (`cov_ignore`).
+fn run_tty(provider: &Provider, env: &str, id: &str, start: TtyStart) -> Result<i32> {
+    let (mut term, (cols, rows)) = open_local_terminal()?;
     let tty_vars = tty_env(&|key| std::env::var(key).ok());
 
     let rt = crate::agent::provider_runtime()?;
@@ -1224,21 +1240,12 @@ fn run_tty(provider: &Provider, env: &str, id: &str, start: TtyStart) -> Result<
     ));
     // Restore the tty before anything else is printed or the process exits.
     guard.stop();
-    match outcome {
-        Ok(code) => Ok(code),
-        Err(lost) => {
-            let warning = if lost.kind.wants_restart_probe() {
-                rt.block_on(explain_stream_end(provider, env, id))
-            } else {
-                None
-            };
-            let line = tty_lost_line(id, &lost, warning.as_deref());
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "{line}"); // best-effort: stdout write: the pane may already be gone
-            let _ = out.flush(); // best-effort: flush: display-only
-            Ok(EXIT_REMOTE_LOST)
-        }
-    }
+    Ok(rt.block_on(finish_tty(
+        outcome,
+        id,
+        explain_stream_end(provider, env, id),
+        &mut std::io::stdout(),
+    )))
 }
 
 /// A failed attach, sorted by whether another try can help.
@@ -1246,10 +1253,8 @@ fn run_tty(provider: &Provider, env: &str, id: &str, start: TtyStart) -> Result<
 enum AttachError {
     /// The provider answered that the session (or its sprite) does not exist.
     Gone(String),
-    /// Any other definite rejection, for example an expired token. This process
-    /// would send the same request again, so retrying cannot help.
-    Refused(String),
-    /// The provider was not reached, or was overloaded: try again.
+    /// Anything else: not reached, overloaded, or a refusal that says nothing
+    /// about the session (a conflict, an expired token). Try again.
     Transport(String),
 }
 
@@ -1260,8 +1265,6 @@ fn classify_attach_error(error: &anyhow::Error) -> AttachError {
         .any(|status| is_sprites_exec_handshake_status(error, *status))
     {
         AttachError::Gone(text)
-    } else if is_definite_exec_rejection(error) {
-        AttachError::Refused(text)
     } else {
         AttachError::Transport(text)
     }
@@ -1427,12 +1430,6 @@ async fn reattach<L: ExecLink>(
             }
             Waited::Done(Ok(exit)) => return Ok(exit),
             Waited::Done(Err(AttachError::Gone(cause))) => return Err(lost(LostKind::Gone, cause)),
-            Waited::Done(Err(AttachError::Refused(cause))) => {
-                return Err(lost(
-                    LostKind::Refused,
-                    format!("reattach refused: {cause}"),
-                ));
-            }
             Waited::Done(Err(AttachError::Transport(cause))) => {
                 tracing::debug!(target: "thegn::provider", tries, cause, "sprite-exec: reattach failed; retrying");
                 last_error = format!("reattach failed: {cause}");
@@ -1479,7 +1476,7 @@ async fn drive<L: ExecLink>(
             }
             StreamEnd::Dropped => {}
         }
-        let Some(sid) = session_id.as_deref().filter(|sid| attachable(sid)) else {
+        let Some(sid) = session_id.as_deref().filter(|sid| is_valid_exec_session_id(sid)) else {
             return Err(Lost {
                 kind: LostKind::NoSession,
                 cause: format!("{STREAM_ENDED_PREFIX}; no exec session id to reattach to"),
@@ -1659,7 +1656,7 @@ fn tty_loop<T: Terminal>(
 mod tests {
     use super::{
         AttachError, EXIT_LOCAL_CLOSED, ExecLink, ExecSessionState, HeldInput, LocalTty, Lost,
-        LostKind, ProviderLink, attach_command, attach_is_tty, drive, tty_lost_line,
+        LostKind, ProviderLink, attach_command, drive, finish_tty, tty_lost_line,
         tty_reattach_delay, tty_reattach_notice,
     };
     use super::{
@@ -1953,7 +1950,8 @@ mod tests {
     }
 
     /// A real 404 handshake through the real provider, so the classification
-    /// is covered too.
+    /// is covered too, down to the exit code and the printed line. The restart
+    /// probe never answers here: a gone session must not wait for it.
     #[tokio::test]
     async fn a_404_for_the_session_stops_at_once_and_names_it() {
         let (provider, server) =
@@ -1963,33 +1961,63 @@ mod tests {
             id: "dev-1",
         };
         let (_keep, tty) = local_tty();
-        let mut out = Vec::new();
-        let lost = tokio::time::timeout(
-            Duration::from_secs(20),
-            drive(&link, "dev-1", canned_session(vec![]), None, tty, &mut out),
-        )
+        let (mut out, mut last) = (Vec::new(), Vec::new());
+        let code = tokio::time::timeout(Duration::from_secs(20), async {
+            let end = drive(&link, "dev-1", canned_session(vec![]), None, tty, &mut out).await;
+            assert_eq!(end.as_ref().unwrap_err().kind, LostKind::Gone);
+            finish_tty(end, "dev-1", std::future::pending(), &mut last).await
+        })
         .await
-        .expect("a 404 must not be retried")
-        .unwrap_err();
+        .expect("a 404 must be neither retried nor probed");
         server.await.unwrap();
-        assert_eq!(lost.kind, LostKind::Gone);
-        let line = tty_lost_line("dev-1", &lost, None);
+        assert_eq!(code, EXIT_REMOTE_LOST);
+        let line = String::from_utf8(last).unwrap();
         assert!(
             line.contains("exec session s-1 on sprite dev-1 is gone"),
             "{line}"
         );
         assert!(
-            !line.contains("--attach"),
-            "nothing left to attach to: {line}"
+            line.ends_with("thegn sprite-exec dev-1 --attach s-1\n"),
+            "{line}"
         );
     }
 
+    /// A 409 says nothing about whether the session still runs.
     #[tokio::test]
-    async fn a_refusal_stops_but_an_overloaded_or_dead_server_is_transport() {
-        for (response, refused) in [
+    async fn a_rejected_reattach_is_retried_until_it_succeeds() {
+        let (provider, server) =
+            one_response_provider("HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n").await;
+        let real = ProviderLink {
+            provider: &provider,
+            id: "dev-1",
+        };
+        let rejected = real.attach("s-1", (80, 24)).await.err().unwrap();
+        server.await.unwrap();
+
+        tokio::time::pause();
+        let rejected = RefCell::new(Some(rejected));
+        let link = FakeLink::new(Box::new(move |_| match rejected.borrow_mut().take() {
+            Some(error) => Err(error),
+            None => Ok(canned_session(vec![ExecFrame::Exit(4)])),
+        }));
+        let (_keep, tty) = local_tty();
+        let mut out = Vec::new();
+        let end = drive(&link, "dev-1", canned_session(vec![]), None, tty, &mut out).await;
+        assert_eq!(end, Ok(4));
+        assert_eq!(link.attached_at.borrow().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_session_is_gone_and_every_other_answer_is_retried() {
+        for (response, gone) in [
+            ("HTTP/1.1 410 Gone\r\ncontent-length: 0\r\n\r\n", true),
             (
                 "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n",
-                true,
+                false,
+            ),
+            (
+                "HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n",
+                false,
             ),
             (
                 "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n",
@@ -2008,16 +2036,7 @@ mod tests {
             };
             let error = link.attach("s-1", (80, 24)).await.err().unwrap();
             server.await.unwrap();
-            assert_eq!(
-                matches!(error, AttachError::Refused(_)),
-                refused,
-                "{error:?}"
-            );
-            assert_eq!(
-                matches!(error, AttachError::Transport(_)),
-                !refused,
-                "{error:?}"
-            );
+            assert_eq!(matches!(error, AttachError::Gone(_)), gone, "{error:?}");
         }
     }
 
@@ -2132,11 +2151,33 @@ mod tests {
         for bytes in [&b"a"[..], b"b", b"\x1b", b"c"] {
             held.push(bytes.to_vec());
         }
-        assert_eq!(held.0, [b"ab".to_vec(), b"\x1b".to_vec(), b"c".to_vec()]);
+        assert_eq!(
+            held.messages,
+            [b"ab".to_vec(), b"\x1b".to_vec(), b"c".to_vec()]
+        );
         for _ in 0..1000 {
             held.push(b"\x1b".to_vec());
         }
-        assert_eq!(held.0.len(), HeldInput::MAX_MESSAGES);
+        assert_eq!(held.messages.len(), HeldInput::MAX_MESSAGES);
+
+        // Pastes are bounded by bytes and kept or dropped whole, and what was
+        // typed after a dropped one is dropped with it.
+        let paste = vec![b'x'; HeldInput::MAX_BYTES / 2 + 1];
+        let mut held = HeldInput::default();
+        held.push(paste.clone());
+        held.push(paste.clone());
+        held.push(b"\r".to_vec());
+        assert_eq!(held.messages, [paste]);
+
+        let mut held = HeldInput::default();
+        held.push(b"ls".to_vec());
+        held.push(vec![b'x'; HeldInput::MAX_BYTES + 1]);
+        held.push(b"\r".to_vec());
+        assert_eq!(held.messages, [b"ls".to_vec()]);
+        let (session, _control_rx) = canned_session_with_control(vec![]);
+        held.deliver(&session);
+        held.push(b"a".to_vec());
+        assert_eq!(held.messages, [b"a".to_vec()], "room again after delivery");
     }
 
     #[test]
@@ -2158,43 +2199,31 @@ mod tests {
         };
         for (kind, session) in [
             (LostKind::Gone, Some("s\n1")),
-            (LostKind::Refused, Some("s\n1")),
+            (LostKind::Stopped, Some("s\n1")),
             (LostKind::NoSession, None),
         ] {
             let line = tty_lost_line("dev\r1", &lost(kind, session), None);
             assert!(!line.contains(char::is_control), "{line:?}");
         }
-        assert!(
-            tty_lost_line("d", &lost(LostKind::Refused, Some("s-1")), None)
-                .contains("thegn sprite-exec d --attach s-1")
-        );
-        assert_eq!(
-            tty_lost_line(
-                "d",
-                &lost(LostKind::Gone, Some("s-1")),
-                Some("sprite restarted")
-            ),
-            "thegn: sprite restarted; the remote process did not survive (session s-1)"
-        );
+        for kind in [LostKind::Gone, LostKind::Stopped] {
+            let line = tty_lost_line("d", &lost(kind, Some("s-1")), None);
+            assert!(
+                line.ends_with("thegn sprite-exec d --attach s-1"),
+                "{line}"
+            );
+        }
         for long in [false, true] {
             assert!(tty_reattach_notice("dev-1", "s-1", long).contains("session s-1"));
         }
-    }
-
-    #[test]
-    fn only_a_plain_session_id_is_attachable() {
-        assert!(super::attachable("s-1_a.b"));
-        for bad in ["", " ", "a/b", "a;b", "a\nb"] {
-            assert!(!super::attachable(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn attach_is_interactive_only_when_the_roster_says_pty() {
-        assert!(attach_is_tty(Ok(Some(true))));
-        assert!(!attach_is_tty(Ok(Some(false))));
-        assert!(!attach_is_tty(Ok(None)));
-        assert!(!attach_is_tty(Err(anyhow::anyhow!("offline"))));
+        // What a 40-column pane shows of it.
+        let shown: String = tty_reattach_notice("a-16-char-sprite", "s-1", true)
+            .chars()
+            .take(39)
+            .collect();
+        assert!(
+            shown.contains("Ctrl-C to stop retrying every 15"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -2966,26 +2995,32 @@ mod tests {
     /// not be retried as an outage; the loss is still explained (THE-2712).
     #[tokio::test(start_paused = true)]
     async fn an_unattachable_session_id_gives_up_at_once_and_is_still_explained() {
-        let (mut session, _control_rx) = canned_session_with_control(vec![]);
-        let (_sid_tx, session_id) = tokio::sync::watch::channel(Some("a/b".to_string()));
-        session.session_id = session_id;
-        let link = unreachable_link();
-        let (_keep, tty) = local_tty();
-        let mut out = Vec::new();
-        let lost = drive(&link, "dev", session, None, tty, &mut out)
-            .await
-            .unwrap_err();
-        assert_eq!(lost.kind, LostKind::NoSession);
-        assert!(link.attached_at.borrow().is_empty());
-        assert!(
-            lost.cause.starts_with(super::STREAM_ENDED_PREFIX),
-            "{}",
-            lost.cause
-        );
-        for kind in [LostKind::NoSession, LostKind::Gone, LostKind::Refused] {
-            assert!(kind.wants_restart_probe(), "{kind:?}");
+        for bad in ["a/b".to_owned(), ".".into(), "..".into(), "a".repeat(129)] {
+            let (mut session, _control_rx) = canned_session_with_control(vec![]);
+            let (_sid_tx, session_id) = tokio::sync::watch::channel(Some(bad));
+            session.session_id = session_id;
+            let link = unreachable_link();
+            let (_keep, tty) = local_tty();
+            let (mut out, mut last) = (Vec::new(), Vec::new());
+            let end = drive(&link, "dev", session, None, tty, &mut out).await;
+            assert!(link.attached_at.borrow().is_empty());
+            let lost = end.as_ref().unwrap_err();
+            assert_eq!(lost.kind, LostKind::NoSession);
+            assert!(
+                lost.cause.starts_with(super::STREAM_ENDED_PREFIX),
+                "{}",
+                lost.cause
+            );
+            let probe = std::future::ready(Some("sprite restarted".to_owned()));
+            assert_eq!(
+                finish_tty(end, "dev", probe, &mut last).await,
+                EXIT_REMOTE_LOST
+            );
+            assert_eq!(
+                String::from_utf8(last).unwrap(),
+                "thegn: sprite restarted; the remote process did not survive\n"
+            );
         }
-        assert!(!LostKind::Stopped.wants_restart_probe());
     }
 
     #[test]

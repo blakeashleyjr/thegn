@@ -124,7 +124,7 @@ backend and hard CPU caps.
 ## A remote session appears stuck after network loss
 
 **Why:** Sprites can retry the same exec after its stream drops; the notice includes “exec stream dropped; reattaching
-in”. A sprite pane shows “connection lost; reattaching to session <id>” and retries every 15 s until the sprite answers
+in”. A sprite pane shows “reattaching to session <id>” and retries every 15 s until the sprite answers
 or the session is gone. An observer can also drop while the remote session is still running.
 Panes attached to a selected remote thegn server keep retrying for the whole outage and reattach the same session when
 the server answers. A pane restored during the outage shows “remote host unreachable; retrying until it answers”.
@@ -137,8 +137,8 @@ sprite pane, wait for the reattach, or press Ctrl-C once the notice offers it an
 **Why:** The remote stream ended before it could be reattached. The launch notice says “the remote exec stream was lost
 and could not be reattached (the sandbox may have suspended); thegn session list shows cause:remote-exec-lost”.
 
-**Do this:** Run `thegn session list` to confirm `cause:remote-exec-lost`. If the pane's last line gives a
-`thegn sprite-exec <sprite> --attach <session>` command, the remote process may still be running: run it to reattach.
+**Do this:** Run `thegn session list` to confirm `cause:remote-exec-lost`. If the pane's last line says that
+the remote process may still be running, run the `thegn sprite-exec <sprite> --attach <session>` command it gives.
 Otherwise the remote process did not survive. For live
 provider listings, use `thegn env reap --provider sprites` or `--provider vercel` as a dry run. Sprites reports
 unrecorded instances but never deletes them; delete yours in the Sprites dashboard. Its `--apply` destroys only eligible
