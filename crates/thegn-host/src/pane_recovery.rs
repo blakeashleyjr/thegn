@@ -54,7 +54,6 @@ impl DaemonOutage {
     }
 }
 
-
 /// What the relay knows about the session behind a pane. An exit code alone
 /// cannot say whether a session that stopped answering is still alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -192,12 +192,14 @@ settings to the seeded file, such as `[serve] bind`, then restart.
    ```
 
    The Fly seed already sets `projects_dir = "/data/repos"`.
+
 3. Create the Sprites environment from the host secret source:
 
    ```sh
    thegn-admin env create sprites --provider sprites --token-env SPRITES_TOKEN
    thegn-admin env test sprites
    ```
+
 4. Set the spend caps before unattended work: `max_instances` under
    `[env.sprites.provider]`, `warn_hourly` and `max_hourly` under
    `[placement.fleet_budget.sprites]`, and a Fly org spend alert. The instance
@@ -489,6 +491,7 @@ Confirm with `fly volumes list --app thegn-server` that the new Machine is
 attached to the new volume, then continue from step 5. Keep the old volume until
 the rollback is verified. See
 [Fly's snapshot restore guide](https://fly.io/docs/volumes/snapshots/#restore-a-volume-from-a-snapshot).
+
 ## Run without installing
 
 `nix run github:blakeashleyjr/thegn` builds the stable host and starts it

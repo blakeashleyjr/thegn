@@ -193,7 +193,8 @@ printf '%s\n' "$seal_sentinel" "$token_sentinel" |
 # uid 1000 it works without them and refuses to run with them.
 podman exec --user 1000:1000 "${no_secrets[@]}" "$container" \
   thegn-admin session list --json >/dev/null || {
-  echo "thegn-admin did not work as uid 1000 without secrets" >&2; exit 1; }
+    echo "thegn-admin did not work as uid 1000 without secrets" >&2; exit 1
+  }
 if podman exec --user 1000:1000 "$container" thegn-admin session list >/dev/null 2>&1; then
   echo "thegn-admin accepted an exposed secret as uid 1000" >&2
   exit 1

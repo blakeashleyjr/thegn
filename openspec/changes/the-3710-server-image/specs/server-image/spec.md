@@ -157,6 +157,7 @@ ones.
 
 - **WHEN** `thegn-admin` starts as uid 1000 with a passed secret's variable set
 - **THEN** it names the variable, exits non-zero, and does not start `thegn`
+
 ### Requirement: First-boot server configuration
 
 When the host sets `THEGN_CONFIG_SEED` and `/data/.config/thegn/config.toml`

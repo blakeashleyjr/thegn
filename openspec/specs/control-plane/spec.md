@@ -2704,7 +2704,6 @@ any pane waits for the replacement, so that nothing signals a reused id.
 - **WHEN** a selected control peer refuses connections
 - **THEN** no local daemon is started or restarted, and the pane follows the reconnect policy of its selected peer
 
-
 #### Scenario: The first attach after launch runs out of retries
 
 - **WHEN** a restored pane, in a sole, split or terminal tab, exhausts its attach budget without authoritative absence
