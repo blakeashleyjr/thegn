@@ -3,44 +3,6 @@
   "version": "1",
   "routes": [
     {
-      "cap": "me",
-      "method": "GET",
-      "path": "/v1/me",
-      "req": null,
-      "reply": {
-        "inline": "{pairing_id, label, scopes, expires_at?, hard_expires_at?, device?}"
-      }
-    },
-    {
-      "cap": "fleet.list",
-      "method": "GET",
-      "path": "/v1/fleet",
-      "req": null,
-      "reply": {
-        "inline": "{generated_ms, view, cost, agents}"
-      }
-    },
-    {
-      "cap": "env.status",
-      "method": "GET",
-      "path": "/v1/env/status",
-      "req": {
-        "$ref": "#/types/WorktreeQuery"
-      },
-      "reply": {
-        "inline": "{generated_ms, worktree, env, provider, sandbox_id, state, cost, health}"
-      }
-    },
-    {
-      "cap": "hello",
-      "method": "GET",
-      "path": "/v1/hello",
-      "req": null,
-      "reply": {
-        "inline": "{proto, server, features, scopes}"
-      }
-    },
-    {
       "cap": "actions.list",
       "method": "GET",
       "path": "/v1/actions",
@@ -61,6 +23,83 @@
       }
     },
     {
+      "cap": "agent.sessions",
+      "method": "GET",
+      "path": "/v1/agent/sessions",
+      "req": {
+        "$ref": "#/types/AgentSessionsQuery"
+      },
+      "reply": {
+        "inline": "{sessions:[SessionRecord]}"
+      }
+    },
+    {
+      "cap": "agents.run",
+      "method": "POST",
+      "path": "/v1/agents/run",
+      "req": {
+        "$ref": "#/types/AgentRunReq"
+      },
+      "reply": {
+        "$ref": "#/types/AgentRunReply"
+      }
+    },
+    {
+      "cap": "approvals.answer",
+      "method": "POST",
+      "path": "/v1/approvals/answer",
+      "req": {
+        "$ref": "#/types/ApprovalAnswer"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalAnswerReply"
+      }
+    },
+    {
+      "cap": "approvals.list",
+      "method": "POST",
+      "path": "/v1/approvals/list",
+      "req": {
+        "$ref": "#/types/ApprovalsListRequest"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalsListReply"
+      }
+    },
+    {
+      "cap": "approvals.redeem",
+      "method": "POST",
+      "path": "/v1/approvals/redeem",
+      "req": {
+        "$ref": "#/types/ApprovalRedeem"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalAnswerReply"
+      }
+    },
+    {
+      "cap": "approvals.request",
+      "method": "POST",
+      "path": "/v1/approvals/request",
+      "req": {
+        "$ref": "#/types/ApprovalRequest"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalsRequestReply"
+      }
+    },
+    {
+      "cap": "approvals.resolve",
+      "method": "POST",
+      "path": "/v1/approvals/resolve",
+      "req": {
+        "$ref": "#/types/ApprovalResolve"
+      },
+      "reply": {
+        "$ref": "#/types/ApprovalResolvedReply"
+      }
+    },
+    {
       "cap": "auth.ws_ticket",
       "method": "POST",
       "path": "/v1/auth/ws-ticket",
@@ -70,419 +109,100 @@
       }
     },
     {
-      "cap": "sessions.list",
+      "cap": "automations.list",
       "method": "GET",
-      "path": "/v1/sessions",
+      "path": "/v1/automations",
       "req": null,
       "reply": {
-        "inline": "{sessions:[SessionInfo]}"
+        "inline": "{rules:[AutomationRuleInfo]}"
       }
     },
     {
-      "cap": "sessions.search",
-      "method": "GET",
-      "path": "/v1/sessions/search",
-      "req": {
-        "$ref": "#/types/SessionSearchQuery"
-      },
-      "reply": {
-        "$ref": "#/types/SessionSearchReply"
-      }
-    },
-    {
-      "cap": "sessions.open",
+      "cap": "automations.enable",
       "method": "POST",
-      "path": "/v1/sessions",
+      "path": "/v1/automations/enable",
       "req": {
-        "$ref": "#/types/OpenSpec"
+        "$ref": "#/types/LeadRuleEnable"
       },
       "reply": {
-        "$ref": "#/types/SessionInfo"
+        "$ref": "#/types/LeadRuleEnableReply"
       }
     },
     {
-      "cap": "launch.catalog",
-      "method": "GET",
-      "path": "/v1/launch/catalog",
-      "req": null,
-      "reply": {
-        "$ref": "#/types/LaunchCatalogReply"
-      }
-    },
-    {
-      "cap": "launch.open",
+      "cap": "automations.halt",
       "method": "POST",
-      "path": "/v1/launch/open",
+      "path": "/v1/automations/halt",
       "req": {
-        "$ref": "#/types/LaunchOpenReq"
+        "$ref": "#/types/HaltRequest"
       },
       "reply": {
-        "$ref": "#/types/LaunchOpenReply"
+        "$ref": "#/types/HaltReply"
       }
     },
     {
-      "cap": "sessions.fork",
+      "cap": "automations.pause",
       "method": "POST",
-      "path": "/v1/sessions/fork",
+      "path": "/v1/automations/pause",
       "req": {
-        "$ref": "#/types/ForkSpec"
+        "$ref": "#/types/EmptyRequest"
       },
       "reply": {
-        "$ref": "#/types/SessionInfo"
+        "$ref": "#/types/AutomationsPauseReply"
       }
     },
     {
-      "cap": "sessions.snapshot",
-      "method": "GET",
-      "path": "/v1/sessions/{s}/snapshot",
-      "req": null,
-      "reply": {
-        "inline": "{session, seq, cols, rows, ansi_b64}"
-      }
-    },
-    {
-      "cap": "sessions.layout",
-      "method": "GET",
-      "path": "/v1/sessions/{s}/layout",
-      "req": null,
-      "reply": {
-        "$ref": "#/types/LayoutSnapshot"
-      }
-    },
-    {
-      "cap": "sessions.layout_update",
+      "cap": "automations.put",
       "method": "POST",
-      "path": "/v1/sessions/{s}/layout",
+      "path": "/v1/automations/put",
       "req": {
-        "$ref": "#/types/LayoutUpdate"
+        "$ref": "#/types/LeadRulePut"
       },
       "reply": {
-        "$ref": "#/types/LayoutSnapshot"
+        "$ref": "#/types/LeadRulePutReply"
       }
     },
     {
-      "cap": "session.model",
-      "method": "GET",
-      "path": "/v1/sessions/{s}/model",
-      "req": null,
-      "reply": {
-        "$ref": "#/types/SessionModel"
-      }
-    },
-    {
-      "cap": "session.apply_layout",
+      "cap": "automations.resume",
       "method": "POST",
-      "path": "/v1/sessions/{s}/layout/apply",
+      "path": "/v1/automations/resume",
       "req": {
-        "$ref": "#/types/ApplyLayoutRequest"
+        "$ref": "#/types/EmptyRequest"
       },
       "reply": {
-        "$ref": "#/types/LayoutApplyReply"
+        "$ref": "#/types/AutomationsPauseReply"
       }
     },
     {
-      "cap": "session.subscribe_layout",
-      "method": "WS",
-      "path": "/v1/sessions/{s}/layout/subscribe",
-      "req": null,
-      "reply": {
-        "inline": "{stream}"
-      }
-    },
-    {
-      "cap": "sessions.input",
+      "cap": "automations.rm",
       "method": "POST",
-      "path": "/v1/sessions/{s}/input",
+      "path": "/v1/automations/rm",
       "req": {
-        "$ref": "#/types/InputBody"
+        "$ref": "#/types/LeadRuleRm"
       },
       "reply": {
-        "inline": "{sent}"
+        "$ref": "#/types/LeadRuleRmReply"
       }
     },
     {
-      "cap": "sessions.resize",
+      "cap": "automations.runs",
       "method": "POST",
-      "path": "/v1/sessions/{s}/resize",
+      "path": "/v1/automations/runs",
       "req": {
-        "$ref": "#/types/ResizeBody"
+        "$ref": "#/types/AutomationRunsQuery"
       },
       "reply": {
-        "inline": "{resized}"
+        "$ref": "#/types/AutomationRunsReply"
       }
     },
     {
-      "cap": "sessions.wait",
+      "cap": "automations.test",
       "method": "POST",
-      "path": "/v1/sessions/{s}/wait",
+      "path": "/v1/automations/test",
       "req": {
-        "$ref": "#/types/WaitBody"
+        "$ref": "#/types/AutomationTestRequest"
       },
       "reply": {
-        "$ref": "#/types/WaitOutcome"
-      }
-    },
-    {
-      "cap": "sessions.split",
-      "method": "POST",
-      "path": "/v1/sessions/{s}/split",
-      "req": {
-        "$ref": "#/types/SplitBody"
-      },
-      "reply": {
-        "$ref": "#/types/SessionInfo"
-      }
-    },
-    {
-      "cap": "sessions.record",
-      "method": "POST",
-      "path": "/v1/sessions/{s}/record",
-      "req": {
-        "$ref": "#/types/RecordSpec"
-      },
-      "reply": {
-        "$ref": "#/types/RecordStatus"
-      }
-    },
-    {
-      "cap": "sessions.detach",
-      "method": "POST",
-      "path": "/v1/sessions/{s}/detach",
-      "req": {
-        "$ref": "#/types/DetachBody"
-      },
-      "reply": {
-        "inline": "{detached}"
-      }
-    },
-    {
-      "cap": "sessions.attach",
-      "method": "WS",
-      "path": "/v1/sessions/{s}/attach",
-      "req": {
-        "$ref": "#/types/AttachQuery"
-      },
-      "reply": {
-        "inline": "{stream}"
-      }
-    },
-    {
-      "cap": "sessions.kill",
-      "method": "DELETE",
-      "path": "/v1/sessions/{s}",
-      "req": null,
-      "reply": {
-        "inline": "{killed}"
-      }
-    },
-    {
-      "cap": "events.subscribe",
-      "method": "WS",
-      "path": "/v1/events",
-      "req": {
-        "$ref": "#/types/EventsQuery"
-      },
-      "reply": {
-        "inline": "{stream}"
-      }
-    },
-    {
-      "cap": "views.subscribe",
-      "method": "WS",
-      "path": "/v1/views",
-      "req": {
-        "$ref": "#/types/ViewCommand"
-      },
-      "reply": {
-        "inline": "{stream}"
-      }
-    },
-    {
-      "cap": "views.get",
-      "method": "GET",
-      "path": "/v1/views/{topic}",
-      "req": null,
-      "reply": {
-        "$ref": "#/types/ViewReply"
-      }
-    },
-    {
-      "cap": "leases.list",
-      "method": "GET",
-      "path": "/v1/leases",
-      "req": null,
-      "reply": {
-        "inline": "{leases:[{lease_id, session, kind, client, expires_at}]}"
-      }
-    },
-    {
-      "cap": "worktrees.list",
-      "method": "GET",
-      "path": "/v1/worktrees",
-      "req": null,
-      "reply": {
-        "inline": "{worktrees:[WorktreeInfo]}"
-      }
-    },
-    {
-      "cap": "worktrees.create",
-      "method": "POST",
-      "path": "/v1/worktrees",
-      "req": {
-        "$ref": "#/types/WorktreeCreateReq"
-      },
-      "reply": {
-        "$ref": "#/types/WorktreeInfo"
-      }
-    },
-    {
-      "cap": "folders.assign",
-      "method": "POST",
-      "path": "/v1/worktrees/folder",
-      "req": {
-        "$ref": "#/types/FolderAssignReq"
-      },
-      "reply": {
-        "inline": "{ok}"
-      }
-    },
-    {
-      "cap": "worktrees.sandbox_profile",
-      "method": "GET",
-      "path": "/v1/worktrees/sandbox-profile",
-      "req": {
-        "$ref": "#/types/SandboxProfileQuery"
-      },
-      "reply": {
-        "$ref": "#/types/SandboxProfileReply"
-      }
-    },
-    {
-      "cap": "worktrees.sandbox_profile_set",
-      "method": "POST",
-      "path": "/v1/worktrees/sandbox-profile/set",
-      "req": {
-        "$ref": "#/types/SandboxProfileSetReq"
-      },
-      "reply": {
-        "$ref": "#/types/SandboxProfileReply"
-      }
-    },
-    {
-      "cap": "zones.list",
-      "method": "GET",
-      "path": "/v1/zones",
-      "req": {
-        "$ref": "#/types/ZoneListReq"
-      },
-      "reply": {
-        "$ref": "#/types/ZoneListReply"
-      }
-    },
-    {
-      "cap": "zones.assign",
-      "method": "POST",
-      "path": "/v1/zones/assign",
-      "req": {
-        "$ref": "#/types/ZoneAssignReq"
-      },
-      "reply": {
-        "$ref": "#/types/ZoneAssignReply"
-      }
-    },
-    {
-      "cap": "worktrees.open",
-      "method": "POST",
-      "path": "/v1/worktrees/open",
-      "req": {
-        "$ref": "#/types/OpenWorktreeBody"
-      },
-      "reply": {
-        "inline": "{opened}"
-      }
-    },
-    {
-      "cap": "skills.list",
-      "method": "GET",
-      "path": "/v1/skills",
-      "req": null,
-      "reply": {
-        "$ref": "#/types/SkillsList"
-      }
-    },
-    {
-      "cap": "editor.open",
-      "method": "POST",
-      "path": "/v1/editor/open",
-      "req": {
-        "$ref": "#/types/EditorOpenRequest"
-      },
-      "reply": {
-        "inline": "{queued}"
-      }
-    },
-    {
-      "cap": "worktrees.remove",
-      "method": "POST",
-      "path": "/v1/worktrees/remove",
-      "req": {
-        "$ref": "#/types/WorktreeRemoveReq"
-      },
-      "reply": {
-        "$ref": "#/types/WorktreeRemoveReply"
-      }
-    },
-    {
-      "cap": "worktrees.rename",
-      "method": "POST",
-      "path": "/v1/worktrees/rename",
-      "req": {
-        "$ref": "#/types/WorktreeRenameReq"
-      },
-      "reply": {
-        "$ref": "#/types/WorktreeInfo"
-      }
-    },
-    {
-      "cap": "sidebar.reorder",
-      "method": "POST",
-      "path": "/v1/sidebar/reorder",
-      "req": {
-        "$ref": "#/types/SidebarReorderReq"
-      },
-      "reply": {
-        "inline": "{ok}"
-      }
-    },
-    {
-      "cap": "workspaces.list",
-      "method": "GET",
-      "path": "/v1/workspaces",
-      "req": null,
-      "reply": {
-        "inline": "{workspaces:[WorkspaceInfo]}"
-      }
-    },
-    {
-      "cap": "workspaces.add",
-      "method": "POST",
-      "path": "/v1/workspaces",
-      "req": {
-        "$ref": "#/types/WorkspaceAddReq"
-      },
-      "reply": {
-        "$ref": "#/types/WorkspaceInfo"
-      }
-    },
-    {
-      "cap": "workspaces.remove",
-      "method": "POST",
-      "path": "/v1/workspaces/remove",
-      "req": {
-        "$ref": "#/types/WorkspaceRemoveReq"
-      },
-      "reply": {
-        "$ref": "#/types/WorkspaceRemoveReply"
+        "$ref": "#/types/AutomationTestReply"
       }
     },
     {
@@ -508,6 +228,81 @@
       }
     },
     {
+      "cap": "calendar.clocks",
+      "method": "GET",
+      "path": "/v1/calendar/clocks",
+      "req": null,
+      "reply": {
+        "inline": "{clocks}"
+      }
+    },
+    {
+      "cap": "calendar.events",
+      "method": "GET",
+      "path": "/v1/calendar/events",
+      "req": {
+        "$ref": "#/types/CalendarQuery"
+      },
+      "reply": {
+        "inline": "{events, skipped_rows, incomplete}"
+      }
+    },
+    {
+      "cap": "ci.cancel",
+      "method": "POST",
+      "path": "/v1/ci/cancel",
+      "req": {
+        "$ref": "#/types/CiCancelReq"
+      },
+      "reply": {
+        "$ref": "#/types/CiCancelReply"
+      }
+    },
+    {
+      "cap": "ci.logs",
+      "method": "GET",
+      "path": "/v1/ci/logs",
+      "req": {
+        "$ref": "#/types/CiLogsQuery"
+      },
+      "reply": {
+        "$ref": "#/types/CiLogsReply"
+      }
+    },
+    {
+      "cap": "ci.rerun",
+      "method": "POST",
+      "path": "/v1/ci/rerun",
+      "req": {
+        "$ref": "#/types/CiRerunReq"
+      },
+      "reply": {
+        "$ref": "#/types/CiRerunReply"
+      }
+    },
+    {
+      "cap": "ci.runs",
+      "method": "GET",
+      "path": "/v1/ci/runs",
+      "req": {
+        "$ref": "#/types/CiRunsQuery"
+      },
+      "reply": {
+        "$ref": "#/types/CiRunsReply"
+      }
+    },
+    {
+      "cap": "ci.trigger",
+      "method": "POST",
+      "path": "/v1/ci/trigger",
+      "req": {
+        "$ref": "#/types/CiTriggerReq"
+      },
+      "reply": {
+        "$ref": "#/types/CiTriggerReply"
+      }
+    },
+    {
       "cap": "connections.act",
       "method": "POST",
       "path": "/v1/connections/act",
@@ -519,47 +314,142 @@
       }
     },
     {
-      "cap": "pool.target_adjust",
+      "cap": "daemon.shutdown",
       "method": "POST",
-      "path": "/v1/pool/target",
-      "req": {
-        "$ref": "#/types/PoolTargetReq"
-      },
+      "path": "/v1/daemon/shutdown",
+      "req": null,
       "reply": {
-        "$ref": "#/types/PoolTargetReply"
+        "inline": "{shutdown}"
       }
     },
     {
-      "cap": "notify.mark_read",
-      "method": "POST",
-      "path": "/v1/notify/read",
+      "cap": "dispatches.list",
+      "method": "GET",
+      "path": "/v1/dispatches",
       "req": {
-        "$ref": "#/types/NotifyMarkReadReq"
+        "$ref": "#/types/DispatchesQuery"
       },
       "reply": {
-        "inline": "{ok}"
+        "inline": "{dispatches, truncated, next_before}"
       }
     },
     {
-      "cap": "notify.mark_all_read",
+      "cap": "dispatches.put",
       "method": "POST",
-      "path": "/v1/notify/read-all",
+      "path": "/v1/dispatches",
       "req": {
-        "$ref": "#/types/NotifyMarkAllReadReq"
+        "$ref": "#/types/DispatchPutReq"
       },
       "reply": {
-        "inline": "{ok}"
+        "inline": "{AgentDispatch}"
       }
     },
     {
-      "cap": "git.sync",
+      "cap": "dispatches.note",
       "method": "POST",
-      "path": "/v1/git/sync",
+      "path": "/v1/dispatches/{id}/note",
       "req": {
-        "$ref": "#/types/GitSyncReq"
+        "inline": "{text, token}"
       },
       "reply": {
-        "$ref": "#/types/GitSyncReply"
+        "inline": "{id, note_id, created_at_ms}"
+      }
+    },
+    {
+      "cap": "dispatches.report",
+      "method": "POST",
+      "path": "/v1/dispatches/{id}/report",
+      "req": {
+        "inline": "{text, token}"
+      },
+      "reply": {
+        "inline": "{id, bytes, pass_without_gate_evidence}"
+      }
+    },
+    {
+      "cap": "dispatches.set_status",
+      "method": "POST",
+      "path": "/v1/dispatches/{id}/status",
+      "req": {
+        "$ref": "#/types/DispatchStatusBody"
+      },
+      "reply": {
+        "inline": "{id, status}"
+      }
+    },
+    {
+      "cap": "editor.open",
+      "method": "POST",
+      "path": "/v1/editor/open",
+      "req": {
+        "$ref": "#/types/EditorOpenRequest"
+      },
+      "reply": {
+        "inline": "{queued}"
+      }
+    },
+    {
+      "cap": "env.status",
+      "method": "GET",
+      "path": "/v1/env/status",
+      "req": {
+        "$ref": "#/types/WorktreeQuery"
+      },
+      "reply": {
+        "inline": "{generated_ms, worktree, env, provider, sandbox_id, state, cost, health}"
+      }
+    },
+    {
+      "cap": "events.subscribe",
+      "method": "WS",
+      "path": "/v1/events",
+      "req": {
+        "$ref": "#/types/EventsQuery"
+      },
+      "reply": {
+        "inline": "{stream}"
+      }
+    },
+    {
+      "cap": "fleet.list",
+      "method": "GET",
+      "path": "/v1/fleet",
+      "req": null,
+      "reply": {
+        "inline": "{generated_ms, view, cost, agents}"
+      }
+    },
+    {
+      "cap": "forwards.add",
+      "method": "POST",
+      "path": "/v1/forwards/add",
+      "req": {
+        "$ref": "#/types/ForwardAddReq"
+      },
+      "reply": {
+        "$ref": "#/types/ForwardAddReply"
+      }
+    },
+    {
+      "cap": "forwards.remove",
+      "method": "POST",
+      "path": "/v1/forwards/remove",
+      "req": {
+        "$ref": "#/types/ForwardRemoveReq"
+      },
+      "reply": {
+        "$ref": "#/types/ForwardRemoveReply"
+      }
+    },
+    {
+      "cap": "git.commit",
+      "method": "POST",
+      "path": "/v1/git/commit",
+      "req": {
+        "$ref": "#/types/CommitBody"
+      },
+      "reply": {
+        "inline": "{commit}"
       }
     },
     {
@@ -574,17 +464,6 @@
       }
     },
     {
-      "cap": "git.unstage",
-      "method": "POST",
-      "path": "/v1/git/unstage",
-      "req": {
-        "$ref": "#/types/GitUnstageReq"
-      },
-      "reply": {
-        "$ref": "#/types/GitUnstageReply"
-      }
-    },
-    {
       "cap": "git.discard",
       "method": "POST",
       "path": "/v1/git/discard",
@@ -593,6 +472,17 @@
       },
       "reply": {
         "$ref": "#/types/GitDiscardReply"
+      }
+    },
+    {
+      "cap": "git.stage",
+      "method": "POST",
+      "path": "/v1/git/stage",
+      "req": {
+        "$ref": "#/types/StageBody"
+      },
+      "reply": {
+        "inline": "{staged}"
       }
     },
     {
@@ -607,25 +497,56 @@
       }
     },
     {
-      "cap": "search.query",
-      "method": "POST",
-      "path": "/v1/search/query",
+      "cap": "git.status",
+      "method": "GET",
+      "path": "/v1/git/status",
       "req": {
-        "$ref": "#/types/SearchQueryReq"
+        "$ref": "#/types/WorktreeQuery"
       },
       "reply": {
-        "$ref": "#/types/SearchQueryReply"
+        "$ref": "#/types/GitStatusReply"
       }
     },
     {
-      "cap": "search.replace",
+      "cap": "git.sync",
       "method": "POST",
-      "path": "/v1/search/replace",
+      "path": "/v1/git/sync",
       "req": {
-        "$ref": "#/types/SearchReplaceReq"
+        "$ref": "#/types/GitSyncReq"
       },
       "reply": {
-        "$ref": "#/types/SearchReplaceReply"
+        "$ref": "#/types/GitSyncReply"
+      }
+    },
+    {
+      "cap": "git.unstage",
+      "method": "POST",
+      "path": "/v1/git/unstage",
+      "req": {
+        "$ref": "#/types/GitUnstageReq"
+      },
+      "reply": {
+        "$ref": "#/types/GitUnstageReply"
+      }
+    },
+    {
+      "cap": "hello",
+      "method": "GET",
+      "path": "/v1/hello",
+      "req": null,
+      "reply": {
+        "inline": "{proto, server, features, scopes}"
+      }
+    },
+    {
+      "cap": "info.get",
+      "method": "GET",
+      "path": "/v1/info",
+      "req": {
+        "$ref": "#/types/InfoQuery"
+      },
+      "reply": {
+        "$ref": "#/types/InfoReply"
       }
     },
     {
@@ -684,113 +605,70 @@
       }
     },
     {
-      "cap": "dispatches.list",
+      "cap": "launch.catalog",
       "method": "GET",
-      "path": "/v1/dispatches",
-      "req": {
-        "$ref": "#/types/DispatchesQuery"
-      },
+      "path": "/v1/launch/catalog",
+      "req": null,
       "reply": {
-        "inline": "{dispatches, truncated, next_before}"
+        "$ref": "#/types/LaunchCatalogReply"
       }
     },
     {
-      "cap": "dispatches.put",
+      "cap": "launch.open",
       "method": "POST",
-      "path": "/v1/dispatches",
+      "path": "/v1/launch/open",
       "req": {
-        "$ref": "#/types/DispatchPutReq"
+        "$ref": "#/types/LaunchOpenReq"
       },
       "reply": {
-        "inline": "{AgentDispatch}"
+        "$ref": "#/types/LaunchOpenReply"
       }
     },
     {
-      "cap": "dispatches.set_status",
-      "method": "POST",
-      "path": "/v1/dispatches/{id}/status",
-      "req": {
-        "$ref": "#/types/DispatchStatusBody"
-      },
-      "reply": {
-        "inline": "{id, status}"
-      }
-    },
-    {
-      "cap": "dispatches.report",
-      "method": "POST",
-      "path": "/v1/dispatches/{id}/report",
-      "req": {
-        "inline": "{text, token}"
-      },
-      "reply": {
-        "inline": "{id, bytes, pass_without_gate_evidence}"
-      }
-    },
-    {
-      "cap": "dispatches.note",
-      "method": "POST",
-      "path": "/v1/dispatches/{id}/note",
-      "req": {
-        "inline": "{text, token}"
-      },
-      "reply": {
-        "inline": "{id, note_id, created_at_ms}"
-      }
-    },
-    {
-      "cap": "preview.fetch",
-      "method": "POST",
-      "path": "/v1/preview/fetch",
-      "req": {
-        "$ref": "#/types/PreviewFetchRequest"
-      },
-      "reply": {
-        "$ref": "#/types/PreviewFetchReply"
-      }
-    },
-    {
-      "cap": "git.status",
+      "cap": "leases.list",
       "method": "GET",
-      "path": "/v1/git/status",
-      "req": {
-        "$ref": "#/types/WorktreeQuery"
-      },
+      "path": "/v1/leases",
+      "req": null,
       "reply": {
-        "$ref": "#/types/GitStatusReply"
+        "inline": "{leases:[{lease_id, session, kind, client, expires_at}]}"
       }
     },
     {
-      "cap": "git.stage",
+      "cap": "mcp_proxy.profile_env",
       "method": "POST",
-      "path": "/v1/git/stage",
+      "path": "/v1/mcp_proxy/profile_env",
       "req": {
-        "$ref": "#/types/StageBody"
+        "$ref": "#/types/ProfileEnvRequest"
       },
       "reply": {
-        "inline": "{staged}"
+        "$ref": "#/types/ProfileEnvReply"
       }
     },
     {
-      "cap": "git.commit",
+      "cap": "mcp_proxy.reload",
       "method": "POST",
-      "path": "/v1/git/commit",
-      "req": {
-        "$ref": "#/types/CommitBody"
-      },
+      "path": "/v1/mcp_proxy/reload",
+      "req": null,
       "reply": {
-        "inline": "{commit}"
+        "inline": "{actions, tools_changed}"
       }
     },
     {
-      "cap": "merge.list",
+      "cap": "mcp_proxy.status",
       "method": "GET",
-      "path": "/v1/merge/list",
-      "req": {
-        "$ref": "#/types/WorktreeQuery"
-      },
+      "path": "/v1/mcp_proxy/status",
+      "req": null,
       "reply": {
-        "inline": "{queue}"
+        "inline": "{enabled, daemon_owned, upstreams}"
+      }
+    },
+    {
+      "cap": "me",
+      "method": "GET",
+      "path": "/v1/me",
+      "req": null,
+      "reply": {
+        "inline": "{pairing_id, label, scopes, expires_at?, hard_expires_at?, device?}"
       }
     },
     {
@@ -813,6 +691,163 @@
       },
       "reply": {
         "inline": "{cleared}"
+      }
+    },
+    {
+      "cap": "merge.drain",
+      "method": "POST",
+      "path": "/v1/merge/drain",
+      "req": {
+        "$ref": "#/types/MergeDrainRequest"
+      },
+      "reply": {
+        "$ref": "#/types/MergeDrainReply"
+      }
+    },
+    {
+      "cap": "merge.list",
+      "method": "GET",
+      "path": "/v1/merge/list",
+      "req": {
+        "$ref": "#/types/WorktreeQuery"
+      },
+      "reply": {
+        "inline": "{queue}"
+      }
+    },
+    {
+      "cap": "notifications.ack",
+      "method": "POST",
+      "path": "/v1/notifications/ack",
+      "req": {
+        "$ref": "#/types/NotificationsAckRequest"
+      },
+      "reply": {
+        "$ref": "#/types/NotificationsAckReply"
+      }
+    },
+    {
+      "cap": "notifications.list",
+      "method": "POST",
+      "path": "/v1/notifications/list",
+      "req": {
+        "$ref": "#/types/NotificationsListRequest"
+      },
+      "reply": {
+        "$ref": "#/types/NotificationsListReply"
+      }
+    },
+    {
+      "cap": "notify.push",
+      "method": "POST",
+      "path": "/v1/notify",
+      "req": {
+        "$ref": "#/types/PushedNote"
+      },
+      "reply": {
+        "inline": "{id}"
+      }
+    },
+    {
+      "cap": "notify.mark_read",
+      "method": "POST",
+      "path": "/v1/notify/read",
+      "req": {
+        "$ref": "#/types/NotifyMarkReadReq"
+      },
+      "reply": {
+        "inline": "{ok}"
+      }
+    },
+    {
+      "cap": "notify.mark_all_read",
+      "method": "POST",
+      "path": "/v1/notify/read-all",
+      "req": {
+        "$ref": "#/types/NotifyMarkAllReadReq"
+      },
+      "reply": {
+        "inline": "{ok}"
+      }
+    },
+    {
+      "cap": "overview.get",
+      "method": "POST",
+      "path": "/v1/overview",
+      "req": {
+        "$ref": "#/types/OverviewRequest"
+      },
+      "reply": {
+        "$ref": "#/types/OverviewReply"
+      }
+    },
+    {
+      "cap": "pairings.list",
+      "method": "GET",
+      "path": "/v1/pairings",
+      "req": null,
+      "reply": {
+        "inline": "{pairings}"
+      }
+    },
+    {
+      "cap": "pairings.issue",
+      "method": "POST",
+      "path": "/v1/pairings",
+      "req": {
+        "$ref": "#/types/IssueBody"
+      },
+      "reply": {
+        "inline": "{pairing_id, code, scopes, expires_at}"
+      }
+    },
+    {
+      "cap": "pairings.revoke",
+      "method": "DELETE",
+      "path": "/v1/pairings/{id}",
+      "req": null,
+      "reply": {
+        "inline": "{revoked}"
+      }
+    },
+    {
+      "cap": "pairings.approve",
+      "method": "POST",
+      "path": "/v1/pairings/{id}/approve",
+      "req": null,
+      "reply": {
+        "inline": "{approved}"
+      }
+    },
+    {
+      "cap": "placement.inspect",
+      "method": "POST",
+      "path": "/v1/placement/inspect",
+      "req": {
+        "$ref": "#/types/PlacementInspectQuery"
+      },
+      "reply": {
+        "$ref": "#/types/PlacementInspectReply"
+      }
+    },
+    {
+      "cap": "plugins.status",
+      "method": "GET",
+      "path": "/v1/plugins/status",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/PluginsStatusReply"
+      }
+    },
+    {
+      "cap": "pool.target_adjust",
+      "method": "POST",
+      "path": "/v1/pool/target",
+      "req": {
+        "$ref": "#/types/PoolTargetReq"
+      },
+      "reply": {
+        "$ref": "#/types/PoolTargetReply"
       }
     },
     {
@@ -858,6 +893,236 @@
       }
     },
     {
+      "cap": "preview.fetch",
+      "method": "POST",
+      "path": "/v1/preview/fetch",
+      "req": {
+        "$ref": "#/types/PreviewFetchRequest"
+      },
+      "reply": {
+        "$ref": "#/types/PreviewFetchReply"
+      }
+    },
+    {
+      "cap": "producers.status",
+      "method": "POST",
+      "path": "/v1/producers/status",
+      "req": {
+        "$ref": "#/types/EmptyRequest"
+      },
+      "reply": {
+        "$ref": "#/types/ProducersStatusReply"
+      }
+    },
+    {
+      "cap": "search.query",
+      "method": "POST",
+      "path": "/v1/search/query",
+      "req": {
+        "$ref": "#/types/SearchQueryReq"
+      },
+      "reply": {
+        "$ref": "#/types/SearchQueryReply"
+      }
+    },
+    {
+      "cap": "search.replace",
+      "method": "POST",
+      "path": "/v1/search/replace",
+      "req": {
+        "$ref": "#/types/SearchReplaceReq"
+      },
+      "reply": {
+        "$ref": "#/types/SearchReplaceReply"
+      }
+    },
+    {
+      "cap": "sessions.list",
+      "method": "GET",
+      "path": "/v1/sessions",
+      "req": null,
+      "reply": {
+        "inline": "{sessions:[SessionInfo]}"
+      }
+    },
+    {
+      "cap": "sessions.open",
+      "method": "POST",
+      "path": "/v1/sessions",
+      "req": {
+        "$ref": "#/types/OpenSpec"
+      },
+      "reply": {
+        "$ref": "#/types/SessionInfo"
+      }
+    },
+    {
+      "cap": "sessions.fork",
+      "method": "POST",
+      "path": "/v1/sessions/fork",
+      "req": {
+        "$ref": "#/types/ForkSpec"
+      },
+      "reply": {
+        "$ref": "#/types/SessionInfo"
+      }
+    },
+    {
+      "cap": "sessions.search",
+      "method": "GET",
+      "path": "/v1/sessions/search",
+      "req": {
+        "$ref": "#/types/SessionSearchQuery"
+      },
+      "reply": {
+        "$ref": "#/types/SessionSearchReply"
+      }
+    },
+    {
+      "cap": "sessions.kill",
+      "method": "DELETE",
+      "path": "/v1/sessions/{s}",
+      "req": null,
+      "reply": {
+        "inline": "{killed}"
+      }
+    },
+    {
+      "cap": "sessions.attach",
+      "method": "WS",
+      "path": "/v1/sessions/{s}/attach",
+      "req": {
+        "$ref": "#/types/AttachQuery"
+      },
+      "reply": {
+        "inline": "{stream}"
+      }
+    },
+    {
+      "cap": "sessions.detach",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/detach",
+      "req": {
+        "$ref": "#/types/DetachBody"
+      },
+      "reply": {
+        "inline": "{detached}"
+      }
+    },
+    {
+      "cap": "sessions.input",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/input",
+      "req": {
+        "$ref": "#/types/InputBody"
+      },
+      "reply": {
+        "inline": "{sent}"
+      }
+    },
+    {
+      "cap": "sessions.layout",
+      "method": "GET",
+      "path": "/v1/sessions/{s}/layout",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/LayoutSnapshot"
+      }
+    },
+    {
+      "cap": "sessions.layout_update",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/layout",
+      "req": {
+        "$ref": "#/types/LayoutUpdate"
+      },
+      "reply": {
+        "$ref": "#/types/LayoutSnapshot"
+      }
+    },
+    {
+      "cap": "session.apply_layout",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/layout/apply",
+      "req": {
+        "$ref": "#/types/ApplyLayoutRequest"
+      },
+      "reply": {
+        "$ref": "#/types/LayoutApplyReply"
+      }
+    },
+    {
+      "cap": "session.subscribe_layout",
+      "method": "WS",
+      "path": "/v1/sessions/{s}/layout/subscribe",
+      "req": null,
+      "reply": {
+        "inline": "{stream}"
+      }
+    },
+    {
+      "cap": "session.model",
+      "method": "GET",
+      "path": "/v1/sessions/{s}/model",
+      "req": null,
+      "reply": {
+        "$ref": "#/types/SessionModel"
+      }
+    },
+    {
+      "cap": "sessions.record",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/record",
+      "req": {
+        "$ref": "#/types/RecordSpec"
+      },
+      "reply": {
+        "$ref": "#/types/RecordStatus"
+      }
+    },
+    {
+      "cap": "sessions.resize",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/resize",
+      "req": {
+        "$ref": "#/types/ResizeBody"
+      },
+      "reply": {
+        "inline": "{resized}"
+      }
+    },
+    {
+      "cap": "sessions.snapshot",
+      "method": "GET",
+      "path": "/v1/sessions/{s}/snapshot",
+      "req": null,
+      "reply": {
+        "inline": "{session, seq, cols, rows, ansi_b64}"
+      }
+    },
+    {
+      "cap": "sessions.split",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/split",
+      "req": {
+        "$ref": "#/types/SplitBody"
+      },
+      "reply": {
+        "$ref": "#/types/SessionInfo"
+      }
+    },
+    {
+      "cap": "sessions.wait",
+      "method": "POST",
+      "path": "/v1/sessions/{s}/wait",
+      "req": {
+        "$ref": "#/types/WaitBody"
+      },
+      "reply": {
+        "$ref": "#/types/WaitOutcome"
+      }
+    },
+    {
       "cap": "shares.start",
       "method": "POST",
       "path": "/v1/shares/start",
@@ -880,144 +1145,23 @@
       }
     },
     {
-      "cap": "forwards.add",
+      "cap": "sidebar.reorder",
       "method": "POST",
-      "path": "/v1/forwards/add",
+      "path": "/v1/sidebar/reorder",
       "req": {
-        "$ref": "#/types/ForwardAddReq"
+        "$ref": "#/types/SidebarReorderReq"
       },
       "reply": {
-        "$ref": "#/types/ForwardAddReply"
+        "inline": "{ok}"
       }
     },
     {
-      "cap": "forwards.remove",
-      "method": "POST",
-      "path": "/v1/forwards/remove",
-      "req": {
-        "$ref": "#/types/ForwardRemoveReq"
-      },
-      "reply": {
-        "$ref": "#/types/ForwardRemoveReply"
-      }
-    },
-    {
-      "cap": "info.get",
+      "cap": "skills.list",
       "method": "GET",
-      "path": "/v1/info",
-      "req": {
-        "$ref": "#/types/InfoQuery"
-      },
-      "reply": {
-        "$ref": "#/types/InfoReply"
-      }
-    },
-    {
-      "cap": "placement.inspect",
-      "method": "POST",
-      "path": "/v1/placement/inspect",
-      "req": {
-        "$ref": "#/types/PlacementInspectQuery"
-      },
-      "reply": {
-        "$ref": "#/types/PlacementInspectReply"
-      }
-    },
-    {
-      "cap": "ci.runs",
-      "method": "GET",
-      "path": "/v1/ci/runs",
-      "req": {
-        "$ref": "#/types/CiRunsQuery"
-      },
-      "reply": {
-        "$ref": "#/types/CiRunsReply"
-      }
-    },
-    {
-      "cap": "ci.logs",
-      "method": "GET",
-      "path": "/v1/ci/logs",
-      "req": {
-        "$ref": "#/types/CiLogsQuery"
-      },
-      "reply": {
-        "$ref": "#/types/CiLogsReply"
-      }
-    },
-    {
-      "cap": "ci.rerun",
-      "method": "POST",
-      "path": "/v1/ci/rerun",
-      "req": {
-        "$ref": "#/types/CiRerunReq"
-      },
-      "reply": {
-        "$ref": "#/types/CiRerunReply"
-      }
-    },
-    {
-      "cap": "ci.cancel",
-      "method": "POST",
-      "path": "/v1/ci/cancel",
-      "req": {
-        "$ref": "#/types/CiCancelReq"
-      },
-      "reply": {
-        "$ref": "#/types/CiCancelReply"
-      }
-    },
-    {
-      "cap": "ci.trigger",
-      "method": "POST",
-      "path": "/v1/ci/trigger",
-      "req": {
-        "$ref": "#/types/CiTriggerReq"
-      },
-      "reply": {
-        "$ref": "#/types/CiTriggerReply"
-      }
-    },
-    {
-      "cap": "agent.sessions",
-      "method": "GET",
-      "path": "/v1/agent/sessions",
-      "req": {
-        "$ref": "#/types/AgentSessionsQuery"
-      },
-      "reply": {
-        "inline": "{sessions:[SessionRecord]}"
-      }
-    },
-    {
-      "cap": "notify.push",
-      "method": "POST",
-      "path": "/v1/notify",
-      "req": {
-        "$ref": "#/types/PushedNote"
-      },
-      "reply": {
-        "inline": "{id}"
-      }
-    },
-    {
-      "cap": "automations.list",
-      "method": "GET",
-      "path": "/v1/automations",
+      "path": "/v1/skills",
       "req": null,
       "reply": {
-        "inline": "{rules:[AutomationRuleInfo]}"
-      }
-    },
-    {
-      "cap": "automations.test",
-      "method": "POST",
-      "path": "/v1/automations/test",
-      "req": {
-        "$ref": "#/types/AutomationTestRequest"
-      },
-      "reply": {
-        "$ref": "#/types/AutomationTestReply"
+        "$ref": "#/types/SkillsList"
       }
     },
     {
@@ -1032,201 +1176,67 @@
       }
     },
     {
-      "cap": "overview.get",
-      "method": "POST",
-      "path": "/v1/overview",
+      "cap": "views.subscribe",
+      "method": "WS",
+      "path": "/v1/views",
       "req": {
-        "$ref": "#/types/OverviewRequest"
+        "$ref": "#/types/ViewCommand"
       },
       "reply": {
-        "$ref": "#/types/OverviewReply"
+        "inline": "{stream}"
       }
     },
     {
-      "cap": "producers.status",
-      "method": "POST",
-      "path": "/v1/producers/status",
-      "req": {
-        "$ref": "#/types/EmptyRequest"
-      },
+      "cap": "views.get",
+      "method": "GET",
+      "path": "/v1/views/{topic}",
+      "req": null,
       "reply": {
-        "$ref": "#/types/ProducersStatusReply"
+        "$ref": "#/types/ViewReply"
       }
     },
     {
-      "cap": "notifications.list",
+      "cap": "workers.approve",
       "method": "POST",
-      "path": "/v1/notifications/list",
+      "path": "/v1/workers/approve",
       "req": {
-        "$ref": "#/types/NotificationsListRequest"
+        "$ref": "#/types/WorkerApproveRequest"
       },
       "reply": {
-        "$ref": "#/types/NotificationsListReply"
+        "$ref": "#/types/WorkerApproveReply"
       }
     },
     {
-      "cap": "notifications.ack",
+      "cap": "workers.cancel",
       "method": "POST",
-      "path": "/v1/notifications/ack",
+      "path": "/v1/workers/cancel",
       "req": {
-        "$ref": "#/types/NotificationsAckRequest"
+        "$ref": "#/types/WorkerIdRequest"
       },
       "reply": {
-        "$ref": "#/types/NotificationsAckReply"
+        "$ref": "#/types/WorkerCancelReply"
       }
     },
     {
-      "cap": "automations.put",
+      "cap": "workers.collect",
       "method": "POST",
-      "path": "/v1/automations/put",
+      "path": "/v1/workers/collect",
       "req": {
-        "$ref": "#/types/LeadRulePut"
+        "$ref": "#/types/WorkerIdRequest"
       },
       "reply": {
-        "$ref": "#/types/LeadRulePutReply"
+        "$ref": "#/types/WorkerCollectReply"
       }
     },
     {
-      "cap": "automations.rm",
+      "cap": "workers.interrupt",
       "method": "POST",
-      "path": "/v1/automations/rm",
+      "path": "/v1/workers/interrupt",
       "req": {
-        "$ref": "#/types/LeadRuleRm"
+        "$ref": "#/types/WorkerIdRequest"
       },
       "reply": {
-        "$ref": "#/types/LeadRuleRmReply"
-      }
-    },
-    {
-      "cap": "automations.enable",
-      "method": "POST",
-      "path": "/v1/automations/enable",
-      "req": {
-        "$ref": "#/types/LeadRuleEnable"
-      },
-      "reply": {
-        "$ref": "#/types/LeadRuleEnableReply"
-      }
-    },
-    {
-      "cap": "automations.runs",
-      "method": "POST",
-      "path": "/v1/automations/runs",
-      "req": {
-        "$ref": "#/types/AutomationRunsQuery"
-      },
-      "reply": {
-        "$ref": "#/types/AutomationRunsReply"
-      }
-    },
-    {
-      "cap": "approvals.list",
-      "method": "POST",
-      "path": "/v1/approvals/list",
-      "req": {
-        "$ref": "#/types/ApprovalsListRequest"
-      },
-      "reply": {
-        "$ref": "#/types/ApprovalsListReply"
-      }
-    },
-    {
-      "cap": "approvals.request",
-      "method": "POST",
-      "path": "/v1/approvals/request",
-      "req": {
-        "$ref": "#/types/ApprovalRequest"
-      },
-      "reply": {
-        "$ref": "#/types/ApprovalsRequestReply"
-      }
-    },
-    {
-      "cap": "approvals.resolve",
-      "method": "POST",
-      "path": "/v1/approvals/resolve",
-      "req": {
-        "$ref": "#/types/ApprovalResolve"
-      },
-      "reply": {
-        "$ref": "#/types/ApprovalResolvedReply"
-      }
-    },
-    {
-      "cap": "merge.drain",
-      "method": "POST",
-      "path": "/v1/merge/drain",
-      "req": {
-        "$ref": "#/types/MergeDrainRequest"
-      },
-      "reply": {
-        "$ref": "#/types/MergeDrainReply"
-      }
-    },
-    {
-      "cap": "automations.pause",
-      "method": "POST",
-      "path": "/v1/automations/pause",
-      "req": {
-        "$ref": "#/types/EmptyRequest"
-      },
-      "reply": {
-        "$ref": "#/types/AutomationsPauseReply"
-      }
-    },
-    {
-      "cap": "automations.resume",
-      "method": "POST",
-      "path": "/v1/automations/resume",
-      "req": {
-        "$ref": "#/types/EmptyRequest"
-      },
-      "reply": {
-        "$ref": "#/types/AutomationsPauseReply"
-      }
-    },
-    {
-      "cap": "approvals.redeem",
-      "method": "POST",
-      "path": "/v1/approvals/redeem",
-      "req": {
-        "$ref": "#/types/ApprovalRedeem"
-      },
-      "reply": {
-        "$ref": "#/types/ApprovalAnswerReply"
-      }
-    },
-    {
-      "cap": "approvals.answer",
-      "method": "POST",
-      "path": "/v1/approvals/answer",
-      "req": {
-        "$ref": "#/types/ApprovalAnswer"
-      },
-      "reply": {
-        "$ref": "#/types/ApprovalAnswerReply"
-      }
-    },
-    {
-      "cap": "automations.halt",
-      "method": "POST",
-      "path": "/v1/automations/halt",
-      "req": {
-        "$ref": "#/types/HaltRequest"
-      },
-      "reply": {
-        "$ref": "#/types/HaltReply"
-      }
-    },
-    {
-      "cap": "workers.spawn",
-      "method": "POST",
-      "path": "/v1/workers/spawn",
-      "req": {
-        "$ref": "#/types/WorkerSpawnRequest"
-      },
-      "reply": {
-        "$ref": "#/types/WorkerSpawnReply"
+        "$ref": "#/types/WorkerInterruptReply"
       }
     },
     {
@@ -1238,6 +1248,28 @@
       },
       "reply": {
         "$ref": "#/types/WorkerListReply"
+      }
+    },
+    {
+      "cap": "workers.send",
+      "method": "POST",
+      "path": "/v1/workers/send",
+      "req": {
+        "$ref": "#/types/WorkerSendRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerSendReply"
+      }
+    },
+    {
+      "cap": "workers.spawn",
+      "method": "POST",
+      "path": "/v1/workers/spawn",
+      "req": {
+        "$ref": "#/types/WorkerSpawnRequest"
+      },
+      "reply": {
+        "$ref": "#/types/WorkerSpawnReply"
       }
     },
     {
@@ -1263,163 +1295,142 @@
       }
     },
     {
-      "cap": "workers.send",
-      "method": "POST",
-      "path": "/v1/workers/send",
-      "req": {
-        "$ref": "#/types/WorkerSendRequest"
-      },
-      "reply": {
-        "$ref": "#/types/WorkerSendReply"
-      }
-    },
-    {
-      "cap": "workers.interrupt",
-      "method": "POST",
-      "path": "/v1/workers/interrupt",
-      "req": {
-        "$ref": "#/types/WorkerIdRequest"
-      },
-      "reply": {
-        "$ref": "#/types/WorkerInterruptReply"
-      }
-    },
-    {
-      "cap": "workers.collect",
-      "method": "POST",
-      "path": "/v1/workers/collect",
-      "req": {
-        "$ref": "#/types/WorkerIdRequest"
-      },
-      "reply": {
-        "$ref": "#/types/WorkerCollectReply"
-      }
-    },
-    {
-      "cap": "workers.cancel",
-      "method": "POST",
-      "path": "/v1/workers/cancel",
-      "req": {
-        "$ref": "#/types/WorkerIdRequest"
-      },
-      "reply": {
-        "$ref": "#/types/WorkerCancelReply"
-      }
-    },
-    {
-      "cap": "workers.approve",
-      "method": "POST",
-      "path": "/v1/workers/approve",
-      "req": {
-        "$ref": "#/types/WorkerApproveRequest"
-      },
-      "reply": {
-        "$ref": "#/types/WorkerApproveReply"
-      }
-    },
-    {
-      "cap": "mcp_proxy.profile_env",
-      "method": "POST",
-      "path": "/v1/mcp_proxy/profile_env",
-      "req": {
-        "$ref": "#/types/ProfileEnvRequest"
-      },
-      "reply": {
-        "$ref": "#/types/ProfileEnvReply"
-      }
-    },
-    {
-      "cap": "mcp_proxy.status",
+      "cap": "workspaces.list",
       "method": "GET",
-      "path": "/v1/mcp_proxy/status",
+      "path": "/v1/workspaces",
       "req": null,
       "reply": {
-        "inline": "{enabled, daemon_owned, upstreams}"
+        "inline": "{workspaces:[WorkspaceInfo]}"
       }
     },
     {
-      "cap": "mcp_proxy.reload",
+      "cap": "workspaces.add",
       "method": "POST",
-      "path": "/v1/mcp_proxy/reload",
-      "req": null,
-      "reply": {
-        "inline": "{actions, tools_changed}"
-      }
-    },
-    {
-      "cap": "plugins.status",
-      "method": "GET",
-      "path": "/v1/plugins/status",
-      "req": null,
-      "reply": {
-        "$ref": "#/types/PluginsStatusReply"
-      }
-    },
-    {
-      "cap": "calendar.events",
-      "method": "GET",
-      "path": "/v1/calendar/events",
+      "path": "/v1/workspaces",
       "req": {
-        "$ref": "#/types/CalendarQuery"
+        "$ref": "#/types/WorkspaceAddReq"
       },
       "reply": {
-        "inline": "{events, skipped_rows, incomplete}"
+        "$ref": "#/types/WorkspaceInfo"
       }
     },
     {
-      "cap": "calendar.clocks",
-      "method": "GET",
-      "path": "/v1/calendar/clocks",
-      "req": null,
-      "reply": {
-        "inline": "{clocks}"
-      }
-    },
-    {
-      "cap": "pairings.list",
-      "method": "GET",
-      "path": "/v1/pairings",
-      "req": null,
-      "reply": {
-        "inline": "{pairings}"
-      }
-    },
-    {
-      "cap": "pairings.issue",
+      "cap": "workspaces.remove",
       "method": "POST",
-      "path": "/v1/pairings",
+      "path": "/v1/workspaces/remove",
       "req": {
-        "$ref": "#/types/IssueBody"
+        "$ref": "#/types/WorkspaceRemoveReq"
       },
       "reply": {
-        "inline": "{pairing_id, code, scopes, expires_at}"
+        "$ref": "#/types/WorkspaceRemoveReply"
       }
     },
     {
-      "cap": "pairings.revoke",
-      "method": "DELETE",
-      "path": "/v1/pairings/{id}",
+      "cap": "worktrees.list",
+      "method": "GET",
+      "path": "/v1/worktrees",
       "req": null,
       "reply": {
-        "inline": "{revoked}"
+        "inline": "{worktrees:[WorktreeInfo]}"
       }
     },
     {
-      "cap": "pairings.approve",
+      "cap": "worktrees.create",
       "method": "POST",
-      "path": "/v1/pairings/{id}/approve",
-      "req": null,
+      "path": "/v1/worktrees",
+      "req": {
+        "$ref": "#/types/WorktreeCreateReq"
+      },
       "reply": {
-        "inline": "{approved}"
+        "$ref": "#/types/WorktreeInfo"
       }
     },
     {
-      "cap": "daemon.shutdown",
+      "cap": "folders.assign",
       "method": "POST",
-      "path": "/v1/daemon/shutdown",
-      "req": null,
+      "path": "/v1/worktrees/folder",
+      "req": {
+        "$ref": "#/types/FolderAssignReq"
+      },
       "reply": {
-        "inline": "{shutdown}"
+        "inline": "{ok}"
+      }
+    },
+    {
+      "cap": "worktrees.open",
+      "method": "POST",
+      "path": "/v1/worktrees/open",
+      "req": {
+        "$ref": "#/types/OpenWorktreeBody"
+      },
+      "reply": {
+        "inline": "{opened}"
+      }
+    },
+    {
+      "cap": "worktrees.remove",
+      "method": "POST",
+      "path": "/v1/worktrees/remove",
+      "req": {
+        "$ref": "#/types/WorktreeRemoveReq"
+      },
+      "reply": {
+        "$ref": "#/types/WorktreeRemoveReply"
+      }
+    },
+    {
+      "cap": "worktrees.rename",
+      "method": "POST",
+      "path": "/v1/worktrees/rename",
+      "req": {
+        "$ref": "#/types/WorktreeRenameReq"
+      },
+      "reply": {
+        "$ref": "#/types/WorktreeInfo"
+      }
+    },
+    {
+      "cap": "worktrees.sandbox_profile",
+      "method": "GET",
+      "path": "/v1/worktrees/sandbox-profile",
+      "req": {
+        "$ref": "#/types/SandboxProfileQuery"
+      },
+      "reply": {
+        "$ref": "#/types/SandboxProfileReply"
+      }
+    },
+    {
+      "cap": "worktrees.sandbox_profile_set",
+      "method": "POST",
+      "path": "/v1/worktrees/sandbox-profile/set",
+      "req": {
+        "$ref": "#/types/SandboxProfileSetReq"
+      },
+      "reply": {
+        "$ref": "#/types/SandboxProfileReply"
+      }
+    },
+    {
+      "cap": "zones.list",
+      "method": "GET",
+      "path": "/v1/zones",
+      "req": {
+        "$ref": "#/types/ZoneListReq"
+      },
+      "reply": {
+        "$ref": "#/types/ZoneListReply"
+      }
+    },
+    {
+      "cap": "zones.assign",
+      "method": "POST",
+      "path": "/v1/zones/assign",
+      "req": {
+        "$ref": "#/types/ZoneAssignReq"
+      },
+      "reply": {
+        "$ref": "#/types/ZoneAssignReply"
       }
     }
   ],
@@ -2216,6 +2227,12 @@
     },
     "ProfileServerEnv": {
       "$ref": "#/definitions/ProfileServerEnv"
+    },
+    "AgentRunReq": {
+      "$ref": "#/definitions/AgentRunReq"
+    },
+    "AgentRunReply": {
+      "$ref": "#/definitions/AgentRunReply"
     }
   },
   "definitions": {
@@ -8085,7 +8102,7 @@
         },
         "state": {
           "type": "string",
-          "description": "LeadState token: not_started|idle|working|waiting_on_you|unknown|error.",
+          "description": "LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.",
           "default": ""
         },
         "paused": {
@@ -10508,13 +10525,6 @@
           },
           "description": "Session ids killed, sorted."
         },
-        "kill_failed": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Session ids that could not be killed and may still run, sorted. Omitted\nwhen empty."
-        },
         "validations_cancelled": {
           "type": "integer",
           "format": "uint",
@@ -10531,6 +10541,13 @@
         "lanes_unreadable": {
           "type": "boolean",
           "description": "Omitted when false."
+        },
+        "kill_failed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Session ids that could not be killed and may still run, sorted. Omitted\nwhen empty."
         }
       },
       "required": [
@@ -11145,6 +11162,97 @@
         }
       },
       "description": "One server's slot in an MCP profile reply."
+    },
+    "AgentRunReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "issue_id": {
+          "type": "string",
+          "description": "The tracker issue id the lane works on."
+        },
+        "repo": {
+          "type": "string",
+          "description": "The registered workspace the issue belongs to."
+        },
+        "stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A `[[pipeline.stages]]` name. Default: the first configured stage.",
+          "default": null
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A configured `[[agents]]` name. Default: the stage's agent.",
+          "default": null
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Task text added after the stage's own prompt, at most 64 KiB.",
+          "default": null
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The absolute path of a registered worktree to run in.",
+          "default": null
+        },
+        "new_worktree": {
+          "type": "boolean",
+          "description": "Create a worktree for the issue and run there.",
+          "default": false
+        }
+      },
+      "required": [
+        "issue_id",
+        "repo"
+      ],
+      "description": "`agents.run`: the Lead starts one lane for an issue. The daemon chooses the\npath of a new worktree and the command, so no field carries one; any other\nfield is refused. Exactly one of `worktree` and `new_worktree`."
+    },
+    "AgentRunReply": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Always `running`: the call does not wait for the agent to finish."
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "dispatch_id": {
+          "type": "integer",
+          "format": "int64",
+          "description": "The lane's row on the dispatch roster."
+        },
+        "worktree": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "session_id",
+        "dispatch_id",
+        "worktree",
+        "branch",
+        "stage"
+      ],
+      "description": "Reply of `agents.run`: the lane is running."
     }
   }
 }

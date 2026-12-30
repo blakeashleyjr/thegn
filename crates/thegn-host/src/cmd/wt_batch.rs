@@ -103,6 +103,7 @@ pub(crate) fn run(
                 account: None,
                 exact_branch,
                 folder: folder.clone(),
+                skip_hooks: false,
             },
             config_dir,
         ) {

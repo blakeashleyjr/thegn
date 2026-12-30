@@ -220,6 +220,9 @@ The daemon checks the status name. `agent_dispatch` (`agent`, absolute
 `worktree`, `issue_id`, `prompt`, optional `stage`) launches a configured agent
 and records a tracked row; it is not offered to the Lead's scoped token, and
 its audit record carries the prompt's length and a hash, never its text.
+`agents_run` does the same for a local caller; over the Lead's scoped token the
+daemon starts the lane instead (see [[lead]]). `thegn api call agents.run` is
+that Lead route, so it refuses any other caller: use `thegn agent run`.
 Tracker writes are MCP tools under the same `--scopes write`: `issues_update`
 patches issue `id` (at least one of `status`, `assignee` as `me` or `none`,
 `priority` 0-4, `title`) and `issues_comment` appends `body` (non-empty, up to

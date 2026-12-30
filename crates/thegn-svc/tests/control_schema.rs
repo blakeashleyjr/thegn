@@ -290,6 +290,9 @@ fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
         WorkerSendRequest,
         WorkerApproveRequest,
     );
+    // The Lead's lane start (THE-4051). Its handler also takes a JSON object,
+    // so that the daemon can refuse an unknown field itself.
+    add!(AgentRunReq, AgentRunReply);
     // Lead / automation / approval / worker DTOs (THE-3976).
     add!(
         OverviewRequest,

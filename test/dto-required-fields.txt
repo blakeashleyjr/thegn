@@ -32,6 +32,14 @@ schema.ActionRouteKind.4.kind
 schema.ActionRouteKind.5.kind
 schema.ActionsListReply.actions
 schema.AgentLaunch.agent
+schema.AgentRunReply.branch
+schema.AgentRunReply.dispatch_id
+schema.AgentRunReply.session_id
+schema.AgentRunReply.stage
+schema.AgentRunReply.status
+schema.AgentRunReply.worktree
+schema.AgentRunReq.issue_id
+schema.AgentRunReq.repo
 schema.ApplyLayoutRequest.base_revision
 schema.ApplyLayoutRequest.expected_epoch
 schema.ApplyLayoutRequest.operation_id

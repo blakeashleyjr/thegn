@@ -32,6 +32,7 @@ pub(crate) mod info_rows;
 pub(crate) mod iroh_advert;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
+mod lead_run;
 pub(crate) mod lifecycle_record;
 pub(crate) mod native_actions;
 pub(crate) mod native_connections;

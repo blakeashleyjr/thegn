@@ -100,6 +100,7 @@ pub use thegn_core::control_dto::{
     PrStatusRow, ProfileEnvReply, ProfileServerEnv, SandboxProfileQuery, SandboxProfileReply,
     StageBody, WorktreeCreateReq, WorktreeQuery,
 };
+pub use thegn_core::control_dto::{AgentRunReply, AgentRunReq};
 pub use thegn_core::control_dto::{
     ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
     ShareStartReq, ShareStopReply, ShareStopReq,
@@ -1794,6 +1795,19 @@ pub trait ControlApi: Send + Sync + 'static {
         _caller: ProfileEnvCaller,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(async { Err(ControlError::Unimplemented("mcp_proxy.profile_env")) })
+    }
+
+    /// Start one lane for an issue on behalf of the Lead (`agents.run`, Write).
+    /// `req` is the raw body ([`AgentRunReq`]): the daemon checks its keys
+    /// itself, so a field the Lead may not send is a `lead-confined:` refusal.
+    /// `caller` is the Lead behind the request; without one the daemon refuses,
+    /// because the local `agents_run` tool runs in the MCP process.
+    fn agents_run(
+        &self,
+        _req: serde_json::Value,
+        _caller: Option<LeadCaller>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(async { Err(ControlError::Unimplemented("agents.run")) })
     }
 
     // --- agent-only cloud workers (THE-2878) ---------------------------------

@@ -145,7 +145,7 @@ pub(crate) async fn on_approved(
     )
     .await;
     let (outcome, run_error) = match &started {
-        Ok(()) => ("succeeded", None),
+        Ok(_) => ("succeeded", None),
         Err(error) => ("failed", Some(format!("{error:#}"))),
     };
     let finished = svc
@@ -267,6 +267,9 @@ fn revalidate(db: &Db, cfg: &Config, row: &ProposalRow) -> anyhow::Result<Revali
             issue_id,
             stage,
             linked,
+            agent: None,
+            prompt: None,
+            skip_hooks: false,
         },
     })
 }

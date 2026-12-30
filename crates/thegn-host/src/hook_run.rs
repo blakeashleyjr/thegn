@@ -863,13 +863,16 @@ fn redact_output(output: &str) -> String {
 }
 
 /// Run a list in declaration order, stopping only when the configured failure
-/// policy blocks the selected execution mode.
+/// policy blocks the selected execution mode. `Skip` runs nothing.
 pub fn run_all(
     specs: &[HookSpec],
     context: &HookContext,
     cwd: &Path,
     mode: thegn_core::hooks::HookExecutionMode,
 ) -> Vec<HookRunResult> {
+    if mode == thegn_core::hooks::HookExecutionMode::Skip {
+        return Vec::new();
+    }
     run_all_with_log_root(specs, context, cwd, mode, &log_root())
 }
 

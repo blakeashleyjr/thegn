@@ -42,7 +42,7 @@ The shipped registry contains `lead`, `mq`, `pipeline`, `supervise`, and
 `thegn`; gates: lead `always`, mq `merge_queue`, pipeline `pipeline`, supervise
 `always`, thegn `always`. `lead` seeds only on explicit seeding and into the
 Lead's notes dir. `lead` is the operating notes for the Lead tab (tools:
-`overview_get`, `dispatches_put`, `sessions_open`, `approvals_request`,
+`overview_get`, `agents_run`, `sessions_open`, `approvals_request`,
 `merge_drain`, `automations_put`). `thegn` is the everyday guide every agent
 gets: where it is (`thegn info`, `thegn env show`), how builds and tests reach
 the project's runner (`thegn job route`), how to land or queue a branch, how

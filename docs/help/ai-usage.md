@@ -371,6 +371,7 @@ stays on the HTTP API and `thegn api call`.
 | `agent_sessions`            | read  | List discovered coding-agent sessions (harness, id, worktree, mtime, summary)                                   |
 | `sessions_wait`             | read  | Block until a session reaches a state (idle, exit, pattern)                                                     |
 | `sessions_open`             | write | Open a session: argv, cwd, env, rows/cols, optional worktree                                                    |
+| `agents_run`                | write | Launch one headless agent in a sandboxed worktree and record its durable dispatch                               |
 | `sessions_input`            | write | Send terminal input bytes to a session                                                                          |
 | `sessions_kill`             | write | Kill a session's process                                                                                        |
 | `sessions_snapshot`         | read  | Current emulator screen of a session                                                                            |
@@ -402,6 +403,9 @@ stays on the HTTP API and `thegn api call`.
 <!-- lead-tool-surface-end -->
 
 `sessions_search` appears only when `[mcp] terminal_search = true`.
+
+`agents_run` starts a lane for an issue; see [[lead]] for what the Lead may ask
+for and what the daemon decides.
 
 `merge_add` and `merge_drain` are refused to Lead-confined tokens regardless of
 their scopes. Rules the Lead writes may use `notify.push`, `sessions.open`,

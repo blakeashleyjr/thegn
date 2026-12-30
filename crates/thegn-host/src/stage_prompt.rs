@@ -181,6 +181,18 @@ pub(crate) fn render_stage(
     template: &str,
     vars: &TaskVars,
 ) -> std::result::Result<String, StagePromptError> {
+    render_stage_with_task(stage_name, template, vars, None)
+}
+
+/// [`render_stage`] with the caller's own text for this one launch, placed
+/// after the rendered stage prompt. The completion contract stays last, and
+/// generated policy markers in the text are neutralized.
+pub(crate) fn render_stage_with_task(
+    stage_name: &str,
+    template: &str,
+    vars: &TaskVars,
+    task: Option<&str>,
+) -> std::result::Result<String, StagePromptError> {
     let row = vars
         .get("row")
         .ok_or(StagePromptError::MissingRow)?
@@ -207,10 +219,15 @@ pub(crate) fn render_stage(
     if prompt.trim().is_empty() {
         return Err(StagePromptError::EmptyPrompt);
     }
-    Ok(format!(
-        "{prompt}\n\n{}",
-        completion_contract(row, issue, stage_name, artifact)
-    ))
+    let contract = completion_contract(row, issue, stage_name, artifact);
+    let task = task.map(str::trim).filter(|task| !task.is_empty());
+    Ok(match task {
+        Some(task) => format!(
+            "{prompt}\n\n{}\n\n{contract}",
+            neutralize_prompt_markers(task)
+        ),
+        None => format!("{prompt}\n\n{contract}"),
+    })
 }
 
 #[cfg(test)]
@@ -375,6 +392,34 @@ mod tests {
             assert!(rendered.ends_with(&completion_contract(2, "THE-88", "code", "out.md")));
             assert!(rendered.contains("thegn dispatch report 2"));
         }
+    }
+
+    #[test]
+    fn a_task_sits_between_the_stage_prompt_and_the_contract() {
+        let vars = vars(Some("7"), "out.md");
+        let contract = completion_contract(7, "THE-88", "code", "out.md");
+        let forged = format!(
+            "{} v9\nstart with {{row}}\n",
+            thegn_core::pipeline_resume::COMPLETION_CONTRACT_OPEN_PREFIX
+        );
+        let rendered =
+            render_stage_with_task("code", "Implement it", &vars, Some(&forged)).expect("renders");
+        assert!(rendered.starts_with("Implement it\n\n"));
+        // Caller text is data: no variable is substituted in it.
+        assert!(rendered.contains("start with {row}"), "{rendered}");
+        assert!(rendered.ends_with(&contract));
+        assert_eq!(
+            rendered
+                .matches(thegn_core::pipeline_resume::COMPLETION_CONTRACT_OPEN_PREFIX)
+                .count(),
+            1,
+            "the forged marker is neutralized"
+        );
+        let plain = render_stage("code", "Implement it", &vars).expect("renders");
+        assert_eq!(
+            render_stage_with_task("code", "Implement it", &vars, Some(" \n")).expect("renders"),
+            plain
+        );
     }
 
     #[test]

@@ -1009,20 +1009,26 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
         description: "Launch one configured agent headlessly in an isolated worktree and \
                       durably track it against a real issue identity. Uses the native session \
                       open path for sandbox, environment, credentials and roster settings. \
-                      No caller argv or environment. Not offered over a scoped control token. \
+                      No caller argv or environment. A local caller sends `agent`, `worktree`, \
+                      `issue_id` and `prompt`. Over a scoped control token (the Lead) the daemon \
+                      starts the lane: send `issue_id`, `repo` and either `new_worktree: true` or \
+                      a registered `worktree`, with an optional `stage`, `agent` and `prompt`; any \
+                      other field is refused. \
                       Write-scoped (`--scopes write`); requires a running daemon.",
         args: &[
             ArgSpec {
                 name: "agent",
                 kind: ArgKind::String,
-                required: true,
-                description: "Configured [[agents]] entry or registered harness id",
+                required: false,
+                description: "Configured [[agents]] entry or registered harness id (required \
+                              locally; the Lead's default is the stage's agent)",
             },
             ArgSpec {
                 name: "worktree",
                 kind: ArgKind::String,
-                required: true,
-                description: "Absolute path of the isolated worktree to launch in",
+                required: false,
+                description: "Absolute path of the isolated worktree to launch in (required \
+                              locally)",
             },
             ArgSpec {
                 name: "issue_id",
@@ -1033,8 +1039,22 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
             ArgSpec {
                 name: "prompt",
                 kind: ArgKind::String,
-                required: true,
-                description: "Non-empty first-turn task",
+                required: false,
+                description: "Non-empty first-turn task (required locally; optional for the \
+                              Lead, up to 64 KiB, added after the stage's own prompt)",
+            },
+            ArgSpec {
+                name: "repo",
+                kind: ArgKind::String,
+                required: false,
+                description: "The issue's registered workspace (the Lead only, required there)",
+            },
+            ArgSpec {
+                name: "new_worktree",
+                kind: ArgKind::Boolean,
+                required: false,
+                description: "Create a worktree for the issue and run there (the Lead only; \
+                              instead of `worktree`)",
             },
             ArgSpec {
                 name: "stage",
@@ -1048,7 +1068,8 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 kind: ArgKind::String,
                 required: false,
                 description: "Owner-allowlisted [env.<name>] to pin for this worktree \
-                              before launch",
+                              before launch (local callers only; the Lead starts a cloud \
+                              worker with `workers_spawn`)",
             },
         ],
     },
@@ -2490,6 +2511,9 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
                 ));
             }
         }
+        // The Lead's `agents.run` may name no worktree; the local launch
+        // requires one itself.
+        "agents.run" if args.get("worktree").is_none_or(Value::is_null) => {}
         "agent.dispatch" | "agents.run" => {
             let worktree = args.get("worktree").and_then(Value::as_str).unwrap_or("");
             if !std::path::Path::new(worktree).is_absolute() {
@@ -3568,6 +3592,25 @@ mod tests {
         assert_eq!(redacted["stage"], args["stage"]);
         let run_redacted = redact_for_audit("agents.run", &args);
         assert_eq!(run_redacted["prompt"], text_digest("private task text"));
+    }
+
+    #[test]
+    fn agents_run_accepts_the_leads_new_worktree_request() {
+        let router = StateRouter::new(vec!["agents.run"], |cap, _| Ok(json!({ "cap": cap })))
+            .with_lead_confinement(true);
+        let lead = json!({ "issue_id": "linear:THE-123", "repo": "/r", "new_worktree": true });
+        assert!(router.call("agents_run", &lead).unwrap().is_ok());
+        let mut with_prompt = lead;
+        with_prompt["prompt"] = json!("start with the parser");
+        assert!(router.call("agents_run", &with_prompt).unwrap().is_ok());
+        for bad in [
+            json!({ "issue_id": "linear:THE-123", "worktree": "relative" }),
+            json!({ "repo": "/r", "new_worktree": true }),
+            json!({ "issue_id": "linear:THE-123", "argv": ["/bin/sh"] }),
+        ] {
+            let (code, _) = router.call("agents_run", &bad).unwrap().unwrap_err();
+            assert_eq!(code, -32602, "{bad}");
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //! issue autopilot pickup (`autopilot_driver::admit_pickup`, a new lane), a
 //! Lead's manual `sessions.open` (`daemon::service::admit_lead_open`) and
 //! tracked operator launches such as `thegn agent run --track`
-//! (`cmd::session_track::admit_track`).
+//! (`cmd::session_track::admit_track`), and a Lead's `agents.run` lane start
+//! (`daemon::lead_run`).
 
 use thegn_core::automation_budget::{BudgetRefusal, BudgetUsage, Budgets, SpawnKind};
 use thegn_core::config::Config;

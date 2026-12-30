@@ -918,6 +918,7 @@ until its scope is granted.
 | `dispatches_put`            | `write`       | append a roster row (`issue_id`, `worktree_path`, `agent_name`, ...)      |
 | `dispatches_set_status`     | `write`       | set a roster row's status (`id`, `status`, optional `lead` proof)         |
 | `agent_dispatch`            | `write`       | launch a configured agent in a worktree and track its dispatch row        |
+| `agents_run`                | `write`       | the same launch; for the Lead, the daemon starts the lane for an issue    |
 | `issues_update`             | `write`       | patch an issue (`id`, optional `status`, `assignee`, `priority`, `title`) |
 | `issues_comment`            | `write`       | comment on an issue (`id`, `body` up to 64 KiB)                           |
 | `sessions_input`            | `write` **+** | send raw terminal input/control characters to a live session              |

@@ -23,7 +23,8 @@
 //!
 //! A `pipeline.start` rule that creates a worktree runs your configured and
 //! trusted-repo create hooks (`PreCreate`/`PostCreate`), as a manual
-//! `thegn wt new` does.
+//! `thegn wt new` does. The Lead's `agents.run` sets
+//! `StartTarget::skip_hooks`: hooks run on the host, outside the sandbox.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -185,9 +186,13 @@ pub(crate) async fn start(
                     issue_id,
                     stage,
                     linked,
+                    agent: None,
+                    prompt: None,
+                    skip_hooks: false,
                 },
             )
             .await
+            .map(|_| ())
         }
     }
 }
@@ -197,7 +202,25 @@ pub(crate) struct StartTarget {
     pub(crate) repo_root: String,
     pub(crate) issue_id: String,
     pub(crate) stage: String,
+    /// The worktree to run in; `None` creates one for the issue.
     pub(crate) linked: Option<String>,
+    /// An agent named by the caller, overriding the stage's own.
+    pub(crate) agent: Option<String>,
+    /// The caller's text, added after the stage's rendered prompt. Never
+    /// logged.
+    pub(crate) prompt: Option<String>,
+    /// Create the worktree without running any create hook (the Lead's
+    /// `agents.run`).
+    pub(crate) skip_hooks: bool,
+}
+
+/// One admitted lane, ready to dispatch in an existing worktree.
+pub(crate) struct LaneLaunch {
+    pub(crate) stage: String,
+    pub(crate) issue_id: String,
+    pub(crate) worktree: String,
+    pub(crate) agent: Option<String>,
+    pub(crate) prompt: Option<String>,
 }
 
 /// How a start is recorded: the autonomy ceiling and rule written on the
@@ -220,10 +243,19 @@ struct ProposalTarget<'a> {
 /// The registered workspace root `repo` names. The returned path is the DB's,
 /// never the event's string; a non-git (`dir`) workspace is refused.
 pub(crate) fn registered_repo_root(db: &thegn_core::db::Db, repo: &str) -> Result<String> {
+    find_registered_repo(db, repo)?.ok_or_else(|| {
+        anyhow::anyhow!("pipeline.start refused: event.repo is not a registered repo workspace")
+    })
+}
+
+/// [`registered_repo_root`] for a caller with its own refusal: `None` when no
+/// registered repo workspace matches, `Err` only for a store failure.
+pub(crate) fn find_registered_repo(db: &thegn_core::db::Db, repo: &str) -> Result<Option<String>> {
     use thegn_core::store::WorkspaceStore;
     // best-effort: an unresolvable path simply matches no registered workspace.
     let canonical = std::fs::canonicalize(repo);
-    db.workspaces()?
+    Ok(db
+        .workspaces()?
         .into_iter()
         .filter(|w| w.kind == "repo")
         .find(|w| {
@@ -232,10 +264,7 @@ pub(crate) fn registered_repo_root(db: &thegn_core::db::Db, repo: &str) -> Resul
                     .as_ref()
                     .is_ok_and(|c| std::fs::canonicalize(&w.repo_path).is_ok_and(|p| &p == c))
         })
-        .map(|w| w.repo_path)
-        .ok_or_else(|| {
-            anyhow::anyhow!("pipeline.start refused: event.repo is not a registered repo workspace")
-        })
+        .map(|w| w.repo_path))
 }
 
 /// Whether a non-terminal autopilot run holds this issue in any registered
@@ -418,18 +447,21 @@ fn is_hex_sha(s: &str) -> bool {
 
 /// `review`/`merge`: the issue's worktree, the sandbox floor, the dispatch,
 /// then the recorded autonomy ceiling and rule. The one launch site for an
-/// automation-started lane (a rule, or an approved proposal at `review`).
-pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTarget) -> Result<()> {
-    let StartAs {
-        autonomy,
-        rule_id,
-        origin,
-    } = how;
+/// automation-started lane (a rule, an approved proposal at `review`, or a
+/// Lead's `agents.run`, `daemon::lead_run`).
+pub(crate) async fn start_stage(
+    cfg: Arc<Config>,
+    how: StartAs,
+    target: StartTarget,
+) -> Result<crate::cmd::session::StageOpened> {
     let StartTarget {
         repo_root,
         issue_id,
         stage,
         linked,
+        agent,
+        prompt,
+        skip_hooks,
     } = target;
     let exec_env = pipeline_exec_env(&cfg, &stage)?;
     if let Some(env) = exec_env {
@@ -470,7 +502,7 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
             let root = repo_root.clone();
             let env = exec_env.map(str::to_string);
             tokio::task::spawn_blocking(move || -> Result<String> {
-                create_pipeline_lane(&cfg, root, Some(issue), env.as_deref())
+                create_pipeline_lane(&cfg, root, Some(issue), env.as_deref(), skip_hooks)
             })
             .await??
         }
@@ -496,19 +528,43 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
     }
 
     let client = crate::automation_executor::client().await?;
-    let dispatch_cfg = Arc::clone(&cfg);
-    let (d_stage, d_issue, d_wt) = (stage, issue_id, worktree);
+    let lane = LaneLaunch {
+        stage,
+        issue_id,
+        worktree,
+        agent,
+        prompt,
+    };
+    launch_stage(cfg, client, how, lane).await
+}
+
+/// The last step of [`start_stage`], after the worktree exists and the sandbox
+/// floor has passed: the dispatch row, the session open, and the recorded
+/// autonomy ceiling and rule. Only `start_stage` and tests call it.
+pub(crate) async fn launch_stage(
+    cfg: Arc<Config>,
+    client: thegn_svc::control::client::ControlClient,
+    how: StartAs,
+    lane: LaneLaunch,
+) -> Result<crate::cmd::session::StageOpened> {
+    let StartAs {
+        autonomy,
+        rule_id,
+        origin,
+    } = how;
     let handle = tokio::runtime::Handle::current();
     // `open_stage_dispatch` holds a `Db` borrow across awaits (`!Send`): drive
     // it on a blocking thread so the executor future stays `Send`.
     let opened = tokio::task::spawn_blocking(move || {
-        let mut request = crate::cmd::session::StageOpenRequest::fresh(&d_stage, &d_issue, &d_wt);
+        let mut request = crate::cmd::session::StageOpenRequest::fresh(
+            &lane.stage,
+            &lane.issue_id,
+            &lane.worktree,
+        );
+        request.agent = lane.agent.as_deref();
+        request.task = lane.prompt.as_deref();
         request.automation_origin = Some(origin);
-        handle.block_on(crate::cmd::session::open_stage_dispatch(
-            &dispatch_cfg,
-            &client,
-            request,
-        ))
+        handle.block_on(crate::cmd::session::open_stage_dispatch(&cfg, &client, request))
     })
     .await??;
 
@@ -541,7 +597,7 @@ pub(crate) async fn start_stage(cfg: Arc<Config>, how: StartAs, target: StartTar
             "pipeline.start: autonomy write task failed"
         ),
     }
-    Ok(())
+    Ok(opened)
 }
 
 /// Resolve stage placement with the same stage-over-pipeline precedence used
@@ -562,6 +618,7 @@ fn new_lane_options(
     repo_root: String,
     issue_id: Option<String>,
     exec_env: Option<&str>,
+    skip_hooks: bool,
 ) -> crate::cmd::wt::NewOptions {
     crate::cmd::wt::NewOptions {
         name: None,
@@ -573,20 +630,22 @@ fn new_lane_options(
         account: None,
         exact_branch: false,
         folder: None,
+        skip_hooks,
     }
 }
 
-fn create_pipeline_lane(
+pub(crate) fn create_pipeline_lane(
     cfg: &Config,
     repo_root: String,
     issue_id: Option<String>,
     exec_env: Option<&str>,
+    skip_hooks: bool,
 ) -> Result<String> {
     let config_path = Config::path();
     let config_dir = config_path.parent().unwrap_or(Path::new(""));
     let (created, filing_error) = crate::cmd::wt::new_core(
         cfg,
-        new_lane_options(repo_root, issue_id, exec_env),
+        new_lane_options(repo_root, issue_id, exec_env, skip_hooks),
         config_dir,
     )?;
     if let Some(error) = filing_error {
@@ -733,6 +792,7 @@ mod tests {
             repo.path().to_string_lossy().into_owned(),
             None,
             pipeline_exec_env(&cfg, "code").unwrap(),
+            false,
         )
         .unwrap();
         let db = thegn_core::db::Db::open().unwrap();

@@ -14,6 +14,10 @@
 //!   what sandbox backend did the launch actually enter);
 //! - [`check_rule_open_action`] holds Lead-authored automation rules to the
 //!   same agent-by-name-only shape;
+//! - [`check_agent_run`] decides which `agents.run` fields the Lead may send:
+//!   an issue, a registered repo, an optional stage, agent name and prompt, and
+//!   either a registered worktree or a request for a new one. The daemon
+//!   chooses the path and the command (THE-4051);
 //! - `sessions.input` is shape-checked here (plain text and Enter only, see
 //!   [`crate::lead_input`]); the daemon then allows it only into a session the
 //!   Lead itself opened ([`ConfineRefusal::NotLeadWorker`]).
@@ -92,7 +96,7 @@ const EXEC_ONLY: &str =
 const NO_ATTACH: &str = "an interactive attach can type into the session; the Lead reads screens with sessions.snapshot";
 const NO_LAYOUT_WRITE: &str = "rewriting the operator's pane layout is an operator action (write scope); the Lead reads it with layout.read";
 const NO_FORK: &str = "a fork can re-run the source session's raw command; the Lead opens a configured agent with sessions.open instead";
-const NO_AGENT_DISPATCH: &str = "agent.dispatch and agents.run track their roster rows from the MCP process; the Lead opens a configured agent with sessions.open and the daemon binds rows itself";
+const NO_AGENT_DISPATCH: &str = "agent.dispatch tracks its roster row from the MCP process; the Lead starts a lane with agents.run, or opens a configured agent with sessions.open";
 const NO_SPLIT: &str = "a split launches a caller-supplied argv or a login shell on the host";
 const NO_HOST_UI: &str = "hands a host path to the compositor, which opens it outside any sandbox";
 const NO_HOST_GIT: &str =
@@ -245,7 +249,11 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::ForkSession => Rule::Refuse(NO_FORK),
         // MCP-only, and its roster write happens in the MCP process, outside
         // the daemon's `dispatches.put` confinement.
-        Verb::AgentDispatch | Verb::AgentRun => Rule::Refuse(NO_AGENT_DISPATCH),
+        Verb::AgentDispatch => Rule::Refuse(NO_AGENT_DISPATCH),
+        // THE-4051: the daemon starts the lane itself. It holds the body to
+        // `check_agent_run`, charges the automation budget and creates the
+        // worktree; the Lead never names a new path or a command.
+        Verb::AgentRun => Rule::AllowIf,
         Verb::Split => Rule::Refuse(NO_SPLIT),
         Verb::Attach | Verb::Detach | Verb::Resize => Rule::Refuse(NO_ATTACH),
         // THE-111: applying a layout rewrites the operator's panes, like
@@ -370,7 +378,7 @@ pub enum RequestShape<'a> {
     },
     /// The transport routes this request to a daemon path that applies the
     /// verb's condition itself (`issues_*_confined`,
-    /// `mcp_proxy.profile_env`).
+    /// `mcp_proxy.profile_env`, `agents.run`).
     DaemonGated,
 }
 
@@ -396,6 +404,8 @@ pub enum ConfineRefusal {
     },
     DispatchSession,
     UnregisteredWorktree(String),
+    /// `agents.run` for a repo that is not a registered `repo` workspace.
+    UnregisteredRepo(String),
     Unsandboxed {
         worktree: String,
         backend: String,
@@ -408,6 +418,10 @@ pub enum ConfineRefusal {
     NotLeadWorker(String),
     /// A worker verb on a cloud worker the Lead did not spawn (THE-2878).
     NotLeadCloudWorker(String),
+    /// An `agents.run` field that is missing, malformed or not the Lead's.
+    AgentRunField(String),
+    /// `agents.run` without exactly one worktree choice.
+    AgentRunTarget,
 }
 
 fn capability(verb: Verb) -> &'static str {
@@ -452,6 +466,9 @@ impl std::fmt::Display for ConfineRefusal {
             ConfineRefusal::UnregisteredWorktree(wt) => {
                 write!(f, "{wt} is not a worktree registered with thegn")
             }
+            ConfineRefusal::UnregisteredRepo(repo) => {
+                write!(f, "{repo} is not a repo workspace registered with thegn")
+            }
             ConfineRefusal::Unsandboxed { worktree, backend } => write!(
                 f,
                 "the Lead may only launch sandboxed workers, but {worktree} resolves to sandbox \
@@ -470,6 +487,16 @@ impl std::fmt::Display for ConfineRefusal {
             ConfineRefusal::NotLeadCloudWorker(worker) => write!(
                 f,
                 "cloud worker {worker} is refused: the Lead may only drive a worker it spawned"
+            ),
+            ConfineRefusal::AgentRunField(field) => write!(
+                f,
+                "agents.run `{field}` is missing, invalid or not available to the Lead; send \
+                 issue_id, repo, an optional stage, agent and prompt, and a worktree choice (the \
+                 daemon chooses the path and command; workers_spawn starts a cloud worker)"
+            ),
+            ConfineRefusal::AgentRunTarget => f.write_str(
+                "agents.run needs exactly one of `worktree` (the absolute path of a registered \
+                 worktree) or `new_worktree: true`",
             ),
         }
     }
@@ -504,7 +531,8 @@ pub fn check(verb: Verb, req: &RequestShape<'_>) -> Result<(), ConfineRefusal> {
                 | Verb::WorkersSpawn
                 | Verb::WorkersSend
                 | Verb::WorkersInterrupt
-                | Verb::WorkersCancel,
+                | Verb::WorkersCancel
+                | Verb::AgentRun,
                 RequestShape::DaemonGated,
             ) => Ok(()),
             _ => Err(ConfineRefusal::Unshaped(verb)),
@@ -615,6 +643,98 @@ pub fn check_rule_open_action(
         return Err(ConfineRefusal::PromptTooLarge { len });
     }
     Ok(())
+}
+
+/// Where a Lead lane runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeadRunTarget {
+    /// An existing worktree, which the daemon must find in its registry.
+    Registered(String),
+    /// A new worktree the daemon creates for the issue.
+    New,
+}
+
+/// A Lead's `agents.run` request, reduced to what the daemon may act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadRun {
+    pub issue_id: String,
+    pub repo: String,
+    pub stage: Option<String>,
+    pub agent: Option<String>,
+    /// Task text added after the stage's own prompt. Never logged.
+    pub prompt: Option<String>,
+    pub target: LeadRunTarget,
+}
+
+/// Every `agents.run` field a Lead may send.
+const AGENT_RUN_KEYS: [&str; 7] = [
+    "issue_id",
+    "repo",
+    "stage",
+    "agent",
+    "prompt",
+    "worktree",
+    "new_worktree",
+];
+
+/// The daemon-side shape check of a Lead's `agents.run` body. Any other field
+/// (`argv`, `cwd`, `path`, `base`, `exec_env`, …) is refused rather than
+/// ignored, so the Lead learns that it has no effect. A `null` optional field
+/// counts as absent.
+pub fn check_agent_run(body: &serde_json::Value) -> Result<LeadRun, ConfineRefusal> {
+    let field = |name: &str| ConfineRefusal::AgentRunField(name.to_string());
+    let Some(map) = body.as_object() else {
+        return Err(field("issue_id"));
+    };
+    // The smallest unknown key, so the message does not depend on map order.
+    if let Some(unknown) = map
+        .keys()
+        .filter(|key| !AGENT_RUN_KEYS.contains(&key.as_str()))
+        .min()
+    {
+        return Err(field(unknown));
+    }
+    let optional = |name: &str| match map.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => {
+            Ok(Some(value.clone()))
+        }
+        Some(_) => Err(field(name)),
+    };
+    let issue_id = optional("issue_id")?.ok_or_else(|| field("issue_id"))?;
+    let repo = optional("repo")?.ok_or_else(|| field("repo"))?;
+    let stage = optional("stage")?;
+    let agent = optional("agent")?;
+    if let Some(agent) = &agent {
+        crate::identity::validate_path_identity_name(agent, "agent name", false)
+            .map_err(|_| field("agent"))?;
+    }
+    let prompt = optional("prompt")?;
+    if let Some(prompt) = &prompt
+        && prompt.len() > MAX_LEAD_PROMPT_BYTES
+    {
+        return Err(ConfineRefusal::PromptTooLarge { len: prompt.len() });
+    }
+    let new_worktree = match map.get("new_worktree") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(new)) => *new,
+        Some(_) => return Err(field("new_worktree")),
+    };
+    let target = match (optional("worktree")?, new_worktree) {
+        (Some(path), false) if std::path::Path::new(&path).is_absolute() => {
+            LeadRunTarget::Registered(path)
+        }
+        (None, true) => LeadRunTarget::New,
+        _ => return Err(ConfineRefusal::AgentRunTarget),
+    };
+    Ok(LeadRun {
+        issue_id,
+        repo,
+        stage,
+        agent,
+        prompt,
+        target,
+    })
 }
 
 /// What replaces a credential in Lead-visible screen text.
@@ -740,10 +860,10 @@ fn credential_at(b: &[u8], i: usize) -> Option<(usize, Vec<(usize, usize)>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentShape, CONTAINED_BACKENDS, ConfineRefusal, MAX_LEAD_PROMPT_BYTES, OpenShape,
-        REDACTED_CREDENTIAL, REFUSAL_PREFIX, RequestShape, ResolvedOpen, Rule, check,
-        check_resolved_open, check_rule_open_action, is_contained_backend, is_lead_label,
-        is_lead_rule_id, redact_credentials, rule,
+        AgentShape, CONTAINED_BACKENDS, ConfineRefusal, LeadRun, LeadRunTarget,
+        MAX_LEAD_PROMPT_BYTES, OpenShape, REDACTED_CREDENTIAL, REFUSAL_PREFIX, RequestShape,
+        ResolvedOpen, Rule, check, check_agent_run, check_resolved_open, check_rule_open_action,
+        is_contained_backend, is_lead_label, is_lead_rule_id, redact_credentials, rule,
     };
     use crate::control::{Scope, Verb, required_scope};
     use crate::lead_input::{InputRefusal, MAX_LEAD_INPUT_BYTES};
@@ -826,7 +946,7 @@ mod tests {
         (Verb::DispatchesList, Allow),
         (Verb::DispatchesPut, AllowIf),
         (Verb::AgentDispatch, Refuse),
-        (Verb::AgentRun, Refuse),
+        (Verb::AgentRun, AllowIf),
         (Verb::DispatchesSetStatus, Allow),
         (Verb::DispatchesVerify, Allow),
         (Verb::DispatchesWait, Allow),
@@ -991,6 +1111,110 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(msg.contains("worktrees.sandbox_profile_set"), "{msg}");
+    }
+
+    fn agent_run_body() -> serde_json::Value {
+        serde_json::json!({ "issue_id": "linear:THE-1", "repo": "/r", "new_worktree": true })
+    }
+
+    #[test]
+    fn agent_run_is_daemon_gated() {
+        assert_eq!(check(Verb::AgentRun, &RequestShape::DaemonGated), Ok(()));
+        assert_eq!(
+            check(Verb::AgentRun, &RequestShape::Opaque),
+            Err(ConfineRefusal::Unshaped(Verb::AgentRun))
+        );
+        // Its MCP-process twin stays refused.
+        assert!(check(Verb::AgentDispatch, &RequestShape::DaemonGated).is_err());
+    }
+
+    #[test]
+    fn agent_run_accepts_an_issue_and_one_worktree_choice() {
+        let mut new = agent_run_body();
+        new["stage"] = serde_json::Value::Null;
+        assert_eq!(
+            check_agent_run(&new),
+            Ok(LeadRun {
+                issue_id: "linear:THE-1".into(),
+                repo: "/r".into(),
+                stage: None,
+                agent: None,
+                prompt: None,
+                target: LeadRunTarget::New,
+            })
+        );
+        let existing = serde_json::json!({
+            "issue_id": "linear:THE-1", "repo": "/r", "worktree": "/w/a",
+            "stage": "coder", "agent": "codex"
+        });
+        let run = check_agent_run(&existing).unwrap();
+        assert_eq!(run.target, LeadRunTarget::Registered("/w/a".into()));
+        assert_eq!(run.stage.as_deref(), Some("coder"));
+        assert_eq!(run.agent.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn agent_run_accepts_a_prompt_up_to_the_leads_limit() {
+        let mut body = agent_run_body();
+        body["prompt"] = serde_json::json!("p".repeat(MAX_LEAD_PROMPT_BYTES));
+        let prompt = check_agent_run(&body).unwrap().prompt.unwrap();
+        assert_eq!(prompt.len(), MAX_LEAD_PROMPT_BYTES);
+        let len = MAX_LEAD_PROMPT_BYTES + 1;
+        body["prompt"] = serde_json::json!("p".repeat(len));
+        assert_eq!(
+            check_agent_run(&body),
+            Err(ConfineRefusal::PromptTooLarge { len })
+        );
+    }
+
+    #[test]
+    fn agent_run_refuses_caller_paths_and_argv() {
+        for key in [
+            "argv",
+            "command",
+            "cwd",
+            "path",
+            "base",
+            "env",
+            "exec_env",
+            "placement",
+        ] {
+            let mut body = agent_run_body();
+            body[key] = serde_json::json!("x");
+            let refusal = check_agent_run(&body).unwrap_err();
+            assert_eq!(refusal, ConfineRefusal::AgentRunField(key.into()));
+            assert!(refusal.to_string().starts_with(REFUSAL_PREFIX), "{refusal}");
+        }
+        for (key, value) in [
+            ("issue_id", serde_json::Value::Null),
+            ("repo", serde_json::json!("  ")),
+            ("stage", serde_json::json!(3)),
+            ("agent", serde_json::json!("../sh")),
+            ("prompt", serde_json::json!(" \n")),
+            ("new_worktree", serde_json::json!("yes")),
+        ] {
+            let mut body = agent_run_body();
+            body[key] = value;
+            assert_eq!(
+                check_agent_run(&body),
+                Err(ConfineRefusal::AgentRunField(key.into()))
+            );
+        }
+        assert!(check_agent_run(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn agent_run_needs_one_target() {
+        for mut body in [
+            serde_json::json!({}),
+            serde_json::json!({ "new_worktree": false }),
+            serde_json::json!({ "worktree": "/w/a", "new_worktree": true }),
+            serde_json::json!({ "worktree": "relative/path" }),
+        ] {
+            body["issue_id"] = serde_json::json!("linear:THE-1");
+            body["repo"] = serde_json::json!("/r");
+            assert_eq!(check_agent_run(&body), Err(ConfineRefusal::AgentRunTarget));
+        }
     }
 
     #[test]

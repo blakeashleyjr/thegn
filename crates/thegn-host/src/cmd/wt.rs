@@ -264,6 +264,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
                         account,
                         exact_branch,
                         folder,
+                        skip_hooks: false,
                     },
                     json,
                     config_path.parent().unwrap_or(std::path::Path::new("")),
@@ -369,6 +370,9 @@ pub(crate) struct NewOptions {
     pub(crate) account: Option<String>,
     pub(crate) exact_branch: bool,
     pub(crate) folder: Option<String>,
+    /// Run no lifecycle hook, not even on rollback: the owner did not ask for
+    /// this worktree (the Lead's `agents.run`).
+    pub(crate) skip_hooks: bool,
 }
 
 /// Non-printing `wt new` core shared by the single-lane and batch paths.
@@ -387,6 +391,7 @@ pub(crate) fn new_core(
         account,
         exact_branch,
         folder,
+        skip_hooks,
     } = options;
     if let Some(env_name) = env.as_deref() {
         thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
@@ -478,6 +483,7 @@ pub(crate) fn new_core(
             env: env.as_deref(),
             profile,
             folder: folder.as_deref(),
+            skip_hooks,
         },
         &db,
     )?;
@@ -579,6 +585,8 @@ struct WorktreeCreateOptions<'a> {
     env: Option<&'a str>,
     profile: Option<thegn_core::config::SandboxProfile>,
     folder: Option<&'a str>,
+    /// See [`NewOptions::skip_hooks`].
+    skip_hooks: bool,
 }
 
 /// Create + register one worktree for an ALREADY-resolved branch name and a
@@ -599,6 +607,12 @@ fn create_and_register(
     options: WorktreeCreateOptions<'_>,
     db: &Db,
 ) -> Result<(String, Option<anyhow::Error>)> {
+    use thegn_core::hooks::HookExecutionMode;
+    let (hook_mode, rollback_mode) = if options.skip_hooks {
+        (HookExecutionMode::Skip, HookExecutionMode::Skip)
+    } else {
+        (HookExecutionMode::User, HookExecutionMode::Force)
+    };
     let folder = effective_folder(options.folder, cfg.default_folder.as_deref());
     // An EXPLICIT folder that is going to fail filing for a knowable reason (bad
     // name, removed workspace) must not create anything. A folder that only
@@ -634,7 +648,7 @@ fn create_and_register(
         branch,
         &workspace,
         thegn_core::hooks::HookEvent::PreCreate,
-        thegn_core::hooks::HookExecutionMode::User,
+        hook_mode,
         Some(db),
     );
     if pre.blocked() {
@@ -642,13 +656,14 @@ fn create_and_register(
     }
     worktree::add_checked_with_state(root, branch, base, &path, cfg).map_err(|e| {
         // Roll the speculative checkout back so a failed create leaves nothing.
-        let message = crate::worktree_lifecycle::create_failure_after_add(
+        let message = crate::worktree_lifecycle::create_failure_after_add_in_mode(
             e.message.clone(),
             cfg,
             root,
             &path,
             branch,
             &e,
+            rollback_mode,
         );
         anyhow::anyhow!(message)
     })?;
@@ -685,7 +700,15 @@ fn create_and_register(
         Ok(())
     });
     if let Err(e) = registration {
-        let message = match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, branch) {
+        let rolled_back = crate::worktree_lifecycle::rollback_remove_with_branch_created(
+            cfg,
+            root,
+            &path,
+            branch,
+            true,
+            rollback_mode,
+        );
+        let message = match rolled_back {
             Ok(()) => format!("db: {e}"),
             Err(cleanup) => format!("db: {e}; rollback failed: {cleanup}"),
         };
@@ -710,7 +733,7 @@ fn create_and_register(
         branch,
         &workspace,
         thegn_core::hooks::HookEvent::PostCreate,
-        thegn_core::hooks::HookExecutionMode::User,
+        hook_mode,
         Some(db),
     );
     if post.blocked() {
@@ -1483,6 +1506,7 @@ fn new_batched(
                         env: env.as_deref(),
                         profile,
                         folder: folder.as_deref(),
+                        skip_hooks: false,
                     },
                     &db,
                 ) {
@@ -3531,6 +3555,7 @@ mod folder_tests {
                 account: None,
                 exact_branch: false,
                 folder: None,
+                skip_hooks: false,
             },
             std::path::Path::new("/"),
         )
@@ -3551,6 +3576,7 @@ mod folder_tests {
                 account: None,
                 exact_branch: false,
                 folder: None,
+                skip_hooks: false,
             },
             NewOptions {
                 name: Some("topic".into()),
@@ -3562,6 +3588,7 @@ mod folder_tests {
                 account: None,
                 exact_branch: false,
                 folder: None,
+                skip_hooks: false,
             },
         ] {
             let error =
@@ -3591,6 +3618,7 @@ mod folder_tests {
                     account: None,
                     exact_branch: false,
                     folder: None,
+                    skip_hooks: false,
                 },
                 std::path::Path::new("."),
             )
@@ -3687,6 +3715,7 @@ mod folder_tests {
                 env: None,
                 profile: Some(thegn_core::config::SandboxProfile::SealedTunnel),
                 folder: None,
+                skip_hooks: false,
             },
             &db,
         )
@@ -3895,6 +3924,7 @@ mod folder_tests {
                         env: Some("pipeline"),
                         profile: None,
                         folder: Some("Pipelines"),
+                        skip_hooks: false,
                     },
                     &db,
                 )
@@ -3955,6 +3985,7 @@ mod folder_tests {
                     env: None,
                     profile: None,
                     folder,
+                    skip_hooks: false,
                 },
                 &db,
             )
@@ -4009,6 +4040,7 @@ mod folder_tests {
                 env: None,
                 profile: None,
                 folder: None,
+                skip_hooks: false,
             },
             &db,
         )
@@ -4023,6 +4055,71 @@ mod folder_tests {
         );
 
         let _ = std::fs::remove_dir_all(scratch); // best-effort: test tmp cleanup
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_hooks_creates_the_worktree_without_running_any_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        use thegn_core::hooks::{HookEntry, HooksConfig};
+        let state = crate::testenv::IsolatedState::new();
+        let repo = temp_repo(state.root(), "repo");
+        let ran = state.root().join("hook-ran");
+        let touch = format!(
+            "echo x >> {}",
+            thegn_core::util::sh_quote(&ran.to_string_lossy())
+        );
+        // Git's own hook, which `worktree add` and the checkout would run.
+        let git_hook = repo.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(git_hook.parent().unwrap()).unwrap();
+        std::fs::write(&git_hook, format!("#!/bin/sh\n{touch}\n")).unwrap();
+        std::fs::set_permissions(&git_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entry = || vec![HookEntry::Command(touch.clone())];
+        let cfg = Config {
+            worktrees_dir: state
+                .root()
+                .join("checkouts")
+                .to_string_lossy()
+                .into_owned(),
+            hooks: HooksConfig {
+                pre_create: entry(),
+                post_create: entry(),
+                pre_destroy: entry(),
+                post_destroy: entry(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let db = Db::open().unwrap();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        let create = |branch: &str, profile, skip_hooks| {
+            create_and_register(
+                &cfg,
+                &repo,
+                branch,
+                "main",
+                WorktreeCreateOptions {
+                    env: None,
+                    profile,
+                    folder: None,
+                    skip_hooks,
+                },
+                &db,
+            )
+        };
+
+        let (path, _) = create("tg/skipped", None, true).unwrap();
+        assert!(std::path::Path::new(&path).is_dir());
+        // The store refuses to pin sealed-tunnel, so this one is rolled back.
+        let sealed_tunnel = Some(thegn_core::config::SandboxProfile::SealedTunnel);
+        create("tg/rolled-back", sealed_tunnel, true).unwrap_err();
+        assert!(!thegn_core::worktree::branch_exists(&repo, "tg/rolled-back"));
+        assert!(!ran.exists(), "a hook ran");
+
+        // The same config does run its hooks for an ordinary create.
+        create("tg/hooked", None, false).unwrap();
+        assert!(ran.exists());
     }
 
     #[test]
@@ -4049,6 +4146,7 @@ mod folder_tests {
                 env: None,
                 profile: None,
                 folder: None,
+                skip_hooks: false,
             },
             &db,
         )
@@ -4094,6 +4192,7 @@ mod folder_tests {
                 env: None,
                 profile: None,
                 folder: None,
+                skip_hooks: false,
             },
             &db,
         )
@@ -4112,6 +4211,7 @@ mod folder_tests {
                 env: None,
                 profile: None,
                 folder: Some("Review"),
+                skip_hooks: false,
             },
             &db,
         )

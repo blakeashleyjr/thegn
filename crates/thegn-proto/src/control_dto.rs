@@ -1518,6 +1518,46 @@ pub struct WorkspaceInfo {
     pub last_active: i64,
 }
 
+/// `agents.run`: the Lead starts one lane for an issue. The daemon chooses the
+/// path of a new worktree and the command, so no field carries one; any other
+/// field is refused. Exactly one of `worktree` and `new_worktree`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRunReq {
+    /// The tracker issue id the lane works on.
+    pub issue_id: String,
+    /// The registered workspace the issue belongs to.
+    pub repo: String,
+    /// A `[[pipeline.stages]]` name. Default: the first configured stage.
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// A configured `[[agents]]` name. Default: the stage's agent.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Task text added after the stage's own prompt, at most 64 KiB.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The absolute path of a registered worktree to run in.
+    #[serde(default)]
+    pub worktree: Option<String>,
+    /// Create a worktree for the issue and run there.
+    #[serde(default)]
+    pub new_worktree: bool,
+}
+
+/// Reply of `agents.run`: the lane is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentRunReply {
+    /// Always `running`: the call does not wait for the agent to finish.
+    pub status: String,
+    pub session_id: String,
+    /// The lane's row on the dispatch roster.
+    pub dispatch_id: i64,
+    pub worktree: String,
+    pub branch: String,
+    pub stage: String,
+}
+
 /// `workspaces.add`: register a repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
