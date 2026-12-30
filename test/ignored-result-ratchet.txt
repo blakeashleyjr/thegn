@@ -176,6 +176,9 @@ crates/thegn-host/src/daemon/service.rs
 # this adds no ignored-result debt.
 crates/thegn-host/src/daemon/service/sessions.rs
 crates/thegn-host/src/daemon/service/worktrees.rs
+# THE-4500 moved these two best-effort CI cache write-throughs out of
+# daemon/service.rs; the forge stays the source of truth.
+crates/thegn-host/src/daemon/service/ci.rs
 # The DaemonService tests, moved out of daemon/service.rs (THE-4482).
 crates/thegn-host/src/daemon/service_tests/events_tests.rs
 crates/thegn-host/src/daemon/service_tests/lifecycle_tests.rs

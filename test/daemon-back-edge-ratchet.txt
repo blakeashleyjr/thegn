@@ -100,6 +100,9 @@ crates/thegn-host/src/daemon/service/dispatch.rs
 crates/thegn-host/src/daemon/service/issues.rs
 crates/thegn-host/src/daemon/service/sessions.rs
 crates/thegn-host/src/daemon/service/worktrees.rs
+# THE-4500 moved these existing back edges out of daemon/service.rs too.
+crates/thegn-host/src/daemon/service/ci.rs
+crates/thegn-host/src/daemon/service/git.rs
 crates/thegn-host/src/daemon/session.rs
 crates/thegn-host/src/daemon/share_service.rs
 crates/thegn-host/src/daemon/share_service_tests.rs

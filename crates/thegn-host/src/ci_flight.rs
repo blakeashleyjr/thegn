@@ -40,7 +40,7 @@ pub(crate) enum FlightAdmission {
 ///   time, further capped by `MAX_LOG_INGEST_CALLS`/`MAX_LOG_INGEST_BYTES` per call.
 /// - `actions.rs` run-detail drill (`c.logs`): `CI_DETAIL_FLIGHT`, one at a time.
 /// - `cmd/ci.rs` (`provider.logs`): one-shot CLI process, one fetch per invocation.
-/// - `daemon/service.rs` `ci.logs`: single-flight per (worktree, run, job) key
+/// - `daemon/service/ci.rs` `ci.logs`: single-flight per (worktree, run, job) key
 ///   only, with NO global cap, so distinct jobs fetch concurrently (UNBOUNDED count).
 /// - `ci_autofix.rs`: does not fetch; it reads cached log entries only.
 pub(crate) const MAX_RUNNING_FETCHES: usize = 1;
