@@ -24,12 +24,13 @@ dotfiles, atuin or home-closure steps. The create body MUST NOT carry secrets.
 - **WHEN** a plan for a vercel environment contains a dotfiles step
 - **THEN** the step is removed from the plan and the applier refuses it if present
 
-### Requirement: Keep-alive only while a bridge is live
+### Requirement: Keep-alive only for a live bridge or a provisioning exec
 
 thegn SHALL extend a Vercel session timeout only from a live interactive
-`vercel-exec` bridge process or a running provisioning exec, capped by the lifetime ceiling, and MUST NOT run any timer or
-wake source otherwise. A capture-mode exec MUST NOT extend the session,
-however long it runs. A plan-ceiling refusal SHALL suppress further extension
+`vercel-exec` bridge process or a running provisioning exec, capped by the
+lifetime ceiling, and MUST NOT run any keep-alive timer or wake source
+otherwise. A capture-mode exec MUST NOT extend the session, however long it
+runs. A plan-ceiling refusal SHALL suppress further extension
 attempts for that session and SHALL warn once for that session. A replacement
 session SHALL be eligible for extension again. If extend reports the session
 gone (HTTP 404 or 410), a running exec SHALL end with that error. Other 4xx
@@ -37,8 +38,9 @@ responses SHALL stop extending with one warning.
 
 #### Scenario: Idle sandbox stops
 
-- **WHEN** no bridge is live
-- **THEN** the session times out and stops and thegn performs no network call
+- **WHEN** no interactive bridge is live and no provisioning exec is running
+- **THEN** thegn sends no keep-alive traffic, and the session times out and
+  stops
 
 #### Scenario: Slow capture read
 

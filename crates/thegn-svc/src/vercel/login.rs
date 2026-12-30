@@ -22,10 +22,10 @@ use std::fmt;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures_util::future::BoxFuture;
 use thegn_core::vercel::creds;
+use thegn_core::vercel::egress::NetworkLists;
 use thegn_core::vercel::ustar::{TarEntry, ustar};
 
 use super::{STOPPED_TEXT, VercelProvider, Wake};
-use crate::provider::ProviderEgress as _;
 
 /// The prefix every login dir (and every login env value) starts with.
 pub(crate) const LOGIN_DIR_PREFIX: &str = "/dev/shm/thegn-login-";
@@ -151,7 +151,13 @@ impl LoginOps for VercelProvider {
         allow: &'a [String],
         block: &'a [String],
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move { self.set_network_policy(name, allow, block).await })
+        // Exactly the narrowed list: never merged with the env's egress, and not
+        // recorded, because the login dir does not outlive this session.
+        Box::pin(async move {
+            let domains = super::vercel_policy_domains(allow, block)?;
+            self.send_policy(name, domains, NetworkLists::new(allow, block))
+                .await
+        })
     }
 
     fn exec<'a>(
@@ -522,7 +528,9 @@ impl VercelProvider {
 mod tests {
     use std::collections::VecDeque;
     use std::io::Read as _;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+
+    use thegn_core::vercel::api::SessionStatus;
 
     use super::*;
     use crate::vercel::client::SessionGone;
@@ -756,6 +764,72 @@ mod tests {
         );
     }
 
+    /// THE-4664: the narrowed policy outlives a read, and a re-admission, from a
+    /// fresh process, whatever the env's own egress is.
+    #[tokio::test]
+    async fn a_fresh_provider_keeps_the_narrowed_policy() {
+        use crate::provider::ProviderEgress as _;
+        use crate::vercel::provider_tests::{FakeApi, NAME, spec, view};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let allow = ["example.com".to_string()];
+        for egress in [Vec::new(), vec!["*".to_string()]] {
+            let ledger = tempfile::tempdir().unwrap();
+            let fake = Arc::new(FakeApi::default());
+            fake.gets.lock().unwrap().push_back(Some(view(
+                NAME,
+                SessionStatus::Running,
+                Some("sess_1"),
+            )));
+            fake.run_outs
+                .lock()
+                .unwrap()
+                .extend(["tmpfs".to_string(), good_stat()]);
+            let build = || {
+                let mut spec = spec(2);
+                spec.egress = egress.clone();
+                spec.model_credentials = thegn_core::config::ModelCredentials::Upload;
+                let api: Arc<dyn crate::vercel::Api> = fake.clone();
+                VercelProvider::with_client_for_test(spec, api, ledger.path().to_path_buf())
+                    .unwrap()
+            };
+            let uploader = build();
+            ensure_login_with(
+                &uploader,
+                thegn_core::config::ModelCredentials::Upload,
+                NAME,
+                &[codex_payload()],
+                &allow,
+                &[],
+                false,
+                NONCE.into(),
+            )
+            .await
+            .expect("upload succeeds");
+            let narrowed = fake.policies.lock().unwrap().get(NAME).cloned().unwrap();
+            assert_eq!(narrowed["mode"], "custom", "{narrowed}");
+            assert!(narrowed.to_string().contains("api.openai.com"));
+            assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+
+            let reader = build();
+            reader
+                .run_exec(NAME, &["true".into()], None, &[], Wake::Never)
+                .await
+                .unwrap();
+            // What admission of the existing sandbox reads back: satisfied.
+            reader
+                .record_network_lists(NAME, &allow, &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.get_network_policy(NAME).await.unwrap(),
+                crate::provider::rules_from(&allow, &[]).unwrap()
+            );
+            assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+            assert_eq!(fake.policies.lock().unwrap().get(NAME), Some(&narrowed));
+        }
+    }
+
     #[tokio::test]
     async fn a_policy_failure_writes_nothing() {
         let ops = FakeOps {
@@ -769,27 +843,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_block_inside_expanded_allow_refuses_before_login_write() {
-        let ops = FakeOps::with_execs(vec![]);
-        let error = ensure_login_with(
-            &ops,
-            thegn_core::config::ModelCredentials::Upload,
-            "tg-a",
-            &[codex_payload()],
-            &["example.com".into()],
-            &["blocked.example.com".into()],
-            false,
-            NONCE.into(),
-        )
-        .await
-        .expect_err("the wildcard allow cannot express the blocked subdomain");
+    async fn an_unusable_block_refuses_before_login_write() {
+        for (allow, block, reason) in [
+            (
+                "*.example.com",
+                &["blocked.example.com"][..],
+                "inside an allowed wildcard",
+            ),
+            ("example.com", &["*"][..], "every model host"),
+            (
+                "example.com",
+                &["openai.com", "chatgpt.com"][..],
+                "every model host",
+            ),
+        ] {
+            let ops = FakeOps::default();
+            let block: Vec<String> = block.iter().map(|b| (*b).to_string()).collect();
+            let error = ensure_login_with(
+                &ops,
+                thegn_core::config::ModelCredentials::Upload,
+                "tg-a",
+                &[codex_payload()],
+                &[allow.to_string()],
+                &block,
+                false,
+                NONCE.into(),
+            )
+            .await
+            .expect_err("the block leaves no usable login policy");
 
-        assert!(
-            format!("{error:#}").contains("narrowing egress"),
-            "{error:#}"
-        );
-        assert_eq!(ops.ops(), ["running", "policy"], "{:?}", ops.calls());
-        assert!(ops.written.lock().unwrap().is_empty());
+            let error = format!("{error:#}");
+            assert!(error.contains("narrowing egress"), "{error}");
+            assert!(error.contains(reason), "{block:?}: {error}");
+            assert_eq!(ops.ops(), ["running", "policy"], "{:?}", ops.calls());
+            assert!(ops.written.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The login policy never reopens a host the effective policy blocks, and
+    /// admission from a fresh process accepts what is left.
+    #[tokio::test]
+    async fn the_login_policy_honours_blocks_like_the_effective_policy() {
+        use crate::provider::ProviderEgress as _;
+        use crate::vercel::provider_tests::{FakeApi, NAME, allows, provider, spec, view};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for (allow, block, kept, dropped) in [
+            (
+                "api.x.com",
+                "x.com",
+                None,
+                &["api.x.com", "*.api.x.com"][..],
+            ),
+            ("x.com", "a.x.com", Some("x.com"), &["*.x.com"][..]),
+        ] {
+            let ledger = tempfile::tempdir().unwrap();
+            let fake = Arc::new(FakeApi::default());
+            fake.gets.lock().unwrap().push_back(Some(view(
+                NAME,
+                SessionStatus::Running,
+                Some("sess_1"),
+            )));
+            fake.run_outs
+                .lock()
+                .unwrap()
+                .extend(["tmpfs".to_string(), good_stat()]);
+            let (allow, block) = ([allow.to_string()], [block.to_string()]);
+            let uploader = provider(&fake, ledger.path(), 2);
+            ensure_login_with(
+                &uploader,
+                thegn_core::config::ModelCredentials::Upload,
+                NAME,
+                &[codex_payload()],
+                &allow,
+                &block,
+                false,
+                NONCE.into(),
+            )
+            .await
+            .expect("upload succeeds");
+            assert!(allows(&fake, "api.openai.com"));
+            for host in dropped {
+                assert!(!allows(&fake, host), "{host}");
+            }
+            if let Some(host) = kept {
+                assert!(allows(&fake, host), "{host}");
+            }
+
+            let mut upload_spec = spec(2);
+            upload_spec.model_credentials = thegn_core::config::ModelCredentials::Upload;
+            let api: Arc<dyn crate::vercel::Api> = fake.clone();
+            let admission =
+                VercelProvider::with_client_for_test(upload_spec, api, ledger.path().to_path_buf())
+                    .unwrap();
+            admission
+                .record_network_lists(NAME, &allow, &block)
+                .await
+                .unwrap();
+            assert_eq!(
+                admission.get_network_policy(NAME).await.unwrap(),
+                crate::provider::rules_from(&allow, &block).unwrap()
+            );
+        }
     }
 
     #[tokio::test]

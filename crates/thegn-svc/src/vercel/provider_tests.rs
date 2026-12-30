@@ -46,12 +46,16 @@ pub(super) struct FakeApi {
     pub(super) snapshots_incomplete: bool,
     /// The resume (`get … resume=true`) answers SnapshotExpired.
     pub(super) resume_expired: bool,
+    /// The resume's answer is lost (an error) this many times.
+    pub(super) resume_lost: Mutex<u32>,
     /// Every create and run body sent, in order.
     pub(super) bodies: Mutex<Vec<serde_json::Value>>,
     /// The last network policy body sent per sandbox name.
     pub(super) policies: Mutex<BTreeMap<String, serde_json::Value>>,
     /// Explicit policy readback; outer `None` uses the last applied body.
     pub(super) policy_readback: Mutex<Option<Option<api::ObservedPolicy>>>,
+    /// Scripted one-shot command outputs; `ok` once exhausted.
+    pub(super) run_outs: Mutex<VecDeque<String>>,
     /// Delay before a one-shot command answers.
     pub(super) run_delay: Mutex<Option<std::time::Duration>>,
     /// Fail keep-alive GETs after the initial session lookup.
@@ -101,6 +105,10 @@ impl Api for FakeApi {
             self.bodies.lock().unwrap().push(body.clone());
             match self.create.lock().unwrap().clone() {
                 Some(Ok(view)) => {
+                    self.policies
+                        .lock()
+                        .unwrap()
+                        .insert(view.name.clone(), body["networkPolicy"].clone());
                     if self.ledger_probe.lock().unwrap().is_some() {
                         self.by_name
                             .lock()
@@ -125,6 +133,13 @@ impl Api for FakeApi {
                 self.record(format!("resume {name}"));
                 if self.resume_expired {
                     return Err(client::SnapshotExpired { name: name.into() }.into());
+                }
+                {
+                    let mut left = self.resume_lost.lock().unwrap();
+                    if *left > 0 {
+                        *left -= 1;
+                        bail!("fake: resume timed out");
+                    }
                 }
                 if self.stateful {
                     let n = self.count("resume");
@@ -283,36 +298,6 @@ impl Api for FakeApi {
         })
     }
 
-    fn set_session_network_policy<'a>(
-        &'a self,
-        name: &'a str,
-        session: &'a str,
-        body: &'a serde_json::Value,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.record(format!("policy {name} session {session}"));
-            let pause = self.policy_pause.lock().unwrap().take();
-            if let Some(pause) = pause {
-                if let Some(waiting) = self.policy_waiting.lock().unwrap().clone() {
-                    waiting.add_permits(1);
-                }
-                pause.notified().await;
-            }
-            {
-                let mut left = self.policy_fails.lock().unwrap();
-                if *left > 0 {
-                    *left -= 1;
-                    bail!("fake: policy PUT rate limited (429)");
-                }
-            }
-            self.policies
-                .lock()
-                .unwrap()
-                .insert(name.to_string(), body.clone());
-            Ok(())
-        })
-    }
-
     fn run_wait<'a>(
         &'a self,
         session: &'a str,
@@ -355,7 +340,9 @@ impl Api for FakeApi {
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }
-            Ok((0, b"ok".to_vec(), String::new()))
+            let out = self.run_outs.lock().unwrap().pop_front();
+            let out = out.unwrap_or_else(|| "ok".to_string());
+            Ok((0, out.into_bytes(), String::new()))
         })
     }
 
@@ -570,6 +557,29 @@ pub(super) fn provider(fake: &Arc<FakeApi>, ledger: &std::path::Path, cap: u32) 
     let api: Arc<dyn Api> = fake.clone();
     VercelProvider::with_client_for_test(spec(cap), api, ledger.to_path_buf())
         .expect("test provider admits its spec")
+}
+
+/// [`provider`] for an env whose resolved egress is `egress`.
+fn provider_with_egress(
+    fake: &Arc<FakeApi>,
+    ledger: &std::path::Path,
+    egress: &[&str],
+) -> VercelProvider {
+    let mut spec = spec(2);
+    spec.egress = egress.iter().map(|h| (*h).to_string()).collect();
+    let api: Arc<dyn Api> = fake.clone();
+    VercelProvider::with_client_for_test(spec, api, ledger.to_path_buf())
+        .expect("test provider admits its spec")
+}
+
+/// Whether the last policy sent for [`NAME`] lists `host`.
+pub(super) fn allows(fake: &FakeApi, host: &str) -> bool {
+    fake.policies
+        .lock()
+        .unwrap()
+        .get(NAME)
+        .and_then(|policy| policy["allowedDomains"].as_array())
+        .is_some_and(|domains| domains.iter().any(|d| d == host))
 }
 
 pub(super) fn view(name: &str, status: SessionStatus, session: Option<&str>) -> SandboxView {
@@ -1294,6 +1304,85 @@ fn extendable_provider(fake: &Arc<FakeApi>, ledger: &std::path::Path) -> VercelP
         .expect("test provider admits its spec")
 }
 
+/// A tracked expiry with no report behind it.
+fn guessed(session: &str, at_ms: i64) -> Expiry {
+    Expiry {
+        session: session.into(),
+        guess_ms: at_ms,
+        reported_ms: None,
+        extended_ms: None,
+    }
+}
+
+/// The tracked session and expiry of `NAME`.
+fn tracked(p: &VercelProvider) -> (String, i64) {
+    let expiry = p.expiry.lock().unwrap();
+    let known = expiry.get(NAME).expect("tracked session");
+    (known.session.clone(), known.at_ms())
+}
+
+/// A create or resume that omits the expiry leaves a guess. The first report
+/// replaces it, even when it is much sooner.
+#[tokio::test(start_paused = true)]
+async fn a_reported_expiry_replaces_the_guess() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        SandboxView {
+            expires_at_ms: Some(now_ms() + 4 * 60 * 1000),
+            ..view(NAME, SessionStatus::Running, Some("sess_1"))
+        },
+    );
+    *fake.run_delay.lock().unwrap() = Some(Duration::from_secs(1));
+    let p = extendable_provider(&fake, ledger.path());
+    p.remember_session(NAME, "sess_1", true, None);
+
+    p.run_exec(NAME, &["true".to_string()], None, &[], Wake::Allow)
+        .await
+        .unwrap();
+    assert_eq!(fake.count("extend"), 1, "{:?}", fake.calls());
+}
+
+/// A GET that already shows the extended timeout while the extend reply is
+/// still pending must not make the extension count twice.
+#[tokio::test]
+async fn a_report_during_a_pending_extend_counts_it_once() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let before = now_ms() + 7 * 60 * 1000;
+    let after = before + i64::try_from(policy::EXTEND_STEP_MS).unwrap();
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        SandboxView {
+            expires_at_ms: Some(before),
+            ..view(NAME, SessionStatus::Running, Some("sess_1"))
+        },
+    );
+    let pause = Arc::new(tokio::sync::Notify::new());
+    *fake.extend_pause.lock().unwrap() = Some(pause.clone());
+    let p = Arc::new(extendable_provider(&fake, ledger.path()));
+    let extender = p.clone();
+    let task = tokio::spawn(async move { extender.extend_if_due(NAME).await });
+    while fake.count("extend") == 0 {
+        tokio::task::yield_now().await;
+    }
+    fake.by_name
+        .lock()
+        .unwrap()
+        .get_mut(NAME)
+        .unwrap()
+        .expires_at_ms = Some(after);
+    assert_eq!(p.extend_if_due(NAME).await.unwrap(), None);
+    pause.notify_one();
+
+    assert_eq!(task.await.unwrap().unwrap(), Some(policy::EXTEND_STEP_MS));
+    assert_eq!(tracked(&p).1, after);
+    assert_eq!(fake.count("extend"), 1, "{:?}", fake.calls());
+}
+
 /// Every chrome read is a fresh `vercel-exec` process that knows no expiry for
 /// the session. However slow the read, it must not buy session time.
 #[tokio::test(start_paused = true)]
@@ -1388,7 +1477,7 @@ async fn provisioning_exec_extends_once_at_the_delayed_check() {
     p.expiry
         .lock()
         .unwrap()
-        .insert(NAME.into(), ("sess_1".into(), aged));
+        .insert(NAME.into(), guessed("sess_1", aged));
 
     task.await.unwrap().unwrap();
     assert_eq!(fake.count("extend"), 1, "{:?}", fake.calls());
@@ -1402,7 +1491,7 @@ async fn reported_expiry_only_moves_the_estimate_forward() {
     let ledger = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeApi::default());
     let p = provider(&fake, ledger.path(), 2);
-    let est = || p.expiry.lock().unwrap().get(NAME).cloned().unwrap().1;
+    let est = || tracked(&p).1;
     let base = now_ms() + 60_000;
     p.remember_session(NAME, "sess_1", true, Some(base));
     assert_eq!(est(), base);
@@ -1991,12 +2080,12 @@ async fn extend_if_due_extends_a_stale_estimate_from_now() {
     p.expiry
         .lock()
         .unwrap()
-        .insert(NAME.into(), ("sess_1".into(), stale));
+        .insert(NAME.into(), guessed("sess_1", stale));
 
     let before = now_ms();
     let ms = p.extend_if_due(NAME).await.unwrap().expect("due");
     let step = i64::try_from(ms).unwrap();
-    let (_, est) = p.expiry.lock().unwrap().get(NAME).cloned().unwrap();
+    let (_, est) = tracked(&p);
     assert!(
         est >= before + step,
         "est {est} < now {before} + step {step}"
@@ -2032,7 +2121,7 @@ async fn overlapping_extends_both_advance_the_matching_session_estimate() {
         .expiry
         .lock()
         .unwrap()
-        .insert(NAME.into(), ("sess_1".into(), stale));
+        .insert(NAME.into(), guessed("sess_1", stale));
 
     let before = now_ms();
     let one = {
@@ -2049,7 +2138,7 @@ async fn overlapping_extends_both_advance_the_matching_session_estimate() {
     let one = one.await.unwrap().unwrap().expect("first extension");
     let two = two.await.unwrap().unwrap().expect("second extension");
 
-    let (session, estimate) = provider.expiry.lock().unwrap().get(NAME).cloned().unwrap();
+    let (session, estimate) = tracked(&provider);
     let both_steps = i64::try_from(one).unwrap() + i64::try_from(two).unwrap();
     assert_eq!(session, "sess_1");
     assert!(
@@ -2084,7 +2173,10 @@ async fn extension_response_does_not_overwrite_a_replacement_session_estimate() 
         .expiry
         .lock()
         .unwrap()
-        .insert(NAME.into(), ("sess_old".into(), now_ms() - 20 * 60 * 1000));
+        .insert(
+            NAME.into(),
+            guessed("sess_old", now_ms() - 20 * 60 * 1000),
+        );
 
     let task = {
         let provider = provider.clone();
@@ -2097,13 +2189,13 @@ async fn extension_response_does_not_overwrite_a_replacement_session_estimate() 
         .expiry
         .lock()
         .unwrap()
-        .insert(NAME.into(), ("sess_new".into(), replacement_estimate));
+        .insert(NAME.into(), guessed("sess_new", replacement_estimate));
     barrier.wait().await;
     assert!(task.await.unwrap().unwrap().is_some());
 
     assert_eq!(
-        provider.expiry.lock().unwrap().get(NAME).cloned(),
-        Some(("sess_new".into(), replacement_estimate))
+        tracked(&provider),
+        ("sess_new".to_string(), replacement_estimate)
     );
 }
 
@@ -2254,23 +2346,32 @@ async fn inventory_lists_only_our_tagged_sandboxes() {
 }
 
 #[tokio::test]
-async fn block_only_egress_is_refused_and_allow_lists_are_cached() {
+async fn inexpressible_blocks_are_refused_and_allow_lists_are_cached() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeApi::default());
-    let p = provider(&fake, ledger.path(), 2);
+    let open = provider_with_egress(&fake, ledger.path(), &["*"]);
     assert!(
-        p.set_network_policy(NAME, &[], &["evil.example".into()])
+        open.set_network_policy(NAME, &[], &["evil.example".into()])
             .await
-            .is_err()
+            .is_err(),
+        "allow-all cannot carry a block"
     );
-    assert_eq!(fake.count("policy"), 0);
+    let p = provider(&fake, ledger.path(), 2);
     assert!(
         p.set_network_policy(NAME, &["*.github.com".into()], &["gist.github.com".into()])
             .await
             .is_err()
     );
     assert_eq!(fake.count("policy"), 0);
+    // Under the default deny a block is already satisfied.
+    p.set_network_policy(NAME, &[], &["evil.example".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.policies.lock().unwrap().get(NAME),
+        Some(&serde_json::json!({"mode": "deny-all"}))
+    );
     p.set_network_policy(NAME, &["github.com".into()], &[])
         .await
         .unwrap();
@@ -2781,68 +2882,192 @@ async fn failed_resume_policy_put_is_retried_by_the_next_session_for() {
 }
 
 #[tokio::test]
-async fn running_unknown_session_gets_policy_once_then_reuses_confirmation() {
-    let _state = thegn_core::testenv::IsolatedState::new();
-    let ledger = tempfile::tempdir().unwrap();
-    let fake = Arc::new(FakeApi::default());
-    fake.gets
-        .lock()
-        .unwrap()
-        .push_back(Some(view(NAME, SessionStatus::Running, Some("sess_1"))));
-    let p = provider(&fake, ledger.path(), 2);
-    for _ in 0..2 {
-        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
-    }
-    assert_eq!(fake.count("resume"), 0, "{:?}", fake.calls());
-    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
-}
-
-#[tokio::test]
-async fn changed_running_session_gets_a_new_policy_put() {
+async fn a_session_found_running_gets_no_policy() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeApi::default());
     fake.gets.lock().unwrap().extend([
         Some(view(NAME, SessionStatus::Running, Some("sess_1"))),
+        Some(view(NAME, SessionStatus::Pending, Some("sess_2"))),
         Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
     ]);
     let p = provider(&fake, ledger.path(), 2);
-
     assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_1");
     assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
-    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+    assert_eq!(p.session_for(NAME, Wake::Never).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("resume"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
 }
 
 #[tokio::test]
-async fn fresh_provider_reapplies_policy_to_an_existing_running_session() {
-    let _state = thegn_core::testenv::IsolatedState::new();
-    let ledger = tempfile::tempdir().unwrap();
-    let fake = Arc::new(FakeApi::default());
-    fake.gets
-        .lock()
-        .unwrap()
-        .push_back(Some(view(NAME, SessionStatus::Running, Some("sess_1"))));
-    *fake.policy_fails.lock().unwrap() = 1;
-    let first = provider(&fake, ledger.path(), 2);
-    assert!(first.session_for(NAME, Wake::Allow).await.is_err());
-
-    let retry = provider(&fake, ledger.path(), 2);
-    assert_eq!(
-        retry.session_for(NAME, Wake::Allow).await.unwrap(),
-        "sess_1"
-    );
-    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
-}
-
-#[tokio::test]
-async fn older_policy_success_does_not_confirm_a_replacement_session() {
+async fn a_pending_resume_gets_its_policy_once_running() {
     let _state = thegn_core::testenv::IsolatedState::new();
     let ledger = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeApi::default());
     fake.gets.lock().unwrap().extend([
-        Some(view(NAME, SessionStatus::Running, Some("sess_a"))),
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+    ]);
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Pending, Some("sess_2")));
+    let p = provider(&fake, ledger.path(), 2);
+    for _ in 0..2 {
+        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+    }
+    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+}
+
+/// A resume whose answer is lost still owes the policy, even if a read sees the
+/// sandbox stopped before it comes up.
+#[tokio::test]
+async fn a_lost_resume_answer_still_owes_the_policy() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        resume_lost: Mutex::new(1),
+        ..FakeApi::default()
+    });
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+    ]);
+    let p = provider(&fake, ledger.path(), 2);
+    p.session_for(NAME, Wake::Allow).await.unwrap_err();
+    p.session_for(NAME, Wake::Never).await.unwrap_err();
+    assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+
+    for _ in 0..2 {
+        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+        assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+    }
+    assert_eq!(fake.count("resume"), 1, "{:?}", fake.calls());
+}
+
+/// A refused resume started nothing, so a session found running later was
+/// resumed by someone else and keeps its policy.
+#[tokio::test]
+async fn a_definite_non_resume_owes_no_policy() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    for resume_expired in [false, true] {
+        let ledger = tempfile::tempdir().unwrap();
+        // Without `resume_expired`, the unscripted resume answers "not found".
+        let fake = Arc::new(FakeApi {
+            resume_expired,
+            ..FakeApi::default()
+        });
+        fake.gets.lock().unwrap().extend([
+            Some(view(NAME, SessionStatus::Stopped, None)),
+            Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+        ]);
+        let p = provider(&fake, ledger.path(), 2);
+        p.session_for(NAME, Wake::Allow).await.unwrap_err();
+        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+        assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+    }
+}
+
+#[tokio::test]
+async fn network_allow_survives_provision_capture_and_resume() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let running = view(NAME, SessionStatus::Running, Some("sess_1"));
+    *fake.create.lock().unwrap() = Some(Ok(running.clone()));
+    let allow = ["example.com".to_string()];
+    let rules = crate::provider::rules_from(&allow, &[]).unwrap();
+
+    // Provision: create, then admission.
+    let p = provider(&fake, ledger.path(), 2);
+    p.create().await.unwrap();
+    p.set_network_policy(NAME, &allow, &[]).await.unwrap();
+    assert_eq!(p.get_network_policy(NAME).await.unwrap(), rules);
+    assert!(allows(&fake, "example.com"));
+    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+
+    // Capture: a new process, which also verifies the policy without a re-post.
+    fake.gets.lock().unwrap().push_back(Some(running));
+    let reader = provider(&fake, ledger.path(), 2);
+    reader
+        .run_exec(NAME, &["true".into()], None, &[], Wake::Never)
+        .await
+        .unwrap();
+    assert_eq!(reader.get_network_policy(NAME).await.unwrap(), rules);
+    assert!(allows(&fake, "example.com"));
+    assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+
+    // Resume from another new process: the sandbox-level call, which the client
+    // also posts to the running session, so the two policies stay equal.
+    fake.policies.lock().unwrap().clear();
+    *fake.gets.lock().unwrap() = VecDeque::from([Some(view(NAME, SessionStatus::Stopped, None))]);
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_2")));
+    let bridge = provider(&fake, ledger.path(), 2);
+    bridge.session_for(NAME, Wake::Allow).await.unwrap();
+    assert!(allows(&fake, "example.com"));
+    assert_eq!(fake.count("policy"), 2, "{:?}", fake.calls());
+
+    // Entries removed from the config do not come back on a later resume.
+    bridge.record_network_lists(NAME, &[], &[]).await.unwrap();
+    let later = provider(&fake, ledger.path(), 2);
+    later.session_for(NAME, Wake::Allow).await.unwrap();
+    assert_eq!(
+        fake.policies.lock().unwrap().get(NAME),
+        Some(&serde_json::json!({"mode": "deny-all"}))
+    );
+}
+
+#[tokio::test]
+async fn admission_keeps_the_provider_egress() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider_with_egress(&fake, ledger.path(), &["crates.io", "github.com"]);
+    p.set_network_policy(NAME, &["example.com".into()], &["github.com".into()])
+        .await
+        .unwrap();
+    assert!(allows(&fake, "crates.io"));
+    assert!(allows(&fake, "example.com"));
+    assert!(!allows(&fake, "github.com"));
+}
+
+#[tokio::test]
+async fn a_pending_job_create_never_loses_the_toolchain_hosts() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let pending = view(NAME, SessionStatus::Pending, Some("sess_1"));
+    *fake.create.lock().unwrap() = Some(Ok(pending.clone()));
+    fake.gets.lock().unwrap().extend([
+        Some(pending),
+        Some(view(NAME, SessionStatus::Running, Some("sess_1"))),
+    ]);
+    let p = provider(&fake, ledger.path(), 2);
+    p.create_named_with_lists(NAME, 60_000, NetworkLists::for_job())
+        .await
+        .unwrap();
+    assert!(allows(&fake, "static.rust-lang.org"));
+    assert_eq!(p.session_for(NAME, Wake::Never).await.unwrap(), "sess_1");
+    assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+
+    // Even a resume from another process sends the job's own policy.
+    fake.policies.lock().unwrap().clear();
+    *fake.gets.lock().unwrap() = VecDeque::from([Some(view(NAME, SessionStatus::Stopped, None))]);
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_2")));
+    let other = provider(&fake, ledger.path(), 2);
+    other.session_for(NAME, Wake::Allow).await.unwrap();
+    assert!(allows(&fake, "static.rust-lang.org"));
+}
+
+#[tokio::test]
+async fn older_policy_success_does_not_settle_a_later_resume() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Stopped, None)),
         Some(view(NAME, SessionStatus::Running, Some("sess_b"))),
     ]);
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_a")));
     let gate = Arc::new(tokio::sync::Notify::new());
     let waiting = Arc::new(tokio::sync::Semaphore::new(0));
     *fake.policy_pause.lock().unwrap() = Some(gate.clone());
@@ -2854,6 +3079,7 @@ async fn older_policy_success_does_not_confirm_a_replacement_session() {
     let first = tokio::spawn(async move { first_provider.session_for(NAME, Wake::Allow).await });
     waiting.acquire().await.unwrap().forget();
 
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_b")));
     assert!(p.session_for(NAME, Wake::Allow).await.is_err());
     gate.notify_one();
     assert_eq!(first.await.unwrap().unwrap(), "sess_a");

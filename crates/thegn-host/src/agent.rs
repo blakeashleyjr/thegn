@@ -4762,6 +4762,8 @@ fn provision_provider_env_inner_run(
     let resolved = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
     let allow = &resolved.sandbox.network_allow;
     let block = &resolved.sandbox.network_block;
+    // Even when empty: a later resume must not re-send removed entries.
+    block_on_provider(|| async { provider.record_network_lists(&id, allow, block).await })?;
     let admission =
         crate::egress_admit::egress_admission(created, provider.caps().egress, allow, block);
     if admission == crate::egress_admit::EgressAdmission::SkipUnsupported {
@@ -7113,6 +7115,10 @@ fn auto_provision_sandbox(
             let resolved = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
             let allow = &resolved.sandbox.network_allow;
             let block = &resolved.sandbox.network_block;
+            // Even when empty: a later resume must not re-send removed entries.
+            block_on_provider(|| async {
+                provider.record_network_lists(&name, allow, block).await
+            })?;
             let admission = crate::egress_admit::gate_handed_sandbox(
                 &crate::egress_admit::BlockingProviderEgress {
                     provider: &provider,
