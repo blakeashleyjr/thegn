@@ -817,7 +817,10 @@ mod tests {
                 .await
                 .unwrap();
             // What admission of the existing sandbox reads back: satisfied.
-            reader.record_network_lists(NAME, &allow, &[]).await.unwrap();
+            reader
+                .record_network_lists(NAME, &allow, &[])
+                .await
+                .unwrap();
             assert_eq!(
                 reader.get_network_policy(NAME).await.unwrap(),
                 crate::provider::rules_from(&allow, &[]).unwrap()
@@ -930,12 +933,9 @@ mod tests {
             let mut upload_spec = spec(2);
             upload_spec.model_credentials = thegn_core::config::ModelCredentials::Upload;
             let api: Arc<dyn crate::vercel::Api> = fake.clone();
-            let admission = VercelProvider::with_client_for_test(
-                upload_spec,
-                api,
-                ledger.path().to_path_buf(),
-            )
-            .unwrap();
+            let admission =
+                VercelProvider::with_client_for_test(upload_spec, api, ledger.path().to_path_buf())
+                    .unwrap();
             admission
                 .record_network_lists(NAME, &allow, &block)
                 .await
