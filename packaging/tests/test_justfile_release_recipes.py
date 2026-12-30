@@ -590,7 +590,8 @@ class CheckHostCrossTests(unittest.TestCase):
     @staticmethod
     def _workflow_job(workflow, job):
         body = workflow.split(f"\n  {job}:\n", 1)[1]
-        return re.split(r"\n  [A-Za-z0-9_-]+:\n", body, maxsplit=1)[0]
+        # Keep the job's final newline: the next job may follow without a blank line.
+        return re.split(r"(?<=\n)  [A-Za-z0-9_-]+:\n", body, maxsplit=1)[0]
 
     @staticmethod
     def _job_condition(job):
