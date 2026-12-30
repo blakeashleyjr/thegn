@@ -498,11 +498,17 @@ impl SshPlacement {
     }
 
     /// Wrap an argv for a non-interactive control-plane call (always ssh batch).
+    /// The shared PATH prelude comes first: a non-interactive ssh session on
+    /// macOS has no Homebrew on PATH, so a runtime the probe found there would
+    /// otherwise be missing for the next inspect or run.
     fn control_wrap(&self, argv: &[String]) -> Vec<String> {
         let mut v = self.ssh_base(true);
         v.push(self.host.clone());
         v.push("--".into());
-        v.push(ssh_remote_command(&util::sh_join(argv)));
+        v.push(ssh_remote_command(&format!(
+            "{REMOTE_PATH_PRELUDE}{}",
+            util::sh_join(argv)
+        )));
         v
     }
 
@@ -995,13 +1001,17 @@ impl Placement {
     /// The control-plane argv that probes for `bin` on a remote placement,
     /// with the shared PATH prelude first so Homebrew and Nix binaries are
     /// found without profile setup.
-    /// Probes through a *login* shell (`sh -lc`), matching the login-shell
-    /// semantics of every real remote exec (OciRunner::control_shell_argv,
-    /// interactive_wrap, host_exec). On Nix/WSL2 hosts podman lands only on the
-    /// login PATH, so a bare `ssh host -- command -v podman` returns 127 and
-    /// strands the placement on Backend::None even though the real exec would
-    /// find it. The probe prints [`PROBE_HIT`]/[`PROBE_MISS`] on stdout so a
-    /// definite absent answer (`command -v` failed, exit still 0 via `||`) is
+    /// Probes through a *login* shell (`sh -lc`), like the interactive pane and
+    /// the host provisioning commands: a login profile can add runtime
+    /// directories the prelude does not list. Over ssh, container control
+    /// commands (inspect, run, rm) go through
+    /// [`control_argv`](Self::control_argv) with the same prelude but no login
+    /// shell: a runtime in a prelude directory is found by both, one that only
+    /// a login profile adds is found by the probe alone. The prelude is
+    /// repeated inside the login shell because a profile may reset PATH, and
+    /// because Kubernetes and provider control argv carry none.
+    ///
+    /// The probe prints [`PROBE_HIT`]/[`PROBE_MISS`] on stdout so a definite absent answer (`command -v` failed, exit still 0 via `||`) is
     /// distinguishable from ssh never reaching the remote (no sentinel) — see
     /// [`classify_probe`].
     ///
@@ -1675,6 +1685,37 @@ mod tests {
         assert!(
             prelude < lookup,
             "PATH prelude follows probe lookup: {decoded}"
+        );
+    }
+
+    #[test]
+    fn ssh_control_argv_extends_path_and_other_placements_do_not() {
+        let argv: Vec<String> = ["podman", "inspect", "x"].map(String::from).into();
+        for kind in [TransportKind::Ssh, TransportKind::Mosh] {
+            let ssh = Placement::Ssh(SshPlacement::plain("dev@box".into(), 22, true, kind));
+            let wrapped = ssh.control_argv(&argv);
+            assert_eq!(
+                decode_ssh_wrapper(wrapped.last().unwrap()),
+                format!("{REMOTE_PATH_PRELUDE}podman inspect x")
+            );
+        }
+
+        assert_eq!(
+            provider(&["i"], &["c", "--"]).control_argv(&argv),
+            ["c", "--", "/bin/sh", "-lc", "podman inspect x"]
+        );
+        let k8s = Placement::K8s(K8sPlacement {
+            kubectl: "kubectl".into(),
+            context: None,
+            namespace: None,
+            pod: "p".into(),
+            container: None,
+            pod_template: None,
+            image: None,
+        });
+        assert!(
+            k8s.control_argv(&argv)
+                .ends_with(&["/bin/sh", "-lc", "podman inspect x"].map(String::from))
         );
     }
 

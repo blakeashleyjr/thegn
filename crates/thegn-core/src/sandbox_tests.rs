@@ -10547,6 +10547,59 @@ fn remote_fence_probe_uses_explicit_posix_shell_over_ssh() {
     assert!(decoded.contains(" && sh -c "), "{decoded}");
 }
 
+/// A runtime that lives only in a PATH-prelude directory of the remote host
+/// (Homebrew on a Mac) must be found by the probe and by the control commands
+/// that follow it.
+#[cfg(unix)]
+#[test]
+fn ssh_probe_and_control_commands_find_a_runtime_only_in_a_prelude_dir() {
+    let td = tempfile::tempdir().unwrap();
+    let remote_home = td.path().join("remote-home");
+    let runtime_dir = remote_home.join(".nix-profile/bin");
+    let bin = td.path().join("bin");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let write_script = |path: &std::path::Path, body: String| {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        crate::fsperm::make_executable_for_test(path).unwrap();
+    };
+    // A name no real host has, so the test cannot pass on an installed podman.
+    let runtime = "thegn-fake-podman";
+    write_script(
+        &runtime_dir.join(runtime),
+        "[ \"$1 $2\" = 'inspect x' ] && printf inspected".into(),
+    );
+    // Like sshd, run the last argument through a shell in the remote home.
+    write_script(
+        &bin.join("ssh"),
+        format!(
+            "for last do :; done\nHOME={}; export HOME\nexec /bin/sh -c \"$last\"",
+            crate::util::sh_quote(&remote_home.display().to_string())
+        ),
+    );
+    let state: Vec<(&str, String)> = crate::testenv::state_env_all(td.path())
+        .into_iter()
+        .map(|(key, value)| (key, value.display().to_string()))
+        .collect();
+    let vars: Vec<(&str, &str)> = state.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let _env = crate::testenv::EnvGuard::prepend_path_and_set(&bin, &vars);
+
+    let mut s = spec(Backend::Podman);
+    s.placement = Placement::Ssh(SshPlacement::plain(
+        "build-host-1".into(),
+        22,
+        false,
+        TransportKind::Ssh,
+    ));
+    assert_eq!(s.placement.probe_runtime(runtime), RuntimeProbe::Present);
+    let inspect: Vec<String> = [runtime, "inspect", "x"].map(String::from).into();
+    assert_eq!(
+        output_control_owned(&s, &inspect, PROBE_TIMEOUT),
+        Some((true, "inspected".into()))
+    );
+    assert_eq!(run_control_owned(&s, &inspect, PROBE_TIMEOUT), Some(true));
+}
+
 #[cfg(unix)]
 #[test]
 fn remote_ensure_dir_script_creates_and_refuses_symlinks() {
