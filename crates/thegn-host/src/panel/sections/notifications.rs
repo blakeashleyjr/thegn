@@ -32,7 +32,7 @@ fn kind_hue(k: NotificationKind) -> crate::seg::Tok {
 
 /// Wrap a sanitized notification message without splitting ordinary words or
 /// dropping its tail. A single word wider than the panel is split by cells.
-fn wrap_message(s: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_message(s: &str, width: usize) -> Vec<String> {
     let width = width.max(4);
     let mut lines = Vec::new();
     let mut line = String::new();
@@ -168,8 +168,18 @@ pub(crate) fn is_approval(n: &Notification) -> bool {
 fn approvals_header() -> PanelRow {
     PanelRow::plain(Line::segs(vec![
         seg(d(), "Approvals  "),
-        seg(f(), "y approve · n reject"),
+        seg(f(), "↵ details · y approve · n reject"),
     ]))
+}
+
+/// What `↵` does on the cursor row: an approval opens its details, every other
+/// row jumps.
+fn enter_label(items: &[&Notification], cursor: usize) -> &'static str {
+    if items.get(cursor).is_some_and(|n| is_approval(n)) {
+        "details"
+    } else {
+        "jump"
+    }
 }
 
 /// The text a row shows: for an approval row ONLY the trusted description
@@ -373,7 +383,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     }
 
     let mut hints: Vec<(&str, &str)> = vec![
-        ("↵", "jump"),
+        ("↵", enter_label(&items, cursor)),
         ("space", "expand"),
         ("o", "open"),
         ("/ ", "search"),
@@ -511,7 +521,7 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     }
 
     rows.push(hint_row(&[
-        ("↵", "jump"),
+        ("↵", enter_label(&items, cursor)),
         ("space", "expand"),
         ("o", "open"),
         ("/ ", "search"),
@@ -657,7 +667,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         hints.extend([("y", "approve"), ("n", "reject")]);
     }
     hints.extend([
-        ("↵", "jump"),
+        ("↵", enter_label(&items, cursor)),
         ("space", "expand"),
         ("o", "open"),
         ("/ ", "search"),
@@ -1176,7 +1186,10 @@ mod tests {
             rows: 20,
         });
         let text = rendered_text(&rows);
-        assert!(text.contains("Approvals  y approve · n reject"), "{text}");
+        assert!(
+            text.contains("Approvals  ↵ details · y approve · n reject"),
+            "{text}"
+        );
         let hint = rows.last().expect("full view hints");
         let Line::Segs(hint_segs) = &hint.line else {
             panic!("full view hint row should contain segments");
@@ -1186,6 +1199,7 @@ mod tests {
             .map(|seg| seg.text.as_str())
             .collect::<String>();
         assert!(hint_text.contains("y approve") && hint_text.contains("n reject"));
+        assert!(hint_text.contains("↵ details"), "{hint_text}");
         assert!(rows.iter().any(|row| {
             row.hit.is_none()
                 && matches!(

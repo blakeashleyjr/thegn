@@ -264,7 +264,7 @@ pub(crate) fn spawn_scan(
         // removed worktree is never re-measured by the loop below and would
         // otherwise inflate the statusbar total forever — and turning badges off
         // is not a reason to stop reclaiming them.
-        let reaped = sweep_orphans(&db);
+        let reaped = sweep_orphans(&db) + drop_unmeasured_remote_sizes(&db);
         crate::db_maintain::run_round(&db);
         if take_slot(&HOOK_LOG_PRUNED_AT, now, HOOK_LOG_PRUNE_EVERY_SECS) {
             crate::hook_run::prune_logs(&crate::hook_run::log_root(), now);
@@ -328,6 +328,12 @@ pub(crate) fn spawn_scan(
         // One bulk read for the lazy gate below, so a skipped row costs a map
         // lookup rather than a query.
         let cached_all = db.all_worktree_disk().unwrap_or_default();
+        // A remote row's cached size is bytes on another machine, so it never
+        // comes off the local root that holds its small local checkout.
+        let elsewhere: std::collections::HashSet<String> = remote_locations(&db)
+            .into_iter()
+            .map(|(worktree, _)| worktree)
+            .collect();
         let mut measured = 0u32;
         // Rows re-stamped from cache without walking (the lazy gate below).
         let mut skipped = 0u32;
@@ -390,7 +396,7 @@ pub(crate) fn spawn_scan(
             // measured. `grand_total` adds all these net rows back together.
             // Re-read per target so a child measured earlier in this round is
             // included; a not-yet-measured child self-corrects on a later scan.
-            let known = cached_sizes(&db);
+            let known = cached_sizes(&db, &elsewhere);
             let known: Vec<(&std::path::Path, u64)> =
                 known.iter().map(|(p, b)| (p.as_path(), *b)).collect();
             let total = thegn_core::disk::net_root_bytes(path, usage.total_bytes, &known);
@@ -456,6 +462,7 @@ pub(crate) fn spawn_scan(
             scan_sched::next_due_at(&after, now, shape.ttl_secs)
         };
         arm(next, shape.ttl_secs);
+        spawn_ssh_round(&db, &cfg, policy, active.as_deref(), waker.clone());
 
         if (measured > 0 || reaped > 0 || reclaimed > 0 || generation_reclaimed > 0)
             && let Some(w) = &waker
@@ -510,13 +517,18 @@ fn restore_unadmitted_trigger(
 }
 
 /// Every cached total, as owned paths for [`thegn_core::disk::net_root_bytes`].
-fn cached_sizes(db: &Db) -> Vec<(std::path::PathBuf, u64)> {
+/// Rows in `elsewhere` (measured on another machine) are left out.
+fn cached_sizes(
+    db: &Db,
+    elsewhere: &std::collections::HashSet<String>,
+) -> Vec<(std::path::PathBuf, u64)> {
     // This table contains registered worktrees only. Submodule directories are
     // deliberately never inserted as synthetic rows, so their physical bytes
     // remain inside the owning worktree and are counted exactly once.
     db.all_worktree_disk()
         .unwrap_or_default()
         .into_iter()
+        .filter(|(p, _)| !elsewhere.contains(p))
         .map(|(p, (total, _))| (std::path::PathBuf::from(p), total.max(0) as u64))
         .collect()
 }
@@ -655,33 +667,7 @@ fn reclaim(
         match thegn_core::worktree::clean_target(path) {
             Ok(bytes) if bytes > 0 => {
                 total += bytes;
-                // best-effort: the size cache is a cache; a failed delete just
-                // means the badge shows a stale number until the next round.
-                let _ = db.delete_worktree_disk(&item.path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                // Stamp the reclaim so the cooldown can see it next round. Without
-                // this the pressure rule re-picks the same worktree as soon as a
-                // build repopulates `target/` — delete, rebuild, delete.
-                // best-effort: losing the stamp costs hysteresis, never correctness.
-                let _ = db.set_ui_state(RECLAIM_SCOPE, &item.path, &now.to_string()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                let branch = branch_of(db, &item.path);
-                let msg = format!(
-                    "target/ reclaimed ({} — {})",
-                    thegn_core::disk::human(bytes),
-                    item.reason.note()
-                );
-                // The marker the next attach reads: a cold rebuild is coming,
-                // and this says why rather than looking like a broken cache.
-                // best-effort: the reclaim already happened and is logged; a
-                // failed insert must not abort the rest of the round.
-                let _ =
-                    crate::automation_events::emit(db, "disk_cleaned", &branch, &msg, &item.path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                tracing::info!(
-                    target: LOG,
-                    worktree = %item.path,
-                    bytes,
-                    reason = %item.reason.note(),
-                    "reclaimed target/"
-                );
+                record_reclaim(db, item, bytes, now);
             }
             Ok(_) => {}
             Err(e) => {
@@ -690,6 +676,478 @@ fn reclaim(
         }
     }
     total
+}
+
+/// Book one finished `target/` reclaim: drop the cached size, stamp the
+/// cooldown, and leave the notification that explains the next cold rebuild.
+fn record_reclaim(db: &Db, item: &thegn_core::disk_reclaim::Reclaim, bytes: u64, now: u64) {
+    // best-effort: the size cache is a cache; a failed delete just
+    // means the badge shows a stale number until the next round.
+    let _ = db.delete_worktree_disk(&item.path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+    // Stamp the reclaim so the cooldown can see it next round. Without
+    // this the pressure rule re-picks the same worktree as soon as a
+    // build repopulates `target/` — delete, rebuild, delete.
+    // best-effort: losing the stamp costs hysteresis, never correctness.
+    let _ = db.set_ui_state(RECLAIM_SCOPE, &item.path, &now.to_string()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+    let branch = branch_of(db, &item.path);
+    let msg = format!(
+        "target/ reclaimed ({} — {})",
+        thegn_core::disk::human(bytes),
+        item.reason.note()
+    );
+    // The marker the next attach reads: a cold rebuild is coming,
+    // and this says why rather than looking like a broken cache.
+    // best-effort: the reclaim already happened and is logged; a
+    // failed insert must not abort the rest of the round.
+    let _ = crate::automation_events::emit(db, "disk_cleaned", &branch, &msg, &item.path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+    tracing::info!(
+        target: LOG,
+        worktree = %item.path,
+        bytes,
+        reason = %item.reason.note(),
+        "reclaimed target/"
+    );
+}
+
+/// Wall-clock limit for sizing one host's due worktrees.
+// mechanism: bounds a hung ssh call; the pass retries at its interval.
+const SSH_MEASURE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+/// Wall-clock limit for removing one remote `target/`.
+// mechanism: bounds a hung ssh call; the pass retries at its interval.
+const SSH_RECLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Remote rows whose cached size was measured on their own host, keyed by
+/// worktree with the location it was measured at. In memory only: after a
+/// restart a remote size is unknown until the host answers again.
+static SSH_MEASURED: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// One worktree thegn seeded onto an SSH host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SshRow {
+    /// Registry (host-side) path: the key of every cache row.
+    worktree: String,
+    /// The recorded `location`, to notice a move while a pass is running.
+    location: String,
+    ssh: thegn_core::remote::SshTarget,
+    /// The checkout on the SSH host.
+    path: String,
+}
+
+/// `(worktree, location)` of every registered row that lives off this machine.
+/// An unreadable registry yields none.
+fn remote_locations(db: &Db) -> Vec<(String, String)> {
+    db.worktrees()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location)).is_remote()
+        })
+        .map(|row| (row.worktree, row.location))
+        .collect()
+}
+
+/// Drop cached sizes of remote rows that were not measured on their own host:
+/// they can only describe the local checkout. Returns how many.
+fn drop_unmeasured_remote_sizes(db: &Db) -> usize {
+    let Ok(cached) = db.all_worktree_disk() else {
+        return 0;
+    };
+    let mut remote = remote_locations(db);
+    {
+        let mut measured = SSH_MEASURED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An empty list can also mean the registry could not be read, so it
+        // forgets nothing.
+        if !remote.is_empty() {
+            measured.retain(|worktree, _| remote.iter().any(|(live, _)| live == worktree));
+        }
+        remote.retain(|(worktree, location)| {
+            cached.contains_key(worktree) && measured.get(worktree) != Some(location)
+        });
+    }
+    for (worktree, _) in &remote {
+        let _ = db.delete_worktree_disk(worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+    }
+    remote.len()
+}
+
+/// The seeded SSH worktrees among `remote`. Hand-registered checkouts are not
+/// thegn's to clean, and a checkout shared by two rows has no single owner.
+fn seeded_ssh_rows(remote: &[(String, String)]) -> Vec<SshRow> {
+    remote
+        .iter()
+        .filter(|(_, location)| remote.iter().filter(|(_, l)| l == location).count() == 1)
+        .filter_map(|(worktree, location)| {
+            match thegn_core::remote::GitLoc::from_db(worktree, Some(location)) {
+                thegn_core::remote::GitLoc::Remote { ssh, path }
+                    if crate::ssh_seed::seeded_layout(&path).is_some() =>
+                {
+                    Some(SshRow {
+                        worktree: worktree.clone(),
+                        location: location.clone(),
+                        ssh,
+                        path,
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Group the rows due for a remote measurement by SSH host, least recently
+/// attempted first, at most `budget` per host (`0` = unlimited).
+fn due_ssh_rows(
+    mut rows: Vec<SshRow>,
+    now: i64,
+    interval: i64,
+    budget: usize,
+    last_attempt: impl Fn(&str) -> i64,
+) -> Vec<Vec<SshRow>> {
+    rows.retain(|row| now.saturating_sub(last_attempt(&row.worktree)) >= interval);
+    rows.sort_by_key(|row| (last_attempt(&row.worktree), row.worktree.clone()));
+    let mut hosts: std::collections::BTreeMap<String, Vec<SshRow>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        // The whole target, not just the host name: a port or jump host can
+        // select another machine.
+        let key = thegn_core::remote::GitLoc::remote_db_string_for(&row.ssh, "");
+        let host = hosts.entry(key).or_default();
+        if budget == 0 || host.len() < budget {
+            host.push(row);
+        }
+    }
+    hosts.into_values().collect()
+}
+
+/// Queue the SSH-host pass when a seeded worktree is due. An attempt counts
+/// even if the host does not answer, so a dead host is retried at the interval
+/// and not on every round.
+fn spawn_ssh_round(
+    db: &Db,
+    cfg: &thegn_core::config::DiskConfig,
+    policy: thegn_core::disk_reclaim::Policy,
+    active: Option<&str>,
+    waker: Option<TerminalWaker>,
+) {
+    let interval = i64::try_from(cfg.scan_interval_secs)
+        .unwrap_or(i64::MAX)
+        .max(FORCE_WALK_AFTER_SECS);
+    let hosts = due_ssh_rows(
+        seeded_ssh_rows(&remote_locations(db)),
+        thegn_core::util::now(),
+        interval,
+        cfg.max_scan_per_round as usize,
+        |worktree| last_walk_at(std::path::Path::new(worktree)),
+    );
+    if hosts.is_empty() {
+        return;
+    }
+    let attempted: Vec<String> = hosts
+        .iter()
+        .flatten()
+        .map(|row| row.worktree.clone())
+        .collect();
+    let active = active.map(str::to_owned);
+    let admission = super::SSH_DISK_LANE.submit(Box::new(move || {
+        let Ok(db) = Db::open() else {
+            return;
+        };
+        if ssh_round(&db, &policy, &hosts, active.as_deref())
+            && let Some(w) = &waker
+        {
+            let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+        }
+    }));
+    if admission == crate::sched::Admission::Admitted {
+        let now = thegn_core::util::now();
+        for worktree in attempted {
+            remember_walk(std::path::Path::new(&worktree), now);
+        }
+    }
+    crate::sched::report_replaceable(admission);
+}
+
+/// Measure every due host, then plan each host against its own free space and
+/// reclaim there. Returns whether any cached size changed.
+fn ssh_round(
+    db: &Db,
+    policy: &thegn_core::disk_reclaim::Policy,
+    hosts: &[Vec<SshRow>],
+    active: Option<&str>,
+) -> bool {
+    use thegn_core::disk_reclaim as rc;
+
+    let now = thegn_core::util::now().max(0) as u64;
+    // best-effort: as in `reclaim`, a roster read failure only loses the exemption.
+    let awaiting = db.worktrees_with_active_dispatch().unwrap_or_default();
+    let mut changed = false;
+    let mut planned = Vec::with_capacity(hosts.len());
+    for rows in hosts {
+        let mut group = rc::HostCandidates::default();
+        let Some(first) = rows.first() else {
+            planned.push(group);
+            continue;
+        };
+        let output = match run_on_ssh(&first.ssh, &ssh_measure_script(rows), SSH_MEASURE_DEADLINE) {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::warn!(target: LOG, host = %first.ssh.host, %error, "remote disk measurement failed");
+                planned.push(group);
+                continue;
+            }
+        };
+        let sized = parse_ssh_usage(&output);
+        if sized.is_empty() {
+            // Out of time on the host, or every checkout missing or unreadable.
+            tracing::warn!(target: LOG, host = %first.ssh.host, "remote disk measurement sized no worktree");
+        }
+        for (index, seen) in sized {
+            let Some(row) = rows.get(index) else {
+                continue;
+            };
+            if !store_ssh_usage(db, row, &seen.usage) {
+                continue;
+            }
+            changed = true;
+            group.pressure = group.pressure.or(seen.pressure);
+            group.candidates.push(rc::Candidate {
+                path: row.worktree.clone(),
+                target_bytes: seen.usage.target_bytes,
+                idle_secs: seen.idle_secs,
+                active: active == Some(row.worktree.as_str()),
+                building: crate::task::slot_active(std::path::Path::new(&row.worktree)),
+                dirty: seen.dirty,
+                awaiting_verification: awaiting.contains(&row.worktree),
+                reclaimed_secs_ago: last_reclaim_secs_ago(db, &row.worktree, now),
+            });
+        }
+        planned.push(group);
+    }
+
+    for (rows, plan) in hosts.iter().zip(rc::plan_hosts(&planned, policy)) {
+        for item in &plan {
+            let Some(row) = rows.iter().find(|row| row.worktree == item.path) else {
+                continue;
+            };
+            match reclaim_on_ssh(db, row) {
+                Ok(true) => {
+                    record_reclaim(db, item, item.bytes, now);
+                    // The cached size is gone; measure again on the next round.
+                    forget_last_walk(std::path::Path::new(&row.worktree));
+                }
+                Ok(false) => {
+                    tracing::debug!(target: LOG, worktree = %row.worktree, "remote target/ kept: in use, moved or gone");
+                }
+                Err(error) => {
+                    tracing::warn!(target: LOG, worktree = %row.worktree, host = %row.ssh.host, %error, "remote reclaim failed");
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Whether `row` is still recorded at the location this pass is working on.
+fn ssh_row_unmoved(db: &Db, row: &SshRow) -> bool {
+    matches!(db.location_for(&row.worktree), Ok(Some(location)) if location == row.location)
+}
+
+/// Cache a size measured on the row's own host, unless the row moved meanwhile.
+fn store_ssh_usage(db: &Db, row: &SshRow, usage: &thegn_core::disk::DiskUsage) -> bool {
+    if !ssh_row_unmoved(db, row) {
+        return false;
+    }
+    SSH_MEASURED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(row.worktree.clone(), row.location.clone());
+    let total = i64::try_from(usage.total_bytes).unwrap_or(i64::MAX);
+    let target = i64::try_from(usage.target_bytes).unwrap_or(i64::MAX);
+    let _ = db.put_worktree_disk(&row.worktree, total, target); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+    true
+}
+
+/// Remove one remote `target/`. `Ok(false)` means it was deliberately kept.
+fn reclaim_on_ssh(db: &Db, row: &SshRow) -> Result<bool, String> {
+    if !ssh_row_unmoved(db, row) {
+        return Ok(false);
+    }
+    // The seeder's own boundary check: the path must be physically inside the
+    // host's `$HOME/thegn-worktrees`.
+    let seeded = crate::ssh_seed::SshSeed::new(row.ssh.clone())
+        .removal_eligible(&row.path)
+        .map_err(|error| format!("{error:#}"))?;
+    if !seeded {
+        return Ok(false);
+    }
+    let output = run_on_ssh(
+        &row.ssh,
+        &ssh_reclaim_script(&row.path),
+        SSH_RECLAIM_DEADLINE,
+    )?;
+    Ok(output
+        .lines()
+        .any(|line| line.trim() == "TG-DISK-RECLAIMED"))
+}
+
+/// Run one bounded script on an SSH host and return its stdout.
+fn run_on_ssh(
+    ssh: &thegn_core::remote::SshTarget,
+    script: &str,
+    deadline: std::time::Duration,
+) -> Result<String, String> {
+    let loc = thegn_core::remote::GitLoc::Remote {
+        ssh: ssh.clone(),
+        path: "/".to_string(),
+    };
+    let policy = thegn_core::git_run::GitPolicy {
+        deadline,
+        stdout_cap: 256 * 1024,
+        stderr_tail: 1024,
+        empty_ok: true,
+    };
+    let mut command = loc.sh_command(script);
+    thegn_core::git_run::run_command(&mut command, &policy, &AtomicBool::new(false))
+        .into_text()
+        .map_err(|error| error.to_string())
+}
+
+/// Shell functions for `ssh_measure_script`. `tg_sum` prints the newest mtime
+/// and the apparent bytes of the regular files a `find` expression selects, and
+/// fails when any of them could not be read, so a tree changing under the walk
+/// is reported as unknown. `tg_wt` prints one line per worktree: index, the
+/// host's clock, `target/` sum, the sum of the rest, dirty flag, and the
+/// filesystem's total and available KiB. File names are never printed.
+const SSH_MEASURE_FUNCTIONS: &str = r#"
+if stat -c %Y / >/dev/null 2>&1; then tg_flag=-c; tg_fmt='%Y %s'; else tg_flag=-f; tg_fmt='%m %z'; fi
+tg_sum() {
+  { find "$@" -exec stat "$tg_flag" "$tg_fmt" {} + 2>/dev/null || echo failed; } |
+    awk '$1 == "failed" { bad = 1; next } { if ($1 + 0 > m) m = $1 + 0; s += $2 } END { if (bad) exit 1; printf "%.0f %.0f", m, s }'
+}
+tg_wt() (
+  [ ! -L "$2" ] && cd -P -- "$2" 2>/dev/null || exit 0
+  tg_target='0 0'
+  if [ -d target ] && [ ! -L target ]; then tg_target=$(tg_sum ./target -type f) || exit 0; fi
+  tg_rest=$(tg_sum . -path ./target -prune -o -type f) || exit 0
+  tg_dirty=1
+  if tg_status=$(GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false status --porcelain 2>/dev/null) && [ -z "$tg_status" ]; then tg_dirty=0; fi
+  tg_space=$(df -Pk . 2>/dev/null | awk 'NR > 1 { for (i = 4; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 3), $(i - 1); exit } }')
+  echo "TG-DISK $1 $(date +%s) $tg_target $tg_rest $tg_dirty ${tg_space:-0 0}"
+)
+"#;
+
+/// One script sizing every worktree in `rows` on their shared host. Where the
+/// host has `timeout`, the work stops there shortly before the local deadline:
+/// no walk outlives the ssh client, and worktrees already sized still report.
+fn ssh_measure_script(rows: &[SshRow]) -> String {
+    let mut script = SSH_MEASURE_FUNCTIONS.to_string();
+    for (index, row) in rows.iter().enumerate() {
+        let path = thegn_core::util::sh_quote(&row.path);
+        script.push_str(&format!("tg_wt {index} {path}\n"));
+    }
+    format!(
+        r#"{}
+tg_script={}
+if timeout 1 true >/dev/null 2>&1; then
+  timeout {} sh -c "$tg_script"
+else
+  sh -c "$tg_script"
+fi
+exit 0
+"#,
+        thegn_core::remote::REMOTE_PATH_PRELUDE,
+        thegn_core::util::sh_quote(&script),
+        SSH_MEASURE_DEADLINE.as_secs().saturating_sub(20),
+    )
+}
+
+/// Script removing `<path>/target`. It repeats the planner's recency guard on
+/// the host and refuses while a Cargo build lock is held (where `flock`
+/// exists), because a build there is invisible from here. A tree it cannot read
+/// in full counts as recently used.
+fn ssh_reclaim_script(path: &str) -> String {
+    format!(
+        r#"{}
+tg_wt={}
+[ ! -L "$tg_wt" ] && cd -P -- "$tg_wt" || exit 1
+if [ -L target ] || [ ! -d target ]; then exit 0; fi
+tg_recent=$(find . -type f -mmin -{} 2>/dev/null) || exit 0
+if [ -n "$tg_recent" ]; then exit 0; fi
+if command -v flock >/dev/null 2>&1; then
+  for tg_lock in target/*/.cargo-lock target/*/*/.cargo-lock; do
+    if [ -f "$tg_lock" ] && ! flock -n "$tg_lock" true; then exit 0; fi
+  done
+fi
+rm -rf -- ./target && echo TG-DISK-RECLAIMED
+"#,
+        thegn_core::remote::REMOTE_PATH_PRELUDE,
+        thegn_core::util::sh_quote(path),
+        thegn_core::disk_reclaim::LOW_DISK_MIN_IDLE_SECS / 60,
+    )
+}
+
+/// One `TG-DISK` line, in planner terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SshUsage {
+    usage: thegn_core::disk::DiskUsage,
+    /// By the host's own clock, so skew cannot age a worktree.
+    idle_secs: u64,
+    dirty: bool,
+    pressure: Option<thegn_core::disk_reclaim::Pressure>,
+}
+
+/// Parse `ssh_measure_script` output as `(row index, usage)`. Anything that
+/// is not a complete `TG-DISK` line (a login banner, say) is ignored.
+fn parse_ssh_usage(output: &str) -> Vec<(usize, SshUsage)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<u64> = line
+                .trim()
+                .strip_prefix("TG-DISK ")?
+                .split_whitespace()
+                .map(|field| field.parse::<u64>().ok())
+                .collect::<Option<Vec<u64>>>()?;
+            let &[
+                index,
+                clock,
+                target_mtime,
+                target_bytes,
+                rest_mtime,
+                rest_bytes,
+                dirty,
+                total_kib,
+                free_kib,
+            ] = fields.as_slice()
+            else {
+                return None;
+            };
+            let newest_mtime = target_mtime.max(rest_mtime);
+            let pressure = (total_kib > 0).then(|| thegn_core::disk_reclaim::Pressure {
+                free_pct: ((free_kib as f64 / total_kib as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8,
+                total_bytes: total_kib.saturating_mul(1024),
+                free_bytes: free_kib.saturating_mul(1024),
+            });
+            Some((
+                usize::try_from(index).ok()?,
+                SshUsage {
+                    usage: thegn_core::disk::DiskUsage {
+                        total_bytes: target_bytes.saturating_add(rest_bytes),
+                        target_bytes,
+                        newest_mtime,
+                    },
+                    idle_secs: clock.saturating_sub(newest_mtime),
+                    dirty: dirty != 0,
+                    pressure,
+                },
+            ))
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -1521,6 +1979,199 @@ fn branch_of(db: &Db, path: &str) -> String {
         .find(|w| w.worktree == path)
         .map(|w| w.branch)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod ssh_tests {
+    use super::*;
+    use thegn_core::remote::{GitLoc, SshTarget};
+
+    fn row(worktree: &str, host: &str, path: &str) -> SshRow {
+        let ssh = SshTarget::plain(host.into(), 22, false);
+        SshRow {
+            worktree: worktree.into(),
+            location: GitLoc::remote_db_string_for(&ssh, path),
+            ssh,
+            path: path.into(),
+        }
+    }
+
+    /// Regression: a size cached for the local checkout stayed on the row once
+    /// the worktree lived on an SSH host.
+    #[test]
+    fn a_remote_row_never_keeps_a_size_measured_locally() {
+        let db = Db::open_memory().unwrap();
+        let far = row(
+            "/wt/ssh-size-far",
+            "build-host-1",
+            "/home/u/thegn-worktrees/repo/far-1",
+        );
+        let location = Some(far.location.as_str());
+        db.put_worktree("repo/far", "/repo", &far.worktree, "far", location, None)
+            .unwrap();
+        db.put_worktree("repo/b", "/repo", "/wt/ssh-size-near", "b", None, None)
+            .unwrap();
+        db.put_worktree_disk(&far.worktree, 10, 2).unwrap();
+        db.put_worktree_disk("/wt/ssh-size-near", 10, 2).unwrap();
+
+        assert_eq!(drop_unmeasured_remote_sizes(&db), 1);
+        let cached = db.all_worktree_disk().unwrap();
+        assert!(!cached.contains_key(&far.worktree), "{cached:?}");
+        assert!(cached.contains_key("/wt/ssh-size-near"), "{cached:?}");
+
+        // A size from the row's own host stays, and is not subtracted from a
+        // local root.
+        let usage = thegn_core::disk::DiskUsage {
+            total_bytes: 9_000,
+            target_bytes: 8_000,
+            newest_mtime: 1,
+        };
+        assert!(store_ssh_usage(&db, &far, &usage));
+        assert_eq!(drop_unmeasured_remote_sizes(&db), 0);
+        assert_eq!(
+            db.all_worktree_disk().unwrap().get(&far.worktree),
+            Some(&(9_000, 8_000))
+        );
+        let elsewhere: std::collections::HashSet<String> =
+            remote_locations(&db).into_iter().map(|(w, _)| w).collect();
+        assert_eq!(
+            cached_sizes(&db, &elsewhere),
+            vec![(std::path::PathBuf::from("/wt/ssh-size-near"), 10)]
+        );
+
+        // A pass that finishes after the worktree came home stores nothing.
+        db.set_worktree_location(&far.worktree, "local").unwrap();
+        assert!(!store_ssh_usage(&db, &far, &usage));
+        assert!(!db.all_worktree_disk().unwrap().contains_key(&far.worktree));
+    }
+
+    #[test]
+    fn only_unshared_seeded_checkouts_are_measured() {
+        let seeded = row("/wt/a", "build-host-1", "/home/u/thegn-worktrees/repo/a-1");
+        let foreign = row("/wt/b", "build-host-1", "/srv/checkout");
+        let shared = row("/wt/c", "build-host-1", "/home/u/thegn-worktrees/repo/c-1");
+        let remote = vec![
+            (seeded.worktree.clone(), seeded.location.clone()),
+            (foreign.worktree.clone(), foreign.location.clone()),
+            (shared.worktree.clone(), shared.location.clone()),
+            ("/wt/d".to_string(), shared.location.clone()),
+        ];
+        assert_eq!(seeded_ssh_rows(&remote), vec![seeded]);
+    }
+
+    #[test]
+    fn due_rows_are_grouped_by_host_oldest_first_within_budget() {
+        let rows = vec![
+            row("/wt/a", "build-host-1", "/a"),
+            row("/wt/b", "build-host-1", "/b"),
+            row("/wt/c", "build-host-1", "/c"),
+            row("/wt/d", "example-host", "/d"),
+            row("/wt/fresh", "example-host", "/e"),
+        ];
+        let last = |worktree: &str| match worktree {
+            "/wt/a" => 300,
+            "/wt/b" => 100,
+            "/wt/c" => 200,
+            "/wt/fresh" => 900,
+            _ => 0,
+        };
+        let got: Vec<Vec<String>> = due_ssh_rows(rows, 1_000, 600, 2, last)
+            .into_iter()
+            .map(|host| host.into_iter().map(|row| row.worktree).collect())
+            .collect();
+        assert_eq!(got, [vec!["/wt/b", "/wt/c"], vec!["/wt/d"]]);
+    }
+
+    #[test]
+    fn usage_lines_parse_and_noise_is_ignored() {
+        let got = parse_ssh_usage(
+            "Welcome to build-host-1\nTG-DISK 1 1000 400 70 900 30 0 200 10\nTG-DISK 2 1000 4\n",
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (index, seen) = got[0];
+        assert_eq!(index, 1);
+        assert_eq!(seen.usage.total_bytes, 100);
+        assert_eq!(seen.usage.target_bytes, 70);
+        assert_eq!(seen.idle_secs, 100);
+        assert!(!seen.dirty);
+        let pressure = seen.pressure.unwrap();
+        assert_eq!(pressure.free_pct, 5);
+        assert_eq!(pressure.free_bytes, 10 * 1024);
+    }
+
+    /// Run a remote script through the local `sh`. `GIT_DIR` points nowhere so
+    /// the result never depends on a repository around the temp directory.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous shell fixture in unit tests"
+    )]
+    fn run_locally(script: &str) -> String {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("GIT_DIR", "/nonexistent")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn measure_script_sizes_target_and_skips_a_missing_checkout() {
+        if std::path::MAIN_SEPARATOR != '/' {
+            return; // the script runs on POSIX hosts only
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let wt = dir.path().join("it's a tree");
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        std::fs::write(wt.join("target/debug/big file"), vec![0u8; 3000]).unwrap();
+        std::fs::write(wt.join("main.rs"), vec![0u8; 200]).unwrap();
+        let rows = [
+            row("/wt/gone", "example-host", &gone.to_string_lossy()),
+            row("/wt/a", "example-host", &wt.to_string_lossy()),
+        ];
+        let got = parse_ssh_usage(&run_locally(&ssh_measure_script(&rows)));
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (index, seen) = got[0];
+        assert_eq!(index, 1);
+        assert_eq!(seen.usage.target_bytes, 3000);
+        assert_eq!(seen.usage.total_bytes, 3200);
+        assert!(seen.idle_secs < 3600, "{seen:?}");
+        assert!(seen.dirty, "an unreadable git status counts as dirty");
+        assert!(seen.pressure.is_some(), "{seen:?}");
+    }
+
+    #[test]
+    fn reclaim_script_keeps_a_recent_tree_and_removes_an_idle_target() {
+        if std::path::MAIN_SEPARATOR != '/' {
+            return; // the script runs on POSIX hosts only
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        let artifact = wt.join("target/debug/out");
+        let source = wt.join("main.rs");
+        std::fs::write(&artifact, b"x").unwrap();
+        std::fs::write(&source, b"x").unwrap();
+        let script = ssh_reclaim_script(&wt.to_string_lossy());
+
+        assert_eq!(run_locally(&script), "");
+        assert!(artifact.exists());
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+        for path in [&artifact, &source] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert_eq!(run_locally(&script).trim(), "TG-DISK-RECLAIMED");
+        assert!(!wt.join("target").exists());
+        assert!(source.exists());
+    }
 }
 
 #[cfg(test)]

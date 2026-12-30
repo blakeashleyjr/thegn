@@ -13,6 +13,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Changed
 
+- Opening the state database no longer re-reads every page on each open. The integrity check runs once per process for each database file, and again after a schema change or file replacement.
 - Release builds now fail when THIRD_PARTY_NOTICES.md is out of date with Cargo.lock.
 - GUI: control requests are built from typed `thegn-client` routes.
 
@@ -22,6 +23,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Fixed
 
+- The PR queue no longer merges, enables auto-merge on, or deletes the branch of a queued PR you did not author while `own_prs_only` is on (the default). On forges that cannot prove who wrote a PR (anything other than GitHub and GitHub Enterprise), green PRs now stop at `ready`.
 - Model proxy returns the upstream 4xx and message when every lane rejects a request, and a 503 listing each lane's reason with `Retry-After` otherwise; malformed JSON is rejected with 400.
 - `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
 - `model_credentials = "none"` set explicitly on a Fly, VPS, machine0, Daytona or custom provider env now withholds host model API keys and agent logins. Before, it was ignored. Envs that leave the key unset are unchanged.
@@ -31,6 +33,7 @@ All notable changes to **thegn** are documented here. The format follows
 - README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
 - The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.
 - `--profile` commands no longer open the default profile's state database for credential audit rows. Shell completion, stdio bridges, read-only verbs and commands that use no credential no longer open the state database for auditing at all.
+- A Vercel create that timed out or failed with a server error no longer forgets its sandbox when cleanup cannot see it yet. The pending record is kept until the reaper checks it.
 - Remote and provider worktrees no longer start a local language server; Symbols and hover say "no language server for remote worktrees".
 
 ## [0.1.0-alpha.183] — 2026-12-19

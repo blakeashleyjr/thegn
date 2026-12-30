@@ -1045,7 +1045,8 @@ pub enum Command {
         #[arg(long, value_name = "DUR", value_parser = parse_hold_duration, requires = "detach")]
         max: Option<std::time::Duration>,
         /// Reattach to a detached session: stream its output from the start
-        /// and exit with its code.
+        /// and exit with its code. A lost pane's session is attached
+        /// interactively when stdin and stdout are terminals.
         #[arg(long, value_name = "SESSION", conflicts_with_all = ["hold", "status"])]
         attach: Option<String>,
         /// Print whether a detached session is running or its exit code.
@@ -2441,6 +2442,9 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         return systemd_secret_exec::run(std::env::args_os().skip(2));
     }
     run::mark_process_start();
+    // Unsets a variable, so it must precede every thread, and credential
+    // lookups need the values it takes over.
+    platform::secret_handoff::adopt_env_handoff()?;
     // Preflight both the active profile state and the saved default state
     // before selector errors, completion, diagnostics, or background workers
     // can write. The actual refusal waits until read-free help is dispatched.
@@ -3193,6 +3197,9 @@ mod startup_order_tests {
         let maybe_complete = run_main_body
             .find("crate::complete::maybe_complete();")
             .expect("completion check should be present");
+        let env_handoff = run_main_body
+            .find("platform::secret_handoff::adopt_env_handoff()?;")
+            .expect("secret handoff should be present");
         let seal_install = run_main_body
             .find("secret_seal::install(")
             .expect("seal key source install should be present");
@@ -3209,6 +3216,19 @@ mod startup_order_tests {
             .find("tokio::runtime::Builder::new_multi_thread()")
             .expect("runtime creation should be present");
 
+        // Every audit installer starts a thread that opens the state DB, so
+        // none may run before the last change to the environment, whichever
+        // module it lives in.
+        for installer in [
+            "install_credential_audit_sink(",
+            "install_persistence_sink(",
+        ] {
+            assert!(
+                !run_main_body[..profile_reroot].contains(installer),
+                "{installer} runs before the profile reroot"
+            );
+        }
+        assert!(env_handoff < scrub_git_env);
         // The first install wins, so a second one anywhere would silently
         // decide the order this test checks.
         assert_eq!(
@@ -3218,7 +3238,6 @@ mod startup_order_tests {
             1
         );
         assert!(!run_main_body.contains("install_persistence_sink("));
-
         assert!(audit_sink > scrub_git_env);
         assert!(audit_sink > maybe_complete);
         assert!(audit_sink > seal_install);

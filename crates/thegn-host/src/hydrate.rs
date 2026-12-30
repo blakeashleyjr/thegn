@@ -1125,6 +1125,16 @@ pub(crate) fn active_is_terminal(session: &crate::session::Session) -> bool {
         .is_some_and(|g| g.kind == crate::session::GroupKind::Terminal)
 }
 
+/// The active group's own worktree path: `None` for a terminal, a group with
+/// no dir, or an empty session. Unlike [`active_tab_path`] it never falls back
+/// to the process cwd, which may be an unrelated worktree.
+pub(crate) fn selected_worktree_path(session: &crate::session::Session) -> Option<&str> {
+    session
+        .active_group()
+        .filter(|g| g.kind != crate::session::GroupKind::Terminal && !g.path.is_empty())
+        .map(|g| g.path.as_str())
+}
+
 pub(crate) fn active_tab_path(session: &crate::session::Session) -> std::path::PathBuf {
     session
         .active_group()
@@ -1972,6 +1982,18 @@ pub(crate) fn ambiguous_registry_tabs(
     dup
 }
 
+/// The worktrees in `sizes` whose recorded location is another machine.
+fn remote_sized_worktrees(
+    sizes: &std::collections::HashMap<String, (i64, i64)>,
+    locations: &thegn_core::remote::WorktreeLocations,
+) -> std::collections::BTreeSet<String> {
+    sizes
+        .keys()
+        .filter(|path| locations.loc(std::path::Path::new(path)).is_remote())
+        .cloned()
+        .collect()
+}
+
 /// Gather per-worktree git/agent/activity status for every tab in the session.
 /// Runs on the hydration thread (git can be slow); the event loop merges this
 /// into the tree at render time. Also advances the activity FSM in-process.
@@ -2278,6 +2300,7 @@ fn collect_sidebar_status(
     } else {
         Default::default()
     };
+    status.disk_remote = remote_sized_worktrees(&status.disk_sizes, &locations);
 
     let mut pr_maps: std::collections::HashMap<String, Option<OpenPrMaps>> = Default::default();
     // Populate agent and PR badges for ALL registered worktrees from the DB.

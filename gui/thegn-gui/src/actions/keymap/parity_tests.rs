@@ -43,6 +43,11 @@ const ALLOW: &[(&str, &str, &str)] = &[
         "There is no GUI action for this id yet.",
     ),
     (
+        "Alt I",
+        "lead-approvals",
+        "There is no GUI action for this id yet.",
+    ),
+    (
         "Alt [",
         "rotate-split-ccw",
         "There is no GUI action for this id yet.",
