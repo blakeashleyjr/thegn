@@ -8,7 +8,7 @@ THE-2740 is integrated.
 
 - Parse and strictly validate free RAM, free disk and one-minute load floors.
 - Reject the builder table on non-SSH environments.
-- Keep all floors disabled by default.
+- Default the disk floor to 10 GiB; keep the RAM and load floors disabled by default.
 
 The runner integration, periodic polling, CLI, panels, notifications, doctor
 integration and image lifecycle remain follow-ups.

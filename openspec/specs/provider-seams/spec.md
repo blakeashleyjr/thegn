@@ -28,6 +28,11 @@ their existing headers and behavior.
 - **WHEN** an environment creates, lists, or destroys a Sprites 2 sprite
 - **THEN** create explicitly starts the sprite, confirms `backend = "sprites_2"`, list parses the paged `sprites` envelope, and delete confirms absence after an accepted response
 
+#### Scenario: Sprites 2 create returns an unconfirmed backend
+
+- **WHEN** a successful Sprites 2 create for the requested name does not confirm `backend = "sprites_2"`
+- **THEN** the create fails, a fresh reservation is kept as an `ambiguous` ledger record, an inherited ownership record is unchanged, and the error names the sprite and `thegn env adopt`
+
 #### Scenario: Sprites 2 one-shot exec has a bounded server timeout
 
 - **WHEN** the provider runs a one-shot command on Sprites 2

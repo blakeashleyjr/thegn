@@ -31,7 +31,7 @@ async fn session_search_includes_recent_tombstone_history() {
 
 #[tokio::test]
 async fn tombstone_search_returns_a_locator_that_replays_at_the_match() {
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (svc, _) = service(0);
     let session = svc
         .open(OpenSpec {
@@ -472,10 +472,14 @@ async fn an_output_match_wait_resolves_from_the_retained_exit_when_the_tombstone
         .await
         .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
     let actor_svc = Arc::clone(&svc);
+    // Stay alive until the wait is parked: dying on receipt can resolve it
+    // before `park_wait` ever observes its subscription.
+    let (die_tx, die_rx) = oneshot::channel::<()>();
     let actor = tokio::spawn(async move {
         let Some(SessionMsg::WatchOutput { reply, .. }) = msg_rx.recv().await else {
             panic!("the wait must register a matcher");
         };
+        die_rx.await.expect("the test releases the actor");
         die_under_a_flood(&actor_svc, &mut msg_rx, "s1", Some(9), capacity * 4).await;
         drop(reply);
     });
@@ -489,6 +493,7 @@ async fn an_output_match_wait_resolves_from_the_retained_exit_when_the_tombstone
     )
     .await;
     assert!(!waiter.is_finished(), "the session is still live");
+    die_tx.send(()).expect("the actor waits for its release");
     actor.await.expect("actor drains the matcher");
 
     let out = waiter.await.expect("join").expect("wait resolves");

@@ -275,7 +275,7 @@ fn overlay_devcontainer(
     let firewall = thegn_core::profile::CredentialFirewall::active();
     let local_env = |key: &str| {
         local_env_admitted(&allowed, key, |name| firewall.admits(name))
-            .then(|| std::env::var(key).ok())
+            .then(|| thegn_core::secret_env::var(key))
             .flatten()
     };
     let allow_local_env =
@@ -399,7 +399,7 @@ pub(crate) fn devcontainer_lifecycle_steps(
     let firewall = thegn_core::profile::CredentialFirewall::active();
     let local_env = |key: &str| {
         local_env_admitted(&allowed, key, |name| firewall.admits(name))
-            .then(|| std::env::var(key).ok())
+            .then(|| thegn_core::secret_env::var(key))
             .flatten()
     };
     let container_env = |key: &str| dc.container_env.get(key).cloned();

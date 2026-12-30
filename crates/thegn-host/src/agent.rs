@@ -4669,7 +4669,7 @@ fn provision_provider_env_inner_run(
                                     anyhow::anyhow!("provider could not be rebuilt for destroy")
                                 })?;
                             block_on_provider(|| async move {
-                                destroy_provider.destroy(sandbox_name).await
+                                destroy_provider.destroy_new_create(sandbox_name).await
                             })
                         }),
                     );
@@ -4770,6 +4770,8 @@ fn provision_provider_env_inner_run(
     let resolved = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
     let allow = &resolved.sandbox.network_allow;
     let block = &resolved.sandbox.network_block;
+    // Even when empty: a later resume must not re-send removed entries.
+    block_on_provider(|| async { provider.record_network_lists(&id, allow, block).await })?;
     let admission =
         crate::egress_admit::egress_admission(created, provider.caps().egress, allow, block);
     if admission == crate::egress_admit::EgressAdmission::SkipUnsupported {
@@ -5072,6 +5074,12 @@ fn provision_provider_env_inner_run(
     if snapshot_restore.is_some() {
         crate::hibernator::mark_restoring(worktree);
     }
+    // Nix wastes minutes timing out on a dead `:8484` before it builds from source.
+    let (host_cache_url, host_cache_key) = host_cache_substituter(
+        pc.host_cache,
+        || sandbox_bridge_artifact(&provider, env_name, &id).is_some(),
+        crate::nix_signing::ensure_install_key,
+    );
     let opts = PlanOpts {
         workdir: workdir.clone(),
         origin: if credential_free {
@@ -5149,24 +5157,8 @@ fn provision_provider_env_inner_run(
         // A hibernated worktree resumes by overlaying its snapshot on the
         // fresh clone; the row flips to `restoring` here (deleted on success).
         snapshot_restore,
-        // Host-cache loopback substituter for nix.conf — but only when the resident
-        // musl bridge that carries the `:8484` tunnel is pushable; otherwise the port
-        // is dead and nix wastes minutes timing out before falling back to source.
-        host_cache_url: (pc.host_cache && crate::bridge_sup::bridge_binary_path().is_some())
-            .then(|| format!("http://127.0.0.1:{}", crate::nixcache::SANDBOX_PORT)),
-        host_cache_key: if pc.host_cache && crate::bridge_sup::bridge_binary_path().is_some() {
-            match crate::nix_signing::ensure_install_key() {
-                Ok(key) => Some(key.public),
-                Err(error) => {
-                    thegn_core::msg::warn(&format!(
-                        "host cache: no installation signing key ({error}); the sandbox will not trust the host cache"
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        },
+        host_cache_url,
+        host_cache_key,
         toolchain: cfg.toolchain.clone(),
         // No token credential helper unless `[sandbox.git]` grants a token.
         git_token,
@@ -6721,31 +6713,61 @@ fn tail_lines(out: &str, n: usize) -> String {
 // `env_halt_reason` (cheap pre-spawn HALT check) lives in the `env_halt` sibling.
 pub use crate::env_halt::{env_halt_reason, env_halt_reason_off_loop};
 
+/// The local bridge artifact this sandbox can run, or `None` when it gets no
+/// resident bridge. Blocking: probes the sandbox's CPU.
+fn sandbox_bridge_artifact(
+    provider: &thegn_svc::provider::Provider,
+    env_name: &str,
+    id: &str,
+) -> Option<crate::bridge_sup::BridgeArtifact> {
+    // Vercel never runs a resident bridge (exec rides `vercel-exec`), and the
+    // probe and install would resume a stopped sandbox on every switch.
+    if matches!(provider, thegn_svc::provider::Provider::Vercel(_)) {
+        return None;
+    }
+    crate::bridge_sup::bridge_for_sandbox(env_name, id, || {
+        let argv = crate::bridge_sup::arch_probe_argv();
+        block_on_provider(|| async { provider.run_exec(id, &argv, None, &[]).await })
+    })
+}
+
+/// The loopback host-cache substituter and its signing key for a sandbox's
+/// `nix.conf`. Both are `None` unless the host cache is on and the resident
+/// bridge that carries its tunnel can run in the sandbox: otherwise the port is
+/// dead, and naming it would also make Nix mandatory in the provision plan.
+fn host_cache_substituter(
+    enabled: bool,
+    bridge_usable: impl FnOnce() -> bool,
+    install_key: impl FnOnce() -> anyhow::Result<crate::nix_signing::InstallKey>,
+) -> (Option<String>, Option<String>) {
+    if !enabled || !bridge_usable() {
+        return (None, None);
+    }
+    let key = match install_key() {
+        Ok(key) => Some(key.public),
+        Err(error) => {
+            thegn_core::msg::warn(&format!(
+                "host cache: no installation signing key ({error}); the sandbox will not trust the host cache"
+            ));
+            None
+        }
+    };
+    let url = format!("http://127.0.0.1:{}", crate::nixcache::SANDBOX_PORT);
+    (Some(url), key)
+}
+
 /// Idempotently install and verify the resident bridge binary in a provider env
-/// before connecting to it. Work runs off-loop via `block_on_provider`; `None`
+/// before connecting to it. The binary is the one built for the sandbox's CPU;
+/// without one nothing is pushed. Work runs off-loop via `block_on_provider`; `None`
 /// means the caller must skip bridge setup and use the per-operation fallback.
 pub fn ensure_remote_bridge(
     cfg: &Config,
     worktree: &str,
     env_name: &str,
-    binary: &Path,
 ) -> Option<crate::bridge_sup::ResidentBridge> {
     let (provider, id, _) = provider_sync_target(cfg, worktree, env_name)?;
-    // Vercel never runs a resident bridge (exec rides `vercel-exec`), and the
-    // install's file calls would resume a stopped sandbox on every switch.
-    if matches!(provider, thegn_svc::provider::Provider::Vercel(_)) {
-        return None;
-    }
-    let data = match std::fs::read(binary) {
-        Ok(d) => d,
-        Err(e) => {
-            thegn_core::msg::warn(&format!(
-                "bridge binary unreadable ({}): {e}",
-                binary.display()
-            ));
-            return None;
-        }
-    };
+    let crate::bridge_sup::BridgeArtifact { path, data } =
+        sandbox_bridge_artifact(&provider, env_name, &id)?;
     let bridge = crate::bridge_sup::resident_bridge_for(&data);
     match block_on_provider(|| async {
         provider
@@ -6758,7 +6780,8 @@ pub fn ensure_remote_bridge(
         provider.ensure_executable(&id, bridge.path(), &data).await
     }) {
         Ok(true) => thegn_core::msg::info(&format!(
-            "pushed resident bridge → {id}:{} ({} bytes)",
+            "pushed resident bridge {} → {id}:{} ({} bytes)",
+            path.display(),
             bridge.path(),
             data.len()
         )),
@@ -7079,9 +7102,9 @@ fn auto_provision_sandbox(
                         .ok_or_else(|| {
                             anyhow::anyhow!("provider could not be rebuilt for destroy")
                         })?;
-                    block_on_provider(
-                        || async move { destroy_provider.destroy(sandbox_name).await },
-                    )
+                    block_on_provider(|| async move {
+                        destroy_provider.destroy_new_create(sandbox_name).await
+                    })
                 }),
             );
             if let Some(mut attempt) = initial_attempt {
@@ -7121,6 +7144,10 @@ fn auto_provision_sandbox(
             let resolved = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
             let allow = &resolved.sandbox.network_allow;
             let block = &resolved.sandbox.network_block;
+            // Even when empty: a later resume must not re-send removed entries.
+            block_on_provider(|| async {
+                provider.record_network_lists(&name, allow, block).await
+            })?;
             let admission = crate::egress_admit::gate_handed_sandbox(
                 &crate::egress_admit::BlockingProviderEgress {
                     provider: &provider,
