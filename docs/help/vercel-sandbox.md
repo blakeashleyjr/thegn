@@ -219,9 +219,12 @@ which launches without credentials.
   `registry.npmjs.org` when agents are installed). Allow entries are read in
   the [[sandbox-network]] host-pattern grammar (`x.com` is the apex and its
   subdomains, `=x.com` that host only); `*` and entries with a port suffix are
-  left out. An explicit block covered by a widened allow cannot be represented
-  by Vercel and prevents upload. If the policy cannot be applied, nothing is
-  uploaded. An allow-all policy is replaced in upload mode.
+  left out. `network_block` applies as in **Egress policy** below: a blocked
+  host is never reopened, and a block inside an allowed `x.com` leaves only
+  `x.com` itself. The upload is refused when a block inside `*.x.com` cannot be
+  expressed, or when the blocks (such as `*`) leave the agent no model host. If
+  the policy cannot be applied, nothing is uploaded. An allow-all policy is
+  replaced in upload mode.
 - The env is resolved from the sandbox's owner worktree and its bound env; if
   that fails and exactly one vercel env exists, that one is used; otherwise
   `vercel-exec` refuses to open the session and names the configured Vercel
@@ -231,9 +234,10 @@ which launches without credentials.
 
 A Vercel sandbox gets **no network access by default**: `curl example.com`
 fails inside it. thegn sends the policy when it creates the sandbox and sends it
-again every time a stopped sandbox resumes, so a resumed sandbox never runs on a
-stale policy. If the policy cannot be applied on resume, the sandbox is not
-handed out.
+again every time it resumes a stopped sandbox, so a resumed sandbox never runs on
+a stale policy. If the policy cannot be applied on resume, the sandbox is not
+handed out. A sandbox that is already running keeps its policy: a background read
+never replaces it.
 
 ```toml
 [env.cloud.provider]
@@ -257,11 +261,28 @@ cannot. Changes take effect on the next create or resume.
 
 ### Egress policy
 
-The model-login narrowing below is a separate, tighter step. An allow list from
-`[env.<name>.sandbox] network_allow`, falling back to `[sandbox] network_allow`,
-is sent to Vercel as a custom policy;
-`*` means allow everything. An egress change is applied to the sandbox and to
-its running or starting session, and a failed session update is an error.
+The model-login narrowing is a separate, tighter step. Every other time, thegn
+sends one policy: the provider's `egress` and `egress_allow`, plus
+`[env.<name>.sandbox] network_allow` (falling back to `[sandbox] network_allow`),
+minus `network_block`. In `network_allow`, `*` means allow everything; in
+`network_block`, `*` means allow nothing. thegn remembers the lists per sandbox,
+so a resume sends them again.
+
+Vercel only has allow lists. Blocking a host inside an allowed `x.com` keeps
+`x.com` itself and drops its other subdomains. A block inside `*.x.com` or
+`allow-all` cannot be expressed, so opening the sandbox fails and says so.
+
+The lists are added together, so `network_allow` does not narrow
+`egress = "allow-all"`: the sandbox can still reach every host. To limit it to
+`network_allow`, use `egress = "deny"`.
+
+If Vercel reports only that a custom policy is set, without its hosts, thegn
+cannot recognise a model-login policy set by another process. Opening the
+existing sandbox then sends the full policy again, which can cut a running agent
+off from its model hosts until the next login upload.
+
+An egress change is applied to the sandbox and to its running or starting
+session, and a failed session update is an error.
 
 ### Recipe: a dedicated login
 

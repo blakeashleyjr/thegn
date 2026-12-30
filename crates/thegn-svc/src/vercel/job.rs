@@ -1238,10 +1238,10 @@ impl VercelSelectedRunner {
         if let Err(error) = self.persist(&record).await {
             return Err(self.reject(record, error, Cleanup::NotNeeded, None).await);
         }
-        let egress = thegn_core::vercel::egress::job_egress(&self.provider.spec.egress);
+        let lists = thegn_core::vercel::egress::NetworkLists::for_job();
         if let Err(error) = self
             .provider
-            .create_named_with_egress(&name, timeout_ms, egress)
+            .create_named_with_lists(&name, timeout_ms, lists)
             .await
         {
             let cleanup = if super::definite_create_rejection(&error) {

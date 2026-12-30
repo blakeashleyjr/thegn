@@ -7114,6 +7114,21 @@ impl Provider {
             .await
     }
 
+    /// Record the network lists a sandbox runs with where the provider re-sends
+    /// them on resume (Vercel). Call it with the resolved lists even when they
+    /// are empty, so removed entries do not come back. A no-op elsewhere.
+    pub async fn record_network_lists(
+        &self,
+        id: &str,
+        allow: &[String],
+        block: &[String],
+    ) -> Result<()> {
+        match self {
+            Provider::Vercel(p) => p.record_network_lists(id, allow, block).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Read back the provider-native network policy for a sandbox.
     pub async fn get_network_policy(&self, id: &str) -> Result<Vec<PolicyRule>> {
         self.egress_ops()
