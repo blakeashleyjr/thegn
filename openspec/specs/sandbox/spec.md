@@ -319,6 +319,15 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `unreachable (not probed: earlier backend probe was unreachable)` in text and
   `"unreachable (not probed)"` in JSON, distinct from an observed `unreachable`
 
+#### Scenario: Doctor names the failed hop behind a jump host
+
+- **WHEN** `thegn doctor` finds an SSH target with a `jump_host` unreachable
+- **THEN** it probes the jump host on its own with a bounded ssh call and
+  reports either that the jump host is not reachable, or that the jump host is
+  reachable and the target behind it is not
+- **AND** the target's `ssh_persistence` JSON row carries the answer as
+  `jump_host_reachable`, which is absent when the jump host was not probed
+
 #### Scenario: Doctor bounds ControlMaster and systemd slice checks
 
 - **WHEN** `thegn doctor` checks SSH ControlMaster status or the live
