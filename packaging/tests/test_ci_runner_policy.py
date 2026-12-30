@@ -56,9 +56,9 @@ class CiRunnerPolicyTests(unittest.TestCase):
     def test_every_variable_runner_uses_the_trusted_event_gate(self) -> None:
         variable_runners = variable_runner_expressions()
         self.assertEqual(
-            15,
+            16,
             len(variable_runners),
-            f"expected 15 Linux jobs using CI_RUNS_ON, found {len(variable_runners)}",
+            f"expected 16 Linux jobs using CI_RUNS_ON, found {len(variable_runners)}",
         )
         self.assertEqual(1, len(set(variable_runners)), "all variable runner expressions must match")
 
@@ -226,10 +226,12 @@ class CiRunnerPolicyTests(unittest.TestCase):
             "check-msrv",
             "term-check",
             "check-cross",
+            "check-host-darwin",
             "openspec",
             "coverage",
             "sandbox-e2e",
             "security-e2e",
+            "api-client",
             "nix-build",
         }
         for name in heavy_jobs:
@@ -266,6 +268,7 @@ class CiRunnerPolicyTests(unittest.TestCase):
             "check-msrv",
             "term-check",
             "check-cross",
+            "check-host-darwin",
             "openspec",
             "coverage",
             "sandbox-e2e",

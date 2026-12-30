@@ -230,7 +230,7 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       change), budget derived from it, present-mode policy from surface
       capabilities behind `LatencyMode`, one frame of swapchain latency, wake
       coalescing per refresh interval, down-clocking when unfocused or on
-      battery, no presents when occluded. Unit tests on the pure pacing policy. (done on parity `cf3435a3d2`; lands in G2).
+      battery, no presents when occluded. Unit tests on the pure pacing policy. (done on parity `cf3435a3d2`; lands in G2). (Linux battery probe: THE-4505.)
 - [ ] 2.12 Frame-stats recorder and work-shape tests: zero uploads for an
       unchanged scene, one row's bytes for one dirty row, one instanced draw
       per pipeline per batch, scrolling by transform. Loud report when the
@@ -391,6 +391,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       two-finger scrollback and pinch input path with deterministic fixtures.
       Packaging, device qualification, soft-keyboard accessory keys and
       safe-area insets remain under THE-2494.
+      THE-4642 adds the Paste key and the Android system clipboard; the
+      emulator check of both directions and the iOS clipboard are still open.
 - [ ] 8.3 Adaptive layout: one zone at a time on narrow screens.
       THE-2544 verifies touch navigation between the terminal, sidebar and
       panel when the narrow layout shows one zone at a time.

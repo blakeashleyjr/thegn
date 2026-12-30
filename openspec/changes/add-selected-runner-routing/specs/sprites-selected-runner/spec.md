@@ -55,6 +55,20 @@ of the ledger's own proof, because the route cannot tell what the runner did.
   straddle the owner's write; confirming cleanup likewise reads and writes the
   row under the lock
 
+#### Scenario: A ledger operation meets a briefly held lock
+
+- **WHEN** a reservation, an owner's lease refresh or a recovery's
+  compare-and-swap finds the ledger lock held by another operation
+- **THEN** it waits with a short backoff, for at most 5 seconds, and proceeds
+  once the holder lets go
+
+#### Scenario: A holder outlasts the ledger lock wait
+
+- **WHEN** the ledger lock is still held when that wait runs out
+- **THEN** the operation fails with an error that says to retry and writes
+  nothing, even when the holder lets go just after the bound; a refused
+  reservation reaches no provider
+
 #### Scenario: Provider rejects the dispatch
 
 - **WHEN** the provider answers the upgrade with an HTTP 4xx such as failed

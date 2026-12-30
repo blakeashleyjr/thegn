@@ -30,11 +30,13 @@ pub fn builds_thread_directly(code: &str) -> bool {
         .is_match(&code)
 }
 
-/// Return whether a source file is a whole-file test module excluded from
-/// production thread scans.
+/// Return whether a source file is a whole-file test module (or part of a
+/// `tests/` module directory) excluded from production thread scans.
 pub fn is_test_module_file(key: &str) -> bool {
-    let file_name = key.rsplit('/').next().unwrap_or(key);
-    file_name == "tests.rs" || file_name.ends_with("_tests.rs")
+    let (dirs, file_name) = key.rsplit_once('/').unwrap_or(("", key));
+    file_name == "tests.rs"
+        || file_name.ends_with("_tests.rs")
+        || dirs.split('/').any(|dir| dir == "tests")
 }
 
 /// Return thread-name literals that lack the `thegn-` prefix or exceed Linux's
@@ -205,6 +207,9 @@ mod tests {
             ("db_tests.rs", true),
             ("plugin/session/tests.rs", true),
             ("issue/gh_run/unix_tests.rs", true),
+            ("control/tests/scopes.rs", true),
+            ("control/tests/mod.rs", true),
+            ("latests/run.rs", false),
             ("tests_util.rs", false),
             ("run.rs", false),
         ];

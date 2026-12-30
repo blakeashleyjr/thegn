@@ -93,10 +93,24 @@ restart thegn` means the token was revoked or has expired; the UI does not retry
 it. `views stopped: stream refused or invalid; restart thegn` means the service
 refused the stream or sent something the UI could not accept; that is not
 retried on a timer either. A configuration warning stays visible beside these
-messages. Mint a token with the scopes needed by the UI, for
-example `thegn pair new --scope read,write,exec`, and revoke it with
-`thegn pair revoke ID` when it is no longer needed.
+messages. On the server, `thegn pair new --preset tui` mints a code
+with what the UI needs: the scopes `read,write,git,exec` and every user-level
+topic, never `admin`. `--preset` sets the scopes itself, so it refuses
+`--scope`; add a calendar month with `--allow-topic calendar:2026-03`. Revoke
+the token with `thegn pair revoke ID` when it is no longer needed.
 
+For a custom pairing, mint a token with the scopes the UI needs, for example
+`thegn pair new --scope read,write,exec`; a `read,write` token can still attach
+to sessions that are already running but cannot open a pane.
+
+A connected UI is a client only. It does not open the state database on your
+machine, run git there, or poll pull requests and CI. The sidebar and the bars
+show the server; a project appears once it has a worktree. The panel and the
+center are "not available on a remote server yet" and say so, and so does any
+action that needs a local session. The keyboard reaches help, focus, the sidebar
+and quitting; mouse and paste are ignored. Your layout is saved for each server
+in `$XDG_STATE_HOME/thegn/clients/`, under the id the server reports. A
+restarted server reports a new id, so its layout starts from the defaults again.
 The server resolves every new pane from its own config: the shell, the agent or tool command, the sandbox, the credentials and the CPU cap.
 This machine sends only the launch-menu entry, the server's worktree and the pane size, so an agent must be configured on the server to open there.
 Opening a pane needs the `exec` scope; a `read,write` token can still attach to sessions that are already running.

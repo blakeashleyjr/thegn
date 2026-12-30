@@ -3,8 +3,13 @@
 The mobile targets reuse `thegn-gui`'s winit shell and renderer. Both start in
 demo mode until a native pairing flow is available. `thegn-gui` handles mobile
 touch input with the same recognizer as the browser: taps, long-press context
-menus, two-finger scrollback, pinch zoom, and the Esc/Ctrl/Tab/arrow accessory
-row.
+menus, two-finger scrollback, pinch zoom, and the Esc/Ctrl/Tab/arrow/Paste
+accessory row.
+
+On Android, copy and paste use the system `ClipboardManager` through JNI, on the
+`thegn-gui-clip` worker so a slow content provider does not stop the event loop.
+This has not been run on an emulator or device yet. iOS has no clipboard bridge:
+copy and paste there answer "clipboard unavailable".
 
 The application handler releases its window and GPU state on mobile suspend,
 creates a fresh surface on resume, and asks the retained control client to

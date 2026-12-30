@@ -45,12 +45,7 @@
     "docs/cli.md"
     "docs/api"
     "README.md"
-    "examples/plugins"
-    "test/fixtures/automation/autopilot_issue_matched.json"
-    "test/network-dependency-ratchet.txt"
-    "test/surface-gaps-ratchet.txt"
     "test/action-routes.tsv" # crates/thegn-proto/src/action_authz.rs include_str!
-    "test/tui-default-chords.tsv" # GUI keymap parity and host-side generated-table ratchet.
     "test/mutating-verbs.tsv" # crates/thegn-svc/src/control/routes.rs include_str!
     "test/api-bypass-ratchet.txt"
     "test/frontend-db-ratchet.txt"
@@ -74,6 +69,7 @@
     "test/network-dependency-ratchet.txt"
     "test/support" # `#[path]` test modules in thegn-svc and thegn-host
     "test/surface-gaps-ratchet.txt"
+    "test/tui-default-chords.tsv" # read by the thegn-host keymap_specs.rs test
     "test/view-invalidation-ratchet.txt"
   ];
   allRoots = roots ++ lib.optionals withTests testRoots;
