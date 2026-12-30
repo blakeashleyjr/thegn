@@ -629,6 +629,9 @@ fn pair_phone_prints_a_qr_code_and_no_http_link() {
         );
     }
     assert!(stdout.contains("one-time pairing code"), "{stdout}");
+    assert!(stdout.contains("thegn pair approve <id>"), "{stdout}");
+    // That warning belongs to `pair direct new --qr`; a phone code is restricted.
+    assert!(!stdout.contains("ordinary control token"), "{stdout}");
     assert!(stdout.contains('█'), "{stdout}");
 }
 
