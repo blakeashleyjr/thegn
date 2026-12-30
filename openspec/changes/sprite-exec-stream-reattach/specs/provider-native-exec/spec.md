@@ -34,6 +34,12 @@ an out-of-range code SHALL map to process status `1`. `--status` SHALL apply
 the same process exit policy to a finished session while printing the original
 remote code in its status line.
 
+The exec protocol has no stdin offset. When a stream drops after a session
+accepted any forwarded stdin and before the peer confirmed reading the stdin
+EOF, thegn MUST NOT reattach and SHALL exit nonzero with a message that piped
+input may be lost. The confirmation is the pong to a ping sent after the EOF; a
+successful socket write alone is not confirmation.
+
 #### Scenario: A dropped held run resumes
 
 - **WHEN** a held `sprite-exec` stream drops mid-build and the session survives
@@ -52,3 +58,16 @@ remote code in its status line.
 - **WHEN** every reattach attempt fails
 - **THEN** `sprite-exec` fails with `exec stream ended without an exit status`
   and the last reattach error
+
+#### Scenario: A drop may have lost piped stdin
+
+- **WHEN** the stream drops after stdin chunks were queued or sent and before
+  the peer confirmed the stdin EOF
+- **THEN** `sprite-exec` exits nonzero with a message that input may be lost,
+  and does not reattach
+
+#### Scenario: A drop with no stdin at risk
+
+- **WHEN** the stream drops before any stdin was sent, or after the peer
+  confirmed the stdin EOF
+- **THEN** `sprite-exec` reattaches as usual
