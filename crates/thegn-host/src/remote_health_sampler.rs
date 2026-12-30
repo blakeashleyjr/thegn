@@ -797,7 +797,10 @@ mod tests {
             }],
         );
         let sandbox = sandbox_target(&cfg, &view.rows[0]).expect("a sandbox target");
-        assert_eq!((sandbox.env.as_str(), sandbox.key()), ("both", "both/s1".into()));
+        assert_eq!(
+            (sandbox.env.as_str(), sandbox.key()),
+            ("both", "both/s1".into())
+        );
         let (host, runner) = ssh_targets(&cfg).remove(0);
         assert_eq!(host.env, "both");
 
@@ -871,10 +874,8 @@ mod tests {
         let mut schedule = Schedule::default();
 
         // The notification is the last write of the crossing.
-        sql(
-            "CREATE TRIGGER fail_alert BEFORE INSERT ON notifications \
-             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
-        );
+        sql("CREATE TRIGGER fail_alert BEFORE INSERT ON notifications \
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
         assert!(matches!(
             visit(&db, &fake, &mut schedule, &host, true, NOW),
             Visit::ProbeFailed(_)
