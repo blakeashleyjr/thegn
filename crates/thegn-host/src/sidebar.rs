@@ -165,6 +165,20 @@ pub struct GitGlyphs {
     pub jj: bool,
 }
 
+impl GitGlyphs {
+    /// The branch-vs-base totals as plain text (`+310 -84`), `None` without a base.
+    pub(crate) fn branch_diff_text(&self) -> Option<String> {
+        let text = |count: DiffCount| match count {
+            DiffCount::Exact(n) => n.to_string(),
+            DiffCount::Binary => "bin".into(),
+            DiffCount::Capped => "many".into(),
+            DiffCount::Unavailable => "?".into(),
+        };
+        self.branch_diff
+            .map(|(added, deleted)| format!("+{} -{}", text(added), text(deleted)))
+    }
+}
+
 /// Tree ordering for worktree groups within a workspace (item 23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortMode {
@@ -6961,6 +6975,29 @@ mod tests {
         assert!(rows.iter().any(|row| {
             row.kind == RowKind::Worktree && row.worktree_path.as_deref() == Some("/wt/home")
         }));
+    }
+
+    #[test]
+    fn branch_diff_text_names_every_count_kind() {
+        use thegn_svc::git::DiffCount::{Binary, Capped, Exact, Unavailable};
+
+        let text = |branch_diff| {
+            GitGlyphs {
+                branch_diff,
+                ..GitGlyphs::default()
+            }
+            .branch_diff_text()
+        };
+        assert_eq!(text(None), None);
+        assert_eq!(
+            text(Some((Exact(310), Exact(84)))).as_deref(),
+            Some("+310 -84")
+        );
+        assert_eq!(text(Some((Binary, Capped))).as_deref(), Some("+bin -many"));
+        assert_eq!(
+            text(Some((Exact(1), Unavailable))).as_deref(),
+            Some("+1 -?")
+        );
     }
 
     #[test]

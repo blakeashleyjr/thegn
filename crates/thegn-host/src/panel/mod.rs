@@ -979,7 +979,8 @@ pub struct PanelData {
     /// Failed native inbox account refreshes, shown in the Notifications panel.
     pub inbox_errors: Vec<(String, String)>,
     /// Trusted descriptions of approval-request rows, keyed by source ref —
-    /// resolved off-loop with the inbox (`approval_effects::describe`).
+    /// resolved off-loop with the inbox (`approval_effects::describe_trusted`).
+    /// A missing key means the request is unverified and cannot be approved.
     pub approval_descriptions: std::collections::BTreeMap<String, String>,
     /// Approval request refs that remain pending after TTL and live-grant checks.
     pub pending_approval_refs: std::collections::HashSet<String>,

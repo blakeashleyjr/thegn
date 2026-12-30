@@ -197,7 +197,10 @@ pub(crate) fn populate_notifications(
                 .filter_map(|n| {
                     let (issue, stage, sha) =
                         thegn_core::approval_request::parse_source_ref(&n.source_ref)?;
-                    let text = crate::daemon::approval_effects::describe(db, &issue, &stage, &sha);
+                    // No entry means unverified: the panel refuses to approve it.
+                    let text = crate::daemon::approval_effects::describe_trusted(
+                        db, &issue, &stage, &sha,
+                    )?;
                     let text = thegn_core::pipeline_report::display_clip(
                         &thegn_core::pipeline_report::display_cell(&text),
                         160,

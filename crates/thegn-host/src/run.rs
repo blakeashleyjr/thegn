@@ -25606,6 +25606,25 @@ async fn event_loop<T: Terminal>(
                                 continue;
                             }
                             if let menu::MenuChoice::Confirm {
+                                tag: tag @ ("approval-approve" | "approval-reject"),
+                                arg,
+                            } = &choice
+                            {
+                                crate::handlers::approvals::resolve(
+                                    &mut model,
+                                    arg,
+                                    if *tag == "approval-approve" {
+                                        thegn_core::approval_request::Decision::Approve
+                                    } else {
+                                        thegn_core::approval_request::Decision::Reject
+                                    },
+                                    &refresh_tx,
+                                    &waker,
+                                );
+                                dirty = true;
+                                continue;
+                            }
+                            if let menu::MenuChoice::Confirm {
                                 tag: "notifications-clear-filtered",
                                 arg,
                             } = &choice
@@ -28660,7 +28679,20 @@ async fn event_loop<T: Terminal>(
                                                 &panel_ui,
                                             )
                                             .cloned();
-                                            if let Some(notification) = selected {
+                                            if let Some(n) = selected.as_ref().filter(|n| {
+                                                crate::panel::sections::notifications::is_approval(n)
+                                            }) {
+                                                crate::handlers::approvals::open(
+                                                    &mut model,
+                                                    &mut active_menu,
+                                                    n,
+                                                    None,
+                                                    current_config
+                                                        .pipeline
+                                                        .supervisor
+                                                        .approval_ttl_secs,
+                                                );
+                                            } else if let Some(notification) = selected {
                                                 let groups: Vec<(String, usize)> = session
                                                     .worktrees
                                                     .iter()
@@ -30309,7 +30341,7 @@ async fn event_loop<T: Terminal>(
                             },
                         ),
                         // `y` / `n` approve / reject the cursor row when it is an
-                        // approval request (b155 6a); `y`/`n` were free here.
+                        // approval request (b155 6a), through the detail modal.
                         (Section::Notifications, KeyCode::Char(c @ ('y' | 'n'))) => {
                             let picked = if lead_approvals_hydration.is_some() {
                                 None
@@ -30327,17 +30359,16 @@ async fn event_loop<T: Terminal>(
                                 .cloned()
                             };
                             match picked {
-                                Some(n) => crate::handlers::approvals::request_resolve(
+                                Some(n) => crate::handlers::approvals::open(
                                     &mut model,
-                                    &mut confirm_guard,
+                                    &mut active_menu,
                                     &n,
-                                    if c == 'y' {
+                                    Some(if c == 'y' {
                                         thegn_core::approval_request::Decision::Approve
                                     } else {
                                         thegn_core::approval_request::Decision::Reject
-                                    },
-                                    &refresh_tx,
-                                    &waker,
+                                    }),
+                                    current_config.pipeline.supervisor.approval_ttl_secs,
                                 ),
                                 None => model.status = "not an approval request".into(),
                             }
