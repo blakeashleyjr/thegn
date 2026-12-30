@@ -3,6 +3,44 @@
 use super::*;
 
 impl DaemonService {
+    pub(super) fn admit_layout_impl<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<u64>> {
+        Box::pin(self.admit_layout(ctx, client_id, session))
+    }
+
+    pub(super) fn apply_shared_layout_impl<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        update: LayoutUpdate,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(self.shared_layout_write(ctx, update))
+    }
+
+    pub(super) fn attach_impl<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        // The un-principled entry is the local one (in-process host, tests).
+        self.attach_as(
+            LOCAL_PRINCIPAL,
+            client_id,
+            session,
+            kind,
+            rows,
+            cols,
+            history,
+        )
+    }
+
     pub(super) fn attach_admission_impl(
         &self,
     ) -> Option<&thegn_svc::control::stream_guard::AttachAdmission> {
@@ -60,6 +98,32 @@ impl DaemonService {
         })
     }
 
+    pub(super) fn detach_impl<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, None)
+    }
+
+    pub(super) fn detach_as_impl<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(principal, client_id, session, None)
+    }
+
+    pub(super) fn detach_attachment_impl<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_attachment_as(LOCAL_PRINCIPAL, client_id, session, attachment_id)
+    }
+
     pub(super) fn detach_attachment_as_impl<'a>(
         &'a self,
         principal: &'a str,
@@ -79,6 +143,15 @@ impl DaemonService {
                 .await;
             Ok(())
         })
+    }
+
+    pub(super) fn detach_subscription_impl<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, subscription)
     }
 
     pub(super) fn detach_subscription_as_impl<'a>(
@@ -108,6 +181,10 @@ impl DaemonService {
         static ADMISSION: std::sync::LazyLock<thegn_svc::control::stream_guard::FeedAdmission> =
             std::sync::LazyLock::new(thegn_svc::control::stream_guard::AttachAdmission::feeds);
         Some(&ADMISSION)
+    }
+
+    pub(super) fn fork_impl(&self, spec: ForkSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        crate::daemon::fork::run(self, spec)
     }
 
     pub(super) fn kill_impl<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
@@ -207,6 +284,14 @@ impl DaemonService {
     pub(super) fn open_impl(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         crate::daemon::producers::rearm_debounced();
         self.open_with(spec, None)
+    }
+
+    pub(super) fn open_confined_impl(
+        &self,
+        spec: OpenSpec,
+        caller: LeadCaller,
+    ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        self.open_with(spec, Some(caller))
     }
 
     pub(super) fn paste_impl<'a>(
@@ -703,6 +788,14 @@ impl DaemonService {
                 live,
             })
         })
+    }
+
+    pub(super) fn shared_layout_impl<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        Box::pin(self.shared_layout_read(ctx, session))
     }
 
     pub(super) fn snapshot_impl<'a>(

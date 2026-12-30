@@ -3,6 +3,20 @@
 use super::*;
 
 impl DaemonService {
+    pub(super) fn automations_enable_impl(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(crate::daemon::lead_caps::automations::enable(self, req))
+    }
+
+    pub(super) fn automations_halt_impl(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(crate::daemon::lead_caps::halt::halt(self, req))
+    }
+
     pub(super) fn automations_list_impl(
         &self,
     ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::AutomationRuleInfo>>> {
@@ -45,6 +59,45 @@ impl DaemonService {
             rows.extend(crate::daemon::lead_caps::automations::list_autopilot_rules(self).await?);
             Ok(rows)
         })
+    }
+
+    pub(super) fn automations_pause_impl(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(crate::daemon::lead_caps::automations_pause::pause(
+            self, req,
+        ))
+    }
+
+    pub(super) fn automations_put_impl(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(crate::daemon::lead_caps::automations::put(self, req))
+    }
+
+    pub(super) fn automations_resume_impl(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(crate::daemon::lead_caps::automations_pause::resume(
+            self, req,
+        ))
+    }
+
+    pub(super) fn automations_rm_impl(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(crate::daemon::lead_caps::automations::rm(self, req))
+    }
+
+    pub(super) fn automations_runs_impl(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        Box::pin(crate::daemon::lead_caps::automations::runs(self, req))
     }
 
     pub(super) fn automations_test_impl(

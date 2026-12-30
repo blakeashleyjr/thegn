@@ -504,6 +504,20 @@ impl DaemonService {
         })
     }
 
+    pub(super) fn worktree_remove_impl(
+        &self,
+        req: thegn_svc::control::WorktreeRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeRemoveReply>> {
+        Box::pin(self.native_worktree_remove(req))
+    }
+
+    pub(super) fn worktree_rename_impl(
+        &self,
+        req: thegn_svc::control::WorktreeRenameReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
+        Box::pin(self.native_worktree_rename(req))
+    }
+
     pub(super) fn worktree_sandbox_profile_impl(
         &self,
         query: thegn_svc::control::SandboxProfileQuery,

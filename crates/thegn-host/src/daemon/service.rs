@@ -3699,7 +3699,8 @@ impl DaemonService {
     }
 }
 
-// ControlApi bodies by domain (THE-4491). The trait impl below only delegates.
+// ControlApi bodies by domain (THE-4491). The trait impl below only delegates for
+// these five domains; other methods may still have inline bodies.
 mod automations;
 mod dispatch;
 mod issues;
@@ -3715,7 +3716,7 @@ impl ControlApi for DaemonService {
         client_id: &'a str,
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<u64>> {
-        Box::pin(self.admit_layout(ctx, client_id, session))
+        self.admit_layout_impl(ctx, client_id, session)
     }
 
     fn apply_shared_layout<'a>(
@@ -3723,7 +3724,7 @@ impl ControlApi for DaemonService {
         ctx: &'a thegn_svc::control::auth::AuthCtx,
         update: LayoutUpdate,
     ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
-        Box::pin(self.shared_layout_write(ctx, update))
+        self.apply_shared_layout_impl(ctx, update)
     }
 
     fn attach<'a>(
@@ -3735,16 +3736,7 @@ impl ControlApi for DaemonService {
         cols: u16,
         history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
-        // The un-principled entry is the local one (in-process host, tests).
-        self.attach_as(
-            LOCAL_PRINCIPAL,
-            client_id,
-            session,
-            kind,
-            rows,
-            cols,
-            history,
-        )
+        self.attach_impl(client_id, session, kind, rows, cols, history)
     }
 
     fn attach_admission(&self) -> Option<&thegn_svc::control::stream_guard::AttachAdmission> {
@@ -3769,7 +3761,7 @@ impl ControlApi for DaemonService {
         client_id: &'a str,
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, None)
+        self.detach_impl(client_id, session)
     }
 
     fn detach_as<'a>(
@@ -3778,7 +3770,7 @@ impl ControlApi for DaemonService {
         client_id: &'a str,
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_subscription_as(principal, client_id, session, None)
+        self.detach_as_impl(principal, client_id, session)
     }
 
     fn detach_attachment<'a>(
@@ -3787,7 +3779,7 @@ impl ControlApi for DaemonService {
         session: &'a str,
         attachment_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_attachment_as(LOCAL_PRINCIPAL, client_id, session, attachment_id)
+        self.detach_attachment_impl(client_id, session, attachment_id)
     }
 
     fn detach_attachment_as<'a>(
@@ -3806,7 +3798,7 @@ impl ControlApi for DaemonService {
         session: &'a str,
         subscription: Option<u64>,
     ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, subscription)
+        self.detach_subscription_impl(client_id, session, subscription)
     }
 
     fn detach_subscription_as<'a>(
@@ -3824,7 +3816,7 @@ impl ControlApi for DaemonService {
     }
 
     fn fork(&self, spec: ForkSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
-        super::fork::run(self, spec)
+        self.fork_impl(spec)
     }
 
     fn kill<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
@@ -3852,7 +3844,7 @@ impl ControlApi for DaemonService {
         spec: OpenSpec,
         caller: LeadCaller,
     ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
-        self.open_with(spec, Some(caller))
+        self.open_confined_impl(spec, caller)
     }
 
     fn paste<'a>(&'a self, session: &'a str, text: String) -> BoxFuture<'a, ControlResult<()>> {
@@ -3949,7 +3941,7 @@ impl ControlApi for DaemonService {
         ctx: &'a thegn_svc::control::auth::AuthCtx,
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
-        Box::pin(self.shared_layout_read(ctx, session))
+        self.shared_layout_impl(ctx, session)
     }
 
     fn snapshot<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<EventFrame>> {
@@ -4026,14 +4018,14 @@ impl ControlApi for DaemonService {
         &self,
         req: thegn_svc::control::WorktreeRemoveReq,
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeRemoveReply>> {
-        Box::pin(self.native_worktree_remove(req))
+        self.worktree_remove_impl(req)
     }
 
     fn worktree_rename(
         &self,
         req: thegn_svc::control::WorktreeRenameReq,
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
-        Box::pin(self.native_worktree_rename(req))
+        self.worktree_rename_impl(req)
     }
 
     fn worktree_sandbox_profile(
@@ -4201,14 +4193,14 @@ impl ControlApi for DaemonService {
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::enable(self, req))
+        self.automations_enable_impl(req)
     }
 
     fn automations_halt(
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::halt::halt(self, req))
+        self.automations_halt_impl(req)
     }
 
     fn automations_list(
@@ -4221,35 +4213,35 @@ impl ControlApi for DaemonService {
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations_pause::pause(self, req))
+        self.automations_pause_impl(req)
     }
 
     fn automations_put(
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::put(self, req))
+        self.automations_put_impl(req)
     }
 
     fn automations_resume(
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations_pause::resume(self, req))
+        self.automations_resume_impl(req)
     }
 
     fn automations_rm(
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::rm(self, req))
+        self.automations_rm_impl(req)
     }
 
     fn automations_runs(
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::runs(self, req))
+        self.automations_runs_impl(req)
     }
 
     fn automations_test(

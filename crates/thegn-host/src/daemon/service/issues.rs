@@ -243,7 +243,7 @@ impl DaemonService {
                             match thegn_svc::issue::validate_issue_identity(&issue) {
                                 Ok(()) => Some(issue),
                                 Err(error) => {
-                                    tracing::warn!(account = %account.display_account, error = %error, "issues.list page identity rejected");
+                                    tracing::warn!(target: "thegn::daemon::service", account = %account.display_account, error = %error, "issues.list page identity rejected");
                                     None
                                 }
                             }
