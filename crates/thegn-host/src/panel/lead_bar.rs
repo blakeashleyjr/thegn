@@ -685,11 +685,7 @@ mod tests {
     fn single_row_footer_separates_mark_from_state_word() {
         with_unicode(UnicodeLevel::Ascii, || {
             let g = crate::caps::active_glyphs();
-            for state in [
-                LeadState::Idle,
-                LeadState::Working,
-                LeadState::WaitingOnYou,
-            ] {
+            for state in [LeadState::Idle, LeadState::Working, LeadState::WaitingOnYou] {
                 let mark = state.mark(g);
                 let foot = footer(&bar(state, Some(0)), 44, 12, "Alt i", "Alt I");
                 let line = text(&foot.rows[0].line);
