@@ -2697,7 +2697,10 @@ pub(super) fn confined_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::
     // The transport already refuses caller-supplied ancestry. Only a Lead
     // executor's stage launch may carry the daemon's roster metadata.
     shape.automation_origin = false;
-    if spec.agent.as_ref().is_some_and(|agent| agent.stage.is_some())
+    if spec
+        .agent
+        .as_ref()
+        .is_some_and(|agent| agent.stage.is_some())
         && spec
             .automation_origin
             .as_ref()

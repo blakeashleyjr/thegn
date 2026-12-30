@@ -40,6 +40,9 @@ pub use thegn_core::harness::SessionRecord;
 pub mod action_authz;
 pub mod auth;
 pub mod client;
+#[cfg(test)]
+#[path = "tests.rs"]
+mod control_tests;
 #[cfg(feature = "iroh")]
 pub mod direct_peer;
 pub mod http;
@@ -64,9 +67,6 @@ pub mod route_docs;
 pub mod route_types;
 pub mod routes;
 pub mod stream_guard;
-#[cfg(test)]
-#[path = "tests.rs"]
-mod control_tests;
 #[cfg(test)]
 #[path = "tests/mod.rs"]
 pub(super) mod tests;
