@@ -2190,6 +2190,18 @@
       "summary": "Expose zone choices and membership through control API; GUI parity and Mac verification remain."
     },
     {
+      "change": "enforce-own-prs-merge-gate",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4107",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Require fresh authorship proof before PR queue merge and auto-merge writes."
+    },
+    {
       "change": "extend-localization-surfaces",
       "lifecycle": "active",
       "disposition": "alpha-delivery",

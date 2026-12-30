@@ -2924,6 +2924,13 @@
       "changes": [
         "add-control-openapi-projection"
       ]
+    },
+    {
+      "issue": "THE-4107",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "enforce-own-prs-merge-gate"
+      ]
     }
   ]
 }
