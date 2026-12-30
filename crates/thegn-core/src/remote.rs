@@ -25,6 +25,7 @@ use std::time::Duration;
 /// Deadline for typed GitLoc reads, matching the thegn-svc default git read timeout.
 pub const GITLOC_READ_DEADLINE: Duration = crate::git_run::READ_DEADLINE;
 /// Remote checkout cleanup is best-effort and must not hold up a local delete.
+/// Over ssh it covers only a rename; the delete itself runs detached.
 const REMOTE_CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Sequencer files and BISECT_LOG are tiny; cap remote/provider capture so a
@@ -106,6 +107,14 @@ impl SshTarget {
         }
         v.extend(self.extra_args.iter().cloned());
         v
+    }
+
+    /// A stable name for the connection this target resolves to: equal for two
+    /// targets only when host, port and every route setting are equal (agent
+    /// forwarding does not count). The same in every process and build, so it
+    /// can key stored state.
+    pub fn connection_id(&self) -> String {
+        control_socket_name(&self.mux_key())
     }
 
     /// The connection-sharing key: every field that decides which ssh master
@@ -496,13 +505,14 @@ pub fn ssh_remote_command(script: &str) -> String {
     format!("/bin/sh -c '{body}'")
 }
 
-/// Directories prepended to PATH for remote commands that need common package
-/// manager and user-installed binaries.
-pub const REMOTE_PATH_DIRS: &str = "$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin";
+/// The PATH for remote commands that need common package manager and
+/// user-installed binaries: the remote's own PATH, with rustup's directory
+/// before it and the Homebrew, Podman installer and Nix directories after it.
+pub const REMOTE_PATH_DIRS: &str = "$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/podman/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin";
 
-/// POSIX shell statements that prepend the usual rustup, Homebrew and Nix
-/// directories to PATH for remote scripts.
-pub const REMOTE_PATH_PRELUDE: &str = "PATH=\"$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin\"; export PATH; ";
+/// POSIX shell statements that set and export [`REMOTE_PATH_DIRS`] as PATH for
+/// remote scripts. It must come before any `set -u`: `$USER` may be unset.
+pub const REMOTE_PATH_PRELUDE: &str = "PATH=\"$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/podman/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin\"; export PATH; ";
 
 /// The POSIX shell body used by the SSH wrapper. Kept separate so mosh can
 /// pass `/bin/sh`, `-c`, and the body as distinct server arguments.
@@ -941,7 +951,7 @@ impl GitLoc {
         worktree.to_string_lossy().into_owned()
     }
 
-    /// Best-effort `rm -rf` of THIS worktree's own directory on the box it lives
+    /// Best-effort removal of THIS worktree's own directory on the box it lives
     /// on (ssh remote or provider env) — the local delete path can't reach a
     /// remote checkout, so it would otherwise leak. ONLY the worktree dir is
     /// removed; the shared base image + warm volumes (labelled
@@ -950,22 +960,31 @@ impl GitLoc {
     /// lexically to the root or the login dir (`/`, `//`, `/a/..`, `.`) — never
     /// `rm -rf /`.
     ///
+    /// Over ssh the checkout is renamed to a `.thegn-trash.*` sibling and
+    /// deleted detached on the host, so a multi-GB `target/` cannot outlive the
+    /// deadline (THE-4669). A path that is not
+    /// `$HOME/thegn-worktrees/<repo>/<worktree>` on the host is refused and left
+    /// in place. A provider checkout has no seed root and is removed in place.
+    ///
     /// THE-2731: bounded by a 10 s deadline, and complete when the ssh client
     /// exits even if a `ControlPersist` mux master it spawned keeps the
-    /// inherited stdio pipes open. `Err` is for the caller to warn about; a
-    /// lingering remote dir is reclaimable via `host rm-cache`.
+    /// inherited stdio pipes open. `Err` is for the caller to warn about.
+    /// Nothing retries: a checkout that could not be renamed, or trash whose
+    /// detached delete was interrupted (a host reboot, or systemd-logind with
+    /// `KillUserProcesses=yes` ending the ssh session), stays on the host until
+    /// it is removed by hand. `host rm-cache` only forgets database state.
     pub fn remove_remote_dir(&self) -> Result<(), String> {
         let path = self.path();
         if path.is_empty() || path == "~" || !names_a_directory_below_root(&path) {
             return Ok(());
         }
-        let script = format!("rm -rf -- {}", util::sh_quote(&path));
         let command = match self {
             GitLoc::Local(_) => return Ok(()),
-            GitLoc::Remote { ssh, .. } => self.ssh_command(ssh, script),
-            GitLoc::Provider { control_prefix, .. } => {
-                self.provider_command(control_prefix, script)
-            }
+            GitLoc::Remote { ssh, .. } => self.ssh_command(ssh, trash_checkout_script(&path)?),
+            GitLoc::Provider { control_prefix, .. } => self.provider_command(
+                control_prefix,
+                format!("rm -rf -- {}", util::sh_quote(&path)),
+            ),
         };
         run_remote_cleanup(command, REMOTE_CLEANUP_DEADLINE)
     }
@@ -1010,6 +1029,7 @@ impl GitLoc {
             GitLoc::Local(p) => {
                 let mut c = Command::new("gh");
                 c.current_dir(p).args(args);
+                crate::secret_env::grant(&mut c, crate::secret_env::GH_TOKEN_VARS);
                 c
             }
             GitLoc::Remote { ssh, path } => {
@@ -1112,6 +1132,7 @@ impl GitLoc {
         argv.push(script);
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
+        crate::secret_env::hand_to_self_bridge(&mut c);
         c
     }
 
@@ -1731,6 +1752,56 @@ fn names_a_directory_below_root(path: &str) -> bool {
     depth > 0
 }
 
+/// Body of `trash_checkout_script`; expects `checkout`, `repo` and `leaf`.
+///
+/// Only the host knows its `$HOME`, so the seed root is checked there, and a
+/// symlinked seed or repo directory is refused because it could redirect the
+/// delete. The trash directory is a sibling so the rename stays on one
+/// filesystem. The delete ignores SIGHUP and holds none of the ssh session's
+/// stdio, so the session ends without waiting for it.
+const TRASH_CHECKOUT_BODY: &str = r#"
+h=$HOME
+while [ "$h" != / ] && [ "${h%/}" != "$h" ]; do h=${h%/}; done
+case $h in
+  /) seed=/thegn-worktrees ;;
+  /*) seed=$h/thegn-worktrees ;;
+  *) seed= ;;
+esac
+if [ -z "$seed" ] || [ "$checkout" != "$seed/$repo/$leaf" ] || [ -L "$seed" ] || [ -L "$seed/$repo" ]; then
+  echo "refused: $checkout is outside the thegn seed root on this host" >&2
+  exit 3
+fi
+[ -d "$seed/$repo" ] || exit 0
+cd -P -- "$seed/$repo" || exit 1
+[ -e "./$leaf" ] || [ -L "./$leaf" ] || exit 0
+trash=$(mktemp -d ./.thegn-trash.XXXXXX) || exit 1
+mv -- "./$leaf" "$trash/checkout" || { rmdir -- "$trash"; exit 1; }
+( trap '' HUP; rm -rf -- "$trash" & ) </dev/null >/dev/null 2>&1
+"#;
+
+/// The script that renames the seeded ssh checkout at `path` to trash and
+/// deletes it detached. `Err`, before anything is sent to the host, when `path`
+/// cannot be `<home>/thegn-worktrees/<repo>/<leaf>`.
+fn trash_checkout_script(path: &str) -> Result<String, String> {
+    let named = |name: &str| !matches!(name, "" | "." | "..");
+    let (repo, leaf) = path
+        .rsplit_once('/')
+        .and_then(|(parent, leaf)| {
+            let (seed, repo) = parent.rsplit_once('/')?;
+            let seeded = seed.starts_with('/') && seed.ends_with("/thegn-worktrees");
+            (seeded && named(repo) && named(leaf)).then_some((repo, leaf))
+        })
+        .ok_or_else(|| {
+            format!("remote checkout {path} is outside the thegn seed root; left in place")
+        })?;
+    Ok(format!(
+        "checkout={}; repo={}; leaf={}{TRASH_CHECKOUT_BODY}",
+        util::sh_quote(path),
+        util::sh_quote(repo),
+        util::sh_quote(leaf)
+    ))
+}
+
 fn run_remote_cleanup(mut command: Command, deadline: Duration) -> Result<(), String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let policy = crate::git_run::GitPolicy {
@@ -2132,7 +2203,9 @@ mod tests {
         assert!(REMOTE_PATH_PRELUDE.ends_with("; "));
         assert!(REMOTE_PATH_PRELUDE.contains("/opt/homebrew/bin"));
         assert!(REMOTE_PATH_PRELUDE.contains("/usr/local/bin"));
+        assert!(REMOTE_PATH_PRELUDE.contains("/opt/podman/bin"));
         assert!(REMOTE_PATH_PRELUDE.contains("$HOME/.nix-profile/bin"));
+        assert!(REMOTE_PATH_PRELUDE.contains("/etc/profiles/per-user/$USER/bin"));
         assert!(REMOTE_PATH_PRELUDE.contains("$HOME/.cargo/bin"));
         assert_eq!(
             REMOTE_PATH_PRELUDE,
@@ -3528,6 +3601,109 @@ mod tests {
             !recorded.exists(),
             "the exact recorded path must be removed"
         );
+    }
+
+    /// Run the ssh trash script locally, as the host would, with `home` as its
+    /// `$HOME` and `path_env` as its `PATH`.
+    #[cfg(unix)]
+    fn run_trash_script(home: &Path, path_env: &str, checkout: &Path) -> std::process::Output {
+        let script = trash_checkout_script(checkout.to_str().unwrap()).unwrap();
+        Command::new("sh")
+            .args(["-c", &script])
+            .envs(crate::testenv::state_env_all(home))
+            .env("PATH", path_env)
+            .output()
+            .unwrap()
+    }
+
+    /// THE-4669: the rename is synchronous and the delete is not, so a slow
+    /// `rm` neither holds the caller nor leaves the original path behind.
+    #[cfg(unix)]
+    #[test]
+    fn trashed_checkout_is_gone_at_once_and_deleted_later() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let repo = home.join("thegn-worktrees/app");
+        let checkout = repo.join("feat-0123abcd");
+        let sibling = repo.join("other-0123abcd");
+        std::fs::create_dir_all(checkout.join("target")).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        // An `rm` that blocks until the gate exists (or the fixture is dropped).
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gate = root.path().join("gate");
+        let slow_rm = bin.join("rm");
+        let real_rm = util::which_path("rm").unwrap();
+        std::fs::write(
+            &slow_rm,
+            format!(
+                "#!/bin/sh\nwhile [ -d {} ] && [ ! -e {} ]; do sleep 0.05; done\nexec {} \"$@\"\n",
+                util::sh_quote(home.to_str().unwrap()),
+                util::sh_quote(gate.to_str().unwrap()),
+                util::sh_quote(&real_rm),
+            ),
+        )
+        .unwrap();
+        crate::fsperm::make_executable_for_test(&slow_rm).unwrap();
+        let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let entries = || std::fs::read_dir(&repo).unwrap().count();
+
+        // Returning at all proves the script did not wait for the gated `rm`.
+        let output = run_trash_script(&home, &path_env, &checkout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!checkout.exists(), "the original path must be gone");
+        assert_eq!(entries(), 2, "the trash waits next to the sibling");
+
+        std::fs::write(&gate, "").unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while entries() > 1 {
+            assert!(
+                std::time::Instant::now() < until,
+                "the trash was not removed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sibling.is_dir(), "a sibling checkout must remain");
+
+        let again = run_trash_script(&home, &path_env, &checkout);
+        assert!(again.status.success(), "an absent checkout is not an error");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_refuses_checkouts_outside_the_seed_root() {
+        // Wrong shape: refused before anything reaches the transport.
+        for path in [
+            "/srv/repo",
+            "/home/u/thegn-worktrees/slug",
+            "/home/u/thegn-worktrees/app/..",
+            "/home/u/thegn-worktrees/app/",
+            "/home/u/thegn-worktrees/../x",
+            "thegn-worktrees/app/feat",
+        ] {
+            let loc = GitLoc::Remote {
+                ssh: SshTarget::plain("nobody@127.0.0.1".into(), 1, false),
+                path: path.to_string(),
+            };
+            let error = loc.remove_remote_dir().expect_err(path);
+            assert!(error.contains("outside the thegn seed root"), "{error}");
+        }
+
+        // Right shape, but not under this host's `$HOME`, or reached through a
+        // symlinked repo directory: refused on the host.
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let foreign = root.path().join("other/thegn-worktrees/app/feat");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::create_dir_all(home.join("thegn-worktrees")).unwrap();
+        let linked_repo = home.join("thegn-worktrees/app");
+        std::os::unix::fs::symlink(foreign.parent().unwrap(), &linked_repo).unwrap();
+        let path_env = std::env::var("PATH").unwrap();
+        for checkout in [foreign.clone(), linked_repo.join("feat")] {
+            let output = run_trash_script(&home, &path_env, &checkout);
+            assert_eq!(output.status.code(), Some(3), "{output:?}");
+            assert!(foreign.is_dir(), "{} was removed", checkout.display());
+        }
     }
 
     #[cfg(unix)]

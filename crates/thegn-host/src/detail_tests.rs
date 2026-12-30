@@ -169,6 +169,39 @@ fn disk_badge_shows_free_used_total_and_worktree_rows() {
     }
 }
 
+/// Regression: bytes on an SSH host were added to this machine's disk totals.
+#[test]
+fn disk_badge_totals_leave_out_worktrees_on_other_hosts() {
+    let mut model = FrameModel::default();
+    let gib = 1024i64 * 1024 * 1024;
+    let status = &mut model.sidebar_status;
+    status
+        .disk_sizes
+        .insert("/wt/near".into(), (5 * gib, 3 * gib));
+    status
+        .disk_sizes
+        .insert("/wt/far".into(), (40 * gib, 30 * gib));
+    status.disk_remote.insert("/wt/far".into());
+    let ov = open_detail_for(
+        &BarItemId::Badge(BarBadge::DiskWarn),
+        item_at(39),
+        &model,
+        &StatusCtx::new_for_test(&TelemetryHistory::default()),
+    )
+    .expect("disk badge opens a modal");
+    match ov.content {
+        DetailContent::KeyVal(kv) => {
+            let rows: Vec<(&str, &str)> = kv
+                .pairs
+                .iter()
+                .map(|(k, v, _)| (k.as_str(), v.as_str()))
+                .collect();
+            assert_eq!(rows, [("worktrees", "5GB"), ("reclaimable", "3GB")]);
+        }
+        _ => panic!("expected a keyval"),
+    }
+}
+
 #[test]
 fn statusbar_item_opens_above_itself() {
     let model = model_cpu(10);

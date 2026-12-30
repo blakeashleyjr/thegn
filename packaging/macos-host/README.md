@@ -16,6 +16,8 @@ server: it adds nothing to the serve contract and passes the same options the se
 - **Agent:** `~/Library/LaunchAgents/com.github.blakeashleyjr.thegn-serve.plist`, loaded into the
   user's `gui/<uid>` domain. `RunAtLoad` starts it at login. `KeepAlive` restarts it after any exit,
   with `ThrottleInterval` (10 s) between restarts. `Umask` 077 keeps new files owner-only.
+  `ProcessType` is `Standard`, because launchd limits the resources of `Background` jobs and the
+  server hosts interactive panes, agents and builds.
 - **Instance paths:** `~/.thegn-serve/state` (`XDG_STATE_HOME`), `~/.thegn-serve/config`
   (`THEGN_CONFIG_DIR`), `~/.thegn-serve/home` (`THEGN_DIR`) and `~/.thegn-serve/runtime`
   (`XDG_RUNTIME_DIR`), all mode 0700. These are kept apart from an interactive thegn on the same

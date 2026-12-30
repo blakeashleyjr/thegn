@@ -380,6 +380,11 @@ pub enum PaneEvent {
     /// A fresh daemon open could not reach or start the daemon before creating
     /// a session. The loop can safely respawn this pane in-process.
     DaemonOpenFailed(u32, String),
+    /// Pane `id` lost its session because the local pane daemon died. Sent as
+    /// soon as the loss is confirmed, before the pane's `SessionFallback`,
+    /// `DaemonOpenFailed` or `Exit`; all panes of one outage carry the same
+    /// notice.
+    DaemonOutage(u32, Arc<crate::pane_recovery::DaemonOutage>),
 }
 
 /// Inputs needed to replace a fresh daemon pane with an in-process PTY.
@@ -462,6 +467,10 @@ pub struct PtyPane {
     /// Restore payload applied when this pane's warm reattach degrades to a
     /// fresh session (see [`PaneEvent::SessionFallback`]).
     fallback_restore: Option<FallbackRestore>,
+    /// The pane's session died with the local daemon and the pane has no new
+    /// one yet. The outage status speaks for it, so its fallback or exit must
+    /// not replace that status with a generic one.
+    lost_to_outage: bool,
     in_process_fallback: Option<InProcessSpawn>,
     /// Predictive local-echo state — instant keystroke echo on a high-latency
     /// remote pane (the srtt gate auto-enables only on a slow link). See `predict`.
@@ -789,6 +798,7 @@ impl PtyPane {
             pid_cell: None,
             reach: Arc::new(ReachCell::new(SessionReach::Live)),
             fallback_restore: None,
+            lost_to_outage: false,
             in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
             predict_clock: std::time::Instant::now(),
@@ -931,6 +941,7 @@ impl PtyPane {
             pid_cell: Some(pid_cell),
             reach,
             fallback_restore: None,
+            lost_to_outage: false,
             in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
             predict_clock: std::time::Instant::now(),
@@ -1103,6 +1114,14 @@ impl PtyPane {
     #[cfg(test)]
     pub(crate) fn detach_flag_handle(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         self.detach_on_drop.clone()
+    }
+
+    pub(crate) fn set_lost_to_outage(&mut self, lost: bool) {
+        self.lost_to_outage = lost;
+    }
+
+    pub(crate) fn lost_to_outage(&self) -> bool {
+        self.lost_to_outage
     }
 
     /// Stash the restore payload for a possible reattach fallback (set at
@@ -1661,6 +1680,7 @@ impl PtyPane {
             pid_cell: Some(Arc::new(std::sync::atomic::AtomicU32::new(0))),
             reach: Arc::new(ReachCell::new(SessionReach::Live)),
             fallback_restore: None,
+            lost_to_outage: false,
             in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
             predict_clock: std::time::Instant::now(),
@@ -1931,6 +1951,7 @@ async fn relay_exec_owned(
         attach = is_attach,
         "native exec: opening interactive session"
     );
+    source.share_pid_cell(&pid_cell);
     let mut fell_back = false;
     let persistent = source.outlives_outage();
     // The exit reported when the start fails. It has no code when the session
@@ -1985,6 +2006,8 @@ async fn relay_exec_owned(
                     target: "thegn::sandbox", pane = id, sandbox = %sandbox_id, session = %session,
                     "persisted session is authoritatively absent; opening a FRESH session (the previous shell's state is gone)"
                 );
+                report_daemon_outage(id, source.as_ref(), &tx).await;
+                wake();
                 // Prepare a replacement only after this exact session is known absent.
                 let spec = if let Some(spec) = reopen_spec.as_ref() {
                     Ok(spec.clone())
@@ -2230,7 +2253,10 @@ async fn relay_exec_owned(
                                 // cannot signal a recycled process group while
                                 // recovery is in flight or has exhausted.
                                 pid_cell.store(0, std::sync::atomic::Ordering::Relaxed);
+                                // The loss is final whatever the reopen does.
+                                report_daemon_outage(id, source.as_ref(), &tx).await;
                                 reach.set(SessionReach::Gone);
+                                wake();
                                 true
                             }
                             crate::pane_recovery::Recovery::Cancelled => {
@@ -2329,6 +2355,21 @@ async fn relay_exec_owned(
                             // Same health feedback as a failed initial open, so
                             // `exec=auto` panes fall back during the cooldown.
                             source.report_health(false);
+                            if error
+                                .downcast_ref::<crate::daemon::client::DaemonUnreachable>()
+                                .is_some()
+                            {
+                                // The local daemon died and could not be
+                                // restarted. No session was created, so the
+                                // loop may respawn the pane in-process under
+                                // the same id, which keeps its split leaf.
+                                let failed = PaneEvent::DaemonOpenFailed(id, format!("{error:#}"));
+                                if tx.send(failed).await.is_err() {
+                                    tracing::debug!(target: "thegn::daemon", pane = id, "event loop gone before the daemon failure was reported");
+                                }
+                                wake();
+                                return;
+                            }
                             if !source.retry_open_after_error(&error) {
                                 tracing::warn!(
                                     target: "thegn::sandbox",
@@ -2361,6 +2402,19 @@ async fn relay_exec_owned(
                 return;
             }
         }
+    }
+}
+
+/// Tell the loop which daemon outage took this pane's session, if one did.
+async fn report_daemon_outage(
+    id: u32,
+    source: &dyn crate::pane_source::ExecSource,
+    tx: &tokio_mpsc::Sender<PaneEvent>,
+) {
+    if let Some(outage) = source.take_daemon_outage()
+        && tx.send(PaneEvent::DaemonOutage(id, outage)).await.is_err()
+    {
+        tracing::debug!(target: "thegn::daemon", pane = id, "event loop gone before the daemon outage was reported");
     }
 }
 
@@ -2590,7 +2644,7 @@ pub fn drain_until_exit(
             Ok(PaneEvent::Exit(..)) => return true,
             Ok(PaneEvent::DaemonOpenFailed(..)) => return true,
             Ok(PaneEvent::Reattached(_)) => pane.mark_output_solicited(),
-            Ok(PaneEvent::SessionFallback(_)) => {}
+            Ok(PaneEvent::SessionFallback(_) | PaneEvent::DaemonOutage(..)) => {}
             Err(TryRecvError::Disconnected) => return false,
             Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(2)),
         }
@@ -2859,12 +2913,15 @@ mod tests {
                 server_launch: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
-                last_client: Mutex::new(Some(thegn_svc::control::client::ControlClient::new(
-                    thegn_svc::control::client::ControlAddr::Tcp {
-                        addr,
-                        token: "fixture-token".into(),
-                    },
-                ))),
+                last_client: Mutex::new(crate::daemon::outage::PinnedDaemon {
+                    client: Some(thegn_svc::control::client::ControlClient::new(
+                        thegn_svc::control::client::ControlAddr::Tcp {
+                            addr,
+                            token: "fixture-token".into(),
+                        },
+                    )),
+                    ..Default::default()
+                }),
                 client_id: crate::daemon::client::pane_client_id(),
             },
             first_frames: Mutex::new(Some(first_frames)),
@@ -4965,6 +5022,135 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no Exit follows the typed event");
     }
 
+    /// A daemon-backed pane whose daemon died: reattach fails, the old session
+    /// is absent, and `opens` holds the outcome of each open, last one first.
+    /// An open past its end reports the daemon unreachable.
+    struct DeadDaemonSource {
+        opens: Mutex<Vec<Result<ExecSession>>>,
+        outage: Mutex<Option<Arc<crate::pane_recovery::DaemonOutage>>>,
+    }
+
+    impl crate::pane_source::ExecSource for DeadDaemonSource {
+        fn open<'a>(
+            &'a self,
+            _spec: &'a thegn_svc::provider::ExecSpec,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            let next = self.opens.lock().unwrap().pop();
+            Box::pin(async move {
+                next.unwrap_or_else(|| {
+                    Err(anyhow::anyhow!("did not come up")
+                        .context(crate::daemon::client::DaemonUnreachable))
+                })
+            })
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _session: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> futures::future::BoxFuture<'a, Result<ExecSession>> {
+            Box::pin(async { Err(anyhow::anyhow!("connection refused")) })
+        }
+
+        fn session_absent<'a>(
+            &'a self,
+            _session: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+
+        fn take_daemon_outage(&self) -> Option<Arc<crate::pane_recovery::DaemonOutage>> {
+            self.outage.lock().unwrap().take()
+        }
+    }
+
+    async fn relay_events_after_daemon_death(
+        reopen: Option<Result<ExecSession>>,
+    ) -> Vec<PaneEvent> {
+        // Its frame sender is already gone, so the first session drops at once.
+        let (first, _, _first_control) = scripted_session("old-sid");
+        let outage = crate::pane_recovery::DaemonOutage::default();
+        outage.settle(1, None);
+        let source = Arc::new(DeadDaemonSource {
+            opens: Mutex::new(reopen.into_iter().chain([Ok(first)]).collect()),
+            outage: Mutex::new(Some(Arc::new(outage))),
+        });
+        let (events, mut rx) = tokio_mpsc::channel(8);
+        let (_controls, ctrl_rx) = tokio_mpsc::channel(8);
+        let relay = tokio::spawn(relay_exec(
+            9,
+            source,
+            "daemon".into(),
+            "local".into(),
+            ExecOpen::Open(sh_spec()),
+            events,
+            None,
+            ctrl_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ));
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("relay reports the dead daemon")
+                .expect("relay keeps its channel until it reported");
+            seen.push(event);
+        }
+        relay.abort();
+        seen
+    }
+
+    #[tokio::test]
+    async fn dead_daemon_reopen_reports_the_outage_then_the_fallback() {
+        let (replacement, _frames, _control) = scripted_session("new-sid");
+        let events = relay_events_after_daemon_death(Some(Ok(replacement))).await;
+        assert!(matches!(&events[0], PaneEvent::DaemonOutage(9, outage)
+            if outage.message() == "pane daemon stopped unexpectedly; 1 session lost"));
+        assert!(matches!(events[1], PaneEvent::SessionFallback(9)));
+    }
+
+    /// The replacement daemon came up but refused the session: the pane ends,
+    /// and the outage is still named before it does.
+    #[tokio::test]
+    async fn dead_daemon_reopen_that_is_rejected_still_reports_the_outage() {
+        let rejected = Err(anyhow::anyhow!("session limit reached"));
+        let events = relay_events_after_daemon_death(Some(rejected)).await;
+        assert!(matches!(&events[0], PaneEvent::DaemonOutage(9, _)));
+        assert!(matches!(events[1], PaneEvent::Exit(9, None)));
+    }
+
+    /// While a pane waits for the shared restart, a worktree delete must find
+    /// nothing to signal: the session child is dead and its pid can be reused.
+    #[test]
+    fn a_withdrawn_pid_leaves_nothing_for_a_worktree_delete_to_signal() {
+        let (control, _control_rx) = tokio_mpsc::channel::<ExecControl>(8);
+        let pane = PtyPane::test_daemon_stream(control, "old-sid".into(), 24, 80);
+        let cell = pane.pid_cell.clone().expect("a stream pane caches a pid");
+        cell.store(4242, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            pane.delete_stop(),
+            Some(crate::worktree_lifecycle::PaneStop::Group(4242))
+        ));
+
+        // What the daemon source does through `share_pid_cell` before waiting.
+        cell.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(pane.live_pid(), None);
+        assert!(pane.delete_stop().is_none());
+    }
+
+    /// `Exit(None)` here would remove a split pane's leaf and say "Pane
+    /// crashed"; the typed failure keeps the leaf and names the daemon.
+    #[tokio::test]
+    async fn dead_daemon_that_cannot_restart_asks_for_an_in_process_pane() {
+        let events = relay_events_after_daemon_death(None).await;
+        assert!(matches!(events[0], PaneEvent::DaemonOutage(9, _)));
+        assert!(matches!(&events[1], PaneEvent::DaemonOpenFailed(9, reason)
+            if reason.contains("pane daemon unreachable") && reason.contains("did not come up")));
+    }
+
     #[tokio::test]
     async fn selected_peer_health_failure_emits_output_and_exit() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5359,7 +5545,10 @@ mod tests {
                 server_launch: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
-                last_client: Mutex::new(Some(ControlClient::new(addr))),
+                last_client: Mutex::new(crate::daemon::outage::PinnedDaemon {
+                    client: Some(ControlClient::new(addr)),
+                    ..Default::default()
+                }),
                 client_id: crate::daemon::client::pane_client_id(),
             },
         });

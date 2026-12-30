@@ -1230,6 +1230,34 @@ fn disk_clean_confirms_and_queues_an_off_loop_action() {
     );
 }
 
+/// Regression: `x` on a worktree seeded onto an SSH host cleaned the local
+/// checkout and dropped the cached remote size.
+#[test]
+fn disk_clean_refuses_a_worktree_on_another_host() {
+    let screen = Rect::full(120, 40);
+    let mut model = model_with(full_snap());
+    let path = "/tmp/wt/feature".to_string();
+    model
+        .sidebar_status
+        .disk_sizes
+        .insert(path.clone(), (5 << 30, 3 << 30));
+    model.sidebar_status.disk_remote.insert(path);
+    let hist = history(120, NOW_MS);
+    let mut ov = open_tab(MonitorTab::Disk, &model, &hist, screen);
+    assert_eq!(ov.disk_rows.len(), 1);
+    ch(&mut ov, 'x');
+    assert!(ov.confirm.is_none());
+    assert!(
+        ov.status
+            .as_deref()
+            .is_some_and(|status| status.contains("another host")),
+        "{:?}",
+        ov.status
+    );
+    ch(&mut ov, 'y');
+    assert_eq!(ov.take_action(), None);
+}
+
 // --- The row cursor and the viewport that follows it ---------------------
 //
 // These are the tests for the safety property, not for a look: `x` on

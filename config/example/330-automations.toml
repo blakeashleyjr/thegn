@@ -7,8 +7,10 @@ max_concurrent = 2          # bounded off-loop actions (1..16)
 queue_capacity = 64         # pending action plans before overflow drops (1..1024)
 action_timeout_secs = 300   # per-action deadline (1..3600)
 audit_retention_per_rule = 200 # newest audit rows retained per rule (1..10000)
-max_concurrent_lanes = 2    # automation-started lanes active at once (0..64; 0 = none)
-max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = none)
+# One lane budget for every launcher: automation, the Lead and tracked
+# `thegn agent run --track`. 0 stops automation and the Lead, not the operator.
+max_concurrent_lanes = 40   # lanes active at once (0..64)
+max_spawns_per_day = 200    # new lanes and sessions per rolling 24 h (0..1000); later stages are free
 
 # One rule is exactly one normalized event (`when`) and one catalog action
 # (`then.cap`). Rules run in file order. Unknown events/caps/params, duplicate or
@@ -113,8 +115,8 @@ max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = n
 # queue_capacity = 64
 # action_timeout_secs = 300
 # audit_retention_per_rule = 200
-# max_concurrent_lanes = 2
-# max_spawns_per_day = 12
+# max_concurrent_lanes = 40
+# max_spawns_per_day = 200
 # [[profiles.work.automations.rules]]
 # name = "profile-rule"
 # enabled = true
