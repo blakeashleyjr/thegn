@@ -320,6 +320,25 @@ they run in an interactive pane and are not sent to its program.
 - **THEN** the pane's visible screen is copied to the clipboard
 - **AND** the chord is not sent to the PTY
 
+### Requirement: The Android shell uses the system clipboard
+
+On Android the graphical client SHALL read and write the operating system's
+clipboard for paste and copy, off the event loop. The touch accessory row SHALL
+offer a Paste key that behaves as the ordinary paste action. A read or write
+that fails SHALL be reported to the user as a notice.
+
+#### Scenario: Paste text copied in another app
+
+- **WHEN** the user copies text in another app, returns to an interactive pane
+  and taps Paste in the accessory row
+- **THEN** the text is pasted into the focused pane
+- **AND** it is bracketed when the pane's program enabled bracketed paste
+
+#### Scenario: Copy a pane selection to another app
+
+- **WHEN** the user copies a pane selection
+- **THEN** the text is on the system clipboard and pastes into another app
+
 ### Requirement: The GUI selects and persists a local monospace family
 
 The GUI SHALL offer locally discovered monospace families through the

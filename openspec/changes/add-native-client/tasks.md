@@ -391,6 +391,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       two-finger scrollback and pinch input path with deterministic fixtures.
       Packaging, device qualification, soft-keyboard accessory keys and
       safe-area insets remain under THE-2494.
+      THE-4642 adds the Paste key and the Android system clipboard; the
+      emulator check of both directions and the iOS clipboard are still open.
 - [ ] 8.3 Adaptive layout: one zone at a time on narrow screens.
       THE-2544 verifies touch navigation between the terminal, sidebar and
       panel when the narrow layout shows one zone at a time.

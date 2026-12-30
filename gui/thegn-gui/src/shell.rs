@@ -541,7 +541,7 @@ pub struct Shell {
     keys: keys::ChordGate,
     /// The one clipboard read that may be in flight, with its deadline.
     clip: ClipboardGate,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     clip_thread: Option<clipboard::ClipThread>,
     ime: ImeState,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -748,7 +748,7 @@ impl Shell {
         });
         #[cfg(target_arch = "wasm32")]
         let web_ime = crate::web_ime::HiddenInput::new(proxy.clone()).ok();
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         let clip_thread = match clipboard::ClipThread::spawn(proxy.clone()) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -798,7 +798,7 @@ impl Shell {
             facts_at: None,
             keys,
             clip: ClipboardGate::default(),
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             clip_thread,
             ime: ImeState::default(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -1766,7 +1766,7 @@ impl Shell {
                 return;
             }
         };
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         match &self.clip_thread {
             Some(t) => t.read(id),
             None => {
@@ -1789,7 +1789,7 @@ impl Shell {
             });
             let _ = event_loop;
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(target_os = "ios")]
         {
             self.clip.finish(id);
             let fx = self
@@ -1906,7 +1906,7 @@ impl Shell {
 
     /// Set the system clipboard (a user copy or an allowed OSC 52 store).
     fn write_clipboard(&mut self, text: String) {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         {
             // The worker posts the outcome notice; a missing or dead worker
             // is an error the user must see, not a silent drop.
@@ -1931,7 +1931,7 @@ impl Shell {
                 let _ = proxy.send_event(UserEvent::Notice(clipboard::write_notice(result, chars)));
             });
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = text;
             self.app.notice = Some("copy: clipboard unavailable".into());
@@ -3117,6 +3117,10 @@ pub fn run_android(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
+    // Without it the clipboard worker answers "clipboard unavailable".
+    if let Err(e) = clipboard::android::init(app.vm_as_ptr(), app.activity_as_ptr()) {
+        log::error!("could not reach the Android clipboard: {e}");
+    }
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     builder.with_android_app(app);
     let event_loop = builder.build()?;
