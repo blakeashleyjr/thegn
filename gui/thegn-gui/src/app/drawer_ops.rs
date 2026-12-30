@@ -27,10 +27,13 @@
 //!
 //! # Where it may run
 //!
-//! The daemon runs the program on the host, outside the worktree's sandbox.
-//! Before a launch the worktree's pinned isolation profile is read
-//! (`worktrees.sandbox_profile`); a sealed worktree, or a read that fails,
-//! refuses the drawer. An attach to a session already recorded needs no read.
+//! The driver launches the program by its daemon catalog id, which keeps it in
+//! the worktree's sandbox. A program the daemon has no entry for (often the file
+//! manager) runs on the host instead, and the drawer cannot tell which before it
+//! asks, so it stays conservative: before a launch the worktree's pinned
+//! isolation profile is read (`worktrees.sandbox_profile`); a sealed worktree,
+//! or a read that fails, refuses the drawer. An attach to a session already
+//! recorded needs no read.
 //!
 //! What is deliberately narrower than the TUI's drawer: the occupants are a
 //! fixed pair (the file manager and lazygit); there is no private file-manager
@@ -61,12 +64,25 @@ pub const OCCUPANTS: [&str; 2] = [FILES, LAZYGIT];
 
 /// What the drawer actions say with no worktree to open one in.
 pub const NO_WORKTREE: &str = "Drawer: open a worktree first";
-/// What a sealed worktree is told: the drawer's program would run on the host.
-pub const SEALED_REFUSAL: &str = "Drawers run on the host; not available in a sealed worktree";
 
 /// Whether a pinned profile's wire name is a sealed one.
 pub fn is_sealed(profile: &str) -> bool {
     profile.starts_with("sealed")
+}
+
+/// Why a program that would run on the host may not open in a worktree with
+/// this profile read: the worktree is sealed, or nobody can say that it is not.
+/// `subject` is the program and its verb ("Drawers run", "yazi runs").
+pub fn host_refusal(subject: &str, profile: &Result<Option<String>, String>) -> Option<String> {
+    match profile {
+        Ok(profile) if !profile.as_deref().is_some_and(is_sealed) => None,
+        Ok(_) => Some(format!(
+            "{subject} on the host; not available in a sealed worktree"
+        )),
+        Err(why) => Some(format!(
+            "Not opened: could not read this worktree's isolation profile ({why}), and {subject} on the host"
+        )),
+    }
 }
 
 /// The occupant's name as a picker row and the drawer header say it.
@@ -384,19 +400,12 @@ impl App {
         if !reading {
             return false;
         }
-        match result {
-            Ok(profile) if !profile.as_deref().is_some_and(is_sealed) => {
+        match host_refusal("Drawers run", result) {
+            None => {
                 self.drawer.gate = Some(Gate::Allowed(worktree.to_string()));
                 self.sync_drawer(fx);
             }
-            Ok(_) => self.refuse_drawer(worktree, SEALED_REFUSAL.to_string(), fx),
-            Err(why) => self.refuse_drawer(
-                worktree,
-                format!(
-                    "Drawer: could not read this worktree's isolation profile ({why}); drawers run on the host, so it was not opened"
-                ),
-                fx,
-            ),
+            Some(why) => self.refuse_drawer(worktree, why, fx),
         }
         true
     }

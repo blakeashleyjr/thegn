@@ -73,6 +73,10 @@ struct State {
     view_revs: HashMap<String, u64>,
     git_calls: Vec<String>,
     launch_requests: Vec<thegn_proto::control_dto::LaunchOpenReq>,
+    /// The `[[tools]]` names the daemon's launch catalog has.
+    catalog_tools: BTreeSet<String>,
+    /// Every raw `sessions.open` body, as sent.
+    raw_opens: Vec<thegn_proto::control_dto::OpenSpec>,
     /// One scripted answer per matching request, consumed in order.
     faults: Vec<Fault>,
     /// Every HTTP request seen: method, route, and the deadline the client
@@ -300,6 +304,7 @@ impl Daemon {
             ("POST", "/v1/sessions") => {
                 let spec: thegn_proto::control_dto::OpenSpec =
                     serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                st.raw_opens.push(spec.clone());
                 st.opened += 1;
                 let info = SessionInfo {
                     id: format!("live-{}", st.opened),
@@ -320,6 +325,43 @@ impl Daemon {
                 let request: thegn_proto::control_dto::LaunchOpenReq =
                     serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
                 st.launch_requests.push(request.clone());
+                if request.id == "shell" {
+                    st.opened += 1;
+                    let info = SessionInfo {
+                        id: format!("live-{}", st.opened),
+                        worktree: Some(request.worktree.clone()),
+                        program: "sh".into(),
+                        cwd: Some(request.worktree),
+                        rows: request.rows,
+                        cols: request.cols,
+                        attached_clients: 1,
+                        ..Default::default()
+                    };
+                    st.sessions.push(info.clone());
+                    st.changed("sessions");
+                    st.changed("status");
+                    let reply = thegn_proto::control_dto::LaunchOpenReply {
+                        sessions: vec![thegn_proto::control_dto::SessionInfo {
+                            id: info.id,
+                            worktree: info.worktree,
+                            program: info.program,
+                            cwd: info.cwd,
+                            rows: info.rows,
+                            cols: info.cols,
+                            attached_clients: 1,
+                            ..Default::default()
+                        }],
+                        split: false,
+                    };
+                    return json(200, serde_json::to_value(reply).unwrap());
+                }
+                let known = request.id.strip_prefix("tool:");
+                if !known.is_some_and(|name| st.catalog_tools.contains(name)) {
+                    return json(
+                        404,
+                        serde_json::json!({ "error": "unknown launch catalog id", "code": "not_found" }),
+                    );
+                }
                 let reply = thegn_proto::control_dto::LaunchOpenReply {
                     sessions: vec![thegn_proto::control_dto::SessionInfo {
                         id: "reply-only-lazygit".into(),
@@ -991,6 +1033,7 @@ fn assert_live_scenario(m: &[&'static str], daemon: &Daemon) {
 }
 
 mod robust;
+mod worktree_opens;
 
 #[test]
 fn the_demo_driver_passes_the_scenario() {
@@ -1327,6 +1370,12 @@ fn an_advertised_but_refused_view_socket_falls_back_to_polling() {
 #[test]
 fn launch_reply_keeps_its_id_even_before_the_sessions_topic_lists_it() {
     let daemon = scripted(Daemons::Stream);
+    daemon
+        .0
+        .lock()
+        .unwrap()
+        .catalog_tools
+        .insert("lazygit".into());
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();

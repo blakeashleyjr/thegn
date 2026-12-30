@@ -41,6 +41,13 @@ plaintext connections to non-loopback addresses unless
 `--allow-plaintext-remote` is set. Use that opt-in only on a trusted private
 network. See [[daemon-and-sessions]] for serving, pairing scopes, and approval.
 
+New shells, splits, lazygit and editor tabs in a worktree are started by the
+service, inside that worktree's sandbox. This needs the `exec` scope: with a
+`read,write` token the pane says so and nothing opens. To keep a tool in the
+sandbox, add a `[[tools]]` entry with that name (`lazygit`, `editor`). Without
+one the tool runs on the service's host, and is refused when the worktree is
+pinned to a `sealed` profile or the profile cannot be read.
+
 ## Connect the terminal UI to a served daemon
 
 The terminal UI can use the same remote control API. Forward the serve port
