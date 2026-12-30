@@ -384,6 +384,24 @@ Expired typed input MUST be reported as discarded, and input whose application
 cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
 may be retried only when the daemon advertises `idempotency.v1`, using one key
 for that logical operation; unkeyed mutations MUST NOT be retried.
+A refused WebSocket upgrade MUST be reported with the daemon's status, stable
+error code and message, as an ordinary call is, and reading its body MUST be
+bounded in size and time.
+
+#### Scenario: A revoked token opens a stream
+
+- **WHEN** the daemon refuses an event or view socket with `unauthorized`
+- **THEN** the client reports the token as rejected and stops retrying
+
+#### Scenario: A token awaiting approval opens the event stream
+
+- **WHEN** the daemon refuses the event socket with `pending_approval`
+- **THEN** the client shows that it is waiting for approval and keeps retrying
+
+#### Scenario: A refused upgrade has an unusable body
+
+- **WHEN** the body of a refused upgrade is oversized, stalled or not JSON
+- **THEN** the client still reports the HTTP status
 
 #### Scenario: A phone returns from the background
 
