@@ -263,7 +263,7 @@
       "method": "GET",
       "path": "/v1/ci/logs",
       "req": {
-        "inline": "{worktree, run, job, tail_lines}"
+        "$ref": "#/types/CiLogsQuery"
       },
       "reply": {
         "$ref": "#/types/CiLogsReply"
@@ -550,17 +550,6 @@
       }
     },
     {
-      "cap": "issues.create",
-      "method": "POST",
-      "path": "/v1/issues",
-      "req": {
-        "inline": "{IssueDraft}"
-      },
-      "reply": {
-        "inline": "{Issue}"
-      }
-    },
-    {
       "cap": "issues.list",
       "method": "GET",
       "path": "/v1/issues",
@@ -569,6 +558,17 @@
       },
       "reply": {
         "inline": "{issues, cursor, complete, incomplete}"
+      }
+    },
+    {
+      "cap": "issues.create",
+      "method": "POST",
+      "path": "/v1/issues",
+      "req": {
+        "inline": "{IssueDraft}"
+      },
+      "reply": {
+        "inline": "{Issue}"
       }
     },
     {
@@ -782,6 +782,15 @@
       }
     },
     {
+      "cap": "pairings.list",
+      "method": "GET",
+      "path": "/v1/pairings",
+      "req": null,
+      "reply": {
+        "inline": "{pairings}"
+      }
+    },
+    {
       "cap": "pairings.issue",
       "method": "POST",
       "path": "/v1/pairings",
@@ -790,15 +799,6 @@
       },
       "reply": {
         "inline": "{pairing_id, code, scopes, expires_at}"
-      }
-    },
-    {
-      "cap": "pairings.list",
-      "method": "GET",
-      "path": "/v1/pairings",
-      "req": null,
-      "reply": {
-        "inline": "{pairings}"
       }
     },
     {
@@ -1295,6 +1295,15 @@
       }
     },
     {
+      "cap": "workspaces.list",
+      "method": "GET",
+      "path": "/v1/workspaces",
+      "req": null,
+      "reply": {
+        "inline": "{workspaces:[WorkspaceInfo]}"
+      }
+    },
+    {
       "cap": "workspaces.add",
       "method": "POST",
       "path": "/v1/workspaces",
@@ -1303,15 +1312,6 @@
       },
       "reply": {
         "$ref": "#/types/WorkspaceInfo"
-      }
-    },
-    {
-      "cap": "workspaces.list",
-      "method": "GET",
-      "path": "/v1/workspaces",
-      "req": null,
-      "reply": {
-        "inline": "{workspaces:[WorkspaceInfo]}"
       }
     },
     {
@@ -1326,6 +1326,15 @@
       }
     },
     {
+      "cap": "worktrees.list",
+      "method": "GET",
+      "path": "/v1/worktrees",
+      "req": null,
+      "reply": {
+        "inline": "{worktrees:[WorktreeInfo]}"
+      }
+    },
+    {
       "cap": "worktrees.create",
       "method": "POST",
       "path": "/v1/worktrees",
@@ -1334,15 +1343,6 @@
       },
       "reply": {
         "$ref": "#/types/WorktreeInfo"
-      }
-    },
-    {
-      "cap": "worktrees.list",
-      "method": "GET",
-      "path": "/v1/worktrees",
-      "req": null,
-      "reply": {
-        "inline": "{worktrees:[WorktreeInfo]}"
       }
     },
     {
@@ -1606,6 +1606,9 @@
     },
     "CiRunsReply": {
       "$ref": "#/definitions/CiRunsReply"
+    },
+    "CiLogsQuery": {
+      "$ref": "#/definitions/CiLogsQuery"
     },
     "EmptyRequest": {
       "$ref": "#/definitions/EmptyRequest"
@@ -4110,6 +4113,34 @@
         }
       },
       "description": "Provider operations advertised to a CI view consumer."
+    },
+    "CiLogsQuery": {
+      "type": "object",
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "default": ""
+        },
+        "run": {
+          "type": "string"
+        },
+        "job": {
+          "type": "string"
+        },
+        "tail_lines": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "run",
+        "job"
+      ],
+      "description": "Query parameters for `ci.logs`."
     },
     "EmptyRequest": {
       "type": "object",
@@ -10510,6 +10541,13 @@
         "lanes_unreadable": {
           "type": "boolean",
           "description": "Omitted when false."
+        },
+        "kill_failed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Session ids that could not be killed and may still run, sorted. Omitted\nwhen empty."
         }
       },
       "required": [

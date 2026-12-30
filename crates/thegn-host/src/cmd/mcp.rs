@@ -30,6 +30,7 @@ use thegn_core::config::Config;
 use thegn_core::grants::Grants;
 use thegn_core::mcp::config::{launch_argv, settings_block};
 use thegn_core::outln;
+use thegn_core::secret_env;
 
 /// The stable CLI grammar + README, embedded so `serve` can hand them to an
 /// agent as `thegn://doc/*` resources without touching the filesystem.
@@ -493,7 +494,7 @@ fn serve(
         if csv.is_empty() { "none" } else { &csv },
         clamp.as_str()
     ));
-    let token_addressed = super::session::env_control_addr(&|k| std::env::var(k).ok()).is_some();
+    let token_addressed = super::session::env_control_addr(&|k| secret_env::var(k)).is_some();
     let allowed_caps = with_terminal_search_opt_in(
         allowed_state_caps(scope_set, allow_session_input),
         cfg.mcp.terminal_search,
@@ -1119,6 +1120,7 @@ async fn fetch_state(
     // Admit a dispatch (token path, worktree, identity, stage, task) before
     // connecting: nothing here touches the daemon or the roster.
     let dispatch = if matches!(cap, "agent.dispatch" | "agents.run") {
+        let token_addressed = super::session::env_control_addr(&|k| secret_env::var(k)).is_some();
         Some(agent_dispatch_admit(cfg, args, token_addressed)?)
     } else {
         None
@@ -1479,6 +1481,7 @@ async fn fetch_state(
                 super::session::PlainOpen {
                     agent: Some(agent.to_string()),
                     backend: None,
+                    resume: None,
                     stage: stage.map(str::to_string),
                     worktree: Some(worktree.to_string()),
                     prompt: prompt.to_string(),

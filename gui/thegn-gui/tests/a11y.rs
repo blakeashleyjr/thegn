@@ -1250,20 +1250,6 @@ fn the_drawer_terminal_is_named_as_a_drawer() {
     rig.view.set_a11y_names(true);
     rig.attach_demo("build-7f3a", 14);
     let fx = rig.act(UiAction::ToggleFilesDrawer);
-    let (req, worktree) = fx
-        .iter()
-        .find_map(|e| match e {
-            Effect::Net(NetCmd::ReadSandboxProfile { req, worktree }) => {
-                Some((*req, worktree.clone()))
-            }
-            _ => None,
-        })
-        .expect("the profile is read first");
-    let fx = rig.update(UiEvent::Net(NetEvent::SandboxProfileRead {
-        req,
-        worktree,
-        result: Ok(None),
-    }));
     let token = fx
         .iter()
         .find_map(|e| match e {

@@ -362,7 +362,9 @@ The exit code says what happened:
 - `0`: the daemon confirmed the switch, including the session kills asked for;
 - `3`: the flag is set, but the daemon was down or did not confirm, or sessions
   may still be running; run it again;
-- `1`: the flag is not set, so automations are not paused.
+- `1`: the flag is not set, so automations are not paused. With a remote server
+  selected, `1` also covers a halt that server did not confirm: automations there
+  may or may not be paused, and `failure` tells the cases apart.
 
 A usage error (a mistyped flag) exits `2` and changes nothing.
 
@@ -383,6 +385,8 @@ A usage error (a mistyped flag) exits `2` and changes nothing.
 `kill_failed`, `roster_unreadable` or `flag_write_failed`.
 `kill_failed` means at least one session could not be killed; `error` names the
 sessions that may still be running.
+`connection_failed` also covers a remote server that could not be selected, for
+example because its token is missing: nothing was sent.
 `killed` lists the sessions the daemon reported killed.
 
 `thegn automations resume` (or `thegn lead resume`) clears the flag.
@@ -402,7 +406,10 @@ selects (or `THEGN_CONTROL_ADDR` with its token; see [[native-client]]), else on
 this machine, and print which one as `server:`. With a remote server selected,
 every section of `status` comes from that server and the local pause flag is
 never touched. If the server cannot be reached or refuses, the command fails and
-exits non-zero.
+exits non-zero. On such a failure, `pause --json` prints `flag_set` as false,
+meaning not confirmed, and `error` names the server. If the selection itself
+cannot be resolved, for example because the token is missing, `error` says what
+to fix instead.
 
 On a remote server `pause` and `resume` need an admin token. `status` needs the
 `lead` topic grant, which no scope includes, not even admin. For a token that can

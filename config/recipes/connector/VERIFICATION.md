@@ -11,6 +11,7 @@
 - **tmux:** The installed tmux 3.8 accepted `new-session -d -A -s <name>` and created the named local session. This settles presence of `-A` and `-s` for that version.
 - **git bundle:** Corrected full and incremental stdout-bundle checks passed on local Git 2.52.0 and 2.54.0. Both versions fetched the expected tip from bare receivers. Other versions in 2.30–2.54 remain unverified because their binaries were unavailable locally.
 - **Base-image decoders:** The Debian 12, Ubuntu 24.04, Alpine 3.20 and Fedora 41 pulls were attempted with Podman 6.2.1, but each failed before image resolution with `Error determining cgroups mode` (exit 1). Decoder presence is unresolved.
+- **Lima (Linux VM on a Mac):** Both Lima rows remain unverified because `limactl` was not available. The "Linux VM on a Mac" section of `docs/help/builders.md` therefore names no Lima command, default or path. Its config is tool-neutral (a forwarded loopback port plus `jump_host`). Process tests in `crates/thegn-host/tests/doctor_strict_process.rs` run `thegn config validate` on that config and check doctor's two failed-hop lines with a fake `ssh`; no live VM was used.
 - **Other unavailable or unrun connector rows:** Keep at `documented-only` until the exact command or fixture check in the table is run. No vendor-document evidence was collected in this run.
 
 ## Results

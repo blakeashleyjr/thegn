@@ -49,7 +49,7 @@ pub fn run_shim(cfg: &Config, profile: Option<&str>) -> Result<()> {
     let env_source = match profile {
         None => EnvSource::Local,
         Some(name) => {
-            let (addr, token) = profile_shim_credentials(&|k| std::env::var(k).ok())?;
+            let (addr, token) = profile_shim_credentials(&|k| thegn_core::secret_env::var(k))?;
             EnvSource::Daemon(fetch_profile_env(addr, token, name)?)
         }
     };

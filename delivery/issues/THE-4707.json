@@ -1,0 +1,7 @@
+{
+  "issue": "THE-4707",
+  "project": "Sandbox & Remote 01: Truth and fixes",
+  "changes": [
+    "the-4707-bridge-target-arch"
+  ]
+}

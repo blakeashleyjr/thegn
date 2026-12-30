@@ -97,7 +97,8 @@ pub(crate) struct PrOutcome {
     pub merge_requested: Vec<u64>,
     /// The request may have succeeded, but its result could not be confirmed.
     pub merge_unknown: Vec<u64>,
-    /// Green and mergeable, held for a human (`merge_mode = "ready"`).
+    /// Green and mergeable, held for a human (`merge_mode = "ready"`, or
+    /// `own_prs_only` without proof that the viewer authored the PR).
     pub ready: Vec<u64>,
     /// Still blocked; will be re-examined next pass.
     pub blocked: Vec<u64>,
@@ -493,6 +494,31 @@ pub(crate) fn drive_queue(
             QueueAction::EnableAutoMerge | QueueAction::Merge => {
                 let direct = matches!(action, QueueAction::Merge);
                 let method = merge_method(cfg.merge_method);
+                // Establish the own-PR admission result before checking the
+                // independent head-fencing capability. An unprovable PR is
+                // ready for its author to merge manually.
+                let merge_proof = match crate::pr_authorship::acquire_merge(
+                    cfg.own_prs_only,
+                    forge,
+                    &loc,
+                    &item.forge,
+                    item.number,
+                    &fetched.pr,
+                ) {
+                    Ok(proof) => proof,
+                    Err(reason) => {
+                        hold_unmerged_ready(
+                            db,
+                            &item,
+                            &blocker,
+                            &head,
+                            reason,
+                            &mut out,
+                            &mut progress,
+                        );
+                        continue;
+                    }
+                };
                 if !forge.caps().merge_expected_head {
                     let detail = "this forge cannot fence a merge to the reviewed head (`merge_expected_head`); merge it yourself or enable a forge that can".to_string();
                     if let Err(error) = db.update_pr_status(
@@ -569,6 +595,27 @@ pub(crate) fn drive_queue(
                     }
                 }
                 step(PrqStatus::Merging.as_str(), "", &mut progress);
+
+                // Prove authorship again on the re-read PR. This is a network
+                // call, so it runs before the last local queue check, not
+                // between that check and the merge.
+                if let Err(reason) = crate::pr_authorship::revalidate_merge(
+                    merge_proof.as_ref(),
+                    forge,
+                    &loc,
+                    &fresh,
+                ) {
+                    hold_unmerged_ready(
+                        db,
+                        &item,
+                        &blocker,
+                        &head,
+                        reason,
+                        &mut out,
+                        &mut progress,
+                    );
+                    continue;
+                }
 
                 // The callback may synchronously persist a new needs_human
                 // hold. Re-read authorization after it returns and before the
@@ -1497,6 +1544,45 @@ fn queue_effect_authorized(db: &Db, item: &PrItem) -> bool {
     pr_queue::attest_queue_row(&queue_snapshot(item), current.as_ref()).is_ok()
 }
 
+/// Leave a green PR thegn may not merge as `ready` for its author. This also
+/// releases a row already reserved as `merging`; a hold another writer
+/// persisted in the meantime wins and is reported instead.
+fn hold_unmerged_ready(
+    db: &Db,
+    item: &PrItem,
+    blocker: &Blocker,
+    head: &str,
+    reason: &str,
+    out: &mut PrOutcome,
+    progress: &mut dyn FnMut(&PrStep),
+) {
+    match db.update_pr_status_if_unsettled(
+        &item.key,
+        PrqStatus::Ready.as_str(),
+        Some(blocker.as_str()),
+        Some(reason),
+        Some(head),
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            report_current_hold(db, item, out, progress);
+            return;
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::prq", %error, "could not persist own-PR merge hold");
+        }
+    }
+    out.warnings.push(format!("PR #{}: {reason}", item.number));
+    out.ready.push(item.number);
+    progress(&PrStep {
+        key: &item.key,
+        number: item.number,
+        branch: &item.branch,
+        status: PrqStatus::Ready.as_str(),
+        detail: reason,
+    });
+}
+
 fn report_current_hold(
     db: &Db,
     item: &PrItem,
@@ -1964,6 +2050,7 @@ fn format_threads(threads: &[ReviewThreadRow]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::config::PrMergeMode;
     use thegn_core::forge::model::PrStatus;
 
     fn uncontained_config() -> Config {
@@ -1984,6 +2071,9 @@ mod tests {
             // Fixture agents run uncontained (`uncontained_config()`); a
             // contained agent needs a container runtime these tests lack.
             agent_sandbox: false,
+            // The own-PR gate needs a real origin and a forge proof; tests
+            // built on the authorship `Fixture` opt in.
+            own_prs_only: false,
             ..PrQueueConfig::default()
         }
     }
@@ -3113,6 +3203,130 @@ mod tests {
         }
     }
 
+    /// Drive one green, approved PR through the merge arm with `own_prs_only`
+    /// on. `proofs` are the forge's successive authorship answers.
+    fn drive_green_own_only(
+        fixture: &crate::pr_authorship::tests::Fixture,
+        mode: PrMergeMode,
+        proofs: Vec<thegn_core::forge::authorship::PrAuthorship>,
+    ) -> (
+        crate::pr_authorship::tests::FakeForge,
+        PrOutcome,
+        PrQueueRow,
+        Vec<String>,
+    ) {
+        let path = fixture.dir.path().to_str().unwrap();
+        let db = &fixture.db;
+        db.enqueue_bound_pr(
+            path,
+            7,
+            Some(path),
+            "fixture",
+            "main",
+            "github",
+            &fixture.pr.url,
+        )
+        .unwrap();
+        let mut config = cfg();
+        config.own_prs_only = true;
+        config.merge_mode = mode;
+        let mut forge = fixture.forge(proofs);
+        let green = green_pr();
+        forge.pr.review_decision = green.review_decision;
+        forge.pr.mergeable = green.mergeable;
+        forge.pr.merge_state_status = green.merge_state_status;
+        forge.pr.status_check_rollup = green.status_check_rollup;
+        assert_eq!(pr_queue::classify(&forge.pr, &config), Blocker::None);
+        let items = db
+            .list_pr_queue()
+            .unwrap()
+            .iter()
+            .map(PrItem::from)
+            .collect();
+        let mut steps = Vec::new();
+        let out = drive_queue(
+            &config,
+            &Config::default(),
+            &forge,
+            fixture.dir.path(),
+            db,
+            items,
+            |step| steps.push(step.status.to_owned()),
+        );
+        let row = db.list_pr_queue().unwrap().remove(0);
+        (forge, out, row, steps)
+    }
+
+    #[test]
+    fn own_prs_only_never_merges_or_arms_auto_merge_on_a_foreign_pr() {
+        use crate::pr_authorship::tests::Fixture;
+        use std::sync::atomic::Ordering;
+        for mode in [PrMergeMode::AutoMerge, PrMergeMode::Thegn] {
+            let fixture = Fixture::new();
+            let mut foreign = fixture.proof.clone();
+            foreign.viewer.id = "U_other".into();
+            let (forge, out, row, steps) = drive_green_own_only(&fixture, mode, vec![foreign]);
+            assert_eq!(forge.merges.load(Ordering::SeqCst), 0, "{mode:?}");
+            assert_eq!(out.ready, vec![7], "{out:?}");
+            assert!(out.merged.is_empty(), "{out:?}");
+            assert!(out.auto_merge_armed.is_empty(), "{out:?}");
+            assert!(
+                out.warnings.iter().any(|w| w.contains("own_prs_only")),
+                "{out:?}"
+            );
+            assert_eq!(row.status, PrqStatus::Ready.as_str());
+            assert!(row.detail.unwrap().contains("merge it yourself"));
+            assert_eq!(steps, [PrqStatus::Ready.as_str()]);
+        }
+    }
+
+    #[test]
+    fn own_prs_only_still_arms_auto_merge_on_an_own_pr() {
+        use crate::pr_authorship::tests::Fixture;
+        use std::sync::atomic::Ordering;
+        let fixture = Fixture::new();
+        let (forge, out, row, _) = drive_green_own_only(
+            &fixture,
+            PrMergeMode::AutoMerge,
+            vec![fixture.proof.clone()],
+        );
+        assert_eq!(forge.merges.load(Ordering::SeqCst), 1);
+        assert_eq!(out.auto_merge_armed, vec![7], "{out:?}");
+        assert_eq!(row.status, PrqStatus::Ready.as_str());
+        // Admission, then the re-check just before the merge.
+        assert_eq!(forge.proof_calls.load(Ordering::SeqCst), 2);
+
+        let fixture = Fixture::new();
+        let (forge, out, row, _) =
+            drive_green_own_only(&fixture, PrMergeMode::Thegn, vec![fixture.proof.clone()]);
+        assert_eq!(forge.merges.load(Ordering::SeqCst), 1);
+        assert_eq!(out.merge_requested, vec![7], "{out:?}");
+        assert_eq!(row.status, PrqStatus::Merging.as_str());
+    }
+
+    #[test]
+    fn own_prs_only_merge_revalidation_holds_before_the_forge_mutation() {
+        use crate::pr_authorship::tests::Fixture;
+        use std::sync::atomic::Ordering;
+        let fixture = Fixture::new();
+        let mut foreign = fixture.proof.clone();
+        foreign.viewer.id = "U_other".into();
+        let (forge, out, row, steps) = drive_green_own_only(
+            &fixture,
+            PrMergeMode::Thegn,
+            vec![fixture.proof.clone(), foreign],
+        );
+        assert_eq!(forge.proof_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(forge.merges.load(Ordering::SeqCst), 0);
+        assert_eq!(out.ready, vec![7], "{out:?}");
+        // The row was reserved as `merging` and must not stay there.
+        assert_eq!(
+            steps,
+            [PrqStatus::Merging.as_str(), PrqStatus::Ready.as_str()]
+        );
+        assert_eq!(row.status, PrqStatus::Ready.as_str());
+    }
+
     #[test]
     fn after_agent_identity_change_holds_the_row_needs_human() {
         use crate::pr_authorship::tests::Fixture;
@@ -3144,6 +3358,7 @@ mod tests {
         let row = db.list_pr_queue().unwrap().remove(0);
         let sentinel = fixture.dir.path().join("agent-ran");
         let mut config = cfg();
+        config.own_prs_only = true;
         config.watch = vec![PrWatchKind::Ci];
         config.agent_command = format!("touch {}", sentinel.display());
         let mut foreign = fixture.proof.clone();
@@ -5632,6 +5847,7 @@ mod tests {
         let row = db.list_pr_queue().unwrap().remove(0);
         let sentinel = fixture.dir.path().join("agent-must-not-run");
         let mut config = cfg();
+        config.own_prs_only = true;
         config.watch = vec![PrWatchKind::Ci];
         config.agent_command = format!(
             "touch {} {{prompt}} {}",
@@ -5817,6 +6033,7 @@ mod tests {
         let row = db.list_pr_queue().unwrap().remove(0);
         let sentinel = fixture.dir.path().join("agent-must-not-run");
         let mut config = cfg();
+        config.own_prs_only = true;
         config.watch = vec![PrWatchKind::Ci];
         config.agent_command = format!("touch {} {{prompt}}", sentinel.display());
         let mut forge = fixture.forge(vec![fixture.proof.clone(), fixture.proof.clone()]);
