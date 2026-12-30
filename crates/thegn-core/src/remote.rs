@@ -496,13 +496,14 @@ pub fn ssh_remote_command(script: &str) -> String {
     format!("/bin/sh -c '{body}'")
 }
 
-/// Directories prepended to PATH for remote commands that need common package
-/// manager and user-installed binaries.
-pub const REMOTE_PATH_DIRS: &str = "$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin";
+/// The PATH for remote commands that need common package manager and
+/// user-installed binaries: the remote's own PATH, with rustup's directory
+/// before it and the Homebrew, Podman installer and Nix directories after it.
+pub const REMOTE_PATH_DIRS: &str = "$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/podman/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin";
 
-/// POSIX shell statements that prepend the usual rustup, Homebrew and Nix
-/// directories to PATH for remote scripts.
-pub const REMOTE_PATH_PRELUDE: &str = "PATH=\"$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin\"; export PATH; ";
+/// POSIX shell statements that set and export [`REMOTE_PATH_DIRS`] as PATH for
+/// remote scripts. It must come before any `set -u`: `$USER` may be unset.
+pub const REMOTE_PATH_PRELUDE: &str = "PATH=\"$HOME/.cargo/bin:$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/podman/bin:$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin\"; export PATH; ";
 
 /// The POSIX shell body used by the SSH wrapper. Kept separate so mosh can
 /// pass `/bin/sh`, `-c`, and the body as distinct server arguments.
@@ -2132,7 +2133,9 @@ mod tests {
         assert!(REMOTE_PATH_PRELUDE.ends_with("; "));
         assert!(REMOTE_PATH_PRELUDE.contains("/opt/homebrew/bin"));
         assert!(REMOTE_PATH_PRELUDE.contains("/usr/local/bin"));
+        assert!(REMOTE_PATH_PRELUDE.contains("/opt/podman/bin"));
         assert!(REMOTE_PATH_PRELUDE.contains("$HOME/.nix-profile/bin"));
+        assert!(REMOTE_PATH_PRELUDE.contains("/etc/profiles/per-user/$USER/bin"));
         assert!(REMOTE_PATH_PRELUDE.contains("$HOME/.cargo/bin"));
         assert_eq!(
             REMOTE_PATH_PRELUDE,
