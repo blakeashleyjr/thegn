@@ -37,6 +37,8 @@
 //! config and no memory containment; and a program that is missing shows an
 //! error in the pane rather than falling back to a shell.
 
+use std::collections::HashSet;
+
 use thegn_ui_core::PaneId;
 use thegn_ui_core::session::{
     DrawerAttachment, DrawerLaunch, DrawerPlan, GroupId, GroupKind, LOCAL_ID_BASE, SessionOp,
@@ -111,6 +113,10 @@ pub struct DrawerRt {
     /// The attach is to a session the slot already recorded, and no frame of
     /// it has arrived yet: if it fails, the session is dead and is replaced.
     probing: bool,
+    /// Sessions of drawers a saved layout brought back open and nothing has
+    /// attached yet. These are attach-only: a failure launches and ends
+    /// nothing.
+    restored: HashSet<String>,
 }
 
 /// What the shown worktree's drawer slot says.
@@ -248,6 +254,10 @@ impl App {
         occupant: Option<&str>,
         fx: &mut Vec<Effect>,
     ) {
+        // Asked for by hand: no longer only a restored view.
+        if let Some(session) = &slot.session {
+            self.drawer.restored.remove(session);
+        }
         let Some(out) = self.run_op(SessionOp::SetDrawer {
             group: slot.group,
             open,
@@ -514,12 +524,61 @@ impl App {
     /// The drawer pane's attach reported `status`.
     pub(super) fn on_drawer_status(&mut self, status: &PaneStatus, fx: &mut Vec<Effect>) {
         match status {
-            PaneStatus::Attached { .. } => self.drawer.probing = false,
+            PaneStatus::Attached { .. } => {
+                self.drawer.probing = false;
+                if let Some(session) = &self.drawer.session {
+                    self.drawer.restored.remove(session);
+                }
+            }
             PaneStatus::Exited(_) | PaneStatus::Error(_) if self.drawer.probing => {
-                self.on_drawer_dead(fx)
+                let restored = self
+                    .drawer
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| self.drawer.restored.contains(s));
+                if restored {
+                    self.on_restored_drawer_unavailable(fx)
+                } else {
+                    self.on_drawer_dead(fx)
+                }
             }
             PaneStatus::Exited(_) => self.on_drawer_exited(fx),
             _ => {}
+        }
+    }
+
+    /// Note the drawers a restored layout holds open (call before the first
+    /// sync after a restore).
+    pub(super) fn hold_restored_drawers(&mut self) {
+        self.drawer.restored = self
+            .session
+            .model()
+            .groups
+            .iter()
+            .filter(|g| g.drawer.open)
+            .filter_map(|g| g.drawer.session.clone())
+            .collect();
+    }
+
+    /// A restored drawer's session could not be attached: hide the drawer. The
+    /// slot keeps the session, so nothing is launched or ended until the person
+    /// opens the drawer again.
+    fn on_restored_drawer_unavailable(&mut self, fx: &mut Vec<Effect>) {
+        let group = self.drawer.group;
+        self.drop_drawer_runtime(fx);
+        self.notify(
+            Level::Warn,
+            "Drawer: its saved session could not be attached; it was closed",
+        );
+        let Some(group) = group else {
+            return;
+        };
+        if let Some(out) = self.run_op(SessionOp::SetDrawer {
+            group,
+            open: false,
+            occupant: None,
+        }) {
+            self.finish(out, fx);
         }
     }
 

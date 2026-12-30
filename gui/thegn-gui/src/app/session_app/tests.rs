@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::actions::UiAction;
+use crate::app::layout_restore::LayoutRestore;
 use crate::app::session::{AuthorityEvent, NextIds, SessionAuthority, SessionHost};
 use crate::app::{PointerButton, UiEvent};
 use crate::demo;
@@ -422,7 +423,14 @@ fn restoring_a_saved_pin_attaches_its_saved_session() {
         .expect("pin model is saved");
 
     let mut restored = app();
-    let fx = restored.restore_session(&saved);
+    restored.update(UiEvent::Net(NetEvent::sessions(roster(&[
+        "saved-pin-session",
+    ]))));
+    let (fx, dropped) = restored.restore_session_for_sessions(&saved);
+    assert_eq!(
+        dropped, 1,
+        "the unbound pane beside the pin is not reopened"
+    );
     assert!(
         nets(&fx).iter().any(|cmd| matches!(cmd,
             NetCmd::Attach { pane: attached, session, .. }
@@ -1073,7 +1081,16 @@ fn the_session_is_saved_when_things_go_quiet_and_resumes_with_its_interactive_pa
     assert_eq!(a.next_deadline(), None, "no timer once it is written");
     // A new run resumes it: the panes attach again, the ones typed into interactively.
     let mut b = app();
-    let fx = b.restore_session(&doc);
+    let ids: Vec<String> = a.tabs[0]
+        .tree
+        .pane_ids()
+        .iter()
+        .map(|id| format!("s{id}"))
+        .collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    b.update(UiEvent::Net(NetEvent::sessions(roster(&ids))));
+    let (fx, dropped) = b.restore_session_for_sessions(&doc);
+    assert_eq!(dropped, 0);
     assert_eq!(b.tabs.len(), 1);
     assert_eq!(b.tabs[0].tree.pane_ids(), a.tabs[0].tree.pane_ids());
     let attaches: Vec<_> = nets(&fx)
@@ -1090,10 +1107,16 @@ fn the_session_is_saved_when_things_go_quiet_and_resumes_with_its_interactive_pa
         .collect();
     assert_eq!(attaches.len(), 2, "{:?}", nets(&fx));
     assert!(b.session_model().validate().is_ok());
-    // A bad document changes nothing.
-    let before = b.session_model().clone();
-    assert!(b.restore_session("{\"model\": 7}").is_empty());
-    assert_eq!(b.session_model(), &before);
+}
+
+/// A roster naming exactly `ids`.
+fn roster(ids: &[&str]) -> Vec<thegn_client::SessionInfo> {
+    ids.iter()
+        .map(|id| thegn_client::SessionInfo {
+            id: (*id).to_string(),
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// A saved layout of two bound panes over `demo`'s first two sessions.
@@ -1206,7 +1229,11 @@ fn restored_same_program_sessions_attach_by_saved_id() {
         })
         .expect("saved layout");
     let mut restored = app();
-    let fx = restored.restore_session(&doc);
+    restored.update(UiEvent::Net(NetEvent::sessions(roster(&[
+        "test-9d0c",
+        "build-7f3a",
+    ]))));
+    let (fx, _) = restored.restore_session_for_sessions(&doc);
     let mut got = attaches(&fx);
     got.sort();
     assert_eq!(
@@ -1249,11 +1276,253 @@ fn an_unusable_saved_layout_changes_nothing() {
     let mut b = app();
     let before = b.session_model().clone();
     let big = "x".repeat(300 * 1024);
-    for doc in ["", "not json", "{\"version\":1}", big.as_str()] {
+    for doc in [
+        "",
+        "not json",
+        "{\"version\":1}",
+        "{\"model\": 7}",
+        big.as_str(),
+    ] {
         let (fx, dropped) = b.restore_session_for_sessions(doc);
         assert!(fx.is_empty() && dropped == 0, "{doc:.20}");
         assert_eq!(b.session_model(), &before);
     }
+}
+
+/// The document `a` would save now.
+fn saved(a: &mut App) -> String {
+    a.update(UiEvent::Deadline {
+        now: Instant::now() + Duration::from_secs(60),
+    })
+    .into_iter()
+    .find_map(|e| match e {
+        Effect::PersistSession(doc) => Some(doc),
+        _ => None,
+    })
+    .expect("saved")
+}
+
+/// A layout of `n` panes, the first `bound` of them on sessions `s0`, `s1`, …
+fn layout_of(n: usize, bound: usize) -> String {
+    let mut a = panes(n);
+    for (i, pane) in a.tabs[0]
+        .tree
+        .pane_ids()
+        .into_iter()
+        .take(bound)
+        .enumerate()
+    {
+        a.update(UiEvent::Net(NetEvent::PaneSession {
+            pane,
+            session: format!("s{i}"),
+        }));
+    }
+    saved(&mut a)
+}
+
+/// A window that has just started with `doc` saved: no roster yet.
+fn starting(doc: &str) -> (App, LayoutRestore) {
+    let mut a = App::new(Theme::default(), false);
+    a.update(UiEvent::Resized {
+        width: 1600,
+        height: 1000,
+    });
+    a.update(UiEvent::CellSize { w: 10.0, h: 20.0 });
+    a.await_restore();
+    (a, LayoutRestore::new(Some(doc.to_string())))
+}
+
+/// One network event, handled the way the shell's `drain_net` does.
+fn drain(a: &mut App, r: &mut LayoutRestore, ev: NetEvent) -> Vec<Effect> {
+    r.observe(&ev);
+    let mut fx = a.update(UiEvent::Net(ev));
+    fx.extend(a.restore_when_ready(r));
+    fx
+}
+
+fn hello() -> NetEvent {
+    NetEvent::Hello {
+        server: "build-host-1".into(),
+    }
+}
+
+fn opens(fx: &[Effect]) -> usize {
+    nets(fx)
+        .iter()
+        .filter(|c| matches!(c, NetCmd::Open { .. } | NetCmd::OpenDrawer { .. }))
+        .count()
+}
+
+#[test]
+fn three_saved_panes_and_one_listed_session_restore_one_pane_and_one_notice() {
+    let (mut b, mut r) = starting(&layout_of(3, 3));
+    let mut fx = drain(&mut b, &mut r, hello());
+    assert!(b.tabs.is_empty() && attaches(&fx).is_empty(), "no list yet");
+    fx.extend(drain(&mut b, &mut r, NetEvent::sessions(roster(&["s1"]))));
+    assert_eq!(b.tabs.len(), 1);
+    assert_eq!(b.tabs[0].tree.pane_ids().len(), 1);
+    assert_eq!(attaches(&fx), vec![("s1".to_string(), true)]);
+    assert_eq!(opens(&fx), 0);
+    assert_eq!(b.notice, crate::app::layout_restore::dropped_notice(2));
+    // The notice is not repeated by the next roster.
+    b.notice = None;
+    drain(&mut b, &mut r, NetEvent::sessions(roster(&["s1", "x"])));
+    assert_eq!(b.notice, None);
+}
+
+#[test]
+fn restoring_unknown_sessions_an_empty_pane_and_an_empty_drawer_opens_nothing() {
+    // Two panes on sessions this daemon does not know, one never bound, and
+    // a drawer that was open when the daemon went away.
+    let mut doc: crate::app::session::PersistedSession =
+        serde_json::from_str(&layout_of(3, 2)).unwrap();
+    doc.model.groups[0].drawer.open = true;
+    let doc = serde_json::to_string(&doc).unwrap();
+    // With one pane surviving the group (and so its drawer) is shown.
+    for listed in [&["other"][..], &["s0"][..]] {
+        let (mut b, mut r) = starting(&doc);
+        let mut fx = drain(&mut b, &mut r, hello());
+        fx.extend(drain(
+            &mut b,
+            &mut r,
+            NetEvent::worktrees(demo::worktrees()),
+        ));
+        fx.extend(drain(&mut b, &mut r, NetEvent::sessions(roster(listed))));
+        assert!(!r.pending());
+        assert_eq!(opens(&fx), 0, "{:?}", nets(&fx));
+        assert!(
+            b.session_model().groups.iter().all(|g| !g.drawer.open),
+            "an open drawer with no session would launch its program"
+        );
+        assert!(b.session_model().validate().is_ok());
+    }
+}
+
+#[test]
+fn a_live_drawer_comes_back_open_and_a_dead_one_closed() {
+    let mut doc: crate::app::session::PersistedSession =
+        serde_json::from_str(&layout_of(1, 1)).unwrap();
+    doc.model.groups[0].drawer.open = true;
+    doc.model.groups[0].drawer.session = Some("drawer-1".into());
+    let doc = serde_json::to_string(&doc).unwrap();
+    for (listed, live) in [(&["s0", "drawer-1"][..], true), (&["s0"][..], false)] {
+        let (mut b, mut r) = starting(&doc);
+        drain(&mut b, &mut r, hello());
+        let fx = drain(&mut b, &mut r, NetEvent::sessions(roster(listed)));
+        let drawer = &b.session_model().groups[0].drawer;
+        assert_eq!((drawer.open, drawer.session.is_some()), (live, live));
+        assert_eq!(attaches(&fx).iter().any(|(s, _)| s == "drawer-1"), live);
+        assert_eq!(opens(&fx), 0);
+    }
+}
+
+#[test]
+fn a_restored_drawer_that_fails_to_attach_launches_and_ends_nothing() {
+    let mut doc: crate::app::session::PersistedSession =
+        serde_json::from_str(&layout_of(1, 1)).unwrap();
+    doc.model.groups[0].drawer.open = true;
+    doc.model.groups[0].drawer.session = Some("drawer-1".into());
+    let doc = serde_json::to_string(&doc).unwrap();
+    for status in [
+        PaneStatus::Error("attach: refused".into()),
+        PaneStatus::Exited(None),
+    ] {
+        let (mut b, mut r) = starting(&doc);
+        drain(&mut b, &mut r, hello());
+        let listed = NetEvent::sessions(roster(&["s0", "drawer-1"]));
+        let fx = drain(&mut b, &mut r, listed);
+        assert!(attaches(&fx).iter().any(|(s, _)| s == "drawer-1"));
+        let pane = crate::app::drawer_ops::DRAWER_PANE;
+        let mut fx = drain(&mut b, &mut r, NetEvent::PaneStatus { pane, status });
+        let read = nets(&fx).into_iter().find_map(|c| match c {
+            NetCmd::ReadSandboxProfile { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        });
+        if let Some((req, worktree)) = read {
+            fx.extend(drain(
+                &mut b,
+                &mut r,
+                NetEvent::SandboxProfileRead {
+                    req,
+                    worktree,
+                    result: Ok(None),
+                },
+            ));
+        }
+        assert_eq!(opens(&fx), 0, "{:?}", nets(&fx));
+        assert!(
+            nets(&fx).iter().all(|c| !matches!(c, NetCmd::Kill { .. })),
+            "{:?}",
+            nets(&fx)
+        );
+        let drawer = &b.session_model().groups[0].drawer;
+        assert!(!drawer.open);
+        assert_eq!(drawer.session.as_deref(), Some("drawer-1"));
+    }
+}
+
+#[test]
+fn a_pin_only_layout_made_while_the_list_was_pending_is_kept() {
+    let (mut b, mut r) = starting(&layout_of(2, 2));
+    drain(&mut b, &mut r, hello());
+    drain(&mut b, &mut r, NetEvent::worktrees(demo::worktrees()));
+    act(&mut b, UiAction::NewSession);
+    act(&mut b, UiAction::SplitRight);
+    act(&mut b, UiAction::PinFocused);
+    act(&mut b, UiAction::CloseTab(0));
+    assert!(b.session_model().groups.is_empty());
+    assert_eq!(b.session_model().pins.len(), 1);
+    b.settle_persist();
+    let before = b.session_model().clone();
+    drain(&mut b, &mut r, NetEvent::sessions(roster(&["s0", "s1"])));
+    assert!(!r.pending());
+    assert_eq!(b.session_model(), &before);
+    assert!(b.persist_deadline().is_some());
+}
+
+#[test]
+fn a_pending_or_failed_session_list_leaves_the_saved_layout_alone() {
+    let (mut b, mut r) = starting(&layout_of(2, 2));
+    for ev in [
+        hello(),
+        NetEvent::worktrees(demo::worktrees()),
+        NetEvent::Notice("sessions.list: refused".into()),
+    ] {
+        let fx = drain(&mut b, &mut r, ev);
+        assert_eq!(opens(&fx) + attaches(&fx).len(), 0);
+        assert!(r.pending(), "the shell writes no save while this holds");
+    }
+    // Panes opened meanwhile are not covered by the late layout, and the save
+    // that was held back is due again.
+    act(&mut b, UiAction::NewSession);
+    b.settle_persist();
+    let before = b.session_model().clone();
+    drain(&mut b, &mut r, NetEvent::sessions(roster(&["s0", "s1"])));
+    assert!(!r.pending());
+    assert_eq!(b.session_model(), &before);
+    assert!(b.persist_deadline().is_some());
+}
+
+#[test]
+fn a_session_named_on_the_command_line_lands_on_top_of_the_restored_layout() {
+    let (mut b, mut r) = starting(&layout_of(1, 1));
+    b.queue_attach("asked".into(), true);
+    drain(&mut b, &mut r, hello());
+    let fx = drain(&mut b, &mut r, NetEvent::sessions(roster(&["s0", "asked"])));
+    let mut got: Vec<String> = attaches(&fx).into_iter().map(|(s, _)| s).collect();
+    got.sort();
+    assert_eq!(got, ["asked", "s0"], "both, not one in place of the other");
+    // Both reasons are told in one notice when neither exists.
+    let (mut b, mut r) = starting(&layout_of(1, 1));
+    b.queue_attach("asked".into(), true);
+    drain(&mut b, &mut r, hello());
+    drain(&mut b, &mut r, NetEvent::sessions(Vec::new()));
+    let notice = b.notice.clone().unwrap();
+    assert!(notice.contains("1 saved pane was removed"), "{notice}");
+    assert!(
+        notice.contains("session asked is not on this daemon"),
+        "{notice}"
+    );
 }
 
 #[test]

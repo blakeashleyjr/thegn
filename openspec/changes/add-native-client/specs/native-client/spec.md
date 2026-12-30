@@ -581,6 +581,45 @@ owner MUST apply the selected worktree's effective account configuration.
 - **THEN** no tracker request is made until the user explicitly checks an
   account
 
+### Requirement: A saved layout is restored against the daemon's session list
+
+A desktop or browser client SHALL apply its saved layout only after the
+connected daemon has greeted it and sent a live session list. Panes whose
+sessions the list does not name, and panes that never had a session, SHALL be
+dropped, with one notice giving the number dropped. A drawer without a listed
+session SHALL come back closed, and so SHALL a restored drawer whose first
+attach fails. Restoring SHALL NOT start or end a session. Until a live session
+list has arrived the client SHALL NOT overwrite the saved copy. When panes or
+pins were opened before that list arrived, the client SHALL skip the saved
+layout and its current layout SHALL become eligible to save.
+
+#### Scenario: The daemon restarted
+
+- **WHEN** a layout of three panes is restored and the daemon lists one of
+  their sessions
+- **THEN** one pane is attached and one notice says two were removed
+
+#### Scenario: Restoring against a remote daemon
+
+- **WHEN** a layout with unknown sessions and an empty pane is restored
+  against a remote daemon
+- **THEN** no session is opened
+
+#### Scenario: A listed drawer session cannot be attached
+
+- **WHEN** a restored drawer's session is listed and its attach then fails
+- **THEN** the drawer is closed and no session is opened or ended
+
+#### Scenario: Panes were opened while the list was pending
+
+- **WHEN** a live session list arrives after the user has opened panes or pins
+- **THEN** the saved layout is not applied and the current layout is saved
+
+#### Scenario: The session list never arrives
+
+- **WHEN** the session list is pending or fails and the client exits
+- **THEN** the saved layout is unchanged and the next run can restore it
+
 ### Requirement: A worktree file drawer is shared session state
 
 Each worktree group SHALL carry the drawer's visibility, selected occupant and

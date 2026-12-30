@@ -1247,36 +1247,64 @@ impl App {
 
     // ---- saving and restoring --------------------------------------------------
 
-    /// Resume a session saved by [`Effect::PersistSession`]: its panes are
-    /// attached again (the ones this client typed into, interactively). A
-    /// document that is not a valid session is ignored.
-    pub fn restore_session(&mut self, doc: &str) -> Vec<Effect> {
-        let Some((host, interactive)) = super::session::SessionHost::restore(doc) else {
-            log::warn!("the saved session is not usable; starting empty");
+    /// A saved layout is waiting for the daemon's roster
+    /// ([`Self::restore_when_ready`]): hold a [`Self::queue_attach`] until it
+    /// has been applied, so `--session` lands on top of the restored layout
+    /// instead of taking its place.
+    pub fn await_restore(&mut self) {
+        self.awaiting_restore = true;
+    }
+
+    /// Apply the saved layout once its gate opens (the shell calls this after
+    /// every network event), with one notice for whatever was dropped.
+    pub fn restore_when_ready(
+        &mut self,
+        restore: &mut super::layout_restore::LayoutRestore,
+    ) -> Vec<Effect> {
+        let Some(doc) = restore.take_ready() else {
             return Vec::new();
         };
-        self.session = host;
-        self.intents.clear();
-        for p in interactive {
-            self.intents.insert(p, (true, false));
+        let (mut fx, dropped) = self.restore_session_for_sessions(&doc);
+        self.awaiting_restore = false;
+        let notices: Vec<String> = super::layout_restore::dropped_notice(dropped)
+            .into_iter()
+            .chain(self.settle_queued_attach(&mut fx))
+            .collect();
+        if !notices.is_empty() {
+            fx.extend(self.update(super::UiEvent::Notice(notices.join("; "))));
         }
-        let mut fx = Vec::new();
-        self.finish(Outcome::default(), &mut fx);
-        self.focus_visible_pane(&mut fx);
         fx
     }
 
-    /// Restore a browser layout after its daemon's initial sessions roster is
-    /// available. Missing sessions are pruned before any attach is
-    /// materialized, so a session the daemon did not list is never attached
-    /// (and nothing is opened in its place). What comes back is attached the
+    /// Attach the queued session if the roster lists it; otherwise say why
+    /// not. Waits while a saved layout does.
+    pub(super) fn settle_queued_attach(&mut self, fx: &mut Vec<Effect>) -> Option<String> {
+        if self.awaiting_restore {
+            return None;
+        }
+        let (id, interactive) = self.pending_attach.take()?;
+        if self.sessions.iter().any(|s| s.id == id) {
+            self.attach(&id, interactive, fx);
+            None
+        } else {
+            Some(format!("session {id} is not on this daemon"))
+        }
+    }
+
+    /// Restore a layout saved by [`Effect::PersistSession`] after its daemon's
+    /// initial sessions roster is available. Missing sessions are pruned
+    /// before any attach is materialized, so a session the daemon did not list
+    /// is never attached (and nothing is opened in its place). What comes back is attached the
     /// normal way: the panes saved as interactive ask for an interactive
     /// attach, so the daemon's own rules still decide who may type; the rest
     /// are observers. A person who has already opened something while the
     /// daemon was greeting keeps it: the saved layout is not laid over it.
     pub fn restore_session_for_sessions(&mut self, doc: &str) -> (Vec<Effect>, usize) {
-        if !self.session.model().groups.is_empty() {
+        let model = self.session.model();
+        if !model.groups.is_empty() || !model.pins.is_empty() {
             log::info!("the saved layout was not restored: panes were opened first");
+            // Saves were held back until now: write down what is open instead.
+            self.schedule_persist();
             return (Vec::new(), 0);
         }
         let existing: HashSet<String> = self.sessions.iter().map(|s| s.id.clone()).collect();
@@ -1291,6 +1319,7 @@ impl App {
         for p in interactive {
             self.intents.insert(p, (true, false));
         }
+        self.hold_restored_drawers();
         let mut fx = Vec::new();
         self.finish(Outcome::default(), &mut fx);
         self.focus_visible_pane(&mut fx);

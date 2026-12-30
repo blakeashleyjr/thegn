@@ -265,6 +265,20 @@ origin>` (a different daemon has a different key; the token is never part of
   layout; a private window or a full disk is reported once, not on every save.
   Nothing is written until the restore has run, so closing the page early
   cannot replace the saved layout with an empty one.
+- **Saved layout (desktop).** The profile's own daemon saves to
+  `gui-session.json` in the state directory. Every other target saves to
+  `gui-session.thegn.layout.v1-<hash>.json`, hashed from the `--connect` origin
+  (the browser's key), the `--forwarded-socket` path or the `--socket` path, so
+  one target's session ids are not restored into another (two hosts forwarded
+  to the same local address in turn still share a file). A pane's inherited
+  socket counts as the profile's own when it is that profile's endpoint,
+  whatever the pane's `XDG_RUNTIME_DIR` says, else as a forwarded socket.
+  That file is restored by the browser's rules: only after the greeting and the
+  first live sessions roster, with vanished panes dropped under one notice and
+  nothing written until then.
+  A restore only re-attaches: it never starts a shell or a drawer program, on a
+  local or a remote daemon.
+  `--session` attaches on top of the restored layout.
 - **Reconnects.** While a pane's stream reconnects, typed input is held, not
   queued for later: when the connection is back only what was typed within 3 s
   is sent, the rest is dropped with one notice. A reconnect sends no resize of

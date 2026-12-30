@@ -308,6 +308,18 @@ pub fn restore_persisted_session(
     }
     let mut dropped = 0;
     for group in &mut p.model.groups {
+        // An open drawer without a session is a launch waiting to happen, and
+        // a restore starts no program: a drawer whose session is gone comes
+        // back closed (opening it again is the person's call).
+        let drawer = &mut group.drawer;
+        if !drawer
+            .session
+            .as_ref()
+            .is_some_and(|id| existing_sessions.contains(id))
+        {
+            drawer.session = None;
+            drawer.open = false;
+        }
         for tab in &mut group.tabs {
             let missing: Vec<PaneId> = tab
                 .panes

@@ -1,7 +1,7 @@
-//! When a browser may restore its saved layout, and how often a storage
-//! problem is reported.
+//! When a client (desktop or browser) may restore its saved layout, and how
+//! often a storage problem is reported.
 //!
-//! Both are pure so they test natively; the wasm shell only feeds them
+//! All of it is pure so it tests without a window; the shell only feeds it
 //! events. A saved layout names daemon sessions, so it is applied against the
 //! roster of the daemon that is *now* connected:
 //!
@@ -45,6 +45,44 @@ impl RestoreGate {
     /// Whether both the greeting and a live roster have arrived.
     pub fn ready(&self) -> bool {
         self.greeted && self.roster_seen
+    }
+}
+
+/// A saved layout waiting for its [`RestoreGate`]. While it waits nothing may
+/// be written over the saved copy: a run that ends before the daemon's roster
+/// arrived must leave the layout for the next one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayoutRestore {
+    doc: Option<String>,
+    gate: RestoreGate,
+}
+
+impl LayoutRestore {
+    /// Hold `doc` (`None`: nothing was saved, so nothing is waited for).
+    pub fn new(doc: Option<String>) -> Self {
+        Self {
+            doc,
+            gate: RestoreGate::default(),
+        }
+    }
+
+    /// Note one event from the network driver.
+    pub fn observe(&mut self, event: &NetEvent) {
+        self.gate.observe(event);
+    }
+
+    /// Whether a layout is still waiting, so saves must not be written.
+    pub fn pending(&self) -> bool {
+        self.doc.is_some()
+    }
+
+    /// The layout, once, when the gate is open.
+    pub fn take_ready(&mut self) -> Option<String> {
+        if self.gate.ready() {
+            self.doc.take()
+        } else {
+            None
+        }
     }
 }
 
@@ -138,6 +176,23 @@ mod tests {
         assert!(!g.ready(), "only a sessions roster counts");
         g.observe(&roster(Some(false)));
         assert!(g.ready());
+    }
+
+    #[test]
+    fn a_pending_layout_blocks_saves_until_it_is_handed_out_once() {
+        let mut r = LayoutRestore::new(Some("doc".into()));
+        assert!(r.pending() && r.take_ready().is_none());
+        r.observe(&hello());
+        // A failed list is a notice, never a roster.
+        r.observe(&NetEvent::Notice("sessions.list: refused".into()));
+        assert!(r.take_ready().is_none());
+        assert!(r.pending(), "a failed list still blocks saves");
+        r.observe(&roster(None));
+        assert_eq!(r.take_ready().as_deref(), Some("doc"));
+        assert!(!r.pending());
+        r.observe(&roster(None));
+        assert!(r.take_ready().is_none(), "a later roster restores nothing");
+        assert!(!LayoutRestore::new(None).pending(), "nothing to protect");
     }
 
     #[test]
