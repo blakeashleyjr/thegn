@@ -6,7 +6,8 @@
 Iroh invitation that `thegn pair direct new` uses. It SHALL print the
 invitation as a terminal QR code, or write it to a new owner-only file when
 `--out` is given, and SHALL print both when `--out` and `--qr` are given. It
-SHALL NOT print an HTTP or HTTPS pairing link.
+SHALL NOT print an HTTP or HTTPS pairing link, or the ordinary-control-token
+warning that `thegn pair direct new --qr` prints.
 
 The peer ID, direct addresses and relay URLs SHALL default to those of the live
 `thegn serve` for the same state directory. Any `--address` or `--relay-url`
