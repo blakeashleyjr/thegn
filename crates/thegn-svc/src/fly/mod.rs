@@ -727,19 +727,17 @@ impl FlyProvider {
     }
 
     /// Whether the app of a scoped row is already gone: only a definite 404 for
-    /// the app itself counts, every other failure is an error. A `creating` row
-    /// that has not recorded its app-create yet never counts: its create may
-    /// still be in flight, and retiring the row would orphan the new app.
+    /// the app itself counts, every other failure is an error. The 404 of a
+    /// `creating` row that has not recorded its app-create yet does not count:
+    /// its create may still be in flight, and retiring the row would orphan
+    /// the new app.
     async fn recorded_app_gone(&self, id: &str, expected: &registry::ScopedRecord) -> Result<bool> {
         let record = &expected.record;
-        if record.state == "creating"
+        let in_flight = record.state == "creating"
             && !record
                 .intent_id
                 .as_deref()
-                .is_some_and(|id| id.starts_with("fly-app-created:"))
-        {
-            return Ok(false);
-        }
+                .is_some_and(|id| id.starts_with("fly-app-created:"));
         let url = machines::app_url(&self.spec.api_base()?, &app_name(id));
         match self.get_json_priority(&url).await {
             Ok(_) => Ok(false),
@@ -749,7 +747,7 @@ impl FlyProvider {
                     Some(FlyGetError::Status(reqwest::StatusCode::NOT_FOUND))
                 ) =>
             {
-                Ok(true)
+                Ok(!in_flight)
             }
             Err(error) => Err(error.context(format!(
                 "fly destroy {id}: cannot check whether the app exists"
@@ -1425,7 +1423,7 @@ impl FlyProvider {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Err(anyhow!(
-                    "fly: DELETE for {} was accepted but the app still exists after {}s; its record is kept so thegn wt rm or the reaper can finish it",
+                    "fly: DELETE for {} was accepted but the app still exists after {}s; its record is kept so a later destroy can finish it",
                     id,
                     self.destroy_budget.as_secs()
                 ));
@@ -4669,8 +4667,78 @@ mod tests {
         assert_eq!(left.expect("row kept").state, "creating");
     }
 
-    /// Only pending rows may skip the Machine proof: a `ready` row whose
-    /// Machine vanished is a different fault.
+    /// A failed app lookup refuses even when the Machine list still proves
+    /// ownership, including for a `creating` row with no app-create marker.
+    #[tokio::test]
+    async fn destroy_refuses_an_app_500_despite_machine_ownership() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let controller = crate::vps::controller::controller_id().unwrap();
+        let account = std::sync::Arc::new(Mutex::new(String::new()));
+        let owner_account = account.clone();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _srv) = routed_fly_server(hits.clone(), move |method, path, _| {
+            if method == "GET" && path.ends_with("/machines") {
+                (
+                    200,
+                    format!(
+                        r#"[{{"id":"machine-1","name":"x","state":"started","config":{{"metadata":{{"managed-by":"thegn","{}":"{}","{}":"{}"}}}}}}]"#,
+                        crate::vps::CONTROLLER_KEY,
+                        controller,
+                        FLY_ACCOUNT_KEY,
+                        owner_account.lock().unwrap()
+                    ),
+                )
+            } else {
+                (500, "{}".into())
+            }
+        })
+        .await;
+        let name = "tg-fly-app-500";
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        });
+        *account.lock().unwrap() = provider.account().unwrap();
+        let row = registry::ScopedRecord::new(
+            provider.scoped_key(name).await.unwrap(),
+            registry::VpsRecord {
+                name: name.into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "creating".into(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: 1,
+                intent_id: Some("test".into()),
+                owner: String::new(),
+                account: provider.account().unwrap(),
+                worktree: String::new(),
+            },
+        )
+        .unwrap();
+        registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        authorize_custody(&provider, name);
+
+        assert!(provider.destroy(name).await.is_err());
+        assert!(!delete_fired(&hits));
+        assert_eq!(
+            registry::read_scoped_at(&registry::dir(), &row.key).unwrap(),
+            Some(row)
+        );
+        assert!(
+            thegn_core::managed_ssh::read(
+                "fly",
+                &thegn_core::managed_ssh::account_label(&provider.spec.key_path),
+                name,
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    /// When the app still exists, only pending rows may skip the Machine proof:
+    /// a `ready` row whose Machine vanished is a different fault.
     #[tokio::test]
     async fn destroy_of_ready_row_still_requires_a_machine() {
         let _state = thegn_core::testenv::IsolatedState::new();

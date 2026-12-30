@@ -730,9 +730,9 @@ the agent step.
 - **Fly destroy needs proof.** After the DELETE answers 2xx, thegn polls
   `GET /v1/apps/{app}` every 2 seconds for up to 30 seconds. Only a 404
   retires the record. Otherwise destroy errors, naming the app being
-  destroyed, and keeps the record so `wt rm` or `env reap` can finish.
-  If the recorded app is already gone (a 404 before the DELETE), `wt rm`
-  retires the record; any other lookup error keeps it.
+  destroyed, and keeps the record so a later destroy can finish.
+  A retry that reaches Fly destroy retires the record if the app is already
+  gone (a 404 before the DELETE); any other lookup error keeps it.
 - **Closing keeps the environment.** Closing a worktree tab or pane never
   destroys its sandbox. The close resolves the worktree's location, repo root
   and env first and then forgets the worktree, so the background close and
