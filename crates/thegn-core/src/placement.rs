@@ -92,16 +92,35 @@ pub fn dtach_missing_warning() -> &'static str {
     )
 }
 
+/// [`dtach_missing_warning`] for a pane behind a jump host, where mosh is no
+/// remedy. Starts with [`PANE_REFUSED_PREFIX`] too.
+fn dtach_missing_jump_host_warning() -> &'static str {
+    concat!(
+        "thegn: refusing to start this ssh pane: no usable dtach on this host. ",
+        "Install dtach (brew install dtach / apt install dtach). ",
+        "Ensure dtach is on the non-interactive SSH PATH."
+    )
+}
+
 /// Build the remote `sh -lc` script with the shared PATH prelude first, so
 /// Homebrew and Nix binaries are found without profile setup. Use dtach when
 /// present, else refuse a plain SSH launch; a fallback from mosh uses the same
 /// refusal path.
 fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> String {
+    remote_launch_script_with(kind, session_id, raw, dtach_missing_warning())
+}
+
+/// [`remote_launch_script`] with the text a refused SSH pane prints.
+fn remote_launch_script_with(
+    kind: TransportKind,
+    session_id: &str,
+    raw: &str,
+    refusal: &str,
+) -> String {
     let fallback = match kind {
-        TransportKind::Ssh => format!(
-            "printf '%s\\n' '{}' >&2; exit {PANE_REFUSED_EXIT}",
-            dtach_missing_warning()
-        ),
+        TransportKind::Ssh => {
+            format!("printf '%s\\n' '{refusal}' >&2; exit {PANE_REFUSED_EXIT}")
+        }
         TransportKind::Mosh => format!("exec {raw}"),
     };
     format!(
@@ -318,6 +337,17 @@ impl SshPlacement {
         (self.kind != self.pane_transport()).then_some(JUMP_HOST_SSH_NOTE)
     }
 
+    /// The pane's remote launch script, with a refusal that names only remedies
+    /// this placement can use.
+    fn launch_script(&self, kind: TransportKind, session_id: &str, raw: &str) -> String {
+        let refusal = if self.jump_host.is_some() {
+            dtach_missing_jump_host_warning()
+        } else {
+            dtach_missing_warning()
+        };
+        remote_launch_script_with(kind, session_id, raw, refusal)
+    }
+
     /// Host spelling for file-transfer operands, which use `host:path` and
     /// therefore need brackets around an IPv6 literal.
     pub fn file_transfer_host(&self) -> String {
@@ -418,7 +448,7 @@ impl SshPlacement {
         let raw = util::sh_join(backend_argv);
         let session_id = dtach_session_id(self, &raw);
         let transport = self.pane_transport();
-        let remote_cmd = remote_launch_script(transport, &session_id, &raw);
+        let remote_cmd = self.launch_script(transport, &session_id, &raw);
 
         match transport {
             TransportKind::Mosh => {
@@ -2271,6 +2301,12 @@ mod tests {
         explicit.kind = TransportKind::Ssh;
         assert_eq!(argv, explicit.interactive_wrap(&["zsh".into()]));
         assert_eq!(explicit.pane_transport_note(), None);
+
+        // Mosh is no remedy for a missing dtach behind a jump host.
+        let script = s.launch_script(TransportKind::Ssh, "id", "zsh");
+        assert!(script.contains(PANE_REFUSED_PREFIX), "{script}");
+        assert!(script.contains("apt install dtach"), "{script}");
+        assert!(!script.contains("mosh"), "{script}");
 
         let placement = Placement::Ssh(s);
         assert_eq!(placement.kind(), "ssh");

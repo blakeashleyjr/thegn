@@ -21,7 +21,7 @@ The report maps launch claims to output and strict applicability as follows:
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Sandbox backend selection, effective isolation, and floor admission | `sandbox.selected_backend`, `sandbox.containment`, and the text `selected` row | Fail when no candidate is admitted or the admitted class misses a refusing floor.                                                                               |
 | Daemon identity and version                                         | `identification.daemon` and `strict.daemon`                                    | A verified version mismatch or a live endpoint with unavailable identity fails; no endpoint and an unavailable endpoint identity are reported states.           |
-| SSH pane persistence                                                | `ssh_persistence[]` and the text SSH persistence section                       | Fail when a reachable target has no persistence path after applying its configured mosh-to-SSH fallback. Unreachable probes are `unverified` and informational. |
+| SSH pane persistence                                                | `ssh_persistence[]` and the text SSH persistence section                       | Fail when a reachable target has no persistence path for its effective transport after its SSH fallback. Unreachable probes are `unverified` and informational. |
 | Resident bridge                                                     | `resident_bridge` and `strict.claims.resident_bridge`                          | Fail only when remote/provider launch configuration requires the bridge; otherwise availability is informational.                                               |
 | Replay, update checks, and usage gauge                              | `replay`, `update_check`, and `usage_gauge`                                    | Informational. Gauge enablement and network consent are separate values.                                                                                        |
 
@@ -33,9 +33,16 @@ The report maps launch claims to output and strict applicability as follows:
 
 #### Scenario: SSH persistence follows pane transport
 
-- **WHEN** an SSH pane is configured to use mosh
+- **WHEN** an SSH pane's effective transport is mosh
 - **THEN** persistence is satisfied by dtach or by both the local mosh client
   and remote mosh-server; an SSH fallback requires dtach
+
+#### Scenario: A jump host requires dtach
+
+- **WHEN** an SSH pane's resolved target has a `jump_host`, whatever transport
+  is configured
+- **THEN** its effective transport is ssh and persistence requires dtach, even
+  when both mosh binaries are available
 
 #### Scenario: Unverified probes are explicit
 
