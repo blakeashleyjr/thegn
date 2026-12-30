@@ -319,9 +319,7 @@ fn snapshot_host(
         },
         // Applies to managed hosts too: a declared spec covers CPU and memory,
         // so the probe is the only disk evidence for either ownership.
-        disk_low: headroom
-            .as_ref()
-            .is_some_and(Headroom::below_disk_floor),
+        disk_low: headroom.as_ref().is_some_and(Headroom::below_disk_floor),
         ready,
         failed: failed || transport_failed,
         draining,
@@ -478,9 +476,7 @@ fn reserve_provisioned(
             _ => Err(Ineligible::DiskFloor),
         };
     }
-    Ok(try_reserve(
-        db, hosts, host, worktree, zone, mode, resolved,
-    ))
+    Ok(try_reserve(db, hosts, host, worktree, zone, mode, resolved))
 }
 
 /// Refuse a freshly provisioned host: add it to the decision trace with its
