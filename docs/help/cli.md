@@ -119,8 +119,8 @@ resource-floor violation, `queue` when a job is already running or queued, and
 `admit` when the builder is idle and meets its configured floors. Failed probes
 and policy refusals are returned as decisions so an agent can act on the reason.
 `headroom` is either null or contains `cpus`, `mem_total_kb`,
-`mem_available_kb`, `load1_milli`, `load1_available`, `disk_free_bytes`, and
-`containers_running`. `jobs` is either null or contains `running` and `queued`.
+`mem_available_kb`, `load1_milli`, `load1_available`, `disk_free_bytes`,
+`disk_free_available`, and `containers_running`. `jobs` is either null or contains `running` and `queued`.
 In a sandbox that hides private-key files, pass through an authorized
 `SSH_AUTH_SOCK` socket with the configured builder identity loaded in the agent.
 The socket must be reachable by the CLI process; without an authorized agent or

@@ -306,6 +306,11 @@ fn snapshot_host(
             reserved,
             measured: cap.as_ref().and_then(|c| c.measured),
         },
+        // Applies to managed hosts too: a declared spec covers CPU and memory,
+        // so the probe is the only disk evidence for either ownership.
+        disk_low: headroom
+            .as_ref()
+            .is_some_and(thegn_core::host_probe::Headroom::below_disk_floor),
         ready,
         failed: failed || transport_failed,
         draining,
@@ -1324,6 +1329,7 @@ mod tests {
             load1_milli: 0,
             load1_available: true,
             disk_free_bytes: 0,
+            disk_free_available: false,
             containers_running: 0,
         }
     }
@@ -1348,6 +1354,7 @@ mod tests {
                 reserved: ReservedTotals::default(),
                 measured: None,
             },
+            disk_low: false,
             ready: false,
             failed: false,
             draining: false,
@@ -2103,6 +2110,64 @@ mod tests {
             panic!("placement plan must refuse an unreadable configured location");
         };
         assert!(format!("{error:#}").contains("placement plan refused"));
+    }
+
+    #[test]
+    fn plan_skips_a_host_below_its_disk_floor_and_says_why() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().unwrap();
+        let mut cfg = Config::default();
+        cfg.placement.enabled = true;
+        // Fresh samples, so the plan reads them instead of probing. Without
+        // the floor, a nearly full host outranks the roomy one.
+        for (name, ownership, disk_free_bytes) in [
+            ("build-host-1", HostOwnership::Independent, GIB),
+            ("build-host-2", HostOwnership::Managed, GIB),
+            ("build-host-3", HostOwnership::Independent, 100 * GIB),
+        ] {
+            let hc = HostConfig {
+                reach: HostReach::Local,
+                ..HostConfig::default()
+            };
+            db.put_host_def(name, &hc, 1).unwrap();
+            cfg.host.insert(name.into(), hc);
+            let id = HostId::named(name);
+            db.capacity_put(&HostCapacityRow {
+                host: id.clone(),
+                ownership,
+                spec: Some(spec(16_000, 65_536)),
+                overcommit_cpu_pct: 0,
+                overcommit_mem_pct: 0,
+                provider: String::new(),
+                template: String::new(),
+                created_at: Some(1),
+                measured: None,
+                updated_at: 1,
+            })
+            .unwrap();
+            let sample = Headroom {
+                disk_free_bytes,
+                disk_free_available: true,
+                ..headroom(16, 64 * 1024 * 1024, 60 * 1024 * 1024)
+            };
+            db.host_set_headroom(&id, &sample, unix_now()).unwrap();
+        }
+        drop(db);
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().to_string_lossy().into_owned();
+
+        for mode in [PlacementModePref::Dedicated, PlacementModePref::Auto] {
+            cfg.placement.mode = Some(mode);
+            let out = plan(&cfg, &worktree).unwrap().expect("engine is on");
+            assert_eq!(out.decision, "dedicated");
+            assert_eq!(out.chosen, HostId::named("build-host-3").to_string());
+        }
+
+        cfg.placement.mode = Some(PlacementModePref::Dedicated);
+        let out = plan(&cfg, &worktree).unwrap().expect("engine is on");
+        let outcomes: Vec<&str> = out.candidates.iter().map(|c| c.outcome.as_str()).collect();
+        assert_eq!(outcomes, ["disk_floor", "disk_floor", "eligible"]);
     }
 
     #[test]

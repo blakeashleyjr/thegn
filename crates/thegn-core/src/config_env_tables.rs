@@ -1335,6 +1335,7 @@ mod tests {
             load1_milli: 4000,
             load1_available: true,
             disk_free_bytes: 9 * 1024 * 1024 * 1024,
+            disk_free_available: true,
             containers_running: 0,
         };
         let limits = EnvBuilderConfig {
