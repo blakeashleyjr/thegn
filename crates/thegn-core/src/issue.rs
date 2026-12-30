@@ -635,6 +635,12 @@ pub enum DispatchRunPublishOutcome {
 /// session start (THE-733). The value is the row id.
 pub const DISPATCH_ROW_ENV: &str = "THEGN_DISPATCH_ROW";
 
+/// The `note` the daemon's exit handler leaves on a row it parks because the
+/// worker's exit has no trusted category. It marks the park as the daemon's
+/// own, not a supervisor's decision.
+pub const UNCLASSIFIED_EXIT_NOTE: &str =
+    "unknown worker exit category; final screen is untrusted; human review required";
+
 /// The exact run a worker exit belongs to: roster row, the session that
 /// launched it, and the row's launch generation (`run_gen`, v71). An exit stamp
 /// is a CAS on all three, so an event from a replaced run matches nothing.

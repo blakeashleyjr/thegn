@@ -561,7 +561,7 @@ async fn handle_exit_rows(
             svc,
             &run,
             row.status,
-            "unknown worker exit category; final screen is untrusted; human review required",
+            thegn_core::issue::UNCLASSIFIED_EXIT_NOTE,
         )
         .await?;
         return Ok(());
@@ -1558,6 +1558,46 @@ mod tests {
             Some(0),
             "untrusted screen text does not consume the retry budget"
         );
+    }
+
+    /// `agent run --wait` reserves the row for a quota retry around the first
+    /// session's exit event: before it, or after the handler parked the row.
+    #[tokio::test]
+    async fn a_quota_retry_reservation_survives_the_first_sessions_exit_event() {
+        for (session, exit_first) in [("s-quota-late", false), ("s-quota-early", true)] {
+            let (svc, _profile) = test_service(thegn_core::config::Config::default());
+            let row_id = running_row(&svc, "linear:THE-4636", "claude");
+            let run = {
+                let db = svc.db.lock().unwrap();
+                assert!(db.bind_dispatch_session(row_id, session).unwrap());
+                db.dispatch_run_ref(row_id).unwrap().unwrap()
+            };
+            bury(&svc, session, b"quota exceeded", Some(1)).await;
+            if exit_first {
+                handle_exit(&svc, session, Some(1), None).await.unwrap();
+                let db = svc.db.lock().unwrap();
+                let row = db.get_dispatch(row_id).unwrap().unwrap();
+                assert_eq!(row.status, St::WaitingHuman);
+            }
+            let reserved = svc
+                .db
+                .lock()
+                .unwrap()
+                .reserve_dispatch_retry(&run, Some(1), "retrying")
+                .unwrap()
+                .expect("reserved");
+            if !exit_first {
+                handle_exit(&svc, session, Some(1), None).await.unwrap();
+            }
+            let db = svc.db.lock().unwrap();
+            let row = db.get_dispatch(row_id).unwrap().unwrap();
+            assert_eq!(row.status, St::Spawning, "{session}");
+            assert!(
+                db.publish_dispatch_retry(&reserved, "s-retry")
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 
     #[tokio::test]

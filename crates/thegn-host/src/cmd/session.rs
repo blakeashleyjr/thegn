@@ -1668,6 +1668,26 @@ fn tracked_publish_message(
     format!("dispatch {row_id} tracked publish failed: {teardown}; {reservation}")
 }
 
+/// Open the replacement session of an `agent run` quota retry. The caller has
+/// reserved `row`, so the daemon binds the replacement session to that row.
+/// Return the daemon identity before any roster confirmation so the caller can
+/// publish or stop it if later work fails.
+pub(crate) async fn open_retry(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+    row: Option<i64>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (mut spec, ..) = plain_open_spec(cfg, client, open)?;
+    if let Some(row) = row {
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row.to_string(),
+        ));
+    }
+    client.open(&spec).await
+}
+
 /// A plain open (THE-57) — optionally with a stage layered over the agent:
 /// `--stage` without `--issue` applies that stage's `model`/`env`/
 /// `permissions` (THE-83) and defaults the agent to the stage's configured

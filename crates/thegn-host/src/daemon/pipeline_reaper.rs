@@ -183,6 +183,18 @@ fn reap_pass(
     reap_pass_with_in_flight(db, live_ids, in_flight, fresh_live);
 }
 
+/// One real pass over the on-disk roster, for tests of code that must survive
+/// a reaper tick.
+#[cfg(test)]
+pub(crate) fn reap_pass_for_test(live_ids: &[String]) {
+    let db = Arc::new(std::sync::Mutex::new(
+        thegn_core::db::Db::open().expect("isolated state database"),
+    ));
+    reap_pass_with_in_flight(&db, live_ids, &std::collections::HashSet::new, &|| {
+        Some(live_ids.to_vec())
+    });
+}
+
 /// Snapshot the in-process relaunch guard set. A poisoned mutex still holds
 /// the ids of relaunches in progress (a panicking holder does not clear them),
 /// so recover the data like the other daemon locks: reading it as empty would
@@ -556,6 +568,26 @@ mod tests {
         let run = db.dispatch_run_ref(id).unwrap().unwrap();
         db.stamp_dispatch_exit(&run, Some(0)).unwrap();
         id
+    }
+
+    #[test]
+    fn a_pass_leaves_a_row_reserved_for_a_quota_retry_alone() {
+        let state = crate::testenv::IsolatedState::new();
+        let wt = state.root().join("wt");
+        observed_worktree(&wt);
+        let db = Db::open().unwrap();
+        let reserved = row(&db, &wt, "reserved.md");
+        let abandoned = row(&db, &wt, "abandoned.md");
+        let run = db.dispatch_run_ref(reserved).unwrap().unwrap();
+        assert!(
+            db.reserve_dispatch_retry(&run, Some(1), "retrying")
+                .unwrap()
+                .is_some()
+        );
+        reap_pass_for_test(&[]);
+        let status = |id| db.get_dispatch(id).unwrap().unwrap().status;
+        assert_eq!(status(reserved), AgentDispatchStatus::Spawning);
+        assert_eq!(status(abandoned), AgentDispatchStatus::WaitingHuman);
     }
 
     #[test]

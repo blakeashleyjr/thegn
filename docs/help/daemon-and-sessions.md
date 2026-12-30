@@ -447,20 +447,27 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- When a quota exit is retried on another backend, the tracked row follows the
+  retry: it reads `spawning`, without a session, while another backend is chosen
+  and opened, then `running` under the new session and run generation, and the
+  retry's exit closes it. If the retry cannot be started, the run still finishes
+  as usual: the row is closed `failed`, and `--pull` and the machine stop still
+  happen. The output then reports the first session, and `--json` adds
+  `retry_error`. A `dispatch set-status` made meanwhile stands, and the retry is
+  not started or is stopped. If the connection to the retry is lost, the run
+  keeps waiting for its exit until `--timeout`.
 - If the observer loses its stream, `--wait` reattaches with a growing delay
   (up to 5 seconds) until the same `--timeout`, so a brief drop does not change
   the result. Two outcomes are left, both with exit code 2 and, under `--json`,
   the usual object (`session` and `row` included) plus `error` and `message`:
-  - `"error": "daemon_lost"` (`status` `daemon_lost`): the local daemon process
-    that hosted the session has ended, and the session stayed missing for 10
-    seconds. Sessions end with their daemon, so the agent did not finish. A
-    tracked row closes `failed`, `--pull` still runs, and the machine is stopped
-    unless a live session uses the worktree.
-  - `"error": "daemon_unreachable"` (`status` `unreachable`): the daemon could
-    not be reached by the deadline, refused the token, or did not list the
-    session for 10 seconds although it is not known to have ended. A remote
-    daemon is never reported as lost. The session may still be running, so this
-    is handled like a timeout: the row stays running and the machine is stopped
+  - `daemon_lost` means the local daemon process that hosted the session ended,
+    and the session stayed missing for 10 seconds. Sessions end with their
+    daemon, so the agent did not finish. A tracked row closes `failed`, `--pull`
+    still runs, and the machine is stopped unless a live session uses the worktree.
+  - `unreachable` means the daemon could not be reached by the deadline, refused
+    the token, or did not list the session for 10 seconds although it is not
+    known to have ended. A remote daemon is never reported as lost. The session
+    may still be running, so the row stays running and the machine is stopped
     once the session exits.
 - If the bounded tail contains a failed Codex command event with the complete
   bubblewrap capability bootstrap diagnostic, `--wait` prints a warning that

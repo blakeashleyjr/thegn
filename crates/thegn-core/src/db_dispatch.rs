@@ -507,6 +507,22 @@ pub fn check_parent_stage(
 
 const SUPERSEDED_DISPATCH_NOTE: &str = "superseded by a --resume-work finisher dispatch";
 
+/// Whether an `agent_dispatches` row is parked by the daemon and nobody has
+/// decided anything since. `?1` is [`crate::issue::UNCLASSIFIED_EXIT_NOTE`].
+/// The reaper's park is its newest ledger note, written with the status; the
+/// exit handler's park is the row's own `note`, with no later ledger note. A
+/// supervisor's `set-status` moves the status time or adds a note.
+const DAEMON_PARK_SQL: &str = "(status='waiting_human' AND (\
+     EXISTS(SELECT 1 FROM agent_dispatch_notes AS n \
+       WHERE n.id=(SELECT MAX(m.id) FROM agent_dispatch_notes AS m \
+         WHERE m.dispatch_id=agent_dispatches.id) \
+       AND n.text LIKE 'reaped (daemon): %' \
+       AND n.created_at_ms >= COALESCE(agent_dispatches.status_changed_at_ms, 0)) \
+     OR (note=?1 AND exited_at_ms IS NOT NULL \
+       AND NOT EXISTS(SELECT 1 FROM agent_dispatch_notes AS n \
+         WHERE n.dispatch_id=agent_dispatches.id \
+         AND n.created_at_ms >= COALESCE(agent_dispatches.status_changed_at_ms, 0)))))";
+
 /// Whether an ordinary `dispatch set-status` transition is permitted.
 /// Idempotent writes are allowed for every recognized state except `Unknown`,
 /// and `Queued` is never a target. Active states may move to
@@ -2034,6 +2050,162 @@ impl Db {
         )? != 0)
     }
 
+
+    /// Reserve an exited run for a relaunch by the process that watched it:
+    /// `spawning`, with no session. Without a session a late exit event of the
+    /// old worker matches nothing, and the daemon hosting the replacement can
+    /// bind it (with its epoch) as it does for a first launch.
+    ///
+    /// Fenced on the exact `run`. A `running` row or the daemon's own park of
+    /// that run is taken; a supervisor's park or verdict is not, and returns
+    /// `None`. The returned reference identifies the reservation.
+    pub fn reserve_dispatch_retry(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        exit_code: Option<i64>,
+        note: &str,
+    ) -> Result<Option<crate::issue::DispatchRunRef>> {
+        let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            &format!(
+                "UPDATE agent_dispatches SET status=?2, session_id=NULL, \
+                 exit_code=CASE WHEN exited_at_ms IS NULL THEN ?3 ELSE exit_code END, \
+                 exited_at_ms=COALESCE(exited_at_ms, ?4), \
+                 note=CASE WHEN note=?1 THEN NULL ELSE note END \
+                 WHERE id=?5 AND COALESCE(session_id,'')=?6 AND run_gen=?7 \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker' \
+                 AND (status=?8 OR {DAEMON_PARK_SQL})"
+            ),
+            rusqlite::params![
+                crate::issue::UNCLASSIFIED_EXIT_NOTE,
+                AgentDispatchStatus::Spawning.as_str(),
+                exit_code,
+                util::now_ms(),
+                run.id,
+                run.session_id,
+                run.run_gen,
+                AgentDispatchStatus::Running.as_str(),
+            ],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+            rusqlite::params![run.id, util::now_ms(), note],
+        )?;
+        tx.commit()?;
+        Ok(Some(crate::issue::DispatchRunRef {
+            session_id: String::new(),
+            ..run.clone()
+        }))
+    }
+
+    /// Publish `session_id` on exactly the reservation `reserved` (from
+    /// [`Self::reserve_dispatch_retry`]) and return the identity this write
+    /// published. The hosting daemon may already have bound the session; its
+    /// epoch, and an exit it has seen since, are kept. A daemon park of the
+    /// reservation is taken back. Any other change, including a newer run that
+    /// is `spawning` again, returns `None`.
+    pub fn publish_dispatch_retry(
+        &self,
+        reserved: &crate::issue::DispatchRunRef,
+        session_id: &str,
+    ) -> Result<Option<crate::issue::DispatchRunRef>> {
+        if session_id.is_empty() {
+            return Ok(None);
+        }
+        let run_gen = reserved.run_gen + 1;
+        let changed = self.conn().execute(
+            &format!(
+                "UPDATE agent_dispatches SET status=?2, session_id=?3, run_gen=?4, \
+                 exit_code=CASE WHEN session_id=?3 THEN exit_code END, \
+                 exited_at_ms=CASE WHEN session_id=?3 THEN exited_at_ms END, \
+                 native_session_id=CASE WHEN session_id=?3 THEN native_session_id END, \
+                 report_head_oid=CASE WHEN session_id=?3 THEN report_head_oid END, \
+                 daemon_epoch=CASE WHEN session_id=?3 THEN daemon_epoch END, \
+                 note=CASE WHEN note=?1 THEN NULL ELSE note END \
+                 WHERE id=?5 AND COALESCE(task_kind,'') <> 'cloud_worker' \
+                 AND ((COALESCE(session_id,'')='' AND run_gen=?6) \
+                   OR (session_id=?3 AND run_gen=?4)) \
+                 AND (status=?7 OR {DAEMON_PARK_SQL})"
+            ),
+            rusqlite::params![
+                crate::issue::UNCLASSIFIED_EXIT_NOTE,
+                AgentDispatchStatus::Running.as_str(),
+                session_id,
+                run_gen,
+                reserved.id,
+                reserved.run_gen,
+                AgentDispatchStatus::Spawning.as_str(),
+            ],
+        )?;
+        Ok((changed != 0).then(|| crate::issue::DispatchRunRef {
+            session_id: session_id.to_string(),
+            run_gen,
+            ..reserved.clone()
+        }))
+    }
+
+    /// Close a reservation that never published a session, giving the row back
+    /// the identity of the run it was reserved from (`session_id`). `false`
+    /// means another writer's status or run was preserved; its row still gets
+    /// the old session back while nothing else is bound to it.
+    pub fn close_dispatch_retry_reservation(
+        &self,
+        reserved: &crate::issue::DispatchRunRef,
+        session_id: &str,
+        status: AgentDispatchStatus,
+        note: &str,
+    ) -> Result<bool> {
+        if !set_status_transition_allowed(AgentDispatchStatus::Spawning, status) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: reserved.id,
+                from: AgentDispatchStatus::Spawning,
+                to: status,
+            }));
+        }
+        let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let closed = tx.execute(
+            &format!(
+                "UPDATE agent_dispatches SET status=?2, session_id=?3, \
+                 note=CASE WHEN note=?1 THEN NULL ELSE note END \
+                 WHERE id=?4 AND COALESCE(session_id,'')='' AND run_gen=?5 \
+                 AND (status=?6 OR {DAEMON_PARK_SQL})"
+            ),
+            rusqlite::params![
+                crate::issue::UNCLASSIFIED_EXIT_NOTE,
+                status.as_str(),
+                session_id,
+                reserved.id,
+                reserved.run_gen,
+                AgentDispatchStatus::Spawning.as_str(),
+            ],
+        )? != 0;
+        if closed {
+            tx.execute(
+                "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![reserved.id, util::now_ms(), note],
+            )?;
+            resolve_lane_attention(&tx, reserved.id, status)?;
+        } else {
+            tx.execute(
+                "UPDATE agent_dispatches SET session_id=?1 \
+                 WHERE id=?2 AND COALESCE(session_id,'')='' AND run_gen=?3",
+                rusqlite::params![session_id, reserved.id, reserved.run_gen],
+            )?;
+        }
+        tx.commit()?;
+        Ok(closed)
+    }
+
+
+
     /// Reserve a `running` row for a replacement launch (a quota retry),
     /// fenced on the exact run the caller observed. In one transaction the row
     /// moves to `spawning`, forgets the dead run's session and exit evidence
@@ -2116,6 +2288,7 @@ impl Db {
             run_gen: reserved.run_gen + 1,
         }))
     }
+
 
     /// Count one transport failure for this exact dispatch run generation.
     /// A duplicate observation, settled row, or moved run returns `None`
@@ -6764,6 +6937,171 @@ mod tests {
             ExitStamp::Stamped
         );
         assert_eq!(db.get_dispatch(id).unwrap().unwrap().exit_code, Some(0));
+    }
+
+    /// A `running` row whose first session `s1` is bound by daemon `d1`.
+    fn watched_run(db: &Db) -> crate::issue::DispatchRunRef {
+        let id = put_row(db, "linear:THE-4636", "/wt/4636");
+        assert!(
+            db.bind_dispatch_session_in_epoch(id, "s1", Some("d1"))
+                .unwrap()
+        );
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        db.dispatch_run_ref(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_retry_never_replaces_a_newer_reservation() {
+        let (db, _dir) = temp_db();
+        let first = watched_run(&db);
+        let reserved = db
+            .reserve_dispatch_retry(&first, Some(1), "retrying")
+            .unwrap()
+            .expect("reserved");
+        let row = db.get_dispatch(first.id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Spawning);
+        assert_eq!(row.session_id.unwrap_or_default(), "");
+        assert_eq!(row.exit_code, Some(1), "the observed exit is recorded");
+
+        // A competitor publishes a newer run and reserves the row again.
+        let newer = db
+            .publish_dispatch_retry(&reserved, "s-newer")
+            .unwrap()
+            .expect("published");
+        assert_eq!(db.dispatch_run_ref(first.id).unwrap().unwrap(), newer);
+        let newer = db
+            .reserve_dispatch_retry(&newer, Some(1), "retrying again")
+            .unwrap()
+            .expect("reserved again");
+
+        assert_eq!(db.publish_dispatch_retry(&reserved, "s2").unwrap(), None);
+        assert!(
+            !db.close_dispatch_retry_reservation(
+                &reserved,
+                "s1",
+                AgentDispatchStatus::Failed,
+                "stale",
+            )
+            .unwrap()
+        );
+        assert_eq!(db.dispatch_run_ref(first.id).unwrap().unwrap(), newer);
+        assert_eq!(
+            db.get_dispatch(first.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Spawning
+        );
+        assert!(
+            db.publish_dispatch_retry(&newer, "s3").unwrap().is_some(),
+            "the newer reservation is still its owner's"
+        );
+    }
+
+    #[test]
+    fn a_retry_takes_back_a_daemon_park_but_not_a_supervisors() {
+        type Run = crate::issue::DispatchRunRef;
+        let (db, _dir) = temp_db();
+        let reserve = |run: &Run| {
+            db.reserve_dispatch_retry(run, Some(1), "retrying")
+                .unwrap()
+                .is_some()
+        };
+        let reap = |run: &Run| {
+            assert!(
+                db.compare_and_set_dispatch_status_run(
+                    run,
+                    AgentDispatchStatus::Running,
+                    AgentDispatchStatus::WaitingHuman,
+                    Some("reaped (daemon): worker vanished"),
+                )
+                .unwrap()
+            );
+        };
+        let settle = |run: &Run| {
+            db.stamp_dispatch_exit(run, Some(1)).unwrap();
+            assert!(
+                db.compare_and_set_dispatch_retry_settle_run(
+                    run,
+                    AgentDispatchStatus::Running,
+                    crate::issue::UNCLASSIFIED_EXIT_NOTE,
+                )
+                .unwrap()
+            );
+        };
+
+        let reaped = watched_run(&db);
+        reap(&reaped);
+        assert!(reserve(&reaped), "the reaper's park is the daemon's");
+        let settled = watched_run(&db);
+        settle(&settled);
+        assert!(reserve(&settled), "the exit handler's park is the daemon's");
+        // The reclaimed note cannot make a later supervisor park look like one.
+        db.update_dispatch_status(settled.id, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        let held = db.dispatch_run_ref(settled.id).unwrap().unwrap();
+        assert_eq!(db.publish_dispatch_retry(&held, "s2").unwrap(), None);
+
+        // `set-status waiting_human` without `--why`, then with it over each
+        // kind of daemon park.
+        let bare = watched_run(&db);
+        db.stamp_dispatch_exit(&bare, Some(1)).unwrap();
+        db.update_dispatch_status(bare.id, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        assert!(!reserve(&bare));
+        for park in [&reap as &dyn Fn(&Run), &settle] {
+            let explained = watched_run(&db);
+            park(&explained);
+            db.update_dispatch_status_with_note(
+                explained.id,
+                AgentDispatchStatus::WaitingHuman,
+                "set-status waiting_human: hold this",
+            )
+            .unwrap();
+            assert!(!reserve(&explained), "a later decision wins");
+        }
+        // A supervisor who re-affirms a reaper park moves the status time.
+        let reaffirmed = watched_run(&db);
+        reap(&reaffirmed);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status_changed_at_ms=?1 WHERE id=?2",
+                rusqlite::params![i64::MAX, reaffirmed.id],
+            )
+            .unwrap();
+        assert!(!reserve(&reaffirmed));
+    }
+
+    #[test]
+    fn closing_a_reservation_restores_the_first_session() {
+        let (db, _dir) = temp_db();
+        for (verdict, closed, want) in [
+            (None, true, AgentDispatchStatus::Failed),
+            (
+                Some(AgentDispatchStatus::Abandoned),
+                false,
+                AgentDispatchStatus::Abandoned,
+            ),
+        ] {
+            let first = watched_run(&db);
+            let reserved = db
+                .reserve_dispatch_retry(&first, Some(1), "retrying")
+                .unwrap()
+                .expect("reserved");
+            if let Some(verdict) = verdict {
+                db.update_dispatch_status(first.id, verdict).unwrap();
+            }
+            assert_eq!(
+                db.close_dispatch_retry_reservation(
+                    &reserved,
+                    "s1",
+                    AgentDispatchStatus::Failed,
+                    "exited 1",
+                )
+                .unwrap(),
+                closed
+            );
+            assert_eq!(db.get_dispatch(first.id).unwrap().unwrap().status, want);
+            assert_eq!(db.dispatch_run_ref(first.id).unwrap().unwrap(), first);
+        }
     }
 
     #[test]
