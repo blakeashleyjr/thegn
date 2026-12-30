@@ -1,0 +1,137 @@
+# `thegn serve`: pair remote thin clients (desktop/web/mobile) over a pairing
+# URL and let them attach through the scoped control API. Thegn's native TCP
+# backend is plaintext, so direct mode is loopback-only by default. For remote
+# use, declare a loopback TLS terminator or encrypted tunnel topology below;
+# every request remains token-gated independently of transport encryption.
+[serve]
+# Backend TCP bind (override per-run with `thegn serve --bind`). A bind override
+# alone can never authorize plaintext non-loopback exposure.
+bind = "127.0.0.1:5380"
+# Optional isolated health probe bind. Empty disables it. When set, this second
+# listener is unauthenticated and serves only `GET /health` and `GET /ready`
+# (state database, daemon admission, and configured Iroh relay readiness); it
+# never exposes the control API, browser bundle, or pairing routes. Bind it
+# only on a private network such as a Fly 6PN address (`[::]:8080`).
+health_bind = ""
+# `direct`: plaintext and loopback-only. `tls-terminated`: a TLS reverse proxy
+# on this same machine owns certificates and forwards HTTP and WebSocket
+# to the loopback backend. `tunnel`: an SSH/other encrypted tunnel exposes a
+# client-local plaintext endpoint while the backend remains loopback.
+topology = "direct"
+# Host/port clients actually dial. `advertise_host` is required for
+# tls-terminated/tunnel. Port 0 derives the backend port, except TLS defaults to
+# 443. Pairing URLs derive http/https and ws/wss from this policy.
+advertise_host = ""
+advertise_port = 0
+# Emergency-only direct plaintext exposure. Without this exact opt-in, any
+# non-loopback direct bind is rejected by config validation and startup. This
+# global user setting is not present in repository overlay schemas.
+unsafe_allow_plaintext_non_loopback = false
+# Require in-app / `thegn pair approve` approval before a redeemed pairing
+# token becomes usable. Default off: possession of the single-use pairing URL
+# is the credential.
+require_approval = false
+# Local unix-socket peers get implicit admin only when native peer credentials
+# match the daemon's effective uid. The owner-only 0700 parent and 0600 socket
+# are enforced in both modes; setting false requires scoped bearer tokens on
+# Unix too and does not relax these invariants.
+# Tokens are always required on TCP.
+local_admin = true
+# Cross-origin allowlist for a browser-hosted thin client. Empty (default) = NO
+# cross-origin access: a browser script from another origin gets no CORS grant
+# and its `/v1` fetch is blocked; non-browser clients are unaffected. List exact
+# origins to opt one in (`cors_origins = ["https://gui.example.com"]`). A
+# wildcard `*` is rejected — a bearer-token API must never pair `*` with
+# credentialed fetch. A browser client is otherwise an ordinary paired thin
+# client (a `tgc1_` token, the same scopes); `GET /pair` serves the pairing
+# redeem page the `thegn serve` startup URL points at.
+cors_origins = []
+# Optional static browser client bundle directory. Empty serves nothing,
+# except in the server image, which falls back to its packaged bundle; "off"
+# disables asset serving even there. Set to the built GUI bundle directory; an
+# invalid configured path makes `thegn serve` fail before it opens the TCP
+# listener. Override with THEGN_SERVE_BROWSER_BUNDLE_DIR when packaging the GUI
+# separately.
+browser_bundle_dir = ""
+# Sliding idle expiry for paired-device tokens, in days.
+device_token_idle_days = 30
+# Maximum paired-device token lifetime from creation, in days.
+device_token_max_days = 90
+
+[serve.iroh]
+# Iroh control listener `thegn serve` starts when no --iroh-direct/--iroh-relay
+# flag is given: "off" (default), "direct" (direct-only, never relays or
+# lookup) or "relay" (uses the relay policy below; dev channel only). A flag
+# always wins.
+listen = "off"
+# Relay for the Iroh listener: "off" (default, no relay), "custom" (your own
+# self-hosted iroh-relay; list it in relay_urls), or "n0" (n0's public relays,
+# an explicit opt-in: third-party servers that see connection metadata such as
+# IP addresses and timing, but not content). Validated by `config validate`;
+# relay policy is read by `thegn serve` in relay mode. Global user config only.
+relay = "off"
+# https://host[:port] only: no path beyond "/", no query, no credentials.
+# Required for "custom"; must be empty for "n0"; ignored (with a warning) for
+# "off".
+relay_urls = []
+
+# ── Local merge queue: the "fold-actor" (optional) ─────────────────────────
+# Stop hand-sequencing parallel branches into main. The fold-actor folds every
+# queued worktree branch onto `target_branch` entirely in the git object
+# database (no checkout, milliseconds): branches that merge clean land
+# automatically as sequential merge commits, and only genuine conflicts are
+# deferred for you (or an agent) to resolve. Fire it once with `thegn
+# integrate` / the palette action.
+#
+# Manage the queue from the TUI via the palette's "Merge queue" (the
+# `open-merge-queue` action has no default chord — bind it in [keybinds])
+# opens Work ▸ Merge queue, where `a`/`A` enqueue, `x` removes, `r` retries,
+# `l` lands a ready branch, `c` clears landed rows, and `D` drains the queue
+# with the agent autopilot — transitions stream into the panel live, and the
+# settled ones (queue_landed / queue_ready / queue_needs_human) toast and land
+# in the notifications inbox. CLI equivalent: `thegn merge …`.
+#
+# Because ten clean *textual* merges say nothing about whether their *union*
+# builds, the fold is test-gated: the folded tip is checked out into a throwaway
+# worktree, `gate_command` runs, and main only advances (atomic compare-and-swap)
+# if it's green — bisecting the offending branch on red. This is the real
+# correctness wall, automated rather than babysat.
+#
+# On by default; the core (fold + integrate) is AI-free — the agent handoff is
+# the only AI touch and only fires on a conflict. Set enabled = false to remove
+# the command, panel section, and badge entirely.
+# PER-REPO: every interesting key below describes a *repository* — its build
+# tool, its integration branch, its lockfiles — so a repo that differs from your
+# defaults belongs in a `[project.<slug>.merge_queue]` block rather than in
+# `--set` flags on every invocation. The slug is the repo directory name,
+# slugified. It overrides the global table for that repo only:
+#
+#   [project.widgets.merge_queue]
+#   target_branch      = "ba/rearch"          # this repo integrates elsewhere
+#   gate_setup_command = "pnpm install --frozen-lockfile"
+#   gate_command       = "pnpm test"          # not the global "just test"
+#   land_strategy      = "squash"             # this repo prefers a squashed history
+#
+# The `[git]` table is per-repo the same way, via `[project.<slug>.git]`, so
+# signing / fetch / diff-view policy can differ between a work repo and a
+# personal one (resolved by Config::repo_git):
+#
+#   [project.acme.git]
+#   structural_diff = "difft"                 # structural diffs only for acme
+#   auto_fetch      = false                   # and no background fetch here
+#   override_gpg    = true                    # snapshots never wait on pinentry
+#   # (sign_commits lives under [project.acme.merge_queue], not [git].)
+#
+# A project can also choose a logical editor provider without changing
+# other repos. This trusted user-config key is intentionally unavailable to a
+# repo-local `.thegn.*`; omit it to inherit `[editor] provider`:
+#
+#   [project.acme]
+#   editor = "cursor"
+#
+# (Only the TRUSTED user-config `[project.<slug>]` layer may set `[git]` /
+# `[merge_queue]` keys — an untrusted repo-root `.thegn.*` overlay cannot.)
+#
+# `thegn config explain merge_queue.gate_command`, run inside the repo, shows
+# which layer won.
+

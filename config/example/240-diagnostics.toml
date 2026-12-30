@@ -1,0 +1,57 @@
+# Crash reporting + traceability. Every panic (compositor, daemon, or CLI) is
+# restored terminal-first and writes a local crash report under
+# $XDG_STATE_HOME/thegn/crash — always on, zero network. A minimal WARN+
+# in-memory ring is always installed (no I/O until a crash/bundle reads it),
+# independent of THEGN_LOG. Precedence: the environment overlay (THEGN_LOG /
+# THEGN_LOG_*) always wins over these config keys; the daemon honors [log]
+# rotation/dir at its start; the compositor initializes its file sink from the
+# admitted settings and reconciles the level after config load (env still wins).
+[diagnostics]
+crash_reports = true      # write a crash report on every panic
+crash_retention = 10      # how many crash reports to keep (oldest pruned)
+ring_size = 256           # WARN+ in-memory ring size (events) for reports
+crash_sink = ""           # RESERVED: external Sentry-protocol forwarding is not
+                          # implemented; a non-empty value is rejected on load
+
+# ── Keybindings ───────────────────────────────────────────────────────────────
+# thegn owns its keybinds. Inspect with `thegn keys list` (add `--zone sidebar`
+# / `--zone panel:logs` to scope it, `--json` for machine output); check for
+# conflicts with `thegn keys validate` (exits non-zero, so it works in a hook);
+# see exactly what a zone's hint strip renders with `thegn keys hints --zone
+# sidebar`.
+#
+# `keys list` covers three sources. Registry actions (`[registry]`/`[host]`) are
+# rebindable by id below. **Zone-table** entries — the sidebar's row keys and the
+# panel sections' row-mode action keys — are handled by the focused zone itself
+# and are NOT rebindable today; they are listed so they stay discoverable.
+#
+# By default, thegn has four modes: Normal, VimNormal, VimInsert, and Emacs.
+# - Normal: The classic `Ctrl` and `Alt` chorded UI.
+# - VimNormal: `h j k l` focus moves, `g g`/`G` scrolling, `i` to insert.
+#   Also features a `Space` leader layer (e.g. `Space p` for panel).
+# - VimInsert: Typing goes to pane. `Esc` back to VimNormal.
+# - Emacs: `Ctrl x` / `Ctrl g` layer.
+# Switch modes: `Ctrl Alt n` (Normal), `Ctrl Alt v` (VimNormal), `Ctrl Alt e` (Emacs).
+#
+# Normal-mode defaults follow one modifier grammar, so a chord is predictable
+# from its modifiers (rebinds below can break it, but the defaults hold to it):
+#   Ctrl     — focus movement only; never creates/destroys an object, so
+#              `Ctrl w` stays free for the shell (delete-word).
+#   Alt      — object lifecycle + tools; create = `Alt <letter>`
+#              (`Alt w` worktree, `Alt t` tab, `Alt p` pane).
+#   Alt+Shift— one level up (`Alt w`→`Alt W` project; smart-close `Alt x`
+#              → `Alt X` remove-worktree).
+#   Ctrl+Alt — chrome/UI toggles (sidebar, panel, zoom, theme, notifications…).
+# `Alt x` is a smart "close this": the focused pane if the tab is split, else
+# the tab. `close-tab` / `close-pane` are explicit, rebindable, no default chord.
+#
+# Rebind a built-in by its id (see `thegn keys list` for ids).
+# Flat entries override chords globally.
+# IDE keymap preset overlaid on the built-in defaults: "default" (none),
+# "vscode", or "jetbrains". Maps familiar chords (Ctrl+P quick-open, Ctrl+Shift+P
+# command palette, Ctrl+B sidebar; JetBrains Ctrl+E palette and Ctrl+Shift+F
+# Search & Replace) to existing actions; [keybinds] below still
+# override it. On first launch a one-time picker offers these; setting this key
+# explicitly skips the picker. The vim/emacs MODES are separate — see [profiles].
+# keymap_preset = "vscode"
+

@@ -12,8 +12,8 @@ const SKILL_NAME: &str = "lead";
 ///
 /// Idempotent: the file is only rewritten when its content differs.
 #[allow(dead_code, reason = "called by the Lead launch path")]
-pub(crate) fn seed(_cfg: &thegn_core::config::Config, notes_dir: &Path) -> Result<()> {
-    let body = embedded_body()?;
+pub(crate) fn seed(cfg: &thegn_core::config::Config, notes_dir: &Path) -> Result<()> {
+    let body = format!("{}{}", embedded_body()?, worker_defaults(cfg));
     let path = notes_dir
         .join(".claude")
         .join("skills")
@@ -53,6 +53,32 @@ fn already_seeded(path: &Path, body: &[u8]) -> bool {
     file.take(expected + 1).read_to_end(&mut existing).is_ok() && existing == body
 }
 
+/// The "Worker defaults" section appended to the skill: the resolved `[lead]`
+/// `coder`, `reviewer` and `base` (THE-4063). The sandboxed Lead cannot read
+/// the config, so this is how it learns them. Empty with no `[lead]`.
+fn worker_defaults(cfg: &thegn_core::config::Config) -> String {
+    let Some(lead) = &cfg.lead else {
+        return String::new();
+    };
+    let stages = &cfg.pipeline.stages;
+    // `{:?}` keeps a configured value on one line.
+    let agent = |name: Option<&str>| {
+        name.map_or_else(
+            || "not configured; ask the human which agent to use".to_string(),
+            |name| format!("{name:?}"),
+        )
+    };
+    let base = lead.base.as_deref().map_or_else(
+        || "each repository's default branch".to_string(),
+        |base| format!("{base:?}"),
+    );
+    format!(
+        "\n## Worker defaults\n\n- coder: {}\n- reviewer: {}\n- base: {base}\n",
+        agent(lead.coder_agent(stages)),
+        agent(lead.reviewer_agent(stages)),
+    )
+}
+
 fn embedded_body() -> Result<&'static str> {
     thegn_core::skills::EMBEDDED_MANIFEST
         .iter()
@@ -87,6 +113,34 @@ mod tests {
         std::fs::write(&path, b"stale").unwrap();
         seed(&cfg, dir.path()).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn seed_appends_the_resolved_worker_defaults() {
+        let _state = crate::testenv::IsolatedState::with_env(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig {
+                coder: Some("codex".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.pipeline.stages = vec![thegn_core::config_pipeline::PipelineStage {
+            name: "review".into(),
+            agent: "claude".into(),
+            ..Default::default()
+        }];
+        seed(&cfg, dir.path()).unwrap();
+        let text = std::fs::read_to_string(target(dir.path())).unwrap();
+        assert!(text.starts_with(embedded_body().unwrap()));
+        assert!(
+            text.ends_with(
+                "- coder: \"codex\"\n- reviewer: \"claude\"\n\
+                 - base: each repository's default branch\n"
+            ),
+            "{text}"
+        );
     }
 
     /// The sandboxed Lead can write its notes dir: a FIFO planted at

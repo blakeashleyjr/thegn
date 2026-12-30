@@ -1,6 +1,5 @@
 use super::*;
-
-const TUI: &str = include_str!("../../../../../test/tui-default-chords.tsv");
+use crate::actions::tui::default_chords as rows;
 
 const ALLOW: &[(&str, &str, &str)] = &[
     (
@@ -89,16 +88,6 @@ const ALLOW: &[(&str, &str, &str)] = &[
         "There is no GUI action for this id yet.",
     ),
 ];
-
-fn rows() -> impl Iterator<Item = (&'static str, &'static str)> {
-    TUI.lines().filter_map(|line| {
-        if line.starts_with('#') || line.is_empty() {
-            return None;
-        }
-        let (chord, id) = line.split_once('\t')?;
-        Some((chord, id))
-    })
-}
 
 fn fire(km: &Keymap, seq: &[Step]) -> Option<UiAction> {
     let mut state = SeqState::default();

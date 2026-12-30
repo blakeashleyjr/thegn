@@ -370,6 +370,144 @@ fn scope_isolation_daemon_stop_skips_a_foreign_daemon_at_its_own_endpoint() {
     );
 }
 
+/// Stops the detached daemon the CLI started, whatever the test's outcome.
+struct StopOnDrop<'a> {
+    scope: &'a Scope,
+    runtime: &'a Path,
+}
+
+impl Drop for StopOnDrop<'_> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process test stops the detached daemon it started"
+    )]
+    fn drop(&mut self) {
+        let mut stop = self.scope.command(self.runtime);
+        stop.args(["daemon", "stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Err(error) = stop.status() {
+            let _write_result = writeln!(
+                std::io::stderr().lock(),
+                "daemon_scope_isolation_process: could not stop the started daemon: {error}"
+            );
+        }
+    }
+}
+
+/// `thegn daemon <verb>` until it succeeds: a start waits only three seconds for
+/// the daemon, which a cold database on a loaded host can exceed.
+fn daemon_verb_until_up(scope: &Scope, runtime: &Path, verb: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut command = scope.command(runtime);
+        command.args(["daemon", verb]);
+        let (status, stdout, stderr) = run_cli(command, Duration::from_secs(60));
+        if status.success() {
+            return stdout;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon {verb} never succeeded; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
+/// The pid `thegn daemon status` reports, or `None` when it says none is running.
+fn status_pid(scope: &Scope, runtime: &Path) -> Option<String> {
+    let mut command = scope.command(runtime);
+    command.args(["daemon", "status"]);
+    let (status, stdout, stderr) = run_cli(command, Duration::from_secs(30));
+    if !status.success() {
+        assert!(
+            stderr.contains("`thegn daemon start`"),
+            "a missing daemon must name the fix; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        return None;
+    }
+    let pid = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid:"))
+        .expect("status prints the daemon pid");
+    Some(pid.trim().to_string())
+}
+
+#[test]
+fn daemon_start_status_and_restart_drive_a_background_daemon() {
+    if !thegn_core::testenv::require_or_skip("Unix-socket pane daemons", cfg!(unix)) {
+        return;
+    }
+
+    let runtime = shared_runtime();
+    let scope = Scope::new("tgsd");
+    let _stop = StopOnDrop {
+        scope: &scope,
+        runtime: runtime.path(),
+    };
+    assert_eq!(status_pid(&scope, runtime.path()), None);
+
+    daemon_verb_until_up(&scope, runtime.path(), "start");
+    let first = status_pid(&scope, runtime.path()).expect("the started daemon is live");
+    assert!(first.parse::<u32>().is_ok(), "pid {first:?}");
+
+    let again = daemon_verb_until_up(&scope, runtime.path(), "start");
+    assert!(again.contains("already running"), "{again}");
+    assert_eq!(status_pid(&scope, runtime.path()), Some(first.clone()));
+
+    // No live sessions, so no confirmation is needed without a terminal.
+    daemon_verb_until_up(&scope, runtime.path(), "restart");
+    let second = status_pid(&scope, runtime.path()).expect("the restarted daemon is live");
+    assert_ne!(first, second, "restart must replace the daemon process");
+}
+
+// The agent name is unknown, so whether the run itself succeeds does not matter;
+// what is under test is the daemon it needs first: refused when disabled,
+// started when not.
+#[test]
+fn agent_run_starts_the_daemon_unless_it_is_disabled() {
+    if !thegn_core::testenv::require_or_skip("Unix-socket pane daemons", cfg!(unix)) {
+        return;
+    }
+
+    let runtime = shared_runtime();
+    let scope = Scope::new("tgse");
+    let _stop = StopOnDrop {
+        scope: &scope,
+        runtime: runtime.path(),
+    };
+    let repo = scope.root.path().join("repo");
+    fs::create_dir(&repo).expect("create the run's worktree");
+    assert!(thegn_core::util::git_ok(&repo, &["init", "-q"]));
+    let run = |extra: &[&str]| {
+        let mut command = scope.command(runtime.path());
+        command
+            .args(extra)
+            .args(["agent", "run", "--agent", "no-such-agent"])
+            .args(["--prompt", "task", "--worktree"])
+            .arg(&repo);
+        run_cli(command, Duration::from_secs(60))
+    };
+
+    let (status, stdout, stderr) = run(&["--set", "daemon.enabled=false"]);
+    assert!(
+        !status.success() && stderr.contains("`[daemon] enabled` is false"),
+        "a disabled daemon must be refused with the reason; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(status_pid(&scope, runtime.path()), None);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_status, stdout, stderr) = run(&[]);
+        if status_pid(&scope, runtime.path()).is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agent run never started the daemon; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}
+
 // B remains a direct child throughout A's session-list CLI request. The shared
 // runtime path makes the endpoint reachable, while the reported scope must make
 // the session verb refuse before it can act on B.

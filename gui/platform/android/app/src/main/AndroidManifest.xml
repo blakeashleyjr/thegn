@@ -7,9 +7,11 @@
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name="android.app.NativeActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|uiMode"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|touchscreen|navigation|keyboardHidden|keyboard|uiMode"
             android:exported="true"
+            android:launchMode="singleTask"
             android:screenOrientation="unspecified"
+            android:stateNotNeeded="true"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="android.app.lib_name" android:value="thegn_gui" />
             <intent-filter>

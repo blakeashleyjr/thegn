@@ -119,7 +119,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             | cmd::automations::Action::Add { .. }
             | cmd::automations::Action::Rm { .. }
             | cmd::automations::Action::Runs { .. }
-            | cmd::automations::Action::Pause
+            | cmd::automations::Action::Pause { .. }
             | cmd::automations::Action::Resume => Configured,
         },
         // Diagnostic and recovery verbs must keep working when the config
