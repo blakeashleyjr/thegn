@@ -35,7 +35,7 @@ const MAX_BIDI_STREAMS: usize = 64;
 const MAX_CONNECTIONS_PER_PEER: usize = 4;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(test)]
+/// How long a connection with no open stream is kept for the client's next request.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections that have not yet passed credential auth (THE-4101). Endpoint ids
 /// are free to mint, so these cannot share the pool with authenticated peers.
@@ -240,13 +240,21 @@ pub(super) fn assemble_control_address(
 /// Start a control listener on an already-bound Iroh endpoint. State is
 /// defensively forced to token-only even if the caller passed a local state.
 pub async fn serve(endpoint: iroh::Endpoint, state: ControlState) -> Result<()> {
-    serve_with_header_timeout(endpoint, state, HEADER_READ_TIMEOUT, PREAUTH_TIMEOUT).await
+    serve_with_header_timeout(
+        endpoint,
+        state,
+        HEADER_READ_TIMEOUT,
+        CONNECTION_IDLE_TIMEOUT,
+        PREAUTH_TIMEOUT,
+    )
+    .await
 }
 
 async fn serve_with_header_timeout(
     endpoint: iroh::Endpoint,
     mut state: ControlState,
     header_read_timeout: Duration,
+    idle_timeout: Duration,
     preauth_timeout: Duration,
 ) -> Result<()> {
     use axum::serve::Listener as _;
@@ -263,7 +271,7 @@ async fn serve_with_header_timeout(
         endpoint,
         MAX_DIRECT_CONNECTIONS,
         HANDSHAKE_TIMEOUT,
-        header_read_timeout,
+        idle_timeout,
         preauth_timeout,
         Some(store),
     );
@@ -1109,6 +1117,7 @@ mod tests {
     /// Start a listener on a fresh direct endpoint and return its address.
     async fn start_listener(
         header_read_timeout: Duration,
+        idle_timeout: Duration,
         preauth_timeout: Duration,
     ) -> (
         iroh::EndpointAddr,
@@ -1122,6 +1131,7 @@ mod tests {
             endpoint,
             rig.state.clone(),
             header_read_timeout,
+            idle_timeout,
             preauth_timeout,
         ));
         (address, server, rig)
@@ -1215,8 +1225,12 @@ mod tests {
     /// other peers are still served.
     #[tokio::test]
     async fn one_peer_cannot_hold_more_than_its_connection_share() {
-        let (address, server, _rig) =
-            start_listener(Duration::from_secs(60), Duration::from_secs(60)).await;
+        let (address, server, _rig) = start_listener(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
         let hog = raw_peer(3).await;
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS_PER_PEER {
@@ -1274,11 +1288,16 @@ mod tests {
     }
 
     /// THE-3900: a completed HTTP/1.1 request that leaves its connection
-    /// keep-alive idle is disconnected after the header-read timeout.
+    /// keep-alive idle is disconnected: the header-read timeout ends the
+    /// stream, then the idle timeout closes the connection.
     #[tokio::test]
-    async fn idle_keep_alive_connection_is_closed_after_the_header_timeout() {
-        let (address, server, _rig) =
-            start_listener(Duration::from_millis(300), Duration::from_secs(60)).await;
+    async fn idle_keep_alive_connection_is_closed_after_the_idle_timeout() {
+        let (address, server, _rig) = start_listener(
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+            Duration::from_secs(60),
+        )
+        .await;
         let peer = raw_peer(5).await;
         let (connection, _send, mut recv) = open_with(&peer, &address, FULL_REQUEST).await;
         let reply = read_response_head(&mut recv).await;
@@ -1296,12 +1315,75 @@ mod tests {
         peer.close().await;
     }
 
+    /// THE-4749: the production timeouts keep an authenticated connection with
+    /// no open stream past the header timeout. This goes through `serve` and
+    /// waits in real time because the constants it wires up are the subject.
+    #[tokio::test]
+    async fn served_connection_idle_past_the_header_timeout_still_replies() {
+        let rig = super::super::tests::rig(false);
+        let endpoint = bind_direct([10; 32]).await.unwrap();
+        let address = direct_address(&endpoint).unwrap();
+        let server = tokio::spawn(serve(endpoint, rig.state.clone()));
+        let token = super::super::tests::token(&rig, "read");
+        let peer = raw_peer(11).await;
+        let (connection, mut send, mut recv) =
+            open_with(&peer, &address, &me_request(&token)).await;
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "first reply: {reply}");
+        // End the stream now, so the connection is idle from here on.
+        send.finish().unwrap();
+        tokio::time::timeout(WAIT, recv.read_to_end(64 * 1024))
+            .await
+            .expect("the finished stream must end")
+            .unwrap();
+
+        tokio::time::sleep(HEADER_READ_TIMEOUT + Duration::from_secs(2)).await;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .expect("the idle connection must still be open");
+        send.write_all(&me_request(&token)).await.unwrap();
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "second reply: {reply}");
+        server.abort();
+        peer.close().await;
+    }
+
+    /// THE-4749: a request head that never completes is still cut off by the
+    /// header timeout, not by the longer idle timeout.
+    #[tokio::test]
+    async fn slow_request_head_is_cut_off_at_the_header_timeout() {
+        let (address, server, _rig) = start_listener(
+            Duration::from_millis(300),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
+        let peer = raw_peer(12).await;
+        let (connection, _send, mut recv) = open_with(&peer, &address, PARTIAL_HEAD).await;
+        let reply = read_response_head(&mut recv).await;
+        assert!(
+            !reply.starts_with("HTTP/1.1 200"),
+            "a partial head must not be served: {reply}"
+        );
+        assert!(
+            connection.close_reason().is_none(),
+            "only the slow stream ends, not its connection"
+        );
+        server.abort();
+        peer.close().await;
+    }
+
     /// THE-3900 stream admission keeps unidirectional streams disabled while
     /// the multiplexing lane grants bounded bidirectional stream credit.
     #[tokio::test]
     async fn connection_allows_bounded_bidi_but_no_unidirectional_streams() {
-        let (address, server, _rig) =
-            start_listener(Duration::from_secs(60), Duration::from_secs(60)).await;
+        let (address, server, _rig) = start_listener(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
         let peer = raw_peer(6).await;
         let (connection, _send, _recv) = open_with(&peer, &address, PARTIAL_HEAD).await;
         let second = tokio::time::timeout(Duration::from_millis(500), connection.open_bi()).await;
@@ -1324,8 +1406,12 @@ mod tests {
     /// deadline is long, so the pool stays full while the bound client dials.
     #[tokio::test]
     async fn unbound_peers_cannot_starve_a_bound_client() {
-        let (address, server, rig) =
-            start_listener(Duration::from_secs(60), Duration::from_secs(60)).await;
+        let (address, server, rig) = start_listener(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
         let mut attackers = Vec::new();
         let mut held = Vec::new();
         for i in 0..40u8 {
@@ -1368,8 +1454,12 @@ mod tests {
     /// connection past the pre-auth deadline.
     #[tokio::test]
     async fn authenticated_connection_outlives_the_preauth_deadline() {
-        let (address, server, rig) =
-            start_listener(Duration::from_secs(60), Duration::from_millis(300)).await;
+        let (address, server, rig) = start_listener(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_millis(300),
+        )
+        .await;
         let token = super::super::tests::token(&rig, "read");
         let peer = raw_peer(7).await;
         let (connection, _send, mut recv) = open_with(&peer, &address, &me_request(&token)).await;
@@ -1388,8 +1478,12 @@ mod tests {
     /// THE-4101: an unauthenticated `/health` request does not promote.
     #[tokio::test]
     async fn unauthenticated_connection_closes_at_the_preauth_deadline() {
-        let (address, server, _rig) =
-            start_listener(Duration::from_secs(60), Duration::from_millis(300)).await;
+        let (address, server, _rig) = start_listener(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_millis(300),
+        )
+        .await;
         let peer = raw_peer(8).await;
         let (connection, _send, mut recv) = open_with(&peer, &address, FULL_REQUEST).await;
         let reply = read_response_head(&mut recv).await;
