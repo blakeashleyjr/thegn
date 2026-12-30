@@ -1663,6 +1663,7 @@ fn git_cmd_inner(
     args: &[&str],
     caller: &'static std::panic::Location<'static>,
 ) -> Command {
+    crate::remote_tripwire::note(crate::remote_tripwire::Forbidden::Git, caller);
     // This is the shared entry point for host-side commands that use the
     // standard `Command` API directly (`output`, `status`, or `spawn`). Count
     // here so those paths share the same budget as the bounded Git runners.
@@ -2889,6 +2890,10 @@ pub fn note_core_git_spawn() {
 /// caller only has a prepared `Command`.
 #[track_caller]
 pub fn note_core_git_spawn_at_site() {
+    crate::remote_tripwire::note(
+        crate::remote_tripwire::Forbidden::Git,
+        std::panic::Location::caller(),
+    );
     GIT_SPAWNS.fetch_add(1, Ordering::Relaxed);
     crate::git_spawn_stats::record_at(&[], std::panic::Location::caller());
 }

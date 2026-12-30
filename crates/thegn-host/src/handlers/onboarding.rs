@@ -167,8 +167,10 @@ pub(crate) fn startup(
 ) -> (OnboardingUi, bool) {
     // Headless/e2e launches set THEGN_SKIP_ONBOARDING to start straight in the
     // normal UI: a first-run wizard (or the keymap-preset picker below) is modal
-    // and would otherwise swallow driven keystrokes. Skips both.
-    if std::env::var_os("THEGN_SKIP_ONBOARDING").is_some() {
+    // and would otherwise swallow driven keystrokes. Skips both. A remote client
+    // skips them too: they set up this machine, and nothing here remembers that
+    // they were answered.
+    if crate::remote_mode::active() || std::env::var_os("THEGN_SKIP_ONBOARDING").is_some() {
         return (OnboardingUi::default(), false);
     }
     let requested = crate::onboarding::setup_requested();

@@ -23,9 +23,14 @@ pub enum PairAction {
     /// Mint a single-use pairing code and print its pairing URL. The code is
     /// shown ONCE (only its hash is stored).
     New {
-        /// Scopes the redeemed token will hold (csv of read,write,git,merge_add,exec,admin).
-        #[arg(long, default_value = "read")]
-        scope: String,
+        /// Scopes the redeemed token will hold (csv of
+        /// read,write,git,merge_add,exec,admin). Default: read.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Named scope bundle: `tui` = read,write,git,exec plus every
+        /// user-level topic (never admin), for `thegn --connect`.
+        #[arg(long, value_parser = ["tui"])]
+        preset: Option<String>,
         /// Human label shown in `pair list` and approval prompts.
         #[arg(long, default_value = "")]
         label: String,
@@ -294,6 +299,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
     match action {
         PairAction::New {
             scope,
+            preset,
             label,
             ttl_mins,
             allow_topics,
@@ -313,6 +319,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             let transport = effective_serve
                 .resolve_transport(None, false)
                 .map_err(anyhow::Error::msg)?;
+            let (scope, allow_topics) = resolve_grant(preset.as_deref(), scope, allow_topics)?;
             let scopes = ScopeSet::parse(&scope);
             if scopes.is_empty() {
                 anyhow::bail!(
@@ -612,12 +619,68 @@ fn parse_invitation(bytes: &[u8]) -> Result<Invitation> {
     Invitation::parse(bytes).map_err(anyhow::Error::msg)
 }
 
-/// Print the one-line warning, then the QR block. On a terminal each line is
+#[cfg(feature = "iroh")]
+fn relay_policy(urls: &[String]) -> Result<thegn_svc::control::iroh::RelayPolicy> {
+    use thegn_svc::control::iroh::RelayPolicy;
+
+    if urls.is_empty() {
+        return Ok(RelayPolicy::Disabled);
+    }
+    let urls = urls
+        .iter()
+        .enumerate()
+        .map(|(index, url)| {
+            anyhow::ensure!(
+                thegn_core::control_invite::is_valid_relay_url(url),
+                "invalid relay URL at index {index}: expected HTTPS without credentials, query, or fragment"
+            );
+            iroh::RelayUrl::from_str(url)
+                .with_context(|| format!("invalid relay URL at index {index}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RelayPolicy::Custom(urls))
+}
+
+#[cfg(feature = "iroh")]
+fn invitation_endpoint(
+    invite: &Invitation,
+) -> Result<(iroh::EndpointAddr, thegn_svc::control::iroh::RelayPolicy)> {
+    let id = iroh::EndpointId::from_str(&invite.endpoint_id)
+        .context("invalid invitation endpoint ID")?;
+    let policy = relay_policy(&invite.relay_urls)?;
+    let mut addrs = Vec::with_capacity(invite.addresses.len() + invite.relay_urls.len());
+    for address in &invite.addresses {
+        let socket = std::net::SocketAddr::from_str(address)
+            .with_context(|| format!("invalid direct socket address {address:?}"))?;
+        anyhow::ensure!(
+            !socket.ip().is_unspecified() && socket.port() != 0,
+            "invitation address must have a concrete IP and port"
+        );
+        addrs.push(iroh::TransportAddr::Ip(socket));
+    }
+    for (index, url) in invite.relay_urls.iter().enumerate() {
+        addrs.push(iroh::TransportAddr::Relay(
+            iroh::RelayUrl::from_str(url)
+                .with_context(|| format!("invalid relay URL at index {index}"))?,
+        ));
+    }
+    Ok((iroh::EndpointAddr::from_parts(id, addrs), policy))
+}
+
+/// Printed with every `--qr` code: a phone that scans it gets none of the
+/// `device_kind = "phone"` restrictions that `redeem` applies.
+#[cfg(feature = "iroh")]
+const QR_UNRESTRICTED_WARNING: &str = "warning: this is an ordinary control token, \
+not a restricted phone token — no worktree fence, endpoint binding or idle expiry; \
+it keeps its scopes until `thegn pair revoke`";
+
+/// Print the one-line warnings, then the QR block. On a terminal each line is
 /// drawn white on black so lit glyphs read as light modules on any theme.
 #[cfg(feature = "iroh")]
 fn print_qr(block: &str) {
     use std::io::IsTerminal as _;
     let tty = std::io::stdout().is_terminal();
+    outln!("{QR_UNRESTRICTED_WARNING}");
     outln!("warning: this QR holds a one-time pairing code — do not screenshot or share it");
     for line in block.lines() {
         if tty {
@@ -1832,21 +1895,106 @@ mod tests {
     }
 }
 
+/// The fixed user-level topics. A calendar month is a separate grant each, so
+/// it is not in this list (see [`is_user_view_topic_allowed`]).
+const USER_VIEW_TOPICS: &[&str] = &[
+    "config",
+    "weather",
+    "usage",
+    "notifications",
+    "shares",
+    "plugins",
+    "lead",
+];
+
+/// What `--preset tui` grants: enough to draw and drive a remote terminal UI.
+const TUI_PRESET_SCOPES: &str = "read,write,git,exec";
+
+/// The scopes and topics `pair new` mints from its flags. A preset owns the
+/// scopes, so naming both is refused rather than merged; `--allow-topic` adds
+/// to a preset's topics (a calendar month, for one).
+fn resolve_grant(
+    preset: Option<&str>,
+    scope: Option<String>,
+    allow_topics: Vec<String>,
+) -> Result<(String, Vec<String>)> {
+    let Some(preset) = preset else {
+        return Ok((scope.unwrap_or_else(|| "read".into()), allow_topics));
+    };
+    if scope.is_some() {
+        anyhow::bail!("--preset {preset} sets the scopes itself; drop --scope");
+    }
+    anyhow::ensure!(
+        !ScopeSet::parse(TUI_PRESET_SCOPES).allows(thegn_core::control::Scope::Admin),
+        "the {preset} preset must not grant admin"
+    );
+    let mut topics: Vec<String> = USER_VIEW_TOPICS.iter().map(|t| (*t).to_owned()).collect();
+    for topic in allow_topics {
+        if !topics.contains(&topic) {
+            topics.push(topic);
+        }
+    }
+    Ok((TUI_PRESET_SCOPES.to_owned(), topics))
+}
+
 /// The user-level topics a pairing can be granted: the fixed ones, and one
 /// canonical `calendar:<yyyy-mm>` per month (a month is a separate grant).
 fn is_user_view_topic_allowed(topic: &str) -> bool {
-    matches!(
-        topic,
-        "config" | "weather" | "usage" | "notifications" | "shares" | "plugins" | "lead"
-    ) || matches!(
-        thegn_core::view::TopicId::parse(topic),
-        thegn_core::view::TopicId::Calendar { .. }
-    )
+    USER_VIEW_TOPICS.contains(&topic)
+        || matches!(
+            thegn_core::view::TopicId::parse(topic),
+            thegn_core::view::TopicId::Calendar { .. }
+        )
 }
 
 #[cfg(test)]
 mod view_topic_tests {
-    use super::is_user_view_topic_allowed;
+    use super::{USER_VIEW_TOPICS, is_user_view_topic_allowed, resolve_grant};
+    use thegn_core::control::{Scope, ScopeSet};
+
+    #[test]
+    fn tui_preset_has_no_admin_and_all_user_topics() {
+        let (scope, topics) = resolve_grant(
+            Some("tui"),
+            None,
+            vec!["weather".into(), "calendar:2026-03".into()],
+        )
+        .unwrap();
+        let scopes = ScopeSet::parse(&scope);
+        for granted in [Scope::Read, Scope::Write, Scope::Git, Scope::Exec] {
+            assert!(scopes.allows(granted), "{granted:?}");
+        }
+        assert!(!scopes.allows(Scope::Admin));
+        let mut expected: Vec<&str> = USER_VIEW_TOPICS.to_vec();
+        expected.push("calendar:2026-03");
+        assert_eq!(topics, expected, "asked-for topics add, without duplicates");
+        assert!(topics.iter().all(|t| is_user_view_topic_allowed(t)));
+    }
+
+    #[test]
+    fn tui_preset_rejects_explicit_scope() {
+        // Even the value the preset would pick, or the plain default: the
+        // person asked for two different things.
+        for scope in ["read", "admin", "read,write,git,exec"] {
+            let error = resolve_grant(Some("tui"), Some(scope.into()), Vec::new()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--preset tui sets the scopes itself; drop --scope"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_preset_the_scope_defaults_to_read() {
+        assert_eq!(
+            resolve_grant(None, None, Vec::new()).unwrap(),
+            ("read".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            resolve_grant(None, Some("read,exec".into()), vec!["usage".into()]).unwrap(),
+            ("read,exec".to_owned(), vec!["usage".to_owned()])
+        );
+    }
 
     #[test]
     fn pair_allowlist_accepts_the_user_level_topics() {

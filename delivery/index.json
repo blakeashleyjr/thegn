@@ -264,6 +264,18 @@
       "summary": "Pure shared command admission and receipt identity are specified; MCP/native wiring, durable receipts, cost accounting and service leasing remain open."
     },
     {
+      "change": "add-control-openapi-projection",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3986",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Publish a route-derived OpenAPI 3.1 control API projection and validate a generated TypeScript client in nightly CI."
+    },
+    {
       "change": "add-crash-reporting-and-traceability",
       "lifecycle": "active",
       "disposition": "residual-split",
@@ -3017,6 +3029,18 @@
       "summary": "Configure Lead login-keychain access, preserve opt-outs through Seatbelt grants, and report the setting in doctor."
     },
     {
+      "change": "lead-stable-preview-gate",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4043",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "One effective-config Lead predicate: stable with preview runs thegn lead, and the kill switch is never channel-gated."
+    },
+    {
       "change": "linux-metrics-recovery",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -4912,6 +4936,18 @@
       "summary": "Delivered slice: legacy undo marks keyed by host-side worktree cache identity, exact full-OID matching, and fail-closed mark reads. Canonical authority generations, exact reflog-event behavior, recoverable mutation provenance, typed migration recovery, and expiry reconciliation remain outstanding."
     },
     {
+      "change": "unify-automations-kill-switch",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4050",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "One automations kill switch behind lead pause and automations pause, with exit codes 0/3/1 and --json; central verification open."
+    },
+    {
       "change": "update-available-notice",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -5100,18 +5136,6 @@
       ],
       "summary": "Deleting a worktree stops its pane programs before the folder goes, and refuses the main checkout and Git-locked worktrees up front.",
       "delivered_at": "2026-11-25"
-    },
-    {
-      "change": "lead-stable-preview-gate",
-      "lifecycle": "active",
-      "disposition": "alpha-delivery",
-      "owners": [
-        {
-          "issue": "THE-4043",
-          "project": "Agent & Workflow Platform"
-        }
-      ],
-      "summary": "One effective-config Lead predicate: stable with preview runs thegn lead, and the kill switch is never channel-gated."
     }
   ]
 }

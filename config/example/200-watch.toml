@@ -1,0 +1,4 @@
+# The per-session daemon that pushes live diff/PR updates to the panel.
+[watch]
+pr_interval_secs = 20  # PR refresh cadence, floored at 5s; applies live (THEGN_WATCH_PR_INTERVAL)
+

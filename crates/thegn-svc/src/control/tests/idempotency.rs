@@ -969,3 +969,61 @@ async fn ordinary_listener_success_does_not_bypass_lead_session_authorization_on
     );
     assert_eq!(r.api.calls(), ["send_input", "lead_input_precheck:test:s1"]);
 }
+
+/// THE-4058: a keyed retry is answered from the store and adds no event, so
+/// the request path never becomes the resource ("opened agent in sessions").
+#[tokio::test]
+async fn a_keyed_lead_retry_is_logged_once_and_never_names_the_route() {
+    use crate::control::lead_audit::captured;
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let key = "k".repeat(thegn_core::idempotency::KEY_MIN_LEN);
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let (status, reply) =
+            post_input_keyed_path(&r, &lead, Some(&key), "/v1/sessions", agent_open_body()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        events.extend(captured::take());
+    }
+    assert_eq!(r.api.calls(), [format!("open_confined:{LEAD_LABEL}")]);
+    let described: Vec<_> = events
+        .iter()
+        .map(|event| {
+            thegn_core::lead_events::describe(&event.capability, &event.resource, &event.outcome)
+        })
+        .collect();
+    assert_eq!(described, ["opened agent in feature"]);
+}
+
+/// THE-4058: a keyed call refused for scope, before its handler runs, is
+/// logged with the reply's text and no resource.
+#[tokio::test]
+async fn a_keyed_lead_scope_refusal_is_logged_with_its_text() {
+    use crate::control::lead_audit::captured;
+    let mut r = rig(false);
+    r.state.lead_listener = true;
+    let lead = token_with_label(&r, "read", LEAD_LABEL.to_string());
+    let key = "k".repeat(thegn_core::idempotency::KEY_MIN_LEN);
+    for (path, body, capability) in [
+        ("/v1/sessions", agent_open_body(), "sessions.open"),
+        (
+            "/v1/actions/invoke",
+            serde_json::json!({"id": "mark-all-read"}),
+            "actions.invoke",
+        ),
+    ] {
+        let (status, reply) = post_input_keyed_path(&r, &lead, Some(&key), path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {reply}");
+        let events = captured::take();
+        assert_eq!(events.len(), 1, "{path}: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.capability, capability);
+        assert_eq!(event.outcome, "no_scope");
+        assert_eq!(event.resource, "");
+        assert!(!refusal_text(&reply).is_empty(), "{path}: {reply}");
+        assert_eq!(event.refusal, Some(refusal_text(&reply)));
+        let args = event.args.as_deref().unwrap();
+        assert!(!args.contains("review the diff"), "{args}");
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}

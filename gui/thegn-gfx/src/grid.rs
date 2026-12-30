@@ -463,6 +463,107 @@ struct CachedShape {
     touched: u64,
 }
 
+/// Most shaped clusters one renderer keeps; two generations of half each.
+const SHAPE_CACHE_CAP: usize = 8192;
+
+/// (style bits, size bits) → cluster → shaped glyphs.
+type ShapeMap = HashMap<(u8, u32), HashMap<Box<str>, CachedShape>>;
+
+/// A bounded shape cache in two generations: when `young` holds half of
+/// `SHAPE_CACHE_CAP` it becomes `old` and the previous `old` is dropped; a
+/// hit in `old` moves back to `young`. Dropping an entry never affects what is
+/// on screen (instances copy the slot, the atlas pins it): the cluster is only
+/// shaped again on its next use.
+#[derive(Debug, Default)]
+struct ShapeCache {
+    young: ShapeMap,
+    old: ShapeMap,
+    n_young: usize,
+    n_old: usize,
+}
+
+impl ShapeCache {
+    fn len(&self) -> usize {
+        self.n_young + self.n_old
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Drop every shape that is not at font size `size_bits`.
+    fn keep_size(&mut self, size_bits: u32) {
+        self.young.retain(|k, _| k.1 == size_bits);
+        self.old.retain(|k, _| k.1 == size_bits);
+        self.recount();
+    }
+
+    /// Drop every shape `keep` refuses, in both generations.
+    fn retain(&mut self, keep: impl Fn(&CachedShape) -> bool) {
+        for map in [&mut self.young, &mut self.old] {
+            map.retain(|_, by_text| {
+                by_text.retain(|_, c| keep(c));
+                !by_text.is_empty()
+            });
+        }
+        self.recount();
+    }
+
+    fn recount(&mut self) {
+        self.n_young = self.young.values().map(HashMap::len).sum();
+        self.n_old = self.old.values().map(HashMap::len).sum();
+    }
+
+    /// The entry for `cluster`, made with `shape` on a miss; `true` when it
+    /// was shaped by this call.
+    fn get_or_insert_with(
+        &mut self,
+        style: (u8, u32),
+        cluster: &str,
+        frame: u64,
+        shape: impl FnOnce() -> ShapedText,
+    ) -> (&mut CachedShape, bool) {
+        let mut missed = false;
+        let in_young = self
+            .young
+            .get(&style)
+            .is_some_and(|m| m.contains_key(cluster));
+        if !in_young {
+            let promoted = self
+                .old
+                .get_mut(&style)
+                .and_then(|m| m.remove_entry(cluster));
+            let (key, value) = if let Some(kv) = promoted {
+                self.n_old -= 1;
+                kv
+            } else {
+                missed = true;
+                let shaped = shape();
+                (
+                    cluster.into(),
+                    CachedShape {
+                        shaped,
+                        touched: frame,
+                    },
+                )
+            };
+            if self.n_young >= SHAPE_CACHE_CAP / 2 {
+                self.old = std::mem::take(&mut self.young);
+                self.n_old = self.n_young;
+                self.n_young = 0;
+            }
+            self.n_young += 1;
+            self.young.entry(style).or_default().insert(key, value);
+        }
+        let entry = self
+            .young
+            .get_mut(&style)
+            .and_then(|m| m.get_mut(cluster))
+            .expect("the cluster was found in or just added to `young`");
+        (entry, missed)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CachedProc {
     slot: AtlasSlot,
@@ -502,8 +603,9 @@ pub struct GridRenderer {
     row_blank: Vec<bool>,
     slots: Vec<SlotRuns>,
     pending_scroll: i32,
-    /// (style bits, size bits) → cluster → shaped glyphs.
-    cache: HashMap<(u8, u32), HashMap<Box<str>, CachedShape>>,
+    /// (style bits, size bits) → cluster → shaped glyphs, two generations,
+    /// bounded.
+    cache: ShapeCache,
     proc_cache: HashMap<(char, u32, u32), CachedProc>,
     seen_epoch: u64,
     seen_generation: u64,
@@ -553,7 +655,7 @@ impl GridRenderer {
             row_blank: Vec::new(),
             slots: Vec::new(),
             pending_scroll: 0,
-            cache: HashMap::new(),
+            cache: ShapeCache::default(),
             proc_cache: HashMap::new(),
             seen_epoch: 0,
             seen_generation: text.generation(),
@@ -576,8 +678,8 @@ impl GridRenderer {
     }
 
     /// Change the font size or refresh after a font-family change. The next
-    /// [`Self::update`] rebuilds every row; cached shapes for other sizes stay
-    /// when only the size changed.
+    /// [`Self::update`] rebuilds every row; cached shapes for other sizes are
+    /// dropped (a zoom reshapes once).
     pub fn set_font_size(&mut self, text: &mut dyn TextSystem, font_size_px: f32) {
         let font_changed = text.generation() != self.seen_generation;
         if font_size_px != self.font_size_px || font_changed {
@@ -589,6 +691,8 @@ impl GridRenderer {
                 self.seen_generation = text.generation();
                 self.cache.clear();
                 self.proc_cache.clear();
+            } else {
+                self.cache.keep_size(font_size_px.to_bits());
             }
             self.needs_full = true;
         }
@@ -718,6 +822,12 @@ impl GridRenderer {
         self.stats
     }
 
+    /// Shaped clusters this renderer holds in its cache; bounded by an
+    /// internal cap.
+    pub fn cached_shapes(&self) -> usize {
+        self.cache.len()
+    }
+
     fn slot_of(&self, row: u16) -> u16 {
         ((u32::from(row) + self.ring) % u32::from(self.rows.max(1))) as u16
     }
@@ -744,9 +854,8 @@ impl GridRenderer {
     fn sync_epoch(&mut self, atlas: &GlyphAtlas) {
         if atlas.epoch() != self.seen_epoch {
             self.seen_epoch = atlas.epoch();
-            for by_text in self.cache.values_mut() {
-                by_text.retain(|_, c| c.shaped.glyphs.iter().all(|g| atlas.is_live(&g.slot)));
-            }
+            self.cache
+                .retain(|c| c.shaped.glyphs.iter().all(|g| atlas.is_live(&g.slot)));
             self.proc_cache.retain(|_, c| atlas.is_live(&c.slot));
         }
     }
@@ -1356,27 +1465,21 @@ impl GridRenderer {
                 self.cluster.push_str(extra.marks);
                 &self.cluster
             };
-            let by_text = self.cache.entry((bits, size_bits)).or_default();
-            if !by_text.contains_key(key) {
-                let style = TextStyle {
-                    family: FontFamily::TerminalMono,
-                    size_px: self.font_size_px,
-                    bold: cell.bold,
-                    italic: cell.italic,
-                };
-                let shaped = text.shape(key, &style, atlas);
-                by_text.insert(
-                    key.into(),
-                    CachedShape {
-                        shaped,
-                        touched: frame,
-                    },
-                );
+            let size_px = self.font_size_px;
+            let (entry, missed) =
+                self.cache
+                    .get_or_insert_with((bits, size_bits), key, frame, || {
+                        let style = TextStyle {
+                            family: FontFamily::TerminalMono,
+                            size_px,
+                            bold: cell.bold,
+                            italic: cell.italic,
+                        };
+                        text.shape(key, &style, atlas)
+                    });
+            if missed {
                 self.stats.shaped += 1;
             }
-            let Some(entry) = by_text.get_mut(key) else {
-                continue;
-            };
             if entry.touched != frame {
                 for g in &entry.shaped.glyphs {
                     atlas.touch(&g.slot);

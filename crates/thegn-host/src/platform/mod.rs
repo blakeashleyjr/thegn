@@ -21,6 +21,10 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+// Test-only like its one caller, `lead::keychain`.
+#[cfg(test)]
+pub(crate) mod keychain;
+
 mod tcp_socket;
 pub(crate) use tcp_socket::configure_tcp_stream;
 

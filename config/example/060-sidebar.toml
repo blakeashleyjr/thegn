@@ -1,0 +1,12 @@
+[sidebar]
+# Detected harness-owned worktrees: group them under one collapsed row,
+# hide them, or show them inline. Group is the default.
+harness_worktrees = "group"
+# Worktree-name emphasis: "ready" highlights unread finished turns and input
+# requests; "attention" includes blocked and failed work; "activity" marks
+# unread activity; "off" disables emphasis. Default: ready.
+emphasize = "ready"
+# Inactive workspaces: "all" shows every worktree; "main" shows only the
+# repo's home worktree until you open that workspace. Default: all.
+inactive_workspaces = "all"
+

@@ -665,3 +665,101 @@ async fn the_default_confined_open_fails_closed() {
             .contains(thegn_core::lead_confine::REFUSAL_PREFIX)
     );
 }
+
+/// THE-4058: a Lead `workers.spawn` leaves one log event with redacted
+/// arguments, read back as "opened worker <x>"; a call the daemon then fails is
+/// logged as failed with the reply's text, never as done.
+#[tokio::test]
+async fn a_lead_worker_spawn_is_logged_once_with_redacted_args() {
+    use crate::control::lead_audit::captured;
+    let mut r = rig(false);
+    r.state.lead_listener = true;
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let body = serde_json::json!({
+        "env": "cloud", "worktree": "/w/feature", "prompt": "secret plan",
+    });
+    r.api
+        .workers_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = post_json(&r, "/v1/workers/spawn", &lead, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.label, LEAD_LABEL);
+    assert_eq!(event.outcome, "ok");
+    assert_eq!(event.refusal, None);
+    assert_eq!(
+        thegn_core::lead_events::describe(&event.capability, &event.resource, &event.outcome),
+        "opened worker feature"
+    );
+    let args = event.args.as_deref().unwrap();
+    assert!(
+        args.contains("sha256:") && !args.contains("secret plan"),
+        "{args}"
+    );
+
+    r.api
+        .workers_ok
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (status, reply) = post_json(&r, "/v1/workers/spawn", &lead, body).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].outcome, "error");
+    assert_eq!(events[0].refusal, Some(refusal_text(&reply)));
+}
+
+/// THE-4058: a refusal is logged with the text the Lead was given, and the
+/// reply still reaches it; successful reads and other callers leave no event.
+#[tokio::test]
+async fn lead_refusals_are_logged_with_their_text_and_other_callers_are_not() {
+    use crate::control::lead_audit::captured;
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let raw = serde_json::json!({"argv": ["/bin/sh"], "rows": 24, "cols": 80});
+    let (status, reply) = post_json(&r, "/v1/sessions", &lead, raw.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let events = captured::take();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].capability, "sessions.open");
+    assert_eq!(events[0].outcome, "lead_confined");
+    let refusal = events[0].refusal.as_deref().unwrap();
+    assert!(refusal.starts_with(thegn_core::lead_confine::REFUSAL_PREFIX));
+    assert_eq!(refusal, refusal_text(&reply));
+
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions", Some(&lead)).await,
+        StatusCode::OK
+    );
+    let write = token(&r, "read,write");
+    let (status, _) = post_json(&r, "/v1/sessions", &write, raw).await;
+    assert_eq!(status, StatusCode::OK);
+    let events = captured::take();
+    assert!(events.is_empty(), "{events:?}");
+}
+
+/// A field this build does not know may be a precondition a newer client relies
+/// on, so a typed Lead request that carries one is refused, never run without it.
+#[test]
+fn lead_requests_refuse_fields_they_do_not_know() {
+    fn refuses<T: serde::de::DeserializeOwned>(body: serde_json::Value) {
+        assert!(serde_json::from_value::<T>(body.clone()).is_ok());
+        let mut extra = body;
+        extra["expected_head"] = "abc".into();
+        assert!(
+            serde_json::from_value::<T>(extra).is_err(),
+            "{} accepts an unknown field",
+            std::any::type_name::<T>()
+        );
+    }
+    use serde_json::json;
+    use thegn_core::automation_authoring as rules;
+    refuses::<rules::LeadRulePut>(json!({"rule": {}}));
+    refuses::<rules::LeadRuleRm>(json!({"name": "n"}));
+    refuses::<rules::LeadRuleEnable>(json!({"name": "n", "enabled": true}));
+    refuses::<rules::AutomationRunsQuery>(json!({}));
+    refuses::<thegn_core::notification_query::NotificationsListRequest>(json!({}));
+    refuses::<thegn_core::notification_query::NotificationsAckRequest>(json!({"id": 1}));
+    refuses::<thegn_core::overview::OverviewRequest>(json!({}));
+}

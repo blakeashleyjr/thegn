@@ -46,6 +46,23 @@
       ${thegn}/bin/thegn "$@"
   '';
 
+  # Run `command` with the caller's arguments as the server user, against the
+  # serve daemon's state and socket. A root shell drops to the server user first,
+  # so nothing it writes under /data is root-owned.
+  adminScript = name: command:
+    pkgs.writeShellScriptBin name ''
+      set -- ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
+        XDG_RUNTIME_DIR=${runtimeDir} ${command} "$@"
+      if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
+        exec "$@"
+      fi
+      exec ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} "$@"
+    '';
+
+  # For everything that is not a thegn verb: git, gh, and editing the config.
+  # Arguments go to the shell, so `-c 'command'` runs one command.
+  adminShell = adminScript "thegn-admin-shell" "/bin/sh";
+
   # Runs as the server user, so the file and its directories belong to uid
   # ${uid}. An existing config (even a dangling symlink) is never touched; the
   # temporary file keeps an interrupted first boot from leaving a partial one.
@@ -66,6 +83,7 @@
       thegn
       bridgeAlias
       adminWrapper
+      adminShell
       pkgs.git
       pkgs.gh
       pkgs.openssh

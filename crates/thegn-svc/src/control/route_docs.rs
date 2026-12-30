@@ -23,7 +23,7 @@ const RESERVED_ROW: &str = "| `POST /v1/push/register` | `—` | `—` | `—` |
 
 /// Notes for the unauthenticated routes (they have no catalog row).
 /// The request and response cells come from `PUBLIC_ROUTES`.
-const OPEN_NOTES: &[(&str, &str, &str)] = &[
+pub(super) const OPEN_NOTES: &[(&str, &str, &str)] = &[
     ("GET", "/health", "liveness"),
     ("GET", "/pair", "static pairing redeem page"),
     (
@@ -55,6 +55,18 @@ fn method_rank(method: &str) -> u8 {
     }
 }
 
+pub(super) fn stability(cap: &str) -> &'static str {
+    let capability =
+        lookup(cap).unwrap_or_else(|| panic!("API_CALLS capability {cap} is not in the catalog"));
+    if capability.stub.is_some() {
+        "stub"
+    } else if capability.deprecated.is_some() {
+        "deprecated"
+    } else {
+        "stable"
+    }
+}
+
 /// `(method, path, row)` for every documented route, unsorted.
 fn rows() -> Vec<(String, String, String)> {
     let mut out = Vec::new();
@@ -67,13 +79,7 @@ fn rows() -> Vec<(String, String, String)> {
         for path in paths {
             let capability = lookup(cap)
                 .unwrap_or_else(|| panic!("API_CALLS capability {cap} is not in the catalog"));
-            let stability = if capability.stub.is_some() {
-                "stub"
-            } else if capability.deprecated.is_some() {
-                "deprecated"
-            } else {
-                "stable"
-            };
+            let stability = stability(cap);
             let surfaces = capability
                 .surfaces()
                 .names()

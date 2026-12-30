@@ -1491,7 +1491,16 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
         post("/v1/approvals/resolve", write.clone(), "{}").await,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(post("/v1/approvals/resolve", admin, "{}").await, authorized);
+    let resolve = r#"{"issue_id":"local:x","stage":"code","commit_sha":"0123456789abcdef","decision":"approve","approver":"operator"}"#;
+    assert_eq!(
+        post("/v1/approvals/resolve", admin.clone(), "{}").await,
+        StatusCode::BAD_REQUEST,
+        "an incomplete answer is a 400 once authorized"
+    );
+    assert_eq!(
+        post("/v1/approvals/resolve", admin, resolve).await,
+        authorized
+    );
     // A non-object body is a 400 once authorized.
     assert_eq!(
         post("/v1/approvals/list", read.clone(), "[]").await,
@@ -1981,4 +1990,34 @@ async fn http_auth_returns_safe_error_when_store_mutex_is_poisoned() {
         String::from_utf8_lossy(&body).contains("control store is unavailable"),
         "poison response was not the safe internal error: {body:?}"
     );
+}
+
+#[tokio::test]
+async fn malformed_body_is_rejected_after_auth() {
+    let r = rig(false);
+    let unauthenticated = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .body(Body::from("[]"))
+        .unwrap();
+    let response = router(r.state.clone())
+        .oneshot(unauthenticated)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let read = token(&r, "read");
+    let malformed = Request::builder()
+        .method("POST")
+        .uri("/v1/automations/runs")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::from(r#"{"limit":"x"}"#))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(malformed).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "bad_request");
 }

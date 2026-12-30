@@ -62,8 +62,12 @@ tag.
 
 The image entrypoint SHALL use a fixed `/run/user/1000` `XDG_RUNTIME_DIR` with
 mode 0700, owned by uid 1000, and remove leftover control sockets there before
-starting the server. The image SHALL provide `/bin/thegn-admin`. The entrypoint
-SHALL run the server as uid 1000 with `/data` as
+starting the server. The image SHALL provide `/bin/thegn-admin`, which runs
+`thegn`, and `/bin/thegn-admin-shell`, which runs `/bin/sh` with the caller's
+arguments. Both SHALL run as uid 1000 with the server's `HOME`,
+`XDG_STATE_HOME`, and `XDG_RUNTIME_DIR`, including when started by root. The
+documented runbook SHALL use them for every command that writes under `/data`.
+The entrypoint SHALL run the server as uid 1000 with `/data` as
 `XDG_STATE_HOME`, and forward host-supplied serve options after
 `--no-pair-url`. Startup SHALL print its endpoint without printing a pairing
 credential. The entrypoint SHALL supervise the server, forward termination
@@ -103,6 +107,13 @@ non-zero with a diagnostic when it cannot.
 - **THEN** it reaches the running serve daemon and does not start another
 - **AND** the image smoke confirms this by checking that the command succeeds
   and only one `thegn` serve or daemon process is running
+
+#### Scenario: Runbook leaves no root-owned files
+
+- **WHEN** an operator runs the first-boot runbook's config, clone, environment,
+  and pairing commands from a root shell
+- **THEN** every file under `/data` is owned by uid 1000
+- **AND** the running server can create a worktree in the clone
 
 ### Requirement: Secrets stay out of process environments
 
@@ -146,7 +157,6 @@ ones.
 
 - **WHEN** `thegn-admin` starts as uid 1000 with a passed secret's variable set
 - **THEN** it names the variable, exits non-zero, and does not start `thegn`
-
 ### Requirement: First-boot server configuration
 
 When the host sets `THEGN_CONFIG_SEED` and `/data/.config/thegn/config.toml`

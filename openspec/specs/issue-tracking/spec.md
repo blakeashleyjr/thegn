@@ -6,6 +6,20 @@ Define shared provider behavior for issue listings, reads and writes.
 
 ## Requirements
 
+### Requirement: Daemon issue operations use live issue configuration
+
+Daemon issue operations SHALL use the latest admitted configuration after a
+configuration reload, including issue accounts, credential references, and
+repo overlays. A failed reload SHALL leave the last admitted issue
+configuration in effect.
+
+#### Scenario: An edited tracker credential is used after daemon reload
+
+- **WHEN** a daemon admits a configuration reload that changes an issue
+  account's credential reference
+- **THEN** subsequent issue operations use the new reference without requiring
+  a daemon restart
+
 ### Requirement: The issues panel reflects effective repo and plugin providers
 
 The issues panel SHALL report issues as configured when the active repository's

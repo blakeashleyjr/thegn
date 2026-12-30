@@ -733,6 +733,19 @@ async fn hello_is_the_stream_greeting_as_one_unary_call() {
             .any(|feature| feature == "idempotency.v1")
     );
     assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
+    // The caps are advertised on the wire, and are the ones enforced.
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["limits"]["paste_bytes"],
+        crate::control::MAX_PASTE_BYTES
+    );
+    assert_eq!(json["limits"]["feed_streams_per_pairing"], 4);
+    assert_eq!(json["limits"]["attach_streams_per_pairing"], 16);
+    assert_eq!(json["limits"]["request_body_bytes"], 2 * 1024 * 1024);
+    assert_eq!(json["limits"]["ws_tickets_per_pairing"], 16);
+    assert_eq!(json["limits"]["idempotency_ttl_secs"], 24 * 60 * 60);
+    assert_eq!(json["limits"]["input_idempotency_ttl_secs"], 600);
+    assert_eq!(*unary.limits, crate::control::http::shipped_limits());
 
     // Identical to what the event stream greets with.
     let (base, server) = base_server(&r).await;
@@ -777,5 +790,85 @@ async fn a_revocation_no_frame_announced_still_closes_idle_streams() {
     expect_closed(&mut views).await;
     expect_closed(&mut attach).await;
     wait_for_call_prefix(&r.api, "detach").await;
+    server.abort();
+}
+
+/// The event stream's liveness-tick slide waits for a held control store on
+/// the blocking pool, so other tasks on the executor keep running, and the
+/// slide is written before it returns.
+#[tokio::test(flavor = "current_thread")]
+async fn event_stream_lead_slide_waits_for_store_without_blocking_executor() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let now = crate::control::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let mut ctx =
+        auth::verify(&*r.db.lock().unwrap(), &minted.token, now).expect("lead token verifies");
+    ctx.lead_confined = true;
+
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        crate::control::http::slide_lead_on_recheck(&r.state.store, &ctx, 3_600).await;
+    })
+    .await;
+
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap();
+    assert!(
+        row.expires_at.unwrap() > now + 20_000,
+        "the slide is written by the time it returns"
+    );
+}
+
+/// THE-4409: a busy control store is contention, not revocation. The store
+/// is held from about 850 ms to 1150 ms, across the old 1 s liveness tick and
+/// two periodic re-checks (`REAUTH_PERIOD` is 150 ms under test). The stream
+/// survives; revocation still closes it afterwards.
+#[tokio::test]
+async fn a_busy_store_does_not_close_a_healthy_event_stream() {
+    use futures_util::StreamExt as _;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut ws).await;
+    let db = r.db.clone();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(850));
+        let _guard = db.lock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    // Liveness pings keep arriving; anything else ends the stream's quiet.
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(1300), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {}
+                other => return format!("{other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        quiet.is_err(),
+        "a busy store must not close the stream: {quiet:?}"
+    );
+    holder.join().unwrap();
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
     server.abort();
 }

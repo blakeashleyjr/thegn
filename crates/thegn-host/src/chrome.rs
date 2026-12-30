@@ -1032,6 +1032,7 @@ pub const INLINE_CHORD_IDS: &[&str] = &[
     "palette",
     "toggle-key-lock",
     "jump-lead",
+    "lead-approvals",
     // The panel's "Layout keys" hint block (`panel::layout_hints::ROWS`).
     "split-right",
     "swap-pane-left",
@@ -3339,6 +3340,10 @@ pub fn draw_panel(
     if rect.rows == 0 || rect.cols == 0 {
         return;
     }
+    if let Some(text) = crate::remote_mode::placeholder(crate::element::Zone::Panel) {
+        crate::remote_mode::draw_placeholder(surface, rect, &text);
+        return;
+    }
     if model.panel_pending {
         // Cold-switch skeleton: dim placeholder bars while hydration is in
         // flight (static — no animation, so no timer wakes).
@@ -3480,7 +3485,13 @@ fn lead_foot(model: &FrameModel, rect: Rect) -> crate::panel::lead_bar::LeadFoot
         .lead
         .as_ref()
         .map(|bar| {
-            crate::panel::lead_bar::footer(bar, rect.cols, rect.rows, model.chord("jump-lead"))
+            crate::panel::lead_bar::footer(
+                bar,
+                rect.cols,
+                rect.rows,
+                model.chord("jump-lead"),
+                model.chord("lead-approvals"),
+            )
         })
         .unwrap_or_default()
 }
@@ -4219,6 +4230,8 @@ pub fn render_panes<'a>(
                 col(S::Panel),
             );
         }
+    } else if let Some(text) = crate::remote_mode::placeholder(crate::element::Zone::Center) {
+        crate::remote_mode::draw_placeholder(surface, chrome.center, &text);
     } else {
         crate::logotype::draw_splash(surface, chrome.center, model);
     }

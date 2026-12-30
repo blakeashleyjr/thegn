@@ -62,6 +62,8 @@ pub(in crate::control) struct FakeApi {
     pub(super) refuse_attach: std::sync::atomic::AtomicBool,
     /// Frame senders of live view subscriptions.
     pub(super) view_frames: Mutex<Vec<tokio::sync::mpsc::Sender<EventFrame>>>,
+    /// Answer `workers_call` with an empty reply instead of the trait's 501.
+    pub(super) workers_ok: std::sync::atomic::AtomicBool,
     /// How long `worktree_create` takes (ms): lets a test drop the caller
     /// while the handler is still running.
     pub(super) create_delay_ms: std::sync::atomic::AtomicU64,
@@ -179,6 +181,22 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn workers_call(
+        &self,
+        _verb: thegn_core::control::Verb,
+        _req: serde_json::Value,
+        _caller: Option<crate::control::LeadCaller>,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        let ok = self.workers_ok.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if ok {
+                Ok(serde_json::json!({}))
+            } else {
+                Err(crate::control::ControlError::Unimplemented("workers"))
+            }
+        })
+    }
+
     fn approvals_list(
         &self,
         _req: serde_json::Value,
@@ -186,7 +204,17 @@ impl ControlApi for FakeApi {
         self.record("approvals_list");
         let pending = self.approvals_pending.lock().unwrap().clone();
         Box::pin(async move {
-            Ok(serde_json::json!({ "approvals": [{"issue_id":"history"}], "pending": pending }))
+            Ok(serde_json::json!({
+                "approvals": [{
+                    "issue_id": "history",
+                    "stage": "code",
+                    "commit_sha": "0123456789abcdef",
+                    "approver": "reviewer",
+                    "granted_at_ms": 1,
+                    "state": "live",
+                }],
+                "pending": pending,
+            }))
         })
     }
 
