@@ -1,0 +1,25 @@
+# Seed config for the Fly recipe (packaging/fly-server/fly.toml).
+#
+# The server image copies this file to /data/.config/thegn/config.toml on the
+# first boot only, when no config exists there. Later deploys never overwrite
+# it, so edit the file on the volume to change a running server.
+
+projects_dir = "/data/repos"
+
+[daemon]
+idle_exit_secs = 0
+
+[secrets]
+key_source = "env:THEGN_SEAL_KEY"
+
+[serve]
+# Probes only; the control backend keeps its loopback default.
+health_bind = "[::]:8080"
+
+# The one remote listener. The machine has no public IPs and dials out to the
+# relay, so no inbound port is needed. n0's relays are third-party servers that
+# see connection metadata, not content; use relay = "custom" with relay_urls to
+# keep that metadata on your own relay. Relay mode needs THEGN_CHANNEL=dev.
+[serve.iroh]
+listen = "relay"
+relay = "n0"

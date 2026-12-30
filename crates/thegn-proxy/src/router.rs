@@ -2838,17 +2838,21 @@ mod tests {
         );
 
         // A skipped lane never saw the request, so the 400 is not unanimous.
-        let f = summarize_failure(
-            &state,
-            vec![
-                LaneAttempt::soft(&c, 400, "soft_fail", Some("bad tool".into())),
-                LaneAttempt::no_response(&a, "loadshed"),
-                LaneAttempt::no_response(&b, "loadshed"),
-            ],
-            1_000,
-        );
-        assert_eq!((f.status, f.retry_after_secs), (503, None));
-        assert_eq!(f.error_code, "loadshed");
+        // Any cooled lane sets the retry hint, whatever this attempt's reason.
+        let uncooled = proxy_state(crate::relay::RelayConfig::default());
+        for (state, retry_after) in [(&state, Some(3)), (&uncooled, None)] {
+            let f = summarize_failure(
+                state,
+                vec![
+                    LaneAttempt::soft(&c, 400, "soft_fail", Some("bad tool".into())),
+                    LaneAttempt::no_response(&a, "loadshed"),
+                    LaneAttempt::no_response(&b, "loadshed"),
+                ],
+                1_000,
+            );
+            assert_eq!((f.status, f.retry_after_secs), (503, retry_after));
+            assert_eq!(f.error_code, "loadshed");
+        }
 
         let f = summarize_failure(&state, Vec::new(), 1_000);
         assert_eq!((f.status, f.error_code.as_str()), (503, "no_lanes"));

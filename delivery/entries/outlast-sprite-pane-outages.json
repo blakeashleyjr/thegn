@@ -1,0 +1,12 @@
+{
+  "change": "outlast-sprite-pane-outages",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-4683",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "A sprite pane keeps reattaching through long outages and prints its --attach command when it gives up; central tests and a live-sprite check remain."
+}

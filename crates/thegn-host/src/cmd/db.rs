@@ -105,6 +105,10 @@ pub fn run(action: Action) -> Result<()> {
             } else {
                 open_read_only_current_or_immutable(&db_path)?
             };
+            // Maintenance never trusts the per-process integrity memo.
+            if let Some(db) = &db {
+                db.verify_integrity(&db_path)?;
+            }
             let report =
                 tidy_report_locked(db.as_ref(), &state_dir, apply, thegn_core::util::now())?;
             let failed = report.failed_backups.len();
@@ -149,6 +153,8 @@ pub fn run(action: Action) -> Result<()> {
             } else {
                 Db::open()?
             };
+            // Maintenance never trusts the per-process integrity memo.
+            db.verify_integrity(&thegn_core::db::state_db_path())?;
             let startup_pruned = if dry_run {
                 0
             } else {
@@ -1516,6 +1522,59 @@ mod tests {
             }),
             "no conversion: needs 3 MB free, 1 MB available"
         );
+    }
+
+    /// Maintenance commands bypass the per-process integrity memo, so in-place
+    /// page corruption is reported with the recovery guidance (THE-4144).
+    #[test]
+    fn tidy_and_vacuum_previews_report_in_place_corruption() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let path = thegn_core::db::state_db_path();
+        drop(Db::open_at(&path).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE corruption_probe (payload BLOB); \
+             INSERT INTO corruption_probe VALUES (zeroblob(20000)); \
+             PRAGMA wal_checkpoint(TRUNCATE); \
+             PRAGMA journal_mode=DELETE;",
+        )
+        .unwrap();
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let root_page: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'corruption_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((page_size * (root_page - 1)) as u64))
+            .unwrap();
+        file.write_all(&[0; 100]).unwrap();
+        drop(file);
+
+        for action in [
+            Action::Tidy {
+                apply: false,
+                json: true,
+            },
+            Action::Vacuum {
+                dry_run: true,
+                json: true,
+            },
+        ] {
+            let error = format!("{:#}", run(action).unwrap_err());
+            assert!(error.contains("corrupt"), "unexpected error: {error}");
+            assert!(
+                error.contains("upgrading-and-uninstalling.md"),
+                "missing recovery guidance: {error}"
+            );
+        }
     }
 
     #[test]
