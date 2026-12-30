@@ -45,7 +45,7 @@ fn fault(method: &'static str, route: &'static str, reply: Reply) -> Fault {
 async fn live(d: &Daemon) -> (Harness, tokio::task::JoinHandle<()>) {
     let (h, crx, sink) = harness();
     let client = Client::new(Arc::new(Scripted(d.clone())));
-    let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+    let driver = tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
     h.until("connection", |t| {
         t.iter()
             .any(|e| matches!(e, NetEvent::Conn(ConnState::Connected)))
@@ -493,7 +493,8 @@ fn a_view_socket_refused_with(status: u16) {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.until("the roster, from the stream", |t| {
             t.iter().any(|e| is_view(e, &Topic::Sessions))
         })
@@ -615,7 +616,8 @@ fn a_body_this_build_cannot_read_is_reported_once_and_requested_a_bounded_number
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.until("the unreadable topic, and the rest", |t| {
             t.iter().any(|e| {
                 matches!(
@@ -680,7 +682,8 @@ fn typing_across_a_slow_reconnect_sends_what_is_fresh_drops_what_is_stale_and_sa
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let term = PaneTerm::new(4, 20);
         open_shell(&h, &term, 4, 20);
         h.until("attached", |t| attached_count(t) == 1).await;

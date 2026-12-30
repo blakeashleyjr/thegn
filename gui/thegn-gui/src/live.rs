@@ -72,6 +72,7 @@ mod git;
 mod launch;
 mod notifications;
 mod policy;
+mod programs;
 mod search;
 mod session_actions;
 mod sidebar;
@@ -81,6 +82,8 @@ mod widgets;
 use policy::{
     Batch, ConnInput, ConnTracker, FailedPane, LagTracker, Verdict, earliest, plan_reconcile,
 };
+use programs::Program;
+pub use programs::Programs;
 
 /// How long a detach may take before the task gives up on it.
 const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -123,8 +126,8 @@ struct Ctx {
     refresh: mpsc::UnboundedSender<()>,
     /// Attach tasks still running (shutdown waits for their detaches).
     active: Cell<usize>,
-    /// argv for a new shell session.
-    shell: Vec<String>,
+    /// What a new shell or tool session runs.
+    programs: Programs,
     /// Where the sidebar, masthead and panel data come from.
     chrome: views::Chrome,
     /// The daemon's greeting lists `session-program-tui`: it can start the TUI
@@ -133,6 +136,12 @@ struct Ctx {
     program_tui: Cell<bool>,
     /// HTTP daemon greeting confirmed keyed mutation support.
     idempotency_v1: Cell<bool>,
+    /// The daemon's greeting lists `launch.v1`: it can choose a shell and
+    /// an editor itself. `None` while no greeting has said (before the first,
+    /// and while the event feed is down: another daemon may come back).
+    launch_v1: Cell<Option<bool>>,
+    /// Opens waiting for `launch_v1` to be known.
+    launch_waiters: RefCell<Vec<oneshot::Sender<bool>>>,
 }
 
 /// A stream's open, or a transport error after [`OPEN_STREAM_TIMEOUT`].
@@ -148,6 +157,32 @@ async fn open_stream<T>(
 }
 
 impl Ctx {
+    /// A greeting said whether the daemon can launch: tell the opens waiting.
+    fn set_launch_v1(&self, launch: bool) {
+        self.launch_v1.set(Some(launch));
+        for waiter in self.launch_waiters.take() {
+            // best-effort: that open was cancelled or gave up waiting.
+            let _ = waiter.send(launch);
+        }
+    }
+
+    /// Whether the daemon advertises `launch.v1`, waiting for its greeting when
+    /// that is not known yet. An error means nothing was sent.
+    async fn daemon_launches(&self) -> Result<bool, ClientError> {
+        if let Some(launch) = self.launch_v1.get() {
+            return Ok(launch);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.launch_waiters.borrow_mut().push(tx);
+        match timeout(OPEN_STREAM_TIMEOUT, rx).await {
+            Some(Ok(launch)) => Ok(launch),
+            _ => Err(ClientError::Connect(format!(
+                "the daemon did not greet within {}s; nothing was opened",
+                OPEN_STREAM_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
     /// A hint that the lists may have changed. Only the poll path acts on it:
     /// the view stream pushes changes by itself.
     fn request_refresh(&self) {
@@ -475,7 +510,7 @@ pub async fn run(
     client: Client,
     mut cmds: mpsc::UnboundedReceiver<NetCmd>,
     sink: NetSink,
-    shell: Vec<String>,
+    programs: Programs,
 ) {
     let (refresh_tx, refresh_rx) = mpsc::unbounded();
     let ctx = Rc::new(Ctx {
@@ -486,10 +521,12 @@ pub async fn run(
         next_gen: Cell::new(0),
         refresh: refresh_tx,
         active: Cell::new(0),
-        shell,
+        programs,
         chrome: views::Chrome::new(),
         program_tui: Cell::new(false),
         idempotency_v1: Cell::new(false),
+        launch_v1: Cell::new(None),
+        launch_waiters: RefCell::new(Vec::new()),
     });
     spawn(Box::pin(refresh_loop(ctx.clone(), refresh_rx)));
     let (stop_events, events_stop) = oneshot::channel();
@@ -860,11 +897,9 @@ async fn events_loop(ctx: Rc<Ctx>, mut stop: oneshot::Receiver<()>) {
                             .set(h.supports(thegn_proto::features::FEATURE_IDEMPOTENCY_V1));
                         ctx.sink
                             .send(NetEvent::Features(DaemonFeatures::from_hello(&h.features)));
-                        ctx.sink.send(NetEvent::LaunchFeature(
-                            h.features
-                                .iter()
-                                .any(|f| f == thegn_proto::features::FEATURE_LAUNCH_V1),
-                        ));
+                        let launch = h.supports(thegn_proto::features::FEATURE_LAUNCH_V1);
+                        ctx.set_launch_v1(launch);
+                        ctx.sink.send(NetEvent::LaunchFeature(launch));
                         ctx.sink.send(NetEvent::Hello { server: h.server });
                         // Events in a reconnect gap are lost: the chrome feed
                         // re-lists (poll) or follows its own greeting (stream).
@@ -891,6 +926,7 @@ async fn events_loop(ctx: Rc<Ctx>, mut stop: oneshot::Receiver<()>) {
                     delay,
                     cause,
                 })) => {
+                    ctx.launch_v1.set(None);
                     send(conn.observe(ConnInput::Reconnecting {
                         attempt,
                         retry_in: delay,
@@ -911,6 +947,7 @@ async fn events_loop(ctx: Rc<Ctx>, mut stop: oneshot::Receiver<()>) {
                 }
             }
         }
+        ctx.launch_v1.set(None);
         if conn.rejected() {
             return;
         }
@@ -956,7 +993,26 @@ async fn open_task(
     mut cancel: oneshot::Receiver<()>,
 ) {
     ctx.status(pane, PaneStatus::Connecting);
-    let opening = launch::open_pane(&ctx, kind, worktree, rows, cols);
+    let opening = async {
+        if matches!(kind, OpenKind::Tui) {
+            let spec = crate::app::tui_mode::launch_spec(rows, cols, ctx.program_tui.get());
+            return open_session(&ctx, &spec)
+                .await
+                .map(|info| info.id)
+                .map_err(|e| describe(&e));
+        }
+        if worktree.is_some() {
+            return launch::open_pane(&ctx, kind, worktree, rows, cols).await;
+        }
+        let what = match kind {
+            OpenKind::Shell => Program::Shell,
+            OpenKind::Tool(tool) => Program::Tool(tool),
+            OpenKind::Tui => unreachable!("handled above"),
+        };
+        programs::open(&ctx, what, None, rows, cols)
+            .await
+            .map_err(|e| describe(&e))
+    };
     let opened = match or_stop(opening, &mut cancel).await {
         None => return,
         Some(r) => r,

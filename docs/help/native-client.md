@@ -41,7 +41,9 @@ plaintext connections to non-loopback addresses unless
 `--allow-plaintext-remote` is set. Use that opt-in only on a trusted private
 network. See [[daemon-and-sessions]] for serving, pairing scopes, and approval.
 
-New shells, splits, lazygit and editor tabs and the drawer in a worktree are
+With `--connect` or `--forwarded-socket`, new terminals do not use this
+machine's `$SHELL` or `$EDITOR`, whose paths may not exist on the server. New
+shells, splits, lazygit and editor tabs and the drawer in a worktree are
 started by the service, which applies that worktree's launch policy: its
 sandbox, or the host where the policy says so. This needs the `exec` scope: with
 a `read,write` token the app says so and nothing opens. A tool also needs a
@@ -49,6 +51,11 @@ a `read,write` token the app says so and nothing opens. A tool also needs a
 configuration. Without one it is refused, because the app cannot tell whether
 the worktree may run programs on the host.
 
+The service chooses its own shell and `editor` tool for worktree launches. For
+sessions without a worktree, `/bin/sh` and `vi` are used when remote launch
+details are unavailable. Any other refusal, such as a device policy, is shown
+and nothing is opened. For a service on this machine, `$SHELL` and `$EDITOR`
+apply, and `$EDITOR` may carry arguments such as `code -w`.
 ## Connect the terminal UI to a served daemon
 
 The terminal UI can use the same remote control API. Forward the serve port

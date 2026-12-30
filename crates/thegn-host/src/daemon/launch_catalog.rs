@@ -429,6 +429,19 @@ mod tests {
         }
         assert!(request_for_id(&config, "agent:codex").is_ok());
         assert!(request_for_id(&config, "shell").is_ok());
+        // The graphical client reads these words to tell a missing tool from an
+        // unregistered worktree (`not_launchable` in its `live/programs.rs`).
+        let no_tools = Config {
+            tools: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            request_for_id(&no_tools, "tool:editor")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("not found: unknown launch catalog id `tool:editor`")
+        );
     }
 
     /// THE-4605: remote panes open the `shell` entry, so it must resolve to the

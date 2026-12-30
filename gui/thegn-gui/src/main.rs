@@ -40,28 +40,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // `--connect`: the plaintext policy and the token are settled before any
     // window opens, so a refusal is a message on stderr, not a blank client.
-    let remote = match args.connect.as_deref().filter(|_| !args.demo) {
-        None => None,
-        Some(origin) => {
-            let allow = args.allow_plaintext_remote
-                || thegn_client::TransportOptions::from_env().allow_plaintext_remote;
-            let checked = cli::check_remote(origin, allow).and_then(|()| {
-                cli::read_token(
-                    args.token_file.as_deref(),
-                    std::env::var("THEGN_TOKEN").ok().as_deref(),
-                )
-            });
-            match checked {
-                Ok(token) => Some(shell::RemoteTarget {
-                    origin: origin.to_string(),
-                    token,
-                    allow_plaintext_remote: allow,
-                }),
-                Err(msg) => {
-                    eprintln!("thegn-gui: {msg}");
-                    std::process::exit(2);
-                }
-            }
+    let remote = match shell::RemoteTarget::from_args(
+        &args,
+        thegn_client::TransportOptions::from_env().allow_plaintext_remote,
+        std::env::var("THEGN_TOKEN").ok().as_deref(),
+    ) {
+        Ok(remote) => remote,
+        Err(msg) => {
+            eprintln!("thegn-gui: {msg}");
+            std::process::exit(2);
         }
     };
     // A shell inside a thegn pane inherits its daemon's socket. An explicit
@@ -128,13 +115,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A sibling window for another profile must not inherit this window's
     // forwarded transport: it resolves its own profile's daemon.
     let profile_environment = profile.child_environment().to_vec();
+    let connecting = shell::Options::connecting(&args, remote, socket);
     let opts = shell::Options {
-        demo: args.demo,
         banner: args
             .demo
             .then(|| "Demo mode: fake data, no daemon.".to_string()),
-        socket,
-        remote,
         session: args.session,
         interactive: args.interactive,
         tui: args.tui,
@@ -171,6 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_file: Some(profile.session_file()),
         config_file,
         setup_first_run,
+        ..connecting
     };
     shell::run(opts)
 }
