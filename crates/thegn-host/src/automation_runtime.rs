@@ -172,6 +172,17 @@ pub fn submit(event: AutomationEvent) {
     let _ = try_submit(&tx, event);
 }
 
+/// Receive what `submit` sends, in place of a running runtime.
+#[cfg(test)]
+pub(crate) fn capture_submissions() -> mpsc::Receiver<AutomationEvent> {
+    let (tx, rx) = mpsc::channel(64);
+    *SENDER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("automation sender lock") = Some(tx);
+    rx
+}
+
 fn try_submit(
     tx: &mpsc::Sender<AutomationEvent>,
     event: AutomationEvent,

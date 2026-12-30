@@ -13,7 +13,7 @@ use super::http::{
     MAX_DYNAMIC_INPUT_BYTES, TrackerHttpBudget, TrackerHttpClient, TrackerHttpOperation,
     ensure_dynamic_input,
 };
-use super::{IssueBackend, IssueError, IssuePage};
+use super::{IssueBackend, IssueError, IssuePage, LIST_LIMIT_REASON};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
@@ -767,9 +767,6 @@ const LIST_REASONS: PageReasons = PageReasons {
     page_cap: "Linear listing page cap reached",
     byte_cap: "Linear listing response byte cap reached",
 };
-
-const LIST_LIMIT_REASON: &str =
-    "Linear listing caller limit reached before the result was complete";
 
 const SEARCH_REASONS: PageReasons = PageReasons {
     deadline: "Linear search deadline reached",

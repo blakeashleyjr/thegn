@@ -122,6 +122,16 @@ has at least one of the requested label names.
 - **THEN** the CLI retains the bounded rows and reports the partial result on
   stderr
 
+#### Scenario: The cache refresh treats its own limit as a complete window
+
+- **WHEN** the issue cache refresh fills `[issues] max_issues` while Linear has
+  another provider page
+- **THEN** it caches the window, diffs it, submits issue automation events and
+  counts the account as refreshed
+- **AND** an issue that only fell outside the window raises no event
+- **AND** a listing stopped by a provider cap, a timeout or a malformed row
+  keeps the last good rows and counts the account as failed
+
 #### Scenario: A daemon caller continues after its aggregate page limit
 
 - **WHEN** `issues.list` reaches its aggregate limit while an account has more
