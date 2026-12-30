@@ -449,9 +449,9 @@ fn is_login_dir(dir: &str) -> bool {
 }
 
 /// A stopped or missing sandbox: its tmpfs is already gone. Only the exact
-/// shapes `run_exec` under `Wake::Never` reports for those count: a stopped
-/// session, the missing-sandbox refusal for `name`, the typed
-/// `client::SessionGone` (extend-timeout 404 or 410), or an actual
+/// shapes the provider reports for those count: a stopped session, the
+/// missing-sandbox refusal for `name`, the typed `client::SessionGone`
+/// (extend-timeout 404 or 410; not raised under `Wake::Never`), or an actual
 /// `run command` HTTP 404 (optionally followed by a body snippet). A `404`,
 /// `not found` or other marker elsewhere (a sandbox name, a provider body
 /// snippet, a stream error message) says nothing about the login dir.

@@ -538,10 +538,8 @@ pub struct VercelProvider {
     worktree: Option<String>,
     /// name -> current session id and its plan-ceiling warning state.
     sessions: Mutex<HashMap<String, SessionState>>,
-    /// name -> (session id, estimated expiry in unix ms). Sessions this process
-    /// did not start are estimated as already due, so the bridge extends early
-    /// rather than late (the lifetime ceiling still bounds every extension).
-    expiry: Mutex<HashMap<String, (String, i64)>>,
+    /// name -> when its current session times out.
+    expiry: Mutex<HashMap<String, Expiry>>,
     /// name -> the network policy last applied by this process.
     policies: Mutex<HashMap<String, AppliedPolicy>>,
     /// name -> the resume this process made whose effective policy has not been
@@ -583,6 +581,30 @@ struct AppliedPolicy {
 struct SessionState {
     id: String,
     ceiling_warned: bool,
+}
+
+/// What is known about when one session times out, in unix ms.
+struct Expiry {
+    session: String,
+    /// Used only until the control plane reports an expiry. A session this
+    /// process did not start is guessed as already due, so a keep-alive extends
+    /// early rather than late (the lifetime ceiling still bounds it).
+    guess_ms: i64,
+    /// The latest expiry the control plane reported.
+    reported_ms: Option<i64>,
+    /// Where this process's acknowledged extensions of a reported expiry lead.
+    /// Kept apart from `reported_ms`, because a report may already include an
+    /// extension whose reply is still pending.
+    extended_ms: Option<i64>,
+}
+
+impl Expiry {
+    fn at_ms(&self) -> i64 {
+        self.reported_ms.map_or(self.guess_ms, |reported| {
+            self.extended_ms
+                .map_or(reported, |extended| extended.max(reported))
+        })
+    }
 }
 
 impl VercelProvider {
@@ -757,7 +779,15 @@ impl VercelProvider {
         InventoryReport::from_inventory(listed.map_rows(|view| sandbox_info(&view)))
     }
 
-    fn remember_session(&self, name: &str, session: &str, started_here: bool) {
+    /// Track `session` as current. `reported` is the expiry the control plane
+    /// gave for it, if any.
+    fn remember_session(
+        &self,
+        name: &str,
+        session: &str,
+        started_here: bool,
+        reported: Option<i64>,
+    ) {
         let mut sessions = self.sessions.lock().unwrap();
         let fresh_session = sessions.get(name).is_none_or(|known| known.id != session);
         if fresh_session {
@@ -771,16 +801,38 @@ impl VercelProvider {
         }
         drop(sessions);
         let mut expiry = self.expiry.lock().unwrap();
-        let fresh = expiry.get(name).is_none_or(|(known, _)| known != session);
-        if started_here || fresh {
-            // A session this process did not start is treated as already due.
-            let est = if started_here {
-                now_ms().saturating_add(policy::INITIAL_TIMEOUT_MS as i64)
-            } else {
-                now_ms()
-            };
-            expiry.insert(name.to_string(), (session.to_string(), est));
+        match expiry.get_mut(name) {
+            // Another process may have extended it. Never move a report back: a
+            // reply that predates an extend would buy a second one.
+            Some(known) if !started_here && known.session == session => {
+                known.reported_ms = known.reported_ms.max(reported);
+            }
+            _ => {
+                let guess_ms = if started_here {
+                    now_ms().saturating_add(policy::INITIAL_TIMEOUT_MS as i64)
+                } else {
+                    now_ms()
+                };
+                let fresh = Expiry {
+                    session: session.to_string(),
+                    guess_ms,
+                    reported_ms: reported,
+                    extended_ms: None,
+                };
+                expiry.insert(name.to_string(), fresh);
+            }
         }
+    }
+
+    /// Whether the tracked session has too little time left to wait one
+    /// [`policy::EXTEND_CHECK_SECS`] interval before the first keep-alive check.
+    fn session_near_expiry(&self, name: &str) -> bool {
+        let floor = now_ms().saturating_add(policy::EXTEND_WHEN_REMAINING_MS as i64);
+        self.expiry
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_none_or(|known| known.at_ms() < floor)
     }
 
     fn forget_session(&self, name: &str) {
@@ -818,7 +870,7 @@ impl VercelProvider {
                 SessionStatus::Running => {
                     if let Some(session) = view.session_id.as_deref() {
                         self.settle_owed_egress(name).await?;
-                        self.remember_session(name, session, resumed);
+                        self.remember_session(name, session, resumed, view.expires_at_ms);
                         return Ok(session.to_string());
                     }
                 }
@@ -856,7 +908,7 @@ impl VercelProvider {
                             && let Some(session) = view.session_id.as_deref()
                         {
                             self.settle_owed_egress(name).await?;
-                            self.remember_session(name, session, true);
+                            self.remember_session(name, session, true, view.expires_at_ms);
                             return Ok(session.to_string());
                         }
                     }
@@ -1058,7 +1110,7 @@ impl VercelProvider {
         else {
             return Ok(None);
         };
-        self.remember_session(name, session, false);
+        self.remember_session(name, session, false, view.expires_at_ms);
         if self
             .sessions
             .lock()
@@ -1075,14 +1127,14 @@ impl VercelProvider {
         let now = now_ms();
         // A GET just saw this session Running, so it has not expired: an estimate in
         // the past is stale bookkeeping, not expiry. The lifetime ceiling still bounds it.
-        let est = self
+        let (est, reported) = self
             .expiry
             .lock()
             .unwrap()
             .get(name)
-            .map(|(_, est)| *est)
-            .unwrap_or(now)
-            .max(now);
+            .map_or((now, false), |known| {
+                (known.at_ms().max(now), known.reported_ms.is_some())
+            });
         let Some(ms) = policy::next_extension(
             now,
             est,
@@ -1093,14 +1145,21 @@ impl VercelProvider {
         };
         match self.api().extend(session, ms).await? {
             client::ExtendOutcome::Extended => {
-                if let Some((current_session, stored)) = self.expiry.lock().unwrap().get_mut(name)
-                    && current_session == session
+                if let Some(stored) = self.expiry.lock().unwrap().get_mut(name)
+                    && stored.session == session
                 {
                     // Extend from the same base the due check used: a stale
                     // estimate in the past would stay too early, and concurrent
-                    // successful extends must each advance the current estimate.
+                    // successful extends must each advance the estimate. An
+                    // extend of a mere guess stays a guess, so the next report
+                    // replaces it.
                     let step = i64::try_from(ms).unwrap_or(i64::MAX);
-                    *stored = (*stored).max(est).saturating_add(step);
+                    let advance = |from: i64| from.max(est).saturating_add(step);
+                    if reported {
+                        stored.extended_ms = Some(advance(stored.extended_ms.unwrap_or(est)));
+                    } else {
+                        stored.guess_ms = advance(stored.guess_ms);
+                    }
                 }
                 Ok(Some(ms))
             }
@@ -1145,17 +1204,28 @@ impl VercelProvider {
             .map_err(|e| anyhow!("vercel: command refused: {e}"))
     }
 
-    /// One `/cmd` run on `session` with the keep-alive checks (today's loop body).
+    /// One `/cmd` run on `session`. With `keep_alive`, the session is checked
+    /// every [`policy::EXTEND_CHECK_SECS`] and extended when due; the first
+    /// check is immediate only when the session is near (or of unknown) expiry.
+    /// Without it, the command never extends the session.
     async fn run_exec_once(
         &self,
         name: &str,
         session: &str,
         body: &serde_json::Value,
+        keep_alive: bool,
     ) -> Result<(i32, Vec<u8>, String)> {
         let run = self.api().run_wait_with_stderr(session, body, EXEC_OUT_CAP);
+        if !keep_alive {
+            return run.await;
+        }
         tokio::pin!(run);
-        let mut check =
-            tokio::time::interval(std::time::Duration::from_secs(policy::EXTEND_CHECK_SECS));
+        let period = Duration::from_secs(policy::EXTEND_CHECK_SECS);
+        let mut first = tokio::time::Instant::now();
+        if !self.session_near_expiry(name) {
+            first += period;
+        }
+        let mut check = tokio::time::interval_at(first, period);
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -1178,7 +1248,8 @@ impl VercelProvider {
     /// One-shot command: `(exit_code, output)`. The env is allowlisted.
     /// A refusal because the session stopped (`client::SessionStopped`: the command never
     /// started) resolves the session again and retries once under `Wake::Allow` (the SDK's
-    /// withResume rule).
+    /// withResume rule). Only [`Wake::Allow`] keeps the session alive while the command
+    /// runs: under [`Wake::Never`] (a chrome read) it buys no session time.
     pub async fn run_exec(
         &self,
         name: &str,
@@ -1188,10 +1259,11 @@ impl VercelProvider {
         wake: Wake,
     ) -> Result<(i32, String)> {
         let body = self.command_body(argv, cwd, env, true)?;
+        let keep_alive = wake == Wake::Allow;
         let mut retried = false;
         loop {
             let session = self.session_for(name, wake).await?;
-            match self.run_exec_once(name, &session, &body).await {
+            match self.run_exec_once(name, &session, &body, keep_alive).await {
                 Err(error) if error.downcast_ref::<client::SessionStopped>().is_some() => {
                     self.forget_session(name);
                     if wake == Wake::Never {
@@ -1692,7 +1764,7 @@ impl VercelProvider {
         if created.status == SessionStatus::Running
             && let Some(session) = created.session_id.as_deref()
         {
-            self.remember_session(&name, session, true);
+            self.remember_session(&name, session, true, created.expires_at_ms);
         }
 
         // 6. The handle rides the `vercel-exec` self-bridge.
