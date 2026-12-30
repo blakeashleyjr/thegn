@@ -2959,6 +2959,13 @@
       "changes": [
         "enforce-own-prs-merge-gate"
       ]
+    },
+    {
+      "issue": "THE-4593",
+      "project": "Thegn hosted execution \u2014 pools and recovery",
+      "changes": [
+        "add-cloud-workers"
+      ]
     }
   ]
 }

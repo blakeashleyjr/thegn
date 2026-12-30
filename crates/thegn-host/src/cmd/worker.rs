@@ -2,9 +2,13 @@
 //!
 //! A worker is an agent running on a cloud provider that thegn cannot shell
 //! into (an `[env.<name>] placement = "agent-only"` environment). Every verb
-//! is a projection of a `workers.*` capability row: the CLI only builds the
-//! `thegn_core::worker_api` body and posts it to the running daemon, which
-//! owns the ledger, the provider and the git landing.
+//! but two is a projection of a `workers.*` capability row: the CLI only
+//! builds the `thegn_core::worker_api` body and posts it to the running
+//! daemon, which owns the ledger, the provider and the git landing.
+//!
+//! `adopt` and `archive` (THE-4593) edit only the local ledger, for sessions
+//! thegn did not start or cannot follow; they need no daemon and never call a
+//! provider (`crate::worker_reaper`).
 
 use std::time::{Duration, Instant};
 
@@ -134,6 +138,42 @@ pub enum Action {
         /// Deny instead of grant.
         #[arg(long)]
         deny: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record a cloud session that already runs outside thegn, so `thegn agent
+    /// list` shows it until it is settled. Repeating it for the same session
+    /// updates the issue and branch. Never calls the provider.
+    Adopt {
+        /// The agent-only `[env.<name>]` whose account runs the session.
+        #[arg(long)]
+        env: String,
+        /// The provider's session id, or a `https://claude.ai/code/…` URL.
+        #[arg(long)]
+        session: String,
+        /// The issue the session works on.
+        #[arg(long, value_name = "ISSUE")]
+        issue: Option<String>,
+        /// The branch the session pushes to.
+        #[arg(long)]
+        branch: Option<String>,
+        /// The local worktree the session belongs to, if any.
+        #[arg(long)]
+        worktree: Option<String>,
+        /// When the session was dispatched, in Unix seconds (default: now).
+        #[arg(long, value_name = "UNIX_SECS")]
+        dispatched_at: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close the local record of a session thegn cannot follow. The session
+    /// itself is not stopped and its branch is not deleted. Refuses a worker
+    /// thegn follows: use `cancel`, or `thegn env reap --workers`.
+    Archive {
+        id: String,
+        /// How the session ended; required while the record is still live.
+        #[arg(long, value_parser = ["completed", "failed", "cancelled"])]
+        outcome: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -318,6 +358,56 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             json,
             if deny { "denied" } else { "approved" },
         ),
+        Action::Adopt {
+            env,
+            session,
+            issue,
+            branch,
+            worktree,
+            dispatched_at,
+            json,
+        } => {
+            let args = crate::worker_reaper::AdoptArgs {
+                env,
+                session,
+                issue,
+                branch,
+                worktree: worktree.as_deref().map(absolute).transpose()?,
+                dispatched_at,
+            };
+            let (session, created) = crate::worker_reaper::adopt(cfg, &args)?;
+            if json {
+                return crate::cmd::emit_json(&json!({ "created": created, "session": session }));
+            }
+            outln!(
+                "{}: {}",
+                match (created, session.archived) {
+                    (true, _) => "adopted",
+                    (false, false) => "already recorded",
+                    (false, true) => "already recorded and archived",
+                },
+                crate::worker_reaper::session_line(&session, thegn_core::util::now_ms())
+            );
+            Ok(())
+        }
+        Action::Archive { id, outcome, json } => {
+            let outcome = outcome
+                .as_deref()
+                .and_then(thegn_core::worker::WorkerState::parse);
+            let session = crate::worker_reaper::archive_local(cfg, &id, outcome)?;
+            if json {
+                return crate::cmd::emit_json(&json!({ "session": session }));
+            }
+            outln!("archived {id} as {}", session.state);
+            outln!("only the local record changed: the provider session was not stopped");
+            if let Some(url) = &session.url {
+                outln!("session: {}", terminal_safe(url));
+            }
+            if let Some(branch) = &session.branch {
+                outln!("branch (not deleted): {}", terminal_safe(branch));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -543,9 +633,15 @@ mod tests {
             vec!["worker", "collect", id, "--json"],
             vec!["worker", "cancel", id, "--json"],
             vec!["worker", "approve", id, "--request", "r1", "--json"],
+            vec!["worker", "adopt", "--env", "c", "--session", "s", "--json"],
+            vec!["worker", "archive", id, "--outcome", "failed", "--json"],
         ] {
             assert!(Cli::try_parse_from(&argv).is_ok(), "{argv:?}");
         }
+        assert!(
+            Cli::try_parse_from(["worker", "archive", id, "--outcome", "running"]).is_err(),
+            "an outcome is a terminal state"
+        );
     }
 
     #[test]

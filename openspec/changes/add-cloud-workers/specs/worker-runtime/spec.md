@@ -75,6 +75,43 @@ mutated by local pipeline-session cleanup or stale-session recovery.
 - **THEN** it parks the stale local row and leaves a live cloud worker row in
   its provider-owned state
 
+### Requirement: Sessions nothing follows are listed and settled by a person
+
+The ledger SHALL record a session's provider reference, issue, dispatch time
+and, when known, branch, and SHALL keep them across daemon restarts.
+`thegn agent list` SHALL list every unarchived worker that is live, and SHALL
+mark a live worker `orphaned` when no configured provider that reports state
+matches its environment, account and provider, `stale` when one does but the row
+was not updated for 15 minutes, and a completed worker `uncollected` until its
+result is collected. An unreadable ledger SHALL read as unavailable, never as
+an empty list.
+
+`thegn worker adopt` SHALL record a session started outside thegn, once per
+environment, account and provider reference. `thegn worker archive` SHALL close
+only the local record, SHALL require an outcome for a live one, SHALL refuse a
+worker a provider follows, and SHALL say that the session was not stopped.
+Neither SHALL call a provider.
+
+#### Scenario: A session at a provider without a state read
+
+- **WHEN** a person adopts a Claude Cloud session with its issue and branch
+- **THEN** `thegn agent list` shows it as `orphaned` with its id, issue, branch
+  and dispatch time, also after the daemon restarts
+- **AND** `thegn worker archive <id> --outcome completed` removes it from the
+  list and frees its slot
+
+#### Scenario: The same session is adopted twice
+
+- **WHEN** `thegn worker adopt` names a session the ledger already holds
+- **THEN** no second row is written and the existing one takes the issue and
+  branch that were given
+
+#### Scenario: A local archive of a followed worker
+
+- **WHEN** `thegn worker archive` names a worker its provider reports on
+- **THEN** it is refused, nothing changes, and the message names
+  `thegn worker cancel`
+
 ### Requirement: Provider diagnostics are safe and capabilities are enforced
 
 The service SHALL expose stable worker error codes and safe summaries, never

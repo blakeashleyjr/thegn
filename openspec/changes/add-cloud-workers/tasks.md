@@ -75,6 +75,13 @@
       CLI verb and its HTTP/MCP routes remain: no `thegn worker` surface exists in
       this checkout yet.
 
+- [ ] 13. THE-4593: ledger branch column (schema v149), orphaned/stale/uncollected
+      marking, the `thegn agent list` cloud section, and local
+      `thegn worker adopt|archive` are implemented. Open: following a Claude Code
+      cloud session to its end (Claude Code documents no session state, list or
+      stop call), a registered Claude Cloud worker adapter that records its own
+      dispatches, the live panel, and removing remote worker branches.
+
 - [ ] 12. THE-2887 adds Codex Cloud and OpenAI Agents provider registration,
       config, admission, capabilities, billing, and channel gating. Its Linear
       project maps to Thegn hosted execution — pools and recovery; capability-row

@@ -66,6 +66,76 @@ pub struct CloudWorkerRow {
     pub timeout_ms: Option<i64>,
     /// When the provider last reported a cost (`None` = never).
     pub cost_reported_ms: Option<i64>,
+    /// The branch the session publishes its work on, when known.
+    pub branch: Option<String>,
+}
+
+/// A live row not updated for this long is stale. Every successful poll
+/// updates the row (seconds apart, two minutes at most when backing off).
+pub const FOLLOW_STALE_MS: i64 = 15 * 60 * 1000;
+
+/// Why a recorded worker needs a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerAttention {
+    /// Live, but nothing can follow it: its env, account or provider state
+    /// reads are gone or never existed.
+    Orphaned,
+    /// Live and followable, but no poll has updated it for [`FOLLOW_STALE_MS`].
+    Stale,
+    /// Completed, but its result was never collected.
+    Uncollected,
+}
+
+impl WorkerAttention {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orphaned => "orphaned",
+            Self::Stale => "stale",
+            Self::Uncollected => "uncollected",
+        }
+    }
+}
+
+impl CloudWorkerRow {
+    /// Not yet settled: running, or terminal with an unconfirmed cancel.
+    pub fn is_live(&self) -> bool {
+        !self.state.is_terminal() || self.cancel_pending
+    }
+
+    /// What this row needs from a person at `now_ms`. `followed` is whether a
+    /// provider this build has can report the row's state.
+    pub fn attention(&self, followed: bool, now_ms: i64) -> Option<WorkerAttention> {
+        if self.archived {
+            None
+        } else if self.is_live() {
+            if !followed {
+                Some(WorkerAttention::Orphaned)
+            } else if now_ms.saturating_sub(self.updated_ms) > FOLLOW_STALE_MS {
+                Some(WorkerAttention::Stale)
+            } else {
+                None
+            }
+        } else {
+            (self.state == WorkerState::Completed && !self.collected)
+                .then_some(WorkerAttention::Uncollected)
+        }
+    }
+}
+
+/// A session that already runs at a provider and has no ledger row yet.
+#[derive(Debug, Clone)]
+pub struct AdoptCloudWorker<'a> {
+    pub id: &'a str,
+    pub env: &'a str,
+    pub provider: &'a str,
+    pub provider_account: &'a str,
+    pub provider_ref: &'a str,
+    /// Empty when the session is bound to no local worktree.
+    pub worktree: &'a str,
+    pub branch: Option<&'a str>,
+    pub issue_id: Option<&'a str>,
+    pub billing: BillingClass,
+    pub dispatched_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +178,7 @@ pub struct WorkerEventRow {
 const COLS: &str = "id, env, provider, provider_account, provider_ref, worktree, base_sha, state, \
     waiting_approval, roster_id, cost_usd, events_cursor, collected, archived, note, \
     created_ms, updated_ms, cancel_pending, billing, budget_usd, max_turns, timeout_ms, \
-    cost_reported_ms";
+    cost_reported_ms, branch";
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudWorkerRow> {
     let state: String = row.get(7)?;
@@ -136,6 +206,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudWorkerRow> {
         max_turns: row.get(20)?,
         timeout_ms: row.get(21)?,
         cost_reported_ms: row.get(22)?,
+        branch: row.get(23)?,
     })
 }
 
@@ -212,6 +283,167 @@ impl Db {
             let row = db.cloud_worker(new.id)?.expect("row just inserted");
             Ok((row, true))
         })
+    }
+
+    /// Record a session that already runs at its provider: a `running` ledger
+    /// row, its roster row and a slot lease, in one transaction. The slot is
+    /// taken without an admission check because the session exists either way.
+    /// Idempotent on the provider reference within its env and account: a
+    /// second call returns the existing row (`false`) after applying the
+    /// branch and issue it names, unless that row is archived.
+    pub fn cloud_worker_adopt(
+        &self,
+        adopt: &AdoptCloudWorker<'_>,
+    ) -> Result<(CloudWorkerRow, bool)> {
+        if adopt.id.trim().is_empty()
+            || adopt.provider.trim().is_empty()
+            || adopt.provider_ref.trim().is_empty()
+        {
+            bail!("cloud worker id, provider and provider reference are required");
+        }
+        self.transaction_immediate(|db| {
+            let now = crate::util::now_ms();
+            if let Some(existing) = db.cloud_worker_by_ref(
+                adopt.env,
+                adopt.provider_account,
+                adopt.provider,
+                adopt.provider_ref,
+            )? {
+                if existing.archived {
+                    return Ok((existing, false));
+                }
+                if let Some(branch) = adopt.branch {
+                    // `updated_ms` stays: it says when the provider was last heard.
+                    db.conn().execute(
+                        "UPDATE cloud_workers SET branch=?2 WHERE id=?1",
+                        params![existing.id, branch],
+                    )?;
+                }
+                if let (Some(issue), Some(roster)) = (adopt.issue_id, existing.roster_id) {
+                    db.conn().execute(
+                        "UPDATE agent_dispatches SET issue_id=?2 WHERE id=?1",
+                        params![roster, issue],
+                    )?;
+                }
+                let Some(row) = db.cloud_worker(&existing.id)? else {
+                    bail!("cloud worker {} disappeared during adoption", existing.id);
+                };
+                return Ok((row, false));
+            }
+            db.conn().execute(
+                "INSERT INTO agent_dispatches
+                   (issue_id, worktree_path, agent_name, dispatched_at_ms, status,
+                    task_kind, source_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    adopt.issue_id.unwrap_or_default(),
+                    adopt.worktree,
+                    adopt.provider,
+                    adopt.dispatched_ms,
+                    roster_status(WorkerState::Running, false).as_str(),
+                    ROSTER_TASK_KIND,
+                    adopt.id
+                ],
+            )?;
+            let roster_id = db.conn().last_insert_rowid();
+            db.conn().execute(
+                "INSERT INTO cloud_workers
+                   (id, env, provider, provider_account, provider_ref, worktree, state, roster_id,
+                    created_ms, updated_ms, billing, branch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    adopt.id,
+                    adopt.env,
+                    adopt.provider,
+                    adopt.provider_account,
+                    adopt.provider_ref,
+                    adopt.worktree,
+                    roster_id,
+                    adopt.dispatched_ms,
+                    now,
+                    adopt.billing.as_str(),
+                    adopt.branch
+                ],
+            )?;
+            db.conn().execute(
+                "INSERT INTO cloud_worker_slots(worker_id, env, acquired_ms) VALUES (?1, ?2, ?3)",
+                params![adopt.id, adopt.env, now],
+            )?;
+            let Some(row) = db.cloud_worker(adopt.id)? else {
+                bail!("cloud worker {} was not recorded", adopt.id);
+            };
+            Ok((row, true))
+        })
+    }
+
+    /// Close a worker's local record on a person's word: archive it, settle a
+    /// live row at `outcome`, and free its slot, in one transaction. Never a
+    /// provider call. A live row needs a terminal `outcome`; a settled row
+    /// keeps its recorded state. `check` runs on the current row inside the
+    /// transaction and may refuse. Idempotent on an archived row.
+    pub fn cloud_worker_close_local(
+        &self,
+        id: &str,
+        outcome: Option<WorkerState>,
+        note: &str,
+        check: impl FnOnce(&CloudWorkerRow) -> Result<()>,
+    ) -> Result<CloudWorkerRow> {
+        self.transaction_immediate(|db| {
+            let Some(row) = db.cloud_worker(id)? else {
+                bail!("unknown cloud worker {id}");
+            };
+            if row.archived {
+                return Ok(row);
+            }
+            check(&row)?;
+            let state = if row.state.is_terminal() {
+                row.state
+            } else {
+                match outcome {
+                    Some(state) if state.is_terminal() => state,
+                    _ => bail!(
+                        "cloud worker {id} is still {}; say how it ended with --outcome \
+                         completed, failed or cancelled",
+                        row.state.as_str()
+                    ),
+                }
+            };
+            db.conn().execute(
+                "UPDATE cloud_workers SET state=?2, waiting_approval=0, cancel_pending=0,
+                   archived=1, note=COALESCE(note, ?3), updated_ms=?4 WHERE id=?1",
+                params![id, state.as_str(), note, crate::util::now_ms()],
+            )?;
+            if let Some(roster) = row.roster_id {
+                db.conn().execute(
+                    "UPDATE agent_dispatches SET status=?2 WHERE id=?1",
+                    params![roster, roster_status(state, false).as_str()],
+                )?;
+            }
+            db.cloud_worker_release_slot(id)?;
+            let Some(row) = db.cloud_worker(id)? else {
+                bail!("cloud worker {id} disappeared during archive");
+            };
+            Ok(row)
+        })
+    }
+
+    /// Unarchived workers with their roster issue (empty when none), oldest
+    /// first.
+    pub fn cloud_workers_with_issue(&self) -> Result<Vec<(CloudWorkerRow, String)>> {
+        let mut statement = self
+            .conn()
+            .prepare("SELECT issue_id FROM agent_dispatches WHERE id=?1")?;
+        self.cloud_workers(None)?
+            .into_iter()
+            .filter(|row| !row.archived)
+            .map(|row| {
+                let issue: Option<String> = match row.roster_id {
+                    Some(roster) => statement.query_row([roster], |r| r.get(0)).optional()?,
+                    None => None,
+                };
+                Ok((row, issue.unwrap_or_default()))
+            })
+            .collect()
     }
 
     pub fn cloud_worker(&self, id: &str) -> Result<Option<CloudWorkerRow>> {
@@ -723,6 +955,134 @@ mod tests {
             )
             .unwrap();
         assert_eq!((agent.as_str(), status.as_str()), ("fake-worker", "queued"));
+    }
+
+    fn session<'a>(id: &'a str, provider_ref: &'a str) -> AdoptCloudWorker<'a> {
+        AdoptCloudWorker {
+            id,
+            env: "cloud",
+            provider: "claude-cloud",
+            provider_account: "default",
+            provider_ref,
+            worktree: "",
+            branch: None,
+            issue_id: None,
+            billing: BillingClass::Included,
+            dispatched_ms: 1_000,
+        }
+    }
+
+    fn roster(db: &Db, row: &CloudWorkerRow) -> (String, String, i64) {
+        db.conn()
+            .query_row(
+                "SELECT issue_id, status, dispatched_at_ms FROM agent_dispatches WHERE id=?1",
+                [row.roster_id.unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn adopt_records_a_running_session_once_and_survives_reopen() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            let (row, created) = db
+                .cloud_worker_adopt(&AdoptCloudWorker {
+                    branch: Some("thegn/worker/one"),
+                    issue_id: Some("linear:THE-1"),
+                    ..session("w1", "session_1")
+                })
+                .unwrap();
+            assert!(created);
+            assert_eq!(row.state, WorkerState::Running);
+            assert_eq!(row.created_ms, 1_000);
+            assert_eq!(
+                roster(&db, &row),
+                ("linear:THE-1".into(), "running".into(), 1_000)
+            );
+            assert_eq!(db.cloud_worker_slot_holders(None).unwrap(), ["w1"]);
+        }
+        let db = Db::open_at(&path).unwrap();
+        // The same session under a new local id is the same row; only what the
+        // second call names changes.
+        let (again, created) = db
+            .cloud_worker_adopt(&AdoptCloudWorker {
+                issue_id: Some("linear:THE-2"),
+                ..session("w2", "session_1")
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(again.id, "w1");
+        assert_eq!(again.branch.as_deref(), Some("thegn/worker/one"));
+        assert_eq!(roster(&db, &again).0, "linear:THE-2");
+        assert_eq!(db.cloud_workers(None).unwrap().len(), 1);
+        let listed = db.cloud_workers_with_issue().unwrap();
+        assert_eq!(listed[0].1, "linear:THE-2");
+    }
+
+    #[test]
+    fn close_local_needs_an_outcome_for_a_live_row_and_frees_its_slot() {
+        let db = Db::open_memory().unwrap();
+        db.cloud_worker_adopt(&session("w1", "session_1")).unwrap();
+        let ok = |_: &CloudWorkerRow| Ok(());
+        for outcome in [None, Some(WorkerState::Running)] {
+            assert!(db.cloud_worker_close_local("w1", outcome, "n", ok).is_err());
+        }
+        let refused = |_: &CloudWorkerRow| -> Result<()> { bail!("followed") };
+        assert!(
+            db.cloud_worker_close_local("w1", Some(WorkerState::Failed), "n", refused)
+                .is_err()
+        );
+        let row = db.cloud_worker("w1").unwrap().unwrap();
+        assert!(row.is_live() && !row.archived, "a refusal changes nothing");
+
+        let row = db
+            .cloud_worker_close_local("w1", Some(WorkerState::Failed), "closed by hand", ok)
+            .unwrap();
+        assert!(row.archived);
+        assert_eq!(row.state, WorkerState::Failed);
+        assert_eq!(row.note.as_deref(), Some("closed by hand"));
+        assert_eq!(roster(&db, &row).1, "failed");
+        assert!(db.cloud_worker_slot_holders(None).unwrap().is_empty());
+        assert!(db.cloud_workers_with_issue().unwrap().is_empty());
+
+        // Repeating it keeps the first outcome, and adopting it again does not
+        // bring it back.
+        let again = db
+            .cloud_worker_close_local("w1", Some(WorkerState::Completed), "n", ok)
+            .unwrap();
+        assert_eq!(again.state, WorkerState::Failed);
+        let (adopted, created) = db.cloud_worker_adopt(&session("w9", "session_1")).unwrap();
+        assert!(!created && adopted.archived);
+        assert!(db.cloud_worker_close_local("nope", None, "n", ok).is_err());
+    }
+
+    #[test]
+    fn attention_separates_orphaned_stale_and_uncollected() {
+        let db = Db::open_memory().unwrap();
+        let (mut row, _) = db.cloud_worker_adopt(&session("w1", "session_1")).unwrap();
+        row.updated_ms = 0;
+        let late = FOLLOW_STALE_MS + 1;
+        assert_eq!(row.attention(false, 0), Some(WorkerAttention::Orphaned));
+        assert_eq!(row.attention(true, FOLLOW_STALE_MS), None);
+        assert_eq!(row.attention(true, late), Some(WorkerAttention::Stale));
+
+        row.state = WorkerState::Completed;
+        assert_eq!(
+            row.attention(false, late),
+            Some(WorkerAttention::Uncollected)
+        );
+        row.collected = true;
+        assert_eq!(row.attention(false, late), None);
+
+        // A cancel the provider never confirmed may still be running.
+        row.state = WorkerState::Cancelled;
+        row.cancel_pending = true;
+        assert_eq!(row.attention(false, late), Some(WorkerAttention::Orphaned));
+        row.archived = true;
+        assert_eq!(row.attention(false, late), None);
     }
 
     #[test]

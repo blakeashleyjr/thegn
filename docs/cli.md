@@ -113,6 +113,13 @@ CLI;`workers.approve`is admin-only and never an MCP tool.`thegn agent run --env 
 spawn a worker and refuse`--keep-running`, `--pull`, `--backend`and any
 harness other than`worker`.
 
+`thegn worker adopt --env <agent-only-env> --session <id-or-url> [--issue <id>]
+[--branch <name>] [--worktree <path>] [--dispatched-at <unix-secs>] [--json]`
+records a cloud session that already runs outside thegn (`{created, session}`).
+`thegn worker archive <id> [--outcome completed|failed|cancelled] [--json]`
+closes the local record of a session thegn cannot follow (`{session}`).
+Neither calls the provider.
+
 `thegn builder status [ENV] [--json]` probes one configured
 `[env.<name>.builder]` SSH environment, or all configured builders when `ENV`
 is omitted. `thegn builder list [--json]` also probes every configured builder.
@@ -698,8 +705,10 @@ compact JSON document** on stdout with no ANSI sequences: `wt list` / `list`,
 one object), `map`,
 `dispatch list` (the agent-dispatch roster; `--active` keeps only rows that
 occupy a slot; rows carry the daemon-written retry `note` — failed headless
-workers without trusted typed exit evidence are parked for human review), `agent list` (`{agents, stages}` — the effective harness /
-model / env keys / permission count of every entry and pipeline stage), and
+workers without trusted typed exit evidence are parked for human review), `agent list` (`{agents, stages, cloud_sessions}` — the effective harness /
+model / env keys / permission count of every entry and pipeline stage, plus the
+recorded cloud sessions that still run or need a person, `null` when the ledger
+cannot be read), and
 `wt new --json` (`{branch, path, root, base}`). Treat the shapes as a stable
 API. (Two pre-existing surfaces keep their historical shapes: `notify list
 --json` is NDJSON, `doctor --json` is one object. `wt prune --json` is NDJSON so

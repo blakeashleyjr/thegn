@@ -4277,11 +4277,29 @@ pub(crate) fn verify_v148_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// v150: `agent_dispatches.launch_backend` and `.launch_env`, the backend and
+/// v149: `cloud_workers.branch`, the branch a cloud session publishes its work
+/// on (THE-4593). Additive and idempotent: existing rows read NULL, which
+/// means "unknown".
+pub(crate) fn migrate_v149(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "cloud_workers", "branch") {
+        conn.execute("ALTER TABLE cloud_workers ADD COLUMN branch TEXT", [])?;
+    }
+    Ok(())
+}
+
+/// Verify the v149 column before the version stamp.
+pub(crate) fn verify_v149_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "cloud_workers", "branch") {
+        bail!("schema v149 migration did not add cloud_workers.branch");
+    }
+    Ok(())
+}
+
+/// v151: `agent_dispatches.launch_backend` and `.launch_env`, the backend and
 /// execution env names of the current run. They are written together with
 /// `native_session_id` and only read when that is set (THE-4640). Names only,
 /// never environment values. Additive and idempotent.
-pub(crate) fn migrate_v150(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_v151(conn: &Connection) -> Result<()> {
     for column in ["launch_backend", "launch_env"] {
         if !has_column(conn, "agent_dispatches", column) {
             conn.execute(
@@ -4293,12 +4311,12 @@ pub(crate) fn migrate_v150(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Verify the v150 columns before the version stamp.
-pub(crate) fn verify_v150_schema(conn: &Connection) -> Result<()> {
+/// Verify the v151 columns before the version stamp.
+pub(crate) fn verify_v151_schema(conn: &Connection) -> Result<()> {
     if let Some(column) =
         first_missing_column(conn, "agent_dispatches", &["launch_backend", "launch_env"])
     {
-        bail!("schema v150 migration did not add agent_dispatches.{column}");
+        bail!("schema v151 migration did not add agent_dispatches.{column}");
     }
     Ok(())
 }
@@ -10097,13 +10115,13 @@ mod tests {
                      PRAGMA user_version=149;",
                 )
                 .unwrap();
-            assert!(super::verify_v150_schema(db.conn()).is_err());
+            assert!(super::verify_v151_schema(db.conn()).is_err());
             row_id
         };
 
         let upgraded = Db::open_at(&path).unwrap();
-        super::verify_v150_schema(upgraded.conn()).unwrap();
-        super::migrate_v150(upgraded.conn()).unwrap();
+        super::verify_v151_schema(upgraded.conn()).unwrap();
+        super::migrate_v151(upgraded.conn()).unwrap();
         let run = upgraded.dispatch_run_ref(row_id).unwrap().unwrap();
         assert_eq!(upgraded.dispatch_resume_command(&run).unwrap(), None);
     }
@@ -10152,6 +10170,36 @@ mod tests {
         let row = upgraded.get_dispatch(row_id).unwrap().unwrap();
         assert_eq!(row.session_id.as_deref(), Some("s-legacy"));
         assert_eq!(row.exited_at_ms, None);
+    }
+
+    #[test]
+    fn open_at_upgrades_a_v148_worker_ledger_with_an_unknown_branch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+                       VALUES ('legacy', 'cloud', 'fake-worker', 'running', 1, 1);
+                     ALTER TABLE cloud_workers DROP COLUMN branch;
+                     PRAGMA user_version=148;",
+                )
+                .unwrap();
+            assert!(super::verify_v149_schema(db.conn()).is_err());
+        }
+
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        super::migrate_v149(upgraded.conn()).unwrap();
+        super::verify_v149_schema(upgraded.conn()).unwrap();
+        let row = upgraded.cloud_worker("legacy").unwrap().unwrap();
+        assert_eq!(row.branch, None);
+        assert_eq!(row.state, crate::worker::WorkerState::Running);
     }
 
     #[test]

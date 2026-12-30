@@ -5,6 +5,8 @@
 //! harness, model, env keys and permission count (the `agent.list`
 //! capability). Written for agents to read: terse by default, `--json` for
 //! scripts, no process launched and no secret value printed (env is keys only).
+//! It also lists the recorded cloud sessions that still run or need a person
+//! (THE-4593), read from the local worker ledger without a provider call.
 //!
 //! `sessions` lists the sessions each configured harness has recorded locally
 //! (the `agent.sessions` capability): a bounded, read-on-demand filesystem scan
@@ -45,9 +47,12 @@ pub enum Action {
         payload: Vec<String>,
     },
     /// What each agent entry and pipeline stage actually launches as: harness,
-    /// model, env keys, permission count (compact; `--json` for scripts).
+    /// model, env keys, permission count (compact; `--json` for scripts). Also
+    /// lists cloud sessions that still run or are orphaned, stale or
+    /// uncollected.
     List {
-        /// Emit a JSON object `{agents: [...], stages: [...]}` instead of lines.
+        /// Emit a JSON object `{agents, stages, cloud_sessions}` instead of
+        /// lines; `cloud_sessions` is null when the ledger cannot be read.
         #[arg(long)]
         json: bool,
     },
@@ -855,8 +860,18 @@ pub(crate) fn effective_rows(cfg: &Config) -> (Vec<EffectiveRow>, Vec<EffectiveR
 
 fn list(cfg: &Config, json: bool) -> Result<()> {
     let (agents, stages) = effective_rows(cfg);
+    // The config rows stand on their own: an unreadable ledger is reported as
+    // unavailable, never as "no sessions".
+    let cloud = crate::worker_reaper::cloud_sessions(cfg);
     if json {
-        return super::emit_json(&serde_json::json!({ "agents": agents, "stages": stages }));
+        if let Err(error) = &cloud {
+            eprintln!("thegn: cloud sessions unavailable: {error:#}");
+        }
+        return super::emit_json(&serde_json::json!({
+            "agents": agents,
+            "stages": stages,
+            "cloud_sessions": cloud.ok(),
+        }));
     }
     let line = |r: &EffectiveRow, via: &str| {
         if let Some(e) = &r.error {
@@ -900,6 +915,17 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
                 .unwrap_or_default();
             outln!("  {}", line(r, &via));
         }
+    }
+    match cloud {
+        Ok(sessions) if sessions.is_empty() => {}
+        Ok(sessions) => {
+            let now = thegn_core::util::now_ms();
+            outln!("cloud sessions:");
+            for session in &sessions {
+                outln!("  {}", crate::worker_reaper::session_line(session, now));
+            }
+        }
+        Err(error) => outln!("cloud sessions: unavailable ({error:#})"),
     }
     Ok(())
 }

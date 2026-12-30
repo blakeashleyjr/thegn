@@ -247,6 +247,10 @@
         {
           "issue": "THE-2887",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-4593",
+          "project": "Thegn hosted execution \u2014 pools and recovery"
         }
       ],
       "summary": "Substrate-free worker contract and routing policy, with Codex Cloud and OpenAI Agents kind registration, config, admission, and channel gating; provider adapters and transport verification remain open."
