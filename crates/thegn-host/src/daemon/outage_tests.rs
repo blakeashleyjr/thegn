@@ -124,6 +124,23 @@ fn tcp_client(addr: String) -> ControlClient {
     })
 }
 
+/// A daemon with an empty roster on the local socket `path`.
+async fn local_daemon(path: &std::path::Path) -> tokio::task::JoinHandle<()> {
+    let endpoint = thegn_svc::ipc::IpcEndpoint::for_socket_path(path);
+    let listener = match thegn_svc::ipc::IpcListener::bind_exclusive(&endpoint)
+        .await
+        .unwrap()
+    {
+        thegn_svc::ipc::BindOutcome::Bound(listener) => listener,
+        thegn_svc::ipc::BindOutcome::AlreadyRunning => panic!("fresh socket must bind"),
+    };
+    let app = axum::Router::new().route(
+        "/v1/sessions",
+        axum::routing::get(|| async { axum::Json(serde_json::json!({ "sessions": [] })) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+}
+
 fn dead_client(root: &tempfile::TempDir) -> ControlClient {
     ControlClient::new(ControlAddr::Unix(root.path().join("dead.sock")))
 }
@@ -237,9 +254,11 @@ async fn panes_of_a_dead_daemon_share_one_launch_and_one_notice() {
 
 /// The replacement normally binds the same socket path, so a pane that looks
 /// late gets a clean "not in my roster" and must still count as lost.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_late_pane_on_a_reused_socket_belongs_to_the_outage() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let dead = dead_client(&root);
     let (replacement, server) = stub_daemon(&[]).await;
@@ -248,12 +267,7 @@ async fn a_late_pane_on_a_reused_socket_belongs_to_the_outage() {
     let (late, _) = showing(&dead, &supervisor, "two");
     assert!(first.session_absent("one").await.unwrap());
 
-    let listener = tokio::net::UnixListener::bind(root.path().join("dead.sock")).unwrap();
-    let app = axum::Router::new().route(
-        "/v1/sessions",
-        axum::routing::get(|| async { axum::Json(serde_json::json!({ "sessions": [] })) }),
-    );
-    let reused = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let reused = local_daemon(&root.path().join("dead.sock")).await;
     assert!(late.session_absent("two").await.unwrap());
 
     assert_eq!(world.launches(), 1);
@@ -298,17 +312,14 @@ async fn a_transient_probe_failure_before_an_ordinary_reap_is_no_outage() {
 }
 
 /// The same over a unix socket, the endpoint kind a pane may call lost.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_local_reap_after_a_transient_probe_failure_is_no_outage() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("daemon.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    let app = axum::Router::new().route(
-        "/v1/sessions",
-        axum::routing::get(|| async { axum::Json(serde_json::json!({ "sessions": [] })) }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = local_daemon(&path).await;
     let daemon = ControlClient::new(ControlAddr::Unix(path));
     let (world, supervisor) = World::new(None);
     use_daemon(&world, &supervisor, &daemon).await;

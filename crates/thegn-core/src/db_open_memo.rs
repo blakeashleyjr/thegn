@@ -244,7 +244,6 @@ mod tests {
     /// The memo is keyed by the file actually opened. A state-dir alias that
     /// was retargeted must not reuse the previous target's memo, even when a
     /// stale cached lease path still names the old file.
-    #[cfg(unix)]
     #[test]
     fn retargeted_alias_does_not_reuse_the_previous_files_memo() {
         let dir = tempfile::tempdir().unwrap();
@@ -253,7 +252,9 @@ mod tests {
         ready_db(&old);
         ready_db(&new);
         let alias = dir.path().join("alias.db");
-        std::os::unix::fs::symlink(&old, &alias).unwrap();
+        if !crate::testenv::symlink_file(&old, &alias).unwrap() {
+            return; // no symlinks for this user on this host
+        }
         ready_db(&alias);
         ready_db(&alias); // memoized against old.db
         let before = integrity_check_count();
@@ -261,7 +262,7 @@ mod tests {
         assert_eq!(integrity_check_count(), before, "alias hits the old memo");
 
         std::fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink(&new, &alias).unwrap();
+        assert!(crate::testenv::symlink_file(&new, &alias).unwrap());
         let conn = Db::open_connection(&alias, BUSY).unwrap();
         // `old` is the stale shared path a cached lease lookup would return.
         Db::init_with(conn, true, Some(&old), Some(&alias), BUSY).unwrap();

@@ -11,8 +11,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use thegn_core::testenv::{IsolatedState, state_env_all};
+use thegn_core::testenv::state_env_all;
 use thegn_host::emulator::{AlacrittyEmulator, PaneEmulator};
+use thegn_svc::control::client::{ControlAddr, ControlClient};
 
 const STEP_DEADLINE: Duration = Duration::from_secs(20);
 const SETUP_ATTEMPTS: usize = 5;
@@ -28,7 +29,7 @@ const PUBLISHED: &str = "showing the pane daemon outage";
 /// Statuses that must not stand in for the outage.
 const WRONG_STATUSES: [&str; 2] = ["Pane crashed", "Session died with the daemon"];
 
-/// The environment shared by the TUI and the CLI calls that inspect it.
+/// The environment of the TUI.
 fn child_env(root: &Path, runtime: &Path) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = state_env_all(root)
         .into_iter()
@@ -37,6 +38,7 @@ fn child_env(root: &Path, runtime: &Path) -> Vec<(String, String)> {
     let mut set = |key: &str, value: String| env.push((key.into(), value));
     set("PATH", std::env::var("PATH").expect("PATH is available"));
     set("XDG_RUNTIME_DIR", runtime.display().to_string());
+    set("TMPDIR", root.display().to_string());
     set("THEGN_DIR", root.join(".thegn").display().to_string());
     set(thegn_core::util::THEGN_CONFIG_DIR_ENV, String::new());
     set("THEGN_SANDBOX_ENABLED", "0".into());
@@ -66,9 +68,11 @@ struct App {
     fed: usize,
     /// The distinct loss counts and wrong statuses seen in any frame so far.
     statuses: BTreeSet<String>,
-    env: Vec<(String, String)>,
-    cwd: PathBuf,
     runtime: PathBuf,
+    rt: tokio::runtime::Runtime,
+    client: ControlClient,
+    /// Why the last roster read failed, if it did; part of every failure.
+    roster_error: Option<String>,
     _db: thegn_core::db::Db,
 }
 
@@ -97,6 +101,7 @@ impl App {
         }
         let init = thegn_core::util::git_cmd(&cwd)
             .args(["init", "--quiet"])
+            .envs(state_env_all(root))
             .output()
             .expect("initialize repository");
         assert!(init.status.success(), "git init failed");
@@ -138,6 +143,8 @@ impl App {
                 }
             })
             .expect("start PTY reader");
+        let socket = thegn_core::config::DaemonConfig::default()
+            .socket_path(runtime.to_str(), &root.join("state/thegn"));
         Self {
             child,
             writer,
@@ -146,9 +153,10 @@ impl App {
             emulator: AlacrittyEmulator::new(ROWS, COLS, 0),
             fed: 0,
             statuses: BTreeSet::new(),
-            env,
-            cwd,
             runtime,
+            rt: tokio::runtime::Runtime::new().expect("test runtime"),
+            client: ControlClient::new(ControlAddr::Unix(socket)),
+            roster_error: None,
             _db: db,
         }
     }
@@ -219,7 +227,10 @@ impl App {
             if exited.is_some() || Instant::now() >= deadline {
                 let (frame, logs) = (self.frame(), self.logs());
                 return Err(format!(
-                    "no {what} (TUI exit: {exited:?}); frame:\n{frame}\n{logs}"
+                    "no {what} (TUI exit: {exited:?}, daemons: {:?}, roster error: {:?}); \
+                     frame:\n{frame}\n{logs}",
+                    self.daemons(),
+                    self.roster_error
                 ));
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -233,25 +244,24 @@ impl App {
             .join("--- daemon log\n")
     }
 
-    /// Ids of the live daemon sessions that have an attached client.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "process test owns and reaps the CLI child"
-    )]
-    fn attached_sessions(&self) -> Vec<String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_thegn"))
-            .env_clear()
-            .envs(self.env.iter().map(|(key, value)| (key, value)))
-            .current_dir(&self.cwd)
-            .args(["session", "list", "--json", "--live"])
-            .output()
-            .expect("list daemon sessions");
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_slice(&output.stdout).unwrap_or_default();
+    /// Ids of the live daemon sessions that have an attached client, read over
+    /// the daemon's socket. A CLI per poll would also open the state database,
+    /// contending with the processes under test.
+    fn attached_sessions(&mut self) -> Vec<String> {
+        let rows = match self.rt.block_on(self.client.sessions()) {
+            Ok(rows) => {
+                self.roster_error = None;
+                rows
+            }
+            Err(error) => {
+                self.roster_error = Some(format!("{error:#}"));
+                Vec::new()
+            }
+        };
         let mut ids: Vec<String> = rows
-            .iter()
-            .filter(|row| row["attached_clients"].as_u64().unwrap_or(0) > 0)
-            .filter_map(|row| Some(row["id"].as_str()?.to_owned()))
+            .into_iter()
+            .filter(|row| row.exited_at_ms.is_none() && row.attached_clients > 0)
+            .map(|row| row.id)
             .collect();
         ids.sort();
         ids
@@ -323,8 +333,13 @@ fn killed_daemon_leaves_both_split_panes_with_fresh_shells_and_one_notice() {
     // any daemon is killed, which is not what this tests.
     let mut failures = Vec::new();
     for _ in 0..SETUP_ATTEMPTS {
-        let state = IsolatedState::new();
-        let mut app = App::start(state.root());
+        // Short, so that the daemon socket fits `sun_path` whatever TMPDIR is.
+        let dir = tempfile::Builder::new()
+            .prefix("tgor")
+            .tempdir_in("/tmp")
+            .expect("create short isolated root");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let mut app = App::start(&root);
         match open_split(&mut app) {
             Ok(before) => return kill_daemon_and_check(&mut app, &before),
             Err(failure) => failures.push(failure),

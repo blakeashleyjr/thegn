@@ -10859,7 +10859,7 @@
         },
         "own_prs_only": {
           "type": "boolean",
-          "description": "Never let the agent write to a pull request you did not author. Watching\nand displaying someone else's PR is still fine.",
+          "description": "Never let the agent write to, merge or arm auto-merge for a pull request\nyou did not author, or delete its branch. Watching it is still fine.",
           "default": true
         },
         "merge_mode": {

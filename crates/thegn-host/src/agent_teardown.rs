@@ -739,7 +739,7 @@ fi"#
             let sh = |script: &str| {
                 let out = std::process::Command::new("/bin/sh")
                     .args(["-c", script])
-                    .env("HOME", &home)
+                    .envs(thegn_core::testenv::state_env_all(&home))
                     .output()
                     .unwrap();
                 assert!(out.status.success());

@@ -231,9 +231,10 @@ fn reap_pass_with_stale_ms(
     );
 }
 
-/// The note for a row this daemon parks because of `why`. A park note replaces
-/// the row's restart note, so it carries the run's resume command too
-/// (THE-4640). Other code matches on the `reaped (daemon): ` prefix.
+/// The note for a row this daemon parks because of `why`. It becomes the row's
+/// newest dispatch note, ahead of any restart note in the `note` column, so it
+/// carries the run's resume command too (THE-4640). Other code matches on the
+/// `reaped (daemon): ` prefix.
 fn park_note(
     db: &thegn_core::db::Db,
     run: &thegn_core::issue::DispatchRunRef,
@@ -739,8 +740,8 @@ mod tests {
         );
         assert_eq!(status_of(&shared, done), AgentDispatchStatus::Done);
         assert_eq!(status_of(&shared, lost), AgentDispatchStatus::WaitingHuman);
-        let parked = shared.lock().unwrap().get_dispatch(lost).unwrap().unwrap();
-        let note = parked.note.unwrap();
+        let notes = shared.lock().unwrap().dispatch_notes(lost, None, 0);
+        let note = notes.unwrap().pop().expect("a park note").text;
         assert!(note.starts_with("reaped (daemon): "), "{note}");
         assert!(
             note.contains("thegn session open --agent worker --stage code --worktree "),
@@ -1210,8 +1211,8 @@ mod tests {
             &|| Some(Vec::new()),
         );
         assert_eq!(status_of(&shared, id), AgentDispatchStatus::WaitingHuman);
-        let parked = shared.lock().unwrap().get_dispatch(id).unwrap().unwrap();
-        let note = parked.note.unwrap();
+        let notes = shared.lock().unwrap().dispatch_notes(id, None, 0);
+        let note = notes.unwrap().pop().expect("a park note").text;
         assert!(
             note.starts_with("reaped (daemon): relaunch abandoned in spawning "),
             "{note}"

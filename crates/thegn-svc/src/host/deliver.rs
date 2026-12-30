@@ -1277,7 +1277,7 @@ mod tests {
         let out = Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("{rsync_path} --server 'a b'"))
-            .env("HOME", home.path())
+            .envs(thegn_core::testenv::state_env_all(home.path()))
             .env("PATH", "/usr/bin:/bin")
             .output()
             .expect("run the remote launch");

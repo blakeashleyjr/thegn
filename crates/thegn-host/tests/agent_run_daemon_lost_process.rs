@@ -316,6 +316,20 @@ fn failed_reattach_keeps_the_row_open_and_records_the_stop_intent() {
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .expect("bind fake daemon");
     let addr = listener.local_addr().expect("fake daemon address");
+    // `--track` is refused on a TCP daemon unless it is the listener this
+    // host's own daemon published, so publish the fake one the same way.
+    thegn_core::fsperm::ensure_private_dir_beneath(
+        &fixture.root.join("state"),
+        Path::new("thegn/lead-control"),
+    )
+    .expect("create the Lead control directory")
+    .write_owner_only_atomic(
+        "control-addr.json",
+        serde_json::json!({ "addr": addr.to_string() })
+            .to_string()
+            .as_bytes(),
+    )
+    .expect("publish the fake daemon's address");
     rt.spawn(async move {
         axum::serve(listener, flaky_daemon())
             .await
