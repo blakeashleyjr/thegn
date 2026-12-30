@@ -332,8 +332,6 @@ lead/setup.rs
 lead/skill.rs
 # resource_reader_tests.rs: a FIFO made with the platform syscall.
 resource_reader_tests.rs
-# secret_seal.rs: a stand-in `security` script (0700, /bin/sh).
-secret_seal.rs
 # channel_state.rs (THE-4039): state roots reached through a symlinked home.
 channel_state.rs
 # daemon/launch_catalog.rs (THE-4605): an owner-only (0600/0700) credentials file.

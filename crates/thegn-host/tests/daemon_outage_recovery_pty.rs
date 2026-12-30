@@ -308,9 +308,18 @@ impl Drop for App {
 
 /// Bring up a tab with two daemon panes; returns its settled session ids.
 fn open_split(app: &mut App) -> Result<Vec<String>, String> {
+    // A fresh session shows the start page and opens no shell until a key press.
+    let mut pressed = false;
     app.try_wait("first daemon pane", |app| {
-        app.frame();
-        (!app.attached_sessions().is_empty()).then_some(())
+        let start_page = app.frame().contains("command palette");
+        if !app.attached_sessions().is_empty() {
+            return Some(());
+        }
+        if start_page && !pressed {
+            app.send(b"\r");
+            pressed = true;
+        }
+        None
     })?;
     app.send(b"\x1bN"); // Alt-N splits right.
     // First-launch materialization can briefly hold an extra session, so let

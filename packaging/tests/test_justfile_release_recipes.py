@@ -294,8 +294,9 @@ class ReleaseGateInvocationTests(unittest.TestCase):
                 "import json, os, pathlib, subprocess, sys\n"
                 "args = sys.argv[1:]\n"
                 "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps(['just', *args]) + '\\n')\n"
-                "if args and args[0] in ('check-host-cross', '_test-shell', 'serve-tcp-release', 'smoke'):\n"
-                "    raise SystemExit(1 if os.environ.get('FAIL_AT') == args[0] else 0)\n"
+                "if args and os.environ.get('FAIL_AT') == args[0]: raise SystemExit(1)\n"
+                # `serve-tcp-release` is not stubbed: it runs against the cargo stub.
+                "if args and args[0] in ('check-host-cross', '_test-shell', 'smoke'): raise SystemExit(0)\n"
                 "raise SystemExit(subprocess.call([os.environ['REAL_JUST'], '--justfile', 'justfile', *args]))\n",
             )
             self._write_executable(stubs / "uname", "#!/bin/sh\nprintf 'Linux\\n'\n")
@@ -446,6 +447,8 @@ class ReleaseGateInvocationTests(unittest.TestCase):
                 "smoke",
                 "docker",
             ):
+                if (entrypoint, failing_leg) == ("integration-check", "serve-tcp-release"):
+                    continue  # THE-4246: batch callers skip this pre-tag leg.
                 with self.subTest(entrypoint=entrypoint, failing_leg=failing_leg):
                     result, _ = self._run_gate(entrypoint, fail=failing_leg)
                     self.assertNotEqual(result.returncode, 0, result.stderr)
