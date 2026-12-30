@@ -229,6 +229,19 @@ placement.
 - **THEN** the placement plan skips it with outcome `disk_floor` and considers
   the remaining hosts
 
+#### Scenario: A config-only host is judged by its first live probe
+
+- **WHEN** a host declared only in config has no stored state and its first
+  live probe reports 1 GiB of free disk
+- **THEN** the placement plan skips it with outcome `disk_floor`
+
+#### Scenario: A provisioned host measured below the floor is refused
+
+- **WHEN** autoscale creates a managed host and a stored sample already
+  measures it below the disk floor
+- **THEN** no new reservation is made on it and the decision trace lists it
+  with outcome `disk_floor`
+
 #### Scenario: An unmeasured disk does not exclude a host
 
 - **WHEN** a host's probe reported no free-disk figure

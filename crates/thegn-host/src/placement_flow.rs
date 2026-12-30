@@ -24,11 +24,12 @@ use thegn_core::config_placement::{
 };
 use thegn_core::db::Db;
 use thegn_core::db_compute::{ComputeVerdict, check_compute_budget};
-use thegn_core::host::{HostFailure, HostId, HostStep};
+use thegn_core::host::{HostFailure, HostId, HostStep, Reach};
 use thegn_core::host_config::{HostBinding, HostConfig, HostReach};
 use thegn_core::host_machine::HostState;
+use thegn_core::host_probe::Headroom;
 use thegn_core::scheduler::{
-    AutoscaleSnapshot, DecisionOutput, HostSnapshot, PlacementDecision, PlacementInputs,
+    AutoscaleSnapshot, HostSnapshot, Ineligible, PlacementDecision, PlacementInputs,
     PlacementRequest, decide_placement,
 };
 use thegn_core::store::{
@@ -208,6 +209,14 @@ fn fold_capacity(
     }
 }
 
+/// Takes one live headroom sample from a host.
+type HeadroomProbe = dyn Fn(&Reach) -> Result<Headroom, String>;
+
+fn live_headroom(reach: &Reach) -> Result<Headroom, String> {
+    thegn_svc::host::runner_for(reach).and_then(|mut r| r.probe_headroom().map_err(|e| e.msg))
+}
+
+/// `probe` refreshes a stale headroom sample; `None` reads only stored state.
 fn snapshot_host(
     db: &Db,
     hc: &HostConfig,
@@ -215,7 +224,7 @@ fn snapshot_host(
     resolved: &ResolvedPlacement,
     safety_pct: u32,
     headroom_ttl_secs: u64,
-    refresh: bool,
+    probe: Option<&HeadroomProbe>,
 ) -> HostSnapshot {
     let id = binding.id.clone();
     let mut row = db.host_get(&id).ok().flatten();
@@ -232,7 +241,8 @@ fn snapshot_host(
     // contexts only). A failed probe fails CLOSED for packing below.
     let mut probe_failed = false;
     let mut transport_failed = false;
-    if refresh {
+    let mut live = None;
+    if let Some(probe) = probe {
         let stale = row.as_ref().and_then(|r| r.last_headroom).is_none_or(|t| {
             !thegn_core::time_policy::is_fresh(
                 unix_now(),
@@ -241,10 +251,11 @@ fn snapshot_host(
             )
         });
         if stale {
-            match thegn_svc::host::runner_for(&binding.reach)
-                .and_then(|mut r| r.probe_headroom().map_err(|e| e.msg))
-            {
+            match probe(&binding.reach) {
                 Ok(h) => {
+                    // The cache write below only updates an existing row, and a
+                    // config-only host has none before its first placement.
+                    live = Some(h);
                     let now = unix_now();
                     let _ = db.host_set_headroom(&id, &h, now); // best-effort: cache write: headroom bookkeeping; display freshness only
                     // Mirror into the capacity index so every surface
@@ -272,7 +283,7 @@ fn snapshot_host(
     let (ready, failed, draining) = state_triple(row.as_ref().map(|r| &r.state));
     let caps = row.as_ref().and_then(|r| r.caps.clone());
     let declared = cap.as_ref().and_then(|c| c.spec).or(binding.declared_spec);
-    let headroom = row.as_ref().and_then(|r| r.headroom);
+    let headroom = live.or_else(|| row.as_ref().and_then(|r| r.headroom));
     let oc_cpu = inherit_pct(
         cap.as_ref().map(|c| c.overcommit_cpu_pct).unwrap_or(0),
         resolved.overcommit_cpu_pct,
@@ -310,7 +321,7 @@ fn snapshot_host(
         // so the probe is the only disk evidence for either ownership.
         disk_low: headroom
             .as_ref()
-            .is_some_and(thegn_core::host_probe::Headroom::below_disk_floor),
+            .is_some_and(Headroom::below_disk_floor),
         ready,
         failed: failed || transport_failed,
         draining,
@@ -327,13 +338,13 @@ fn snapshot_host(
 
 /// Snapshot every engine-visible host: all `[host.*]` entries (config +
 /// DB-added, cloud reaches excluded — provider templates are spillover, not
-/// machines) with their capacity/tenancy/probe state. `refresh` runs the
-/// lazy TTL'd headroom probe (Commit + plan paths; never bare queries).
+/// machines) with their capacity/tenancy/probe state. `probe` is the lazy
+/// TTL'd headroom refresh (Commit + plan paths; never bare queries).
 fn build_snapshot(
     cfg: &Config,
     db: &Db,
     resolved: &ResolvedPlacement,
-    refresh: bool,
+    probe: Option<&HeadroomProbe>,
 ) -> Vec<HostSnapshot> {
     let mut out = Vec::new();
     for (name, hc) in &cfg.host {
@@ -350,7 +361,7 @@ fn build_snapshot(
             resolved,
             cfg.placement.independent_safety_pct,
             cfg.placement.headroom_ttl_secs,
-            refresh,
+            probe,
         ));
     }
     out
@@ -380,14 +391,13 @@ fn autoscale_snapshot(db: &Db, now_ms: i64) -> AutoscaleSnapshot {
 }
 
 /// Serialize the per-candidate outcomes for `placement explain`.
-fn trace_json(out: &DecisionOutput) -> String {
+fn trace_json(candidates: &[(HostId, Option<Ineligible>)]) -> String {
     #[derive(serde::Serialize)]
     struct Candidate<'a> {
         host: &'a str,
         outcome: &'a str,
     }
-    let cands: Vec<Candidate<'_>> = out
-        .candidates
+    let cands: Vec<Candidate<'_>> = candidates
         .iter()
         .map(|(h, why)| Candidate {
             host: h.as_str(),
@@ -447,6 +457,49 @@ fn try_reserve(
         Ok(ReserveOutcome::AlreadyPlaced(placed)) => Some(placed),
         _ => None,
     }
+}
+
+/// Reserve on a freshly provisioned host. The broker never judged this host, so
+/// its disk floor is enforced here from the stored sample, if another placer has
+/// already measured one. A worktree that is already placed keeps its placement:
+/// the floor only refuses new reservations.
+fn reserve_provisioned(
+    db: &Db,
+    hosts: &[HostSnapshot],
+    host: &HostId,
+    worktree: &str,
+    zone: &str,
+    mode: TenancyMode,
+    resolved: &ResolvedPlacement,
+) -> Result<Option<HostId>, Ineligible> {
+    if hosts.iter().any(|h| &h.host == host && h.disk_low) {
+        return match db.tenancy_for(worktree) {
+            Ok(Some(t)) if t.state != TenancyState::Released => Ok(Some(t.host)),
+            _ => Err(Ineligible::DiskFloor),
+        };
+    }
+    Ok(try_reserve(
+        db, hosts, host, worktree, zone, mode, resolved,
+    ))
+}
+
+/// Refuse a freshly provisioned host: add it to the decision trace with its
+/// reason, so `placement explain` shows why it was not used.
+fn refuse_provisioned(
+    db: &Db,
+    worktree: &str,
+    mut candidates: Vec<(HostId, Option<Ineligible>)>,
+    host: &HostId,
+    why: Ineligible,
+    on_exhaustion: OnExhaustion,
+) -> Result<Option<HostBinding>, HostFailure> {
+    candidates.push((host.clone(), Some(why)));
+    record_event(db, worktree, "rejected", "", &trace_json(&candidates));
+    fresh_host_unreserved(
+        on_exhaustion,
+        host.config_name().unwrap_or(host.as_str()),
+        &format!("it is not eligible ({})", why.as_str()),
+    )
 }
 
 /// Bind to the host a concurrent placer already reserved this worktree on,
@@ -697,7 +750,7 @@ pub(crate) fn place(
     };
 
     for _round in 0..RESERVE_ROUNDS {
-        let hosts = build_snapshot(cfg, &db, &resolved, true);
+        let hosts = build_snapshot(cfg, &db, &resolved, Some(&live_headroom));
         let inputs = PlacementInputs {
             hosts: hosts.clone(),
             pack_strategy: resolved.pack_strategy,
@@ -711,7 +764,7 @@ pub(crate) fn place(
             resolved.overcommit_cpu_pct,
             resolved.overcommit_mem_pct,
         );
-        let trace = trace_json(&out);
+        let trace = trace_json(&out.candidates);
         match out.decision {
             PlacementDecision::Packed { .. } | PlacementDecision::Dedicated { .. } => {
                 let (host, alternates, mode) = match out.decision {
@@ -811,12 +864,12 @@ pub(crate) fn place(
                             &resolved,
                             cfg.placement.independent_safety_pct,
                             cfg.placement.headroom_ttl_secs,
-                            false,
+                            None,
                         );
                         let hosts =
-                            with_fresh_host(build_snapshot(cfg, &db, &resolved, false), fresh);
+                            with_fresh_host(build_snapshot(cfg, &db, &resolved, None), fresh);
                         let provisioned_mode = provisioned_tenancy_mode(resolved.mode);
-                        if let Some(placed) = try_reserve(
+                        let reserved = match reserve_provisioned(
                             &db,
                             &hosts,
                             &binding.id,
@@ -825,6 +878,19 @@ pub(crate) fn place(
                             provisioned_mode,
                             &resolved,
                         ) {
+                            Ok(reserved) => reserved,
+                            Err(why) => {
+                                return refuse_provisioned(
+                                    &db,
+                                    worktree,
+                                    out.candidates,
+                                    &binding.id,
+                                    why,
+                                    resolved.on_exhaustion,
+                                );
+                            }
+                        };
+                        if let Some(placed) = reserved {
                             if placed != binding.id {
                                 return adopt_concurrent(
                                     cfg,
@@ -990,6 +1056,14 @@ fn plan_selection(
 /// engine-placeable (pinned envs report a `pinned` plan); `Err` ⇒ selection
 /// or DB read failed, or a pinned host resolves to no binding.
 pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOutput>> {
+    plan_with_probe(cfg, worktree, &live_headroom)
+}
+
+fn plan_with_probe(
+    cfg: &Config,
+    worktree: &str,
+    probe: &HeadroomProbe,
+) -> anyhow::Result<Option<PlanOutput>> {
     let db = match Db::open() {
         Ok(db) => db,
         Err(error) => return plan_selection(Err(error), cfg).map(|_| None),
@@ -1049,7 +1123,7 @@ pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOu
         required_trust: required_class(effective_profile_of(&db, cfg, worktree)?),
         arch: None,
     };
-    let hosts = build_snapshot(cfg, &db, &resolved, true);
+    let hosts = build_snapshot(cfg, &db, &resolved, Some(probe));
     let inputs = PlacementInputs {
         hosts,
         pack_strategy: resolved.pack_strategy,
@@ -1661,7 +1735,7 @@ mod tests {
         );
         let hosts = with_fresh_host(
             Vec::new(),
-            snapshot_host(&db, &hc, &binding, &resolved, 100, 60, false),
+            snapshot_host(&db, &hc, &binding, &resolved, 100, 60, None),
         );
         assert_eq!(
             try_reserve(
@@ -2168,6 +2242,131 @@ mod tests {
         let out = plan(&cfg, &worktree).unwrap().expect("engine is on");
         let outcomes: Vec<&str> = out.candidates.iter().map(|c| c.outcome.as_str()).collect();
         assert_eq!(outcomes, ["disk_floor", "disk_floor", "eligible"]);
+    }
+
+    #[test]
+    fn plan_skips_a_config_only_host_whose_first_live_probe_is_below_the_floor() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = Config::default();
+        cfg.placement.enabled = true;
+        cfg.placement.mode = Some(PlacementModePref::Dedicated);
+        // Declared in config only: no `hosts` row exists to cache a sample in.
+        cfg.host.insert(
+            "build-host-1".into(),
+            HostConfig {
+                reach: HostReach::Local,
+                ..HostConfig::default()
+            },
+        );
+        let id = HostId::named("build-host-1");
+        assert!(Db::open().unwrap().host_get(&id).unwrap().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().to_string_lossy().into_owned();
+
+        for (free_gib, outcome) in [(1u64, "disk_floor"), (100, "eligible")] {
+            let probe = move |_: &Reach| -> Result<Headroom, String> {
+                Ok(Headroom {
+                    disk_free_bytes: free_gib * 1024 * 1024 * 1024,
+                    disk_free_available: true,
+                    ..headroom(16, 64 * 1024 * 1024, 60 * 1024 * 1024)
+                })
+            };
+            let out = plan_with_probe(&cfg, &worktree, &probe)
+                .unwrap()
+                .expect("engine is on");
+            let outcomes: Vec<&str> = out.candidates.iter().map(|c| c.outcome.as_str()).collect();
+            assert_eq!(outcomes, [outcome]);
+            assert_eq!(out.chosen == id.to_string(), outcome == "eligible");
+        }
+    }
+
+    #[test]
+    fn a_provisioned_host_measured_below_its_disk_floor_is_refused() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let name = "tg-auto-cx32-0000000000000001";
+        let id = HostId::named(name);
+        let hc = HostConfig {
+            reach: HostReach::Local,
+            ..HostConfig::default()
+        };
+        db.put_host_def(name, &hc, 1).unwrap();
+        db.capacity_put(&HostCapacityRow {
+            host: id.clone(),
+            ownership: HostOwnership::Managed,
+            spec: Some(spec(64_000, 262_144)),
+            overcommit_cpu_pct: 0,
+            overcommit_mem_pct: 0,
+            provider: "hetzner".into(),
+            template: "cx32".into(),
+            created_at: Some(1),
+            measured: None,
+            updated_at: 1,
+        })
+        .unwrap();
+        // Another placer measured the new host before this one reserved.
+        let sample = Headroom {
+            disk_free_bytes: 1024 * 1024 * 1024,
+            disk_free_available: true,
+            ..headroom(64, 256 * 1024 * 1024, 250 * 1024 * 1024)
+        };
+        db.host_set_headroom(&id, &sample, unix_now()).unwrap();
+        let (hc, binding) = crate::autoscale::db_host_def(&db, name).unwrap().unwrap();
+        let resolved = resolve_placement(&Config::default(), None, None);
+        let hosts = with_fresh_host(
+            Vec::new(),
+            snapshot_host(&db, &hc, &binding, &resolved, 100, 60, None),
+        );
+        let reserve = |worktree: &str| {
+            reserve_provisioned(
+                &db,
+                &hosts,
+                &id,
+                worktree,
+                "",
+                TenancyMode::Packed,
+                &resolved,
+            )
+        };
+
+        assert_eq!(reserve("/wt/a"), Err(Ineligible::DiskFloor));
+        assert!(db.tenancy_for("/wt/a").unwrap().is_none());
+
+        let refused = refuse_provisioned(
+            &db,
+            "/wt/a",
+            Vec::new(),
+            &id,
+            Ineligible::DiskFloor,
+            OnExhaustion::Error,
+        );
+        assert!(matches!(refused, Err(failure)
+            if failure.error.contains(name) && failure.error.contains("disk_floor")));
+        let events = db.placement_events(Some("/wt/a"), 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].decision, "rejected");
+        assert!(events[0].trace_json.contains(id.as_str()));
+        assert!(events[0].trace_json.contains("disk_floor"));
+
+        // A concurrent placer's live reservation is followed, not refused.
+        let winner = HostId::named("build-host-1");
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "/wt/raced".into(),
+                host: winner.clone(),
+                worktree: "/wt/raced".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: resolved.req,
+                state: TenancyState::Reserved,
+                reserved_at: 1,
+                activated_at: None,
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(reserve("/wt/raced"), Ok(Some(winner)));
     }
 
     #[test]
