@@ -207,6 +207,21 @@ fn device_policy_json() -> String {
 }
 
 #[tokio::test]
+async fn device_hello_reports_proto_for_current_and_older_policies() {
+    let r = rig(false);
+    let older = r#"{"capabilities":["me","overview.get","sessions.list","sessions.snapshot","sessions.wait","sessions.input"],"worktrees":["/work"],"max_input_bytes":4096,"input_agent_panes_only":true}"#;
+    for (label, policy) in [
+        ("phone", device_policy_json()),
+        ("older-phone", older.to_owned()),
+    ] {
+        let token = device_token(&r, label, Some(&policy));
+        let (status, reply) = device_get_json(&r, "/v1/hello", &token).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {reply}");
+        assert_eq!(reply["proto"], thegn_core::control_wire::PROTO_VERSION);
+    }
+}
+
+#[tokio::test]
 async fn device_list_sessions_only_shows_allowed_worktrees() {
     let r = rig(false);
     *r.api.sessions.lock().unwrap() = vec![
@@ -1404,7 +1419,7 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
                         status == 501
                             && error.1 == Some(crate::control::ControlErrorCode::Unimplemented)
                     }
-                    "me" | "sessions.list" | "sessions.snapshot" | "sessions.wait"
+                    "me" | "hello" | "sessions.list" | "sessions.snapshot" | "sessions.wait"
                     | "sessions.input" => (200..300).contains(&status),
                     _ => false,
                 };

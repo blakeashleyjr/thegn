@@ -17,7 +17,7 @@ show in the overlay or help search. -->
 
 ## Read this first
 
-- The default phone policy grants six capabilities. The scopes on the token do
+- The default phone policy grants seven capabilities. The scopes on the token do
   not widen that list.
 - A phone token does nothing until you run `thegn pair approve <id>`.
 - A phone can redeem its pairing code only over an Iroh connection.
@@ -29,7 +29,7 @@ show in the overlay or help search. -->
   never as an HTTP link.
 - If you lose a phone, run `thegn pair revoke <id>`.
 
-<!-- proof: default six: thegn_core::device_policy::tests::phone_default_allows_exactly_six_capabilities;
+<!-- proof: default seven: thegn_core::device_policy::tests::phone_default_allows_exactly_seven_capabilities;
 scopes do not widen: thegn_svc::control::tests::device_token_with_admin_scope_still_cannot_issue_pairings and device_token_allowed_verbs_pass;
 approval required: thegn_svc::control::auth::tests::redeem_device_code_always_parks_for_approval;
 parked token refuses auth: thegn_core::db_control::tests::parked_token_needs_approval;
@@ -116,19 +116,27 @@ invitation file: source, not a test: crates/thegn-host/src/cmd/pair.rs PreparedI
 
 ## What a phone can do
 
-The default phone policy grants these six capabilities:
+The default phone policy grants these seven capabilities:
 
 | Capability          | What it does                       |
 | ------------------- | ---------------------------------- |
 | `me`                | Shows who the token belongs to     |
+| `hello`             | Reads the daemon's version         |
 | `overview.get`      | Reads the overview                 |
 | `sessions.list`     | Lists sessions                     |
 | `sessions.snapshot` | Reads the current screen of a pane |
 | `sessions.wait`     | Waits for a pane to change         |
 | `sessions.input`    | Types into a pane                  |
 
-<!-- proof: thegn_core::device_policy::tests::phone_default_allows_exactly_six_capabilities (default list and 4096-byte default cap);
+<!-- proof: thegn_core::device_policy::tests::phone_default_allows_exactly_seven_capabilities (default list and 4096-byte default cap);
 thegn_core::device_policy::tests::every_verb_has_an_explicit_decision (all other verbs refused under the default policy) -->
+
+`hello` returns the protocol version, the daemon's host name and thegn version,
+its features and limits, and the token's own scopes. A phone paired before
+`hello` joined the list gets it too, if its stored policy allows `me`.
+
+<!-- proof: thegn_core::device_policy::tests::stored_policy_from_before_hello_gains_it;
+thegn_svc::control::tests::device_hello_reports_proto_for_current_and_older_policies -->
 
 The stored policy decides what a token may do. `DevicePolicy::allows` consults
 the stored capability set, and `check` consults the stored `max_input_bytes`.

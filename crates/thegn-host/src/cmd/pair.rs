@@ -1808,7 +1808,7 @@ mod tests {
     fn phone_approvals_flag_adds_answer_caps() {
         let policy =
             thegn_core::device_policy::DevicePolicy::phone_default(["/work"]).with_approvals();
-        assert_eq!(policy.capabilities.len(), 8);
+        assert_eq!(policy.capabilities.len(), 9);
         assert!(policy.capabilities.contains("approvals.list"));
         assert!(policy.capabilities.contains("approvals.answer"));
         assert!(!policy.capabilities.contains("approvals.redeem"));

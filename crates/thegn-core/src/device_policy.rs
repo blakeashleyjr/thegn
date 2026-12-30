@@ -205,6 +205,7 @@ pub const DEVICE_MAX_WAIT_MS: i64 = 30_000;
 /// Capability ids allowed by the default phone policy (decision D8).
 pub const PHONE_CAPABILITIES: &[&str] = &[
     "me",
+    "hello",
     "overview.get",
     "sessions.list",
     "sessions.snapshot",
@@ -285,8 +286,16 @@ impl DevicePolicy {
     }
 
     /// Parse a policy from JSON, rejecting fields this version does not know.
+    ///
+    /// A policy that may read its identity (`me`) also gets `hello`, so
+    /// phones paired before `hello` joined the default can read the daemon's
+    /// protocol version.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(json)
+        let mut policy: Self = serde_json::from_str(json)?;
+        if policy.capabilities.contains("me") {
+            policy.capabilities.insert("hello".to_owned());
+        }
+        Ok(policy)
     }
 }
 
@@ -546,9 +555,9 @@ mod tests {
     }
 
     #[test]
-    fn phone_default_allows_exactly_six_capabilities() {
+    fn phone_default_allows_exactly_seven_capabilities() {
         let policy = phone();
-        assert_eq!(policy.capabilities.len(), 6);
+        assert_eq!(policy.capabilities.len(), 7);
         assert_eq!(
             policy.capabilities,
             PHONE_CAPABILITIES
@@ -567,6 +576,7 @@ mod tests {
     fn every_verb_has_an_explicit_decision() {
         const ALLOWED: &[Verb] = &[
             Verb::Me,
+            Verb::Hello,
             Verb::OverviewGet,
             Verb::ListSessions,
             Verb::Snapshot,
@@ -574,7 +584,7 @@ mod tests {
             Verb::SendInput,
         ];
         let policy = phone();
-        assert_eq!(ALLOWED.len(), 6);
+        assert_eq!(ALLOWED.len(), 7);
         for verb in Verb::ALL {
             assert_eq!(
                 check(&policy, *verb, &RequestShape::Opaque).is_ok(),
@@ -775,9 +785,21 @@ mod tests {
     }
 
     #[test]
+    fn stored_policy_from_before_hello_gains_it() {
+        let stored = r#"{"capabilities":["me","overview.get","sessions.list","sessions.snapshot","sessions.wait","sessions.input"],"worktrees":["/w"],"max_input_bytes":4096,"input_agent_panes_only":true}"#;
+        let parsed = DevicePolicy::from_json(stored).unwrap();
+        assert_eq!(parsed, DevicePolicy::phone_default(["/w"]));
+        assert!(parsed.allows(Verb::Hello));
+
+        let without_me = r#"{"capabilities":["sessions.list"],"worktrees":[],"max_input_bytes":0,"input_agent_panes_only":true}"#;
+        let parsed = DevicePolicy::from_json(without_me).unwrap();
+        assert!(!parsed.allows(Verb::Hello));
+    }
+
+    #[test]
     fn with_approvals_adds_list_and_answer_only() {
         let policy = DevicePolicy::phone_default(["/work"]).with_approvals();
-        assert_eq!(policy.capabilities.len(), 8);
+        assert_eq!(policy.capabilities.len(), 9);
         assert!(policy.capabilities.contains("approvals.list"));
         assert!(policy.capabilities.contains("approvals.answer"));
         assert!(!policy.capabilities.contains("approvals.redeem"));
