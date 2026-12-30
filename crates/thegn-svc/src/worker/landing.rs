@@ -380,7 +380,7 @@ pub fn land_result(
     })
 }
 
-fn worker_ref(id: &str) -> Option<String> {
+pub(crate) fn worker_ref(id: &str) -> Option<String> {
     (!id.is_empty()
         && id.len() <= 100
         && id
@@ -393,7 +393,7 @@ fn valid_oid(oid: &str) -> bool {
     (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn valid_remote(remote: &str) -> bool {
+pub(crate) fn valid_remote(remote: &str) -> bool {
     !remote.is_empty()
         && !remote.starts_with('-')
         && !remote.bytes().any(|b| b.is_ascii_whitespace())

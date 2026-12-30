@@ -18,6 +18,7 @@
 pub mod client;
 pub mod events;
 pub mod files;
+pub mod github;
 pub mod worker;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -112,6 +113,9 @@ pub enum ManagedError {
         operation: String,
         field: String,
     },
+    /// The GitHub token is a classic PAT, which cannot be limited to one
+    /// repository. Refused before any request.
+    ClassicGithubToken,
     /// Any other API error. `message` is scrubbed of the credential and
     /// truncated.
     Api {
@@ -157,6 +161,10 @@ impl fmt::Display for ManagedError {
             Self::BetaShape { operation, field } => write!(
                 f,
                 "{PROVIDER}: {operation}: unexpected response shape (field `{field}`); the beta API may have changed"
+            ),
+            Self::ClassicGithubToken => write!(
+                f,
+                "{PROVIDER}: github_token is a classic PAT; use a fine-grained token scoped to Contents read/write on one repository"
             ),
             Self::Api {
                 operation,

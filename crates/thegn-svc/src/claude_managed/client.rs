@@ -14,6 +14,7 @@ use super::events::{
     EventDeduper, Queued, SessionEvent, SseFrame, SseParser, consolidate_history, parse_event,
     parse_event_value,
 };
+use super::github::{GithubToken, TOKEN_FIELD, body_tokens, redact_strings, redacted_body};
 use super::{
     ANTHROPIC_VERSION, Credential, Field, MANAGED_AGENTS_BETA, ManagedError, OAUTH_BETA, PROVIDER,
     classify_error, require,
@@ -64,7 +65,8 @@ pub enum Beta {
 }
 
 /// A fully shaped request: everything but the authority and credential.
-#[derive(Debug, Clone, PartialEq)]
+/// `Debug` redacts any GitHub token in the body.
+#[derive(Clone, PartialEq)]
 pub struct ApiRequest {
     pub operation: &'static str,
     pub method: Method,
@@ -72,6 +74,19 @@ pub struct ApiRequest {
     pub query: Vec<(String, String)>,
     pub body: Option<Value>,
     pub beta: Beta,
+}
+
+impl fmt::Debug for ApiRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiRequest")
+            .field("operation", &self.operation)
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("body", &self.body.as_ref().map(redacted_body))
+            .field("beta", &self.beta)
+            .finish()
+    }
 }
 
 impl ApiRequest {
@@ -293,7 +308,8 @@ impl Budget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// `Debug` redacts any GitHub token in `resources`.
+#[derive(Clone, PartialEq)]
 pub struct SessionCreate {
     pub agent: AgentRef,
     pub environment_id: String,
@@ -303,6 +319,22 @@ pub struct SessionCreate {
     pub resources: Vec<Value>,
     pub initial_events: Vec<Value>,
     pub vault_ids: Vec<String>,
+}
+
+impl fmt::Debug for SessionCreate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let resources: Vec<Value> = self.resources.iter().map(redacted_body).collect();
+        f.debug_struct("SessionCreate")
+            .field("agent", &self.agent)
+            .field("environment_id", &self.environment_id)
+            .field("title", &self.title)
+            .field("metadata", &self.metadata)
+            .field("budget", &self.budget)
+            .field("resources", &resources)
+            .field("initial_events", &self.initial_events)
+            .field("vault_ids", &self.vault_ids)
+            .finish()
+    }
 }
 
 impl SessionCreate {
@@ -471,6 +503,27 @@ pub fn session_update(id: &str, update: &SessionUpdate) -> Result<ApiRequest, Ma
         ApiRequest::new(op, Method::Post, path(&["sessions", &checked_id(op, id)?]))
             .body(update.to_value()),
     )
+}
+
+/// Replace the token of a mounted GitHub repository. `resource_id` is the
+/// resource's `id` in the create-session response.
+pub fn session_resources_update(
+    session: &str,
+    resource_id: &str,
+    token: &GithubToken,
+) -> Result<ApiRequest, ManagedError> {
+    let op = "update session resource";
+    Ok(ApiRequest::new(
+        op,
+        Method::Post,
+        path(&[
+            "sessions",
+            &checked_id(op, session)?,
+            "resources",
+            &checked_id(op, resource_id)?,
+        ]),
+    )
+    .body(json!({ TOKEN_FIELD: token.secret() })))
 }
 
 pub fn session_archive(id: &str) -> Result<ApiRequest, ManagedError> {
@@ -747,15 +800,28 @@ impl ManagedClient {
         operation: &str,
         resp: reqwest::Response,
     ) -> ManagedError {
+        self.status_error_redacting(operation, resp, &[]).await
+    }
+
+    /// [`Self::status_error`], also redacting `secrets` the request carried.
+    /// They are removed before the message is capped, so a cut cannot leave
+    /// part of one behind.
+    async fn status_error_redacting(
+        &self,
+        operation: &str,
+        resp: reqwest::Response,
+        secrets: &[&str],
+    ) -> ManagedError {
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = response_json(resp, PROVIDER, operation)
+        let mut body = response_json(resp, PROVIDER, operation)
             .await
             .unwrap_or(Value::Null);
+        redact_strings(&mut body, secrets);
         classify_error(
             operation,
             status,
@@ -816,7 +882,8 @@ impl ManagedClient {
             if resp.status().is_success() {
                 return response_json(resp, PROVIDER, op).await;
             }
-            let err = self.status_error(op, resp).await;
+            let secrets = req.body.as_ref().map(body_tokens).unwrap_or_default();
+            let err = self.status_error_redacting(op, resp, &secrets).await;
             drop(permit);
             match Self::retry_delay(req.method, &err, attempt) {
                 Some(delay) => {
@@ -899,6 +966,17 @@ impl ManagedClient {
     pub async fn update_session(&self, id: &str, update: &SessionUpdate) -> Result<Session> {
         let req = session_update(id, update)?;
         Ok(parse_session(req.operation, self.execute(&req).await?)?)
+    }
+
+    /// Rotate the token of a mounted GitHub repository.
+    pub async fn update_session_resource(
+        &self,
+        session: &str,
+        resource_id: &str,
+        token: &GithubToken,
+    ) -> Result<()> {
+        let req = session_resources_update(session, resource_id, token)?;
+        self.execute(&req).await.map(|_| ())
     }
 
     pub async fn archive_session(&self, id: &str) -> Result<Session> {

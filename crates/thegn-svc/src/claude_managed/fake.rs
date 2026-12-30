@@ -95,6 +95,8 @@ struct Inner {
     /// Every version, oldest first.
     agents: BTreeMap<String, Vec<Value>>,
     sessions: BTreeMap<String, Value>,
+    /// GitHub tokens by session resource id; never echoed in a response.
+    resource_tokens: HashMap<String, String>,
     files: BTreeMap<String, (Value, Vec<u8>)>,
     history: HashMap<String, Vec<Value>>,
     event_pages: HashMap<String, VecDeque<Value>>,
@@ -213,6 +215,11 @@ impl FakeApi {
         });
         inner.files.insert(id.clone(), (meta, bytes.to_vec()));
         id
+    }
+
+    /// The GitHub token currently held for a session resource.
+    pub fn resource_token(&self, resource_id: &str) -> Option<String> {
+        self.lock().resource_tokens.get(resource_id).cloned()
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
@@ -451,6 +458,15 @@ async fn handle(
             if let Some(obj) = session.as_object_mut() {
                 obj.remove("initial_events");
             }
+            for resource in session["resources"].as_array_mut().into_iter().flatten() {
+                let resource_id = inner.id("sesrsc");
+                if let Some(obj) = resource.as_object_mut() {
+                    if let Some(Value::String(token)) = obj.remove("authorization_token") {
+                        inner.resource_tokens.insert(resource_id.clone(), token);
+                    }
+                    obj.insert("id".into(), json!(resource_id));
+                }
+            }
             let mut history = Vec::new();
             for event in json_body["initial_events"].as_array().into_iter().flatten() {
                 let mut event = event.clone();
@@ -488,6 +504,27 @@ async fn handle(
             Some(_) => ok(json!({"id": id, "type": "session_deleted"})),
             None => not_found(),
         },
+        ("POST", ["v1", "sessions", id, "resources", resource_id]) => {
+            let Some(resource) = inner.sessions.get(*id).and_then(|s| {
+                s["resources"]
+                    .as_array()?
+                    .iter()
+                    .find(|r| r["id"].as_str() == Some(resource_id))
+            }) else {
+                return not_found();
+            };
+            let Some(token) = json_body["authorization_token"].as_str() else {
+                return error(
+                    400,
+                    "invalid_request_error",
+                    "authorization_token is required",
+                );
+            };
+            inner
+                .resource_tokens
+                .insert((*resource_id).to_string(), token.to_string());
+            ok(resource.clone())
+        }
         ("POST", ["v1", "sessions", id, "archive"]) => match inner.sessions.get_mut(*id) {
             Some(s) => {
                 s["archived_at"] = json!("2026-12-13T00:00:00Z");

@@ -66,6 +66,9 @@
       complete history consolidation with ID dedupe. Unit coverage is added for
       pagination, reconnect overlap, malformed action IDs, rate limits, handshake
       deadlines, and credential redaction; live API smoke remains outstanding.
+      THE-2869 adds the client-layer `github_repository` resource, token rotation,
+      classic-PAT refusal and pushed-branch artifact; its config, doctor checks and
+      help wait on the THE-2868 adapter.
 
 - [ ] 11. THE-2879: per-worker budget/max_turns/timeout, `paused_budget`,
       hard-budget pass-through and thegn-side interrupt, budget raise
