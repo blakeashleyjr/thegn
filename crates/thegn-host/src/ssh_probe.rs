@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use thegn_core::placement::{Placement, SshPlacement};
+use thegn_core::placement::{Placement, SshPlacement, TransportKind};
 use thegn_proc::{Limits, Stream};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -345,10 +345,68 @@ pub(crate) fn run_probe(argv: &[String], timeout: Duration) -> Option<(SshProbeR
     Some((result, String::from_utf8_lossy(&record).into_owned()))
 }
 
+/// The jump host of `ssh` as a target of its own: the hop nearest to the
+/// destination, reached through any earlier hops. `None` when there is no jump
+/// host, or when its spelling is not an ordinary ssh destination.
+///
+/// `ssh -J` hands the jump connection the `-F` file but neither `-i` nor extra
+/// arguments, so those stay with the destination here too.
+pub(crate) fn jump_host_placement(ssh: &SshPlacement) -> Option<SshPlacement> {
+    let jump = ssh.jump_host.as_deref()?.trim();
+    if jump.is_empty() || jump.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let (earlier, nearest) = match jump.rsplit_once(',') {
+        Some((earlier, nearest)) => (Some(earlier.to_string()), nearest.trim()),
+        None => (None, jump),
+    };
+    let nearest = nearest.strip_prefix("ssh://").unwrap_or(nearest);
+    let (_, parsed) = thegn_core::host_config::parse_host_target(nearest, None).ok()?;
+    if parsed.reach != thegn_core::host_config::HostReach::Ssh {
+        return None;
+    }
+    let mut placement = SshPlacement::plain(
+        parsed.ssh.host.clone(),
+        parsed.ssh.port,
+        false,
+        TransportKind::Ssh,
+    );
+    placement.ssh_config = ssh.ssh_config.clone();
+    placement.jump_host = earlier;
+    Some(placement)
+}
+
+/// Whether a jump host accepts an ssh session, in one bounded call. `None`
+/// when the local ssh client could not run, which says nothing about the host.
+///
+/// Only ssh's own failure status (255) or a timeout counts as unreachable: a
+/// jump-only account may refuse every command and still forward connections.
+// off-loop: only the synchronous doctor CLI calls this
+pub(crate) fn jump_host_answers(jump: &SshPlacement) -> Option<bool> {
+    let argv = Placement::Ssh(jump.clone()).control_argv(&["true".to_string()]);
+    let (program, args) = argv.split_first()?;
+    let mut command = Command::new(program);
+    command.args(args);
+    let connect = u64::from(thegn_core::remote_tune::ssh_tune().connect_timeout_secs);
+    let limits = Limits {
+        quiesce_after_leader: Some(Duration::ZERO),
+        ..Limits::silent(Duration::from_secs(connect) + PROBE_TIMEOUT)
+    };
+    let run = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
+    match &run.end {
+        thegn_proc::End::Spawn(_) => None,
+        thegn_proc::End::LeaderExited => Some(
+            run.exit_status()
+                .and_then(|status| status.code())
+                .is_some_and(|code| code != 255),
+        ),
+        _ => Some(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::placement::TransportKind;
 
     fn decoded_remote_command(command: &str) -> String {
         use base64::Engine as _;
@@ -372,6 +430,33 @@ mod tests {
 
     fn ssh() -> SshPlacement {
         SshPlacement::plain("test-host".into(), 22, false, TransportKind::Ssh)
+    }
+
+    #[test]
+    fn jump_host_placement_targets_the_hop_nearest_the_destination() {
+        let mut target = ssh();
+        assert_eq!(jump_host_placement(&target), None);
+
+        target.ssh_config = Some("/cfg".into());
+        target.identity = Some("/vm-key".into());
+        target.extra_args = vec!["-oUser=x".into()];
+        target.jump_host = Some("me@example-host:2222".into());
+        let jump = jump_host_placement(&target).expect("jump host");
+        assert_eq!((jump.host.as_str(), jump.port), ("me@example-host", 2222));
+        assert_eq!(jump.ssh_config.as_deref(), Some("/cfg"));
+        assert_eq!(jump.jump_host, None);
+        assert_eq!(jump.identity, None);
+        assert!(jump.extra_args.is_empty());
+
+        target.jump_host = Some("first,ssh://me@second:2200".into());
+        let jump = jump_host_placement(&target).expect("last hop");
+        assert_eq!((jump.host.as_str(), jump.port), ("me@second", 2200));
+        assert_eq!(jump.jump_host.as_deref(), Some("first"));
+
+        for unusable in ["", "none", "-oProxyCommand=id", "a,-oProxyCommand=id"] {
+            target.jump_host = Some(unusable.into());
+            assert_eq!(jump_host_placement(&target), None, "{unusable}");
+        }
     }
 
     #[test]

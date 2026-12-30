@@ -156,6 +156,19 @@ Pre-migration backups SHALL be verified and owner-private before they receive
 their published filename; a failed backup write SHALL leave no published
 partial copy.
 
+Ordinary opens of a current-schema database SHALL run the page integrity check
+(`quick_check`) at most once per process for each verification key: the freshly
+resolved identity of the opened file, the schema version and the schema cookie.
+Concurrent first opens of one key SHALL share a single scan, and a failed scan
+SHALL remain retryable. The memo is invalidated by a changed file identity
+(replacement or a retargeted alias), a changed schema cookie, or a new process.
+Opens that initialize or migrate the schema, opens of unshared paths, and opens
+without a reliable file identity SHALL check on every open. `thegn doctor` and
+`thegn db` SHALL run an uncached integrity check on their handles while keeping
+their read-only, no-create and no-migration contracts. In-place data-page
+corruption that leaves the key unchanged is deliberately detected by the next
+process, not the next open.
+
 #### Scenario: A truncated database is not initialized as fresh
 
 - **WHEN** the state database is nonempty but truncated or corrupt before a

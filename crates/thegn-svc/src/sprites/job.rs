@@ -110,6 +110,7 @@ pub use crate::selected_job::attempt::{AttemptState, Cleanup, OwnerLease};
 use crate::selected_job::attempt::{LEASE_HEARTBEAT, attempt_file, millis_i64};
 use crate::selected_job::ledger::{self, LedgerRecord, RECORD_LIMIT, lock_ledger, store_error};
 pub use crate::selected_job::ledger::{ReserveRefusal, ReserveRequest};
+use crate::selected_job::recovery::{cost, outstanding, recovery_is_stale};
 
 /// The provider name written into every record and receipt.
 pub const PROVIDER: &str = "sprites";
@@ -847,6 +848,7 @@ pub enum Resume {
 impl LedgerRecord for AttemptRecord {
     const PROVIDER: &'static str = PROVIDER;
     const LEDGER_DIR: &'static str = "sprites-jobs";
+    const CLEANUP_BUDGET: Duration = CLEANUP_BUDGET;
     type Binding = BindingRecord;
 
     fn attempt(&self) -> u64 {
@@ -864,6 +866,19 @@ impl LedgerRecord for AttemptRecord {
     // The inherent methods win path resolution, so these do not recurse.
     fn is_terminal(&self) -> bool {
         AttemptRecord::is_terminal(self)
+    }
+
+    fn may_have_reached_provider(&self) -> bool {
+        // No command is dispatched before the row leaves Reserved.
+        self.state != AttemptState::Reserved
+    }
+
+    fn deadline_ms(&self) -> i64 {
+        self.deadline_ms
+    }
+
+    fn transfer_budget_secs(&self) -> u64 {
+        self.transfer_budget_secs
     }
 
     fn committed_micros(&self) -> u64 {
@@ -1597,32 +1612,6 @@ pub struct ReattachReport {
 /// deliver the exit, even when the recorded deadline already passed.
 const REATTACH_MIN_WAIT: Duration = Duration::from_secs(5);
 
-/// Records younger than their deadline plus this are left to the process that
-/// may still own them: transfer budget, kill budget and slack.
-const RECONCILE_SLACK: Duration = Duration::from_secs(60);
-
-/// Extra margin on the staleness test. The ledger deadline is wall-clock, but
-/// a live owner times its stream on the monotonic clock, which stops while the
-/// host is suspended; the margin only absorbs small skew. A suspend longer than
-/// it can still make a live row look stale (the owner lease in the row closes
-/// that gap: a live lease is never stale).
-const RECONCILE_CLOCK_MARGIN: Duration = Duration::from_secs(120);
-
-fn recovery_is_stale(record: &AttemptRecord, now_ms: i64) -> bool {
-    if record
-        .lease
-        .as_ref()
-        .is_some_and(|lease| lease.is_live(now_ms))
-    {
-        return false;
-    }
-    let allowance = Duration::from_secs(record.transfer_budget_secs)
-        + CLEANUP_BUDGET
-        + RECONCILE_SLACK
-        + RECONCILE_CLOCK_MARGIN;
-    now_ms >= record.deadline_ms.saturating_add(millis_i64(allowance))
-}
-
 /// The `Instant` an attempt's build clock is read from when it is concluded
 /// later, capped at its deadline window so downtime is never billed.
 fn begun_for(record: &AttemptRecord) -> tokio::time::Instant {
@@ -1720,77 +1709,11 @@ impl SpritesSelectedRunner {
         &self.store
     }
 
-    /// Publish a record on a blocking thread (the ledger does synchronous file
-    /// I/O with fsync and rename). [`AttemptStore::mark`] takes the ledger lock,
-    /// so the owner's writes serialize with a recovery's compare-and-swap.
-    async fn persist(&self, record: &AttemptRecord) -> Result<()> {
-        let store = self.store.clone();
-        let record = record.clone();
-        tokio::task::spawn_blocking(move || store.mark(&record))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
-    /// [`persist`](Self::persist) guarded by [`AttemptStore::mark_if_unchanged`].
-    async fn persist_if_unchanged(
-        &self,
-        expected: &AttemptRecord,
-        record: &AttemptRecord,
-    ) -> Result<bool> {
-        let store = self.store.clone();
-        let expected = expected.clone();
-        let record = record.clone();
-        tokio::task::spawn_blocking(move || store.mark_if_unchanged(&expected, &record))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
     /// True while the stored row still equals what a recovery read. Checked
     /// right before a kill, so a row its owner moved on is never killed.
     async fn unchanged(&self, expected: &AttemptRecord) -> bool {
-        let store = self.store.clone();
-        let attempt = expected.attempt;
-        let current = tokio::task::spawn_blocking(move || store.read(attempt)).await;
-        matches!(current, Ok(Ok(Some(ref record))) if record == expected)
-    }
-
-    /// False for a row whose owner lease is live, whatever its age; otherwise
-    /// the age-only rule (rows without a lease keep it).
-    fn is_stale(&self, record: &AttemptRecord, now_ms: i64) -> bool {
-        recovery_is_stale(record, now_ms)
-    }
-
-    /// Refresh the owner's heartbeat by compare-and-swap against the row this
-    /// run last wrote. False means the stored row is no longer ours (a recovery
-    /// settled it): the owner must stop trusting its own state. A failed write
-    /// is not a loss; the next tick retries.
-    async fn refresh_lease(&self, record: &mut AttemptRecord) -> bool {
-        let store = self.store.clone();
-        let mut held = record.clone();
-        let now_ms = thegn_core::util::now_ms();
-        let result = tokio::task::spawn_blocking(move || {
-            let ours = store.refresh_lease(&mut held, now_ms)?;
-            anyhow::Ok((ours, held))
-        })
-        .await
-        .map_err(|error| anyhow!("ledger task failed: {error}"))
-        .and_then(|inner| inner);
-        match result {
-            Ok((true, held)) => {
-                *record = held;
-                true
-            }
-            Ok((false, _)) => false,
-            Err(error) => {
-                tracing::warn!(
-                    target: "thegn::sprites::job",
-                    %error,
-                    attempt = record.attempt,
-                    "cannot refresh the owner lease heartbeat"
-                );
-                true
-            }
-        }
+        let current = self.store.load(expected.attempt).await;
+        matches!(current, Ok(Some(ref record)) if record == expected)
     }
 
     async fn reserve(
@@ -1950,7 +1873,7 @@ impl SpritesSelectedRunner {
         // back as an unknown dispatch and is never rerun blindly.
         record.state = AttemptState::Dispatching;
         record.lease = Some(OwnerLease::current(thegn_core::util::now_ms()));
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             return Err(self.reject(record, error, true).await);
         }
 
@@ -2026,7 +1949,7 @@ impl SpritesSelectedRunner {
         // The heartbeat compare-and-swaps against the stored row, so it only runs
         // while the stored row is the one this run wrote.
         let mut beats = true;
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             beats = false;
             // A failed re-mark leaves the earlier `dispatching` fence, which is
             // already enough to forbid an implicit rerun.
@@ -2057,7 +1980,7 @@ impl SpritesSelectedRunner {
                     break;
                 }
                 _ = beat.tick(), if beats => {
-                    if !self.refresh_lease(&mut record).await {
+                    if !self.store.heartbeat(&mut record).await {
                         // A recovery settled the row: stop trusting this run's
                         // state and fence.
                         fenced = true;
@@ -2211,7 +2134,7 @@ impl SpritesSelectedRunner {
         record.finished_ms = Some(thegn_core::util::now_ms());
         record.lease = None;
         record.error = Some(format!("{error:#}"));
-        if let Err(write_error) = self.persist(&record).await {
+        if let Err(write_error) = self.store.persist(&record).await {
             tracing::warn!(
                 target: "thegn::sprites::job",
                 %write_error,
@@ -2238,7 +2161,7 @@ impl SpritesSelectedRunner {
         record.finished_ms = Some(thegn_core::util::now_ms());
         record.lease = None;
         record.error = Some(format!("{error:#}"));
-        if let Err(write_error) = self.persist(&record).await {
+        if let Err(write_error) = self.store.persist(&record).await {
             tracing::warn!(
                 target: "thegn::sprites::job",
                 %write_error,
@@ -2588,7 +2511,7 @@ impl SpritesSelectedRunner {
         } else {
             Cleanup::Pending
         };
-        let (cost_micros, cost_basis) = self.cost(begun.elapsed());
+        let (cost_micros, cost_basis) = cost(begun.elapsed(), self.options.micros_per_second);
         record.state = match completion {
             SelectedCompletion::Exited(_) => AttemptState::Finished,
             SelectedCompletion::Signalled(_) => AttemptState::Signalled,
@@ -2626,8 +2549,8 @@ impl SpritesSelectedRunner {
             self.remove_attempt_dirs(&record).await
         };
         let written = match expected {
-            None => self.persist(&record).await.map(|()| true),
-            Some(expected) => self.persist_if_unchanged(expected, &record).await,
+            None => self.store.persist(&record).await.map(|()| true),
+            Some(expected) => self.store.persist_if_unchanged(expected, &record).await,
         };
         match written {
             Ok(true) => {}
@@ -2707,28 +2630,18 @@ impl SpritesSelectedRunner {
     /// kill and the deletion of per-attempt paths, so a command whose dispatch
     /// outcome is unknown is never rerun as an implicit recovery.
     pub async fn reconcile_pending_at(&self, now_ms: i64) -> Result<Vec<Reconciled>> {
-        let store = self.store.clone();
-        let records = tokio::task::spawn_blocking(move || store.records())
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))??;
+        let records = self.store.load_all().await?;
+        let due = outstanding(records, now_ms, |record| {
+            record.project == self.binding.project()
+                && record.sprite == self.binding.sprite()
+                && record.account == self.binding.account()
+        });
         let mut touched = Vec::new();
-        for record in records {
-            if record.project != self.binding.project()
-                || record.sprite != self.binding.sprite()
-                || record.account != self.binding.account()
-            {
-                continue;
-            }
+        for record in due {
             let attempt = record.attempt;
             let outcome = if record.is_terminal() {
-                if record.cleanup != Cleanup::Pending {
-                    continue;
-                }
                 self.settle_pending(record, now_ms).await
             } else {
-                if record.state == AttemptState::Reserved || !self.is_stale(&record, now_ms) {
-                    continue;
-                }
                 self.settle_unknown(record).await
             };
             touched.push(Reconciled { attempt, outcome });
@@ -2773,7 +2686,7 @@ impl SpritesSelectedRunner {
         }
         record.cleanup = Cleanup::Done;
         record.checkout_removed = removed;
-        match self.persist_if_unchanged(&expected, &record).await {
+        match self.store.persist_if_unchanged(&expected, &record).await {
             Ok(true) => ReconcileOutcome::Cleaned,
             Ok(false) => ReconcileOutcome::Superseded,
             Err(error) => {
@@ -2904,7 +2817,7 @@ impl SpritesSelectedRunner {
                 "the attempt is owned by a live run (lease); nothing was touched",
             ));
         }
-        let stale = self.is_stale(&record, now);
+        let stale = recovery_is_stale(&record, now);
         match record.resume(epoch) {
             Resume::Rejected => {
                 bail!("attempt {attempt} was rejected before any command ran; submit a new attempt")
@@ -3116,24 +3029,6 @@ impl SpritesSelectedRunner {
         }
     }
 
-    /// The per-attempt estimate: elapsed time (transfer included) at the
-    /// configured rate, or an explicitly unlabeled (`None`) cost when no rate is
-    /// configured.
-    fn cost(&self, elapsed: Duration) -> (Option<u64>, String) {
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        if self.options.micros_per_second == 0 {
-            return (None, format!("elapsed {elapsed_ms}ms (no configured rate)"));
-        }
-        let micros = elapsed_ms.saturating_mul(self.options.micros_per_second) / 1000;
-        (
-            Some(micros),
-            format!(
-                "elapsed {elapsed_ms}ms x {} micros/s (configured estimate)",
-                self.options.micros_per_second
-            ),
-        )
-    }
-
     fn unavailable(&self, error: impl std::fmt::Display) -> RunnerRefusal {
         // The user-facing message names the real sprite: the runner alias
         // (`sprites-<sprite>`) is not a sprite name, and printing it sends
@@ -3237,6 +3132,7 @@ fn compose_log(stdout: &str, stderr: Option<&ExecStderr>, exit: Option<i32>) -> 
 mod tests {
     use super::*;
     use crate::selected_job::ledger::contention::spawn_contending;
+    use crate::selected_job::recovery::{RECONCILE_CLOCK_MARGIN, RECONCILE_SLACK};
 
     /// Pins a tuple's slice type at the call, so literals of different lengths
     /// can share one array.

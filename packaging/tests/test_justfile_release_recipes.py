@@ -294,7 +294,7 @@ class ReleaseGateInvocationTests(unittest.TestCase):
                 "import json, os, pathlib, subprocess, sys\n"
                 "args = sys.argv[1:]\n"
                 "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps(['just', *args]) + '\\n')\n"
-                "if args and args[0] in ('check-host-cross', '_test-shell', 'smoke'):\n"
+                "if args and args[0] in ('check-host-cross', '_test-shell', 'serve-tcp-release', 'smoke'):\n"
                 "    raise SystemExit(1 if os.environ.get('FAIL_AT') == args[0] else 0)\n"
                 "raise SystemExit(subprocess.call([os.environ['REAL_JUST'], '--justfile', 'justfile', *args]))\n",
             )
@@ -401,8 +401,8 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         self.assertTrue(any(f"target/release/{candidate}" in row for row in docker_runs))
         self.assertTrue(any("test/first-run-smoke-test.sh" in row for row in docker_runs))
         self.assertIn(["just", "_test-shell"], commands)
-        self.assertIn(["just", "smoke"], commands)
         self.assertIn(["just", "serve-tcp-release"], commands)
+        self.assertIn(["just", "smoke"], commands)
         self.assertTrue(any(_is_release_serve_tcp(row) for row in commands))
         self.assertLess(
             commands.index(["just", "_test-shell"]),
@@ -421,7 +421,8 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         )
         self.assertNotIn("just release-gate binary=", workflow)
 
-    def test_test_shell_no_longer_depends_on_serve_tcp_release(self):
+    def test_test_shell_no_longer_runs_the_release_profile_test(self):
+        # THE-4133: `just test` / pre-push must not pay for a release compile.
         lines = (REPO_ROOT / "justfile").read_text().splitlines()
         header = next(line for line in lines if line.startswith("_test-shell:"))
         self.assertNotIn("serve-tcp-release", header.split(":", 1)[1].split())
@@ -436,7 +437,15 @@ class ReleaseGateInvocationTests(unittest.TestCase):
 
     def test_failures_in_each_release_leg_block_both_entrypoints(self):
         for entrypoint in ("integration-check", "release-gate"):
-            for failing_leg in ("clippy", "check-host-cross", "_test-shell", "smoke", "docker"):
+            for failing_leg in (
+                "clippy",
+                "check-host-cross",
+                "_test-shell",
+                "serve-tcp-release",
+                "nextest",
+                "smoke",
+                "docker",
+            ):
                 with self.subTest(entrypoint=entrypoint, failing_leg=failing_leg):
                     result, _ = self._run_gate(entrypoint, fail=failing_leg)
                     self.assertNotEqual(result.returncode, 0, result.stderr)

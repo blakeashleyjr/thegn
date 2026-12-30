@@ -1,0 +1,7 @@
+{
+  "issue": "THE-4663",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "recover-sprites-across-instances"
+  ]
+}

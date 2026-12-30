@@ -477,6 +477,33 @@ async fn yield_now() {
     .await;
 }
 
+/// The argv a shell with no worktree runs (a worktree's shell is the daemon's
+/// `shell` launch entry): `$SHELL` where the GUI runs (the
+/// unix-socket daemon is on the same host), else `/bin/sh`.
+pub fn default_shell() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(s) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) {
+        return vec![s.to_string_lossy().into_owned()];
+    }
+    vec!["/bin/sh".to_string()]
+}
+
+/// The argv of a tool opened with no worktree: lazygit by name, the editor from
+/// `$EDITOR`. A worktree's tool is a launch entry (see `launch::open_tool`).
+fn tool_argv(tool: ToolKind) -> Vec<String> {
+    match tool {
+        ToolKind::Lazygit => vec!["lazygit".to_string()],
+        ToolKind::Yazi => vec!["yazi".to_string()],
+        ToolKind::Editor => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(e) = std::env::var_os("EDITOR").filter(|e| !e.is_empty()) {
+                return vec![e.to_string_lossy().into_owned()];
+            }
+            vec!["vi".to_string()]
+        }
+    }
+}
+
 /// Run the live driver until [`NetCmd::Shutdown`] (or the command channel
 /// closes).
 pub async fn run(
@@ -966,18 +993,27 @@ async fn open_task(
     mut cancel: oneshot::Receiver<()>,
 ) {
     ctx.status(pane, PaneStatus::Connecting);
-    let open = async {
+    let opening = async {
+        if matches!(kind, OpenKind::Tui) {
+            let spec = crate::app::tui_mode::launch_spec(rows, cols, ctx.program_tui.get());
+            return open_session(&ctx, &spec)
+                .await
+                .map(|info| info.id)
+                .map_err(|e| describe(&e));
+        }
+        if worktree.is_some() {
+            return launch::open_pane(&ctx, kind, worktree, rows, cols).await;
+        }
         let what = match kind {
             OpenKind::Shell => Program::Shell,
             OpenKind::Tool(tool) => Program::Tool(tool),
-            OpenKind::Tui => {
-                let spec = crate::app::tui_mode::launch_spec(rows, cols, ctx.program_tui.get());
-                return open_session(&ctx, &spec).await.map(|info| info.id);
-            }
+            OpenKind::Tui => unreachable!("handled above"),
         };
-        programs::open(&ctx, what, worktree, rows, cols).await
+        programs::open(&ctx, what, None, rows, cols)
+            .await
+            .map_err(|e| describe(&e))
     };
-    let opened = match or_stop(open, &mut cancel).await {
+    let opened = match or_stop(opening, &mut cancel).await {
         None => return,
         Some(r) => r,
     };
@@ -1001,11 +1037,11 @@ async fn open_task(
             )
             .await;
         }
-        Err(e) => {
+        Err(why) => {
             // A lost reply may still have started the session: the app has
             // been told to re-read the roster, and the pane says so; nothing
             // opens a second one.
-            ctx.status(pane, PaneStatus::Error(format!("open: {}", describe(&e))));
+            ctx.status(pane, PaneStatus::Error(format!("open: {why}")));
             ctx.release(pane, generation);
         }
     }
@@ -1023,9 +1059,7 @@ async fn open_drawer(
     cols: u16,
     tool: ToolKind,
 ) {
-    let result = programs::open(&ctx, Program::Tool(tool), Some(worktree), rows, cols)
-        .await
-        .map_err(|e| describe(&e));
+    let result = launch::open_tool(&ctx, tool, worktree, rows, cols).await;
     if result.is_ok() {
         ctx.request_refresh();
     }

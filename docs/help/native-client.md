@@ -42,14 +42,20 @@ plaintext connections to non-loopback addresses unless
 network. See [[daemon-and-sessions]] for serving, pairing scopes, and approval.
 
 With `--connect` or `--forwarded-socket`, new terminals do not use this
-machine's `$SHELL` or `$EDITOR`, whose paths may not exist on the server. The
-server picks its own shell and its own `editor` tool. `/bin/sh` and `vi` are
-used when it cannot: an older server, no worktree, a token without the exec
-scope, or no `editor` tool in the server's config. Any other refusal, such as a
-device policy, is shown and nothing is opened. For a service on
-this machine, `$SHELL` and `$EDITOR` apply, and `$EDITOR` may carry arguments,
-such as `code -w`.
+machine's `$SHELL` or `$EDITOR`, whose paths may not exist on the server. New
+shells, splits, lazygit and editor tabs and the drawer in a worktree are
+started by the service, which applies that worktree's launch policy: its
+sandbox, or the host where the policy says so. This needs the `exec` scope: with
+a `read,write` token the app says so and nothing opens. A tool also needs a
+`[[tools]]` entry with its name (`lazygit`, `editor`, `yazi`) in the service's
+configuration. Without one it is refused, because the app cannot tell whether
+the worktree may run programs on the host.
 
+The service chooses its own shell and `editor` tool for worktree launches. For
+sessions without a worktree, `/bin/sh` and `vi` are used when remote launch
+details are unavailable. Any other refusal, such as a device policy, is shown
+and nothing is opened. For a service on this machine, `$SHELL` and `$EDITOR`
+apply, and `$EDITOR` may carry arguments such as `code -w`.
 ## Connect the terminal UI to a served daemon
 
 The terminal UI can use the same remote control API. Forward the serve port
@@ -63,6 +69,12 @@ alias for a `host:port` origin). A malformed origin or a missing token stops
 thegn before the UI opens. A remote authentication or connection failure is
 shown in the status bar, and the UI does not start or attach to a local
 service as a fallback. Panes and the status bar both use the selected daemon.
+Attaching to a session already running on the server works. A pane that sends
+an argv, environment or secret path composed on this machine is refused because
+those values name local files and configuration. Catalog launches can open a
+new pane by sending the entry ID, worktree and pane size for the server to
+resolve from its own config; commands composed by local-only UI actions remain
+unavailable remotely.
 
 Deleting a worktree while connected deletes it on the server, never on the
 machine you are typing on. The server refuses to delete a worktree with
@@ -80,7 +92,6 @@ server:
 The sweep of merged worktrees that normally runs when thegn starts is skipped
 while connected. It runs the next time you start thegn without a remote
 connection.
-
 A blank `THEGN_CONNECT_TOKEN` is ignored, and an unreadable token file is reported with its path.
 Command-line verbs that talk to the running service (`thegn views tail`) honour the same `THEGN_CONNECT` and token variables.
 Pairing management (`thegn pair approve` and `revoke`) always acts on the local daemon.
@@ -93,7 +104,16 @@ profile, not from `THEGN_CONNECT_TOKEN`. A profile whose token reference is an
 protected file. `peer:` needs a build with the Iroh transport. If the remote
 service is too old to offer the views the UI needs (`views.v1`,
 `sidebar.v1`), the status bar names the missing feature and the thegn version
-the server needs. On the server, `thegn pair new --preset tui` mints a code
+the server needs, and the UI checks again every 30 seconds, so upgrading the
+server is enough. When the view stream ends, the sidebar keeps its last data and
+the status bar says so: `views disconnected; reconnecting` after a lost
+connection, or `views disconnected by the service; retrying automatically`
+(every 30 seconds) after the service closed it. `access revoked; re-pair, then
+restart thegn` means the token was revoked or has expired; the UI does not retry
+it. `views stopped: stream refused or invalid; restart thegn` means the service
+refused the stream or sent something the UI could not accept; that is not
+retried on a timer either. A configuration warning stays visible beside these
+messages. On the server, `thegn pair new --preset tui` mints a code
 with what the UI needs: the scopes `read,write,git,exec` and every user-level
 topic, never `admin`. `--preset` sets the scopes itself, so it refuses
 `--scope`; add a calendar month with `--allow-topic calendar:2026-03`. Revoke

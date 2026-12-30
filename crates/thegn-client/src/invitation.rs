@@ -133,13 +133,7 @@ pub fn parse_invitation(text: &str) -> Result<Invitation, InvitationError> {
     }
     let mut relay_urls = Vec::new();
     for (index, raw) in wire.relay_urls.into_iter().enumerate() {
-        if !is_valid_relay_url(&raw) {
-            return reject(format!("invalid relay URL at index {index}"));
-        }
-        let Ok(url) = iroh::RelayUrl::from_str(&raw) else {
-            return reject(format!("invalid relay URL at index {index}"));
-        };
-        relay_urls.push(url.to_string());
+        relay_urls.push(relay_url(index, &raw)?.to_string());
     }
     if addresses.is_empty() && relay_urls.is_empty() {
         return reject("invitation has neither a direct address nor a relay URL");
@@ -181,6 +175,18 @@ fn is_valid_relay_url(value: &str) -> bool {
     })
 }
 
+/// The one path from invitation text to an Iroh relay address. The rules are
+/// checked before Iroh sees the URL, which may log it: [`Invitation`]'s fields
+/// are public, so a parsed value can have changed since.
+fn relay_url(index: usize, raw: &str) -> Result<iroh::RelayUrl, InvitationError> {
+    if is_valid_relay_url(raw)
+        && let Ok(url) = iroh::RelayUrl::from_str(raw)
+    {
+        return Ok(url);
+    }
+    reject(format!("invalid relay URL at index {index}"))
+}
+
 /// Relay mode for the client endpoint: a custom map of exactly the
 /// invitation's relays, or disabled when it has none.
 pub fn relay_mode_for(inv: &Invitation) -> Result<iroh::endpoint::RelayMode, InvitationError> {
@@ -189,11 +195,8 @@ pub fn relay_mode_for(inv: &Invitation) -> Result<iroh::endpoint::RelayMode, Inv
         return Ok(RelayMode::Disabled);
     }
     let mut urls = Vec::with_capacity(inv.relay_urls.len());
-    for raw in &inv.relay_urls {
-        match iroh::RelayUrl::from_str(raw) {
-            Ok(url) => urls.push(url),
-            Err(_) => return reject("invalid relay URL"),
-        }
+    for (index, raw) in inv.relay_urls.iter().enumerate() {
+        urls.push(relay_url(index, raw)?);
     }
     Ok(RelayMode::Custom(
         urls.into_iter().collect::<iroh::RelayMap>(),
@@ -210,11 +213,8 @@ pub fn endpoint_addr_for(inv: &Invitation) -> Result<iroh::EndpointAddr, Invitat
         .iter()
         .map(|a| iroh::TransportAddr::Ip(*a))
         .collect();
-    for raw in &inv.relay_urls {
-        match iroh::RelayUrl::from_str(raw) {
-            Ok(url) => addrs.push(iroh::TransportAddr::Relay(url)),
-            Err(_) => return reject("invalid relay URL"),
-        }
+    for (index, raw) in inv.relay_urls.iter().enumerate() {
+        addrs.push(iroh::TransportAddr::Relay(relay_url(index, raw)?));
     }
     Ok(iroh::EndpointAddr::from_parts(id, addrs))
 }

@@ -83,6 +83,12 @@ struct State {
     feed_delay: Duration,
     /// The server side of the latest event feed.
     feed_tx: Option<mpsc::UnboundedSender<WsIncoming>>,
+    /// The `[[tools]]` names the daemon's launch catalog has.
+    catalog_tools: BTreeSet<String>,
+    /// Answer `launch.open` with a session the roster never lists.
+    unlisted_launches: bool,
+    /// Every raw `sessions.open` body, as sent.
+    raw_opens: Vec<thegn_proto::control_dto::OpenSpec>,
     /// One scripted answer per matching request, consumed in order.
     faults: Vec<Fault>,
     /// Every HTTP request seen: method, route, and the deadline the client
@@ -101,6 +107,11 @@ struct State {
     /// Hold every attach after the first for this long before accepting it
     /// (a daemon that is slow to come back).
     attach_delay: Duration,
+    /// Socket routes whose upgrade the daemon refuses, with the HTTP answer.
+    /// It goes through the native transport, so the client parses it itself.
+    upgrade_refusals: HashMap<&'static str, (u16, serde_json::Value)>,
+    /// Upgrades refused that way, by route.
+    refused_upgrades: HashMap<String, u32>,
     /// The pinned isolation profile the scripted daemon reports.
     sandbox_profile: Option<String>,
 }
@@ -310,6 +321,7 @@ impl Daemon {
             ("POST", "/v1/sessions") => {
                 let spec: thegn_proto::control_dto::OpenSpec =
                     serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                st.raw_opens.push(spec.clone());
                 st.opened += 1;
                 st.open_argvs.push(spec.argv.clone());
                 let info = SessionInfo {
@@ -331,11 +343,40 @@ impl Daemon {
                 let request: thegn_proto::control_dto::LaunchOpenReq =
                     serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
                 st.launch_requests.push(request.clone());
+                let program = match request.id.strip_prefix("tool:") {
+                    None if request.id == "shell" => "sh".to_owned(),
+                    Some(name) if st.catalog_tools.contains(name) => name.to_owned(),
+                    _ => {
+                        return json(
+                            404,
+                            serde_json::json!({ "error": "unknown launch catalog id", "code": "not_found" }),
+                        );
+                    }
+                };
+                let id = if st.unlisted_launches {
+                    format!("reply-only-{program}")
+                } else {
+                    st.opened += 1;
+                    let id = format!("live-{}", st.opened);
+                    st.sessions.push(SessionInfo {
+                        id: id.clone(),
+                        worktree: Some(request.worktree.clone()),
+                        program: program.clone(),
+                        cwd: Some(request.worktree.clone()),
+                        rows: request.rows,
+                        cols: request.cols,
+                        attached_clients: 1,
+                        ..Default::default()
+                    });
+                    st.changed("sessions");
+                    st.changed("status");
+                    id
+                };
                 let reply = thegn_proto::control_dto::LaunchOpenReply {
                     sessions: vec![thegn_proto::control_dto::SessionInfo {
-                        id: "reply-only-lazygit".into(),
+                        id,
                         worktree: Some(request.worktree),
-                        program: "lazygit".into(),
+                        program,
                         rows: request.rows,
                         cols: request.cols,
                         ..Default::default()
@@ -585,6 +626,43 @@ impl WsConnection for MockWs {
     }
 }
 
+/// Open `path` with the native transport against a peer that answers the
+/// upgrade with `status` and `body`: the error is the one the client library
+/// builds from the wire, never one written by hand here.
+async fn refused_upgrade(
+    path: String,
+    status: u16,
+    body: serde_json::Value,
+) -> Result<Box<dyn WsConnection>, ClientError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let body = body.to_string();
+    let answer = format!(
+        "HTTP/1.1 {status} Refused\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let endpoint = thegn_client::Endpoint::Tcp {
+        addr: "127.0.0.1:9".into(),
+        token: "tgc1_abc".into(),
+    };
+    let transport =
+        thegn_client::platform::NativeTransport::new(endpoint).with_in_process_dialer(move || {
+            let answer = answer.clone();
+            Box::pin(async move {
+                let (client, mut daemon) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        assert_ne!(daemon.read_buf(&mut request).await.unwrap(), 0);
+                    }
+                    daemon.write_all(answer.as_bytes()).await.unwrap();
+                });
+                Ok(client)
+            })
+        });
+    transport.websocket(path).await
+}
+
 struct Scripted(Daemon);
 
 impl Transport for Scripted {
@@ -624,28 +702,29 @@ impl Transport for Scripted {
                 && left > 0
             {
                 st.views_busy = Some((status, left - 1));
-                return Box::pin(async move {
-                    // Status 0 stands for the upgraded socket's text-frame
-                    // refusal, which the library reports as `Refused`.
-                    Err(if status == 0 {
-                        ClientError::Refused("at the stream limit".into())
-                    } else {
-                        ClientError::Http {
-                            status,
-                            code: (status == 429).then(|| "rate_limited".to_owned()),
-                            message: "too many streams".into(),
-                        }
-                    })
-                });
+                // Status 0 stands for the upgraded socket's text-frame
+                // refusal, which the library reports as `Refused`.
+                if status == 0 {
+                    return Box::pin(async {
+                        Err(ClientError::Refused("at the stream limit".into()))
+                    });
+                }
+                let body =
+                    serde_json::json!({ "error": "too many streams", "code": "rate_limited" });
+                return Box::pin(refused_upgrade(path, status, body));
             }
             if st.views_refused {
-                return Box::pin(async {
-                    Err(ClientError::Http {
-                        status: 404,
-                        code: None,
-                        message: "no such route".into(),
-                    })
-                });
+                let body = serde_json::Value::String("no such route".into());
+                return Box::pin(refused_upgrade(path, 404, body));
+            }
+        }
+        {
+            let mut st = self.0.0.lock().unwrap();
+            if let Some((status, body)) = st.upgrade_refusals.get(route(&path)).cloned() {
+                *st.refused_upgrades
+                    .entry(route(&path).to_owned())
+                    .or_default() += 1;
+                return Box::pin(refused_upgrade(path, status, body));
             }
         }
         // A daemon slow to take a reconnect back: the first attach is prompt.
@@ -960,6 +1039,13 @@ fn scripted_with_pr_unavailable(kind: Daemons, pr_unavailable: bool) -> Daemon {
     })))
 }
 
+/// Give the daemon a `[[tools]]` entry for each name.
+fn configure_tools(d: &Daemon, names: &[&str]) {
+    let mut st = d.0.lock().unwrap();
+    st.catalog_tools
+        .extend(names.iter().map(|n| (*n).to_owned()));
+}
+
 fn live_milestones(kind: Daemons) -> (Vec<&'static str>, Daemon, Vec<NetEvent>) {
     let daemon = scripted(kind);
     let mut out = Vec::new();
@@ -1015,6 +1101,7 @@ fn assert_live_scenario(m: &[&'static str], daemon: &Daemon) {
 
 mod programs;
 mod robust;
+mod worktree_opens;
 
 #[test]
 fn the_demo_driver_passes_the_scenario() {
@@ -1351,6 +1438,8 @@ fn an_advertised_but_refused_view_socket_falls_back_to_polling() {
 #[test]
 fn launch_reply_keeps_its_id_even_before_the_sessions_topic_lists_it() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["lazygit"]);
+    daemon.0.lock().unwrap().unlisted_launches = true;
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
@@ -2279,18 +2368,10 @@ async fn drawer_scene(h: &Harness) -> App {
     app
 }
 
-/// Toggle the drawer and answer its profile read, stopping with the launch
-/// command in hand (not yet sent): the open is "in flight" when the caller
-/// sends it.
-async fn toggle_to_launch(app: &mut App, h: &Harness, action: UiAction) -> Vec<(u64, ToolKind)> {
+/// Toggle the drawer and send its launch, returned here: the open is "in
+/// flight", its answer not yet read by the app.
+fn toggle_to_launch(app: &mut App, h: &Harness, action: UiAction) -> Vec<(u64, ToolKind)> {
     let fx = app.update(UiEvent::Action(action));
-    send_nets(h, fx);
-    h.until("the profile read answered", |t| {
-        t.iter()
-            .any(|e| matches!(e, NetEvent::SandboxProfileRead { .. }))
-    })
-    .await;
-    let fx = feed(app, h);
     let launches = open_cmds(&fx);
     send_nets(h, fx);
     launches
@@ -2309,6 +2390,7 @@ fn drawer_slot(app: &App) -> thegn_ui_core::session::DrawerSlot {
 #[test]
 fn the_driver_always_answers_a_drawer_open_even_when_the_pane_is_detached_at_once() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
@@ -2340,6 +2422,7 @@ fn the_driver_always_answers_a_drawer_open_even_when_the_pane_is_detached_at_onc
 #[test]
 fn hiding_the_drawer_while_its_open_is_in_flight_ends_the_session_it_started() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
@@ -2347,7 +2430,7 @@ fn hiding_the_drawer_while_its_open_is_in_flight_ends_the_session_it_started() {
         let driver =
             tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let mut app = drawer_scene(&h).await;
-        let launched = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        let launched = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer);
         assert_eq!(launched.len(), 1, "one launch is in flight");
         // Hide it before the reply is read.
         let fx = app.update(UiEvent::Action(UiAction::ToggleFilesDrawer));
@@ -2367,6 +2450,7 @@ fn hiding_the_drawer_while_its_open_is_in_flight_ends_the_session_it_started() {
 #[test]
 fn a_late_answer_from_the_previous_occupant_is_killed_and_the_current_launch_is_recorded() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi", "lazygit"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
@@ -2374,8 +2458,12 @@ fn a_late_answer_from_the_previous_occupant_is_killed_and_the_current_launch_is_
         let driver =
             tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let mut app = drawer_scene(&h).await;
-        let first = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        let first = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer);
         assert_eq!(first[0].1, ToolKind::Yazi);
+        h.until("the yazi launch reached the daemon", |_| {
+            daemon.0.lock().unwrap().opened == 1
+        })
+        .await;
         // Cycle to lazygit before the first answer is read.
         let fx = app.update(UiEvent::Action(UiAction::CycleDrawer));
         flush(&mut app, &h, fx).await;
@@ -2399,6 +2487,7 @@ fn a_late_answer_from_the_previous_occupant_is_killed_and_the_current_launch_is_
 #[test]
 fn every_kill_names_a_session_this_clients_own_launch_returned_and_a_double_kill_is_harmless() {
     let daemon = scripted(Daemons::Stream);
+    configure_tools(&daemon, &["yazi"]);
     let d = daemon.clone();
     run_local(async {
         let (h, crx, sink) = harness();
@@ -2406,7 +2495,7 @@ fn every_kill_names_a_session_this_clients_own_launch_returned_and_a_double_kill
         let driver =
             tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let mut app = drawer_scene(&h).await;
-        toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
+        toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer);
         let fx = app.update(UiEvent::Action(UiAction::ToggleFilesDrawer));
         flush(&mut app, &h, fx).await;
         // The same session ended twice more: the second and third find it gone.

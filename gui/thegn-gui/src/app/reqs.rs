@@ -34,8 +34,6 @@ pub enum ReqKind {
     Notification,
     /// The isolation-profile read that opens the profile picker.
     SandboxPick,
-    /// The isolation-profile read that gates a drawer launch.
-    DrawerGate,
     /// The Info report read that opens the Info dialog.
     Info,
     /// The placement plan and trace read that opens its report dialog.

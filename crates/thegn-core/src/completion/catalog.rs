@@ -390,6 +390,12 @@ pub const CATALOG: &[Slot] = &[
         "provider",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    // An opaque id copied from an SSH job receipt; nothing serves it on <TAB>.
+    slot(
+        "job attach",
+        "attempt_id",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     // A sprite name as the Sprites API lists it: listing would be a network
     // call on <TAB>, so it stays free text.
     slot(
@@ -585,6 +591,9 @@ pub const CATALOG: &[Slot] = &[
     slot("session open", "worktree", SourceKind::Worktree),
     slot("session open", "track", SourceKind::Structural),
     slot("session open", "account", SourceKind::Structural),
+    // A backend name on the chosen agent, and a harness-native session id.
+    slot("session open", "backend", SourceKind::Structural),
+    slot("session open", "resume", SourceKind::Structural),
     slot("session open", "brief_file", SourceKind::Structural),
     slot(
         "session open",

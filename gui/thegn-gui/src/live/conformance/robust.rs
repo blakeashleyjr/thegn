@@ -517,6 +517,98 @@ fn a_view_socket_refused_with(status: u16) {
     });
 }
 
+/// Run the driver against a daemon that refuses the upgrade of `route` with a
+/// coded 401 until `seen`, then give a (wrong) retry time to show itself.
+/// Returns what the app was told and how often the socket was asked for.
+fn refused_socket(
+    route: &'static str,
+    code: &str,
+    seen: impl Fn(&NetEvent) -> bool,
+) -> (Vec<NetEvent>, Daemon) {
+    let d = scripted(Daemons::Stream);
+    d.0.lock().unwrap().upgrade_refusals.insert(
+        route,
+        (
+            401,
+            serde_json::json!({ "error": "not this token", "code": code }),
+        ),
+    );
+    let mut trace = Vec::new();
+    run_local(async {
+        let (h, crx, sink) = harness();
+        let client = Client::new(Arc::new(Scripted(d.clone())));
+        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        h.until("the verdict on the token", |t| t.iter().any(&seen))
+            .await;
+        tokio::time::sleep(live::BACKOFF_MIN * 3).await;
+        h.drain();
+        trace = h.trace.borrow().clone();
+        h.send(NetCmd::Shutdown);
+        driver.await.unwrap();
+    });
+    for e in &trace {
+        assert!(
+            !format!("{e:?}").contains("not this token"),
+            "the refusal's body never reaches the user: {e:?}"
+        );
+    }
+    (trace, d)
+}
+
+fn upgrades_refused(d: &Daemon, route: &str) -> u32 {
+    let st = d.0.lock().unwrap();
+    st.refused_upgrades.get(route).copied().unwrap_or(0)
+}
+
+#[test]
+fn a_revoked_token_on_the_event_or_view_socket_is_unauthorized_and_never_retried() {
+    for route in ["/v1/events", "/v1/views"] {
+        let (trace, d) = refused_socket(route, "unauthorized", |e| {
+            matches!(e, NetEvent::Unauthorized)
+        });
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|e| matches!(e, NetEvent::Unauthorized))
+                .count(),
+            1,
+            "{route}: said once: {trace:#?}"
+        );
+        assert_eq!(upgrades_refused(&d, route), 1, "{route}: never retried");
+        assert_eq!(
+            requests_to(&d, "GET", path_of("sessions.list")),
+            0,
+            "{route}: and not replaced by polling"
+        );
+    }
+}
+
+#[test]
+fn a_token_awaiting_approval_shows_the_waiting_state_and_keeps_asking() {
+    let (trace, d) = refused_socket("/v1/events", "pending_approval", |e| {
+        matches!(e, NetEvent::AwaitingApproval)
+    });
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|e| matches!(e, NetEvent::AwaitingApproval))
+            .count(),
+        1,
+        "said once: {trace:#?}"
+    );
+    assert!(
+        !trace.iter().any(|e| matches!(
+            e,
+            NetEvent::Unauthorized | NetEvent::Conn(ConnState::Failed(_))
+        )),
+        "a parked token is not a refused one: {trace:#?}"
+    );
+    assert!(
+        upgrades_refused(&d, "/v1/events") >= 2,
+        "it is asked for again, so an approval is noticed"
+    );
+}
+
 #[test]
 fn a_body_this_build_cannot_read_is_reported_once_and_requested_a_bounded_number_of_times() {
     let d = scripted(Daemons::Stream);
