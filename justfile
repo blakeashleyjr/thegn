@@ -1464,8 +1464,8 @@ test: _test-shell
 
 # THE-3001: CARGO_BIN_EXE_thegn follows the test profile, so this explicit
 # release-profile invocation proves the process test launches the release CLI.
-# Run only by `release-gate` when a pre-tag candidate is supplied, not by
-# `just test` (THE-4246).
+# THE-4133: keep the full release compile out of `_test-shell` / `just test`.
+# THE-4246: run it from `release-gate` only when a pre-tag candidate is supplied.
 serve-tcp-release:
     cargo nextest run --release -p thegn-host --test serve_tcp_process -E 'test(cli_serve_tcp_pairs_and_requires_a_token)'
 
