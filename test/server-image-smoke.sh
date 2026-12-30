@@ -15,6 +15,7 @@ fresh_data="$(mktemp -d)"
 owned_data="$(mktemp -d)"
 seed_data="$(mktemp -d)"
 logs="$(mktemp)"
+seed="$(mktemp)"
 image_loaded=false
 
 cleanup() {
@@ -30,7 +31,7 @@ cleanup() {
   podman unshare rm -rf -- "$fresh_data" >/dev/null 2>&1 || true
   podman unshare rm -rf -- "$owned_data" >/dev/null 2>&1 || true
   podman unshare rm -rf -- "$seed_data" >/dev/null 2>&1 || true
-  rm -rf -- "$data" "$fresh_data" "$owned_data" "$seed_data" "$logs"
+  rm -rf -- "$data" "$fresh_data" "$owned_data" "$seed_data" "$logs" "$seed"
 }
 trap cleanup EXIT
 
@@ -46,6 +47,7 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 --user 1000:1000 \
   set -eu
   [ "$LANG" = C.UTF-8 ]
   [ -f "$LOCALE_ARCHIVE" ]
+  [ -f /etc/thegn/fly-server.toml ]
   mosh-server --version >/dev/null
   infocmp xterm-ghostty >/dev/null
   infocmp xterm-256color >/dev/null
@@ -334,6 +336,11 @@ status="$(podman wait "$second_container")"
   exit 1
 }
 
+# First-boot seeding, with a local seed so the smoke test never dials a relay.
+# World-readable because the service user reads it through the bind mount.
+printf '[daemon]\nidle_exit_secs = 0\n' >"$seed"
+chmod 0644 "$seed"
+
 # Model a root-owned fresh volume. Fly's exact initial ownership and mode are
 # not verified by this local fixture. Without keep-id, the host user is
 # container root, so the entrypoint must hand this mount to uid 1000. There is
@@ -342,6 +349,8 @@ chmod 0755 "$fresh_data"
 podman unshare chown 0:0 "$fresh_data"
 podman run --detach --name "$fresh_container" \
   --userns=host \
+  --env THEGN_SERVER_SEED_CONFIG=/tmp/seed.toml \
+  --mount "type=bind,src=$seed,dst=/tmp/seed.toml,ro" \
   --mount "type=bind,src=$fresh_data,dst=/data" "$image" >/dev/null
 wait_ready "$fresh_container" "fresh-volume server did not print its endpoint before the timeout"
 podman exec "$fresh_container" /bin/sh -c '
@@ -350,9 +359,13 @@ podman exec "$fresh_container" /bin/sh -c '
   [ "$(stat -c %g /data)" = 1000 ]
   [ "$(stat -c %a /data)" = 700 ]
   [ -e /data/thegn ]
+  config=/data/.config/thegn/config.toml
+  [ "$(cat "$config")" = "$(cat /tmp/seed.toml)" ]
+  [ "$(stat -c %u "$config")" = 1000 ]
+  [ "$(stat -c %a "$config")" = 600 ]
 ' || {
   cat "$logs" >&2
-  echo "server image did not take ownership of a root-owned /data" >&2
+  echo "server image did not take ownership of a root-owned /data and seed it" >&2
   exit 1
 }
 
@@ -441,12 +454,18 @@ podman stop --time 10 "$fresh_container" >/dev/null
 
 # An already-owned volume with a different group must keep its group and mode.
 # The server owner still has write access through the existing mode.
+# Its existing config must survive a boot that names a seed.
+existing_config='# operator-owned'
+mkdir -p "$owned_data/.config/thegn"
+printf '%s\n' "$existing_config" >"$owned_data/.config/thegn/config.toml"
 chmod 0750 "$owned_data"
 podman run --rm --userns=keep-id:uid=1000,gid=1000 \
   --entrypoint /bin/sh --mount "type=bind,src=$owned_data,dst=/data" "$image" \
   -c 'chown 1000:1001 /data'
 podman run --detach --name "$owned_container" \
   --userns=keep-id:uid=1000,gid=1000 \
+  --env THEGN_SERVER_SEED_CONFIG=/tmp/seed.toml \
+  --mount "type=bind,src=$seed,dst=/tmp/seed.toml,ro" \
   --mount "type=bind,src=$owned_data,dst=/data" "$image" --bind 127.0.0.1:0 >/dev/null
 wait_ready "$owned_container" "owned-volume server did not print its endpoint before the timeout"
 podman exec "$owned_container" /bin/sh -c '
@@ -458,6 +477,10 @@ podman exec "$owned_container" /bin/sh -c '
 ' || {
   cat "$logs" >&2
   echo "server image changed the group or mode of an already-owned /data" >&2
+  exit 1
+}
+[ "$(cat "$owned_data/.config/thegn/config.toml")" = "$existing_config" ] || {
+  echo "server image overwrote an existing config with the seed" >&2
   exit 1
 }
 podman stop --time 10 "$owned_container" >/dev/null

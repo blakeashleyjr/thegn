@@ -83,7 +83,9 @@
   };
 
   etcFiles = pkgs.runCommand "thegn-server-etc" {} ''
-    mkdir -p $out/etc
+    mkdir -p $out/etc/thegn
+    # Opt-in first-boot config for the Fly recipe; see the entrypoint.
+    cp ${../packaging/fly-server/config.toml} $out/etc/thegn/fly-server.toml
     cat > $out/etc/passwd <<EOF
     root:x:0:0:root:/root:/bin/sh
     thegn:x:${uid}:${gid}:thegn:/data:/bin/sh
@@ -107,6 +109,14 @@
         echo "thegn-server: cannot hand /data to ${uid}:${gid}; fix the volume's ownership" >&2
         exit 1
       fi
+    fi
+    # A host recipe may name a seed config for an empty volume. An existing
+    # config is never overwritten. Written as the service user.
+    seed="''${THEGN_SERVER_SEED_CONFIG:-}"
+    config=/data/.config/thegn/config.toml
+    if [ -n "$seed" ] && [ ! -e "$config" ] && [ ! -L "$config" ]; then
+      ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} \
+        ${pkgs.coreutils}/bin/install -D -m 0600 "$seed" "$config"
     fi
     runtime_dir=${runtimeDir}
     mkdir -p "$runtime_dir"

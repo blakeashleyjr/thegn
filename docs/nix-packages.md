@@ -110,30 +110,49 @@ command).
 ## First boot
 
 Run these from a root shell in the container (`fly ssh console` or
-`podman exec`). Every command goes through `thegn-admin` or
-`thegn-admin-shell`, so everything under `/data` belongs to the server user.
+`podman exec`). Use `thegn-admin` for server commands and
+`thegn-admin-shell -c '<command>'` for other commands that write under `/data`.
+This keeps files owned by the server user.
 
-1. Start the image with an empty `/data` volume. On Fly, `THEGN_CONFIG_SEED` in
-   `fly.toml` writes `/data/.config/thegn/config.toml` with
-   `[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`, and
-   `[secrets] key_source = "env:THEGN_SEAL_KEY"`, so the health checks have a
-   listener and the seal key is selected before any secret is stored. For other
-   hosts, write the config with `thegn-admin config set`, or run
-   `thegn-admin setup` while attached to the TUI. For example:
+The Fly recipe needs no hand-written config.
+`packaging/fly-server/fly.toml` sets both `THEGN_SERVER_SEED_CONFIG` and
+`THEGN_CONFIG_SEED`. On an empty `/data` volume, the image copies
+`packaging/fly-server/config.toml` to `/data/.config/thegn/config.toml` first;
+the inline seed is a matching fallback for hosts that configure the image
+directly.
+That seed sets `idle_exit_secs = 0`, the `THEGN_SEAL_KEY` key source, the health
+bind, `projects_dir = "/data/repos"`, and one remote listener,
+`[serve.iroh] listen = "relay"`.
+Operators may add `[serve] bind` or `worktrees_dir = "/data/worktrees"` to the
+config as needed. On hosts without a seed, write the config yourself or run
+`thegn setup` while attached to the TUI.
+The recipe also sets `THEGN_CHANNEL = "dev"`, because relay mode is dev-channel
+only until the listener graduates.
+An existing config is never overwritten.
+To move an older volume to relay mode, add those settings to its config yourself.
+The image must be built from a release that ships the seed.
 
-   ```sh
-   thegn-admin config set daemon.idle_exit_secs 0
-   thegn-admin config set serve.bind 127.0.0.1:5380
-   thegn-admin config set serve.health_bind '[::]:8080'   # on Fly
-   ```
+The seed uses n0's public relays (`relay = "n0"`).
+They are third-party servers that see connection metadata (IP addresses, timing,
+volume) but not content, which stays end-to-end encrypted.
+Set `relay = "custom"` with `relay_urls` to use your own relay.
 
-   To edit the file by hand, open `thegn-admin-shell` first; the image has no
-   text editor, so write it with `cat` and a here-document. On Fly, edit the
-   seeded file for anything else, such as `[serve] bind`, then restart.
+For hosts without the Fly seed, set the required values with `thegn-admin config set`,
+or run `thegn-admin setup` while attached to the TUI. For example:
 
-2. Validate the configuration and posture with `thegn-admin config validate`
-   and `thegn-admin doctor`.
-3. Sign in to GitHub if you need private repositories, clone onto the volume,
+```sh
+thegn-admin config set daemon.idle_exit_secs 0
+thegn-admin config set serve.bind 127.0.0.1:5380
+thegn-admin config set serve.health_bind '[::]:8080'   # on Fly
+```
+
+To edit the file by hand, open `thegn-admin-shell` first; the image has no text
+editor, so write it with `cat` and a here-document. On Fly, add any extra
+settings to the seeded file, such as `[serve] bind`, then restart.
+
+1. After deploy (or after updating config on another host), validate with
+   `thegn-admin config validate` and `thegn-admin doctor`.
+2. Sign in to GitHub if you need private repositories, clone onto the volume,
    and point thegn at the clones (`worktrees_dir` is optional):
 
    ```sh
@@ -143,22 +162,71 @@ Run these from a root shell in the container (`fly ssh console` or
    thegn-admin config set worktrees_dir /data/worktrees
    ```
 
-4. Create the Sprites environment from the host secret source:
+   The Fly seed already sets `projects_dir = "/data/repos"`.
+3. Create the Sprites environment from the host secret source:
 
    ```sh
    thegn-admin env create sprites --provider sprites --token-env SPRITES_TOKEN
    thegn-admin env test sprites
    ```
-
-5. Set the spend caps before unattended work: `max_instances` under
+4. Set the spend caps before unattended work: `max_instances` under
    `[env.sprites.provider]`, `warn_hourly` and `max_hourly` under
    `[placement.fleet_budget.sprites]`, and a Fly org spend alert. The instance
    cap is not a dollar budget.
-6. Restart the container so the server reads its `[serve]` settings, then wait
+5. Restart the container so the server reads its `[serve]` settings, then wait
    until `thegn-admin session list --json` succeeds; it fails while no server is
-   running. If you set `serve.health_bind`, as on Fly, also wait for `/health` and
-   `/ready` on that address; without it neither endpoint exists. Then mint client
-   pairings with `thegn-admin pair new --scope read,write`.
+   running. If you set `serve.health_bind`, as on Fly, also wait for `/health`
+   and `/ready` on that address; without it neither endpoint exists. Then mint
+   client pairings with `thegn-admin pair new --scope read,write`.
+
+On another host, write `/data/.config/thegn/config.toml` as that host's recipe
+says, then follow the same steps.
+
+## Pairing a laptop with the Fly server
+
+The laptop needs `flyctl` and a `thegn` build with Iroh support (the Nix
+packages have it).
+It can be on any network with outbound access to the relay, and the Fly app
+keeps no public IPs.
+
+1. Find the invitation command in the server's startup log
+   (`fly logs --app thegn-server`).
+   It follows `create a protected direct invitation:` and looks like this, with
+   the real peer ID, addresses and relay URL filled in:
+
+   ```sh
+   '/bin/thegn-admin' --profile 'default' pair direct new \
+     --endpoint-id '<peer-id>' --address '<ip:port>' --relay-url '<relay-url>' \
+     --scope read,write,git,exec --label desktop --ttl-mins 10 \
+     --out /data/tmp/desktop.invite
+   ```
+
+2. Run that command, as printed, inside `fly ssh console --app thegn-server`.
+   The code is single-use and expires after 10 minutes.
+   `--out` never overwrites, so remove an old invitation file first.
+3. On the laptop, fetch the file over Fly's private channel, keep it owner-only
+   (redeem refuses a world-readable file) and redeem it:
+
+   ```sh
+   fly ssh sftp get /data/tmp/desktop.invite desktop.invite --app thegn-server
+   chmod 600 desktop.invite
+   thegn pair direct redeem fly --invitation-file desktop.invite
+   thegn pair direct me fly
+   ```
+
+   `me` prints the paired identity and the path it used.
+
+4. Delete both copies of the invitation:
+
+   ```sh
+   rm desktop.invite
+   fly ssh console --app thegn-server -C "rm /data/tmp/desktop.invite"
+   ```
+
+The saved profile dials only the relay URLs in its invitation.
+If `me` stops connecting after a redeploy, compare the `relay URL:` line in the
+startup log with the one you paired with, and pair again if it changed.
+Revoke a client with `thegn-admin pair revoke <pairing-id>`.
 
 The secrets checklist is:
 
@@ -169,7 +237,7 @@ The secrets checklist is:
   Secrets Manager (AWS), or systemd-creds or an owner-only 0600 file
   (`file:PATH`) on plain Linux. Keep the source available across restarts or
   sealed entries cannot be read.
-- Fly secrets carry `SPRITES_TOKEN`, `THEGN_SEAL_KEY`, and optional `TS_AUTHKEY`.
+- Fly secrets carry `SPRITES_TOKEN` and `THEGN_SEAL_KEY`.
   GitHub and agent credentials live as files on `/data` or in the managed
   secret store.
 - Never put tokens in `fly.toml`, repository config, or shell history. Use
