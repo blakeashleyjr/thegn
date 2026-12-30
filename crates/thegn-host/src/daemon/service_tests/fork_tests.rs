@@ -47,21 +47,24 @@ async fn open_fork_history_source(service: &DaemonService) -> SessionInfo {
                 "-c".into(),
                 format!("printf '{FORK_WRITER_MARKER}\\n'; while :; do sleep 1; done"),
             ],
+            // Without a size the pane is one column and wraps the marker.
+            rows: 24,
+            cols: 80,
             ..Default::default()
         })
         .await
         .expect("open fork history source");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        if let EventFrame::PaneSnapshot { bytes, .. } =
-            service.snapshot(&source.id).await.expect("source snapshot")
-            && String::from_utf8_lossy(&bytes).contains(FORK_WRITER_MARKER)
+        let frame = service.snapshot(&source.id).await.expect("source snapshot");
+        if let EventFrame::PaneSnapshot { bytes, .. } = &frame
+            && String::from_utf8_lossy(bytes).contains(FORK_WRITER_MARKER)
         {
             return source;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "source history arrived"
+            "source history arrived; last frame: {frame:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -78,7 +81,7 @@ async fn fork_control_path_inherits_geometry_and_cleans_handoff() {
     use std::os::unix::fs::PermissionsExt;
     use thegn_core::store::IntentStore;
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (svc, _events) = service(0);
     let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
     let script = "i=0; while [ $i -lt 2005 ]; do printf 'source-line-%s\\n' $i; i=$((i+1)); done; if [ -n \"$THEGN_FORKED_FROM\" ]; then printf 'forked=%s\\n' \"$THEGN_FORKED_FROM\"; printf 'scrollback-name=%s\\n' \"${THEGN_FORK_SCROLLBACK##*/}\"; printf 'scrollback-len=%s\\n' \"${#THEGN_FORK_SCROLLBACK}\"; printf 'fork-env-end\\n'; fi; while :; do sleep 1; done";
@@ -265,7 +268,7 @@ async fn fork_lineage_database_failure_is_logged_without_failing_fork() {
         }
     }
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (service, _events) = service(0);
     let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
     let source = service
@@ -321,7 +324,7 @@ async fn fork_lineage_database_failure_is_logged_without_failing_fork() {
 #[tokio::test(flavor = "current_thread")]
 async fn fork_request_schedules_handoff_off_current_thread_runtime() {
     let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (service, _events) = service(0);
     let service = Arc::new(service);
     let source = open_fork_history_source(&service).await;
@@ -386,7 +389,7 @@ async fn fork_request_schedules_handoff_off_current_thread_runtime() {
 #[tokio::test(flavor = "current_thread")]
 async fn cancelled_fork_cleans_handoff_after_writer_finishes() {
     let _test_lock = FORK_WRITER_TEST_LOCK.lock().await;
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (service, _events) = service(0);
     let service = Arc::new(service);
     let source = open_fork_history_source(&service).await;

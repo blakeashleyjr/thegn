@@ -425,7 +425,7 @@ fn probe_word(present: Option<bool>) -> &'static str {
     }
 }
 
-/// New restart / OOM events between the previous sample and this report's,
+/// New restart, OOM and disk-pressure events between the previous sample and this report's,
 /// as warning lines; updates `prev` to this report's sample.
 pub(crate) fn watch_events(
     prev: &mut Option<HealthSample>,
@@ -438,7 +438,9 @@ pub(crate) fn watch_events(
         .iter()
         .map(|event| remote_health::warning("sandbox", event))
         .collect();
-    *prev = Some(cur.clone());
+    let mut cur = cur.clone();
+    cur.carry_disk_pressure(prev.as_ref());
+    *prev = Some(cur);
     lines
 }
 

@@ -97,15 +97,7 @@ pub(crate) fn resolve(
     // A tools-only name must not become an agent merely because this resolver
     // can otherwise find a command for it.
     ensure_configured_agent(cfg, launch.agent.trim())?;
-    if launch.backend.is_some() {
-        anyhow::ensure!(
-            !launch.fork
-                && launch.resume.as_deref().is_none_or(str::is_empty)
-                && !launch.continue_last
-                && launch.stage.is_none(),
-            "a named backend can only be selected for a fresh, non-stage launch"
-        );
-    }
+    ensure_backend_admissible(launch)?;
     let backend_cfg;
     let cfg = if let Some(backend_name) = launch.backend.as_deref() {
         backend_cfg = config_with_backend(cfg, launch.agent.trim(), backend_name)?;
@@ -147,6 +139,18 @@ pub(crate) fn resolve(
         checked.map_err(anyhow::Error::new)?;
     }
     resolve_inner(cfg, db, spec, launch, None, branch, assigned)
+}
+
+/// A named backend fits a fresh launch or an exact resume, which must run on
+/// the backend its conversation was recorded under (THE-4640). A fork, a
+/// continue-latest and a stage each pick their harness another way.
+fn ensure_backend_admissible(launch: &AgentLaunch) -> Result<()> {
+    anyhow::ensure!(
+        launch.backend.is_none()
+            || (!launch.fork && !launch.continue_last && launch.stage.is_none()),
+        "a named backend can only be selected for a fresh or exactly resumed, non-stage launch"
+    );
+    Ok(())
 }
 
 /// Apply one named backend to a cloned role config. The daemon still resolves
@@ -2086,6 +2090,20 @@ mod tests {
                 ..
             } if harness == "claude" && native_session_id == assigned
         ));
+    }
+
+    #[test]
+    fn a_named_backend_admits_an_exact_resume_but_no_stage_or_continue() {
+        let mut l = launch("worker", "continue");
+        l.backend = Some("claude-a".into());
+        l.resume = Some("native-1".into());
+        ensure_backend_admissible(&l).expect("an exact resume keeps its backend");
+        l.stage = Some("code".into());
+        assert!(ensure_backend_admissible(&l).is_err());
+        l.stage = None;
+        l.resume = None;
+        l.continue_last = true;
+        assert!(ensure_backend_admissible(&l).is_err());
     }
 
     #[test]

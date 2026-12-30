@@ -268,6 +268,41 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
     }
 }
 
+/// Drop the claims of an [`OpenSpec`] that only a caller on this machine can
+/// make, for a request from a non-local peer. `already_capped` is ignored, so
+/// the daemon applies its own cap; `secret_env_file_path` names a file on the
+/// caller's filesystem, so it is refused rather than adopted from this one.
+pub(crate) fn restrict_remote_open(spec: &mut OpenSpec) -> Result<(), ControlError> {
+    spec.already_capped = false;
+    if spec.secret_env_file_path.is_some() {
+        return Err(remote_secret_env_refusal());
+    }
+    Ok(())
+}
+
+/// `restrict_remote_open` for the untyped args of the `new-terminal` action,
+/// which the daemon later parses as an [`OpenSpec`].
+pub(crate) fn restrict_remote_open_args(args: &mut serde_json::Value) -> Result<(), ControlError> {
+    let Some(args) = args.as_object_mut() else {
+        return Ok(());
+    };
+    args.remove("already_capped");
+    if args
+        .get("secret_env_file_path")
+        .is_some_and(|path| !path.is_null())
+    {
+        return Err(remote_secret_env_refusal());
+    }
+    Ok(())
+}
+
+fn remote_secret_env_refusal() -> ControlError {
+    ControlError::InvalidArgument(
+        "secret_env_file_path is only accepted from a local peer: it names a file on this server"
+            .into(),
+    )
+}
+
 /// Refuse a PTY geometry over [`MAX_PTY_ROWS`] x [`MAX_PTY_COLS`].
 ///
 /// Only the upper end is bounded: zero keeps its existing meaning (`open`

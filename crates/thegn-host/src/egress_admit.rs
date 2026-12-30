@@ -208,7 +208,7 @@ impl EgressSteps for BlockingProviderEgress<'_> {
     }
 
     fn destroy(&self, id: &str) -> Result<()> {
-        crate::agent::block_on_provider(|| async { self.provider.destroy(id).await })
+        crate::agent::block_on_provider(|| async { self.provider.destroy_new_create(id).await })
     }
 }
 

@@ -278,6 +278,23 @@ pub(super) struct RequestAuth {
     pub(super) iroh_promotion: Option<super::promotion::IrohPromotion>,
 }
 
+impl RequestAuth {
+    /// Whether the request came from this machine: the local socket or pipe, or
+    /// the owner's in-process handle. A dispatch admitted for a remote sender
+    /// and a peer the transport could not identify are not local.
+    fn is_local_peer(&self) -> bool {
+        self.admitted_capability.is_none()
+            && matches!(
+                self.peer,
+                Some(
+                    PeerIdentity::UnixEuid(_)
+                        | PeerIdentity::WindowsPipeSids { .. }
+                        | PeerIdentity::TrustedInternal
+                )
+            )
+    }
+}
+
 /// Capability admitted by the authenticated push-inbox envelope. It is an
 /// in-process request extension, never accepted from an external HTTP peer.
 #[derive(Clone)]
@@ -2428,6 +2445,13 @@ pub(super) async fn actions_invoke(
     if let Err(error) = super::peer_open::guard_action(&ctx, &mut req) {
         return error.into_response();
     }
+    // `new-terminal` carries an `OpenSpec` in its args.
+    if req.id == "new-terminal"
+        && !headers.is_local_peer()
+        && let Err(error) = super::restrict_remote_open_args(&mut req.args)
+    {
+        return error.into_response();
+    }
     match state.api.invoke_action(req).await {
         Ok(result) => axum::Json(result).into_response(),
         Err(error) => error.into_response(),
@@ -2638,6 +2662,11 @@ pub(super) async fn open_session(
         Err(r) => return r,
     };
     if let Err(error) = super::peer_open::guard_spec(&ctx, &mut body.0) {
+        return error.into_response();
+    }
+    if !headers.is_local_peer()
+        && let Err(error) = super::restrict_remote_open(&mut body.0)
+    {
         return error.into_response();
     }
     let opened = if ctx.lead_confined {

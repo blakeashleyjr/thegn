@@ -2020,7 +2020,8 @@ pub struct SandboxProfileReply {
     pub profile: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Query parameters for `ci.logs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CiLogsQuery {
     #[serde(default)]
     pub worktree: String,

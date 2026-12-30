@@ -101,7 +101,7 @@ async fn worktree_open_rejects_option_like_branch_before_writing_intent() {
 async fn worktree_create_persists_the_selected_execution_env() {
     use thegn_core::store::WorkspaceStore;
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let repo = tempfile::tempdir().unwrap();
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -154,7 +154,7 @@ async fn worktree_create_persists_the_selected_execution_env() {
 #[tokio::test]
 #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
 async fn worktree_create_rolls_back_when_registration_fails() {
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let repo = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let output = thegn_core::util::git_cmd(repo.path())
@@ -515,7 +515,7 @@ fn route_to_host_client_enqueues_but_holds_unverified_provider_source() {
     std::fs::create_dir(&template).unwrap();
     // Set and retain isolation before constructing any runtime or Git
     // worker. The implicit canonical-history Db::open is private too.
-    let _env = crate::testenv::IsolatedState::with_env(&[
+    let _env = crate::daemon::support::IsolatedState::with_env(&[
         ("THEGN_PROFILE", ""),
         ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
         ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -569,6 +569,7 @@ fn route_to_host_client_enqueues_but_holds_unverified_provider_source() {
             "feat/transport"
         );
         let expected_query = thegn_core::util::sh_join(&[
+            "env".into(),
             "git".into(),
             "-C".into(),
             remote_repo.to_str().unwrap().into(),
