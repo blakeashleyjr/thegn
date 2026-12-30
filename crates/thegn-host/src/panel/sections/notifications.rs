@@ -114,6 +114,46 @@ pub(crate) fn selected_notification<'a>(
         .and_then(|&i| panel.notifications.get(i))
 }
 
+/// True when the inbox snapshot says this request remains pending after live
+/// grant and expiry checks.
+pub(crate) fn is_pending_approval(panel: &crate::panel::PanelData, n: &Notification) -> bool {
+    is_approval(n)
+        && !n.read
+        && thegn_core::approval_request::parse_source_ref(&n.source_ref).is_some_and(
+            |(issue, stage, sha)| {
+                panel.pending_approval_refs.contains(&thegn_core::approval_request::source_ref(
+                    &issue, &stage, &sha,
+                ))
+            },
+        )
+}
+
+/// Point the view at the first pending approval in the visible approval group.
+/// Drop the text filter (it could hide the row, or swallow `y`/`n` while being
+/// edited), enable row mode, and preserve it through the panel-entry reset.
+pub(crate) fn focus_first_pending_approval(
+    panel: &crate::panel::PanelData,
+    ui: &mut crate::panel::PanelUi,
+) -> bool {
+    ui.notifications_filter.clear();
+    ui.notifications_filter_editing = false;
+    let Some(cursor) = visible_indices(panel, ui).iter().position(|&i| {
+        panel
+            .notifications
+            .get(i)
+            .is_some_and(|n| is_pending_approval(panel, n))
+    }) else {
+        ui.row_mode = false;
+        ui.keep_rows_on_enter = false;
+        return false;
+    };
+    ui.row_mode = true;
+    ui.keep_rows_on_enter = true;
+    ui.cursor = cursor;
+    ui.notifications_cursor = cursor;
+    true
+}
+
 /// True for an approval-request row (`agent_attention` with a well-formed
 /// `approval:` source ref).
 pub(crate) fn is_approval(n: &Notification) -> bool {
@@ -786,6 +826,56 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(visible_indices(&model.panel, &ui), vec![1, 3, 0, 2]);
+    }
+
+    /// THE-4070: the review action lands on an approval of another repo, past
+    /// a stale cursor and filter, and row mode survives entering the panel
+    /// from another zone.
+    #[test]
+    fn focus_first_approval_lands_on_cross_repo_approval() {
+        let mut model = crate::chrome::FrameModel::default();
+        let mut here = test_notification(NotificationKind::AgentDone, false, "done");
+        here.worktree_path = "/repo-a/wt".into();
+        let mut answered = approval_row(2, "abcdef0", "answered");
+        answered.read = true;
+        answered.created_at_ms = 20;
+        let mut elsewhere = approval_row(3, "abcdef1", "request");
+        elsewhere.created_at_ms = 10;
+        elsewhere.worktree_path = "/repo-b/wt".into();
+        model.panel.notifications = vec![here, answered.clone(), elsewhere.clone()];
+        model.panel.pending_approval_refs.insert(elsewhere.source_ref.clone());
+        let mut ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            notifications_show_read: true,
+            notifications_filter: "zzz".into(),
+            notifications_filter_editing: true,
+            notifications_cursor: 1,
+            cursor: 1,
+            ..Default::default()
+        };
+
+        assert!(focus_first_pending_approval(&model.panel, &mut ui));
+        ui.enter();
+
+        assert!(ui.row_mode);
+        assert!(!ui.notifications_filter_editing);
+        assert_eq!(ui.cursor, ui.notifications_cursor);
+        assert_eq!(ui.notifications_cursor, 1);
+        let row = selected_notification(&model.panel, &ui).expect("a selected row");
+        assert!(is_approval(row));
+        assert!(is_pending_approval(&model.panel, row));
+        assert_ne!(row.source_ref, answered.source_ref);
+        assert_eq!(row.worktree_path, "/repo-b/wt");
+
+        // One-shot: an ordinary re-entry starts in section mode again.
+        ui.reset_on_leave();
+        ui.enter();
+        assert!(!ui.row_mode);
+        // Used while already in the panel, it does not leak past the leave.
+        assert!(focus_first_pending_approval(&model.panel, &mut ui));
+        ui.reset_on_leave();
+        ui.enter();
+        assert!(!ui.row_mode);
     }
 
     #[test]

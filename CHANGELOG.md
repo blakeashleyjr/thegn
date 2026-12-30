@@ -14,6 +14,8 @@ All notable changes to **thegn** are documented here. The format follows
 ### Changed
 
 - GUI: control requests are built from typed `thegn-client` routes.
+
+- Lead footer: the needs-you hint now names the `lead-approvals` chord (`Alt I`) instead of `y/n`, which only worked inside Notifications. The chord and the approvals chip open every repo's pending approvals with row mode on.
 - The release gate now typechecks `thegn-host` for both macOS and Windows, and fails when it cannot check one of them.
 - `thegn serve` now writes warnings and errors to stderr when stderr is not a terminal, so container logs such as `fly logs` show them. Plain `thegn daemon` is unchanged.
 

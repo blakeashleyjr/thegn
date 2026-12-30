@@ -3,7 +3,7 @@ id: lead
 title: The Lead
 parent: workflows
 order: 21
-actions: [jump-lead]
+actions: [jump-lead, lead-approvals]
 ---
 
 # The Lead
@@ -237,19 +237,20 @@ applies:
 7. **not started**: the Lead has not been opened yet.
 
 The approval count covers every repo, the same list `approvals.list` returns;
-the chip is amber and inverse, and reads `99+` at the cap. Click it to open
-System > Notifications on the first row (approvals sort first) with row mode
-on, so `y` and `n` work at once. If that row is not an approval, the request
-is in another repo: the status line says so and names `g` to widen the scope.
+the chip is amber and inverse, and reads `99+` at the cap. Click it, or
+press `Alt I` (**Lead: Review pending approvals**, `lead-approvals`), to widen
+System to every repo and open System > Notifications on the first pending
+approval with row mode on, so `y` and `n` work at once.
 Clicking anywhere else on the footer jumps to the Lead, exactly like `Alt i`.
 
 The last-action line shows the newest of three things, in plain words: a
 control call the Lead made ("opened worker x", or "refused: opened worker x"),
 a Lead rule or `lead.wake` run (skipped and dropped runs are ignored), or a
 pending request ("asked <issue> <stage>"). It never shows refusal text or
-arguments; see "Log" for those. The right side shows `y/n` while you are
-needed, `thegn lead resume` when paused or `thegn lead pause` otherwise (wide
-footers only), and the live chord for **Jump to the Lead**.
+arguments; see "Log" for those. The right side shows the chord for **Lead:
+Review pending approvals** and `review` while you are needed, `thegn lead
+resume` when paused or `thegn lead pause` otherwise (wide footers only), and
+the live chord for **Jump to the Lead**.
 
 Limits: calls that only read are not recorded, so they never appear, and the
 line can lag a call by up to 15 seconds. The working mark is a static dot,

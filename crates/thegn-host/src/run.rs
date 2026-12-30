@@ -3520,6 +3520,53 @@ fn open_panel_section(
     sync_panel_docs(panel_ui, session, docs.generation, docs.tx, waker);
 }
 
+/// The one handler behind the `lead-approvals` chord and the Lead footer's
+/// approvals chip: widen System to every repo, open Notifications and land on
+/// the first pending approval with row mode on. Returns the status line.
+fn open_lead_approvals(
+    panel_ui: &mut crate::panel::PanelUi,
+    hydration_gen: &mut u64,
+    model_tx: &tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
+    session: &crate::session::Session,
+    waker: &TerminalWaker,
+    docs: PanelDocsWiring<'_>,
+) -> String {
+    // Before opening: the hydration that spawns captures the scope.
+    crate::panel::scope::set_system_all(true);
+    open_panel_section(
+        crate::panel::Section::Notifications,
+        panel_ui,
+        hydration_gen,
+        model_tx,
+        session,
+        waker,
+        docs,
+    );
+    // `[panel] sections` can hide Notifications; opening then snaps elsewhere.
+    if panel_ui.open != crate::panel::Section::Notifications {
+        return "Notifications is hidden by [panel] sections".to_string();
+    }
+    panel_ui.row_mode = false;
+    panel_ui.keep_rows_on_enter = false;
+    "Loading approvals across repos…".to_string()
+}
+
+/// Complete the Lead review action only against its accepted all-repos panel
+/// snapshot. Returns the status to show once that snapshot arrives.
+fn complete_lead_approvals(
+    panel: &crate::panel::PanelData,
+    panel_ui: &mut crate::panel::PanelUi,
+) -> Option<&'static str> {
+    if !panel.scope.system_all {
+        return None;
+    }
+    if crate::panel::sections::notifications::focus_first_pending_approval(panel, panel_ui) {
+        Some("Approvals (all repos): y approve · n reject")
+    } else {
+        Some("No pending approvals across repos")
+    }
+}
+
 /// Cycle the accordion's view (`e`): persist + rehydrate (section bodies
 /// change with the width) and start any document fetch the wider view needs.
 /// The pre-render expansion detector picks up the new state and recomputes
@@ -9903,6 +9950,9 @@ async fn event_loop<T: Terminal>(
     // current (a pre-switch hydration landing post-switch). The startup spawn
     // in `run()` used 0, which this initial value accepts.
     let mut hydration_gen: u64 = 0;
+    // The Lead review action completes only when this exact all-repos
+    // hydration is accepted; until then old scoped notification rows are inert.
+    let mut lead_approvals_hydration: Option<u64> = None;
     // Coalesce model hydrations: one main-loop `build_model` in flight, so a refresh
     // storm or rapid-switch burst can't stack them. In-flight gen (not a bool).
     let mut inflight_hydration_gen: Option<u64> = None;
@@ -11765,8 +11815,9 @@ async fn event_loop<T: Terminal>(
         }
         // On entering the panel, clamp the cursor to the current section's
         // bounds but stay in section-navigation mode — Enter drills into rows.
+        // (An action aimed at a row keeps row mode on: `PanelUi::enter`.)
         if prev_zone != crate::focus::Zone::Panel && focus.panel() {
-            panel_ui.row_mode = false;
+            panel_ui.enter();
             let (pc, pr) = panel_geom(&chrome, &model);
             let max =
                 crate::panel::frame::actionable_rows(&model, &panel_ui, pc, pr).saturating_sub(1);
@@ -15262,6 +15313,12 @@ async fn event_loop<T: Terminal>(
             );
             if generation != hydration_gen {
                 continue;
+            }
+            if lead_approvals_hydration == Some(generation) {
+                if let Some(status) = complete_lead_approvals(&next_model.panel, &mut panel_ui) {
+                    model.status = status.to_string();
+                    lead_approvals_hydration = None;
+                }
             }
             if next_model.panel.reconcile_pending_reads(&model.panel) {
                 next_model
@@ -22782,8 +22839,7 @@ async fn event_loop<T: Terminal>(
                                 focus.zone = crate::focus::Zone::Center;
                             }
                             Some(crate::panel::PanelHit::LeadApprovals) => {
-                                open_panel_section(
-                                    crate::panel::Section::Notifications,
+                                model.status = open_lead_approvals(
                                     &mut panel_ui,
                                     &mut hydration_gen,
                                     &model_tx,
@@ -22794,20 +22850,10 @@ async fn event_loop<T: Terminal>(
                                         tx: &docs_tx,
                                     },
                                 );
-                                panel_ui.row_mode = true;
-                                let first_is_approval =
-                                    crate::panel::sections::notifications::visible_indices(
-                                        &model.panel,
-                                        &panel_ui,
-                                    )
-                                    .first()
-                                    .and_then(|&i| model.panel.notifications.get(i))
-                                    .is_some_and(
-                                        crate::panel::sections::notifications::is_approval,
-                                    );
-                                if !first_is_approval {
-                                    model.status = "The pending request is in another repo: press g in Notifications to show every repo".into();
-                                }
+                                lead_approvals_hydration = (panel_ui.open
+                                    == crate::panel::Section::Notifications)
+                                    .then_some(hydration_gen);
+                                focus.zone = crate::focus::Zone::Panel;
                             }
                         }
                     }
@@ -30146,14 +30192,21 @@ async fn event_loop<T: Terminal>(
                         // `y` / `n` approve / reject the cursor row when it is an
                         // approval request (b155 6a); `y`/`n` were free here.
                         (Section::Notifications, KeyCode::Char(c @ ('y' | 'n'))) => {
-                            let picked = crate::panel::sections::notifications::visible_indices(
-                                &model.panel,
-                                &panel_ui,
-                            )
-                            .get(panel_ui.notifications_cursor)
-                            .and_then(|&i| model.panel.notifications.get(i))
-                            .filter(|n| crate::panel::sections::notifications::is_approval(n))
-                            .cloned();
+                            let picked = if lead_approvals_hydration.is_some() {
+                                None
+                            } else {
+                                crate::panel::sections::notifications::selected_notification(
+                                    &model.panel,
+                                    &panel_ui,
+                                )
+                                .filter(|n| {
+                                    crate::panel::sections::notifications::is_pending_approval(
+                                        &model.panel,
+                                        n,
+                                    )
+                                })
+                                .cloned()
+                            };
                             match picked {
                                 Some(n) => crate::handlers::approvals::request_resolve(
                                     &mut model,
@@ -32025,6 +32078,30 @@ async fn event_loop<T: Terminal>(
                                         ),
                                     );
                                 }
+                            }
+                            Action::LeadApprovals => {
+                                panel_auto_revealed = None;
+                                if chrome.panel.is_none() {
+                                    want_panel = true;
+                                    panel_forced = cols < layout::PANEL_MIN_COLS;
+                                    chrome = recompute_chrome!();
+                                    need_relayout = true;
+                                }
+                                model.status = open_lead_approvals(
+                                    &mut panel_ui,
+                                    &mut hydration_gen,
+                                    &model_tx,
+                                    &session,
+                                    &waker,
+                                    PanelDocsWiring {
+                                        generation: docs_gen,
+                                        tx: &docs_tx,
+                                    },
+                                );
+                                lead_approvals_hydration = (panel_ui.open
+                                    == crate::panel::Section::Notifications)
+                                    .then_some(hydration_gen);
+                                focus.zone = crate::focus::Zone::Panel;
                             }
                             Action::OpenRepoMap => {
                                 panel_auto_revealed = None;

@@ -1032,6 +1032,7 @@ pub const INLINE_CHORD_IDS: &[&str] = &[
     "palette",
     "toggle-key-lock",
     "jump-lead",
+    "lead-approvals",
     // The panel's "Layout keys" hint block (`panel::layout_hints::ROWS`).
     "split-right",
     "swap-pane-left",
@@ -3484,7 +3485,13 @@ fn lead_foot(model: &FrameModel, rect: Rect) -> crate::panel::lead_bar::LeadFoot
         .lead
         .as_ref()
         .map(|bar| {
-            crate::panel::lead_bar::footer(bar, rect.cols, rect.rows, model.chord("jump-lead"))
+            crate::panel::lead_bar::footer(
+                bar,
+                rect.cols,
+                rect.rows,
+                model.chord("jump-lead"),
+                model.chord("lead-approvals"),
+            )
         })
         .unwrap_or_default()
 }

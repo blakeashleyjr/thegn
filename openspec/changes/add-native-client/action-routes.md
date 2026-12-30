@@ -55,26 +55,26 @@ the composed GUI view natively (its audited route stays `HostOnly`).
 
 ### Native equivalents and partial implementations of the last Local, Session and Catalog rows
 
-The GUI implements 137 of the 171 ids. The eight that closed the Local, Session
+The GUI implements 136 of the 171 ids. The eight that closed the Local, Session
 and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
 route stands as audited. The count is stated in three parts, because "implemented"
 covers three different things:
 
 | Route            | Implemented | Total   |
 | ---------------- | ----------- | ------- |
-| `Local`          | 52          | 60      |
+| `Local`          | 51          | 60      |
 | `Session`        | 49          | 51      |
 | `Catalog`        | 27          | 31      |
 | `CatalogMissing` | 1           | 13      |
 | `HostOnly`       | 8           | 16      |
-| **Total**        | **137**     | **171** |
+| **Total**        | **136**     | **171** |
 
 | Kind                       | Count | Ids                                                                                 |
 | -------------------------- | ----- | ----------------------------------------------------------------------------------- |
-| Implemented                | 137   | every id in the table above                                                         |
+| Implemented                | 136   | every id in the table above                                                         |
 | of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`                    |
 | of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
-| The TUI's own, in full     | 127   | the rest                                                                            |
+| The TUI's own, in full     | 126   | the rest                                                                            |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -754,3 +754,6 @@ original 158. All 11 are judgement calls, not yet audited arm by arm:
 - `mark-unread`, `open-keys`, `open-logs`, `open-repo-map`, `palette-content`,
   `palette-files`, `placement-explain`, `placement-plan`: Local (overlays,
   pickers and per-client sidebar presentation).
+
+THE-4070 later added `lead-approvals`: Local (it widens this client's System
+scope and focuses its Notifications panel). The GUI does not implement it yet.
