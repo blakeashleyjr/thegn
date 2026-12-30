@@ -650,6 +650,7 @@ fn exec_argv_with_progress_interval(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    thegn_core::secret_env::hand_to_self_bridge(&mut command);
     let owns_process_group = argv[0] != "ssh";
     if owns_process_group {
         crate::plugin::proc::set_process_group(&mut command);

@@ -1029,6 +1029,7 @@ impl GitLoc {
             GitLoc::Local(p) => {
                 let mut c = Command::new("gh");
                 c.current_dir(p).args(args);
+                crate::secret_env::grant(&mut c, crate::secret_env::GH_TOKEN_VARS);
                 c
             }
             GitLoc::Remote { ssh, path } => {
@@ -1131,6 +1132,7 @@ impl GitLoc {
         argv.push(script);
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
+        crate::secret_env::hand_to_self_bridge(&mut c);
         c
     }
 

@@ -18,6 +18,7 @@ use thegn_core::pipeline_report::{display_cell, json_terminal_safe};
 use thegn_core::pipeline_resume;
 use thegn_core::pipeline_run;
 use thegn_core::remote::GitLoc;
+use thegn_core::secret_env;
 use thegn_core::store::NotificationStore;
 use thegn_svc::control::client::{AttachControl, ControlAddr, ControlClient};
 // NOTE: stage `permissions` ride the daemon's launch command (the harness's
@@ -551,7 +552,7 @@ pub(crate) async fn connect_with_identity(
     // An env-provided address (the Lead's `thegn mcp serve`, THE-2188) is used
     // as-is: no discovery, and never a fallback to the implicit-admin unix
     // socket — the scoped bearer token is the whole grant.
-    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
+    if let Some(addr) = env_control_addr(&|k| secret_env::var(k)) {
         let client = ControlClient::new(addr);
         if client.health().await.is_err() {
             return Err(control_addr_unreachable(client.addr()));
@@ -639,7 +640,7 @@ pub(crate) async fn connect_or_start(cfg: &Config) -> Result<ControlClient> {
 /// back to the configured daemon socket.
 pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
     let scopes = crate::daemon::scope_aliases();
-    let (addr, explicit_control_addr) = match env_control_addr(&|k| std::env::var(k).ok()) {
+    let (addr, explicit_control_addr) = match env_control_addr(&|k| secret_env::var(k)) {
         Some(addr) => (addr, true),
         None => {
             let addr = Db::open_read_only_current()
@@ -660,7 +661,7 @@ pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
 /// Resolve daemon routing on the caller's thread before dispatching async work.
 /// This keeps the SQLite handle out of `Send` worker closures.
 pub(crate) fn route_in(cfg: &Config, db: &Db) -> (ControlAddr, Vec<String>, bool) {
-    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
+    if let Some(addr) = env_control_addr(&|k| secret_env::var(k)) {
         return (addr, Vec::new(), true);
     }
     let scopes = crate::daemon::scope_aliases();
@@ -765,7 +766,7 @@ fn control_addr_unreachable(addr: &ControlAddr) -> anyhow::Error {
 /// uses. A process that installed none reads the alias from the environment.
 pub(crate) fn selected_control_addr() -> Option<ControlAddr> {
     crate::control_handle::installed_connect_selection()
-        .unwrap_or_else(|| env_control_addr(&|key| std::env::var(key).ok()))
+        .unwrap_or_else(|| env_control_addr(&|key| secret_env::var(key)))
 }
 
 /// Run a session verb. Exit-code semantics: daemon absent ⇒ 1 with the clear

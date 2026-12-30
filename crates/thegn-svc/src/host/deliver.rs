@@ -354,6 +354,7 @@ fn cat_append_with_limit(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    thegn_core::secret_env::hand_to_self_bridge(&mut command);
     // The transfer closure runs on a supervised thread, so it owns the path.
     let tar = tar.to_path_buf();
     supervise_transfer_command(

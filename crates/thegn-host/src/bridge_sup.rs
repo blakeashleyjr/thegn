@@ -670,6 +670,7 @@ pub fn bridge_command(placement: &Placement, bridge: Option<&ResidentBridge>) ->
 fn argv_command(argv: &[String]) -> Command {
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..]);
+    thegn_core::secret_env::hand_to_self_bridge(&mut c);
     c
 }
 
