@@ -756,6 +756,62 @@ async fn failure_after_create_with_landed_delete_clears_the_record() {
     assert!(registry::read_at(ledger.path(), NAME).is_none());
 }
 
+/// THE-4153: after an ambiguous POST, an absent sandbox may still appear, so
+/// the intent stays for the reaper's stale-`creating` sweep.
+#[tokio::test]
+async fn ambiguous_create_with_absent_sandbox_keeps_the_creating_intent() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    for failure in [
+        "vercel: request timed out",
+        "vercel POST /v2/sandboxes failed (503 Service Unavailable)",
+    ] {
+        let ledger = tempfile::tempdir().unwrap();
+        // No queued GET: every lookup answers absent (the 404).
+        let fake = Arc::new(FakeApi::default());
+        *fake.create.lock().unwrap() = Some(Err(failure.into()));
+        provider(&fake, ledger.path(), 2)
+            .create()
+            .await
+            .unwrap_err();
+        assert_eq!(fake.count("create"), 1, "{failure}: {:?}", fake.calls());
+        assert_eq!(fake.count("get"), 1, "{failure}: {:?}", fake.calls());
+        assert_eq!(fake.count("delete"), 0, "{failure}: {:?}", fake.calls());
+        let kept = registry::read_at(ledger.path(), NAME)
+            .unwrap_or_else(|| panic!("{failure}: the intent must survive"));
+        assert_eq!(kept.state, "creating", "{failure}");
+        assert_eq!(kept.provider, "vercel", "{failure}");
+    }
+}
+
+/// THE-4153 review: a same-name retry must not overwrite the unresolved
+/// `creating` intent, even with spare capacity, and must not POST again.
+#[tokio::test]
+async fn same_name_retry_preserves_an_unresolved_creating_intent() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    *fake.create.lock().unwrap() = Some(Err("vercel: request timed out".into()));
+    provider(&fake, ledger.path(), 2)
+        .create()
+        .await
+        .unwrap_err();
+    let original = registry::read_at(ledger.path(), NAME).expect("intent kept");
+    assert_eq!(original.state, "creating");
+
+    *fake.create.lock().unwrap() = Some(Err("vercel create failed (400 Bad Request)".into()));
+    provider(&fake, ledger.path(), 2)
+        .create()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        fake.count("create"),
+        1,
+        "no second POST: {:?}",
+        fake.calls()
+    );
+    assert_eq!(registry::read_at(ledger.path(), NAME), Some(original));
+}
+
 #[tokio::test]
 async fn ambiguous_create_keeps_the_intent_when_the_sandbox_is_not_visible_yet() {
     let _state = thegn_core::testenv::IsolatedState::new();

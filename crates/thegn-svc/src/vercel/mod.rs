@@ -562,8 +562,8 @@ pub struct DeleteWithSnapshotsReport {
     /// Whether the sandbox was confirmed absent before snapshot cleanup.
     pub confirmed_absent: bool,
     /// Whether this call issued a DELETE and confirmed the sandbox gone.
-    /// False when the first GET already answered 404, which after an
-    /// ambiguous create may only mean the create is not visible yet.
+    /// `false` when it was already absent at the first GET; after an ambiguous
+    /// create, that may only mean the create is not visible yet.
     pub delete_confirmed: bool,
     /// Snapshot cleanup status, kept separate so callers can retire local
     /// sandbox state while still reporting cleanup failures.
@@ -1662,11 +1662,23 @@ impl VercelProvider {
         let reserved_intent = intent.clone();
         let reserve_dir = dir.clone();
         let reserve_result = tokio::task::spawn_blocking(move || {
-            registry::reserve_at(
+            // An unresolved `creating` intent may belong to an ambiguous POST
+            // that has not landed yet: a same-name retry must not overwrite it
+            // (and later retire it) until the reaper has reconciled it.
+            registry::reserve_checked_at(
                 &reserve_dir,
                 &intent,
                 cap,
                 registry::ReserveScope::Provider(LEDGER_PROVIDER),
+                |existing| {
+                    if existing.state == "creating" {
+                        anyhow::bail!(
+                            "an earlier create of {} is unresolved; wait for the reaper to reconcile it before retrying",
+                            existing.name
+                        );
+                    }
+                    Ok(())
+                },
             )
         })
         .await
@@ -1700,7 +1712,7 @@ impl VercelProvider {
         self.write_lists(&name, lists).await?;
 
         // 4. The POST. From here the intent survives unless the create was
-        // definitively refused or a cleanup DELETE landed.
+        // definitively refused or a cleanup DELETE of a listed sandbox landed.
         guard.preserve();
         let created = match self.api().create(&body).await {
             Ok(view) => view,
@@ -1826,10 +1838,10 @@ impl VercelProvider {
     }
 
     /// After a create POST that may have taken effect: best-effort delete,
-    /// clearing the intent only when the delete landed. A first GET that
-    /// answers 404 is not proof the create failed (an accepted create may not
-    /// be visible yet), so the intent is kept and the reaper's stale-`creating`
-    /// pass reconciles it.
+    /// clearing the intent only when a DELETE of a listed sandbox landed. An
+    /// absent sandbox keeps the intent, because the create may still appear;
+    /// the reaper's stale-`creating` sweep resolves it. A failed delete keeps
+    /// the record so the reaper and `destroy` can reconcile the leak.
     async fn cleanup_after_failed_create(&self, name: &str) {
         match self.delete_with_snapshots_record(name).await {
             Ok((report, record)) if report.delete_confirmed => match report.snapshot_cleanup {
