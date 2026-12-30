@@ -665,7 +665,8 @@ pub struct ViewState {
     /// Reason the Lead row cannot launch, if the current channel or host is
     /// missing a requirement. The row remains available to open setup.
     pub lead_disabled_reason: Option<String>,
-    /// The live `jump-lead` chord, named by the not-started Lead row.
+    /// The live `jump-lead` chord, named by the not-started Lead row. Synced from
+    /// the chord the footer draws (`SidebarState::sync_lead_start_chord`).
     pub lead_start_chord: Option<String>,
     /// Flat cross-workspace layout (`g`): drop per-repo grouping and show one
     /// recency-ordered list of every worktree, each tagged with its repo.
@@ -4775,6 +4776,29 @@ mod tests {
                 thegn_core::lead_bar::start_cta(Some("Alt i"))
             )
         );
+    }
+
+    /// Regression: the row kept its own copy of the chord, which a
+    /// keybinds-only reload never refreshed.
+    #[test]
+    fn jump_lead_rebind_reaches_the_sidebar_label() {
+        assert!(crate::chrome::INLINE_CHORD_IDS.contains(&"jump-lead"));
+        let s = session(vec![tab("app/home", "/wt/home")], 0);
+        let mut sb = crate::handlers::sidebar_persist::SidebarState::default();
+        sb.view.lead_enabled = true;
+        let mut model = crate::chrome::FrameModel::default();
+        for chord in [Some("Alt i"), Some("Alt j"), None] {
+            match chord {
+                Some(c) => model.chord_hints.insert("jump-lead".into(), c.into()),
+                None => model.chord_hints.remove("jump-lead"),
+            };
+            assert!(sb.sync_lead_start_chord(&mut model, &s));
+            assert_eq!(
+                model.sidebar_rows[1].label,
+                format!("Lead \u{2014} {}", thegn_core::lead_bar::start_cta(chord))
+            );
+            assert!(!sb.sync_lead_start_chord(&mut model, &s));
+        }
     }
 
     #[test]

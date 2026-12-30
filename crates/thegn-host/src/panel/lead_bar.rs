@@ -635,7 +635,8 @@ mod tests {
 
     /// Regression: the one-row footer (rows < 16) dropped the state word the
     /// help documents, so idle, paused and not started all read as a bare
-    /// hollow dot. The approvals hit range must still cover the chip.
+    /// hollow dot (each state now has its own mark). The approvals hit range
+    /// must still cover the chip.
     #[test]
     fn single_row_footer_shows_state_word_and_tracks_the_chip() {
         for state in [LeadState::Idle, LeadState::NotStarted] {

@@ -1994,6 +1994,23 @@ impl SidebarState {
         !keep && std::mem::take(&mut self.overlay)
     }
 
+    /// Adopt the `jump-lead` chord the footer draws (`model.chord_hints`: live
+    /// mode and keybind layers) for the not-started Lead row, so the two can't
+    /// disagree. Rebuilds rows and returns `true` only when it changed.
+    pub(crate) fn sync_lead_start_chord(
+        &mut self,
+        model: &mut FrameModel,
+        session: &crate::session::Session,
+    ) -> bool {
+        let chord = model.chord_hints.get("jump-lead");
+        if chord == self.view.lead_start_chord.as_ref() {
+            return false;
+        }
+        self.view.lead_start_chord = chord.cloned();
+        self.rebuild(model, session);
+        true
+    }
+
     /// Rederive `model.sidebar_rows` from its data carriers + this view state,
     /// then mirror interaction fields into the model for the renderer.
     pub(crate) fn rebuild(&mut self, model: &mut FrameModel, session: &crate::session::Session) {
@@ -9129,7 +9146,6 @@ async fn event_loop<T: Terminal>(
     sb.view.lead_enabled = crate::lead::enabled(keymap.config());
     sb.view.lead_setup_row = !sb.view.lead_enabled;
     sb.view.lead_disabled_reason = crate::lead::disabled_reason(keymap.config());
-    sb.view.lead_start_chord = crate::keymap::chord_hint_for(keymap.config(), "jump-lead");
     sb.freeze_sort = keymap.config().ui.sidebar_freeze_sort;
     sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(keymap.config());
     let mut panel_ui = crate::panel::PanelUi::default();
@@ -18941,6 +18957,10 @@ async fn event_loop<T: Terminal>(
                     .map(|c| ((*id).to_string(), c))
             })
             .collect();
+        if sb.sync_lead_start_chord(&mut model, &session) {
+            sidebar_dirty = true;
+            dirty = true;
+        }
         // The ticker samples at live (500ms) cadence while the telemetry
         // section is on screen, so its graphs actually move.
         let telemetry_now =
