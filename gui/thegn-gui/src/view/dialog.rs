@@ -79,9 +79,9 @@ impl Zone for DialogBox {
     }
 
     fn placement(&mut self, cx: &BuildCx<'_>) -> Option<Placement> {
-        cx.app.dialog.is_some().then_some(Placement {
+        cx.app.dialog.as_ref().map(|d| Placement {
             z: z::DIALOG,
-            clip: None,
+            clip: Some(d.geom(cx.layout.window, cx.app.scale).clip),
             translate: [0.0, 0.0],
         })
     }

@@ -32,7 +32,7 @@ use thegn_ui_core::session::{GroupId, TabId};
 use self::reqs::ReqKind;
 use crate::actions::{IN_BROWSER, UiAction, fuzzy, hints};
 use crate::hit::{self, Hit, PaneButton};
-use crate::layout::{self, Layout, LayoutInput, PaletteGeom, Splitter};
+use crate::layout::{self, Insets, Layout, LayoutInput, PaletteGeom, Splitter};
 use crate::model::{RowKey, RowKind, SidebarOpts, SidebarRow, build_sidebar_with, session_label};
 use crate::net::{ConnState, NetCmd, NetEvent, PaneStatus, PaneTerm, PanelData, ToolKind, Topic};
 use crate::surfaces::stale::Stale;
@@ -72,6 +72,8 @@ pub enum UiEvent {
         /// Height.
         height: u32,
     },
+    /// The window edges the platform covers (system bars, soft keyboard).
+    Insets(Insets),
     /// The window's scale factor.
     ScaleFactor(f32),
     /// The terminal cell size in physical px (from the font metrics).
@@ -614,6 +616,8 @@ pub struct App {
     pub focus: Focus,
     /// Window size (physical) and scale.
     pub size: (f32, f32),
+    /// Window edges the platform covers, physical px (zero on the desktop).
+    pub insets: Insets,
     /// Scale factor.
     pub scale: f32,
     /// Terminal cell size (physical px).
@@ -767,6 +771,10 @@ const MONO_PX_RANGE: (f32, f32) = (7.0, 36.0);
 /// Lines a wheel notch scrolls (sidebar rows / terminal lines).
 const WHEEL_LINES: f32 = 3.0;
 
+/// The band the touch key row takes above the status bar (logical px).
+const KEY_ROW_BAND_H: f32 =
+    crate::ui::tokens::size::TOUCH_ROW_H + 2.0 * crate::ui::tokens::space::SM;
+
 impl App {
     /// Inject the native profile picker model assembled by the shell adapter.
     pub fn set_profile_actions(&mut self, current: String, actions: Vec<UiAction>) {
@@ -830,6 +838,7 @@ impl App {
             origin: None,
             focus: Focus::Sidebar,
             size: (1280.0, 800.0),
+            insets: Insets::default(),
             scale: 1.0,
             cell: (8.0, 17.0),
             panel: HashMap::new(),
@@ -988,6 +997,15 @@ impl App {
             && self.pair.is_none()
     }
 
+    /// The height the platform leaves free, logical px.
+    fn usable_logical_h(&self) -> f32 {
+        self.logical_h_within(self.insets)
+    }
+
+    fn logical_h_within(&self, insets: Insets) -> f32 {
+        layout::safe_area(self.size, insets).h / self.scale.max(0.25)
+    }
+
     /// What the layout depends on, for the current state.
     fn layout_input(&self) -> LayoutInput {
         // A fullscreen-zoomed pane takes the window: the side zones step away.
@@ -999,10 +1017,11 @@ impl App {
             panel: (self.panel_visible && wide).then_some(self.panel_w),
             tabs: self.tabs.len(),
             bottom_band: if self.touch_accessory_visible() {
-                crate::ui::tokens::size::TOUCH_ROW_H + 2.0 * crate::ui::tokens::space::SM
+                KEY_ROW_BAND_H
             } else {
                 0.0
             },
+            insets: self.insets,
         }
     }
 
@@ -1013,7 +1032,42 @@ impl App {
 
     /// The layout as it would be with the keyboard on `focus`. Only a narrow
     /// window cares: it shows the one zone focus is in.
+    ///
+    /// When the soft keyboard leaves the focused pane less than one terminal
+    /// row, the chrome and the other panes give way to it until the keyboard
+    /// closes.
     pub(crate) fn layout_for(&self, focus: Focus) -> Layout {
+        let l = self.layout_within(focus, self.insets);
+        if focus != Focus::Center || self.insets.bottom <= 0.0 || !self.touch_accessory_visible() {
+            return l;
+        }
+        let Some(id) = self.input_target_id() else {
+            return l;
+        };
+        let row = self.cell.1.max(1.0);
+        let shows_a_row = |l: &Layout| {
+            l.all_panes()
+                .find(|p| p.id == id)
+                .map(|p| p.content.h >= row)
+        };
+        if shows_a_row(&l) != Some(false) {
+            return l;
+        }
+        // A pane too short even with nothing at the bottom was made so by the
+        // user's splits, not by the keyboard.
+        let uncovered = Insets {
+            bottom: 0.0,
+            ..self.insets
+        };
+        if shows_a_row(&self.layout_within(focus, uncovered)) != Some(true) {
+            return l;
+        }
+        tui_mode::above_key_row(l, id, KEY_ROW_BAND_H, row)
+    }
+
+    /// The zones and panes in the window `insets` leave, however little room
+    /// that gives each.
+    fn layout_within(&self, focus: Focus, insets: Insets) -> Layout {
         let selected = match focus {
             Focus::Sidebar => layout::NarrowZone::Sidebar,
             Focus::Center => layout::NarrowZone::Center,
@@ -1035,10 +1089,14 @@ impl App {
         // The drawer docks in the band above the status bar: reserved in the
         // input (so the columns end above it), then carved out of the band.
         // A one-zone narrow window shows it with the panes only.
-        let mut input = self.layout_input();
-        let drawer_h = layout::drawer_logical_h(self.size.1 / self.scale.max(0.25));
+        let mut input = LayoutInput {
+            insets,
+            ..self.layout_input()
+        };
+        let usable_h = self.logical_h_within(insets);
+        let drawer_h = layout::drawer_logical_h(usable_h);
         let drawer = self.drawer_shown()
-            && layout::drawer_fits(self.size.1 / self.scale.max(0.25))
+            && layout::drawer_fits(usable_h)
             && (!layout::is_narrow(&input) || selected == layout::NarrowZone::Center);
         if drawer {
             input.bottom_band += drawer_h;
@@ -1600,6 +1658,12 @@ impl App {
                     self.geometry();
                 }
             }
+            UiEvent::Insets(insets) => {
+                if insets != self.insets {
+                    self.insets = insets;
+                    self.geometry();
+                }
+            }
             UiEvent::ScaleFactor(s) => {
                 if s > 0.0 && s != self.scale {
                     self.scale = s;
@@ -1863,7 +1927,7 @@ impl App {
     /// shows another zone, but the roster still changes underneath, and its
     /// saved scroll must be clamped against the sidebar's own geometry.
     fn sidebar_layout(&self) -> Layout {
-        let current = self.layout();
+        let current = self.layout_within(self.focus, self.insets);
         if current.sidebar.is_some() || !self.is_narrow() || self.session.zoom() == Grow::Fullscreen
         {
             return current;
@@ -3919,7 +3983,8 @@ impl App {
                 return;
             }
             Some(Drag::Sidebar) => {
-                let w = (x / self.scale).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX);
+                let left = layout::safe_area(self.size, self.insets).x;
+                let w = ((x - left) / self.scale).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX);
                 if w != self.sidebar_w {
                     self.sidebar_w = w;
                     self.geometry();
@@ -3927,8 +3992,9 @@ impl App {
                 return;
             }
             Some(Drag::Panel) => {
-                let w =
-                    ((self.size.0 - x) / self.scale).clamp(layout::PANEL_MIN, layout::PANEL_MAX);
+                let safe = layout::safe_area(self.size, self.insets);
+                let w = ((safe.x + safe.w - x) / self.scale)
+                    .clamp(layout::PANEL_MIN, layout::PANEL_MAX);
                 if w != self.panel_w {
                     self.panel_w = w;
                     self.geometry();

@@ -14,10 +14,11 @@ copy and paste there answer "clipboard unavailable".
 The application handler releases its window and GPU state on mobile suspend,
 creates a fresh surface on resume, and asks the retained control client to
 refresh its topics. A reconnecting client resubscribes with fresh snapshots.
-The OS-managed content bounds drive the existing responsive layout. The iOS
-client area is winit's safe area; Android keeps system bar fitting enabled and
-uses `adjustResize` for the soft keyboard. Confirm the exact inset behavior on
-the supported emulator and device profiles during the M6 smoke run.
+The iOS client area is winit's safe area. Android draws the app edge to edge,
+under the system bars and the soft keyboard; the activity reports their insets
+and the layout stays inside them (see [`android/README.md`](android/README.md)).
+Confirm the exact inset behavior on the supported emulator and device profiles
+during the M6 smoke run.
 
 - Android: see [`android/README.md`](android/README.md).
 - iOS: see [`ios/README.md`](ios/README.md).

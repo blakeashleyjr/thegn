@@ -386,6 +386,40 @@ that fails SHALL be reported to the user as a notice.
 - **WHEN** the user copies a pane selection
 - **THEN** the text is on the system clipboard and pastes into another app
 
+### Requirement: The Android shell keeps clear of the system bars and keyboard
+
+On Android the graphical client SHALL lay out every zone, layer and hit region
+inside the part of its window that the system bars, the display cutout and the
+soft keyboard leave uncovered, and SHALL lay out again when that part changes,
+including while the client is otherwise idle.
+When the soft keyboard leaves the focused pane less than one terminal row, the
+client SHALL show only that pane and the touch key row until the keyboard closes.
+A dialog taller than the uncovered part SHALL scroll so that its focused control
+is visible.
+On platforms that report no insets the layout SHALL use the whole window.
+
+#### Scenario: The soft keyboard opens over a pane
+
+- **WHEN** the soft keyboard opens while an interactive pane has focus
+- **THEN** the pane, its cursor and the touch key row are above the keyboard
+- **AND** the masthead is below the status bar
+
+#### Scenario: The user dismisses the keyboard
+
+- **WHEN** the user dismisses the soft keyboard
+- **THEN** the pane takes back the rows the keyboard covered
+
+#### Scenario: The keyboard leaves a short strip in landscape
+
+- **WHEN** the soft keyboard leaves no room for the chrome and a terminal row
+- **THEN** the cursor's whole cell and the touch key row are above the keyboard
+- **AND** the chrome and the other panes return when the keyboard closes
+
+#### Scenario: A dialog is taller than the space above the keyboard
+
+- **WHEN** a text field of the dialog has focus
+- **THEN** that field is whole and clickable above the keyboard
+
 ### Requirement: The GUI selects and persists a local monospace family
 
 The GUI SHALL offer locally discovered monospace families through the

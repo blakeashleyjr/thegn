@@ -39,6 +39,8 @@ mod clipboard;
 mod config;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
+#[cfg(any(target_os = "android", test))]
+mod insets;
 mod outbound;
 mod power;
 // Streams the desktop asciicast to disk: file I/O belongs to the shell.
@@ -244,6 +246,9 @@ pub enum UserEvent {
     GfxReady,
     /// The machine went onto or off battery power (Linux: UPower or sysfs).
     OnBattery(bool),
+    /// Android: the system bars or the soft keyboard moved.
+    #[cfg(target_os = "android")]
+    Insets(crate::layout::Insets),
     /// Browser DOM composition events from the hidden mobile/IME input.
     #[cfg(target_arch = "wasm32")]
     ImePreedit { session: u64, text: String },
@@ -1235,9 +1240,9 @@ impl Shell {
     fn gfx_ready(&mut self, mut gfx: Gfx) {
         let size = gfx.window.inner_size();
         let scale = gfx.window.scale_factor() as f32;
-        // Use the OS-created window dimensions. Platform-specific usable
-        // content insets still need to be applied consistently to drawing
-        // and input; winit 0.30 does not forward Android content-rect changes.
+        // Use the OS-created window dimensions. On Android they include the
+        // system bars and the keyboard: `UserEvent::Insets` keeps the layout
+        // clear of those.
         #[cfg(not(target_arch = "wasm32"))]
         self.core.pacer.set_visibility(Visibility::Focused);
         // A saved family the bundled fonts do not have can only be an
@@ -2404,6 +2409,11 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Notice(n) => self.update(UiEvent::Notice(n), event_loop),
+            #[cfg(target_os = "android")]
+            UserEvent::Insets(insets) => {
+                self.update(UiEvent::Insets(insets), event_loop);
+                self.core.geometry();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             UserEvent::SystemFonts(scanned) => self.system_fonts_ready(scanned, event_loop),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3306,6 +3316,7 @@ pub fn run_android(
     let mut event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut shell = Shell::new(opts, event_loop.create_proxy());
+    insets::connect(event_loop.create_proxy());
     let stop = drive(
         &mut shell,
         // With no timeout this blocks exactly as `run_app` does.

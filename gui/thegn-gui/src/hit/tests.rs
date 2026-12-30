@@ -204,3 +204,227 @@ fn the_palette_captures_everything() {
     assert_eq!(probe(&a, 5.0, 5.0).0, Hit::PaletteOutside);
     assert_eq!(probe(&a, 1590.0, 990.0).0, Hit::PaletteOutside);
 }
+
+/// Android draws the app under the system bars and the soft keyboard: nothing
+/// clickable may be there, in any zone or layer.
+#[test]
+fn every_hit_region_stays_clear_of_the_insets() {
+    let insets = crate::layout::Insets {
+        left: 0.0,
+        top: 63.0,
+        right: 0.0,
+        bottom: 700.0,
+    };
+    for (w, h) in [(420, 1600), (1600, 1700)] {
+        let safe = crate::layout::safe_area((w as f32, h as f32), insets);
+        let layers = [
+            vec![UiAction::FocusCenter],
+            vec![UiAction::FocusSidebar],
+            vec![UiAction::OpenPalette],
+            vec![UiAction::OpenHelp],
+            vec![UiAction::OpenSettings],
+        ];
+        for actions in layers {
+            let mut a = app(w, h);
+            a.update(UiEvent::TouchDevice(true));
+            a.update(UiEvent::Action(UiAction::NewSession));
+            a.update(UiEvent::Notice("a toast".into()));
+            a.update(UiEvent::Insets(insets));
+            for action in &actions {
+                a.update(UiEvent::Action(action.clone()));
+            }
+            if actions == [UiAction::FocusCenter] {
+                assert!(a.touch_accessory_visible());
+            }
+            let map = View::dry_hit_map(&a);
+            let mut seen = 0;
+            for (zone, region, rect) in map.iter() {
+                let clip = map.zone(zone).and_then(|z| z.clip).unwrap_or(rect);
+                let shown = crate::layout::intersect(rect, clip);
+                if shown.is_empty() {
+                    continue;
+                }
+                seen += 1;
+                assert_eq!(
+                    crate::layout::intersect(shown, safe),
+                    shown,
+                    "{:?} of zone {zone} leaves {safe:?} after {actions:?}",
+                    region.hit
+                );
+            }
+            assert!(seen > 0, "{actions:?} drew something to click");
+        }
+    }
+}
+
+/// The keyboard opening shrinks the interactive pane's grid, with the caret
+/// above it; closing it gives the rows back.
+#[test]
+fn a_keyboard_inset_lays_the_pane_out_again() {
+    let mut a = app(1080, 2400);
+    a.update(UiEvent::ScaleFactor(2.625));
+    a.update(UiEvent::TouchDevice(true));
+    a.update(UiEvent::Action(UiAction::NewSession));
+    let before = a.layout();
+    let _ = a.take_damage();
+    let keyboard = crate::layout::Insets {
+        top: 63.0,
+        bottom: 840.0,
+        ..Default::default()
+    };
+    a.update(UiEvent::Insets(keyboard));
+    assert!(a.take_damage().0.full, "a change repaints everything");
+    let caret = a.ime_cursor_area().expect("a text caret");
+    assert!(caret.1 >= 63.0 && caret.1 + caret.3 <= 1560.0, "{caret:?}");
+    let pane = a.layout().panes[0].content;
+    assert!(pane.y + pane.h <= 1560.0 && pane.h < before.panes[0].content.h);
+
+    a.update(UiEvent::Insets(keyboard));
+    assert!(!a.take_damage().0.full, "the same insets change nothing");
+    a.update(UiEvent::Insets(crate::layout::Insets::default()));
+    assert_eq!(a.layout(), before);
+}
+
+/// A phone in landscape with the keyboard open: the chrome gives way so that
+/// the caret's cell and the key row are both whole, down to a window that holds
+/// just those two. Closing the keyboard brings everything back.
+#[test]
+fn a_keyboard_in_landscape_leaves_the_caret_and_the_key_row_whole() {
+    let mut a = app(2400, 1080);
+    a.update(UiEvent::ScaleFactor(2.625));
+    a.update(UiEvent::CellSize { w: 22.0, h: 45.0 });
+    a.update(UiEvent::TouchDevice(true));
+    a.update(UiEvent::Action(UiAction::NewSession));
+    let closed = crate::layout::Insets {
+        top: 63.0,
+        ..Default::default()
+    };
+    a.update(UiEvent::Insets(closed));
+    assert!(a.touch_accessory_visible());
+    let before = a.layout();
+
+    // 377, 257 and 175 px are left between the status bar and the keyboard.
+    for bottom in [640.0, 760.0, 842.0] {
+        let insets = crate::layout::Insets { bottom, ..closed };
+        a.update(UiEvent::Insets(insets));
+        let safe = crate::layout::safe_area((2400.0, 1080.0), insets);
+        let (x, y, w, h) = a.ime_cursor_area().expect("a text caret");
+        let caret = Rect::new(x, y, w, h);
+        let l = a.layout();
+        let pane = l.panes[0].content;
+        assert_eq!(h, 45.0);
+        assert_eq!(
+            crate::layout::intersect(caret, crate::layout::intersect(pane, l.center)),
+            caret,
+            "bottom {bottom}: the caret is cut off by {pane:?}"
+        );
+        let map = View::dry_hit_map(&a);
+        let mut keys = 0;
+        for (zone, region, rect) in map.iter() {
+            let clip = map.zone(zone).and_then(|z| z.clip).unwrap_or(rect);
+            let shown = crate::layout::intersect(rect, clip);
+            if shown.is_empty() {
+                continue;
+            }
+            assert_eq!(crate::layout::intersect(shown, safe), shown);
+            if matches!(
+                region.hit,
+                Hit::Surface(crate::surfaces::SurfaceHit::TouchKey(_))
+            ) {
+                keys += 1;
+                assert_eq!(shown, rect, "bottom {bottom}: a key is cut off");
+                assert!(rect.y >= caret.y + caret.h, "a key covers the caret");
+            }
+        }
+        assert_eq!(keys, 8, "bottom {bottom}");
+    }
+
+    a.update(UiEvent::Insets(closed));
+    assert_eq!(a.layout(), before);
+}
+
+/// A dialog in the strip a landscape keyboard leaves (97 px, less than the
+/// dialog's own height): nothing leaves the strip, and whatever has the
+/// keyboard is whole and clickable.
+#[test]
+fn a_dialog_above_the_keyboard_keeps_its_focused_control_reachable() {
+    use crate::app::dialog::{Dialog, Focus};
+
+    let mut a = app(2400, 1080);
+    a.update(UiEvent::ScaleFactor(2.625));
+    let insets = crate::layout::Insets {
+        top: 63.0,
+        bottom: 920.0,
+        ..Default::default()
+    };
+    a.update(UiEvent::Insets(insets));
+    let safe = crate::layout::safe_area((2400.0, 1080.0), insets);
+    assert_eq!(safe.h, 97.0);
+    let target = crate::net::RenameTarget::Folder {
+        repo_root: "/r".into(),
+        name: "old".into(),
+    };
+    let mut d = Dialog::rename(target, "old");
+    for (focus, want) in [
+        (Focus::Field(0), Hit::DialogField(0)),
+        (Focus::Button(0), Hit::DialogButton(0)),
+        (Focus::Button(1), Hit::DialogButton(1)),
+    ] {
+        d.focus = focus;
+        a.dialog = Some(d.clone());
+        let g = d.geom(a.layout().window, a.scale);
+        assert_eq!(crate::layout::intersect(g.panel, safe), g.panel);
+        let control = match focus {
+            Focus::Button(i) => g.buttons[i],
+            _ => g.fields[0].1,
+        };
+        assert_eq!(
+            crate::layout::intersect(control, g.clip),
+            control,
+            "{focus:?} is cut off"
+        );
+        let (x, y) = (control.x + control.w / 2.0, control.y + control.h / 2.0);
+        assert_eq!(probe(&a, x, y).0, want);
+
+        let map = View::dry_hit_map(&a);
+        for (zone, region, rect) in map.iter() {
+            let clip = map.zone(zone).and_then(|z| z.clip).unwrap_or(rect);
+            let shown = crate::layout::intersect(rect, clip);
+            assert!(
+                shown.is_empty() || crate::layout::intersect(shown, safe) == shown,
+                "{:?} leaves {safe:?} with {focus:?}",
+                region.hit
+            );
+        }
+    }
+}
+
+/// The side zones' resize edges follow the pointer from the safe area's edge.
+#[test]
+fn dragging_a_side_zone_with_insets_keeps_the_edge_under_the_pointer() {
+    let mut a = app(1600, 1000);
+    a.update(UiEvent::Insets(crate::layout::Insets {
+        left: 60.0,
+        right: 40.0,
+        ..Default::default()
+    }));
+    let l = a.layout();
+    for (edge, dx) in [
+        (l.sidebar_edge.unwrap(), 30.0),
+        (l.panel_edge.unwrap(), -30.0),
+    ] {
+        let (x, y) = (edge.x + edge.w / 2.0, edge.y + 300.0);
+        a.update(UiEvent::PointerMoved { x, y });
+        for (to, pressed) in [(x, true), (x + dx, false)] {
+            a.update(UiEvent::PointerMoved { x: to, y });
+            a.update(UiEvent::Button {
+                button: crate::app::PointerButton::Left,
+                pressed,
+            });
+        }
+    }
+    let after = a.layout();
+    let moved = |b: Option<Rect>, a: Option<Rect>| a.unwrap().x - b.unwrap().x;
+    assert!((moved(l.sidebar_edge, after.sidebar_edge) - 30.0).abs() <= 1.0 + 4.0);
+    assert!((moved(l.panel_edge, after.panel_edge) + 30.0).abs() <= 1.0 + 4.0);
+}

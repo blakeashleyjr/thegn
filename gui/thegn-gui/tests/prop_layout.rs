@@ -15,7 +15,7 @@ mod common;
 
 use proptest::prelude::*;
 use thegn_gfx::Rect;
-use thegn_gui::layout::{self, Layout, LayoutInput};
+use thegn_gui::layout::{self, Insets, Layout, LayoutInput};
 use thegn_gui::ui::tokens::{size, space};
 use thegn_ui_core::PaneId;
 use thegn_ui_core::center::{Branch, CenterTree, Dir};
@@ -114,6 +114,16 @@ struct Case {
     tree: Option<CenterTree>,
 }
 
+/// None (the desktop), or system bars and a keyboard, some of them larger than
+/// the window.
+fn insets() -> impl Strategy<Value = Insets> {
+    let edge = || prop_oneof![2 => Just(0.0f32), 3 => 0.0f32..200.0, 1 => 0.0f32..1500.0];
+    prop_oneof![
+        1 => Just(Insets::default()),
+        1 => (edge(), edge(), edge(), edge()).prop_map(|(left, top, right, bottom)| Insets { left, top, right, bottom }),
+    ]
+}
+
 fn case(allow_stack: bool) -> impl Strategy<Value = Case> {
     (
         extent(4200),
@@ -123,8 +133,9 @@ fn case(allow_stack: bool) -> impl Strategy<Value = Case> {
         side(),
         0usize..24,
         prop::option::weighted(0.9, shape(allow_stack)),
+        insets(),
     )
-        .prop_map(|(w, h, scale, sidebar, panel, tabs, sh)| {
+        .prop_map(|(w, h, scale, sidebar, panel, tabs, sh, insets)| {
             let mut next = 1;
             Case {
                 input: LayoutInput {
@@ -134,6 +145,7 @@ fn case(allow_stack: bool) -> impl Strategy<Value = Case> {
                     panel,
                     tabs,
                     bottom_band: 0.0,
+                    insets,
                 },
                 tree: sh.map(|s| build(&s, &mut next)),
             }
@@ -205,8 +217,12 @@ proptest! {
                 prop_assert!(overlap_area(a, b) == 0.0, "{an} {a:?} overlaps {bn} {b:?}");
             }
         }
-        // The window is what was asked for, floored at one pixel.
-        prop_assert_eq!((l.window.w, l.window.h), (c.input.size.0.max(1.0), c.input.size.1.max(1.0)));
+        // The window is what was asked for less the insets, floored at one pixel.
+        let whole = Rect::new(0.0, 0.0, c.input.size.0.max(1.0), c.input.size.1.max(1.0));
+        prop_assert!(inside(&l.window, &whole) && l.window.w >= 1.0 && l.window.h >= 1.0, "{:?} in {whole:?}", l.window);
+        if c.input.insets == Insets::default() {
+            prop_assert_eq!(l.window, whole);
+        }
     }
 
     /// The side zones respect their bounds, and the centre keeps its minimum
@@ -412,8 +428,8 @@ proptest! {
     /// rows hang below the window, are drawn off-screen and are hit-testable
     /// there (`Hit::PaletteItem(3)` at y = window height).
     #[test]
-    fn palette_never_leaves_the_window(w in 200u32..2400, h in 200u32..1600, s in scale(), n in 0usize..60) {
-        let window = Rect::new(0.0, 0.0, w as f32, h as f32);
+    fn palette_never_leaves_the_window(x in 0u32..300, y in 0u32..300, w in 200u32..2400, h in 200u32..1600, s in scale(), n in 0usize..60) {
+        let window = Rect::new(x as f32, y as f32, w as f32, h as f32);
         let g = layout::palette(window, s, n);
         prop_assert!(inside(&g.panel, &window), "palette panel {:?} leaves the window {:?} with {n} items", g.panel, window);
         for r in &g.items {
