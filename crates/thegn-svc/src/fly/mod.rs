@@ -495,13 +495,7 @@ impl FlyProvider {
                 row.record.state == "ready",
                 "fly: scoped create for {name} is unresolved; refusing duplicate creation"
             );
-            let machine = self
-                .verify_app_identity(&app_name(name), key.controller())
-                .await?;
-            anyhow::ensure!(
-                machine.id == row.record.instance_id,
-                "fly: scoped record for {name} does not match the live provider Machine"
-            );
+            let machine = self.owned_machine(name, &key, &row).await?;
             self.wake(name, &machine).await?;
             return Ok((false, name.to_owned()));
         }
@@ -519,6 +513,70 @@ impl FlyProvider {
         );
         let handle = self.create().await?;
         Ok((true, handle.id))
+    }
+
+    /// The live Machine behind a scoped row, proven to be the recorded one.
+    async fn owned_machine(
+        &self,
+        name: &str,
+        key: &registry::ScopedKey,
+        row: &registry::ScopedRecord,
+    ) -> Result<machines::FlyMachine> {
+        let machine = self
+            .verify_app_identity(&app_name(name), key.controller())
+            .await?;
+        anyhow::ensure!(
+            machine.id == row.record.instance_id,
+            "fly: scoped record for {name} does not match the live provider Machine"
+        );
+        Ok(machine)
+    }
+
+    /// Wake-only reopen for an attach that skips provisioning: bring the
+    /// recorded Machine to `started`, and never create one. A sandbox without a
+    /// ready scoped record is left alone, with no request sent. `on_wake` runs
+    /// before the wait when the Machine is not already running.
+    pub async fn wake_existing(&self, name: &str, on_wake: impl FnOnce()) -> Result<()> {
+        let key = self.scoped_key(name).await?;
+        let read_key = key.clone();
+        let row = off_runtime("wake ownership read", move || {
+            registry::read_scoped_at(&registry::dir(), &read_key)
+        })
+        .await?;
+        let Some(row) = row.filter(|row| row.record.state == "ready") else {
+            return Ok(());
+        };
+        if let Some(owner) = self.owner.as_deref() {
+            anyhow::ensure!(
+                row.record.owner.is_empty() || row.record.owner == owner,
+                "vps registry: sandbox name {name} is bound to a different worktree; refusing to wake it"
+            );
+        }
+        let machine = self.owned_machine(name, &key, &row).await?;
+        if !machine.is_started() {
+            on_wake();
+        }
+        self.wake(name, &machine).await
+    }
+
+    /// Whether the sandbox's Machine exists but is neither running nor booting.
+    /// Reads the Machines API only: an ssh probe could itself start a parked
+    /// Machine. A missing app or Machine is not parked.
+    pub async fn is_parked(&self, name: &str) -> Result<bool> {
+        registry::checked_name(name)?;
+        match self.first_machine(&app_name(name)).await {
+            Ok(machine) => Ok(machine
+                .is_some_and(|machine| !matches!(machine.state.as_str(), "starting" | "started"))),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<FlyGetError>(),
+                    Some(FlyGetError::Status(status)) if *status == reqwest::StatusCode::NOT_FOUND
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn get_json(&self, url: &str) -> Result<serde_json::Value> {
@@ -971,19 +1029,21 @@ impl FlyProvider {
         budget: std::time::Duration,
         poll: std::time::Duration,
     ) -> Result<()> {
-        self.wait_state_within(app, id, "started", budget, poll)
+        self.wait_state_within(app, id, &["started"], budget, poll)
             .await
+            .map(|_| ())
     }
 
-    /// Poll a machine until it reports the state `want`, within `budget`.
+    /// Poll a machine until it reports one of the states in `want`, within
+    /// `budget`. Returns the state it reported.
     async fn wait_state_within(
         &self,
         app: &str,
         id: &str,
-        want: &str,
+        want: &[&str],
         budget: std::time::Duration,
         poll: std::time::Duration,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let base = self.spec.api_base()?;
         let op_budget = crate::op_budget::OpBudget::start(budget);
         let mut last_error = None;
@@ -1000,12 +1060,14 @@ impl FlyProvider {
                 .await;
             match result {
                 None => break,
-                Some(Ok(body))
-                    if machines::parse_machine(&body).is_some_and(|m| m.state == want) =>
-                {
-                    return Ok(());
+                Some(Ok(body)) => {
+                    if let Some(machine) = machines::parse_machine(&body)
+                        && want.contains(&machine.state.as_str())
+                    {
+                        return Ok(machine.state);
+                    }
+                    last_error = None;
                 }
-                Some(Ok(_)) => last_error = None,
                 Some(Err(error)) => {
                     let retry = match error.downcast_ref::<FlyGetError>() {
                         Some(FlyGetError::Status(status)) => {
@@ -1030,7 +1092,8 @@ impl FlyProvider {
             .map(|error| format!(" (last status read failed: {error:#})"))
             .unwrap_or_default();
         Err(anyhow!(
-            "fly: machine {id} not {want} after {}s{last}",
+            "fly: machine {id} not {} after {}s{last}",
+            want.join("/"),
             budget.as_secs()
         ))
     }
@@ -1107,16 +1170,40 @@ impl FlyProvider {
         const POLL: std::time::Duration = std::time::Duration::from_secs(2);
         let app = app_name(name);
         tracing::info!(target: "thegn::fly", name, state = %machine.state, "waking parked machine");
-        if machine.state == "starting" {
-            self.wait_started(&app, &machine.id).await?;
+        // Fly refuses a start while the Machine is still stopping, so a reopen
+        // that races the idle park lets the stop settle first. Another starter
+        // (`thegn env up`, a second pane) can win between two polls: accept its
+        // progress instead of waiting for a `stopped` that is already past.
+        let settled = if machine.state == "stopping" {
+            self.wait_state_within(
+                &app,
+                &machine.id,
+                &["stopped", "starting", "started"],
+                SETTLE,
+                POLL,
+            )
+            .await?
         } else {
-            // Fly refuses a start while the Machine is still stopping, so a
-            // reopen that races the idle park lets the stop settle first.
-            if machine.state == "stopping" {
-                self.wait_state_within(&app, &machine.id, "stopped", SETTLE, POLL)
-                    .await?;
+            machine.state.clone()
+        };
+        match settled.as_str() {
+            "started" => {}
+            "starting" => self.wait_started(&app, &machine.id).await?,
+            _ => {
+                if let Err(error) = self.start(name).await {
+                    // The other starter can also win between the read and this
+                    // request; its boot is as good as ours.
+                    match self.first_machine(&app).await {
+                        Ok(Some(now))
+                            if now.id == machine.id
+                                && matches!(now.state.as_str(), "starting" | "started") =>
+                        {
+                            self.wait_started(&app, &machine.id).await?;
+                        }
+                        _ => return Err(error),
+                    }
+                }
             }
-            self.start(name).await?;
         }
         // `started` precedes sshd (the stock image reinstalls it on each boot),
         // and the caller goes straight to ssh: wait for it, as `create` does.
@@ -3435,25 +3522,29 @@ mod tests {
     }
 
     /// Reopen `name` against a fake whose Machine starts in `initial`. A
-    /// `stopping` Machine settles to `stopped` on its first status poll and
+    /// `stopping` Machine settles to `settles_to` on its first status poll and
     /// refuses a start before that; a `starting` one becomes `started` on its
-    /// second. Returns the result, the final state and the requests seen.
+    /// second. A `start_status` of 409 models losing to another starter: the
+    /// request is refused and the Machine is booting anyway. Returns the
+    /// result, the final state and the requests seen.
     async fn reopen_machine_in(
         name: &str,
         initial: &str,
+        settles_to: &str,
         start_status: u16,
     ) -> (Result<bool>, String, Vec<String>) {
         let controller = crate::vps::controller::controller_id().unwrap();
         let account = std::sync::Arc::new(Mutex::new(String::new()));
         let state = std::sync::Arc::new(Mutex::new((initial.to_owned(), 0_u32)));
         let (route_account, route_state) = (account.clone(), state.clone());
+        let settles_to = settles_to.to_owned();
         let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (base, _server) = routed_fly_server(hits.clone(), move |method, path, _| {
             let mut state = route_state.lock().unwrap();
             if method == "GET" && path.ends_with("/machines/machine-1") {
                 state.1 += 1;
                 match (state.0.as_str(), state.1) {
-                    ("stopping", _) => state.0 = "stopped".into(),
+                    ("stopping", _) => state.0 = settles_to.clone(),
                     // Not started on the first poll after a start request.
                     ("starting", polls) if polls > 1 => state.0 = "started".into(),
                     _ => {}
@@ -3473,6 +3564,9 @@ mod tests {
                 (200, row.to_string())
             } else if method == "POST" && path.ends_with("/machines/machine-1/start") {
                 if start_status != 200 {
+                    if start_status == 409 {
+                        *state = ("starting".into(), 0);
+                    }
                     (start_status, "{}".into())
                 } else if state.0 == "stopped" {
                     *state = ("starting".into(), 0);
@@ -3515,7 +3609,8 @@ mod tests {
     #[tokio::test]
     async fn reopen_starts_a_stopped_machine_and_waits_for_started() {
         let _state = thegn_core::testenv::IsolatedState::new();
-        let (result, state, hits) = reopen_machine_in("tg-wake-stopped", "stopped", 200).await;
+        let (result, state, hits) =
+            reopen_machine_in("tg-wake-stopped", "stopped", "stopped", 200).await;
         assert!(!result.unwrap(), "an existing machine is not a new one");
         assert_eq!(state, "started", "returned before started: {hits:?}");
         assert_eq!(start_posts(&hits), 1, "{hits:?}");
@@ -3524,7 +3619,8 @@ mod tests {
     #[tokio::test]
     async fn reopen_during_the_park_lets_the_stop_settle_before_starting() {
         let _state = thegn_core::testenv::IsolatedState::new();
-        let (result, state, hits) = reopen_machine_in("tg-wake-stopping", "stopping", 200).await;
+        let (result, state, hits) =
+            reopen_machine_in("tg-wake-stopping", "stopping", "stopped", 200).await;
         assert!(!result.unwrap());
         assert_eq!(state, "started");
         assert_eq!(start_posts(&hits), 1, "{hits:?}");
@@ -3534,7 +3630,7 @@ mod tests {
     async fn reopen_of_a_running_or_starting_machine_issues_no_start() {
         let _state = thegn_core::testenv::IsolatedState::new();
         for (name, initial) in [("tg-wake-run", "started"), ("tg-wake-boot", "starting")] {
-            let (result, state, hits) = reopen_machine_in(name, initial, 200).await;
+            let (result, state, hits) = reopen_machine_in(name, initial, "stopped", 200).await;
             assert!(!result.unwrap());
             assert_eq!(state, "started");
             assert_eq!(start_posts(&hits), 0, "{hits:?}");
@@ -3544,9 +3640,102 @@ mod tests {
     #[tokio::test]
     async fn reopen_reports_a_refused_start_instead_of_success() {
         let _state = thegn_core::testenv::IsolatedState::new();
-        let (result, state, hits) = reopen_machine_in("tg-wake-refused", "stopped", 422).await;
+        let (result, state, hits) =
+            reopen_machine_in("tg-wake-refused", "stopped", "stopped", 422).await;
         assert!(result.is_err(), "{hits:?}");
         assert_eq!(state, "stopped");
+        assert_eq!(start_posts(&hits), 1, "{hits:?}");
+    }
+
+    /// A second starter moved the Machine past `stopped` between two polls: the
+    /// reopen joins that boot instead of timing out or starting it again.
+    #[tokio::test]
+    async fn reopen_joins_a_start_that_wins_during_the_stop_settle() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for (name, settles_to) in [
+            ("tg-wake-join-boot", "starting"),
+            ("tg-wake-join-run", "started"),
+        ] {
+            let (result, state, hits) = reopen_machine_in(name, "stopping", settles_to, 200).await;
+            assert!(!result.unwrap());
+            assert_eq!(state, "started");
+            assert_eq!(start_posts(&hits), 0, "{hits:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_joins_a_start_that_wins_the_request_race() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (result, state, hits) =
+            reopen_machine_in("tg-wake-lost-race", "stopped", "stopped", 409).await;
+        assert!(!result.unwrap());
+        assert_eq!(state, "started");
+        assert_eq!(start_posts(&hits), 1, "{hits:?}");
+    }
+
+    #[tokio::test]
+    async fn wake_only_never_creates_and_refuses_a_foreign_owner() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits.clone(), |_, _, _| (500, "{}".into())).await;
+        let name = "tg-wake-only";
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        })
+        .with_owner("worktree-a".into());
+        provider
+            .wake_existing(name, || panic!("nothing to wake"))
+            .await
+            .unwrap();
+
+        let key = provider.scoped_key(name).await.unwrap();
+        let mut row = scoped_row(
+            name,
+            &base,
+            &provider.account().unwrap(),
+            key.controller(),
+        );
+        row.record.owner = "worktree-b".into();
+        registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
+        let error = provider.wake_existing(name, || {}).await.unwrap_err();
+        assert!(
+            error.to_string().contains("different worktree"),
+            "{error:#}"
+        );
+        assert!(hits.lock().unwrap().is_empty(), "no request may be sent");
+    }
+
+    #[tokio::test]
+    async fn only_an_existing_idle_machine_is_parked() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for (state, status, parked) in [
+            ("stopped", 200, Some(true)),
+            ("stopping", 200, Some(true)),
+            ("starting", 200, Some(false)),
+            ("started", 200, Some(false)),
+            ("destroyed", 200, Some(false)),
+            ("stopped", 404, Some(false)),
+            ("stopped", 403, None),
+        ] {
+            let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let (base, _server) = routed_fly_server(hits, move |_, _, _| {
+                let rows = serde_json::json!([{
+                    "id": "machine-1", "name": "x", "state": state,
+                    "config": {"metadata": {"managed-by": "thegn"}}
+                }]);
+                (status, rows.to_string())
+            })
+            .await;
+            let provider = FlyProvider::new(FlySpec {
+                api_base: base,
+                ..spec()
+            });
+            let seen = provider.is_parked("tg-parked").await.ok();
+            assert_eq!(seen, parked, "{state} {status}");
+        }
     }
 
     #[tokio::test]

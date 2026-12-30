@@ -735,8 +735,8 @@ pub(crate) struct SpecDrainCtx<'a> {
 /// provisioning (nix + devShell, minutes — and now host bring-up) for
 /// worktrees AHEAD of focus, in the background, so opening them is instant.
 /// Budget-safe: `provision_check` only fires when the sandbox does NOT
-/// exist yet (a list() GET) or is bare; a parked Vercel sandbox is probed with
-/// a never-resuming GET and left alone, and
+/// exist yet (a list() GET) or is bare; a parked Vercel or Fly sandbox is probed
+/// with a never-resuming GET and left alone, and
 /// `host_pending` is one DB read. Scope: active worktree only, or the whole
 /// session (workspace/all). Once per session per worktree. Background policy:
 /// a host needing install consent is DEFERRED, never prompted.
@@ -778,18 +778,7 @@ pub(crate) fn kick_eager(
         let ptx = provision_tx.clone();
         let hui = host_ui.clone();
         tokio::task::spawn_blocking(move || {
-            let provider = (!focused)
-                .then(|| crate::cmd::env::resolve_for(&cfg, Some(wt.clone())).ok())
-                .flatten()
-                .and_then(|env| cfg.env.get(&env.name).map(|e| e.provider.provider.clone()));
-            if !eager_allows(focused, provider.as_deref()) {
-                return;
-            }
-            // `Pending` only: a parked Vercel sandbox is never resumed from
-            // the background (only an explicit open buys its compute).
-            if crate::agent::provision_check(&cfg, &wt) == crate::agent::ProvisionCheck::Pending
-                || crate::host_flow::host_pending(&cfg, &wt)
-            {
+            if eager_wants(&cfg, &wt, focused) {
                 // Lock the loading screen up the moment we commit to
                 // provisioning (before the first step), so switching here can
                 // never catch a half-ready shell — the splash wins while
@@ -872,6 +861,25 @@ fn eager_failure_steps(last: &[LoadStep], err: &str) -> Vec<LoadStep> {
         steps.push(LoadStep::failed("provisioning").with_detail(err));
     }
     steps
+}
+
+/// Whether the eager pass should provision `worktree` now. Off-loop (network).
+pub(crate) fn eager_wants(
+    cfg: &thegn_core::config::Config,
+    worktree: &str,
+    focused: bool,
+) -> bool {
+    let provider = (!focused)
+        .then(|| crate::cmd::env::resolve_for(cfg, Some(worktree.to_string())).ok())
+        .flatten()
+        .and_then(|env| cfg.env.get(&env.name).map(|e| e.provider.provider.clone()));
+    if !eager_allows(focused, provider.as_deref()) {
+        return false;
+    }
+    // `Pending` only: a parked Vercel or Fly sandbox is never resumed from the
+    // background (only an explicit open buys its compute).
+    crate::agent::provision_check(cfg, worktree) == crate::agent::ProvisionCheck::Pending
+        || crate::host_flow::host_pending(cfg, worktree)
 }
 
 /// Whether the eager provisioner may front-run `provider`'s sandbox. The

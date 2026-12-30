@@ -728,8 +728,9 @@ the agent step.
   Otherwise the record is kept and destroy fails, so a second `wt rm` or
   `env reap` can finish the job. A 404 on the DELETE itself counts as done.
 - **Reopening wakes Fly.** Reopening a worktree whose Fly machine was stopped
-  while idle starts the machine and waits until ssh answers. A stock image
-  reinstalls sshd on each boot, so allow about a minute.
+  while idle starts the machine and waits until ssh answers, with or without
+  `auto_provision`. A stock image reinstalls sshd on each boot, so allow about a
+  minute. Background provisioning and git polling never start it.
 - **Fly destroy needs proof.** After the DELETE answers 2xx, thegn polls
   `GET /v1/apps/{app}` every 2 seconds for up to 30 seconds. Only a 404
   retires the record. Otherwise destroy errors, naming the app being

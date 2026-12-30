@@ -1945,7 +1945,17 @@ reaper lane.
   `started` and a reachable sshd before using the sandbox, without relying on
   Fly Proxy autostart
 - **AND** a refused or timed-out start is reported as an error, and a Machine
-  that is already `started` or `starting` is sent no start request
+  that is already `started` or `starting`, including one another starter moved
+  on while the stop settled, is sent no start request
+- **AND** a pane attach does this even with `auto_provision = false`, without
+  creating a missing Machine, while a control read never wakes one
+
+#### Scenario: Background provisioning leaves a parked Fly Machine stopped
+
+- **WHEN** the eager pass reaches an unfocused worktree whose Fly Machine is
+  `stopped` or `stopping`, or whose state cannot be read
+- **THEN** it reads that state from the Machines API without an ssh probe,
+  provisions nothing and sends no start request
 
 #### Scenario: Transient Fly startup status failures retry within the deadline
 

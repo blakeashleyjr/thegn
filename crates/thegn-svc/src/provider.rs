@@ -6517,8 +6517,8 @@ impl Provider {
 
     /// Resume a parked sandbox (`machine0` `vm_start`, `fly` start) — the
     /// explicit `thegn env up` path. Reopening a worktree wakes it elsewhere:
-    /// Fly in [`Self::ensure_exists_with_object`], machine0 and Vercel in their
-    /// pane bridges. No-op for providers without the notion. Idempotent (a
+    /// Fly in [`Self::ensure_exists_with_object`] and, when provisioning is
+    /// skipped, its pane bridge; machine0 and Vercel in their pane bridges. No-op for providers without the notion. Idempotent (a
     /// running sandbox stays running).
     pub async fn resume(&self, id: &str) -> Result<()> {
         match self {
