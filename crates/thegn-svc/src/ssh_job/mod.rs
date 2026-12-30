@@ -18,7 +18,9 @@
 //!    refuses the job with `NotStarted`, and nothing runs locally.
 //! 3. **Execution.** The recipe runs detached in its own process group with a
 //!    pidfile and a log; thegn polls with short bounded ssh calls, so a dropped
-//!    connection loses nothing.
+//!    connection loses nothing. When contact is lost for good the job is left
+//!    running, and `SshSelectedRunner::attach` (`thegn job attach`) resumes it
+//!    from the attempt file kept on this machine.
 //! 4. **Receipt.** The exit status and the tail of the log come back; a cancel
 //!    or deadline kills the remote process group.
 //!
@@ -35,7 +37,7 @@ mod tests;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +59,19 @@ const EXEC_CAP: usize = 256 * 1024;
 const MAX_EXEC_FAILURES: u32 = 5;
 /// How long a launched job may stay without a pid before it is called lost.
 const START_GRACE: Duration = Duration::from_secs(60);
+/// Attempt files with a recorded outcome are deleted after this long (the
+/// builder drops finished run directories after three days).
+const RECORDED_ATTEMPT_AGE: Duration = Duration::from_secs(7 * 86_400);
+/// Attempt files without an outcome are deleted after this long, far past the
+/// longest job deadline.
+const PENDING_ATTEMPT_AGE: Duration = Duration::from_secs(30 * 86_400);
+
+/// Where this machine keeps SSH attempts, one directory per project.
+pub fn attempts_root() -> PathBuf {
+    thegn_core::util::xdg_state_home()
+        .join("thegn")
+        .join("ssh-jobs")
+}
 
 /// Intervals and limits. The defaults suit a LAN builder; tests shrink them.
 #[derive(Debug, Clone)]
@@ -295,6 +310,63 @@ struct SshAttempt {
     recipe: Recipe,
     source: Digest,
     outcome: Option<String>,
+    /// The job's `--deadline`, so an attach keeps the same limit.
+    #[serde(default)]
+    deadline_secs: Option<u64>,
+    /// When that limit runs out, in Unix milliseconds.
+    #[serde(default)]
+    deadline_at_ms: Option<i64>,
+}
+
+/// An attempt id has the shape `new_job_id` gives it; anything else is never
+/// turned into a path or a remote argument.
+fn is_attempt_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// The completion an attempt file's `outcome` records.
+fn recorded_completion(outcome: &str) -> Option<SelectedCompletion> {
+    match outcome.split_once(':') {
+        Some(("exited", code)) => code.parse().ok().map(SelectedCompletion::Exited),
+        Some(("signalled", signal)) => signal.parse().ok().map(SelectedCompletion::Signalled),
+        None if outcome == "cancelled" => Some(SelectedCompletion::Cancelled),
+        None if outcome == "timed-out" => Some(SelectedCompletion::TimedOut),
+        _ => None,
+    }
+}
+
+/// Best-effort removal of old attempt files in one project's directory.
+fn prune_attempts(dir: &std::path::Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(age) = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+        else {
+            continue;
+        };
+        let expired = age >= PENDING_ATTEMPT_AGE
+            || (age >= RECORDED_ATTEMPT_AGE
+                && std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<SshAttempt>(&bytes).ok())
+                    .is_some_and(|attempt| attempt.outcome.is_some()));
+        if expired && let Err(error) = std::fs::remove_file(&path) {
+            tracing::debug!(%error, path = %path.display(), "ssh job: cannot prune an attempt");
+        }
+    }
 }
 
 impl SshSelectedRunner {
@@ -327,10 +399,7 @@ impl SshSelectedRunner {
                 .join("jobs")
                 .join("ssh-stage")
                 .join(format!("{}.git", spec.project)),
-            attempt_dir: thegn_core::util::xdg_state_home()
-                .join("thegn")
-                .join("ssh-jobs")
-                .join(&spec.project),
+            attempt_dir: attempts_root().join(&spec.project),
             project: spec.project,
             target: spec.target,
             max_heavy: spec.max_heavy as usize,
@@ -342,6 +411,118 @@ impl SshSelectedRunner {
             builder_config: None,
             exact_source: None,
         })
+    }
+
+    /// Rebuild the runner that launched `attempt_id` from its attempt file
+    /// under `root` ([`attempts_root`]), with no configuration needed. It is
+    /// for [`attach`](Self::attach): it has no worktree to submit.
+    pub fn from_attempt(root: &std::path::Path, attempt_id: &str) -> anyhow::Result<Self> {
+        if !is_attempt_id(attempt_id) {
+            anyhow::bail!("{attempt_id:?} is not an SSH attempt id");
+        }
+        let unknown = || {
+            anyhow::anyhow!(
+                "no SSH attempt {attempt_id} on this machine under {}",
+                root.display()
+            )
+        };
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(unknown()),
+            Err(error) => return Err(error.into()),
+        };
+        let file = format!("{attempt_id}.json");
+        for entry in entries {
+            let dir = entry?.path();
+            let path = dir.join(&file);
+            if !path.is_file() {
+                continue;
+            }
+            let attempt: SshAttempt = serde_json::from_slice(&std::fs::read(&path)?)?;
+            if attempt.attempt_id != attempt_id
+                || attempt.remote_id != attempt_id
+                || dir.file_name() != Some(std::ffi::OsStr::new(&attempt.project))
+            {
+                anyhow::bail!("the attempt file {} does not match its name", path.display());
+            }
+            let env = attempt
+                .runner
+                .strip_prefix("ssh-")
+                .unwrap_or(&attempt.runner)
+                .to_owned();
+            let mut runner = Self::new(SshRunnerSpec {
+                env,
+                project: attempt.project,
+                target: attempt.target,
+                max_heavy: 1,
+                root: PathBuf::new(),
+            })
+            .map_err(|why| anyhow::anyhow!("the attempt's builder cannot be used: {why}"))?;
+            runner.target_key = attempt.target_key;
+            runner.attempt_dir = dir;
+            return Ok(runner);
+        }
+        Err(unknown())
+    }
+
+    /// Resume an attempt from its run files on the builder and return its
+    /// receipt and `--deadline` seconds. A recorded outcome is returned as is.
+    /// A job still running is followed like a fresh one: a cancel or its
+    /// original deadline stops it, and lost contact leaves it running.
+    pub fn attach(
+        &self,
+        attempt_id: &str,
+        cancel: &SelectedCancel,
+    ) -> anyhow::Result<(SelectedJobResult, u64)> {
+        if !is_attempt_id(attempt_id) {
+            anyhow::bail!("{attempt_id:?} is not an SSH attempt id");
+        }
+        let attempt = self.load_attempt(attempt_id)?;
+        if attempt.outcome.as_deref() == Some("refused") {
+            anyhow::bail!("attempt {attempt_id} never started: the builder refused it");
+        }
+        let deadline_secs = attempt.deadline_secs.unwrap_or_default();
+        let polled = self.poll(attempt_id);
+        if let Some(recorded) = attempt.outcome.as_deref().and_then(recorded_completion) {
+            let (tail, truncated) = match &polled {
+                Some(polled) if polled.state != RunState::Missing => polled.log(),
+                _ => (
+                    "thegn: the builder's log could not be read\n".to_owned(),
+                    false,
+                ),
+            };
+            let result = self.attempt_receipt(
+                attempt_id,
+                attempt.recipe,
+                &attempt.source,
+                recorded,
+                tail,
+                truncated,
+            );
+            return Ok((result, deadline_secs));
+        }
+        // The deadline bounds a job that is (or may be) still running; one that
+        // already ended reports what happened, however late the attach is.
+        let ended = polled
+            .as_ref()
+            .is_some_and(|p| !matches!(p.state, RunState::Starting | RunState::Running));
+        let remaining = match attempt.deadline_at_ms {
+            Some(at) if !ended => Duration::from_millis(
+                u64::try_from(at.saturating_sub(thegn_core::util::now_ms())).unwrap_or(0),
+            ),
+            _ => Duration::MAX,
+        };
+        let (result, stopped) = self.follow(
+            attempt.recipe,
+            &attempt.source,
+            attempt_id,
+            remaining,
+            cancel,
+        );
+        if stopped && result.completion != SelectedCompletion::Indeterminate {
+            self.clean(attempt_id);
+        }
+        Ok((result, deadline_secs))
     }
 
     /// Use other `ssh` and `git` executables (tests point these at scripts).
@@ -703,13 +884,9 @@ impl SshSelectedRunner {
         let mut failures = 0u32;
         let mut failing_since: Option<Instant> = None;
         let mut last: Option<Polled> = None;
+        let resume = format!("resume with `thegn job attach {job}`");
         let finish = |completion: SelectedCompletion, polled: Option<&Polled>, note: &str| {
-            let (mut tail, truncated) = polled.map_or((String::new(), false), |p| {
-                (
-                    String::from_utf8_lossy(&p.tail).into_owned(),
-                    p.truncated || p.size > p.tail.len() as u64,
-                )
-            });
+            let (mut tail, truncated) = polled.map_or((String::new(), false), Polled::log);
             if !note.is_empty() {
                 if !tail.is_empty() && !tail.ends_with('\n') {
                     tail.push('\n');
@@ -726,9 +903,7 @@ impl SshSelectedRunner {
                     recipe,
                     source,
                     SelectedCompletion::Indeterminate,
-                    format!(
-                        "{tail}thegn: terminal result could not be persisted; recovery is pending\n"
-                    ),
+                    format!("{tail}thegn: terminal result could not be persisted; {resume}\n"),
                     truncated,
                 );
             }
@@ -751,7 +926,7 @@ impl SshSelectedRunner {
                         finish(
                             SelectedCompletion::Indeterminate,
                             Some(polled),
-                            "thegn: exit status is unproven; recovery is pending",
+                            &format!("thegn: exit status is unproven; {resume}"),
                         ),
                         true,
                     );
@@ -770,7 +945,7 @@ impl SshSelectedRunner {
                     finish(
                         SelectedCompletion::Indeterminate,
                         polled.as_ref(),
-                        "thegn: cancellation is unconfirmed; recovery is pending",
+                        &format!("thegn: cancellation is unconfirmed; {resume}"),
                     ),
                     stopped,
                 );
@@ -791,7 +966,7 @@ impl SshSelectedRunner {
                         finish(
                             SelectedCompletion::Indeterminate,
                             Some(polled),
-                            "thegn: exit status is unproven; recovery is pending",
+                            &format!("thegn: exit status is unproven; {resume}"),
                         ),
                         true,
                     );
@@ -810,7 +985,7 @@ impl SshSelectedRunner {
                     finish(
                         SelectedCompletion::Indeterminate,
                         polled.as_ref(),
-                        "thegn: deadline stop is unconfirmed; recovery is pending",
+                        &format!("thegn: deadline stop is unconfirmed; {resume}"),
                     ),
                     stopped,
                 );
@@ -821,14 +996,18 @@ impl SshSelectedRunner {
                     let since = *failing_since.get_or_insert_with(Instant::now);
                     if failures >= MAX_EXEC_FAILURES && since.elapsed() >= self.timing.lost_contact
                     {
-                        let stopped = self.stop(job);
+                        // Never kill on lost contact: the build survives a
+                        // sleep or a network drop, and `attach` picks it up.
                         return (
                             finish(
                                 SelectedCompletion::Indeterminate,
                                 last.as_ref(),
-                                "thegn: lost contact with the builder; the job may still be running",
+                                &format!(
+                                    "thegn: lost contact with the builder; the job was left \
+                                     running; {resume}"
+                                ),
                             ),
-                            stopped,
+                            false,
                         );
                     }
                 }
@@ -847,7 +1026,7 @@ impl SshSelectedRunner {
                                 finish(
                                     SelectedCompletion::Indeterminate,
                                     Some(&polled),
-                                    "thegn: exit status is unproven; recovery is pending",
+                                    &format!("thegn: exit status is unproven; {resume}"),
                                 ),
                                 true,
                             );
@@ -1032,6 +1211,16 @@ impl Polled {
     }
 }
 
+impl Polled {
+    /// The log tail as text, and whether earlier output is missing from it.
+    fn log(&self) -> (String, bool) {
+        (
+            String::from_utf8_lossy(&self.tail).into_owned(),
+            self.truncated || self.size > self.tail.len() as u64,
+        )
+    }
+}
+
 impl SshSelectedRunner {
     /// Submit the operator-owned lane verifier command against this runner's
     /// exact commit. This entry point is separate from `SelectedRunner::submit`
@@ -1204,7 +1393,13 @@ impl SshSelectedRunner {
             recipe,
             source: source.clone(),
             outcome: None,
+            deadline_secs: Some(deadline.as_secs()),
+            deadline_at_ms: Some(
+                thegn_core::util::now_ms()
+                    .saturating_add(i64::try_from(deadline.as_millis()).unwrap_or(i64::MAX)),
+            ),
         };
+        prune_attempts(&self.attempt_dir, SystemTime::now());
         self.save_attempt(&attempt)
             .map_err(|error| not_started(format!("cannot persist SSH attempt: {error:#}")))?;
         let launched = match self.exec(&scripts::launch(), &args, self.timing.launch_timeout) {
@@ -1219,7 +1414,8 @@ impl SshSelectedRunner {
                         source,
                         SelectedCompletion::Indeterminate,
                         format!(
-                            "thegn: refusal could not be persisted ({persist:#}); recovery is pending\n"
+                            "thegn: ssh did not run, so nothing started, but that could not be \
+                             recorded ({persist:#})\n"
                         ),
                         false,
                     ));
@@ -1227,19 +1423,17 @@ impl SshSelectedRunner {
                 return Err(not_started(format!("cannot run ssh: {error}")));
             }
             Err(exec::ExecError::Supervision(error)) => {
-                // The job may have started. Fence it (a confirmed stop releases
-                // the queue slot) but keep the attempt and its remote status
-                // files: nothing reattaches yet, so an unsupervised recipe must
-                // not keep running.
+                // The job may have started. Leave it, its queue slot and its
+                // status files for `attach`.
                 pending.armed = false;
-                let _stopped = self.stop(&job);
                 return Ok(self.attempt_receipt(
                     &job,
                     recipe,
                     source,
                     SelectedCompletion::Indeterminate,
                     format!(
-                        "thegn: launch supervision failed ({error}); the job may have started\n"
+                        "thegn: launch supervision failed ({error}); the job may have started; \
+                         check it with `thegn job attach {job}`\n"
                     ),
                     false,
                 ));
@@ -1257,7 +1451,8 @@ impl SshSelectedRunner {
                         source,
                         SelectedCompletion::Indeterminate,
                         format!(
-                            "thegn: refusal could not be persisted ({error:#}); recovery is pending\n"
+                            "thegn: the builder refused to start the job, but that could not be \
+                             recorded ({error:#})\n"
                         ),
                         false,
                     ));
@@ -1267,10 +1462,9 @@ impl SshSelectedRunner {
                 )));
             }
             LaunchOutcome::Unproven => {
-                // The recipe may have started; preserve its remote files and
-                // let a later recovery inspect this exact attempt.
+                // The recipe may have started: a lost reply is lost contact,
+                // so leave it running for `attach`.
                 pending.armed = false;
-                let _stopped = self.stop(&job);
                 let why = if launched.timed_out {
                     "timed out".to_owned()
                 } else {
@@ -1281,7 +1475,10 @@ impl SshSelectedRunner {
                     recipe,
                     source,
                     SelectedCompletion::Indeterminate,
-                    format!("thegn: the launch call failed ({why}); the job may have started\n"),
+                    format!(
+                        "thegn: the launch call failed ({why}); the job may have started; check \
+                         it with `thegn job attach {job}`\n"
+                    ),
                     false,
                 ));
             }

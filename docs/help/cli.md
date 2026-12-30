@@ -1025,8 +1025,17 @@ with a scrubbed environment and private home. SSH runs under the builder's SSH
 login environment and home, with `THEGN_SELECTED_JOB=1`; the SSH host's login
 configuration and files are inside this trust boundary. `thegn job run` refuses
 to start inside such a job. SSH receipts for dispatched attempts include a
-persisted attempt ID; when an outcome is unproven, keep that ID and do not
-resubmit while the builder's status files remain available for recovery.
+persisted attempt ID; when an outcome is unproven, do not resubmit: run
+`thegn job attach <attempt-id>` first.
+
+`thegn job attach <attempt-id>` resumes an SSH attempt from the run files on the
+builder, prints the receipt and exits with the job's exit code. It works from
+any directory on the machine that submitted the job. An outcome already recorded
+there is returned again, without the log if the builder no longer has it. A job
+still running is followed until it ends; Ctrl-C cancels it, and it is stopped if
+its original `--deadline` has run out. Attempt files are pruned when a later job
+of the same project starts: after 7 days with a recorded outcome, else after 30.
+
 `thegn job route [--json]` prints where this project's recipes run and why
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
@@ -1040,8 +1049,11 @@ Provider tokens stay on this machine and never reach the recipe. `--deadline`
 Ctrl-C cancels the job: Sprites stops the recipe's process tree, while SSH
 confirms the builder stopped its remote process group before reporting
 cancellation and keeps the builder queue slot when it cannot confirm
-termination. SSH jobs do not reattach after thegn restarts; an interrupted or
-unreachable job is reported as indeterminate. Vercel
+termination. When contact with an SSH builder is lost, the job is left running
+and reported as indeterminate, with the `thegn job attach` command that resumes
+it. Its `--deadline` is enforced only while `job run` or `job attach` is
+watching, and it holds its builder queue slot until it ends. Nothing reattaches
+on its own after thegn restarts. Vercel
 honours a cancel only before dispatch, so an interrupted Vercel run waits for
 the recipe to end or reach its deadline. The receipt shows the completion, the
 source digest, the duration and an estimated cost from the runner's ledger, and

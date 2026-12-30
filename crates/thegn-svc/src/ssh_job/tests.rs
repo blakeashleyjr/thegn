@@ -728,7 +728,7 @@ fn a_launch_reply_proves_a_start_only_when_it_says_so() {
 }
 
 #[test]
-fn a_dropped_launch_response_is_fenced_before_the_queue_slot_is_released() {
+fn a_dropped_launch_response_leaves_the_job_running_for_attach() {
     if cfg!(windows) {
         return;
     }
@@ -756,10 +756,18 @@ fn a_dropped_launch_response_is_fenced_before_the_queue_slot_is_released() {
     )
     .unwrap();
     assert_eq!(result.completion, SelectedCompletion::Indeterminate);
-    assert_eq!(
-        std::fs::read_dir(rig.base().join("queue")).unwrap().count(),
-        0,
-        "a confirmed stop releases the slot after the dropped response"
+    let id = result.attempt_id.expect("attempt id");
+    assert!(
+        result.log_tail.contains(&format!("thegn job attach {id}")),
+        "{}",
+        result.log_tail
+    );
+    assert!(
+        !rig.base()
+            .join("runs/demo")
+            .join(&id)
+            .join("cancel")
+            .exists()
     );
 }
 
@@ -1562,4 +1570,112 @@ fn the_gate_reply_parses_each_figure_and_drops_garbage() {
     );
     let junk = GateReading::parse("FREE_RAM_KB many\nFREE_KB\nLOAD1 nan\n");
     assert_eq!(junk, GateReading::default());
+}
+
+/// The runner a new process gets for `thegn job attach`.
+fn reopened(rig: &Rig, id: &str) -> SshSelectedRunner {
+    SshSelectedRunner::from_attempt(&rig.attempts, id)
+        .unwrap()
+        .with_programs(rig.ssh.display().to_string(), "git")
+        .with_timing(fast())
+}
+
+/// Submit with every poll dropped until contact is lost, then restore contact
+/// and return the attempt id.
+fn lose_contact(rig: &Rig) -> String {
+    rig.drop_poll_replies();
+    let mut timing = fast();
+    timing.lost_contact = Duration::from_millis(200);
+    let runner = rig
+        .runner()
+        .with_attempt_dir(rig.attempts.join("demo"))
+        .with_timing(timing);
+    let result = submit(&runner, rig, Duration::from_secs(60), &SelectedCancel::new()).unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Indeterminate);
+    let id = result.attempt_id.expect("attempt id");
+    assert!(
+        result.log_tail.contains(&format!("thegn job attach {id}")),
+        "{}",
+        result.log_tail
+    );
+    std::fs::remove_file(rig.home.join("drop-poll")).unwrap();
+    id
+}
+
+#[test]
+fn lost_contact_leaves_the_job_running_and_attach_returns_its_result() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(
+        "#!/bin/sh\necho before\nwhile [ ! -e \"$HOME/go\" ]; do sleep 0.1; done\n\
+         echo after-reconnect\nexit 7\n",
+    );
+    let id = lose_contact(&rig);
+    let remote = rig.base().join("runs/demo").join(&id);
+    assert!(!remote.join("cancel").exists(), "the job was not stopped");
+    assert!(!remote.join("exit").exists(), "the job is still running");
+    std::fs::write(rig.home.join("go"), "").unwrap();
+    let (result, deadline_secs) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(7));
+    assert!(
+        result.log_tail.contains("after-reconnect"),
+        "{}",
+        result.log_tail
+    );
+    assert_eq!(deadline_secs, 60);
+}
+
+#[test]
+fn attach_reads_an_exit_file_and_then_the_recorded_outcome() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new("#!/bin/sh\nexit 3\n");
+    let id = lose_contact(&rig);
+    let exit = rig.base().join("runs/demo").join(&id).join("exit");
+    let until = Instant::now() + Duration::from_secs(30);
+    while !exit.is_file() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (result, _) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(result.completion, SelectedCompletion::Exited(3));
+    // The builder is gone; the recorded outcome still answers.
+    write_exec(&rig.ssh, "#!/bin/sh\nexit 255\n");
+    let (again, _) = reopened(&rig, &id)
+        .attach(&id, &SelectedCancel::new())
+        .unwrap();
+    assert_eq!(again.completion, SelectedCompletion::Exited(3));
+}
+
+#[test]
+fn attach_refuses_an_unknown_or_path_like_attempt_id() {
+    let dir = TempDir::new().unwrap();
+    for id in ["", "../x", "-1", "0001-a-0"] {
+        assert!(
+            SshSelectedRunner::from_attempt(dir.path(), id).is_err(),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn old_attempt_files_are_pruned_and_recent_ones_kept() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("0001-a-0.json");
+    let other = dir.path().join("notes.txt");
+    std::fs::write(&file, "{}").unwrap();
+    std::fs::write(&other, "keep").unwrap();
+    let day = Duration::from_secs(86_400);
+    let now = std::time::SystemTime::now();
+    // Unreadable as an attempt, so it counts as pending.
+    prune_attempts(dir.path(), now + day * 8);
+    assert!(file.is_file());
+    prune_attempts(dir.path(), now + day * 31);
+    assert!(!file.exists());
+    assert!(other.is_file());
 }
