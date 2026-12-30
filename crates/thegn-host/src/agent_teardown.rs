@@ -661,10 +661,7 @@ mod tests {
         assert!(destroy(None, &clock).is_err());
         assert!(destroy(Some(&mut unconfirmed), &clock).is_err());
         assert_eq!(unconfirmed.destroys, 1);
-        assert_eq!(
-            journal::read_initial_result("tg-a").unwrap(),
-            Some(attempt)
-        );
+        assert_eq!(journal::read_initial_result("tg-a").unwrap(), Some(attempt));
 
         let mut confirmed = FakeOps::default();
         assert_eq!(destroy(Some(&mut confirmed), &clock), Ok(()));
