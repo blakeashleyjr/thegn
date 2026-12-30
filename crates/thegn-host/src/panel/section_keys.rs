@@ -147,8 +147,8 @@ const ISSUES: &[SectionKey] = &[
 const NOTIFICATIONS: &[SectionKey] = &[
     // `x`, not `r` — the old hint advertised a key that did nothing. Labels
     // match the section body's own hint row: `x` marks read, `d` DELETES.
-    k('y', "y", "approve"),
-    k('n', "n", "reject"),
+    danger('y', "y", "approve"),
+    danger('n', "n", "reject"),
     k('x', "x", "read"),
     k('d', "d", "delete"),
     // `a` and `g` are handled here but were never advertised. `a` is the only

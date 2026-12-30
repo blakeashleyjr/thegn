@@ -930,6 +930,7 @@ mod tests {
             load1_milli: 2500,
             load1_available: true,
             disk_free_bytes: 40 * 1024 * 1024 * 1024,
+            disk_free_available: true,
             containers_running: 3,
         };
         assert_eq!(
@@ -947,6 +948,7 @@ mod tests {
             load1_milli: 0,
             load1_available: false,
             disk_free_bytes: 0,
+            disk_free_available: false,
             containers_running: 0,
         };
         assert!(headroom_line(&sample).contains("load unavailable"));

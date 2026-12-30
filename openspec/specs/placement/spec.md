@@ -213,6 +213,40 @@ overcommit ceiling computed from an unknown base is meaningless.
 - **THEN** packing skips it with reason `UnknownSpec` while a dedicated
   request may still choose it
 
+### Requirement: Hosts below their disk floor take no new placements
+
+thegn SHALL treat a host whose latest probe measured less than 2 GiB of free
+disk as having no capacity: it MUST be ineligible for both packed and
+dedicated placement with reason `DiskFloor`, regardless of its CPU, memory,
+ownership, or whether it has a capacity spec. Isolation and zone reasons SHALL
+still be reported first. A host whose free disk was not measured MUST NOT be
+excluded for this reason. Worktrees already placed on the host keep their
+placement.
+
+#### Scenario: A nearly full host with idle memory is skipped
+
+- **WHEN** a host has ample available memory and 1 GiB of free disk
+- **THEN** the placement plan skips it with outcome `disk_floor` and considers
+  the remaining hosts
+
+#### Scenario: A config-only host is judged by its first live probe
+
+- **WHEN** a host declared only in config has no stored state and its first
+  live probe reports 1 GiB of free disk
+- **THEN** the placement plan skips it with outcome `disk_floor`
+
+#### Scenario: A provisioned host measured below the floor is refused
+
+- **WHEN** autoscale creates a managed host and a stored sample already
+  measures it below the disk floor
+- **THEN** no new reservation is made on it and the decision trace lists it
+  with outcome `disk_floor`
+
+#### Scenario: An unmeasured disk does not exclude a host
+
+- **WHEN** a host's probe reported no free-disk figure
+- **THEN** the disk floor does not affect its eligibility
+
 ### Requirement: Dedicated placements prefer the smallest ready empty host
 
 When several empty hosts are eligible for a dedicated placement, thegn SHALL
@@ -1037,6 +1071,9 @@ stage and verify the pinned source commit on the configured builder. After the
 job is admitted to the builder queue and before launching its recipe, thegn
 SHALL check each enabled `[env.<name>.builder]` resource floor. A floor that is
 below its minimum, or whose measurement cannot be read, MUST refuse the recipe.
+The free-disk floor SHALL default to 10 GiB, including when the environment has
+no `builder` table, and an explicit `0` SHALL disable it. A free-disk refusal
+SHALL name the next step.
 The job receipt SHALL report the recipe's observed exit status.
 Before sending the launch request, the SSH runner SHALL persist the attempt ID,
 runner and builder binding, recipe, pinned source digest, and remote job ID.
@@ -1052,6 +1089,18 @@ remote status files SHALL be retained for recovery.
 - **WHEN** an admitted SSH job's builder reports a resource value below its
   configured floor, or omits that measurement
 - **THEN** thegn refuses to launch the recipe and reports the refusal
+
+#### Scenario: Unconfigured builder is low on disk
+
+- **WHEN** an environment sets no disk floor and its builder reports less than
+  10 GiB free
+- **THEN** thegn refuses to launch the recipe, and the refusal says to free
+  space on the builder or lower `min_free_disk_mib`
+
+#### Scenario: Disk floor is disabled
+
+- **WHEN** `min_free_disk_mib = 0` is set and the builder is low on disk
+- **THEN** the disk floor does not refuse the recipe
 
 #### Scenario: Pinned source changes before dispatch
 
@@ -1091,7 +1140,8 @@ host taking precedence over inline SSH settings. The local staged Git repository
 and remote job state SHALL be owner-only. A reused checkout SHALL remove nested
 untracked Git repositories while preserving timestamps for unchanged tracked
 files. Thegn SHALL release an admitted queue slot only after the recipe exits or
-the remote process group is confirmed stopped. SSH recipes inherit the builder's
+the remote process group is confirmed stopped. Queue admission MUST NOT expire a
+stale entry whose job is marked running and has a live process. SSH recipes inherit the builder's
 login environment and home, and SSH jobs do not reattach after thegn restarts.
 When the builder's `ps` reports session IDs, stop confirmation SHALL match both
 the process group and session; when session IDs are unavailable, it SHALL match
@@ -1102,6 +1152,12 @@ the process group alone.
 - **WHEN** an SSH placement names a usable `[host.<name>]` whose target differs
   from the inline SSH target
 - **THEN** dispatch and `job route` use the named host's target and jump host
+
+#### Scenario: The builder wakes while a job is running
+
+- **WHEN** a running job's queue entry is stale because the builder slept, and
+  another job asks for admission
+- **THEN** the running job keeps its slot while its process is alive
 
 #### Scenario: A launched process cannot be confirmed stopped
 

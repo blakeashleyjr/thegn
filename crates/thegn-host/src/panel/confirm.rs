@@ -49,6 +49,16 @@ pub const GUARDED: &[(Section, char, GuardKind)] = &[
         'a',
         GuardKind::Menu("notifications-clear-all"),
     ),
+    (
+        Section::Notifications,
+        'y',
+        GuardKind::Menu("approval-approve"),
+    ),
+    (
+        Section::Notifications,
+        'n',
+        GuardKind::Menu("approval-reject"),
+    ),
     (Section::Sandbox, 's', GuardKind::Menu("sandbox-stop")),
     (Section::Sandbox, 'r', GuardKind::Menu("sandbox-restart")),
     (Section::Environments, 'x', GuardKind::Menu("env-remove")),

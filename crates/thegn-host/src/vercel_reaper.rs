@@ -697,6 +697,7 @@ mod tests {
             vcpus: Some(2),
             region: None,
             created_at_ms,
+            expires_at_ms: None,
             tags: BTreeMap::from([("thegn-controller".to_string(), "ctl-1".to_string())]),
             cwd: None,
         }

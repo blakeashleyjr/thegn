@@ -115,6 +115,49 @@ non-zero with a diagnostic when it cannot.
 - **THEN** every file under `/data` is owned by uid 1000
 - **AND** the running server can create a worktree in the clone
 
+### Requirement: Secrets stay out of process environments
+
+While they run as root, the entrypoint and `/bin/thegn-admin` SHALL remove
+credential-shaped variables from the environment before they start `thegn` and
+SHALL pass them through an inherited pipe instead. `/bin/thegn-admin` started as
+uid 1000 SHALL refuse to run when such a variable has a value. `thegn` SHALL
+read the pipe once, before it starts any thread, close it, and resolve
+`env:NAME` references to the passed values as if they had been in its
+environment. `thegn` SHALL refuse to start when the pipe is named but unusable,
+without printing any value.
+
+`thegn` SHALL NOT place the passed values in its own environment, so a child does
+not inherit them. It SHALL pass them to its own provider commands through a
+private descriptor. It MAY set the GitHub token variables on a `gh` command, and
+a variable that configuration passes through by name on a pane or sandbox. A
+named profile SHALL drop passed credentials under the same rules as inherited
+ones.
+
+#### Scenario: Same-uid process scans the process table
+
+- **WHEN** the container runs with a seal key and a provider token set as
+  environment variables
+- **AND** a uid-1000 process that was not itself given them reads every
+  `/proc/<pid>/environ`
+- **THEN** neither value appears in any of them
+
+#### Scenario: Handed-off seal key
+
+- **WHEN** `[secrets].key_source` is `env:THEGN_SEAL_KEY` and the key arrives
+  through the pipe
+- **THEN** managed secrets are sealed and unsealed with it
+
+#### Scenario: Server child inherits no secret
+
+- **WHEN** the server holds a passed seal key and provider token and runs Git
+- **THEN** neither value is in the Git process's environment
+- **AND** a provider request still authenticates with the passed token
+
+#### Scenario: Admin command as the service uid
+
+- **WHEN** `thegn-admin` starts as uid 1000 with a passed secret's variable set
+- **THEN** it names the variable, exits non-zero, and does not start `thegn`
+
 ### Requirement: First-boot server configuration
 
 When the host sets `THEGN_CONFIG_SEED` and `/data/.config/thegn/config.toml`

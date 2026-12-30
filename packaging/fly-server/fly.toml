@@ -1,9 +1,8 @@
 # Fly.io recipe for the host-neutral thegn server image (RT-30).
 #
 # This app intentionally declares no [[services]] or [http_service] and allocates
-# no public IP addresses. Clients reach the server through its outbound Iroh
-# relay connection ([serve.iroh] in the seed below), and the top-level [checks]
-# entries probe it over 6PN.
+# no public IP addresses. Clients reach the machine through its outbound Iroh
+# relay connection; the top-level [checks] entries probe it over 6PN.
 #
 # Required one-time provisioning (see docs/nix-packages.md):
 #   fly apps create thegn-server
@@ -15,8 +14,8 @@
 #
 # The sealed-store key source is the Fly secret THEGN_SEAL_KEY, selected in
 # /data/.config/thegn/config.toml as [secrets] key_source =
-# "env:THEGN_SEAL_KEY". The THEGN_CONFIG_SEED below writes that file on first
-# boot.
+# "env:THEGN_SEAL_KEY". The image copies its packaged seed on first boot;
+# THEGN_CONFIG_SEED is a matching fallback. Existing volume config is preserved.
 app = "thegn-server"
 primary_region = "iad"
 kill_signal = "SIGTERM"
@@ -25,19 +24,21 @@ kill_timeout = "30s"
 [build]
 image = "registry.fly.io/thegn-server:replace-with-release-tag"
 
-# The entrypoint writes THEGN_CONFIG_SEED to /data/.config/thegn/config.toml
-# only when that file does not exist. Later edits on the volume win; changing the
-# seed does not update an existing file. Never put secrets here.
 [env]
-# Relay mode is dev-channel only until THE-3155 graduates it; on stable this
-# seed stops `thegn serve` from starting. `thegn-admin` needs the same channel.
+# Relay mode is dev-channel only until THE-3155 graduates the listener.
 THEGN_CHANNEL = "dev"
-# relay = "n0" uses n0's public relays, which see connection metadata (IP
-# addresses, timing, volume) but not content. For your own relay, use
-# relay = "custom" and relay_urls = ["https://relay.example.com"].
+# Config shipped in the server image, copied only when no volume config exists.
+THEGN_SERVER_SEED_CONFIG = "/etc/thegn/fly-server.toml"
+# Matching fallback for hosts that configure the image directly. Never put
+# secrets here; later edits on the volume win over either seed.
 THEGN_CONFIG_SEED = """
+projects_dir = "/data/repos"
+
 [daemon]
 idle_exit_secs = 0
+
+[secrets]
+key_source = "env:THEGN_SEAL_KEY"
 
 [serve]
 health_bind = "[::]:8080"
@@ -45,9 +46,6 @@ health_bind = "[::]:8080"
 [serve.iroh]
 listen = "relay"
 relay = "n0"
-
-[secrets]
-key_source = "env:THEGN_SEAL_KEY"
 """
 
 [mounts]

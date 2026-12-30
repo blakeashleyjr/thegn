@@ -8,14 +8,16 @@
 default and validated by `config validate` and serve startup. When non-empty,
 `thegn serve` SHALL bind a separate listener serving only `GET /health` and
 `GET /ready`; every other path, including control API, browser bundle, pairing,
-and gRPC routes, SHALL be absent from that listener. The listener SHALL stop on
-the serve shutdown token.
+and gRPC routes, SHALL be absent from that listener. The listener SHALL start
+before Iroh relay setup so it can report a relay that is down at boot, and SHALL
+stop on the serve shutdown token.
 
 `GET /health` SHALL report liveness. `GET /ready` SHALL return HTTP 503 unless
-the state database answers a query, the daemon is accepting sessions and not
-shutting down, and every configured Iroh relay is connected; an unconfigured or
-disabled relay is not a readiness failure. The probe listener SHALL never grant
-access to privileged control handlers or pairing credentials.
+the state database answers a query, the control listeners have finished
+starting, the daemon is accepting sessions and not shutting down, and every
+configured Iroh relay is connected; an unconfigured or disabled relay is not a
+readiness failure. The probe listener SHALL never grant access to privileged
+control handlers or pairing credentials.
 
 #### Scenario: Health listener serves only its two routes
 
@@ -34,6 +36,13 @@ access to privileged control handlers or pairing credentials.
 - **WHEN** the database and daemon are ready and the relay is ready or not
   configured
 - **THEN** `/ready` returns HTTP 200
+
+#### Scenario: Not ready while the control listeners start
+
+- **WHEN** the health listener is up but a control listener is still starting,
+  for example while the Iroh identity is being read
+- **THEN** `/health` returns HTTP 200 and `/ready` returns HTTP 503 with the
+  daemon marked not ready
 
 ### Requirement: Host-neutral server operating contract
 
@@ -61,15 +70,27 @@ RT-48.
 no public IP allocations, a 40 GB `/data` volume with `snapshot_retention = 14`,
 an always-restart policy, top-level HTTP checks over 6PN for `/health` and
 `/ready`, and the Fly secret as the first sealed-store key source. The recipe
-SHALL enable exactly one remote listener, the Iroh listener in relay mode, and
-SHALL select the dev channel while relay mode is dev-channel only. The runbook
-SHALL document pairing a client over that listener. CI SHALL run
-`fly config validate` against the recipe.
+SHALL enable exactly one remote listener, the Iroh relay listener, through a
+seed config that the server image copies to `/data` only when no config exists
+there, and SHALL select the dev channel while relay mode is dev-only. The
+control backend SHALL stay on loopback. The runbook SHALL document pairing a
+client over that listener. CI SHALL run `fly config validate` against the
+recipe.
 
 #### Scenario: Validate the Fly recipe
 
 - **WHEN** CI validates `packaging/fly-server/fly.toml`
 - **THEN** `fly config validate` accepts the recipe
+
+#### Scenario: First boot on an empty volume
+
+- **WHEN** the machine boots the recipe with no config on `/data`
+- **THEN** the seed config is written there and `serve` starts the relay listener
+
+#### Scenario: Existing config
+
+- **WHEN** `/data/.config/thegn/config.toml` already exists
+- **THEN** the image leaves it unchanged
 
 #### Scenario: Pair a client on another network
 

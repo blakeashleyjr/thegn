@@ -1,4 +1,4 @@
-"""Fly server recipe: the first-boot seed gives clients one working remote path."""
+"""Fly server recipe and first-boot seed provide one working remote path."""
 
 from __future__ import annotations
 
@@ -9,14 +9,15 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RECIPE = ROOT / "packaging" / "fly-server" / "fly.toml"
+RECIPE = ROOT / "packaging" / "fly-server"
+FLY = RECIPE / "fly.toml"
+IMAGE = ROOT / "nix" / "thegn-server-image.nix"
 RUNBOOK = ROOT / "docs" / "nix-packages.md"
-# The `[serve] bind` default (crates/thegn-core/src/config_daemon.rs).
 DEFAULT_BIND = "127.0.0.1:5380"
 
 
 def remote_listeners(seed: dict) -> list[str]:
-    """The control listeners in a server config that a remote client can reach."""
+    """Return control listeners reachable by remote clients."""
     serve = seed.get("serve", {})
     found = []
     host = serve.get("bind", DEFAULT_BIND).rpartition(":")[0].strip("[]")
@@ -31,28 +32,41 @@ def remote_listeners(seed: dict) -> list[str]:
 class FlyServerRecipeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.recipe = tomllib.loads(RECIPE.read_text(encoding="utf-8"))
-        cls.seed = tomllib.loads(cls.recipe["env"]["THEGN_CONFIG_SEED"])
+        cls.fly = tomllib.loads(FLY.read_text(encoding="utf-8"))
+        cls.seed = tomllib.loads(cls.fly["env"]["THEGN_CONFIG_SEED"])
+        cls.packaged_seed = tomllib.loads((RECIPE / "config.toml").read_text(encoding="utf-8"))
 
     def test_seed_enables_one_remote_listener(self):
         self.assertEqual(["iroh-relay"], remote_listeners(self.seed))
+        self.assertEqual("relay", self.seed["serve"]["iroh"]["listen"])
+        self.assertEqual("n0", self.seed["serve"]["iroh"]["relay"])
+        self.assertNotIn("bind", self.seed["serve"])
+        self.assertNotIn("unsafe_allow_plaintext_non_loopback", self.seed["serve"])
+        self.assertEqual(self.packaged_seed, self.seed)
 
-    def test_relay_listener_can_start(self):
-        # `serve` refuses relay mode off the dev channel and with relay = "off".
-        self.assertEqual("dev", self.recipe["env"]["THEGN_CHANNEL"])
-        iroh = self.seed["serve"]["iroh"]
-        self.assertIn(iroh["relay"], ("n0", "custom"))
-        self.assertEqual(iroh["relay"] == "custom", bool(iroh.get("relay_urls")))
+    def test_health_checks_probe_the_seeded_health_bind(self):
+        port = int(self.seed["serve"]["health_bind"].rsplit(":", 1)[1])
+        for name, check in self.fly["checks"].items():
+            with self.subTest(check=name):
+                self.assertEqual(port, check["port"])
+
+    def test_recipe_selects_the_dev_channel_and_shipped_seed(self):
+        env = self.fly["env"]
+        self.assertEqual("dev", env["THEGN_CHANNEL"])
+        seed_path = env["THEGN_SERVER_SEED_CONFIG"]
+        self.assertEqual("/etc/thegn/fly-server.toml", seed_path)
+        image = IMAGE.read_text(encoding="utf-8")
+        self.assertIn("cp ${../packaging/fly-server/config.toml} $out" + seed_path, image)
+        self.assertIn("THEGN_SERVER_SEED_CONFIG:-", image)
 
     def test_recipe_exposes_no_public_service(self):
-        self.assertNotIn("services", self.recipe)
-        self.assertNotIn("http_service", self.recipe)
+        self.assertNotIn("services", self.fly)
+        self.assertNotIn("http_service", self.fly)
 
     def test_runbook_pairs_over_the_relay_listener(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for step in ("pair direct new", "fly ssh sftp get", "pair direct redeem", "pair direct me"):
             self.assertIn(step, runbook)
-        # The documented grant for the connection check is read only.
         self.assertIn("--scope read --label desktop", runbook)
         self.assertNotIn("TS_AUTHKEY", runbook)
 
