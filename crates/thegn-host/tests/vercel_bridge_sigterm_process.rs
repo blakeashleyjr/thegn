@@ -15,6 +15,13 @@ const SANDBOX: &str = "tg-sigterm";
 const START_DEADLINE: Duration = Duration::from_secs(60);
 const EXIT_DEADLINE: Duration = Duration::from_secs(20);
 
+/// The response head and first line of a log follow that stays open.
+const LOG_HEAD: &str = concat!(
+    "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n",
+    r#"{"stream":"stdout","data":"remote-ready\n"}"#,
+    "\n"
+);
+
 /// Which request the fake control plane leaves unanswered.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hold {
@@ -103,11 +110,7 @@ fn serve(mut stream: TcpStream, requests: &Requests, hold: Hold) {
         );
     } else if path.ends_with("/logs") {
         // An open log follow: output now, the exit only once a kill arrives.
-        let _sent = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n{}\n",
-            r#"{"stream":"stdout","data":"remote-ready\n"}"#
-        );
+        let _sent = stream.write_all(LOG_HEAD.as_bytes());
         if requests.wait("/kill", START_DEADLINE) {
             let _sent = writeln!(stream, r#"{{"command":{{"id":"cmd_1","exitCode":143}}}}"#);
         }
