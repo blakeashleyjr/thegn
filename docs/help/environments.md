@@ -832,8 +832,8 @@ attempt in a scrubbed environment with a private home. SSH runs under the
 builder's SSH login environment and home, which are part of the SSH trust
 boundary. Secrets stay out of the uploaded snapshot. A deadline or Ctrl-C asks
 SSH to stop the remote process group; the queue slot stays held if termination
-cannot be confirmed. SSH jobs do not reattach after thegn restarts, and an
-interrupted or unreachable job is reported as indeterminate. One project may
+cannot be confirmed. An unreachable SSH job is left running and reported as
+indeterminate; `thegn job attach <attempt-id>` resumes it. One project may
 use one Sprite. An SSH runner stages the pinned commit on the builder and
 checks `[env.<name>.builder]` RAM, disk and load floors after queue admission.
 It refuses to launch when an enabled measurement is low or unavailable, and
