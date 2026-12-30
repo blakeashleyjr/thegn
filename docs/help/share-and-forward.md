@@ -188,10 +188,13 @@ thegn to change it. The `[forward]` deadlines `reverse_write_stall_secs`
 write-stall value of 0 uses 60 seconds; idle and lifetime values of 0 disable
 those deadlines. Values are read when a tunnel starts, and its automatic
 reconnects reuse them. When thegn next arms the worktree's reverse tunnels
-(for example on switching to it), a tunnel whose host target, deadlines or
+(for example on switching to it), a tunnel whose sandbox, resident bridge, host target, deadlines or
 `reverse_max_connections` changed is restarted with the new values, and a
 tunnel whose port is no longer requested (a removed
-`[sandbox.home] reverse_forwards` spec, or no host nix cache) is stopped. The
+`[sandbox.home] reverse_forwards` spec, or no host nix cache) is stopped. Only the
+active worktree has reverse tunnels: switching away from it, closing it or
+destroying it stops them, and switching back starts them again. A tunnel also
+stops when the provider reports that the sandbox no longer exists. The
 idle, lifetime and write-stall deadlines are configurable; the dial timeout
 and retry behavior stay fixed. A local write stall closes that connection, while a stall of
 `reverse_write_stall_secs` writing to the shared tunnel ends the tunnel run;

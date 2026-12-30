@@ -163,6 +163,8 @@ pub(crate) fn background_close_with(
     path: &str,
     snap: CloseSnapshot,
 ) {
+    // First: a tunnel left running would wake the sandbox during the steps below.
+    crate::revtunnel::stop_worktree(path);
     crate::agent::deregister_vpn(path);
     crate::agent::deproject(path);
     if let Err(error) = crate::agent::deprovision_sync(path) {
@@ -217,13 +219,36 @@ pub(crate) fn background_close_with(
 #[cfg(test)]
 mod tests {
     use super::{
-        CloseSnapshot, Route, capture, close_location, close_selection, placed_teardown_warning,
-        route, selection_for_close, snapshot_location, sync_failure_warning, warn_visible_with,
+        CloseSnapshot, Route, background_close_with, capture, close_location, close_selection,
+        placed_teardown_warning, route, selection_for_close, snapshot_location,
+        sync_failure_warning, warn_visible_with,
     };
     use thegn_core::db::Db;
     use thegn_core::placement::{Placement, ProviderPlacement, SshPlacement, TransportKind};
     use thegn_core::remote::GitLoc;
     use thegn_core::store::WorkspaceStore;
+
+    #[tokio::test]
+    async fn closing_a_worktree_aborts_its_reverse_tunnels() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::global_for_test();
+        let path = "/wt/close-stops-tunnels";
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        tunnels.track_for_test(path, 8484, task);
+
+        let snap = CloseSnapshot {
+            location: Ok(None),
+            repo_root: None,
+            env: Ok(None),
+        };
+        tokio::task::spawn_blocking(move || background_close_with(None, path, snap))
+            .await
+            .unwrap();
+
+        assert!(!tunnels.has(path, 8484));
+        assert!(abort.is_finished(), "closing aborts the tunnel task");
+    }
 
     #[test]
     fn ssh_placement_routes_to_the_placed_teardown() {

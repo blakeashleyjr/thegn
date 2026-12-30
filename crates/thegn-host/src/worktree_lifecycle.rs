@@ -1966,6 +1966,7 @@ fn teardown_runtime(
             crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name)
         },
     )?;
+    crate::revtunnel::stop_worktree(&path);
     guard_notes.extend(teardown.notes);
     if let Some(sandbox) = &gone_sandbox {
         let provider = cfg
@@ -3557,6 +3558,38 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("file pull failed"))
         );
+    }
+
+    #[tokio::test]
+    async fn destroying_a_worktree_aborts_its_reverse_tunnels() {
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let path = worktree.to_string_lossy().into_owned();
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::global_for_test();
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        tunnels.track_for_test(&path, 8484, task);
+
+        let root = base.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            teardown_runtime(
+                &Config::default(),
+                &root,
+                &worktree,
+                &thegn_core::remote::GitLoc::Local(worktree.clone()),
+                Some(&Db::open_memory().unwrap()),
+                false,
+                false,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(!tunnels.has(&path, 8484));
+        assert!(abort.is_finished(), "destroying aborts the tunnel task");
     }
 
     #[test]

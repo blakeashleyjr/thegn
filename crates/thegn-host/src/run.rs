@@ -2726,6 +2726,9 @@ fn connect_worktree_bridge(
     // Reserve the close-race ticket before dispatching work that may block on
     // Git location or environment/provider preparation.
     let ticket = sup.begin_connect(&worktree.to_string_lossy());
+    // Every switch passes through here: this stops the tunnels of the worktree
+    // being left, whatever its placement.
+    let tunnel_ticket = rsup.activate(&worktree.to_string_lossy());
     let sup = sup.clone();
     let rsup = rsup.clone();
     let cfg = cfg.clone();
@@ -2853,7 +2856,7 @@ fn connect_worktree_bridge(
                     env: &env,
                     sandbox_id: &p.id,
                     bridge,
-                    worktree: &wt.to_string_lossy(),
+                    ticket: &tunnel_ticket,
                     tunnels,
                 });
             }) {
@@ -9323,8 +9326,10 @@ async fn event_loop<T: Terminal>(
         tokio_mpsc::unbounded_channel::<crate::preview_watch::ScanResult>();
     let (probe_tx, mut probe_rx) = tokio_mpsc::unbounded_channel::<crate::preview::ProbeResult>();
     // Reverse host→sandbox tunnels (P0b model-proxy-by-default, P1 host services):
-    // per-worktree, started in `connect_worktree_bridge`, stopped on close.
+    // per-worktree, started in `connect_worktree_bridge`, stopped on switch, close
+    // and destroy.
     let reverse_tunnel_supervisor = crate::revtunnel::ReverseTunnelSupervisor::new();
+    crate::revtunnel::set_global(reverse_tunnel_supervisor.clone());
     let (forward_tx, mut forward_rx) =
         tokio_mpsc::unbounded_channel::<crate::forward::ForwardEvent>();
     let forward_target: crate::forward::DetectTarget =
@@ -19352,8 +19357,6 @@ async fn event_loop<T: Terminal>(
                             }
                         });
                     }
-                    // Tear down the reverse model-proxy/host tunnels too.
-                    reverse_tunnel_supervisor.stop_worktree(prev);
                     model.forwards = current_forward_views(&forward_supervisor, &session);
                     model.preview = session
                         .active_group()
@@ -37054,7 +37057,39 @@ mod terminal_tests;
 
 #[cfg(test)]
 mod bridge_tunnel_reconcile_tests {
-    use super::reconcile_tunnels_before_bridge_return;
+    use super::{connect_worktree_bridge, reconcile_tunnels_before_bridge_return};
+
+    #[tokio::test]
+    async fn switching_worktrees_aborts_the_left_worktrees_tunnels() {
+        let _state = crate::testenv::IsolatedState::new();
+        let bridges = crate::bridge_sup::BridgeSupervisor::new(std::sync::Arc::new(|| {}));
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::new();
+        let cfg = thegn_core::config::Config::default();
+        let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let switch_to = |path: &str| {
+            connect_worktree_bridge(
+                &bridges,
+                &tunnels,
+                std::path::Path::new(path),
+                &cfg,
+                port.clone(),
+            )
+        };
+
+        switch_to("/wt/provider");
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        tunnels.track_for_test("/wt/provider", 8484, task);
+
+        switch_to("/wt/provider");
+        tokio::task::yield_now().await;
+        assert!(!abort.is_finished(), "reselecting keeps the tunnel");
+
+        switch_to("/wt/other");
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished(), "leaving aborts the tunnel task");
+        assert!(!tunnels.has("/wt/provider", 8484));
+    }
 
     #[test]
     fn connected_bridge_is_kept_after_tunnel_reconciliation() {

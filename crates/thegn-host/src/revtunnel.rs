@@ -78,20 +78,24 @@ type Tasks = Arc<Mutex<HashMap<(String, u16), (TunnelIdentity, JoinHandle<()>)>>
 /// instead of leaving it on stale settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TunnelIdentity {
+    sandbox_id: String,
+    bridge_sha256: String,
     host_target: String,
     max_connections: usize,
     deadline_secs: TunnelDeadlineSecs,
 }
 
 /// Decide whether `start` must spawn for `key`: an entry with the same
-/// identity is kept (idempotent), a changed one is aborted and replaced.
+/// identity is kept (idempotent), a changed one is aborted and replaced. An
+/// entry whose loop already ended (its sandbox was gone) is replaced too, so a
+/// sandbox recreated under the same name gets its tunnels back.
 fn needs_spawn(
     tasks: &mut HashMap<(String, u16), (TunnelIdentity, JoinHandle<()>)>,
     key: &(String, u16),
     identity: &TunnelIdentity,
 ) -> (bool, Option<JoinHandle<()>>) {
     match tasks.get(key) {
-        Some((running, _)) if running == identity => (false, None),
+        Some((running, task)) if running == identity && !task.is_finished() => (false, None),
         Some(_) => {
             if let Some((_, task)) = tasks.remove(key) {
                 task.abort();
@@ -222,8 +226,50 @@ fn tunnel_exec_argv(
     crate::bridge_sup::verified_exec_argv(bridge, &argv[1..])
 }
 
+/// The active worktree and the generation of its latest activation.
+#[derive(Default)]
+struct Active {
+    worktree: Option<String>,
+    generation: u64,
+}
+
+/// Permission to arm tunnels for one activation of a worktree. Arming happens
+/// off-loop and can finish after the worktree was left or closed; a ticket that
+/// is no longer current starts nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArmTicket {
+    worktree: String,
+    generation: u64,
+}
+
+impl Active {
+    fn admits(&self, ticket: &ArmTicket) -> bool {
+        self.generation == ticket.generation && self.worktree.as_ref() == Some(&ticket.worktree)
+    }
+}
+
+/// The event loop's supervisor, for the close and destroy threads, which only
+/// have the worktree path. Unset in one-shot CLI processes.
+static GLOBAL: OnceLock<ReverseTunnelSupervisor> = OnceLock::new();
+
+pub(crate) fn set_global(sup: ReverseTunnelSupervisor) {
+    if GLOBAL.set(sup).is_err() {
+        tracing::debug!(target: "thegn::revtunnel", "reverse-tunnel supervisor already installed");
+    }
+}
+
+/// Stop a closed or destroyed worktree's tunnels by host path.
+pub(crate) fn stop_worktree(worktree: &str) {
+    if let Some(sup) = GLOBAL.get() {
+        sup.stop_worktree(worktree);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ReverseTunnelSupervisor {
+    /// Locked before `tasks`, and held while a tunnel is registered, so a stop
+    /// either invalidates the ticket first or finds the registered task.
+    active: Arc<Mutex<Active>>,
     tasks: Tasks,
     global_permits: Arc<OnceLock<Arc<Semaphore>>>,
 }
@@ -234,7 +280,7 @@ pub(crate) struct StartAllArgs<'a> {
     pub(crate) env: &'a thegn_core::env::Environment,
     pub(crate) sandbox_id: &'a str,
     pub(crate) bridge: &'a crate::bridge_sup::ResidentBridge,
-    pub(crate) worktree: &'a str,
+    pub(crate) ticket: &'a ArmTicket,
     pub(crate) tunnels: Vec<(u16, String)>,
 }
 
@@ -249,6 +295,45 @@ impl ReverseTunnelSupervisor {
             .clone()
     }
 
+    /// Make `worktree` the active one: tunnels of every other worktree are
+    /// stopped, and the returned ticket lets the off-loop connect arm this one.
+    pub(crate) fn activate(&self, worktree: &str) -> ArmTicket {
+        let mut active = lock(&self.active);
+        active.generation = active.generation.wrapping_add(1);
+        active.worktree = Some(worktree.to_string());
+        lock(&self.tasks).retain(|(wt, _), (_, task)| {
+            let keep = wt == worktree;
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        ArmTicket {
+            worktree: worktree.to_string(),
+            generation: active.generation,
+        }
+    }
+
+    /// Register a tunnel task without a provider, for tests of the callers
+    /// that must stop it.
+    #[cfg(test)]
+    pub(crate) fn track_for_test(&self, worktree: &str, port: u16, task: JoinHandle<()>) {
+        let identity = TunnelIdentity {
+            sandbox_id: "sandbox".into(),
+            bridge_sha256: String::new(),
+            host_target: "127.0.0.1:9000".into(),
+            max_connections: 1,
+            deadline_secs: thegn_core::config::ForwardConfig::default().tunnel_deadlines(),
+        };
+        lock(&self.tasks).insert((worktree.to_string(), port), (identity, task));
+    }
+
+    /// The process-wide supervisor, installed on first use by tests.
+    #[cfg(test)]
+    pub(crate) fn global_for_test() -> Self {
+        GLOBAL.get_or_init(Self::new).clone()
+    }
+
     /// Whether a tunnel is already running for `(worktree, sandbox_port)`.
     #[allow(dead_code)] // public API; exercised by tests, not yet by non-test callers
     pub fn has(&self, worktree: &str, sandbox_port: u16) -> bool {
@@ -258,19 +343,20 @@ impl ReverseTunnelSupervisor {
             .unwrap_or(false)
     }
 
-    /// Start a reverse tunnel for `worktree`: bind `sandbox_port` inside the
-    /// sandbox (via the verified resident bridge) and forward every
+    /// Start a reverse tunnel for `ticket`'s worktree: bind `sandbox_port`
+    /// inside the sandbox (via the verified resident bridge) and forward every
     /// connection to the host `host_target` (`host:port`, e.g. the host nix
-    /// cache). Idempotent per `(worktree, sandbox_port)` while the target,
-    /// per-run cap and deadlines are unchanged; a changed value restarts the
-    /// tunnel so it reaches the running supervisor. `handle` is the
-    /// tokio runtime to spawn the pump on (callers run inside `spawn_blocking`,
-    /// which has no ambient runtime).
+    /// cache). Idempotent per `(worktree, sandbox_port)` while the sandbox,
+    /// bridge digest, target, per-run cap and deadlines are unchanged; a changed
+    /// value restarts the tunnel so it reaches the running supervisor. Does
+    /// nothing once the worktree was left or closed after `ticket` was issued.
+    /// `handle` is the tokio runtime to spawn the pump on (callers run inside
+    /// `spawn_blocking`, which has no ambient runtime).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         handle: &Handle,
-        worktree: &str,
+        ticket: &ArmTicket,
         provider: Provider,
         sandbox_id: String,
         bridge: crate::bridge_sup::ResidentBridge,
@@ -278,12 +364,15 @@ impl ReverseTunnelSupervisor {
         host_target: String,
         limits: TunnelRunLimits,
     ) {
-        let key = (worktree.to_string(), sandbox_port);
-        let mut tasks = match self.tasks.lock() {
-            Ok(t) => t,
-            Err(_) => return,
-        };
+        let key = (ticket.worktree.clone(), sandbox_port);
+        let active = lock(&self.active);
+        if !active.admits(ticket) {
+            return;
+        }
+        let mut tasks = lock(&self.tasks);
         let identity = TunnelIdentity {
+            sandbox_id: sandbox_id.clone(),
+            bridge_sha256: bridge.sha256().to_string(),
             host_target: host_target.clone(),
             max_connections: limits.max_connections,
             deadline_secs: limits.deadline_secs,
@@ -307,12 +396,13 @@ impl ReverseTunnelSupervisor {
                 env: Vec::new(),
                 cwd: None,
             };
-            // Self-heal: keep the tunnel up for the life of the worktree. A single
+            // Self-heal: keep the tunnel up while the worktree is active. A single
             // WSS hiccup (exec open failure, or the pump ending) previously killed
             // the tunnel permanently — the entry stayed in the map so `start`
             // never re-ran it — which surfaces in-sandbox as `ConnectionRefused`
             // on the injected proxy URL. Now we reconnect with bounded backoff;
-            // the task only ends when `stop_worktree` aborts it.
+            // the task ends when `activate` or `stop_worktree` aborts it, or when
+            // the provider says the sandbox no longer exists.
             let mut backoff = BACKOFF_BASE;
             loop {
                 let started = Instant::now();
@@ -336,6 +426,12 @@ impl ReverseTunnelSupervisor {
                                 "reverse tunnel ended: {e} (reconnecting)"
                             ));
                         }
+                    }
+                    Err(e) if thegn_svc::provider::is_exec_target_missing(&e) => {
+                        thegn_core::msg::warn(&format!(
+                            "reverse tunnel stopped: sandbox {sandbox_id} no longer exists"
+                        ));
+                        return;
                     }
                     Err(e) => {
                         thegn_core::msg::warn(&format!(
@@ -369,13 +465,21 @@ impl ReverseTunnelSupervisor {
             env,
             sandbox_id,
             bridge,
-            worktree,
+            ticket,
             tunnels,
         } = args;
         let tunnels = deduplicate_ports(tunnels);
-        if let Ok(mut tasks) = self.tasks.lock() {
+        {
+            let active = lock(&self.active);
+            if !active.admits(ticket) {
+                return;
+            }
             let keep: Vec<u16> = tunnels.iter().map(|(port, _)| *port).collect();
-            drop(prune_worktree(&mut tasks, worktree, &keep));
+            drop(prune_worktree(
+                &mut lock(&self.tasks),
+                &ticket.worktree,
+                &keep,
+            ));
         }
         if tunnels.is_empty() {
             return;
@@ -416,7 +520,7 @@ impl ReverseTunnelSupervisor {
             let global_permits = self.global_permits(cfg.forward.reverse_max_connections_total);
             self.start(
                 handle,
-                worktree,
+                ticket,
                 provider,
                 sandbox_id.to_string(),
                 bridge.clone(),
@@ -431,19 +535,28 @@ impl ReverseTunnelSupervisor {
         }
     }
 
-    /// Stop and forget all tunnels for `worktree` (called on worktree close).
+    /// Stop and forget all tunnels for `worktree` (called when it is closed or
+    /// destroyed), including any a connect still in flight would start.
     pub fn stop_worktree(&self, worktree: &str) {
-        if let Ok(mut tasks) = self.tasks.lock() {
-            tasks.retain(|(wt, _), (_, h)| {
-                if wt == worktree {
-                    h.abort();
-                    false
-                } else {
-                    true
-                }
-            });
+        let mut active = lock(&self.active);
+        if active.worktree.as_deref() == Some(worktree) {
+            active.worktree = None;
         }
+        lock(&self.tasks).retain(|(wt, _), (_, h)| {
+            if wt == worktree {
+                h.abort();
+                false
+            } else {
+                true
+            }
+        });
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -641,6 +754,8 @@ mod tests {
 
     fn identity(target: &str) -> TunnelIdentity {
         TunnelIdentity {
+            sandbox_id: "sandbox".into(),
+            bridge_sha256: "digest".into(),
             host_target: target.into(),
             max_connections: 256,
             deadline_secs: thegn_core::config::ForwardConfig::default().tunnel_deadlines(),
@@ -679,6 +794,9 @@ mod tests {
         write_stall.deadline_secs.write_stall = 5;
         edits.push(write_stall);
         edits.push(identity("127.0.0.1:9001"));
+        let mut digest = base.clone();
+        digest.bridge_sha256 = "other".into();
+        edits.push(digest);
         for edited in edits {
             let old = rt.spawn(std::future::pending::<()>());
             let old_abort = old.abort_handle();
@@ -703,6 +821,7 @@ mod tests {
         let sup = ReverseTunnelSupervisor::new();
         let bridge = crate::bridge_sup::resident_bridge_for(b"start limits test");
         let key = ("/wt/a".to_string(), 8484);
+        let ticket = sup.activate(&key.0);
         let deadline_secs = thegn_core::config::ForwardConfig::default().tunnel_deadlines();
         let limits = |max_connections, deadline_secs| TunnelRunLimits {
             max_connections,
@@ -712,7 +831,7 @@ mod tests {
 
         sup.start(
             rt.handle(),
-            &key.0,
+            &ticket,
             Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
                 "https://invalid.example",
                 "",
@@ -728,7 +847,7 @@ mod tests {
 
         sup.start(
             rt.handle(),
-            &key.0,
+            &ticket,
             Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
                 "https://invalid.example",
                 "",
@@ -746,7 +865,7 @@ mod tests {
         changed_deadlines.idle = Some(30);
         sup.start(
             rt.handle(),
-            &key.0,
+            &ticket,
             Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
                 "https://invalid.example",
                 "",
@@ -769,6 +888,127 @@ mod tests {
         assert_eq!(identity.deadline_secs, changed_deadlines);
         drop(tasks);
         sup.stop_worktree(&key.0);
+    }
+
+    fn start_plain(
+        sup: &ReverseTunnelSupervisor,
+        handle: &Handle,
+        ticket: &ArmTicket,
+        api: &str,
+        sandbox_id: &str,
+        bridge: &[u8],
+    ) {
+        sup.start(
+            handle,
+            ticket,
+            Provider::Sprites(thegn_svc::provider::SpritesProvider::new(
+                api, "token", sandbox_id,
+            )),
+            sandbox_id.into(),
+            crate::bridge_sup::resident_bridge_for(bridge),
+            8484,
+            "127.0.0.1:9000".into(),
+            TunnelRunLimits {
+                max_connections: 256,
+                global_permits: Arc::new(Semaphore::new(16)),
+                deadline_secs: thegn_core::config::ForwardConfig::default().tunnel_deadlines(),
+            },
+        );
+    }
+
+    fn abort_handle(sup: &ReverseTunnelSupervisor, worktree: &str) -> tokio::task::AbortHandle {
+        lock(&sup.tasks)[&(worktree.to_string(), 8484)]
+            .1
+            .abort_handle()
+    }
+
+    #[tokio::test]
+    async fn start_with_a_new_sandbox_or_bridge_replaces_the_task() {
+        let sup = ReverseTunnelSupervisor::new();
+        let ticket = sup.activate("/wt/a");
+        let handle = Handle::current();
+        let api = "https://invalid.example";
+
+        start_plain(&sup, &handle, &ticket, api, "sandbox-1", b"one");
+        let first = abort_handle(&sup, "/wt/a");
+        start_plain(&sup, &handle, &ticket, api, "sandbox-2", b"one");
+        let second = abort_handle(&sup, "/wt/a");
+        start_plain(&sup, &handle, &ticket, api, "sandbox-2", b"two");
+        let third = abort_handle(&sup, "/wt/a");
+        tokio::task::yield_now().await;
+
+        assert!(first.is_finished(), "a new sandbox id replaces the task");
+        assert!(
+            second.is_finished(),
+            "a new bridge digest replaces the task"
+        );
+        assert!(!third.is_finished());
+        sup.stop_worktree("/wt/a");
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_outlives_its_worktree_starts_nothing() {
+        let sup = ReverseTunnelSupervisor::new();
+        let handle = Handle::current();
+        let api = "https://invalid.example";
+
+        let left = sup.activate("/wt/a");
+        let current = sup.activate("/wt/b");
+        start_plain(&sup, &handle, &left, api, "sandbox", b"one");
+        assert!(!sup.has("/wt/a", 8484), "the worktree was left");
+
+        sup.stop_worktree("/wt/b");
+        start_plain(&sup, &handle, &current, api, "sandbox", b"one");
+        assert!(!sup.has("/wt/b", 8484), "the worktree was closed");
+
+        let returned = sup.activate("/wt/a");
+        start_plain(&sup, &handle, &left, api, "sandbox", b"one");
+        assert!(!sup.has("/wt/a", 8484), "the first visit's ticket is stale");
+        start_plain(&sup, &handle, &returned, api, "sandbox", b"one");
+        assert!(sup.has("/wt/a", 8484));
+        sup.stop_worktree("/wt/a");
+    }
+
+    #[tokio::test]
+    async fn a_missing_sandbox_ends_the_loop_and_a_later_start_respawns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let sup = ReverseTunnelSupervisor::new();
+        let ticket = sup.activate("/wt/a");
+        start_plain(&sup, &Handle::current(), &ticket, &api, "sandbox", b"one");
+        let first = abort_handle(&sup, "/wt/a");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !first.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a 404 ends the reconnect loop");
+
+        start_plain(&sup, &Handle::current(), &ticket, &api, "sandbox", b"one");
+        assert_ne!(
+            abort_handle(&sup, "/wt/a").id(),
+            first.id(),
+            "an ended loop does not block a later start"
+        );
+        sup.stop_worktree("/wt/a");
+        server.abort();
     }
 
     #[test]
@@ -810,11 +1050,7 @@ mod tests {
             .unwrap();
         let _g = rt.enter();
         let key = ("/wt/a".to_string(), requested[0].0);
-        let identity = TunnelIdentity {
-            host_target: requested[0].1.clone(),
-            max_connections: 256,
-            deadline_secs: thegn_core::config::ForwardConfig::default().tunnel_deadlines(),
-        };
+        let identity = identity(&requested[0].1);
         let task = rt.spawn(std::future::pending::<()>());
         let abort = task.abort_handle();
         let mut tasks = HashMap::from([(key.clone(), (identity.clone(), task))]);
@@ -835,6 +1071,7 @@ mod tests {
             .unwrap();
         let _g = rt.enter();
         let sup = ReverseTunnelSupervisor::new();
+        let ticket = sup.activate("/wt/a");
         let dropped = rt.spawn(std::future::pending::<()>());
         {
             let mut t = sup.tasks.lock().unwrap();
@@ -859,7 +1096,7 @@ mod tests {
             env: &env,
             sandbox_id: "sandbox-1",
             bridge: &bridge,
-            worktree: "/wt/a",
+            ticket: &ticket,
             tunnels: vec![(5432, "127.0.0.1:5432".into())],
         });
         assert!(!sup.has("/wt/a", 8484), "dropped port is stopped");
@@ -872,7 +1109,7 @@ mod tests {
             env: &env,
             sandbox_id: "sandbox-1",
             bridge: &bridge,
-            worktree: "/wt/a",
+            ticket: &ticket,
             tunnels: Vec::new(),
         });
         assert!(!sup.has("/wt/a", 5432));
