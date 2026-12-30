@@ -13,7 +13,7 @@ use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use serde_json::Value;
 use thegn_core::config_model_proxy::RoutingStrategy;
-use thegn_core::proxy::classify::{FailKind, classify_response};
+use thegn_core::proxy::classify::{FailKind, classify_response, error_body_message};
 use thegn_core::proxy::cost::{CostSource, PriceTable, Usage, cost_usd};
 use thegn_core::proxy::creds::provider_base;
 use thegn_core::proxy::transform;
@@ -294,6 +294,178 @@ pub struct RouteResult {
     pub status: u16,
     pub body: Vec<u8>,
     pub served_by: String,
+    /// Why the chain was exhausted; `None` when a lane served the request.
+    pub failure: Option<ChainFailure>,
+}
+
+/// Longest upstream error message (in characters) passed on to the client.
+const MAX_UPSTREAM_MESSAGE: usize = 300;
+
+/// One lane's failed or skipped attempt. Only `lane`, `status` and `reason` are
+/// ever serialized; the upstream message is kept apart so it can only reach the
+/// client on a unanimous 4xx, never a 503 body, an audit row or a log.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LaneAttempt {
+    /// The lane's health identity, as already reported on `/healthz`.
+    pub lane: String,
+    /// Upstream HTTP status; `None` when the lane was skipped or never answered.
+    pub status: Option<u16>,
+    /// The fall-through metric label recorded for this attempt.
+    pub reason: &'static str,
+    #[serde(skip)]
+    health_backend: String,
+    #[serde(skip)]
+    model: String,
+    #[serde(skip)]
+    exhausted: bool,
+    #[serde(skip)]
+    message: Option<String>,
+}
+
+impl LaneAttempt {
+    fn no_response(backend: &Backend, reason: &'static str) -> Self {
+        Self {
+            lane: crate::health::status_identity(&backend.identity(), &backend.model),
+            health_backend: backend.identity(),
+            status: None,
+            reason,
+            model: backend.model.clone(),
+            exhausted: reason == "skipped_exhausted",
+            message: None,
+        }
+    }
+
+    fn live_stream_fallthrough(backend: &Backend, status: u16, reason: &'static str) -> Self {
+        Self {
+            status: Some(status),
+            ..Self::no_response(backend, reason)
+        }
+    }
+
+    fn exhausted(backend: &Backend, status: u16, reason: &'static str) -> Self {
+        Self {
+            status: Some(status),
+            exhausted: true,
+            ..Self::no_response(backend, reason)
+        }
+    }
+
+    fn soft(backend: &Backend, status: u16, reason: &'static str, message: Option<String>) -> Self {
+        Self {
+            status: Some(status),
+            message,
+            ..Self::no_response(backend, reason)
+        }
+    }
+}
+
+/// What the client is told when no lane served its request.
+#[derive(Debug, Clone)]
+pub struct ChainFailure {
+    pub status: u16,
+    /// The error `type` in the response body.
+    pub kind: &'static str,
+    pub message: String,
+    pub lanes: Vec<LaneAttempt>,
+    pub retry_after_secs: Option<u64>,
+    /// Audit-row code: the dominant lane reason.
+    pub error_code: String,
+}
+
+impl ChainFailure {
+    fn error_object(&self) -> Value {
+        serde_json::json!({
+            "message": self.message,
+            "type": self.kind,
+            "lanes": self.lanes,
+        })
+    }
+
+    /// The failure as an OpenAI-surface error body.
+    pub fn openai_body(&self) -> Vec<u8> {
+        serde_json::json!({"error": self.error_object()})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// The failure as an Anthropic-surface error body.
+    pub fn anthropic_body(&self) -> Vec<u8> {
+        serde_json::json!({"type": "error", "error": self.error_object()})
+            .to_string()
+            .into_bytes()
+    }
+}
+
+/// The client-safe message of a 4xx body: only the upstream's `error` member,
+/// credential-redacted and truncated.
+fn soft_message(status: u16, body: &[u8], credential: &str) -> Option<String> {
+    if !(400..500).contains(&status) {
+        return None;
+    }
+    let message = error_body_message(body)?;
+    if !credential.is_empty() && message.contains(&credential.to_lowercase()) {
+        return None;
+    }
+    let message: String = thegn_core::log_redact::redact_text(&message)
+        .chars()
+        .take(MAX_UPSTREAM_MESSAGE)
+        .collect();
+    (!message.is_empty()).then_some(message)
+}
+
+/// Turns an exhausted chain's attempts into the client's answer. When every lane
+/// rejected the request itself with the same 4xx, that status and message pass
+/// through, since retrying cannot help. Otherwise it is a 503 naming each lane's
+/// reason and when the earliest cooled lane is probed again.
+fn summarize_failure(state: &AppState, attempts: Vec<LaneAttempt>, now_ms: i64) -> ChainFailure {
+    let mut dominant = ("no_lanes", 0);
+    for a in &attempts {
+        let count = attempts.iter().filter(|b| b.reason == a.reason).count();
+        // Strictly greater: a tie keeps the reason seen first.
+        if count > dominant.1 {
+            dominant = (a.reason, count);
+        }
+    }
+    let unanimous = attempts
+        .first()
+        .and_then(|first| first.status)
+        .filter(|status| {
+            (400..500).contains(status)
+                && attempts
+                    .iter()
+                    .all(|a| a.status == Some(*status) && !a.exhausted)
+        });
+    if let Some(status) = unanimous {
+        return ChainFailure {
+            status,
+            kind: "upstream_error",
+            message: attempts
+                .iter()
+                .find_map(|a| a.message.clone())
+                .unwrap_or_else(|| format!("upstream returned HTTP {status}")),
+            lanes: attempts,
+            retry_after_secs: None,
+            error_code: dominant.0.to_string(),
+        };
+    }
+
+    let retry_after_secs = attempts
+        .iter()
+        .filter_map(|a| state.health.next_probe_ms(&a.health_backend, &a.model))
+        .min()
+        .map(|at| {
+            (at.saturating_sub(now_ms).max(0) as u64)
+                .div_ceil(1000)
+                .max(1)
+        });
+    ChainFailure {
+        status: 503,
+        kind: "all_backends_failed",
+        message: "all backends failed".to_string(),
+        lanes: attempts,
+        retry_after_secs,
+        error_code: dominant.0.to_string(),
+    }
 }
 
 /// Routes a non-streaming OpenAI request through `route`. `downgrade` forces
@@ -309,10 +481,20 @@ pub async fn route_nonstreaming(
     let started = Instant::now();
     let est_tokens = transform::estimated_request_tokens(body.len());
     let mut tried: HashSet<String> = HashSet::new();
+    let mut attempts: Vec<LaneAttempt> = Vec::new();
 
     let lanes = attempt_lanes(state, route, identity, downgrade);
     if let Some(r) = try_chain(
-        state, identity, protocol, route, &lanes, body, est_tokens, started, &mut tried,
+        state,
+        identity,
+        protocol,
+        route,
+        &lanes,
+        body,
+        est_tokens,
+        started,
+        &mut tried,
+        &mut attempts,
     )
     .await
     {
@@ -323,7 +505,16 @@ pub async fn route_nonstreaming(
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged");
             if let Some(r) = try_chain(
-                state, identity, protocol, route, &fallback, body, est_tokens, started, &mut tried,
+                state,
+                identity,
+                protocol,
+                route,
+                &fallback,
+                body,
+                est_tokens,
+                started,
+                &mut tried,
+                &mut attempts,
             )
             .await
             {
@@ -333,11 +524,20 @@ pub async fn route_nonstreaming(
     }
 
     state.metrics.inc_request(&route.name, "none", "all_failed");
-    audit_failure(state, identity, protocol, route, started);
+    let failure = summarize_failure(state, attempts, now_ms());
+    audit_failure(
+        state,
+        identity,
+        protocol,
+        route,
+        started,
+        &failure.error_code,
+    );
     RouteResult {
-        status: 503,
-        body: br#"{"error":{"message":"all backends failed","type":"proxy_error"}}"#.to_vec(),
+        status: failure.status,
+        body: failure.openai_body(),
         served_by: "none".to_string(),
+        failure: Some(failure),
     }
 }
 
@@ -372,6 +572,7 @@ async fn try_chain(
     est_tokens: usize,
     started: Instant,
     tried: &mut HashSet<String>,
+    attempts: &mut Vec<LaneAttempt>,
 ) -> Option<RouteResult> {
     let n = lanes.len();
     for (pos, &backend) in lanes.iter().enumerate() {
@@ -383,15 +584,18 @@ async fn try_chain(
 
         if state.health.is_exhausted(&ident, &backend.model, now) {
             state.metrics.inc_fallthrough(&ident, "skipped_exhausted");
+            attempts.push(LaneAttempt::no_response(backend, "skipped_exhausted"));
             continue;
         }
         if transform::exceeds_context_limit(backend.context_limit, est_tokens) {
             state.metrics.inc_fallthrough(&ident, "skipped_context");
+            attempts.push(LaneAttempt::no_response(backend, "skipped_context"));
             continue;
         }
 
         let Some(_permit) = state.inflight.try_acquire(&ident, backend.inflight_cap) else {
             state.metrics.inc_fallthrough(&ident, "loadshed_inflight");
+            attempts.push(LaneAttempt::no_response(backend, "loadshed_inflight"));
             continue;
         };
 
@@ -401,6 +605,7 @@ async fn try_chain(
         if !took_token {
             if !is_last {
                 state.metrics.inc_fallthrough(&ident, "loadshed");
+                attempts.push(LaneAttempt::no_response(backend, "loadshed"));
                 continue;
             }
             let wait = state.limiter.reserve(&ident, backend.rate, Instant::now());
@@ -413,6 +618,10 @@ async fn try_chain(
                 state
                     .metrics
                     .inc_fallthrough(&ident, "rate_wait_exceeds_deadline");
+                attempts.push(LaneAttempt::no_response(
+                    backend,
+                    "rate_wait_exceeds_deadline",
+                ));
                 continue;
             }
             tokio::time::sleep(wait).await;
@@ -450,12 +659,14 @@ async fn try_chain(
                 let reason = classify_dispatch_error(state, &ident, &e, took_token);
                 state.metrics.inc_backend_attempt(&ident, reason);
                 state.metrics.inc_fallthrough(&ident, reason);
+                attempts.push(LaneAttempt::no_response(backend, reason));
                 continue;
             }
             Err(_) => {
                 tracing::warn!(backend = %ident, "backend request exceeded total deadline");
                 state.metrics.inc_backend_attempt(&ident, "total_timeout");
                 state.metrics.inc_fallthrough(&ident, "total_timeout");
+                attempts.push(LaneAttempt::no_response(backend, "total_timeout"));
                 continue;
             }
         };
@@ -488,6 +699,7 @@ async fn try_chain(
                     status: resp.status,
                     body: resp.body,
                     served_by: ident,
+                    failure: None,
                 });
             }
             FailKind::Exhausted => {
@@ -502,11 +714,22 @@ async fn try_chain(
                 let fallthrough = read_reason.unwrap_or("exhausted");
                 state.metrics.inc_backend_attempt(&ident, fallthrough);
                 state.metrics.inc_fallthrough(&ident, fallthrough);
+                attempts.push(LaneAttempt::exhausted(backend, resp.status, fallthrough));
             }
             FailKind::Soft => {
                 let fallthrough = read_reason.unwrap_or("soft_fail");
                 state.metrics.inc_backend_attempt(&ident, fallthrough);
                 state.metrics.inc_fallthrough(&ident, fallthrough);
+                let message = read_reason
+                    .is_none()
+                    .then(|| soft_message(resp.status, &resp.body, &backend.api_key))
+                    .flatten();
+                attempts.push(LaneAttempt::soft(
+                    backend,
+                    resp.status,
+                    fallthrough,
+                    message,
+                ));
             }
         }
     }
@@ -516,7 +739,7 @@ async fn try_chain(
 /// The result of routing a streaming request.
 pub enum StreamOutcome {
     Body(Body),
-    Failed,
+    Failed(ChainFailure),
 }
 
 /// Routes a streaming request and returns the client SSE body.
@@ -531,6 +754,7 @@ pub async fn route_streaming(
 ) -> StreamOutcome {
     let started = Instant::now();
     let mut tried: HashSet<String> = HashSet::new();
+    let mut attempts: Vec<LaneAttempt> = Vec::new();
     let lanes = attempt_lanes(&state, route, &identity, downgrade);
     if let Some(b) = try_stream_chain(
         &state,
@@ -542,6 +766,7 @@ pub async fn route_streaming(
         body,
         started,
         &mut tried,
+        &mut attempts,
     )
     .await
     {
@@ -561,6 +786,7 @@ pub async fn route_streaming(
                 body,
                 started,
                 &mut tried,
+                &mut attempts,
             )
             .await
             {
@@ -569,8 +795,16 @@ pub async fn route_streaming(
         }
     }
     state.metrics.inc_request(&route.name, "none", "all_failed");
-    audit_failure(&state, &identity, surface.protocol(), route, started);
-    StreamOutcome::Failed
+    let failure = summarize_failure(&state, attempts, now_ms());
+    audit_failure(
+        &state,
+        &identity,
+        surface.protocol(),
+        route,
+        started,
+        &failure.error_code,
+    );
+    StreamOutcome::Failed(failure)
 }
 
 /// One ordered pass over `lanes` for a streaming request.
@@ -585,6 +819,7 @@ async fn try_stream_chain(
     body: &[u8],
     started: Instant,
     tried: &mut HashSet<String>,
+    attempts: &mut Vec<LaneAttempt>,
 ) -> Option<Body> {
     let est_tokens = transform::estimated_request_tokens(body.len());
     let cfg = state.config.relay;
@@ -598,14 +833,17 @@ async fn try_stream_chain(
         tried.insert(ident.clone());
         if state.health.is_exhausted(&ident, &backend.model, now) {
             state.metrics.inc_fallthrough(&ident, "skipped_exhausted");
+            attempts.push(LaneAttempt::no_response(backend, "skipped_exhausted"));
             continue;
         }
         if transform::exceeds_context_limit(backend.context_limit, est_tokens) {
             state.metrics.inc_fallthrough(&ident, "skipped_context");
+            attempts.push(LaneAttempt::no_response(backend, "skipped_context"));
             continue;
         }
         let Some(permit) = state.inflight.try_acquire(&ident, backend.inflight_cap) else {
             state.metrics.inc_fallthrough(&ident, "loadshed_inflight");
+            attempts.push(LaneAttempt::no_response(backend, "loadshed_inflight"));
             continue;
         };
 
@@ -615,6 +853,7 @@ async fn try_stream_chain(
         if !took_token {
             if !is_last {
                 state.metrics.inc_fallthrough(&ident, "loadshed");
+                attempts.push(LaneAttempt::no_response(backend, "loadshed"));
                 continue;
             }
             let wait = state.limiter.reserve(&ident, backend.rate, Instant::now());
@@ -622,6 +861,10 @@ async fn try_stream_chain(
                 state
                     .metrics
                     .inc_fallthrough(&ident, "rate_wait_exceeds_deadline");
+                attempts.push(LaneAttempt::no_response(
+                    backend,
+                    "rate_wait_exceeds_deadline",
+                ));
                 continue;
             }
             tokio::time::sleep(wait).await;
@@ -681,6 +924,12 @@ async fn try_stream_chain(
                             let Some(sse) = sse.filter(|sse| !sse.is_empty()) else {
                                 state.metrics.inc_backend_attempt(&ident, "soft_fail");
                                 state.metrics.inc_fallthrough(&ident, "soft_fail");
+                                attempts.push(LaneAttempt::soft(
+                                    backend,
+                                    resp.status,
+                                    "soft_fail",
+                                    None,
+                                ));
                                 continue;
                             };
                             state.health.record_success(&ident, &backend.model);
@@ -716,11 +965,26 @@ async fn try_stream_chain(
                             let fallthrough = read_reason.unwrap_or("exhausted");
                             state.metrics.inc_backend_attempt(&ident, fallthrough);
                             state.metrics.inc_fallthrough(&ident, fallthrough);
+                            attempts.push(LaneAttempt::exhausted(
+                                backend,
+                                resp.status,
+                                fallthrough,
+                            ));
                         }
                         FailKind::Soft => {
                             let fallthrough = read_reason.unwrap_or("soft_fail");
                             state.metrics.inc_backend_attempt(&ident, fallthrough);
                             state.metrics.inc_fallthrough(&ident, fallthrough);
+                            let message = read_reason
+                                .is_none()
+                                .then(|| soft_message(resp.status, &resp.body, &backend.api_key))
+                                .flatten();
+                            attempts.push(LaneAttempt::soft(
+                                backend,
+                                resp.status,
+                                fallthrough,
+                                message,
+                            ));
                         }
                     }
                 }
@@ -729,10 +993,12 @@ async fn try_stream_chain(
                     let reason = classify_dispatch_error(state, &ident, &e, took_token);
                     state.metrics.inc_backend_attempt(&ident, reason);
                     state.metrics.inc_fallthrough(&ident, reason);
+                    attempts.push(LaneAttempt::no_response(backend, reason));
                 }
                 Err(_) => {
                     state.metrics.inc_backend_attempt(&ident, "total_timeout");
                     state.metrics.inc_fallthrough(&ident, "total_timeout");
+                    attempts.push(LaneAttempt::no_response(backend, "total_timeout"));
                 }
             }
             continue;
@@ -777,6 +1043,7 @@ async fn try_stream_chain(
                         &headers,
                     );
                 }
+                // A failed read leaves `bytes` empty, so it carries no message.
                 let fallthrough = match read_error {
                     Some((read_reason, error)) => {
                         tracing::debug!(backend = %ident, %error, "upstream error body read failed");
@@ -787,6 +1054,12 @@ async fn try_stream_chain(
                 };
                 state.metrics.inc_backend_attempt(&ident, fallthrough);
                 state.metrics.inc_fallthrough(&ident, fallthrough);
+                attempts.push(if kind == FailKind::Exhausted {
+                    LaneAttempt::exhausted(backend, status, fallthrough)
+                } else {
+                    let message = soft_message(status, &bytes, &backend.api_key);
+                    LaneAttempt::soft(backend, status, fallthrough, message)
+                });
                 continue;
             }
             Ok(Err(e)) => {
@@ -794,6 +1067,7 @@ async fn try_stream_chain(
                 let reason = classify_dispatch_error(state, &ident, &e, took_token);
                 state.metrics.inc_backend_attempt(&ident, reason);
                 state.metrics.inc_fallthrough(&ident, reason);
+                attempts.push(LaneAttempt::no_response(backend, reason));
                 continue;
             }
             Err(_) => {
@@ -801,9 +1075,11 @@ async fn try_stream_chain(
                     .metrics
                     .inc_backend_attempt(&ident, "first_byte_timeout");
                 state.metrics.inc_fallthrough(&ident, "first_byte_timeout");
+                attempts.push(LaneAttempt::no_response(backend, "first_byte_timeout"));
                 continue;
             }
         };
+        let stream_status = resp.status().as_u16();
         let upstream_cost = header_cost(resp.headers());
         let peek_cfg = relay::RelayConfig {
             first_byte: first_byte_deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -839,7 +1115,13 @@ async fn try_stream_chain(
                     ))
                 }
                 other => {
-                    note_stream_fallthrough(state, backend, &ident, &other);
+                    if let Some(reason) = note_stream_fallthrough(state, backend, &ident, &other) {
+                        attempts.push(LaneAttempt::live_stream_fallthrough(
+                            backend,
+                            stream_status,
+                            reason,
+                        ));
+                    }
                     None
                 }
             },
@@ -877,7 +1159,15 @@ async fn try_stream_chain(
                         ))
                     }
                     other => {
-                        note_stream_fallthrough(state, backend, &ident, &other);
+                        if let Some(reason) =
+                            note_stream_fallthrough(state, backend, &ident, &other)
+                        {
+                            attempts.push(LaneAttempt::live_stream_fallthrough(
+                                backend,
+                                stream_status,
+                                reason,
+                            ));
+                        }
                         None
                     }
                 }
@@ -907,13 +1197,13 @@ fn hold_inflight_permit(body: Body, permit: thegn_core::proxy::ratelimit::Inflig
 
 /// Records the right health/metrics signal for a pre-commit stream that did not
 /// yield usable output: one backend attempt and one fall-through, both labelled
-/// with the same reason.
+/// with the same reason, which is returned (`None` for a committed stream).
 fn note_stream_fallthrough<S: relay::StreamSink>(
     state: &AppState,
     backend: &Backend,
     ident: &str,
     peek: &Peek<S>,
-) {
+) -> Option<&'static str> {
     let now = now_ms();
     let base = std::time::Duration::from_millis(100);
     match peek {
@@ -927,6 +1217,7 @@ fn note_stream_fallthrough<S: relay::StreamSink>(
             );
             state.metrics.inc_backend_attempt(ident, "empty");
             state.metrics.inc_fallthrough(ident, "empty");
+            Some("empty")
         }
         Peek::TimedOut => {
             state.health.mark_soft_cooldown(
@@ -938,13 +1229,15 @@ fn note_stream_fallthrough<S: relay::StreamSink>(
             );
             state.metrics.inc_backend_attempt(ident, "ttfb");
             state.metrics.inc_fallthrough(ident, "ttfb");
+            Some("ttfb")
         }
         Peek::Errored(e) => {
             tracing::warn!(backend = %ident, error = %e, "stream pre-commit error");
             state.metrics.inc_backend_attempt(ident, "network_error");
             state.metrics.inc_fallthrough(ident, "network_error");
+            Some("network_error")
         }
-        Peek::Commit { .. } => {}
+        Peek::Commit { .. } => None,
     }
 }
 
@@ -1279,6 +1572,7 @@ fn audit_failure(
     protocol: &str,
     route: &Route,
     started: Instant,
+    error_code: &str,
 ) {
     let row = ModelProxyRequestRow {
         ts_ms: now_ms(),
@@ -1290,7 +1584,7 @@ fn audit_failure(
         client_model: format!("model-proxy/{}", route.name),
         backend: "none".to_string(),
         outcome: "all_failed".to_string(),
-        error_code: Some("503".to_string()),
+        error_code: Some(error_code.to_string()),
         duration_ms: thegn_core::time_policy::saturating_i64(started.elapsed().as_millis()),
         ..Default::default()
     };
@@ -2175,7 +2469,7 @@ mod tests {
             false,
         )
         .await;
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         let rows = state
             .db
             .lock()
@@ -2379,6 +2673,262 @@ mod tests {
         );
     }
 
+    const BAD_TOOL: &[u8] = br#"{"error":{"message":"bad tool","type":"invalid_request_error"}}"#;
+
+    /// A sequential route over one lane per canned `(status, body)` answer.
+    async fn answering_route(answers: &[(u16, &'static [u8])]) -> Route {
+        let mut lanes = Vec::new();
+        for (i, (status, body)) in answers.iter().enumerate() {
+            let mut backend = lane(&format!("lane-{i}"), "", None);
+            backend.base_url = status_server(*status, body).await;
+            lanes.push(backend);
+        }
+        route_with(lanes, RoutingStrategy::Sequential)
+    }
+
+    /// Routes one buffered request, returning the result, its JSON body, and the
+    /// single audit row it wrote.
+    async fn route_buffered(
+        state: &SharedState,
+        route: &Route,
+    ) -> (RouteResult, Value, ModelProxyRequestRow) {
+        let result = route_nonstreaming(
+            state,
+            &Identity::global(),
+            "openai",
+            route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+        let body = serde_json::from_slice(&result.body).unwrap();
+        let mut rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one audit row per failed request");
+        (result, body, rows.remove(0))
+    }
+
+    #[tokio::test]
+    async fn two_soft_400_lanes_pass_the_upstream_400_through() {
+        let route = answering_route(&[(400, BAD_TOOL), (400, BAD_TOOL)]).await;
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let (result, body, row) = route_buffered(&state, &route).await;
+
+        assert_eq!(result.status, 400);
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("bad tool"), "{message}");
+        assert_eq!(result.failure.unwrap().retry_after_secs, None);
+        assert_eq!(row.outcome, "all_failed");
+        assert_eq!(row.error_code.as_deref(), Some("soft_fail"));
+        assert!(!format!("{row:?}").contains("bad tool"));
+    }
+
+    #[tokio::test]
+    async fn two_429_lanes_give_503_with_lanes_and_retry_after() {
+        let route = answering_route(&[(429, b""), (429, b"")]).await;
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let (result, body, row) = route_buffered(&state, &route).await;
+
+        assert_eq!(result.status, 503);
+        assert_eq!(body["error"]["type"], "all_backends_failed");
+        assert_eq!(
+            body["error"]["lanes"],
+            serde_json::json!([
+                {"lane": "lane-0:m", "status": 429, "reason": "exhausted"},
+                {"lane": "lane-1:m", "status": 429, "reason": "exhausted"},
+            ])
+        );
+        assert!(result.failure.unwrap().retry_after_secs.is_some());
+        assert_eq!(row.error_code.as_deref(), Some("exhausted"));
+    }
+
+    #[tokio::test]
+    async fn mixed_400_and_500_gives_503_without_upstream_message() {
+        let route = answering_route(&[(400, BAD_TOOL), (500, BAD_TOOL)]).await;
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let (result, body, _) = route_buffered(&state, &route).await;
+
+        assert_eq!(result.status, 503);
+        assert_eq!(body["error"]["lanes"].as_array().unwrap().len(), 2);
+        assert!(!body.to_string().contains("bad tool"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn stream_two_soft_400_lanes_pass_status_through() {
+        let route = answering_route(&[(400, BAD_TOOL), (400, BAD_TOOL)]).await;
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+
+        let StreamOutcome::Failed(f) = outcome else {
+            panic!("both lanes reject the request");
+        };
+        assert_eq!(f.status, 400);
+        assert!(f.message.contains("bad tool"), "{}", f.message);
+        assert_eq!(f.lanes.len(), 2);
+    }
+
+    #[test]
+    fn summary_takes_earliest_probe_and_dominant_reason() {
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let (a, b, c) = (
+            lane("a", "", None),
+            lane("b", "", None),
+            lane("c", "", None),
+        );
+        state
+            .health
+            .mark_exhausted("a", "m", "429", Some(61_000), 0);
+        state.health.mark_exhausted("b", "m", "429", Some(3_500), 0);
+
+        let f = summarize_failure(
+            &state,
+            vec![
+                LaneAttempt::no_response(&c, "network_error"),
+                LaneAttempt::exhausted(&a, 429, "exhausted"),
+                LaneAttempt::no_response(&b, "skipped_exhausted"),
+            ],
+            1_000,
+        );
+        assert_eq!(f.retry_after_secs, Some(3), "2.5s to the earliest probe");
+        assert_eq!(
+            f.error_code, "network_error",
+            "a tie keeps the first reason"
+        );
+
+        // A skipped lane never saw the request, so the 400 is not unanimous.
+        let f = summarize_failure(
+            &state,
+            vec![
+                LaneAttempt::soft(&c, 400, "soft_fail", Some("bad tool".into())),
+                LaneAttempt::no_response(&a, "loadshed"),
+                LaneAttempt::no_response(&b, "loadshed"),
+            ],
+            1_000,
+        );
+        assert_eq!((f.status, f.retry_after_secs), (503, None));
+        assert_eq!(f.error_code, "loadshed");
+
+        let f = summarize_failure(&state, Vec::new(), 1_000);
+        assert_eq!((f.status, f.error_code.as_str()), (503, "no_lanes"));
+    }
+
+    #[test]
+    fn soft_message_is_4xx_only_redacted_and_truncated() {
+        assert_eq!(soft_message(304, BAD_TOOL, ""), None);
+        assert_eq!(soft_message(400, b"<html>", ""), None);
+        let long = format!(r#"{{"error":"{}"}}"#, "é".repeat(MAX_UPSTREAM_MESSAGE + 50));
+        let message = soft_message(400, long.as_bytes(), "").unwrap();
+        assert_eq!(message.chars().count(), MAX_UPSTREAM_MESSAGE);
+        let echoed = br#"{"error":"rejected header authorization: bearer abc123secret"}"#;
+        let message = soft_message(400, echoed, "").unwrap();
+        assert!(!message.contains("abc123secret"), "{message}");
+        assert_eq!(soft_message(400, echoed, "ABC123SECRET"), None);
+    }
+
+    #[tokio::test]
+    async fn configured_credential_echo_is_not_returned_to_client() {
+        let echoed = br#"{"error":{"message":"credential rejected: synthetic-lane-secret"}}"#;
+        let mut backend = lane("credential-lane", "", None);
+        backend.api_key = "synthetic-lane-secret".into();
+        backend.base_url = status_server(400, echoed).await;
+        let route = route_with(vec![backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let (result, body, _) = route_buffered(&state, &route).await;
+
+        assert_eq!(result.status, 400);
+        assert_eq!(body["error"]["message"], "upstream returned HTTP 400");
+        assert!(!body.to_string().contains("synthetic-lane-secret"));
+
+        let mut backend = lane("stream-credential-lane", "", None);
+        backend.api_key = "synthetic-lane-secret".into();
+        backend.base_url = status_server(400, echoed).await;
+        let route = streaming_route(backend);
+        let outcome = route_streaming(
+            proxy_state(crate::relay::RelayConfig::default()),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        let StreamOutcome::Failed(failure) = outcome else {
+            panic!("upstream 400 should fail the stream request");
+        };
+        assert_eq!(failure.status, 400);
+        assert!(!failure.message.contains("synthetic-lane-secret"));
+    }
+
+    #[tokio::test]
+    async fn empty_live_stream_preserves_status_reason_and_retry_on_both_surfaces() {
+        for surface in [Surface::OpenAi, Surface::Anthropic] {
+            let route = answering_route(&[(200, b"")]).await;
+            let state = proxy_state(crate::relay::RelayConfig::default());
+            let outcome = route_streaming(
+                state,
+                Identity::global(),
+                surface,
+                &route,
+                "m",
+                br#"{"model":"m","stream":true}"#,
+                false,
+            )
+            .await;
+            let StreamOutcome::Failed(failure) = outcome else {
+                panic!("empty stream must fall through");
+            };
+            assert_eq!(failure.lanes[0].status, Some(200));
+            assert_eq!(failure.lanes[0].reason, "empty");
+            assert_eq!(failure.retry_after_secs, Some(1));
+        }
+    }
+
+    #[test]
+    fn same_backend_models_have_distinct_lane_summaries_and_health_lookup() {
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let mut first = lane("shared", "", None);
+        first.model = "model-a".into();
+        let mut second = first.clone();
+        second.model = "model-b".into();
+        state
+            .health
+            .mark_exhausted("shared", "model-a", "429", Some(2_000), 0);
+        state
+            .health
+            .mark_exhausted("shared", "model-b", "429", Some(4_000), 0);
+
+        let failure = summarize_failure(
+            &state,
+            vec![
+                LaneAttempt::exhausted(&first, 429, "exhausted"),
+                LaneAttempt::exhausted(&second, 429, "exhausted"),
+            ],
+            0,
+        );
+
+        assert_ne!(failure.lanes[0].lane, failure.lanes[1].lane);
+        assert_eq!(failure.retry_after_secs, Some(2));
+    }
+
     #[tokio::test]
     async fn buffered_anthropic_304_writes_one_terminal_failure_audit_row() {
         let mut backend = lane("anthropic-empty", "", None);
@@ -2398,7 +2948,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         let rows = state
             .db
             .lock()
@@ -2464,7 +3014,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert_eq!(state.inflight.get(&ident), 1);
         assert!(state.limiter.try_acquire(&ident, rate, Instant::now()));
         drop(held);
@@ -2574,7 +3124,7 @@ mod tests {
             false,
         )
         .await;
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert!(start.elapsed() < Duration::from_millis(500));
         assert!(
             state
@@ -2646,7 +3196,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert!(started.elapsed() < Duration::from_millis(120));
         assert!(
             state
@@ -2681,7 +3231,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert!(started.elapsed() < Duration::from_millis(180));
     }
 
@@ -2985,7 +3535,7 @@ mod tests {
         )
         .await
         .expect("the total error-body read deadline should fall through");
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert!(start.elapsed() < Duration::from_millis(300));
         let rendered = state.metrics.render();
         assert!(rendered.contains("reason=\"idle_timeout\""));
@@ -3048,7 +3598,7 @@ mod tests {
             false,
         )
         .await;
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert!(
             state.health.is_exhausted(&ident, &model, now_ms()),
             "Retry-After must be measured from the response, not attempt start"
@@ -3074,7 +3624,7 @@ mod tests {
             false,
         )
         .await;
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert!(
             state.health.is_exhausted(&ident, &model, now_ms()),
             "Retry-After must be measured from the response, not attempt start"
@@ -3103,7 +3653,7 @@ mod tests {
             false,
         )
         .await;
-        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(matches!(outcome, StreamOutcome::Failed(_)));
         assert!(start.elapsed() < Duration::from_millis(250));
         assert!(
             state

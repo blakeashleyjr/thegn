@@ -5,10 +5,12 @@
 //! A usage read error is a refusal ("budget unreadable"): the budget is a
 //! bound on unattended spawns, so a broken read must fail closed.
 //!
-//! Callers (THE-2196): the automation runtime and executor, every issue
-//! autopilot pickup (`autopilot_driver::admit_pickup`, a new lane), a Lead's
-//! manual `sessions.open` (a session; `daemon::service`) and a Lead's
-//! `agents.run` (a new lane; `daemon::lead_run`).
+//! Callers (THE-2196, THE-4063): the automation runtime and executor, every
+//! issue autopilot pickup (`autopilot_driver::admit_pickup`, a new lane), a
+//! Lead's manual `sessions.open` (`daemon::service::admit_lead_open`) and
+//! tracked operator launches such as `thegn agent run --track`
+//! (`cmd::session_track::admit_track`), and a Lead's `agents.run` lane start
+//! (`daemon::lead_run`).
 
 use thegn_core::automation_budget::{BudgetRefusal, BudgetUsage, Budgets, SpawnKind};
 use thegn_core::config::Config;
@@ -90,8 +92,7 @@ pub(crate) fn admit_at(
 }
 
 /// The pure decision over a usage read that may have failed (an unreadable
-/// usage is a refusal). Also the Lead manual-open check
-/// (`daemon::service::lead_open_budget`).
+/// usage is a refusal).
 pub(crate) fn decide(
     budgets: &Budgets,
     usage: anyhow::Result<BudgetUsage>,

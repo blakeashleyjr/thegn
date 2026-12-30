@@ -485,14 +485,19 @@ lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 to mint a scoped one-time code and write an owner-only invitation file using
 the printed direct address or relay URL. A missing `--out` parent directory is
 created with mode 0700. Transfer the file securely. Add `--qr`
-to print the invitation as a terminal QR code for a phone to scan
+to print the invitation as a terminal QR code to scan
 (`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
-is then optional. The QR holds the one-time code: do not screenshot or share
-it. A QR wider than the terminal is refused and nothing is stored.
+is then optional. The redeemed token from this direct flow is an ordinary
+control token, not a
+restricted phone token, even when a phone scans it: it has no worktree fence,
+endpoint binding or idle expiry and lasts until revoked. The QR holds the
+one-time code: do not screenshot or share it. A QR wider than the terminal is
+refused and nothing is stored.
 To pair the phone app, use `thegn pair phone --worktree <path>` instead: it
 issues a device-scoped invitation, takes the peer ID and paths from the running
 `serve`, and prints the QR unless `--out <file>` is given (see
-[[mobile-access]]). On the receiving peer,
+[[mobile-access]]).
+On the receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
 client rejects malformed, wrong-kind, or mismatched pairing tokens and scopes

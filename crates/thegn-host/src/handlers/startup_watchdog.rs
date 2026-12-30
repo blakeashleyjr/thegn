@@ -138,11 +138,12 @@ fn tick_splash(ctx: &mut StartupWatchdogCtx<'_>) {
         // splash it never asked for; without this check the watchdog would then
         // kill that tab's healthy, long-lived pane and hand the user a clean
         // rc-free shell in its place. A pane that has printed anything is by
-        // definition not a hung login shell.
+        // definition not a hung login shell. Neither is one still attaching its
+        // saved session: a swap would drop that session for a fresh shell.
         ctx.panes
             .table
             .get(pid)
-            .is_some_and(|p| pane_blank_since(p, None))
+            .is_some_and(|p| pane_blank_since(p, None) && !p.awaiting_saved_session(watchdog))
             && ctx.panes.pane_age(*pid).is_some_and(|age| age > watchdog)
     }) else {
         return;

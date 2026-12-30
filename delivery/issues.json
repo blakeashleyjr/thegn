@@ -2877,6 +2877,13 @@
       ]
     },
     {
+      "issue": "THE-4050",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "unify-automations-kill-switch"
+      ]
+    },
+    {
       "issue": "THE-4103",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2916,6 +2923,13 @@
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "channel-follows-instance"
+      ]
+    },
+    {
+      "issue": "THE-3986",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-control-openapi-projection"
       ]
     }
   ]

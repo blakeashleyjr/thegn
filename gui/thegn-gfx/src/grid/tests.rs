@@ -926,6 +926,71 @@ fn a_font_change_flushes_the_shape_cache_and_rebuilds() {
 }
 
 #[test]
+fn shape_cache_promotes_old_hits_and_drops_the_oldest_generation() {
+    const HALF: usize = SHAPE_CACHE_CAP / 2;
+    let style = (0u8, 10.0f32.to_bits());
+    let mut cache = ShapeCache::default();
+    // Whether looking up cluster `i` had to shape it.
+    let mut missed = |i: usize| {
+        let missed = cache
+            .get_or_insert_with(style, &format!("c{i}"), 0, ShapedText::default)
+            .1;
+        assert!(cache.len() <= SHAPE_CACHE_CAP, "{} entries", cache.len());
+        let real: usize = [&cache.young, &cache.old]
+            .into_iter()
+            .flat_map(|m| m.values())
+            .map(HashMap::len)
+            .sum();
+        assert_eq!(cache.len(), real, "the counters are exact");
+        missed
+    };
+    // One more than a generation holds: clusters 0..HALF become the old one.
+    for i in 0..=HALF {
+        assert!(missed(i));
+    }
+    assert!(!missed(0), "a hit in the old generation is a hit");
+    // Fill the young generation past its half: the old one is dropped.
+    for i in HALF + 1..2 * HALF {
+        assert!(missed(i));
+    }
+    assert!(!missed(0), "the promoted cluster outlived its generation");
+    assert!(missed(1), "an unused cluster went with the old generation");
+}
+
+#[test]
+fn a_dead_slot_is_dropped_from_both_shape_cache_generations() {
+    let style = (0u8, 10.0f32.to_bits());
+    let mut cache = ShapeCache::default();
+    // `advance` stands in for liveness: every other cluster is dead.
+    for i in 0..=SHAPE_CACHE_CAP / 2 {
+        cache.get_or_insert_with(style, &format!("c{i}"), 0, || ShapedText {
+            glyphs: Vec::new(),
+            advance: (i % 2) as f32,
+        });
+    }
+    assert!(cache.n_old > 0 && cache.n_young > 0, "both are in use");
+    cache.retain(|c| c.shaped.advance != 0.0);
+    assert_eq!(cache.len(), SHAPE_CACHE_CAP / 4);
+    // The young generation only held the (dead) last cluster.
+    assert!(cache.young.is_empty(), "no empty inner map is left behind");
+}
+
+#[test]
+fn a_zoom_step_drops_the_old_size_shapes() {
+    let mut rig = Rig::new();
+    let mut g = Grid::new(2, 3);
+    g.at(0, 1).text = "b";
+    rig.update(&g, RowDamage::All);
+    assert_eq!((rig.r.cached_shapes(), rig.t.calls), (2, 2));
+    rig.r.set_font_size(&mut rig.t, 10.0);
+    assert_eq!(rig.r.cached_shapes(), 2, "the same size keeps its shapes");
+    rig.r.set_font_size(&mut rig.t, 12.0);
+    assert_eq!(rig.r.cached_shapes(), 0, "the old size map is gone");
+    rig.update(&g, RowDamage::All);
+    assert_eq!((rig.r.cached_shapes(), rig.t.calls), (2, 4), "reshaped");
+}
+
+#[test]
 fn cells_report_nothing_extra_by_default() {
     struct Plain;
     impl GridSource for Plain {

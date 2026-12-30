@@ -126,8 +126,11 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
     );
     let mut device_row = code.row.clone();
     device_row.device_kind = Some("phone".into());
-    device_row.device_policy =
-        Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+    device_row.device_policy = Some(
+        thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+            .to_json()
+            .unwrap(),
+    );
     r.db.lock().unwrap().put_pairing(&device_row).unwrap();
     let ordinary_code = auth::mint(
         TokenKind::PairingCode,
@@ -156,6 +159,12 @@ async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
         .await
         .unwrap();
     assert_eq!(tcp_response.status(), StatusCode::UNAUTHORIZED);
+    let refusal: serde_json::Value = tcp_response.json().await.unwrap();
+    assert_eq!(refusal["code"], "unauthorized");
+    assert!(
+        refusal["error"].as_str().unwrap().contains("over Iroh"),
+        "{refusal}"
+    );
     assert_eq!(
         r.db.lock()
             .unwrap()
@@ -702,4 +711,82 @@ async fn pair_refuses_host_reserved_labels_without_burning_the_code() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// THE-4122: a flood of well-formed but unknown codes is refused with 429
+/// before it reaches the control store, and a valid code still redeems once
+/// the bucket has refilled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pair_flood_is_rate_limited_before_the_store() {
+    use thegn_core::store::ControlStore;
+
+    let (r, store) = counting_rig(false);
+    let started = std::time::Instant::now();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..50 {
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let app = router(r.state.clone());
+        set.spawn(async move {
+            let res = app
+                .oneshot(pair_request(&code.token, "phone"))
+                .await
+                .unwrap();
+            let retry_after = res.headers().contains_key("retry-after");
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, retry_after, body)
+        });
+    }
+    let mut limited = 0;
+    while let Some(joined) = set.join_next().await {
+        let (status, retry_after, body) = joined.unwrap();
+        match status {
+            StatusCode::UNAUTHORIZED => {}
+            StatusCode::TOO_MANY_REQUESTS => {
+                limited += 1;
+                assert!(retry_after, "a 429 carries Retry-After");
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["code"], "rate_limited");
+            }
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    // The bucket refills while the flood runs, so allow for the time it took.
+    let admitted = crate::control::http::PAIR_REDEEM_BURST
+        + (started.elapsed().as_secs_f64() * crate::control::http::PAIR_REDEEMS_PER_SEC).ceil();
+    assert!(
+        f64::from(limited) >= 50.0 - admitted,
+        "at most the burst and the refill are admitted, got {limited} 429s"
+    );
+    assert!(
+        store.lock().unwrap().pairing_lookups() as f64 <= admitted,
+        "refused attempts must not read the store"
+    );
+
+    // Real time: the limiter uses std::time::Instant.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let res = router(r.state.clone())
+        .oneshot(pair_request(&code.token, "phone"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("token").and_then(|t| t.as_str()).is_some());
 }

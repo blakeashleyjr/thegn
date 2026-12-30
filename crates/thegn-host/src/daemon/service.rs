@@ -540,6 +540,8 @@ pub(crate) struct DaemonService {
     /// Shares and forwards the service supervises, so they outlive every
     /// client (THE-3715).
     pub shares: super::share_service::ShareService,
+    /// Why this daemon is stopping, for its lifecycle record (THE-4618).
+    pub lifecycle: super::lifecycle_record::ExitNote,
 }
 
 impl DaemonService {
@@ -968,6 +970,7 @@ impl DaemonService {
         let sessions = self.sessions.lock().await;
         let ids = sessions.keys().cloned().collect::<Vec<_>>();
         let n = ids.len();
+        self.lifecycle.sessions(n);
         tracing::info!(target: "thegn::daemon", live = n, ids = ?ids, "daemon stopping; these session ids become unknown to the next daemon");
         let senders = sessions
             .values()
@@ -2296,8 +2299,9 @@ impl DaemonService {
         &self,
         repo: Option<&str>,
     ) -> ControlResult<thegn_core::config::IssuesConfig> {
+        let config = crate::daemon::view_config::current(self);
         let Some(repo) = repo else {
-            return Ok(self.config.issues.clone());
+            return Ok(config.issues.clone());
         };
         if repo.is_empty() || !std::path::Path::new(repo).is_absolute() {
             return Err(ControlError::InvalidArgument(format!(
@@ -2313,7 +2317,6 @@ impl DaemonService {
             })
             .await?;
         let requested = repo.to_string();
-        let config = self.config.clone();
         let resolved = tokio::task::spawn_blocking(move || {
             registered_issue_root(&workspaces, &worktrees, &requested, |path| {
                 std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
@@ -2746,28 +2749,55 @@ fn lead_open_postcheck(
     .map_err(|refusal| lead_refusal(caller, &worktree, &refusal))
 }
 
-/// Whether a Lead's manual `sessions.open` fits the automation budgets
-/// (THE-2196): a session draws on the rolling 24 h spawn budget. An
-/// unreadable usage refuses (fail closed). Pure over the usage read.
-fn lead_open_budget(
+/// Admit a Lead's manual `sessions.open` against the shared lane budget
+/// (THE-2196, THE-4063) and start its audit row, returning the row's id. `row`
+/// is the dispatch row the daemon bound to the open. When that lane already
+/// ran a session the open is its next stage and draws no spawn; any other open
+/// is a new lane. An unreadable usage refuses (fail closed). Call it inside one
+/// DB critical section so two opens cannot both take the last slot.
+fn admit_lead_open(
+    db: &Db,
     budgets: &thegn_core::automation_budget::Budgets,
-    usage: anyhow::Result<thegn_core::automation_budget::BudgetUsage>,
-) -> Result<(), thegn_core::automation_budget::BudgetRefusal> {
-    crate::automation_budget::decide(
-        budgets,
-        usage,
-        thegn_core::automation_budget::SpawnKind::Session,
-    )
+    row: Option<i64>,
+    session: &str,
+    now_ms: i64,
+) -> anyhow::Result<Result<i64, thegn_core::automation_budget::BudgetRefusal>> {
+    use thegn_core::automation_budget::SpawnKind;
+    use thegn_core::store::AutomationStore;
+    let next_stage = match row {
+        Some(row) => db.dispatch_continues_lane(row)?,
+        None => false,
+    };
+    let kind = if next_stage {
+        SpawnKind::NextStage
+    } else {
+        SpawnKind::NewLane
+    };
+    if let Err(refusal) = crate::automation_budget::admit_at(db, budgets, now_ms, kind) {
+        return Ok(Err(refusal));
+    }
+    let run = db.start_automation_run(&lead_manual_run(session, now_ms, next_stage))?;
+    Ok(Ok(run))
 }
 
-/// The `automation_runs` row a Lead's manual open is counted by
-/// (`spawns_24h` counts `sessions.open` rows).
-fn lead_manual_run(session: &str, now_ms: i64) -> thegn_core::store::NewAutomationRun {
+/// The `automation_runs` row that audits a Lead's manual open. `spawns_24h`
+/// counts it unless it opened an existing lane's next stage, which the budget
+/// query recognises by its trigger kind.
+fn lead_manual_run(
+    session: &str,
+    now_ms: i64,
+    next_stage: bool,
+) -> thegn_core::store::NewAutomationRun {
+    let trigger_kind = if next_stage {
+        "lead_next_stage"
+    } else {
+        "lead"
+    };
     thegn_core::store::NewAutomationRun {
         rule_id: "lead:manual".into(),
         event_id: format!("session:{session}"),
         event_key: format!("session:{session}"),
-        trigger_kind: "lead".into(),
+        trigger_kind: trigger_kind.into(),
         event_summary: "Lead sessions.open".into(),
         action_cap: "sessions.open".into(),
         action_summary: "Lead manual open".into(),
@@ -3247,29 +3277,24 @@ impl DaemonService {
             }
 
             let id = fresh_id();
-            // THE-2196: a Lead's manual open draws on the automation budgets
-            // (a session) once its confinement passed and before the launch.
+            // THE-2196: a Lead's manual open draws on the shared lane budget
+            // once its confinement passed and before the launch. The dispatch
+            // row is daemon-set here: a Lead request carrying env is refused.
             // Admission and the `started` run row are one DB critical section,
             // so two concurrent Lead opens cannot both take the last slot.
             let lead_run = match (&confine, lead_manual) {
                 (Some(caller), true) => {
                     let cfg = Arc::clone(&self.config);
                     let session = id.clone();
+                    let row = dispatch_row_of(&spec).transpose().map_err(|error| {
+                        ControlError::InvalidArgument(format!("invalid dispatch row: {error}"))
+                    })?;
                     let admitted = self
                         .with_db(move |db| {
-                            use thegn_core::store::AutomationStore;
-                            let now_ms = thegn_core::util::now_ms();
                             let budgets = thegn_core::automation_budget::Budgets::from_config(
                                 &cfg.effective_automations(),
                             );
-                            if let Err(refusal) =
-                                lead_open_budget(&budgets, db.automation_budget_usage(now_ms))
-                            {
-                                return Ok(Err(refusal));
-                            }
-                            Ok(Ok(db.start_automation_run(&lead_manual_run(
-                                &session, now_ms,
-                            ))?))
+                            admit_lead_open(db, &budgets, row, &session, thegn_core::util::now_ms())
                         })
                         .await?;
                     match admitted {
@@ -7810,6 +7835,7 @@ impl ControlApi for DaemonService {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            self.lifecycle.cause(super::lifecycle_record::Reason::Rpc);
             self.shutdown_sessions().await;
             // Blocking file writes: not on the runtime's worker threads.
             let views = self.views.clone();
@@ -7852,7 +7878,11 @@ fn redact_session_search_line(line: &str) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+#[path = "service_tests/tests.rs"]
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod integration_tests {
     use super::*;
 
     #[test]
@@ -8974,6 +9004,7 @@ pub(crate) mod tests {
     async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
         let (svc, _rx) = service(0);
         let svc = Arc::new(svc);
+        svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
         let shutdown = tokio_util::sync::CancellationToken::new();
         let window = std::time::Duration::from_secs(30);
         let janitor = tokio::spawn(super::super::idle_exit_loop(
@@ -9030,6 +9061,11 @@ pub(crate) mod tests {
         assert!(shutdown.is_cancelled(), "idle-exit still fires afterwards");
         assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
         janitor.await.expect("idle-exit loop ends after cancelling");
+        let exit = svc.lifecycle.exit(now_ms()).expect("exit record");
+        assert_eq!(
+            exit.reason,
+            Some(super::super::lifecycle_record::Reason::Idle)
+        );
     }
 
     /// THE-3423: admission and the final idle check contend on the production
@@ -9234,6 +9270,27 @@ pub(crate) mod tests {
         assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
         assert!(svc.shutdown.is_cancelled());
         drop(listener);
+    }
+
+    #[tokio::test]
+    async fn an_rpc_stop_leaves_an_exit_record_naming_rpc() {
+        use super::super::lifecycle_record::{self, Event, Reason};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _rx) = service(0);
+        svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bound = super::super::BoundSocketFile::capture(&dir.path().join("control.sock"));
+
+        svc.shutdown().await;
+        super::super::with_daemon_teardown(async { Ok(()) }, &svc, bound)
+            .await
+            .expect("teardown succeeds");
+
+        let exit = lifecycle_record::last_exit(&lifecycle_record::read()).expect("exit record");
+        assert_eq!(exit.event, Event::Exit);
+        assert_eq!(exit.reason, Some(Reason::Rpc));
+        assert_eq!(exit.daemon_id.as_deref(), Some(svc.daemon_id.as_str()));
     }
 
     #[cfg(unix)]
@@ -10021,30 +10078,71 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lead_open_budget_refuses_over_budget_and_unreadable_usage() {
-        use thegn_core::automation_budget::{BudgetRefusal, BudgetUsage, Budgets};
+    fn a_leads_review_and_fix_opens_draw_no_daily_spawn() {
+        use thegn_core::automation_budget::{BudgetRefusal, Budgets};
+        use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+        use thegn_core::store::AutomationStore;
+        let db = Db::open_memory().unwrap();
+        let now_ms = thegn_core::util::now_ms();
         let budgets = Budgets {
-            max_concurrent_lanes: 2,
-            max_spawns_per_day: 3,
+            max_concurrent_lanes: 1,
+            max_spawns_per_day: 1,
         };
-        let usage = |active_lanes, spawns_24h| {
-            Ok(BudgetUsage {
-                active_lanes,
-                all_lanes: 0,
-                spawns_24h,
-            })
+        let put = |issue: &str, worktree: &str| {
+            db.put_agent_dispatch(NewDispatch::new(issue, worktree, "coder"))
+                .unwrap()
         };
-        assert_eq!(lead_open_budget(&budgets, usage(0, 2)), Ok(()));
-        // A session needs no lane slot, only a spawn.
-        assert_eq!(lead_open_budget(&budgets, usage(2, 0)), Ok(()));
+        // One Lead open: recorded, admitted, spawned, bound, finished.
+        let run_stage = |session: &str| {
+            let row = put("linear:THE-1", "/wt/1");
+            let run = admit_lead_open(&db, &budgets, Some(row), session, now_ms)
+                .unwrap()
+                .unwrap_or_else(|refusal| panic!("{session}: {refusal}"));
+            db.finish_automation_run(run, "succeeded", None, None, now_ms / 1000)
+                .unwrap();
+            assert!(db.bind_dispatch_session(row, session).unwrap());
+            row
+        };
+        for session in ["coder", "review", "fix"] {
+            let row = run_stage(session);
+            assert_eq!(db.automation_budget_usage(now_ms).unwrap().spawns_24h, 1);
+            db.update_dispatch_status(row, AgentDispatchStatus::Done)
+                .unwrap();
+        }
+        // The lane is finished, so only the daily limit refuses a second one.
+        let other = put("linear:THE-2", "/wt/2");
         assert_eq!(
-            lead_open_budget(&budgets, usage(0, 3)),
-            Err(BudgetRefusal::SpawnsPerDay { limit: 3, used: 3 })
+            admit_lead_open(&db, &budgets, Some(other), "other", now_ms).unwrap(),
+            Err(BudgetRefusal::SpawnsPerDay { limit: 1, used: 1 })
         );
-        assert!(matches!(
-            lead_open_budget(&budgets, Err(anyhow::anyhow!("locked"))),
-            Err(BudgetRefusal::Unreadable { .. })
-        ));
+    }
+
+    #[test]
+    fn a_leads_new_lane_shares_the_cap_with_manual_launches() {
+        use thegn_core::automation_budget::{BudgetRefusal, Budgets};
+        use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+        let db = Db::open_memory().unwrap();
+        let now_ms = thegn_core::util::now_ms();
+        let manual = db
+            .put_agent_dispatch(NewDispatch::new("linear:THE-1", "/wt/1", "coder"))
+            .unwrap();
+        db.update_dispatch_status(manual, AgentDispatchStatus::Running)
+            .unwrap();
+        let budgets = Budgets {
+            max_concurrent_lanes: 1,
+            max_spawns_per_day: 9,
+        };
+        let refusal = admit_lead_open(&db, &budgets, None, "s", now_ms)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            BudgetRefusal::ConcurrentLanes {
+                limit: 1,
+                active: 1
+            }
+        );
+        assert!(refusal.to_string().contains("max_concurrent_lanes"));
     }
 
     #[test]
@@ -10052,17 +10150,18 @@ pub(crate) mod tests {
         let source = include_str!("service.rs");
         // Split at the test module: test-only impls sit above it.
         let production = source
-            .split_once("\n#[cfg(test)]\npub(crate) mod tests {")
+            .split_once(
+                "\n#[cfg(test)]\n#[path = \"service_tests/tests.rs\"]\npub(crate) mod tests;",
+            )
             .unwrap()
             .0;
         let start = production.find("    fn open_with(").unwrap();
         let body = &production[start..];
         let body = &body[..body.find("\n    }\n").unwrap()];
         let postcheck = body.find("lead_open_postcheck(&spec").unwrap();
-        let budget = body.find("lead_open_budget(").unwrap();
-        let row = body.find("lead_manual_run(").unwrap();
+        let budget = body.find("admit_lead_open(").unwrap();
         let launch = body.find("spawn_session(").unwrap();
-        assert!(postcheck < budget && budget < row && row < launch);
+        assert!(postcheck < budget && budget < launch);
         // Only a Lead's own transport call is counted here; a Lead rule's
         // open was budgeted by the automation runtime.
         assert!(body.contains("(Some(caller), true) =>"));
@@ -10073,7 +10172,7 @@ pub(crate) mod tests {
         use thegn_core::store::AutomationStore;
         let db = thegn_core::db::Db::open_memory().unwrap();
         let now_ms = thegn_core::util::now_ms();
-        let run = lead_manual_run("s-1", now_ms);
+        let run = lead_manual_run("s-1", now_ms, false);
         assert_eq!(run.rule_id, "lead:manual");
         assert_eq!(run.trigger_kind, "lead");
         assert_eq!(run.action_cap, "sessions.open");
@@ -10231,6 +10330,54 @@ pub(crate) mod tests {
         let global = svc.issue_config_for_repo(None).await.unwrap();
         assert_eq!(global.issue_accounts.len(), 2);
         assert_eq!(global.linear.team_id, svc.config.issues.linear.team_id);
+    }
+
+    #[tokio::test]
+    async fn issue_repo_context_uses_reloaded_issue_credentials() {
+        use std::sync::Arc;
+
+        let (mut svc, _rx) = service(0);
+        svc.daemon_id = "the4588-live-issue-config".into();
+        let mut reloaded = (*svc.config).clone();
+        reloaded
+            .issues
+            .issue_accounts
+            .push(thegn_core::config::IssueAccount {
+                name: "linear-live".into(),
+                provider: thegn_core::config::IssueProviderKind::Linear,
+                enabled: true,
+                token: "keyring:linear-blakeashleyjr".into(),
+                ..Default::default()
+            });
+
+        crate::daemon::view_config::apply(&svc, Arc::new(reloaded));
+
+        let issues = svc.issue_config_for_repo(None).await.unwrap();
+        let token = issues
+            .issue_accounts
+            .iter()
+            .find(|account| account.name == "linear-live")
+            .map(|account| account.token.as_str());
+        assert_eq!(token, Some("keyring:linear-blakeashleyjr"));
+
+        let repo = tempfile::tempdir().unwrap();
+        let repo_path = repo.path().display().to_string();
+        let registered_path = repo_path.clone();
+        svc.with_db(move |db| {
+            use thegn_core::store::WorkspaceStore;
+            db.put_workspace(&registered_path, "repo", "repo")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let scoped = svc.issue_config_for_repo(Some(&repo_path)).await.unwrap();
+        let scoped_token = scoped
+            .issue_accounts
+            .iter()
+            .find(|account| account.name == "linear-live")
+            .map(|account| account.token.as_str());
+        assert_eq!(scoped_token, Some("keyring:linear-blakeashleyjr"));
     }
 
     #[tokio::test]
@@ -12389,6 +12536,7 @@ esac
             endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
             shares: Default::default(),
+            lifecycle: Default::default(),
         };
         (svc, rx)
     }
@@ -18987,124 +19135,9 @@ esac
 }
 
 #[cfg(test)]
-mod identity_env_tests {
-    use super::session_identity_env;
-
-    #[test]
-    fn session_env_carries_id_and_endpoint_and_wins_over_caller() {
-        let env = vec![
-            ("FOO".to_string(), "bar".to_string()),
-            ("THEGN_SESSION_ID".to_string(), "spoofed".to_string()),
-            ("THEGN_CONTRACT".to_string(), "spoofed".to_string()),
-        ];
-        let out = session_identity_env("abc123", "/run/x/daemon.sock", &env);
-        let contract: Vec<_> = out.iter().filter(|(k, _)| k == "THEGN_CONTRACT").collect();
-        assert_eq!(contract, [&("THEGN_CONTRACT".into(), "1".into())]);
-        assert!(out.contains(&("FOO".into(), "bar".into())));
-        assert!(out.contains(&("THEGN_SESSION_ID".into(), "abc123".into())));
-        assert!(out.contains(&("THEGN_CONTROL_SOCKET".into(), "/run/x/daemon.sock".into())));
-        assert_eq!(
-            out.iter().filter(|(k, _)| k == "THEGN_SESSION_ID").count(),
-            1
-        );
-    }
-
-    #[test]
-    fn an_unbound_endpoint_is_not_exported() {
-        // Even a caller-supplied THEGN_CONTROL_SOCKET is dropped (the daemon's
-        // alone to set), so nothing names a path that is not bound.
-        let env = vec![(
-            "THEGN_CONTROL_SOCKET".to_string(),
-            "/elsewhere.sock".to_string(),
-        )];
-        let out = session_identity_env("abc123", "", &env);
-        assert!(out.contains(&("THEGN_SESSION_ID".into(), "abc123".into())));
-        assert!(
-            out.iter().all(|(key, _)| key != "THEGN_CONTROL_SOCKET"),
-            "{out:?}"
-        );
-    }
-
-    #[test]
-    fn session_env_strips_the_stage_launch_id() {
-        let env = vec![(
-            super::super::stage_launch::STAGE_LAUNCH_ENV.into(),
-            "a".repeat(32),
-        )];
-        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
-        assert!(
-            out.iter()
-                .all(|(key, _)| key != super::super::stage_launch::STAGE_LAUNCH_ENV)
-        );
-    }
-
-    #[test]
-    fn session_identity_env_strips_the_stage_config_digest() {
-        let env = vec![(
-            thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV.into(),
-            "a".repeat(64),
-        )];
-        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
-        assert!(out.iter().all(|(key, _)| {
-            key != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
-        }));
-    }
-
-    #[test]
-    fn session_identity_env_strips_the_stage_run_generation() {
-        let env = vec![(
-            super::super::stage_launch::STAGE_RUN_GEN_ENV.into(),
-            "17".into(),
-        )];
-        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
-        assert!(
-            out.iter()
-                .all(|(key, _)| key != super::super::stage_launch::STAGE_RUN_GEN_ENV)
-        );
-    }
-}
+#[path = "service_tests/identity_env_tests.rs"]
+mod identity_env_tests;
 
 #[cfg(test)]
-mod merge_claim_conflict_tests {
-    use super::*;
-    use thegn_svc::control::ControlErrorCode;
-
-    #[test]
-    fn claimed_refusal_is_a_conflict() {
-        let claim =
-            merge_queue_control_error(anyhow::Error::new(thegn_core::store::MergeClaimActive));
-        assert!(matches!(&claim, ControlError::Conflict(_)));
-        assert_eq!(claim.code(), ControlErrorCode::Conflict);
-
-        let kept =
-            merge_queue_control_error(anyhow::Error::new(crate::merge_ops::ClearKeptClaimed {
-                removed: 1,
-                kept: vec!["/r/a".into()],
-            }));
-        assert!(matches!(&kept, ControlError::Conflict(_)));
-
-        let partial = anyhow::Error::new(crate::merge_ops::ClearPartialFailure {
-            removed: 2,
-            kept: vec!["/repo/claimed".into()],
-            cause: anyhow::Error::new(std::io::Error::other("database failure /private/db")),
-        });
-        assert!(
-            partial
-                .downcast_ref::<crate::merge_ops::ClearPartialFailure>()
-                .is_some()
-        );
-        let classified = merge_queue_control_error(partial);
-        match classified {
-            ControlError::Conflict(message) => {
-                assert!(message.contains("removed 2 row(s)"));
-                assert!(message.contains("kept 1 claimed row(s)"));
-                assert!(!message.contains("database failure"));
-                assert!(!message.contains("/private"));
-            }
-            other => panic!("expected conflict, got {other:?}"),
-        }
-
-        let internal = merge_queue_control_error(anyhow::anyhow!("x"));
-        assert!(matches!(&internal, ControlError::Internal(_)));
-    }
-}
+#[path = "service_tests/merge_claim_conflict_tests.rs"]
+mod merge_claim_conflict_tests;

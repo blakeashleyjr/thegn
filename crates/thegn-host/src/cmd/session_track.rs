@@ -2,9 +2,10 @@
 
 use anyhow::Result;
 use std::fmt;
+use thegn_core::automation_budget::{Budgets, SpawnKind};
 use thegn_core::db::{Db, PlainAdmission};
 use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
-use thegn_core::store::NotificationStore;
+use thegn_core::store::{AutomationStore, NewAutomationRun, NotificationStore};
 
 /// The terminal result recorded for a one-shot integration row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +274,91 @@ pub(crate) fn reserve_track(
         };
     }
     Ok(admission)
+}
+
+/// Admit a reserved tracked launch against the shared lane budget (THE-4063).
+/// A row that continues a lane which already ran is a next stage: it is always
+/// admitted and draws nothing (`Ok(None)`). Any other row is a new lane; its
+/// spawn is audited as a run whose id is returned, to finish with
+/// [`finish_track_run`]. A refusal names the config key and closes the
+/// reservation.
+///
+/// The reservation and the started run are both in the usage by the time it is
+/// read, so two concurrent launches cannot both take the last slot (at worst
+/// both are refused).
+pub(crate) fn admit_track(
+    db: &Db,
+    budgets: Budgets,
+    row_id: i64,
+    now_ms: i64,
+) -> Result<Option<i64>> {
+    let error = match try_admit_track(db, budgets, row_id, now_ms) {
+        Ok(admitted) => return Ok(admitted),
+        Err(error) => error,
+    };
+    match fail_reservation(db, row_id, "refused by the lane budget") {
+        Ok(()) => Err(error),
+        Err(cleanup) => Err(error.context(format!(
+            "tracked session reservation {row_id} could not be failed after the lane budget refused it: {cleanup:#}"
+        ))),
+    }
+}
+
+fn try_admit_track(db: &Db, budgets: Budgets, row_id: i64, now_ms: i64) -> Result<Option<i64>> {
+    if db.dispatch_continues_lane(row_id)? {
+        return Ok(None);
+    }
+    let key = format!("dispatch:{row_id}");
+    let run = db.start_automation_run(&NewAutomationRun {
+        rule_id: "operator:launch".into(),
+        event_id: key.clone(),
+        event_key: key,
+        trigger_kind: "operator".into(),
+        event_summary: "tracked launch".into(),
+        action_cap: "sessions.open".into(),
+        action_summary: "open a tracked agent session".into(),
+        started_at: now_ms / 1000,
+        autonomy: None,
+    })?;
+    let admitted = crate::automation_budget::admit_planned_at(
+        db,
+        &budgets.for_operator(),
+        now_ms,
+        SpawnKind::NewLane,
+    );
+    if let Err(refusal) = admitted {
+        let reason = refusal.to_string();
+        // A `skipped` run holds no spawn.
+        db.finish_automation_run(run, "skipped", Some(&reason), None, now_ms / 1000)?;
+        return Err(crate::public_refusal(format!(
+            "{reason}; wait for a lane to finish or raise the limit"
+        )));
+    }
+    Ok(Some(run))
+}
+
+/// Record how an admitted launch's open ended. Best effort: a failed open
+/// still counts as a spawn, and so does a run left `started`.
+pub(crate) fn finish_track_run(db: &Db, run: i64, error: Option<&anyhow::Error>) {
+    let outcome = if error.is_some() {
+        "failed"
+    } else {
+        "succeeded"
+    };
+    let detail = error.map(|error| format!("{error:#}"));
+    if let Err(error) = db.finish_automation_run(
+        run,
+        outcome,
+        None,
+        detail.as_deref(),
+        thegn_core::util::now(),
+    ) {
+        tracing::warn!(
+            target: "thegn::automation",
+            error = %format!("{error:#}"),
+            "could not finish the tracked launch's run row"
+        );
+    }
 }
 
 /// Bind the daemon-issued session id to a reservation and publish it running.
@@ -608,6 +694,72 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, AgentDispatchStatus::Spawning);
         assert_eq!(rows[0].session_id, None);
+    }
+
+    #[test]
+    fn tracked_launches_share_the_lane_budget_and_later_stages_are_free() {
+        use thegn_core::automation_budget::Budgets;
+        use thegn_core::store::AutomationStore;
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let now_ms = thegn_core::util::now_ms();
+        let budgets = |lanes, spawns| Budgets {
+            max_concurrent_lanes: lanes,
+            max_spawns_per_day: spawns,
+        };
+        let reserve = |issue: &str| {
+            super::reserve_track(&db, issue, path, "coder", false)
+                .expect("reserve")
+                .id
+        };
+        let status = |row: i64| {
+            db.get_dispatch(row)
+                .expect("read row")
+                .expect("row exists")
+                .status
+        };
+
+        let coder = reserve("linear:THE-1");
+        let run = super::admit_track(&db, budgets(1, 1), coder, now_ms)
+            .expect("the first lane fits")
+            .expect("a new lane is audited");
+        super::finish_track_run(&db, run, None);
+        super::publish_reserved(&db, coder, "session-1").expect("publish");
+        let usage = db.automation_budget_usage(now_ms).expect("usage");
+        assert_eq!((usage.active_lanes, usage.spawns_24h), (1, 1));
+
+        // A second lane is refused, names the key, and holds nothing.
+        let refused = reserve("linear:THE-2");
+        let error = super::admit_track(&db, budgets(1, 9), refused, now_ms)
+            .expect_err("the lane cap is shared");
+        assert!(
+            format!("{error:#}").contains("[automations] max_concurrent_lanes"),
+            "{error:#}"
+        );
+        assert_eq!(status(refused), AgentDispatchStatus::Failed);
+        let usage = db.automation_budget_usage(now_ms).expect("usage");
+        assert_eq!((usage.active_lanes, usage.spawns_24h), (1, 1));
+
+        // The first lane's review is a next stage: no spawn, never refused.
+        db.update_dispatch_status(coder, AgentDispatchStatus::Done)
+            .expect("finish the coder");
+        let review = reserve("linear:THE-1");
+        assert_eq!(
+            super::admit_track(&db, budgets(1, 1), review, now_ms).expect("next stage"),
+            None
+        );
+        let usage = db.automation_budget_usage(now_ms).expect("usage");
+        assert_eq!(usage.spawns_24h, 1);
+
+        // `0` switches automation off, not the operator.
+        let own = reserve("linear:THE-3");
+        assert!(
+            super::admit_track(&db, budgets(0, 0), own, now_ms)
+                .expect("the operator still launches")
+                .is_some()
+        );
     }
 
     #[test]
