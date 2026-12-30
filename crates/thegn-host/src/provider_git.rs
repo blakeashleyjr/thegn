@@ -1899,7 +1899,7 @@ pub(crate) fn pull_before_destroy_with(
         Err(error) => match ops.sandbox_listed(worktree) {
             Some(false) => Ok(BeforeDestroy::Gone),
             Some(true) => Err(error.context(format!(
-                "pull {worktree} from its sandbox before destroying it"
+                "pull {worktree} from its sandbox"
             ))),
             None => Ok(BeforeDestroy::Uncertain(format!(
                 "could not prove whether {worktree}'s sandbox is present after the pull failed ({error:#})"
@@ -1915,28 +1915,93 @@ pub(crate) struct GuardNote {
     pub text: String,
 }
 
+/// The operation the guard protects the sandbox from; it only picks wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LossOp {
+    Destroy,
+    Restore,
+}
+
+impl LossOp {
+    fn gerund(self) -> &'static str {
+        match self {
+            Self::Destroy => "destroying",
+            Self::Restore => "restoring",
+        }
+    }
+
+    fn done(self) -> &'static str {
+        match self {
+            Self::Destroy => "destroyed",
+            Self::Restore => "restored",
+        }
+    }
+
+    fn lost(self) -> &'static str {
+        match self {
+            Self::Destroy => "lost with it",
+            Self::Restore => "lost in the restore",
+        }
+    }
+
+    /// How a refusal tells the user to accept the loss.
+    fn override_hint(self) -> &'static str {
+        match self {
+            Self::Destroy => "this command's explicit sandbox-loss override",
+            Self::Restore => "`thegn env restore --force`",
+        }
+    }
+
+    /// How a warning names the choice the user already made.
+    fn chosen(self) -> &'static str {
+        match self {
+            Self::Destroy => "the explicit sandbox-loss option",
+            Self::Restore => "--force",
+        }
+    }
+}
+
 /// Pure: may the sandbox be destroyed after `pre`? `Err` is the refusal.
 pub(crate) fn destroy_guard(
     pre: anyhow::Result<BeforeDestroy>,
     sandbox: &str,
     accept_loss: bool,
 ) -> Result<Vec<GuardNote>, String> {
+    loss_guard(pre, sandbox, accept_loss, LossOp::Destroy)
+}
+
+/// Pure: may the sandbox be rolled back to a checkpoint after `pre`?
+pub(crate) fn restore_guard(
+    pre: anyhow::Result<BeforeDestroy>,
+    sandbox: &str,
+    force: bool,
+) -> Result<Vec<GuardNote>, String> {
+    loss_guard(pre, sandbox, force, LossOp::Restore)
+}
+
+fn loss_guard(
+    pre: anyhow::Result<BeforeDestroy>,
+    sandbox: &str,
+    accept_loss: bool,
+    op: LossOp,
+) -> Result<Vec<GuardNote>, String> {
+    let (gerund, done, lost) = (op.gerund(), op.done(), op.lost());
+    let (hint, chosen) = (op.override_hint(), op.chosen());
     let pre = match pre {
         Ok(pre) => pre,
         Err(error) if !accept_loss => {
             return Err(format!(
-                "could not pull sandbox {sandbox}'s commits before destroying it: {error:#}; \
-                 nothing was destroyed. Pull them with `thegn env pull`, or use this command's \
-                 explicit sandbox-loss override if you intend to lose that work"
+                "could not pull sandbox {sandbox}'s commits before {gerund} it: {error:#}; \
+                 nothing was {done}. Pull them with `thegn env pull`, or use {hint} \
+                 if you intend to lose that work"
             ));
         }
         Err(error) => {
             return Ok(vec![GuardNote {
                 warn: true,
                 text: format!(
-                    "could not pull sandbox {sandbox}: {error:#}; destroying it anyway with the \
-                     explicit sandbox-loss option: commits made inside it that were not pulled \
-                     back are lost"
+                    "could not pull sandbox {sandbox}: {error:#}; {gerund} it anyway with \
+                     {chosen}: commits made inside it that were not pulled back are lost"
                 ),
             }]);
         }
@@ -1948,11 +2013,11 @@ pub(crate) fn destroy_guard(
             text: format!("sandbox {sandbox} is already gone; nothing was lost"),
         }]),
         BeforeDestroy::Uncertain(reason) if !accept_loss => Err(format!(
-            "{reason}; nothing was destroyed because sandbox identity or presence is uncertain"
+            "{reason}; nothing was {done} because sandbox identity or presence is uncertain"
         )),
         BeforeDestroy::Uncertain(reason) => Ok(vec![GuardNote {
             warn: true,
-            text: format!("{reason}; proceeding under the explicit sandbox-loss option"),
+            text: format!("{reason}; proceeding under {chosen}"),
         }]),
         BeforeDestroy::Pulled {
             report: None,
@@ -1965,21 +2030,19 @@ pub(crate) fn destroy_guard(
                 ),
             }]),
             Some(n) if !accept_loss => Err(format!(
-                "sandbox {sandbox} has {n} uncommitted or untracked path(s) under the read-only git policy; nothing was destroyed. Use this command's explicit sandbox-loss override to continue"
+                "sandbox {sandbox} has {n} uncommitted or untracked path(s) under the read-only git policy; nothing was {done}. Use {hint} to continue"
             )),
             None if !accept_loss => Err(format!(
-                "could not tell whether sandbox {sandbox} has uncommitted changes under the read-only git policy; nothing was destroyed. Retry, or use this command's explicit sandbox-loss override"
+                "could not tell whether sandbox {sandbox} has uncommitted changes under the read-only git policy; nothing was {done}. Retry, or use {hint}"
             )),
             Some(n) => Ok(vec![GuardNote {
                 warn: true,
-                text: format!(
-                    "sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost with it"
-                ),
+                text: format!("sandbox {sandbox}: {n} uncommitted or untracked path(s) are {lost}"),
             }]),
             None => Ok(vec![GuardNote {
                 warn: true,
                 text: format!(
-                    "sandbox {sandbox}: cleanliness is unknown; uncommitted changes may be lost with it"
+                    "sandbox {sandbox}: cleanliness is unknown; uncommitted changes may be {lost}"
                 ),
             }]),
         },
@@ -1998,8 +2061,7 @@ pub(crate) fn destroy_guard(
                 if !accept_loss {
                     return Err(format!(
                         "sandbox {sandbox}: {}; its commits are not on {} and nothing was \
-                         destroyed. Merge the kept ref first, then retry, or use this command's \
-                         explicit sandbox-loss override",
+                         {done}. Merge the kept ref first, then retry, or use {hint}",
                         report.summary(),
                         report.branch
                     ));
@@ -2007,7 +2069,7 @@ pub(crate) fn destroy_guard(
                 notes.push(GuardNote {
                     warn: true,
                     text: format!(
-                        "sandbox {sandbox} destroyed (forced): its commits are only in the kept ref ({}); merge it before another pull of this worktree overwrites it",
+                        "sandbox {sandbox} {done} (forced): its commits are only in the kept ref ({}); merge it before another pull of this worktree overwrites it",
                         report.summary()
                     ),
                 });
@@ -2016,19 +2078,19 @@ pub(crate) fn destroy_guard(
                 Some(0) => Ok(notes),
                 Some(n) if !accept_loss => Err(format!(
                     "sandbox {sandbox} has {n} uncommitted or untracked path(s) that a pull \
-                     cannot bring home; nothing was destroyed. Commit them inside the sandbox \
-                     and retry, or use this command's explicit sandbox-loss override"
+                     cannot bring home; nothing was {done}. Commit them inside the sandbox \
+                     and retry, or use {hint}"
                 )),
                 None if !accept_loss => Err(format!(
                     "could not tell whether sandbox {sandbox} has uncommitted changes; nothing \
-                     was destroyed. Retry, or use this command's explicit sandbox-loss override"
+                     was {done}. Retry, or use {hint}"
                 )),
                 Some(n) => {
                     notes.push(GuardNote {
                         warn: true,
                         text: format!(
-                            "sandbox {sandbox}: {n} uncommitted or untracked path(s) are lost \
-                             with it under the explicit sandbox-loss override"
+                            "sandbox {sandbox}: {n} uncommitted or untracked path(s) are \
+                             {lost} under {chosen}"
                         ),
                     });
                     Ok(notes)
@@ -2038,7 +2100,7 @@ pub(crate) fn destroy_guard(
                         warn: true,
                         text: format!(
                             "sandbox {sandbox}: an unknown number of uncommitted or untracked \
-                             path(s) are lost with it under the explicit sandbox-loss override"
+                             path(s) are {lost} under {chosen}"
                         ),
                     });
                     Ok(notes)
@@ -4177,7 +4239,7 @@ mod tests {
         );
         let listed = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), Some(true));
         let error = pull_before_destroy_with(&listed, wt).unwrap_err();
-        assert!(format!("{error:#}").contains("before destroying it"));
+        assert!(format!("{error:#}").contains("from its sandbox"));
 
         let ambiguous = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), None);
         assert!(matches!(
@@ -4389,6 +4451,23 @@ mod tests {
                 .iter()
                 .any(|note| note.warn && note.text.contains("lost"))
         );
+    }
+
+    #[test]
+    fn restore_guard_uses_restore_wording() {
+        use super::{BeforeDestroy, restore_guard};
+        let dirty = || {
+            Ok(BeforeDestroy::Pulled {
+                report: None,
+                sandbox_dirty: Some(2),
+            })
+        };
+        let refusal = restore_guard(dirty(), "tg-box", false).unwrap_err();
+        assert!(refusal.contains("nothing was restored"), "{refusal}");
+        assert!(refusal.contains("env restore --force"), "{refusal}");
+        assert!(!refusal.contains("destroy"), "{refusal}");
+        let notes = restore_guard(dirty(), "tg-box", true).unwrap();
+        assert!(notes[0].warn && notes[0].text.contains("lost in the restore"));
     }
 
     #[test]
