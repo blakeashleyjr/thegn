@@ -124,6 +124,8 @@ impl App {
         let mut h = InputHasher::new();
         if let Some(d) = &self.dialog {
             h.put(&(d.lines.len(), d.fields.len(), d.buttons.len()));
+            // A dialog taller than its window scrolls to its focus.
+            h.put(&d.focus);
             h.put(&d.pick.as_ref().map(|p| (p.items.len(), p.top, p.selected)));
         }
         if let Some(m) = &self.menu {

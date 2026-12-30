@@ -363,7 +363,7 @@ pub enum Purpose {
 }
 
 /// Which element has the keyboard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Focus {
     /// Field `n`.
     Field(usize),
@@ -1512,6 +1512,10 @@ pub struct DialogGeom {
     pub status: Rect,
     /// The buttons, left to right.
     pub buttons: Vec<Rect>,
+    /// What of the dialog is drawn and clickable. In a window too short for
+    /// all of it that is [`Self::panel`], with the contents scrolled so that
+    /// the focused control is inside; otherwise it is the whole window.
+    pub clip: Rect,
 }
 
 /// `text` broken into lines of at most `cols` characters, at spaces where it
@@ -1688,8 +1692,20 @@ fn geom(d: &Dialog, window: Rect, s: f32) -> DialogGeom {
         0.0
     };
     let fixed = fixed_at(v, text.len());
-    let room = (avail - fixed).max(0.0);
     let row_h = (ROW_H * v).max(MIN_ROW_H * s).round();
+    let least = fixed
+        + if d.pick.is_some() {
+            row_h + gap
+        } else {
+            0.0
+        };
+    // Too short even squeezed: every pixel counts, so the margin goes too.
+    let (edge, avail) = if least > avail {
+        (0.0, window.h.floor())
+    } else {
+        (edge, avail)
+    };
+    let room = (avail - fixed).max(0.0);
     let want = d
         .pick
         .as_ref()
@@ -1701,6 +1717,7 @@ fn geom(d: &Dialog, window: Rect, s: f32) -> DialogGeom {
     } else {
         0.0
     };
+    let content_h = (fixed + list_h).round();
     let h = (fixed + list_h).min(avail).round();
     let y = (window.y + 80.0 * s)
         .round()
@@ -1777,19 +1794,19 @@ fn geom(d: &Dialog, window: Rect, s: f32) -> DialogGeom {
     let buttons = if stacked {
         // One full-width button per line, in button order from the top, the
         // last sitting on the box's bottom padding.
-        let top = (y + h - vpad - buttons_h).round();
+        let top = (y + content_h - vpad - buttons_h).round();
         (0..n_buttons)
             .map(|i| Rect::new(x + pad, top + i as f32 * (btn_h + stack_gap), inner, btn_h))
             .collect()
     } else {
-        let by = (y + h - vpad - btn_h).round();
+        let by = (y + content_h - vpad - btn_h).round();
         let n = n_buttons.max(1) as f32;
         let bw = ((inner - gap_h * (n - 1.0)) / n).floor().max(0.0);
         (0..n_buttons)
             .map(|i| Rect::new(x + pad + i as f32 * (bw + gap_h), by, bw, btn_h))
             .collect()
     };
-    DialogGeom {
+    let mut g = DialogGeom {
         panel: Rect::new(x, y, w, h),
         title,
         lines,
@@ -1798,6 +1815,55 @@ fn geom(d: &Dialog, window: Rect, s: f32) -> DialogGeom {
         list,
         status,
         buttons,
+        clip: window,
+    };
+    if content_h > h {
+        g.clip = g.panel;
+        g.scroll_to_focus(d, gap, content_h - h);
+    }
+    g
+}
+
+impl DialogGeom {
+    /// Move the contents up by the least that shows the focused control (and
+    /// its label, if both fit), at most `max`.
+    fn scroll_to_focus(&mut self, d: &Dialog, gap: f32, max: f32) {
+        let p = self.panel;
+        let focused = match d.focus {
+            Focus::Field(i) => self.fields.get(i).map(|(label, control)| {
+                let bottom = control.y + control.h;
+                let both = bottom - label.y <= p.h;
+                (if both { label.y } else { control.y }, bottom)
+            }),
+            Focus::List => self.list.as_ref().and_then(|l| {
+                let at = d.pick.as_ref()?.selected.checked_sub(l.first)?;
+                l.rows.get(at).map(|r| (r.y, r.y + r.h))
+            }),
+            Focus::Button(i) => self.buttons.get(i).map(|r| (r.y, r.y + r.h)),
+        };
+        let Some((top, bottom)) = focused else {
+            return;
+        };
+        let dy = (bottom + gap - (p.y + p.h))
+            .min(top - p.y)
+            .min(max)
+            .max(0.0)
+            .round();
+        self.title.y -= dy;
+        self.status.y -= dy;
+        for r in self.lines.iter_mut().chain(&mut self.buttons) {
+            r.y -= dy;
+        }
+        for (label, control) in &mut self.fields {
+            label.y -= dy;
+            control.y -= dy;
+        }
+        if let Some(l) = &mut self.list {
+            l.area.y -= dy;
+            for r in &mut l.rows {
+                r.y -= dy;
+            }
+        }
     }
 }
 

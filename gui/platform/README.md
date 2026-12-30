@@ -15,8 +15,8 @@ The application handler releases its window and GPU state on mobile suspend,
 creates a fresh surface on resume, and asks the retained control client to
 refresh its topics. A reconnecting client resubscribes with fresh snapshots.
 The iOS client area is winit's safe area. Android draws the app edge to edge,
-under the system bars and the soft keyboard; the shell reads their insets and
-the layout stays inside them (see [`android/README.md`](android/README.md)).
+under the system bars and the soft keyboard; the activity reports their insets
+and the layout stays inside them (see [`android/README.md`](android/README.md)).
 Confirm the exact inset behavior on the supported emulator and device profiles
 during the M6 smoke run.
 

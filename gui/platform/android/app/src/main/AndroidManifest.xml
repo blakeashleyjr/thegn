@@ -2,11 +2,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:allowBackup="false"
-        android:hasCode="false"
         android:label="Thegn"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".ThegnActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|touchscreen|navigation|keyboardHidden|keyboard|uiMode"
             android:exported="true"
             android:launchMode="singleTask"

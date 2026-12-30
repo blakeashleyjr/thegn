@@ -183,6 +183,9 @@ pub enum UserEvent {
     GfxReady,
     /// The machine went onto or off battery power (Linux: UPower or sysfs).
     OnBattery(bool),
+    /// Android: the system bars or the soft keyboard moved.
+    #[cfg(target_os = "android")]
+    Insets(crate::layout::Insets),
     /// Browser DOM composition events from the hidden mobile/IME input.
     #[cfg(target_arch = "wasm32")]
     ImePreedit { session: u64, text: String },
@@ -566,9 +569,6 @@ pub struct Shell {
     touch: crate::platform_touch::TouchRecognizer,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     touch_epoch: Instant,
-    /// When to look for changed system bar and keyboard insets.
-    #[cfg(target_os = "android")]
-    insets: insets::InsetWatch,
     /// Native mobile lifecycle callbacks may recreate the graphics surface
     /// without recreating the network client.
     net_started: bool,
@@ -936,8 +936,6 @@ impl Shell {
             touch: crate::platform_touch::TouchRecognizer::default(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch_epoch: Instant::now(),
-            #[cfg(target_os = "android")]
-            insets: insets::InsetWatch::default(),
             net_started: false,
             was_suspended: false,
             #[cfg(target_arch = "wasm32")]
@@ -1181,10 +1179,8 @@ impl Shell {
         let size = gfx.window.inner_size();
         let scale = gfx.window.scale_factor() as f32;
         // Use the OS-created window dimensions. On Android they include the
-        // system bars and the keyboard: `refresh_insets` keeps the layout
+        // system bars and the keyboard: `UserEvent::Insets` keeps the layout
         // clear of those.
-        #[cfg(target_os = "android")]
-        self.insets.expect_change(Instant::now());
         #[cfg(not(target_arch = "wasm32"))]
         self.core.pacer.set_visibility(Visibility::Focused);
         // A saved family the bundled fonts do not have can only be an
@@ -2156,29 +2152,6 @@ impl Shell {
         }
     }
 
-    /// Lay out again when the system bars or the soft keyboard moved. winit
-    /// 0.30 reports neither.
-    #[cfg(target_os = "android")]
-    fn refresh_insets(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
-        use winit::platform::android::ActiveEventLoopExtAndroid;
-
-        if !self.insets.due(now) {
-            return;
-        }
-        match insets::read(event_loop.android_app()) {
-            Ok(Some(insets)) if insets != self.app.insets => {
-                self.update(UiEvent::Insets(insets), event_loop);
-                self.core.geometry();
-            }
-            Ok(_) => {}
-            Err(e) => {
-                if self.insets.first_failure() {
-                    log::warn!("could not read the window insets: {e}");
-                }
-            }
-        }
-    }
-
     /// Enable the IME only while a text target has focus, and tell it where
     /// the caret is so its candidate window opens there.
     fn sync_ime(&mut self) {
@@ -2192,8 +2165,6 @@ impl Shell {
                     && self.app.touch_accessory_visible()));
         if allowed != self.ime.allowed {
             g.window.set_ime_allowed(allowed);
-            #[cfg(target_os = "android")]
-            self.insets.expect_change(Instant::now());
             self.ime = ImeState {
                 allowed,
                 area: None,
@@ -2420,6 +2391,11 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             UserEvent::Notice(n) => self.update(UiEvent::Notice(n), event_loop),
+            #[cfg(target_os = "android")]
+            UserEvent::Insets(insets) => {
+                self.update(UiEvent::Insets(insets), event_loop);
+                self.core.geometry();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             UserEvent::SystemFonts(scanned) => self.system_fonts_ready(scanned, event_loop),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2573,8 +2549,6 @@ impl ApplicationHandler<UserEvent> for Shell {
                 if let Some(g) = &mut self.gfx {
                     g.surface.resize(&g.gpu, size.width, size.height);
                 }
-                #[cfg(target_os = "android")]
-                self.insets.expect_change(Instant::now());
                 self.refresh_rate();
                 self.update(
                     UiEvent::Resized {
@@ -2834,8 +2808,6 @@ impl ApplicationHandler<UserEvent> for Shell {
                 .next_deadline_ms()
                 .map(|deadline| self.touch_epoch + std::time::Duration::from_millis(deadline))
         };
-        #[cfg(target_os = "android")]
-        self.refresh_insets(event_loop, now);
         // The only timers are those pending: the app's, the clipboard read's
         // and the pacer's (output coalescing, a present retry). With no
         // damage and none of those, the plan is to block.
@@ -2852,8 +2824,6 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.a11y_sync.deadline(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch_due,
-            #[cfg(target_os = "android")]
-            self.insets.deadline(now, self.ime.allowed),
         ];
         let plan = self.core.wake_plan(now, deadlines);
         if plan.redraw
@@ -3328,6 +3298,7 @@ pub fn run_android(
     let mut event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut shell = Shell::new(opts, event_loop.create_proxy());
+    insets::connect(event_loop.create_proxy());
     let stop = drive(
         &mut shell,
         // With no timeout this blocks exactly as `run_app` does.

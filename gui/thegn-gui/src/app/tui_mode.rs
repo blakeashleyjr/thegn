@@ -49,7 +49,7 @@ use thegn_ui_core::session::LOCAL_ID_BASE;
 
 use super::{App, Effect, Focus, KeyInput};
 use crate::actions::{Chord, UiAction};
-use crate::layout::{HeaderShed, Layout, PaneGeom};
+use crate::layout::{HeaderShed, Layout, PANE_HEADER_H, PANE_PAD, PaneGeom, pane_geom};
 use crate::net::{ConnState, NetCmd, NetEvent, OpenKind, PaneStatus};
 
 /// The program a TUI-mode session runs: thegn.
@@ -233,6 +233,41 @@ pub fn fullscreen(mut base: Layout, pane: PaneId) -> Layout {
         shed: HeaderShed::Full,
     }];
     base
+}
+
+/// `base` with only pane `pane`, above a key row `band` logical px high: what
+/// is left when the soft keyboard covers most of the window. `row` is a
+/// terminal row's height (physical px); one fits whenever the window can hold
+/// one at all. The pane keeps its header if there is room for both.
+pub(super) fn above_key_row(base: Layout, pane: PaneId, band: f32, row: f32) -> Layout {
+    let (w, s) = (base.window, base.scale);
+    let in_drawer = base.drawer.is_some_and(|d| d.id == pane);
+    let in_pins = base.pin_panes.iter().any(|p| p.id == pane);
+    let mut l = fullscreen(base, pane);
+    let band = (band * s).round().min((w.h - row.ceil()).max(0.0));
+    let room = Rect::new(w.x, w.y, w.w, w.h - band);
+    l.bottom_band = Rect::new(w.x, w.y + room.h, w.w, band);
+    l.mast_terminal = Rect::new(w.x, w.y, 0.0, 0.0);
+    let (header, pad) = ((PANE_HEADER_H * s).round(), (PANE_PAD * s).round());
+    let full = pane_geom(pane, room, header, pad, s);
+    if full.content.h >= row {
+        l.panes = vec![full];
+    } else {
+        for p in &mut l.panes {
+            p.outer = room;
+            p.content = room;
+        }
+    }
+    // The pane stays in the zone that draws it.
+    if in_drawer {
+        l.drawer = l.panes.pop();
+    } else if in_pins {
+        l.pin_strip = Some(room);
+        l.pin_panes = std::mem::take(&mut l.panes);
+    } else {
+        l.center = room;
+    }
+    l
 }
 
 /// A trailing debounce for the PTY size, with a ceiling on the delay.

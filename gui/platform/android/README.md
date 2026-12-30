@@ -11,20 +11,26 @@ pinned SDK 36, NDK r28, cargo-ndk, JDK 21 and Gradle, then build from this folde
 The app targets SDK 36, so Android 15 and later draw it edge to edge: its
 surface runs under the status bar, the navigation bar and the soft keyboard,
 and neither the manifest nor `adjustResize` changes that. The content rectangle
-is then the whole window, so the shell reads the system bar, display cutout and
-keyboard insets from the decor view's `WindowInsets` and lays out inside them.
-Below API 30 it reads the older system window insets, which include the keyboard
+is then the whole window, so the shell takes the system bar, display cutout and
+keyboard insets from `WindowInsets` and lays out inside them.
+Below API 30 it takes the older system window insets, which include the keyboard
 because the manifest requests `adjustResize`.
 
-Pinned winit 0.30.13 reports no inset changes. The shell reads them again after
-a resize or a keyboard request, when other events wake it, and four times a
-second while the soft keyboard may be up, because the user can dismiss it
-without an event reaching the app.
+Pinned winit 0.30.13 reports no inset changes, and Android reports them to views
+only. `ThegnActivity`, a small `NativeActivity` subclass and the app's only Java
+code, listens on the decor view and passes the four numbers to the Rust library.
+Each change wakes the event loop, so nothing polls for it.
+
+When the keyboard leaves too little height for the chrome and one terminal row,
+as it can in landscape, the shell shows only the focused pane and the key row
+until the keyboard closes.
 
 None of this has been checked on a device or emulator. To check it, run the app
 on an API 36 emulator, open the keyboard in a pane, and confirm that the
 masthead is below the status bar and that the prompt and the key row are above
-the keyboard. Repeat with the keyboard closed and in landscape.
+the keyboard. Dismiss the keyboard with the back gesture and confirm that the
+pane grows back without another touch. Repeat in landscape, where only the
+prompt and the key row have to stay visible.
 
 The initial build is a demo shell; pairing and secure credential storage are
 separate outstanding work.

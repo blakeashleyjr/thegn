@@ -3,30 +3,27 @@
 //! Seven framework calls do not justify a direct JNI crate dependency, so this
 //! calls the JNI function table itself. The slot numbers are the ones the JNI
 //! specification fixes for `JNINativeInterface` and `JNIInvokeInterface`; they
-//! never change between Android versions. The window insets (`super::super::insets`)
-//! use the same calls.
+//! never change between Android versions.
 
 use std::ffi::{CStr, c_void};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 /// `jobject` and its subtypes.
-pub(in crate::shell) type Object = *mut c_void;
+type Object = *mut c_void;
 /// `jmethodID`.
 type Method = *mut c_void;
 /// `JNIEnv *` and `JavaVM *`: a pointer to a pointer to a function table.
-pub(in crate::shell) type Interface = *mut *const *const c_void;
+type Interface = *mut *const *const c_void;
 /// `Call[Static]ObjectMethodA`; the second argument is the object or class.
 type CallObject = unsafe extern "system" fn(Interface, Object, Method, *const Value) -> Object;
-/// `Call[Static]IntMethodA`; the second argument is the object or class.
-type CallInt = unsafe extern "system" fn(Interface, Object, Method, *const Value) -> i32;
 
 /// `jvalue`: one call argument.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(in crate::shell) union Value {
-    pub(in crate::shell) int: i32,
-    pub(in crate::shell) object: Object,
+union Value {
+    int: i32,
+    object: Object,
     /// Gives the union its specified 8 bytes on 32-bit targets too.
     _long: i64,
 }
@@ -45,13 +42,9 @@ const NEW_GLOBAL_REF: usize = 21;
 const GET_OBJECT_CLASS: usize = 31;
 const GET_METHOD_ID: usize = 33;
 const CALL_OBJECT_METHOD_A: usize = 36;
-const CALL_INT_METHOD_A: usize = 51;
 const CALL_VOID_METHOD_A: usize = 63;
-const GET_FIELD_ID: usize = 94;
-const GET_INT_FIELD: usize = 100;
 const GET_STATIC_METHOD_ID: usize = 113;
 const CALL_STATIC_OBJECT_METHOD_A: usize = 116;
-const CALL_STATIC_INT_METHOD_A: usize = 131;
 const NEW_STRING: usize = 163;
 const GET_STRING_LENGTH: usize = 164;
 const GET_STRING_REGION: usize = 220;
@@ -175,10 +168,7 @@ impl Board {
 
 /// Run `f` with this thread's JNI environment: the thread is attached for the
 /// call when it is not already, and local references die with the call.
-pub(in crate::shell) fn with_env<T>(
-    vm: Interface,
-    f: impl FnOnce(Env) -> Result<T, String>,
-) -> Result<T, String> {
+fn with_env<T>(vm: Interface, f: impl FnOnce(Env) -> Result<T, String>) -> Result<T, String> {
     let mut env: Interface = null_mut();
     // SAFETY: `vm` is the process's live `JavaVM`; the slots and signatures are
     // the JNI specification's, and `env` is a valid out-pointer.
@@ -227,7 +217,7 @@ unsafe fn slot(interface: Interface, index: usize) -> *const c_void {
 /// thread and duration. Every method that can throw clears the exception and
 /// returns an error, so none is ever pending on entry.
 #[derive(Clone, Copy)]
-pub(in crate::shell) struct Env(Interface);
+struct Env(Interface);
 
 impl Env {
     /// An error naming `what` when the last call threw.
@@ -306,28 +296,23 @@ impl Env {
         Ok(method)
     }
 
-    /// The class of `object`, which is wanted for its member `name`.
-    fn class_of(self, object: Object, name: &CStr) -> Result<Object, String> {
+    /// The instance method `name` of `object`'s class.
+    fn method_of(self, object: Object, name: &CStr, signature: &CStr) -> Result<Method, String> {
         if object.is_null() {
             return Err(format!("{}: null object", name.to_string_lossy()));
         }
         // SAFETY: `object` is a live, non-null reference.
-        Ok(unsafe {
+        let class = unsafe {
             let get: unsafe extern "system" fn(Interface, Object) -> Object =
                 std::mem::transmute(slot(self.0, GET_OBJECT_CLASS));
             get(self.0, object)
-        })
-    }
-
-    /// The instance method `name` of `object`'s class.
-    fn method_of(self, object: Object, name: &CStr, signature: &CStr) -> Result<Method, String> {
-        let class = self.class_of(object, name)?;
+        };
         self.method(GET_METHOD_ID, class, name, signature)
     }
 
     /// Call an instance method that returns an object. `args` must match
     /// `signature`.
-    pub(in crate::shell) fn call_object(
+    fn call_object(
         self,
         object: Object,
         name: &CStr,
@@ -363,60 +348,6 @@ impl Env {
         self.check(name)
     }
 
-    /// Call an instance method that takes nothing and returns an `int`.
-    pub(in crate::shell) fn call_int(self, object: Object, name: &CStr) -> Result<i32, String> {
-        let method = self.method_of(object, name, c"()I")?;
-        // SAFETY: `method` belongs to `object`'s class and takes no arguments.
-        let result = unsafe {
-            let call: CallInt = std::mem::transmute(slot(self.0, CALL_INT_METHOD_A));
-            call(self.0, object, method, std::ptr::null())
-        };
-        self.check(name)?;
-        Ok(result)
-    }
-
-    /// Call a static method of a framework class that takes nothing and
-    /// returns an `int`.
-    pub(in crate::shell) fn call_static_int(
-        self,
-        class: &CStr,
-        name: &CStr,
-    ) -> Result<i32, String> {
-        let found = self.find_class(class)?;
-        let method = self.method(GET_STATIC_METHOD_ID, found, name, c"()I")?;
-        // SAFETY: `method` is a static method of `found` without arguments.
-        let result = unsafe {
-            let call: CallInt = std::mem::transmute(slot(self.0, CALL_STATIC_INT_METHOD_A));
-            call(self.0, found, method, std::ptr::null())
-        };
-        self.check(name)?;
-        Ok(result)
-    }
-
-    /// Read an instance field of type `int`.
-    pub(in crate::shell) fn int_field(self, object: Object, name: &CStr) -> Result<i32, String> {
-        let class = self.class_of(object, name)?;
-        // `GetFieldID` has the signature of the method lookups.
-        let field = self.method(GET_FIELD_ID, class, name, c"I")?;
-        // SAFETY: `field` is an `int` field of `object`'s class.
-        Ok(unsafe {
-            let get: unsafe extern "system" fn(Interface, Object, Method) -> i32 =
-                std::mem::transmute(slot(self.0, GET_INT_FIELD));
-            get(self.0, object, field)
-        })
-    }
-
-    fn find_class(self, class: &CStr) -> Result<Object, String> {
-        // SAFETY: `class` is a NUL-terminated class name.
-        let found = unsafe {
-            let find: unsafe extern "system" fn(Interface, *const std::ffi::c_char) -> Object =
-                std::mem::transmute(slot(self.0, FIND_CLASS));
-            find(self.0, class.as_ptr())
-        };
-        self.check(class)?;
-        Ok(found)
-    }
-
     /// Call a static method of a framework class that returns an object.
     /// `args` must match `signature`.
     fn call_static_object(
@@ -426,7 +357,13 @@ impl Env {
         signature: &CStr,
         args: &[Value],
     ) -> Result<Object, String> {
-        let found = self.find_class(class)?;
+        // SAFETY: `class` is a NUL-terminated class name.
+        let found = unsafe {
+            let find: unsafe extern "system" fn(Interface, *const std::ffi::c_char) -> Object =
+                std::mem::transmute(slot(self.0, FIND_CLASS));
+            find(self.0, class.as_ptr())
+        };
+        self.check(class)?;
         let method = self.method(GET_STATIC_METHOD_ID, found, name, signature)?;
         // SAFETY: `method` is a static method of `found` and `args` matches it.
         let result = unsafe {

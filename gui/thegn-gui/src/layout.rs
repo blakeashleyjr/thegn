@@ -592,7 +592,7 @@ pub fn center_layout(tree: &CenterTree, center: Rect, s: f32) -> (Vec<PaneGeom>,
 }
 
 /// One pane's rects, with the header shed to fit `outer.w` (see [`HeaderShed`]).
-fn pane_geom(id: PaneId, outer: Rect, header: f32, pad: f32, s: f32) -> PaneGeom {
+pub(crate) fn pane_geom(id: PaneId, outer: Rect, header: f32, pad: f32, s: f32) -> PaneGeom {
     let hh = header.min(outer.h);
     let b = snap(size::ICON_BUTTON * s);
     let by = outer.y + snap((hh - b) / 2.0);

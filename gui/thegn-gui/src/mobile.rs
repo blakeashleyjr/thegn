@@ -357,6 +357,21 @@ mod tests {
         assert!(manifest.contains("android:stateNotNeeded=\"true\""));
     }
 
+    /// The inset listener needs its class packaged and the library loaded
+    /// through Java; without either Android never delivers an inset.
+    #[test]
+    fn the_manifest_starts_the_activity_that_reports_insets() {
+        let manifest = include_str!("../../platform/android/app/src/main/AndroidManifest.xml");
+        assert!(manifest.contains("android:name=\".ThegnActivity\""));
+        assert!(!manifest.contains("android:hasCode=\"false\""));
+        assert!(manifest.contains("android:value=\"thegn_gui\""));
+        let activity = include_str!(
+            "../../platform/android/app/src/main/java/dev/thegn/mobile/ThegnActivity.java"
+        );
+        assert!(activity.contains("System.loadLibrary(\"thegn_gui\")"));
+        assert!(activity.contains("setOnApplyWindowInsetsListener"));
+    }
+
     #[test]
     fn the_manifest_handles_configuration_changes_in_place() {
         let manifest = include_str!("../../platform/android/app/src/main/AndroidManifest.xml");

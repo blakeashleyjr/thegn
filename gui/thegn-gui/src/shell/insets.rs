@@ -2,188 +2,172 @@
 //!
 //! Android 15 and later draw an app that targets SDK 35+ edge to edge, whatever
 //! its manifest says. `AndroidApp::content_rect()` is then the whole window, so
-//! the insets come from the decor view's `WindowInsets`. Android delivers their
-//! changes to Java views only, and this app has no Java code: [`InsetWatch`]
-//! says when to look again.
+//! the insets come from `WindowInsets`. Android reports those to views only, on
+//! its UI thread: `ThegnActivity` listens there and hands the numbers to
+//! [`Relay`], which posts each change to the event loop. The post wakes an idle
+//! loop, so nothing polls and no view is touched from the loop's thread.
 
-use std::time::Duration;
+use crate::layout::Insets;
 
-use thegn_gfx::pacing::Instant;
+/// Delivers a change to the event loop. Called on the UI thread: must not block.
+type Forward = Box<dyn Fn(Insets) + Send>;
 
-/// How often to look while a change is under way.
-// mechanism: follows the keyboard animation without a read per frame
-const SETTLING: Duration = Duration::from_millis(50);
-/// How often to look otherwise.
-// mechanism: the wake rate while a keyboard can be dismissed unseen
-const STEADY: Duration = Duration::from_millis(250);
-/// How long a change may take to arrive after the event that caused it.
-// mechanism: longer than the platform animations it waits for
-const SETTLE: Duration = Duration::from_secs(1);
-
-/// When to read the insets. The event loop owns the waiting: it reads when
-/// [`Self::due`] says so and adds [`Self::deadline`] to its own.
-#[derive(Debug, Default)]
-pub struct InsetWatch {
-    last: Option<Instant>,
-    settle_until: Option<Instant>,
-    /// The loop woke since the last read, but too soon after it to read again.
-    skipped: bool,
-    failed: bool,
+/// The latest insets, and where changes go once the event loop exists.
+struct Relay {
+    latest: Option<Insets>,
+    forward: Option<Forward>,
 }
 
-impl InsetWatch {
-    /// Something that moves the insets happened: a new or resized window, or
-    /// the keyboard asked to show or hide.
-    pub fn expect_change(&mut self, now: Instant) {
-        self.last = None;
-        self.settle_until = Some(now + SETTLE);
-    }
-
-    /// The loop is awake: whether to read now.
-    pub fn due(&mut self, now: Instant) -> bool {
-        let due = self.last.is_none_or(|t| now >= t + self.interval(now));
-        if due {
-            self.last = Some(now);
+impl Relay {
+    const fn new() -> Self {
+        Self {
+            latest: None,
+            forward: None,
         }
-        self.skipped = !due;
-        due
     }
 
-    /// When the loop has to wake for the next read. `keyboard`: the soft
-    /// keyboard may be up, and the user can dismiss it without any event
-    /// reaching the app. With no keyboard and nothing pending there is none.
-    pub fn deadline(&self, now: Instant, keyboard: bool) -> Option<Instant> {
-        let last = self.last?;
-        (keyboard || self.skipped || self.settling(now)).then(|| last + self.interval(now))
+    /// The platform reported `insets`. Repeats are dropped.
+    fn report(&mut self, insets: Insets) {
+        if self.latest == Some(insets) {
+            return;
+        }
+        self.latest = Some(insets);
+        if let Some(forward) = &self.forward {
+            forward(insets);
+        }
     }
 
-    /// A read failed: whether to log it. Only the first is, since the reads
-    /// repeat.
-    pub fn first_failure(&mut self) -> bool {
-        !std::mem::replace(&mut self.failed, true)
-    }
-
-    fn settling(&self, now: Instant) -> bool {
-        self.settle_until.is_some_and(|t| now < t)
-    }
-
-    fn interval(&self, now: Instant) -> Duration {
-        if self.settling(now) { SETTLING } else { STEADY }
+    /// Send changes to `forward`, starting with what was reported before now.
+    fn connect(&mut self, forward: Forward) {
+        if let Some(insets) = self.latest {
+            forward(insets);
+        }
+        self.forward = Some(forward);
     }
 }
 
-/// The insets of the activity's window, physical px. `None` while its view is
-/// not attached to a window.
 #[cfg(target_os = "android")]
-pub fn read(
-    app: &winit::platform::android::activity::AndroidApp,
-) -> Result<Option<crate::layout::Insets>, String> {
-    use super::clipboard::android::{Value, with_env};
+pub use android::connect;
 
-    let activity = app.activity_as_ptr().cast();
-    with_env(app.vm_as_ptr().cast(), |env| {
-        let window = env.call_object(activity, c"getWindow", c"()Landroid/view/Window;", &[])?;
-        let decor = env.call_object(window, c"getDecorView", c"()Landroid/view/View;", &[])?;
-        let insets = env.call_object(
-            decor,
-            c"getRootWindowInsets",
-            c"()Landroid/view/WindowInsets;",
-            &[],
-        )?;
-        if insets.is_null() {
-            return Ok(None);
-        }
-        // API 30 and later.
-        let by_type = || -> Result<[i32; 4], String> {
-            let class = c"android/view/WindowInsets$Type";
-            let types = env.call_static_int(class, c"systemBars")?
-                | env.call_static_int(class, c"displayCutout")?
-                | env.call_static_int(class, c"ime")?;
-            let edges = env.call_object(
-                insets,
-                c"getInsets",
-                c"(I)Landroid/graphics/Insets;",
-                &[Value { int: types }],
-            )?;
-            Ok([
-                env.int_field(edges, c"left")?,
-                env.int_field(edges, c"top")?,
-                env.int_field(edges, c"right")?,
-                env.int_field(edges, c"bottom")?,
-            ])
-        };
-        // Before that the "system window" insets include the keyboard, given
-        // the manifest's `adjustResize`.
-        let [left, top, right, bottom] = by_type().or_else(|_| {
-            Ok::<_, String>([
-                env.call_int(insets, c"getSystemWindowInsetLeft")?,
-                env.call_int(insets, c"getSystemWindowInsetTop")?,
-                env.call_int(insets, c"getSystemWindowInsetRight")?,
-                env.call_int(insets, c"getSystemWindowInsetBottom")?,
-            ])
-        })?;
-        Ok(Some(crate::layout::Insets {
-            left: left as f32,
-            top: top as f32,
-            right: right as f32,
-            bottom: bottom as f32,
-        }))
-    })
+#[cfg(target_os = "android")]
+mod android {
+    use std::ffi::c_void;
+    use std::sync::{Mutex, PoisonError};
+
+    use winit::event_loop::EventLoopProxy;
+
+    use super::{Insets, Relay};
+    use crate::shell::UserEvent;
+
+    /// One activity runs per process, so one relay does.
+    static RELAY: Mutex<Relay> = Mutex::new(Relay::new());
+
+    /// Post inset changes to the event loop behind `proxy`.
+    pub fn connect(proxy: EventLoopProxy<UserEvent>) {
+        RELAY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connect(Box::new(move |insets| {
+                // best-effort: the loop is gone only while exiting.
+                let _ = proxy.send_event(UserEvent::Insets(insets));
+            }));
+    }
+
+    /// `ThegnActivity.insetsChanged`, on the UI thread. The two leading
+    /// arguments are the JNI environment and the class, both unused.
+    #[unsafe(no_mangle)]
+    #[allow(non_snake_case)]
+    pub extern "system" fn Java_dev_thegn_mobile_ThegnActivity_insetsChanged(
+        _env: *mut c_void,
+        _class: *mut c_void,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    ) {
+        RELAY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .report(Insets {
+                left: left as f32,
+                top: top as f32,
+                right: right as f32,
+                bottom: bottom as f32,
+            });
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
+    use thegn_gfx::pacing::{FramePacer, Instant};
+
     use super::*;
+    use crate::app::{App, UiEvent};
+    use crate::layout::safe_area;
+    use crate::loop_core::LoopCore;
+    use crate::theme::Theme;
 
-    const MS: Duration = Duration::from_millis(1);
+    fn bars(bottom: f32) -> Insets {
+        Insets {
+            top: 63.0,
+            bottom,
+            ..Insets::default()
+        }
+    }
 
+    /// No keyboard permission, no resize, no timer: only the report wakes the
+    /// loop, and one frame with the new layout follows.
     #[test]
-    fn an_idle_window_without_a_keyboard_schedules_no_wake() {
-        let t = Instant::now();
-        let mut w = InsetWatch::default();
-        w.expect_change(t);
-        assert!(w.due(t), "a new window is read at once");
-        assert_eq!(w.deadline(t, false), Some(t + SETTLING));
-        let settled = t + SETTLE;
-        assert!(w.due(settled));
-        assert_eq!(w.deadline(settled, false), None);
+    fn an_inset_change_wakes_an_idle_app_and_lays_it_out_again() {
+        let mut app = App::new(Theme::default(), true);
+        app.update(UiEvent::Resized {
+            width: 1080,
+            height: 2400,
+        });
+        let mut core = LoopCore::new(FramePacer::default());
+        let (tx, rx) = mpsc::channel();
+        let mut relay = Relay::new();
+        relay.connect(Box::new(move |insets| tx.send(insets).unwrap()));
+
+        let now = Instant::now();
+        let idle = core.wake_plan(now, [None]);
+        assert!(!idle.redraw && idle.until.is_none(), "the loop is blocked");
+        assert!(rx.try_recv().is_err());
+
+        std::thread::spawn(move || relay.report(bars(126.0)))
+            .join()
+            .unwrap();
+        let insets = rx.try_recv().expect("the change is posted to the loop");
+        app.update(UiEvent::Insets(insets));
+        core.geometry();
+        assert!(core.wake_plan(now, [None]).redraw);
+        assert_eq!(
+            app.layout().window,
+            safe_area((1080.0, 2400.0), bars(126.0))
+        );
     }
 
     #[test]
-    fn a_keyboard_that_may_be_up_is_watched_slowly() {
-        let t = Instant::now();
-        let mut w = InsetWatch::default();
-        assert!(w.due(t));
-        assert_eq!(w.deadline(t, true), Some(t + STEADY));
-        assert!(w.due(t + STEADY));
+    fn repeated_insets_do_not_wake_the_loop() {
+        let (tx, rx) = mpsc::channel();
+        let mut relay = Relay::new();
+        relay.connect(Box::new(move |insets| tx.send(insets).unwrap()));
+        for bottom in [126.0, 126.0, 840.0, 840.0, 126.0] {
+            relay.report(bars(bottom));
+        }
+        let seen: Vec<Insets> = rx.try_iter().collect();
+        assert_eq!(seen, [bars(126.0), bars(840.0), bars(126.0)]);
     }
 
     #[test]
-    fn a_wake_too_soon_to_read_is_read_later_not_lost() {
-        let t = Instant::now();
-        let mut w = InsetWatch::default();
-        assert!(w.due(t));
-        assert_eq!(w.deadline(t, false), None);
-        assert!(!w.due(t + MS), "output must not cause a read per frame");
-        assert_eq!(w.deadline(t + MS, false), Some(t + STEADY));
-        assert!(w.due(t + STEADY));
-        assert_eq!(w.deadline(t + STEADY, false), None);
-    }
-
-    #[test]
-    fn a_repeated_failure_is_logged_once() {
-        let mut w = InsetWatch::default();
-        assert!(w.first_failure());
-        assert!(!w.first_failure());
-    }
-
-    #[test]
-    fn a_keyboard_request_is_read_without_waiting() {
-        let t = Instant::now();
-        let mut w = InsetWatch::default();
-        assert!(w.due(t));
-        w.expect_change(t + MS);
-        assert!(w.due(t + MS));
-        assert!(w.due(t + MS + SETTLING));
+    fn insets_reported_before_the_loop_exists_are_delivered_on_connect() {
+        let (tx, rx) = mpsc::channel();
+        let mut relay = Relay::new();
+        relay.report(bars(126.0));
+        relay.report(bars(840.0));
+        relay.connect(Box::new(move |insets| tx.send(insets).unwrap()));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [bars(840.0)]);
     }
 }
