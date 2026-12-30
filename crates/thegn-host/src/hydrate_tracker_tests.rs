@@ -73,10 +73,7 @@ fn a_full_max_issues_window_is_cached_diffed_and_counted_ok() {
     };
     let db = thegn_core::db::Db::open_at(&state.state_home().join("thegn/thegn.db")).unwrap();
     let cached = || {
-        let (json, _) = db
-            .get_issue_cache(root, "linear", "work")
-            .unwrap()
-            .unwrap();
+        let (json, _) = db.get_issue_cache(root, "linear", "work").unwrap().unwrap();
         IssueCacheEntry::parse(&json).unwrap()
     };
     let mut submitted = crate::automation_runtime::capture_submissions();

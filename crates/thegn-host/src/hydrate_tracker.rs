@@ -538,10 +538,7 @@ pub(crate) enum ListOutcome {
         reason: &'static str,
     },
     /// The list call failed. `transient` is a dropped link (offline evidence).
-    Failed {
-        message: String,
-        transient: bool,
-    },
+    Failed { message: String, transient: bool },
 }
 
 impl ListOutcome {
