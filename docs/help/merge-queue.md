@@ -295,10 +295,16 @@ one script can route each path to its generator. The thegn repository uses
 `scripts/fold_regenerate.sh` this way, set in your own config:
 
 ```toml
+[project.thegn]
+repo_path = "/absolute/path/to/thegn"  # your main checkout, not a linked worktree
+
 [project.thegn.merge_queue]
 regenerate_paths = ["**/Cargo.lock", "docs/api/control-v1.json", "config/config.toml.example"]
 regenerate_command = "bash scripts/fold_regenerate.sh"
 ```
+
+If you already have a bound `[project.thegn]` block, add only the `merge_queue`
+table; an unbound block is refused, which turns the queue and auto-landing off.
 
 The list replaces the default lockfile list, so name the lockfiles again.
 
