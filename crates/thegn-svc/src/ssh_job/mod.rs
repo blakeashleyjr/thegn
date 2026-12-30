@@ -957,6 +957,7 @@ impl SshSelectedRunner {
                 load1_milli: load1_milli.unwrap_or(0),
                 load1_available: load1_milli.is_some(),
                 disk_free_bytes: reading.free_disk_kib.unwrap_or(0).saturating_mul(1024),
+                disk_free_available: reading.free_disk_kib.is_some(),
                 containers_running: 0,
             };
             if let Some(why) = config.refusal(&sample) {

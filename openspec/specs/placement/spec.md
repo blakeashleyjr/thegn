@@ -213,6 +213,40 @@ overcommit ceiling computed from an unknown base is meaningless.
 - **THEN** packing skips it with reason `UnknownSpec` while a dedicated
   request may still choose it
 
+### Requirement: Hosts below their disk floor take no new placements
+
+thegn SHALL treat a host whose latest probe measured less than 2 GiB of free
+disk as having no capacity: it MUST be ineligible for both packed and
+dedicated placement with reason `DiskFloor`, regardless of its CPU, memory,
+ownership, or whether it has a capacity spec. Isolation and zone reasons SHALL
+still be reported first. A host whose free disk was not measured MUST NOT be
+excluded for this reason. Worktrees already placed on the host keep their
+placement.
+
+#### Scenario: A nearly full host with idle memory is skipped
+
+- **WHEN** a host has ample available memory and 1 GiB of free disk
+- **THEN** the placement plan skips it with outcome `disk_floor` and considers
+  the remaining hosts
+
+#### Scenario: A config-only host is judged by its first live probe
+
+- **WHEN** a host declared only in config has no stored state and its first
+  live probe reports 1 GiB of free disk
+- **THEN** the placement plan skips it with outcome `disk_floor`
+
+#### Scenario: A provisioned host measured below the floor is refused
+
+- **WHEN** autoscale creates a managed host and a stored sample already
+  measures it below the disk floor
+- **THEN** no new reservation is made on it and the decision trace lists it
+  with outcome `disk_floor`
+
+#### Scenario: An unmeasured disk does not exclude a host
+
+- **WHEN** a host's probe reported no free-disk figure
+- **THEN** the disk floor does not affect its eligibility
+
 ### Requirement: Dedicated placements prefer the smallest ready empty host
 
 When several empty hosts are eligible for a dedicated placement, thegn SHALL
