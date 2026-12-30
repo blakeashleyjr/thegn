@@ -2101,7 +2101,10 @@ mod ssh_tests {
 
     /// Run a remote script through the local `sh`. `GIT_DIR` points nowhere so
     /// the result never depends on a repository around the temp directory.
-    #[expect(clippy::disallowed_methods, reason = "synchronous shell fixture in unit tests")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous shell fixture in unit tests"
+    )]
     fn run_locally(script: &str) -> String {
         let out = std::process::Command::new("sh")
             .arg("-c")
