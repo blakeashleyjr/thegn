@@ -129,10 +129,7 @@ fn operation(
         } else {
             panic!("query-string route {method} {path} request schema {request} has no properties");
         }
-    } else if !open
-        && matches!(method, "GET" | "DELETE" | "WS" | "SSE")
-        && request != "—"
-    {
+    } else if !open && matches!(method, "GET" | "DELETE" | "WS" | "SSE") && request != "—" {
         panic!("query-string route {method} {path} has unresolved request schema {request}");
     }
     let responses = if ws {

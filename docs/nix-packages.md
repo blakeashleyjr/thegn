@@ -130,6 +130,7 @@ Run these from a root shell in the container (`fly ssh console` or
    To edit the file by hand, open `thegn-admin-shell` first; the image has no
    text editor, so write it with `cat` and a here-document. On Fly, edit the
    seeded file for anything else, such as `[serve] bind`, then restart.
+
 2. Validate the configuration and posture with `thegn-admin config validate`
    and `thegn-admin doctor`.
 3. Sign in to GitHub if you need private repositories, clone onto the volume,

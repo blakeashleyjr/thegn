@@ -272,9 +272,8 @@ mod tests {
             }
         }
 
-        let tree = TempTree(
-            std::env::temp_dir().join(format!("thegn-gui-power-{}", std::process::id())),
-        );
+        let tree =
+            TempTree(std::env::temp_dir().join(format!("thegn-gui-power-{}", std::process::id())));
         let base = &tree.0;
         let read = |case: &str, entry: &str, attrs: &[(&str, &str)]| {
             let root = base.join(case);

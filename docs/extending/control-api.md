@@ -15,7 +15,7 @@ Keep the verb catalog, transports, typed DTOs and docs in lockstep.
    table through the control schema workflow. Do not hand-edit generated
    blocks or `docs/api/control-v1.json`. The OpenAPI projection is at
    `docs/api/control/openapi.json`; regenerate it with `THEGN_UPDATE_SNAPSHOTS=1
-   cargo nextest run -p thegn-svc --test control_schema`.
+cargo nextest run -p thegn-svc --test control_schema`.
 4. If the verb mutates state, add its contract row to `test/mutating-verbs.tsv`:
    audit behavior, view topics it pokes, precondition, idempotency, confirm
    field and long-running behavior. Use `UNKNOWN` only to make an unresolved

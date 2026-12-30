@@ -537,9 +537,7 @@ fn error_envelope_is_a_shared_component() {
     assert!(!required.iter().any(|value| value == "retry_after_ms"));
     for (path, item) in document["paths"].as_object().unwrap() {
         for operation in item.as_object().unwrap().values() {
-            if !["health", "pair"]
-                .contains(&operation["operationId"].as_str().unwrap())
-            {
+            if !["health", "pair"].contains(&operation["operationId"].as_str().unwrap()) {
                 assert_eq!(
                     operation["responses"]["default"]["$ref"], "#/components/responses/Error",
                     "{path}"

@@ -788,7 +788,10 @@ fn apply_sidebar_tree_inputs(model: &mut crate::chrome::FrameModel, view: &Sideb
 fn streamed_projects(view: &SidebarView) -> Vec<(String, String, String, String)> {
     let mut projects: Vec<(String, String, String, String)> = Vec::new();
     for row in &view.worktrees {
-        if !projects.iter().any(|(slug, ..)| *slug == row.workspace_slug) {
+        if !projects
+            .iter()
+            .any(|(slug, ..)| *slug == row.workspace_slug)
+        {
             projects.push((
                 row.workspace_slug.clone(),
                 row.workspace_name.clone(),

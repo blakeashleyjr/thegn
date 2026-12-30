@@ -1472,9 +1472,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
     // The dispatch binding leaves with the pane, so write the identity to the
     // row now: the session's real exit is then attributed by its id, and a
     // different shell that ends up on this leaf can never reach the row.
-    if session_retained
-        && let (Some(row), Some(sid)) = (exited_dispatch, exited_session.clone())
-    {
+    if session_retained && let (Some(row), Some(sid)) = (exited_dispatch, exited_session.clone()) {
         tokio::task::spawn_blocking(move || {
             let bound =
                 thegn_core::db::Db::open().and_then(|db| db.bind_dispatch_session(row, &sid));

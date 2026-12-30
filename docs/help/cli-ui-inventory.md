@@ -68,15 +68,15 @@ The following top-level paths are transport, scripting, diagnostics, or
 headless lifecycle interfaces. They do not represent a single interactive UI
 operation; use their named user workflow where one exists.
 
-| CLI path | User operation or exclusion |
-| --- | --- |
-| `thegn bridge`, `bridge-revtunnel`, `sprite-proxy`, `vps-ssh`, `machine0-ssh`, `sprite-exec`, `vercel-exec` | Provider transport subprocesses launched by sandbox panes and control-plane reads. |
-| `thegn daemon [start\|status\|restart\|stop]` | Pane-daemon lifecycle used by attach/serve; not a user workspace action. |
-| `thegn session …`, `events …`, `views …` | Local daemon protocol and stream clients. Use Attach, the sidebar, and the relevant panels for interactive work. |
-| `thegn api …` | Generic capability-catalog client for scripts and integrations; user actions use typed capability routes. |
-| `thegn completions SHELL [--static]` | Shell integration setup, not an in-app operation. |
-| `thegn sandbox-argv`, `thegn doctor`, `thegn db`, `thegn logs`, `thegn keys` | Diagnostics, maintenance, and keymap inspection; available in CLI/help surfaces, with no equivalent mutating UI action. |
-| `thegn serve`, `thegn pair …`, `thegn attach [SESSION]` | Remote-client hosting, pairing credentials, and thin-client attachment workflows. These are provided by native client setup/attach surfaces where applicable. |
+| CLI path                                                                                                    | User operation or exclusion                                                                                                                                   |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `thegn bridge`, `bridge-revtunnel`, `sprite-proxy`, `vps-ssh`, `machine0-ssh`, `sprite-exec`, `vercel-exec` | Provider transport subprocesses launched by sandbox panes and control-plane reads.                                                                            |
+| `thegn daemon [start\|status\|restart\|stop]`                                                               | Pane-daemon lifecycle used by attach/serve; not a user workspace action.                                                                                      |
+| `thegn session …`, `events …`, `views …`                                                                    | Local daemon protocol and stream clients. Use Attach, the sidebar, and the relevant panels for interactive work.                                              |
+| `thegn api …`                                                                                               | Generic capability-catalog client for scripts and integrations; user actions use typed capability routes.                                                     |
+| `thegn completions SHELL [--static]`                                                                        | Shell integration setup, not an in-app operation.                                                                                                             |
+| `thegn sandbox-argv`, `thegn doctor`, `thegn db`, `thegn logs`, `thegn keys`                                | Diagnostics, maintenance, and keymap inspection; available in CLI/help surfaces, with no equivalent mutating UI action.                                       |
+| `thegn serve`, `thegn pair …`, `thegn attach [SESSION]`                                                     | Remote-client hosting, pairing credentials, and thin-client attachment workflows. These are provided by native client setup/attach surfaces where applicable. |
 
 Hidden legacy spellings `diff`, `list`, `disk`, `clean`, `repos`, `recent`,
 and `repo-trust` remain CLI compatibility aliases of `wt` or `repo` operations;

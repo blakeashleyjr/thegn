@@ -369,7 +369,13 @@ A usage error (a mistyped flag) exits `2` and changes nothing.
 `--json` prints one object:
 
 ```json
-{"halted":false,"flag_set":true,"killed":[],"failure":"connection_failed","error":"..."}
+{
+  "halted": false,
+  "flag_set": true,
+  "killed": [],
+  "failure": "connection_failed",
+  "error": "..."
+}
 ```
 
 `failure` and `error` are present only when `halted` is false.

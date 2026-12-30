@@ -121,9 +121,11 @@ pub(crate) fn is_pending_approval(panel: &crate::panel::PanelData, n: &Notificat
         && !n.read
         && thegn_core::approval_request::parse_source_ref(&n.source_ref).is_some_and(
             |(issue, stage, sha)| {
-                panel.pending_approval_refs.contains(&thegn_core::approval_request::source_ref(
-                    &issue, &stage, &sha,
-                ))
+                panel
+                    .pending_approval_refs
+                    .contains(&thegn_core::approval_request::source_ref(
+                        &issue, &stage, &sha,
+                    ))
             },
         )
 }
@@ -843,7 +845,10 @@ mod tests {
         elsewhere.created_at_ms = 10;
         elsewhere.worktree_path = "/repo-b/wt".into();
         model.panel.notifications = vec![here, answered.clone(), elsewhere.clone()];
-        model.panel.pending_approval_refs.insert(elsewhere.source_ref.clone());
+        model
+            .panel
+            .pending_approval_refs
+            .insert(elsewhere.source_ref.clone());
         let mut ui = crate::panel::PanelUi {
             open: Section::Notifications,
             notifications_show_read: true,

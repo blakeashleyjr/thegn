@@ -402,19 +402,19 @@ podman exec --user 0:0 "$fresh_container" thegn-admin session list --json >/dev/
 # clients there. The URL holds a credential, so never print it.
 endpoint="$(grep 'thegn control backend listening on' "$logs" | tail -n 1)"
 case "$endpoint" in
-  *"listening on 127.0.0.1:5380 "*) ;;
-  *)
-    echo "the server ignored the runbook's serve.bind: $endpoint" >&2
-    exit 1
-    ;;
+*"listening on 127.0.0.1:5380 "*) ;;
+*)
+  echo "the server ignored the runbook's serve.bind: $endpoint" >&2
+  exit 1
+  ;;
 esac
 pairing="$(podman exec --user 0:0 "$fresh_container" thegn-admin pair new --scope read,write)"
 case "$pairing" in
-  *"thegn://pair?host=127.0.0.1&port=5380&t="*) ;;
-  *)
-    echo "the pairing URL does not name the server's endpoint 127.0.0.1:5380" >&2
-    exit 1
-    ;;
+*"thegn://pair?host=127.0.0.1&port=5380&t="*) ;;
+*)
+  echo "the pairing URL does not name the server's endpoint 127.0.0.1:5380" >&2
+  exit 1
+  ;;
 esac
 podman exec --user 0:0 "$fresh_container" /bin/sh -c '
   set -eu
