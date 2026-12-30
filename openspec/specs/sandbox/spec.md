@@ -2225,8 +2225,9 @@ message instead of installing.
 
 #### Scenario: Interactive materialize asks before installing
 
-- **WHEN** a focused worktree targets a host without podman/docker and
-  `install_runtime = "ask"`
+- **WHEN** a focused worktree targets a host without podman/docker,
+  `install_runtime = "ask"`, and thegn can install a runtime there (the host is
+  not macOS and has a supported package manager)
 - **THEN** a confirmation modal names the host and the runtime before any
   install runs, and declining fails provisioning with the decline recorded
 
@@ -2254,7 +2255,8 @@ message instead of installing.
 #### Scenario: Background paths defer instead of installing
 
 - **WHEN** eager pre-provisioning or warm-pool reconcile encounters a host
-  needing runtime installation
+  needing runtime installation, and thegn can install a runtime there (the host
+  is not macOS and has a supported package manager)
 - **THEN** no prompt appears and nothing installs; the work is deferred to a
   focused materialize
 
