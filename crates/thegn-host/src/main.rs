@@ -469,7 +469,7 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::automations::Action,
     },
-    /// The Lead kill switch: pause (and halt), resume, or show status.
+    /// The automations kill switch (pause, resume), and the Lead's status.
     Lead {
         #[command(subcommand)]
         action: cmd::lead::Action,
@@ -1670,6 +1670,8 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             let code = if error.downcast_ref::<cmd::NotFound>().is_some() {
                 cmd::EXIT_NOT_FOUND
+            } else if error.downcast_ref::<cmd::KillSwitchIncomplete>().is_some() {
+                cmd::EXIT_KILL_SWITCH_INCOMPLETE
             } else if error.downcast_ref::<cmd::Retryable>().is_some() {
                 cmd::EXIT_RETRYABLE
             } else {
@@ -1793,7 +1795,10 @@ mod credential_audit_writer_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.db");
         assert_eq!(opens_for(0, &path), 0);
-        assert!(!path.exists(), "a launch with nothing to audit opens nothing");
+        assert!(
+            !path.exists(),
+            "a launch with nothing to audit opens nothing"
+        );
         assert_eq!(opens_for(2, &path), 1);
         let db = thegn_core::db::Db::open_at(&path).unwrap();
         assert_eq!(db.credential_audit(0, 10).unwrap().len(), 2);

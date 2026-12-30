@@ -102,7 +102,7 @@ read-only.
   admission, so they do not spend the rule once key or spawn budget.
   Human output makes terminal controls in stored/provider text inert; `--json`
   preserves the machine-readable values.
-- `thegn automations pause` and `resume`: see Pause and resume below.
+- `thegn automations pause` and `resume`: see Automations kill switch below.
 
 CLI-added rules are Lead-class: they use the restricted action list and may
 request `pipeline.start` at `review` or `merge`, but a new or edited request is
@@ -268,13 +268,6 @@ Two safety rules apply now:
 Untrusted text (issue titles and bodies, notification text) never becomes a
 command, path, branch name, scope, rule or autonomy level.
 
-## Pause and resume
-
-`thegn automations pause` stops every rule: each event is audited as skipped
-(`paused`) and nothing runs. The flag survives restarts and shows as a banner in
-`list`. A Lead may pause; `thegn automations resume` is operator-only (never
-available over MCP), so the Lead can stop rules but not restart them.
-
 ## Budgets
 
 Two `[automations]` keys bound how much work automation may start on its own:
@@ -326,29 +319,62 @@ both default 30.
 
 `thegn lead status` shows usage against both limits.
 
-## Kill switch
+## Automations kill switch
 
-`thegn lead pause` is the stop button for everything automation and the Lead
-started:
+There is one switch, with two names for the operator:
 
-- it sets the pause flag (as `thegn automations pause` does), so rules are
-  audited `paused`, the stage executor and approval effects do nothing, and a
-  Lead's `sessions.open` and `dispatches.put` are refused;
-- it kills every live session an automation rule opened or a Lead opened;
+```sh
+thegn automations pause [--kill-sessions] [--json]
+thegn lead pause [--keep-sessions] [--json]
+```
+
+`thegn lead pause` is the same as `thegn automations pause --kill-sessions`, and
+`thegn lead pause --keep-sessions` is the same as `thegn automations pause`.
+Either way:
+
+- it sets the pause flag, so every rule is audited as skipped (`paused`), the
+  stage executor and approval effects do nothing, and a Lead's `sessions.open`
+  and `dispatches.put` are refused;
 - it cancels in-flight executor validations;
 - it prints what it stopped.
 
+The flag survives restarts and shows as a banner in `thegn automations list`.
+
+When sessions are killed, that means every live session an automation rule or a
+Lead opened.
 If the dispatch roster cannot be read, pause warns that other automation
 sessions may still be running.
+The Lead tab itself stays open: it is your chat.
+A headless Lead turn (a `lead.wake` with no tab open) cannot be cancelled yet;
+it ends at its own timeout, and every spawn it asks for while paused is refused.
 
-`--keep-sessions` sets the flag but leaves running sessions alone. The Lead
-tab itself stays open: it is your chat. A headless Lead turn (a `lead.wake`
-with no tab open) cannot be cancelled yet; it ends at its own timeout, and
-every spawn it asks for while paused is refused.
+The exit code says what happened:
 
-`thegn lead resume` clears the flag. Sessions the pause killed are not
-restarted. The Lead can pause, but it cannot halt sessions or resume: both
-are operator-only (admin scope, never over MCP).
+- `0`: the daemon confirmed the switch, including the session kills asked for;
+- `3`: the flag is set, but the daemon was down or did not confirm, or sessions
+  may still be running; run it again;
+- `1`: the flag is not set, so automations are not paused.
+
+A usage error (a mistyped flag) exits `2` and changes nothing.
+
+`--json` prints one object:
+
+```json
+{"halted":false,"flag_set":true,"killed":[],"failure":"connection_failed","error":"..."}
+```
+
+`failure` and `error` are present only when `halted` is false.
+`failure` is `connection_failed`, `daemon_response`, `outcome_unknown`,
+`kill_failed`, `roster_unreadable` or `flag_write_failed`.
+`kill_failed` means at least one session could not be killed; `error` names the
+sessions that may still be running.
+`killed` lists the sessions the daemon reported killed.
+
+`thegn automations resume` (or `thegn lead resume`) clears the flag.
+Sessions the switch killed are not restarted.
+A Lead may set the flag over MCP (`automations.pause`), so it can stop rules,
+but it cannot kill sessions or resume: both are operator-only (admin scope,
+never over MCP).
 
 `thegn lead status [--json]` prints Lead status, the flag, budget usage,
 pending approvals and live automation lanes. Lead status comes from the daemon
