@@ -2910,6 +2910,13 @@
       "changes": [
         "channel-follows-instance"
       ]
+    },
+    {
+      "issue": "THE-3986",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-control-openapi-projection"
+      ]
     }
   ]
 }
