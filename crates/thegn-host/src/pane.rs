@@ -26,6 +26,7 @@ use thegn_core::history::{AnsiStripper, HistoryBuffer, UNKNOWN_CAPTURE, feed_byt
 use thegn_svc::provider::{ExecControl, ExecFrame, ExecSession};
 
 use crate::emulator::{AlacrittyEmulator, PaneEmulator};
+use crate::pane_recovery::{ReachCell, SessionReach};
 use crate::pane_writer::StdinSendError;
 
 /// How long after a daemon reattach fed output still counts as scrollback replay.
@@ -360,7 +361,10 @@ pub enum PaneEvent {
     /// Pane `id`'s child exited (or the PTY closed); its reader thread is done.
     /// Carries the child's exit code when it could be reaped (`None` if the
     /// status was unavailable — e.g. a PTY read error), so the event loop can
-    /// distinguish a clean exit from a crash (item 524).
+    /// distinguish a clean exit from a crash (item 524). A stream pane whose
+    /// session could not be reached, on the first attach or after a drop, also
+    /// reports `None`; `PtyPane::session_reach` then says whether its process
+    /// may still be alive, in which case the loop keeps the saved record.
     Exit(u32, Option<i32>),
     /// Pane `id`'s warm reattach found its persisted session gone (lease
     /// expired / daemon restarted — e.g. after a reboot) and degraded to a
@@ -453,6 +457,8 @@ pub struct PtyPane {
     /// Lets the cwd/foreground-command capture work for daemon
     /// panes. `None` for a PTY pane (which carries `pid` directly).
     pid_cell: Option<Arc<std::sync::atomic::AtomicU32>>,
+    /// What the relay knows about this pane's session. Always `Live` for a PTY.
+    reach: Arc<ReachCell>,
     /// Restore payload applied when this pane's warm reattach degrades to a
     /// fresh session (see [`PaneEvent::SessionFallback`]).
     fallback_restore: Option<FallbackRestore>,
@@ -781,6 +787,7 @@ impl PtyPane {
             detach_on_drop: None,
             _relay_lifetime: None,
             pid_cell: None,
+            reach: Arc::new(ReachCell::new(SessionReach::Live)),
             fallback_restore: None,
             in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
@@ -868,6 +875,10 @@ impl PtyPane {
         }
         let detach_on_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let reach = Arc::new(ReachCell::new(match &open {
+            ExecOpen::Attach { .. } => SessionReach::Attaching,
+            ExecOpen::Open(_) => SessionReach::Live,
+        }));
         let (lifetime, owner_gone) = tokio::sync::oneshot::channel();
         let spawn_phase = crate::perf_timing::LaunchPhase::start("pane.stream_relay_schedule");
         rt.spawn(relay_exec_owned_with_secret(
@@ -882,6 +893,7 @@ impl PtyPane {
             session_cell.clone(),
             detach_on_drop.clone(),
             pid_cell.clone(),
+            reach.clone(),
             request_id,
             Some(owner_gone),
             secret_env_file,
@@ -917,6 +929,7 @@ impl PtyPane {
             detach_on_drop: Some(detach_on_drop),
             _relay_lifetime: Some(lifetime),
             pid_cell: Some(pid_cell),
+            reach,
             fallback_restore: None,
             in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
@@ -1568,6 +1581,26 @@ impl PtyPane {
         self.session_cell.as_ref()?.lock().ok()?.clone()
     }
 
+    /// What the relay knows about this pane's session.
+    pub(crate) fn session_reach(&self) -> SessionReach {
+        self.reach.get()
+    }
+
+    /// Whether the pane has not reached the saved session it was opened for. It
+    /// has no state of its own then: its layout hints are still the truth.
+    pub(crate) fn saved_session_unreached(&self) -> bool {
+        matches!(
+            self.reach.get(),
+            SessionReach::Attaching | SessionReach::Unreached
+        )
+    }
+
+    /// Whether a blank screen is explained by a saved session that is not
+    /// reached yet, or was reached less than `grace` ago.
+    pub(crate) fn awaiting_saved_session(&self, grace: std::time::Duration) -> bool {
+        self.reach.awaiting_session(grace)
+    }
+
     /// This pane's persistable provider session (`provider` + sandbox `id` +
     /// announced `session`), for reattach on restart. `None` for a PTY pane or a
     /// `Stream` pane whose session id hasn't been announced yet.
@@ -1626,6 +1659,7 @@ impl PtyPane {
             detach_on_drop: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
             _relay_lifetime: None,
             pid_cell: Some(Arc::new(std::sync::atomic::AtomicU32::new(0))),
+            reach: Arc::new(ReachCell::new(SessionReach::Live)),
             fallback_restore: None,
             in_process_fallback: None,
             predictor: crate::predict::Predictor::new(),
@@ -1824,6 +1858,7 @@ async fn relay_exec(
         session_cell,
         detach_on_drop,
         pid_cell,
+        Arc::new(ReachCell::new(SessionReach::Live)),
         None,
         None,
     )
@@ -1849,6 +1884,7 @@ async fn relay_exec_owned(
     session_cell: Arc<Mutex<Option<String>>>,
     detach_on_drop: Arc<std::sync::atomic::AtomicBool>,
     pid_cell: Arc<std::sync::atomic::AtomicU32>,
+    reach: Arc<ReachCell>,
     request_id: Option<crate::perf_timing::PaneRequestId>,
     mut owner_gone: Option<tokio::sync::oneshot::Receiver<()>>,
 ) {
@@ -1881,6 +1917,8 @@ async fn relay_exec_owned(
             }
         };
     let is_attach = initial_attach.is_some();
+    // The attach ran out of retries without proof that the session is gone.
+    let mut attach_exhausted = false;
     let bridge_started = request_id
         .filter(|_| crate::perf::enabled())
         .map(|_| Instant::now());
@@ -1942,6 +1980,7 @@ async fn relay_exec_owned(
         match recovery {
             crate::pane_recovery::Recovery::Attached(session) => Ok(session),
             crate::pane_recovery::Recovery::Absent => {
+                reach.set(SessionReach::Gone);
                 tracing::warn!(
                     target: "thegn::sandbox", pane = id, sandbox = %sandbox_id, session = %session,
                     "persisted session is authoritatively absent; opening a FRESH session (the previous shell's state is gone)"
@@ -1994,9 +2033,11 @@ async fn relay_exec_owned(
             crate::pane_recovery::Recovery::Exhausted(error) => {
                 tracing::warn!(target: "thegn::sandbox", pane = id, session = %session, %error,
                     "session recovery exhausted without authoritative absence; refusing to open a duplicate shell");
-                if persistent {
-                    failed_exit = None;
-                }
+                attach_exhausted = true;
+                reach.set(SessionReach::Unreached);
+                // Keep the dead leaf and session record: an exhausted attach
+                // cannot prove the remote session stopped.
+                failed_exit = None;
                 Err(error)
             }
         }
@@ -2017,8 +2058,12 @@ async fn relay_exec_owned(
         }
         Err(e) => {
             // Mark the provider unhealthy so `exec=auto` panes fall back to the
-            // CLI during the cooldown; surface the failure + the exit.
-            source.report_health(false);
+            // CLI during the cooldown; surface the failure + the exit. An
+            // exhausted attach must not trigger CLI fallback beside a session
+            // that may still be alive.
+            if !attach_exhausted {
+                source.report_health(false);
+            }
             if !is_attach
                 && e.downcast_ref::<crate::daemon::client::DaemonUnreachable>()
                     .is_some()
@@ -2077,6 +2122,7 @@ async fn relay_exec_owned(
             pid_cell.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             pid_sid = sid_now;
         }
+        reach.set(SessionReach::Live);
         match relay_session_pending(
             id,
             session,
@@ -2184,6 +2230,7 @@ async fn relay_exec_owned(
                                 // cannot signal a recycled process group while
                                 // recovery is in flight or has exhausted.
                                 pid_cell.store(0, std::sync::atomic::Ordering::Relaxed);
+                                reach.set(SessionReach::Gone);
                                 true
                             }
                             crate::pane_recovery::Recovery::Cancelled => {
@@ -2305,6 +2352,7 @@ async fn relay_exec_owned(
                     pane = id, sandbox = %sandbox_id, dead,
                     "exec session gone after reconnect attempts; pane exits"
                 );
+                reach.lose();
                 let _ = tx.send(PaneEvent::Exit(id, None)).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 wake();
                 return;
@@ -2326,6 +2374,7 @@ async fn relay_exec_owned_with_secret(
     session_cell: Arc<Mutex<Option<String>>>,
     detach_on_drop: Arc<std::sync::atomic::AtomicBool>,
     pid_cell: Arc<std::sync::atomic::AtomicU32>,
+    reach: Arc<ReachCell>,
     request_id: Option<crate::perf_timing::PaneRequestId>,
     owner_gone: Option<tokio::sync::oneshot::Receiver<()>>,
     secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
@@ -2342,6 +2391,7 @@ async fn relay_exec_owned_with_secret(
         session_cell,
         detach_on_drop,
         pid_cell,
+        reach,
         request_id,
         owner_gone,
     )
@@ -3931,6 +3981,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(ReachCell::new(SessionReach::Live)),
             None,
             None,
         ));
@@ -3993,6 +4044,7 @@ mod tests {
                 Arc::new(Mutex::new(None)),
                 Arc::new(std::sync::atomic::AtomicBool::new(detached)),
                 Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                Arc::new(ReachCell::new(SessionReach::Live)),
                 None,
                 Some(owner_gone),
             ));
@@ -4197,10 +4249,7 @@ mod tests {
         assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(resolver_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(matches!(rx.blocking_recv(), Some(PaneEvent::Output(9, _))));
-        assert!(matches!(
-            rx.blocking_recv(),
-            Some(PaneEvent::Exit(9, Some(1)))
-        ));
+        assert!(matches!(rx.blocking_recv(), Some(PaneEvent::Exit(9, None))));
     }
 
     /// A selected remote peer: every attach fails until `back_at`, except the
@@ -4489,6 +4538,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(ReachCell::new(SessionReach::Live)),
             None,
             None,
         ));
@@ -4668,6 +4718,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(ReachCell::new(SessionReach::Live)),
             None,
             None,
         ));

@@ -534,12 +534,26 @@ fn own_spawned_daemon(child: std::process::Child) {
     reason = "blocking wait on a dedicated waiter thread, never the UI loop"
 )]
 fn reap_spawned_daemon(mut child: std::process::Child) {
+    let pid = child.id();
     match child.wait() {
-        Ok(status) => tracing::debug!(
+        Ok(status) if status.success() => tracing::debug!(
             target: "thegn::daemon",
             %status,
             "spawned pane daemon exited"
         ),
+        Ok(status) => {
+            tracing::warn!(
+                target: "thegn::daemon",
+                pid,
+                %status,
+                "spawned pane daemon exited abnormally"
+            );
+            super::lifecycle_record::append(&super::lifecycle_record::Record::wait_status(
+                pid,
+                status.to_string(),
+                now_ms(),
+            ));
+        }
         Err(error) => tracing::debug!(
             target: "thegn::daemon",
             %error,
@@ -548,11 +562,21 @@ fn reap_spawned_daemon(mut child: std::process::Child) {
     }
 }
 
-fn no_daemon_error() -> anyhow::Error {
-    crate::public_refusal(
-        "no thegn pane daemon is running — start one with `thegn serve`, \
-         or enable `[daemon]` in config so the compositor keeps one warm",
-    )
+/// The one piece of advice every "no daemon" message gives.
+pub(crate) const START_HINT: &str = "start one with `thegn daemon start`";
+
+pub(crate) fn no_daemon_error() -> anyhow::Error {
+    crate::public_refusal(format!(
+        "no thegn pane daemon is running — {START_HINT}, \
+         or enable `[daemon]` in config so the compositor keeps one warm"
+    ))
+}
+
+/// Whether `error` is `no_daemon_error`: a health check found nothing usable.
+/// It does not prove absence (a stalled listener reads the same), so only the
+/// scan in `ensure_daemon` may decide to spawn.
+pub(crate) fn is_no_daemon_error(error: &anyhow::Error) -> bool {
+    error.to_string() == no_daemon_error().to_string()
 }
 
 /// Verify that a CLI client reached a daemon for one of this process's state

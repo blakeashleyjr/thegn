@@ -48,9 +48,9 @@
 //! 2 keeps a frame in flight. Mailbox does not block, so `LowLatency` can
 //! afford 1.
 //!
-//! TODO(battery): nothing detects battery power yet; the shell calls
-//! [`FramePacer::set_on_battery`] once a platform probe exists (UPower on
-//! Linux, IOPowerSources on macOS, `navigator.getBattery` on web).
+//! Battery power is reported through [`FramePacer::set_on_battery`]. On Linux
+//! `thegn-gui`'s `shell/power.rs` calls it (UPower, sysfs fallback).
+//! TODO(battery): IOPowerSources on macOS, `navigator.getBattery` on web.
 
 use std::time::Duration;
 
@@ -177,7 +177,7 @@ impl FramePacer {
         self.visibility = v;
     }
 
-    /// Whether the machine runs on battery (see the module TODO).
+    /// Whether the machine runs on battery (see the module docs).
     pub fn set_on_battery(&mut self, on: bool) {
         self.on_battery = on;
     }

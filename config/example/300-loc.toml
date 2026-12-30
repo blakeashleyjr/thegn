@@ -1,0 +1,19 @@
+# Lines-of-code counting (tokei) behind the bottom-bar LOC chip, its detail
+# table, and the Files-section footer. The count runs on the same background
+# measurement lane as the disk scan — never on the event loop and never inside a
+# frame — and is painted from a DB cache, so a worktree shows its count without
+# you opening anything, and opening the Files section never stalls.
+[loc]
+# enabled = true               # count lines of code. false hides the LOC chip, its detail
+#                              #   table and the Files-footer count, and runs no tokei walk.
+# scan_interval_secs = 900     # re-count TTL for the ACTIVE worktree (also the pump cadence).
+#                              #   Background worktrees are re-counted only when their git state
+#                              #   moved (root mtime, HEAD, index), never on the TTL alone.
+# max_scan_per_round = 2       # tokei walks per pump (not rows examined: that budget adapts to
+#                              #   the registry size). tokei walks the whole tree, so a bounded
+#                              #   round keeps one permit from being held for minutes. 0 = all.
+# watch_invalidate_secs = 60   # editing the ACTIVE worktree lets the diff filesystem watcher
+#                              #   jump the TTL above and recount it — but no more often than
+#                              #   this, so a save storm can't re-walk the tree continuously.
+#                              #   0 = never recount on edits (the TTL alone governs).
+

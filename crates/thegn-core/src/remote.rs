@@ -12,6 +12,7 @@
 //! *control plane* (always ssh, which — unlike mosh — can pipe non-interactive
 //! commands and multiplex via ControlMaster).
 
+use crate::remote_tripwire::Forbidden;
 use crate::store::WorkspaceStore;
 use crate::util;
 use serde::{Deserialize, Serialize};
@@ -983,6 +984,7 @@ impl GitLoc {
                 util::git_cmd_with_args(p, args)
             }
             GitLoc::Remote { ssh, path } => self.ssh_command(ssh, {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
                 let mut git = vec!["git".to_string(), "-C".into(), path.clone()];
                 git.extend(args.iter().map(|s| s.to_string()));
                 util::sh_join(&git)
@@ -991,6 +993,7 @@ impl GitLoc {
                 control_prefix,
                 path,
             } => self.provider_command(control_prefix, {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
                 let mut git = vec!["git".to_string(), "-C".into(), path.clone()];
                 git.extend(args.iter().map(|s| s.to_string()));
                 util::sh_join(&git)
@@ -1000,7 +1003,9 @@ impl GitLoc {
 
     /// A `Command` running `gh <args>` with cwd = the worktree — locally, or over
     /// ssh (so `gh` auto-detects the repo from its remote on the remote host).
+    #[track_caller]
     pub fn gh_command(&self, args: &[&str]) -> Command {
+        crate::remote_tripwire::note(Forbidden::Forge, std::panic::Location::caller());
         match self {
             GitLoc::Local(p) => {
                 let mut c = Command::new("gh");
@@ -1029,7 +1034,9 @@ impl GitLoc {
     /// over ssh. The generic sibling of [`Self::gh_command`], for the other CI
     /// provider CLIs (`glab`, `drone`, `woodpecker-cli`, `argo`, …). Like `gh`,
     /// these auto-detect the repo/remote from the working directory.
+    #[track_caller]
     pub fn cli_command(&self, bin: &str, args: &[&str]) -> Command {
+        crate::remote_tripwire::note(Forbidden::Forge, std::panic::Location::caller());
         match self {
             GitLoc::Local(p) => {
                 let mut c = Command::new(bin);
@@ -1126,12 +1133,16 @@ impl GitLoc {
                 c
             }
             GitLoc::Remote { ssh, path } => {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
                 self.ssh_command(ssh, Self::env_git_script(envs, path, args))
             }
             GitLoc::Provider {
                 control_prefix,
                 path,
-            } => self.provider_command(control_prefix, Self::env_git_script(envs, path, args)),
+            } => {
+                crate::remote_tripwire::note(Forbidden::Git, std::panic::Location::caller());
+                self.provider_command(control_prefix, Self::env_git_script(envs, path, args))
+            }
         }
     }
 
