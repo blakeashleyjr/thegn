@@ -864,11 +864,7 @@ fn eager_failure_steps(last: &[LoadStep], err: &str) -> Vec<LoadStep> {
 }
 
 /// Whether the eager pass should provision `worktree` now. Off-loop (network).
-pub(crate) fn eager_wants(
-    cfg: &thegn_core::config::Config,
-    worktree: &str,
-    focused: bool,
-) -> bool {
+pub(crate) fn eager_wants(cfg: &thegn_core::config::Config, worktree: &str, focused: bool) -> bool {
     let provider = (!focused)
         .then(|| crate::cmd::env::resolve_for(cfg, Some(worktree.to_string())).ok())
         .flatten()

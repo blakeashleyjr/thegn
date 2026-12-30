@@ -3692,12 +3692,7 @@ mod tests {
             .unwrap();
 
         let key = provider.scoped_key(name).await.unwrap();
-        let mut row = scoped_row(
-            name,
-            &base,
-            &provider.account().unwrap(),
-            key.controller(),
-        );
+        let mut row = scoped_row(name, &base, &provider.account().unwrap(), key.controller());
         row.record.owner = "worktree-b".into();
         registry::reserve_scoped_at(&registry::dir(), &row, 5).unwrap();
         let error = provider.wake_existing(name, || {}).await.unwrap_err();
