@@ -22,10 +22,10 @@ use std::fmt;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures_util::future::BoxFuture;
 use thegn_core::vercel::creds;
+use thegn_core::vercel::egress::NetworkLists;
 use thegn_core::vercel::ustar::{TarEntry, ustar};
 
 use super::{STOPPED_TEXT, VercelProvider, Wake};
-use crate::provider::ProviderEgress as _;
 
 /// The prefix every login dir (and every login env value) starts with.
 pub(crate) const LOGIN_DIR_PREFIX: &str = "/dev/shm/thegn-login-";
@@ -151,7 +151,13 @@ impl LoginOps for VercelProvider {
         allow: &'a [String],
         block: &'a [String],
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move { self.set_network_policy(name, allow, block).await })
+        // Exactly the narrowed list: never merged with the env's egress, and not
+        // recorded, because the login dir does not outlive this session.
+        Box::pin(async move {
+            let domains = super::vercel_policy_domains(allow, block)?;
+            self.send_policy(name, domains, NetworkLists::new(allow, block))
+                .await
+        })
     }
 
     fn exec<'a>(
@@ -522,7 +528,9 @@ impl VercelProvider {
 mod tests {
     use std::collections::VecDeque;
     use std::io::Read as _;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+
+    use thegn_core::vercel::api::SessionStatus;
 
     use super::*;
     use crate::vercel::client::SessionGone;
@@ -754,6 +762,69 @@ mod tests {
             handle.env,
             [("CODEX_HOME".to_string(), format!("{DIR}/codex"))]
         );
+    }
+
+    /// THE-4664: the narrowed policy outlives a read, and a re-admission, from a
+    /// fresh process, whatever the env's own egress is.
+    #[tokio::test]
+    async fn a_fresh_provider_keeps_the_narrowed_policy() {
+        use crate::provider::ProviderEgress as _;
+        use crate::vercel::provider_tests::{FakeApi, NAME, spec, view};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let allow = ["example.com".to_string()];
+        for egress in [Vec::new(), vec!["*".to_string()]] {
+            let ledger = tempfile::tempdir().unwrap();
+            let fake = Arc::new(FakeApi::default());
+            fake.gets.lock().unwrap().push_back(Some(view(
+                NAME,
+                SessionStatus::Running,
+                Some("sess_1"),
+            )));
+            fake.run_outs
+                .lock()
+                .unwrap()
+                .extend(["tmpfs".to_string(), good_stat()]);
+            let build = || {
+                let mut spec = spec(2);
+                spec.egress = egress.clone();
+                spec.model_credentials = thegn_core::config::ModelCredentials::Upload;
+                let api: Arc<dyn crate::vercel::Api> = fake.clone();
+                VercelProvider::with_client_for_test(spec, api, ledger.path().to_path_buf())
+                    .unwrap()
+            };
+            let uploader = build();
+            ensure_login_with(
+                &uploader,
+                thegn_core::config::ModelCredentials::Upload,
+                NAME,
+                &[codex_payload()],
+                &allow,
+                &[],
+                false,
+                NONCE.into(),
+            )
+            .await
+            .expect("upload succeeds");
+            let narrowed = fake.policies.lock().unwrap().get(NAME).cloned().unwrap();
+            assert_eq!(narrowed["mode"], "custom", "{narrowed}");
+            assert!(narrowed.to_string().contains("api.openai.com"));
+            assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+
+            let reader = build();
+            reader
+                .run_exec(NAME, &["true".into()], None, &[], Wake::Never)
+                .await
+                .unwrap();
+            // What admission of the existing sandbox reads back: satisfied.
+            reader.record_network_lists(NAME, &allow, &[]).await.unwrap();
+            assert_eq!(
+                reader.get_network_policy(NAME).await.unwrap(),
+                crate::provider::rules_from(&allow, &[]).unwrap()
+            );
+            assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+            assert_eq!(fake.policies.lock().unwrap().get(NAME), Some(&narrowed));
+        }
     }
 
     #[tokio::test]

@@ -1,6 +1,10 @@
 //! Vercel sandbox egress policy: deny by default, an opt-in registry preset,
-//! or an explicit allow-all. Pure; the host applies the result on create and
-//! on resume (see `thegn_svc::vercel`).
+//! or an explicit allow-all, merged with the `[sandbox]` network lists into the
+//! one effective policy ([`NetworkLists::effective`]). Pure; the service layer
+//! applies the result on create, on resume and at admission (see
+//! `thegn_svc::vercel`).
+
+use serde::{Deserialize, Serialize};
 
 use crate::config::SandboxEgress;
 use crate::egress::pattern::{HostPattern, PatternKind, PortSpec};
@@ -41,18 +45,145 @@ pub const JOB_TOOLCHAIN_HOSTS: &[&str] = &[
     "dl-cdn.alpinelinux.org",
 ];
 
-/// The allow list a selected Job sandbox is created with: the env's resolved
-/// list ([`resolve`]) plus [`JOB_TOOLCHAIN_HOSTS`], sorted and deduplicated.
-/// An allow-all env (`["*"]`) stays allow-all.
-pub fn job_egress(base: &[String]) -> Vec<String> {
-    if base.iter().any(|h| h == "*") {
-        return vec!["*".to_string()];
+/// The host lists one sandbox runs with on top of the env's resolved provider
+/// egress ([`resolve`]), in the host-pattern grammar: `[sandbox] network_allow`
+/// and `network_block`, or a selected Job's toolchain hosts. Recorded per
+/// sandbox, so every process that resumes it computes the same policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkLists {
+    pub allow: Vec<String>,
+    pub block: Vec<String>,
+}
+
+impl NetworkLists {
+    pub fn new(allow: &[String], block: &[String]) -> Self {
+        NetworkLists {
+            allow: allow.to_vec(),
+            block: block.to_vec(),
+        }
     }
-    let mut out: Vec<String> = base.to_vec();
-    out.extend(JOB_TOOLCHAIN_HOSTS.iter().map(|h| (*h).to_string()));
-    out.sort();
-    out.dedup();
-    out
+
+    /// The lists of a selected Job sandbox: exactly [`JOB_TOOLCHAIN_HOSTS`].
+    pub fn for_job() -> Self {
+        NetworkLists {
+            allow: JOB_TOOLCHAIN_HOSTS
+                .iter()
+                .map(|h| format!("={h}"))
+                .collect(),
+            block: Vec::new(),
+        }
+    }
+
+    /// The one effective policy of a sandbox: `base` (the env's [`resolve`]d
+    /// list) plus `allow` minus `block`, in the form
+    /// [`network_policy_body`](crate::vercel::api::network_policy_body) takes
+    /// (empty ⇒ deny-all, `["*"]` ⇒ allow-all, else sorted and deduplicated).
+    ///
+    /// Vercel has allow lists only. A block inside an allowed subtree therefore
+    /// drops the subtree's wildcard and keeps its apex; a block that no allow
+    /// list can express (inside allow-all or an explicit `*.x.com`) is refused.
+    pub fn effective(&self, base: &[String]) -> Result<Vec<String>, AdmitError> {
+        let mut blocked: Vec<String> = Vec::new();
+        for entry in entries(&self.block) {
+            if entry == "*" {
+                return Ok(Vec::new());
+            }
+            blocked.extend(expand_entry(entry).map_err(|e| AdmitError {
+                field: "network_block",
+                ..e
+            })?);
+        }
+        let mut out = base.to_vec();
+        for entry in entries(&self.allow) {
+            if entry == "*" {
+                out.push(entry.to_string());
+            } else {
+                out.extend(expand_entry(entry).map_err(|e| AdmitError {
+                    field: "network_allow",
+                    ..e
+                })?);
+            }
+        }
+        if out.iter().any(|h| h == "*") {
+            out = vec!["*".to_string()];
+        }
+        out.retain(|host| !blocked.iter().any(|b| covers(b, host)));
+        let hosts = out.clone();
+        out.retain(|host| {
+            let has_apex = host
+                .strip_prefix("*.")
+                .is_some_and(|apex| hosts.iter().any(|h| h == apex));
+            !(has_apex && blocked.iter().any(|b| splits(host, b)))
+        });
+        if out
+            .iter()
+            .any(|host| blocked.iter().any(|b| splits(host, b)))
+        {
+            return Err(AdmitError {
+                field: "network_block",
+                reason: "vercel cannot block a host inside an allowed wildcard; narrow the \
+                         allow list",
+            });
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Whether `observed` is the policy a model-login upload narrowed a sandbox
+    /// to ([`narrowed_egress`](crate::vercel::creds::narrowed_egress)) under
+    /// these lists: at least one model host, nothing beyond the model hosts, the
+    /// agent registry and the allowed hosts, and every allowed host still there.
+    pub fn is_login_narrowed(&self, observed: &[String]) -> bool {
+        let expand = |list: &[String]| -> Vec<String> {
+            entries(list)
+                .filter_map(|e| expand_entry(e).ok())
+                .flatten()
+                .collect()
+        };
+        let user = expand(&self.allow);
+        let blocked = expand(&self.block);
+        let is_model = |host: &str| {
+            ["claude", "codex"]
+                .iter()
+                .flat_map(|agent| crate::vercel::creds::model_egress_hosts(agent))
+                .any(|model| *model == host)
+        };
+        observed.iter().any(|h| is_model(h))
+            && observed
+                .iter()
+                .all(|h| is_model(h) || h == "registry.npmjs.org" || user.contains(h))
+            && user
+                .iter()
+                .all(|h| observed.contains(h) || blocked.iter().any(|b| covers(b, h)))
+    }
+}
+
+/// The non-blank entries of a configured host list, trimmed.
+fn entries(list: &[String]) -> impl Iterator<Item = &str> {
+    list.iter().map(|e| e.trim()).filter(|e| !e.is_empty())
+}
+
+/// Whether every name `host` allows is matched by `block` (both expanded: an
+/// exact name or `*.suffix`).
+fn covers(block: &str, host: &str) -> bool {
+    block == host
+        || block
+            .strip_prefix("*.")
+            .is_some_and(|suffix| strictly_below(host.strip_prefix("*.").unwrap_or(host), suffix))
+}
+
+/// Whether `block` matches some, but not all, of what the wildcard `host` allows.
+fn splits(host: &str, block: &str) -> bool {
+    host == "*"
+        || host
+            .strip_prefix("*.")
+            .is_some_and(|suffix| strictly_below(block.strip_prefix("*.").unwrap_or(block), suffix))
+}
+
+fn strictly_below(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
+        .is_some_and(|rest| rest.len() > 1 && rest.ends_with('.'))
 }
 
 fn err(reason: &'static str) -> AdmitError {
@@ -131,12 +262,79 @@ mod tests {
         v.iter().map(|x| (*x).to_string()).collect()
     }
 
+    fn lists(allow: &[&str], block: &[&str]) -> NetworkLists {
+        NetworkLists::new(&s(allow), &s(block))
+    }
+
     #[test]
-    fn job_egress_adds_toolchain_hosts_to_a_deny_env() {
-        let d = job_egress(&[]);
+    fn effective_is_base_plus_allow_minus_block() {
+        let base = resolve(SandboxEgress::Registries, &[]).unwrap();
+        let d = lists(&["example.com", " "], &["crates.io"])
+            .effective(&base)
+            .unwrap();
+        for host in ["example.com", "*.example.com", "github.com"] {
+            assert!(d.iter().any(|h| h == host), "{host}: {d:?}");
+        }
+        // A bare block is the apex and every subdomain.
+        assert!(!d.iter().any(|h| h.ends_with("crates.io")), "{d:?}");
+
+        assert_eq!(lists(&["*"], &[]).effective(&[]).unwrap(), s(&["*"]));
+        for denied in [
+            lists(&["a.com"], &["*"]),
+            lists(&["a.com"], &["a.com"]),
+            lists(&[], &["a.com"]),
+        ] {
+            let d = denied.effective(&[]).unwrap();
+            assert!(d.is_empty(), "{denied:?}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_inside_a_wildcard_narrows_or_is_refused() {
+        // The apex survives; the wildcard that would reach the block does not.
+        for block in ["a.x.com", "*.x.com"] {
+            let d = lists(&["x.com"], &[block]).effective(&[]).unwrap();
+            assert_eq!(d, s(&["x.com"]), "{block}");
+        }
+        assert!(lists(&["*.x.com"], &["a.x.com"]).effective(&[]).is_err());
+        assert!(lists(&[], &["a.com"]).effective(&s(&["*"])).is_err());
+        // Label boundary: `badx.com` is not below `x.com`.
+        assert_eq!(
+            lists(&["=badx.com"], &["x.com"]).effective(&[]).unwrap(),
+            s(&["badx.com"])
+        );
+    }
+
+    #[test]
+    fn effective_names_the_list_of_a_bad_entry() {
+        let allow = lists(&["a.com:443"], &[]).effective(&[]).unwrap_err();
+        assert_eq!(allow.field, "network_allow");
+        let block = lists(&[], &["a b"]).effective(&[]).unwrap_err();
+        assert_eq!(block.field, "network_block");
+    }
+
+    #[test]
+    fn login_narrowed_policy_is_recognised() {
+        let l = lists(&["example.com"], &[]);
+        let narrowed =
+            crate::vercel::creds::narrowed_egress(&s(&["codex"]), &s(&["example.com"]), true);
+        assert!(l.is_login_narrowed(&narrowed), "{narrowed:?}");
+        let mut wider = narrowed.clone();
+        wider.push("evil.example".into());
+        assert!(!l.is_login_narrowed(&wider));
+        // A host allowed after the login is missing from the policy.
+        assert!(!lists(&["example.com", "new.org"], &[]).is_login_narrowed(&narrowed));
+        // The plain effective policy carries no model host.
+        assert!(!l.is_login_narrowed(&l.effective(&[]).unwrap()));
+    }
+
+    #[test]
+    fn job_lists_add_toolchain_hosts_to_a_deny_env() {
+        let d = NetworkLists::for_job().effective(&[]).unwrap();
         for host in ["sh.rustup.rs", "static.rust-lang.org", "index.crates.io"] {
             assert!(d.iter().any(|h| h == host), "{host}");
         }
+        assert_eq!(d.len(), JOB_TOOLCHAIN_HOSTS.len(), "exact names: {d:?}");
         assert_eq!(
             crate::vercel::api::network_policy_body(&d)["mode"],
             "custom"
@@ -145,11 +343,12 @@ mod tests {
     }
 
     #[test]
-    fn job_egress_keeps_user_hosts_and_allow_all() {
-        let d = job_egress(&s(&["example.com", "crates.io"]));
+    fn job_lists_keep_user_hosts_and_allow_all() {
+        let job = NetworkLists::for_job();
+        let d = job.effective(&s(&["example.com", "crates.io"])).unwrap();
         assert!(d.iter().any(|h| h == "example.com"));
         assert_eq!(d.iter().filter(|h| *h == "crates.io").count(), 1);
-        assert_eq!(job_egress(&s(&["*"])), s(&["*"]));
+        assert_eq!(job.effective(&s(&["*"])).unwrap(), s(&["*"]));
     }
 
     #[test]
