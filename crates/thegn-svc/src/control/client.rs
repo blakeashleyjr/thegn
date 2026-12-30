@@ -3470,7 +3470,7 @@ async fn iroh_control_stream(
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
-        // Scoped so the copies release `send` before it is finished below.
+        // Scope the copies so they release `send` before it is finished below.
         {
             let upstream = tokio::io::copy(&mut client_read, &mut send);
             let downstream = tokio::io::copy(&mut recv, &mut client_write);

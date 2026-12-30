@@ -11,6 +11,7 @@ use thegn_core::issue::{
     Issue, IssueComment, IssueDetail, IssueDraft, IssueFilter, IssuePatch, IssuePriority,
     IssueStatus,
 };
+use thegn_core::secret_env;
 
 use super::{IssueBackend, IssueError};
 use futures_util::future::BoxFuture;
@@ -56,11 +57,16 @@ impl GitHubIssuesBackend {
     /// Run `gh` on the bounded blocking runner (deadline, byte caps, process
     /// group kill, concurrency bound); errors are classified and redacted.
     async fn gh(&self, args: &[&str]) -> Result<String, IssueError> {
+        thegn_core::remote_tripwire::note(
+            thegn_core::remote_tripwire::Forbidden::Forge,
+            std::panic::Location::caller(),
+        );
         let mut cmd = match &self.program {
             Some(p) => Command::new(p),
             None => Command::new("gh"),
         };
         cmd.args(args);
+        secret_env::grant(&mut cmd, secret_env::GH_TOKEN_VARS);
         if let Some(dir) = &self.dir {
             cmd.current_dir(dir);
         }
@@ -289,12 +295,17 @@ async fn worktree_remote_host_with_ssh(
                 probe_host_resolved = true;
             }
         }
+        thegn_core::remote_tripwire::note(
+            thegn_core::remote_tripwire::Forbidden::Forge,
+            std::panic::Location::caller(),
+        );
         let mut cmd = match gh_program {
             Some(program) => Command::new(program),
             None => Command::new("gh"),
         };
         cmd.args(["auth", "status", "--hostname", &host])
             .current_dir(dir);
+        secret_env::grant(&mut cmd, secret_env::GH_TOKEN_VARS);
         let host_is_default = matches!(
             host.to_ascii_lowercase().as_str(),
             "github.com" | "ssh.github.com"

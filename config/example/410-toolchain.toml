@@ -1,0 +1,34 @@
+# ── Batteries-included toolchain ─────────────────────────────────────────────
+# How a sandbox/remote gets its language toolchains when the repo declares
+# nothing but language manifests (package.json, pyproject.toml, go.mod, …) —
+# i.e. no flake devShell / devenv / shell.nix / .tool-versions. By default
+# thegn SYNTHESIZES a Nix devShell covering the detected languages (written
+# to $HOME/.thegn/synth/<hash> in the sandbox and warmed during
+# provisioning), instead of crude best-effort apt installs. Repos that declare
+# their own environment are untouched — this table only governs the fallback.
+[toolchain]
+# mode = "auto"   # "auto"|"nix" = synthesize a Nix devShell (default);
+#                 # "mise" = install runtimes via mise instead;
+#                 # "off"  = legacy best-effort native (apt) runtimes
+# Per-language nixpkgs package lists. An empty list (the default) uses the
+# built-in mapping shown below; a non-empty list REPLACES it for that language.
+# (Rust has no entry — rustup ships in the sandbox base image.)
+# python = ["python3", "uv"]
+# node = ["nodejs_22"]
+# deno = ["deno"]
+# jvm = ["jdk21", "sbt", "scala-cli"]
+# go = ["go"]
+# ruby = ["ruby"]
+# extra = []      # nixpkgs packages appended for every language mix
+
+# Mise/asdf declarations are an activation layer even when Nix remains the
+# provisioning owner. Bundle PATH wins, followed by a Nix devShell, mise, and
+# finally the base shell PATH. Repo-authored mise environment resolution can
+# execute templates or source scripts, so it is gated by `thegn repo trust`;
+# this security decision intentionally has no ambient THEGN_* override.
+[toolchain.mise]
+# inject = "auto" # "auto"  = shims now, filtered env after repo approval;
+#                 # "shims" = shims PATH only (does not evaluate repo config);
+#                 # "env"   = filtered env after approval, shims while pending;
+#                 # "off"   = no mise activation
+

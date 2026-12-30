@@ -41,10 +41,10 @@
 //! # Retry semantics: exact resume, cold restart, never continue-latest
 //!
 //! - **Exact resume**: the row's CURRENT-generation `native_session_id`
-//!   (v72, recorded by a CAS on row + session + `run_gen`, cleared on every
-//!   run publication) names the harness conversation that belonged to this
-//!   run. If the harness can resume by id, the retry resumes exactly it.
-//!   Today only claude can be told its id at launch (`--session-id`).
+//!   (v72, recorded at launch by a CAS on row + session + `run_gen`, cleared
+//!   when another session is published) names the harness conversation that
+//!   belonged to this run. If the harness can resume by id, the retry resumes
+//!   exactly it. Today only claude can be told its id at launch (`--session-id`).
 //! - **Cold restart**: no recorded id (other harnesses, pre-v72 rows, a
 //!   replaced run, a refused id shape): the stage prompt is re-rendered plus a
 //!   fixed recovery note.
@@ -676,15 +676,31 @@ async fn handle_exit_rows(
                     let id = row.id;
                     let session_id = info.id.clone();
                     let epoch = svc.dispatch_epoch().map(str::to_owned);
+                    let native = svc
+                        .native_ids
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&info.id)
+                        .cloned();
                     let published = svc
                         .with_db(move |db| {
-                            db.compare_and_set_dispatch_retry_run_in_epoch(
+                            let published = db.compare_and_set_dispatch_retry_run_in_epoch(
                                 id,
                                 AgentDispatchStatus::Spawning,
                                 &session_id,
                                 &artifact,
                                 epoch.as_deref(),
-                            )
+                            )?;
+                            if published {
+                                // A relaunch never pins a named backend.
+                                super::service::persist_launch_identity(
+                                    db,
+                                    id,
+                                    native.as_deref(),
+                                    None,
+                                );
+                            }
+                            Ok(published)
                         })
                         .await;
                     if !matches!(published, Ok(true)) {
@@ -1040,6 +1056,7 @@ mod tests {
             endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
             workers: Default::default(),
             shares: Default::default(),
+            lifecycle: Default::default(),
         });
         (svc, profile)
     }

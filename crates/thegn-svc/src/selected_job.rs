@@ -8,6 +8,10 @@
 //! recursive call from inside a selected job. It holds no credential and no
 //! provider knowledge.
 
+pub mod attempt;
+pub mod ledger;
+pub(crate) mod recovery;
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

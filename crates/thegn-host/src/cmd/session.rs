@@ -18,6 +18,7 @@ use thegn_core::pipeline_report::{display_cell, json_terminal_safe};
 use thegn_core::pipeline_resume;
 use thegn_core::pipeline_run;
 use thegn_core::remote::GitLoc;
+use thegn_core::secret_env;
 use thegn_core::store::NotificationStore;
 use thegn_svc::control::client::{AttachControl, ControlAddr, ControlClient};
 // NOTE: stage `permissions` ride the daemon's launch command (the harness's
@@ -226,6 +227,22 @@ pub enum SessionAction {
             ]
         )]
         resume_work: Option<i64>,
+        /// Resume exactly this harness-native conversation (the id a park note
+        /// names after a daemon restart) instead of starting a new one. The
+        /// worktree must still use the env the conversation ran in.
+        #[arg(
+            long,
+            value_name = "NATIVE_ID",
+            conflicts_with_all = ["issue", "resume_work"]
+        )]
+        resume: Option<String>,
+        /// Pin a named backend configured on `--agent`.
+        #[arg(
+            long,
+            requires = "agent",
+            conflicts_with_all = ["stage", "issue", "resume_work"]
+        )]
+        backend: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -392,7 +409,7 @@ pub enum SessionAction {
 ///
 /// Exit code 75 (`crate::sprite_bridge::EXIT_REMOTE_LOST`) additionally gains a
 /// trailing `cause:remote-exec-lost` field (same grammar as `last:<state>`): the
-/// remote exec stream was lost and could not be reattached, so the remote
+/// remote exec stream was lost and not reattached, usually because the remote
 /// process did not survive (e.g. the sprite suspended). It is keyed on the code
 /// alone, regardless of placement — a local child exiting 75 (`EX_TEMPFAIL`)
 /// reads the same — and JSON gains `"cause": "remote-exec-lost"` only then
@@ -551,7 +568,7 @@ pub(crate) async fn connect_with_identity(
     // An env-provided address (the Lead's `thegn mcp serve`, THE-2188) is used
     // as-is: no discovery, and never a fallback to the implicit-admin unix
     // socket — the scoped bearer token is the whole grant.
-    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
+    if let Some(addr) = env_control_addr(&|k| secret_env::var(k)) {
         let client = ControlClient::new(addr);
         if client.health().await.is_err() {
             return Err(control_addr_unreachable(client.addr()));
@@ -571,12 +588,75 @@ pub(crate) async fn connect_with_identity(
         .await
 }
 
+/// Start the pane daemon, or find the live one, and verify it. The reason a
+/// start failed goes to stderr on one terminal-safe line; the returned error
+/// carries only fixed wording.
+pub(crate) async fn start_daemon(cfg: &Config) -> Result<ControlClient> {
+    match crate::daemon::client::ensure_daemon(&cfg.daemon).await {
+        Ok(client) => {
+            crate::daemon::client::verify_local_daemon(client, &crate::daemon::scope_aliases())
+                .await
+        }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            thegn_core::msg::warn(&thegn_core::terminal_text::display_text(&reason));
+            Err(crate::public_refusal(
+                "the pane daemon could not be started; check `thegn daemon status`",
+            ))
+        }
+    }
+}
+
+/// Why `connect_or_start` must not start a daemon, or `None` when it may. From
+/// inside a sandbox an unreachable socket says nothing about the host's daemon,
+/// and a daemon spawned there would be confined with it.
+fn start_blocked(enabled: bool, opted_out: bool, in_sandbox: bool) -> Option<String> {
+    let hint = crate::daemon::client::START_HINT;
+    if in_sandbox {
+        Some("a sandbox cannot start the host's daemon; run this on the host".to_string())
+    } else if !enabled {
+        Some(format!(
+            "`[daemon] enabled` is false; set it to true, or {hint}"
+        ))
+    } else if opted_out {
+        Some(format!("THEGN_NO_DAEMON is set; unset it, or {hint}"))
+    } else {
+        None
+    }
+}
+
+/// `connect`, starting the daemon when none is running. Only a plain
+/// "no daemon" answer leads to a start: a foreign, wrong-channel or explicitly
+/// addressed daemon keeps its own error. `ensure_daemon` then refuses to spawn
+/// unless its scan proves nothing is listening.
+pub(crate) async fn connect_or_start(cfg: &Config) -> Result<ControlClient> {
+    let error = match connect(cfg).await {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if !crate::daemon::client::is_no_daemon_error(&error) {
+        return Err(error);
+    }
+    if let Some(reason) = start_blocked(
+        cfg.daemon.enabled,
+        std::env::var_os("THEGN_NO_DAEMON").is_some(),
+        std::env::var_os("THEGN_SANDBOX").is_some(),
+    ) {
+        return Err(crate::public_refusal(format!(
+            "no thegn pane daemon is running, and this command did not start one: {reason}"
+        )));
+    }
+    let client = start_daemon(cfg).await?;
+    thegn_core::msg::info("no pane daemon was running; started one");
+    Ok(client)
+}
+
 /// MCP uses the same daemon discovery contract without opening the state DB
 /// for writing. In a read-only sandbox, failed read-only discovery still falls
 /// back to the configured daemon socket.
 pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
     let scopes = crate::daemon::scope_aliases();
-    let (addr, explicit_control_addr) = match env_control_addr(&|k| std::env::var(k).ok()) {
+    let (addr, explicit_control_addr) = match env_control_addr(&|k| secret_env::var(k)) {
         Some(addr) => (addr, true),
         None => {
             let addr = Db::open_read_only_current()
@@ -597,7 +677,7 @@ pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
 /// Resolve daemon routing on the caller's thread before dispatching async work.
 /// This keeps the SQLite handle out of `Send` worker closures.
 pub(crate) fn route_in(cfg: &Config, db: &Db) -> (ControlAddr, Vec<String>, bool) {
-    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
+    if let Some(addr) = env_control_addr(&|k| secret_env::var(k)) {
         return (addr, Vec::new(), true);
     }
     let scopes = crate::daemon::scope_aliases();
@@ -702,7 +782,7 @@ fn control_addr_unreachable(addr: &ControlAddr) -> anyhow::Error {
 /// uses. A process that installed none reads the alias from the environment.
 pub(crate) fn selected_control_addr() -> Option<ControlAddr> {
     crate::control_handle::installed_connect_selection()
-        .unwrap_or_else(|| env_control_addr(&|key| std::env::var(key).ok()))
+        .unwrap_or_else(|| env_control_addr(&|key| secret_env::var(key)))
 }
 
 /// Run a session verb. Exit-code semantics: daemon absent ⇒ 1 with the clear
@@ -937,6 +1017,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             permissions,
             widen_permissions,
             resume_work: resume_row,
+            resume,
+            backend,
             json,
         } => {
             if let Some(raw_agent) = agent.as_deref() {
@@ -1028,7 +1110,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                     &client,
                     PlainOpen {
                         agent,
-                        backend: None,
+                        backend,
+                        resume,
                         stage,
                         worktree,
                         prompt: launch_prompt,
@@ -1444,6 +1527,8 @@ pub(crate) struct PlainOpen<'a> {
     pub agent: Option<String>,
     /// A configured backend on `agent`, for callers such as `agent run`.
     pub backend: Option<String>,
+    /// `--resume`: continue this harness-native conversation.
+    pub resume: Option<String>,
     /// `--stage` without `--issue`: layers the stage's model/env/permissions.
     pub stage: Option<String>,
     /// `--worktree` (resolved to an absolute path here).
@@ -1625,7 +1710,22 @@ pub(crate) async fn open_plain(
             row_id.to_string(),
         ));
     }
-    let info = match client.open(&spec).await {
+    // THE-4063: a tracked launch draws on the same lane budget as automation
+    // and the Lead. A refusal closes the reservation before anything opens.
+    let budget_run = match &tracked {
+        Some((db, row_id)) => crate::cmd::session_track::admit_track(
+            db,
+            thegn_core::automation_budget::Budgets::from_config(&cfg.effective_automations()),
+            *row_id,
+            thegn_core::util::now_ms(),
+        )?,
+        None => None,
+    };
+    let opened = client.open(&spec).await;
+    if let (Some((db, _)), Some(run)) = (&tracked, budget_run) {
+        crate::cmd::session_track::finish_track_run(db, run, opened.as_ref().err());
+    }
+    let info = match opened {
         Ok(info) => info,
         Err(error) => {
             if let Some((db, row_id)) = &tracked {
@@ -1686,6 +1786,7 @@ fn plain_open_spec<'a>(
     let PlainOpen {
         agent,
         backend,
+        resume,
         stage,
         worktree,
         prompt: launch_prompt,
@@ -1729,8 +1830,7 @@ fn plain_open_spec<'a>(
             // default (headless exactly when a prompt was given).
             headless: headless.then_some(true),
             bind_worktree: bind,
-            // No `--resume` on this CLI path: launch cold.
-            resume: None,
+            resume,
             // A fresh launch never continues a dead session.
             continue_last: false,
             // `--stage` without `--issue` layers the stage's
@@ -4073,6 +4173,38 @@ mod open_stage_tests {
         assert!(stage.is_none());
     }
 
+    /// THE-4640: the command a restart puts in a park note parses.
+    #[test]
+    fn session_open_accepts_the_resume_command_of_a_park_note() {
+        let base = [
+            "thegn",
+            "session",
+            "open",
+            "--agent",
+            "worker",
+            "--worktree",
+            "/tmp/worktree",
+            "--resume",
+            "native-1",
+            "--prompt",
+            "continue",
+        ];
+        let cli = crate::Cli::try_parse_from(base.into_iter().chain(["--backend", "claude-a"]))
+            .expect("resume with a backend parses");
+        let Some(crate::Command::Session { action }) = cli.command else {
+            panic!("expected session command");
+        };
+        let SessionAction::Open {
+            resume, backend, ..
+        } = action
+        else {
+            panic!("expected session open");
+        };
+        assert_eq!(resume.as_deref(), Some("native-1"));
+        assert_eq!(backend.as_deref(), Some("claude-a"));
+        assert!(crate::Cli::try_parse_from(base.into_iter().chain(["--stage", "code"])).is_ok());
+    }
+
     #[test]
     fn session_open_accepts_account_qualified_tracking() {
         let cli = crate::Cli::try_parse_from([
@@ -4193,6 +4325,8 @@ mod open_stage_tests {
             owner: None,
             lease_gen: None,
             resume_work: None,
+            resume: None,
+            backend: None,
             json: false,
         };
         let err = open_action_preflight(&cfg_with_stage(), &action, Some(""))
@@ -5611,6 +5745,49 @@ mod issue_snapshot_tests {
 }
 
 #[cfg(test)]
+mod start_blocked_tests {
+    use super::{connect_or_start, start_blocked};
+
+    #[test]
+    fn a_daemon_start_is_blocked_with_the_reason_and_the_way_out() {
+        assert_eq!(start_blocked(true, false, false), None);
+        let disabled = start_blocked(false, false, false).unwrap();
+        assert!(
+            disabled.contains("`[daemon] enabled` is false"),
+            "{disabled}"
+        );
+        assert!(disabled.contains("`thegn daemon start`"), "{disabled}");
+        let opted_out = start_blocked(true, true, false).unwrap();
+        assert!(opted_out.contains("THEGN_NO_DAEMON"), "{opted_out}");
+        // Inside a sandbox the host's daemon may be alive, whatever config says.
+        let sandboxed = start_blocked(true, false, true).unwrap();
+        assert!(sandboxed.contains("on the host"), "{sandboxed}");
+    }
+
+    /// Goes through the real no-daemon answer, so a reworded message that
+    /// `is_no_daemon_error` no longer recognizes fails here.
+    #[test]
+    fn a_disabled_daemon_is_refused_with_the_reason() {
+        // Empty values mean "none", so a run inside a thegn pane or sandbox does
+        // not reach a live service.
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_SOCKET", ""),
+            ("THEGN_CONTROL_ADDR", ""),
+        ]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.enabled = false;
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(connect_or_start(&cfg));
+        let Err(error) = result else {
+            panic!("a disabled daemon must not be started");
+        };
+        let message = error.to_string();
+        assert!(message.contains("did not start one"), "{message}");
+    }
+}
+
+#[cfg(test)]
 mod env_control_addr_tests {
     use super::{control_addr_unreachable, env_control_addr, remote_daemon_label};
     use thegn_svc::control::client::ControlAddr;
@@ -5916,7 +6093,32 @@ mod unwrap_ratchet_tests {
         // Baseline counts before THE-3002: service 13, dispatch 4, forge native 2.
         // The invariant-only sites retained in these modules remain explicit ceilings.
         let cases = [
-            ("daemon/service.rs", include_str!("../daemon/service.rs"), 6),
+            ("daemon/service.rs", include_str!("../daemon/service.rs"), 4),
+            (
+                "daemon/service/sessions.rs",
+                include_str!("../daemon/service/sessions.rs"),
+                1,
+            ),
+            (
+                "daemon/service/worktrees.rs",
+                include_str!("../daemon/service/worktrees.rs"),
+                1,
+            ),
+            (
+                "daemon/service/issues.rs",
+                include_str!("../daemon/service/issues.rs"),
+                0,
+            ),
+            (
+                "daemon/service/dispatch.rs",
+                include_str!("../daemon/service/dispatch.rs"),
+                0,
+            ),
+            (
+                "daemon/service/automations.rs",
+                include_str!("../daemon/service/automations.rs"),
+                0,
+            ),
             ("cmd/dispatch.rs", include_str!("dispatch.rs"), 1),
             (
                 "svc/forge/native.rs",
@@ -6089,6 +6291,8 @@ mod hunt_host_36_tests {
             owner: None,
             lease_gen: None,
             resume_work: None,
+            resume: None,
+            backend: None,
             json: false,
         };
         let err = open_action_preflight(&cfg, &action, Some(""))
@@ -6592,6 +6796,8 @@ mod hunt2_host_36_tests {
             owner: None,
             lease_gen: None,
             resume_work: None,
+            resume: None,
+            backend: None,
             json: false,
         };
 
@@ -6655,6 +6861,7 @@ mod hunt2_host_36_tests {
             PlainOpen {
                 agent: Some("claude".into()),
                 backend: None,
+                resume: None,
                 stage: None,
                 worktree: Some(wt),
                 prompt: "do the work".into(),

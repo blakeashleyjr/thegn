@@ -87,6 +87,13 @@ pub fn model_egress_hosts(agent: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whether `host` is one of the [`model_egress_hosts`] of any login agent.
+pub fn is_model_egress_host(host: &str) -> bool {
+    ["claude", "codex"]
+        .iter()
+        .any(|agent| model_egress_hosts(agent).contains(&host))
+}
+
 /// The narrowed sandbox egress allowlist applied before any upload: sorted,
 /// deduped, never empty, never `"*"`.
 ///

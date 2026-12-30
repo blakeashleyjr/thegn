@@ -901,6 +901,28 @@ established.
   security-relevant field and the reply does not list it in `honoured`
 - **THEN** the client kills the new session and returns its daemon-skew error
 
+### Requirement: A client-composed launch stays on the client's machine
+
+The terminal UI SHALL build an open request from a locally composed launch only for the local control socket.
+For any other address it SHALL send no open request and SHALL show the reason in the pane.
+For a peer that did not arrive over the local socket, the local pipe or the owner's in-process handle, the server SHALL ignore `already_capped` and SHALL refuse `secret_env_file_path`, in `sessions.open` and in the `new-terminal` action.
+
+#### Scenario: A new pane against a remote server
+
+- **WHEN** the terminal UI opens a new pane while connected to a TCP, HTTP-origin or Iroh address
+- **THEN** no request carrying the client's argv, cwd or env is sent
+- **AND** the pane shows why the open was refused
+
+#### Scenario: A non-local peer claims its argv is capped
+
+- **WHEN** a non-local peer sends `already_capped: true`
+- **THEN** the server applies its own cap as if the field were absent
+
+#### Scenario: A non-local peer names a secret env file
+
+- **WHEN** a non-local peer sends `secret_env_file_path`
+- **THEN** the server refuses the open and adopts no file
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
@@ -1020,6 +1042,46 @@ or the startup log SHALL also remain single-line and terminal-safe.
 - **WHEN** a TCP client whose token lacks `admin` calls
   `POST /v1/daemon/shutdown`
 - **THEN** the request is rejected before any shutdown begins
+
+### Requirement: The CLI controls the background daemon
+
+`thegn daemon start` SHALL start the pane daemon in the background, or report
+the one already running. `thegn daemon status` SHALL report the live daemon's
+pid, version, uptime, live session count and last recorded exit, and SHALL exit
+non-zero when none is running or when that cannot be determined.
+`thegn daemon restart` SHALL stop the daemon and start it again. It SHALL ask
+for confirmation when sessions are live or cannot be counted, and SHALL refuse
+without a terminal unless `--yes` is given. It SHALL stop nothing when an
+endpoint cannot be checked, when the daemon is a `thegn serve`, or when the
+command runs in a terminal the daemon hosts.
+
+`thegn agent run` SHALL start the daemon when `[daemon] enabled` is true and no
+listener is present. It SHALL refuse and name the reason when `[daemon] enabled`
+is false, when `THEGN_NO_DAEMON` is set, or inside a sandbox. It SHALL NOT start
+a daemon beside an endpoint it could not check. Every message that reports a
+missing daemon to a CLI user SHALL give the same start command.
+
+#### Scenario: Start, then status
+
+- **WHEN** no daemon is running and the user runs `thegn daemon start`, then
+  `thegn daemon status`
+- **THEN** status reports the started daemon as running and exits zero
+
+#### Scenario: A headless run starts the daemon
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is true
+- **THEN** it starts the daemon and opens the session on it
+
+#### Scenario: A disabled daemon is not started for a headless run
+
+- **WHEN** `thegn agent run` finds no daemon and `[daemon] enabled` is false
+- **THEN** it exits non-zero, names that setting, and starts nothing
+
+#### Scenario: Restart would end live sessions
+
+- **WHEN** `thegn daemon restart` runs without `--yes` and without a terminal
+  while the daemon hosts a live session
+- **THEN** it exits non-zero and the daemon and its sessions keep running
 
 ### Requirement: The pairing web-redeem page is served
 
@@ -2355,7 +2417,10 @@ its own bidirectional stream of that connection, so later requests make no new
 handshake. Clones of a client SHALL share the session. When the connection is
 closed or a stream cannot be opened on it, the next request SHALL dial again
 with the same endpoint identity; a request that was already in flight on the
-lost connection SHALL fail and SHALL NOT be replayed. The client SHALL treat a
+lost connection SHALL fail and SHALL NOT be replayed. A dial SHALL have its own
+time limit, shorter than the default connect timeout. When a dial fails,
+expires, or is cancelled by its caller, the client SHALL discard its endpoint,
+and the next request SHALL bind a new one with the same endpoint identity. The client SHALL treat a
 wall-clock advance that exceeds the monotonic-clock advance by more than five
 seconds between uses as a resume from suspend. The client SHALL detect that
 clock jump while the session is live, invalidate the old connection before any
@@ -2396,6 +2461,18 @@ only.
   with the same identity
 - **THEN** the client's next request dials once more, succeeds, and presents
   the same client endpoint ID as before
+
+#### Scenario: A dial gets no answer
+
+- **WHEN** a dial's packets vanish without an error until the dial limit passes
+- **THEN** the request fails as a connect timeout, and the next request binds a
+  new endpoint that presents the same client endpoint ID
+
+#### Scenario: A caller gives up during a dial
+
+- **WHEN** a caller's own time limit cancels a dial before the dial limit passes
+- **THEN** the next request binds a new endpoint that presents the same client
+  endpoint ID
 
 #### Scenario: The client machine resumes from suspend
 
@@ -2551,7 +2628,9 @@ to have received SHALL keep it known. An observer attach MUST NOT send a resize.
 
 Daemon-backed panes SHALL query the authoritative roster of the daemon used for
 the failed attach before opening a fresh replacement. Query errors MUST NOT
-authorize replacement, and checking absence MUST NOT start another daemon.
+authorize replacement, and checking absence MUST NOT start another daemon,
+except when the local daemon itself is conclusively gone as described in
+"A dead local daemon is replaced once for all of its panes".
 
 #### Scenario: A persisted session was reaped with a deferred fallback
 
@@ -2572,6 +2651,83 @@ authorize replacement, and checking absence MUST NOT start another daemon.
 
 - **WHEN** attachment or roster access fails without authoritative absence
 - **THEN** no fresh shell is opened and recovery retains the exact session identity
+
+### Requirement: A dead local daemon is replaced once for all of its panes
+
+When a pane's local daemon endpoint conclusively has no listener (the socket is
+missing or refuses connections), the compositor SHALL start at most one
+replacement daemon for that outage, shared by every pane of that daemon and by
+every other local daemon lookup in the process, whichever socket path that
+lookup starts from. A replacement that failed to start MUST NOT be tried again
+until a local daemon has been verified. A session the replacement does not hold
+SHALL be treated as absent, and its pane SHALL reopen in place through the
+session fallback, keeping its split leaf. Timeouts, incomplete lookups, protocol
+errors and permission failures MUST NOT count as a missing listener. A selected
+or remote endpoint MUST NOT be restarted or replaced this way.
+
+The compositor SHALL show exactly one status for the outage, as soon as a pane's
+loss is confirmed. It SHALL name the daemon and the number of distinct sessions
+lost, with the exit reason when the lifecycle records hold one for that daemon
+process. The fallback or exit of a pane lost to the outage MUST NOT replace it.
+
+The process ids cached for the dead daemon's sessions SHALL be withdrawn before
+any pane waits for the replacement, so that nothing signals a reused id.
+
+#### Scenario: The daemon is killed under a split tab
+
+- **WHEN** the local pane daemon dies while a tab with two daemon-backed panes is open
+- **THEN** both leaves stay in place with fresh shells from exactly one new daemon
+- **AND** the status line shows one notice, "pane daemon stopped unexpectedly; 2 sessions lost", and no pane is reported as crashed
+
+#### Scenario: Another part of the UI replaces the daemon first
+
+- **WHEN** a lookup other than a pane's finds the previously used local daemon gone and starts the replacement
+- **THEN** the panes join that outage, start no second daemon, and show the same notice
+
+#### Scenario: The replacement cannot be started
+
+- **WHEN** the shared restart fails
+- **THEN** neither a pane nor another lookup repeats it, and a pane opened fresh by this process continues in-process in the same leaf
+
+#### Scenario: The replacement refuses a session
+
+- **WHEN** the replacement daemon is up but rejects a pane's reopen
+- **THEN** the status line still shows the outage and does not report that pane as crashed
+
+#### Scenario: A lookup fails without proof
+
+- **WHEN** a lookup of the local daemon times out and a pane's session is then reaped by that same daemon
+- **THEN** no outage is shown and no daemon is started
+
+#### Scenario: The endpoint is remote
+
+- **WHEN** a selected control peer refuses connections
+- **THEN** no local daemon is started or restarted, and the pane follows the reconnect policy of its selected peer
+
+#### Scenario: The first attach after launch runs out of retries
+
+- **WHEN** a restored pane, in a sole, split or terminal tab, exhausts its attach budget without authoritative absence
+- **THEN** its layout slot, saved session record, remembered command and scrollback survive, including when the layout is saved during the outage, no exit is recorded for it, its worktree's session-end hook does not run, and a later attach reaches the original session without a fresh open
+
+#### Scenario: The first attach is still pending at the startup-shell deadline
+
+- **WHEN** a pane is still attaching its saved session when the startup-shell watchdog deadline passes
+- **THEN** the watchdog does not replace the pane, and its deadline counts from the moment the session is reached
+
+#### Scenario: A replacement for an absent session has an unknown outcome
+
+- **WHEN** a session is proven absent and the open of its replacement fails without proof that nothing was started
+- **THEN** the absent session's record is not kept, and a split or terminal tab does not retry it
+
+#### Scenario: A saved native session is restored during a provider's failure cooldown
+
+- **WHEN** a pane with a saved session in its worktree's provider sandbox is restored while `exec = "auto"` is backing off from native exec
+- **THEN** the pane reattaches over native exec, and panes without a saved session keep using the fallback route
+
+#### Scenario: A split pane's attach is refused immediately and repeatedly
+
+- **WHEN** a split pane's saved session is refused at once three times in a row
+- **THEN** automatic retries stop for that tab and the saved session record is kept
 
 ### Requirement: Session recovery is bounded and cancellation-aware
 

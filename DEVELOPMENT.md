@@ -171,8 +171,8 @@ produce them.
 
 `docs/ARCHITECTURE.md` §1 has the crate map. Entry points: `crates/thegn-host/src/main.rs`
 (clap tree; subcommands in `src/cmd/`), `src/run.rs` (the event loop), `src/handlers/`
-(channel-drain handlers), `crates/thegn-core/src/config.rs` + `config/config.toml.example`
-(every key, documented), `openspec/specs/` (contracts), `docs/superpowers/{plans,specs}/`
+(channel-drain handlers), `crates/thegn-core/src/config.rs` + `config/example/*.toml`
+(every key, documented; `just config-example` regenerates `config/config.toml.example`), `openspec/specs/` (contracts), `docs/superpowers/{plans,specs}/`
 (dated design records).
 
 ## Development
@@ -256,18 +256,20 @@ enforce this automatically:
 - **pre-push**: clippy + `cargo test` + smoke. **This is the single heavy gate**
   that must be green before code leaves the machine — rely on it, don't re-run
   full-workspace gates by hand while iterating.
-- **CI-only** (`just ci`): coverage (`cargo llvm-cov` — the heaviest gate,
-  instrumented recompile), cross/feature/MSRV checks, docs, term-check,
-  nix-build, and `just test-doc`. e2e is in `just ci-local` only (opt-in in CI — see
-  the e2e note below). Run
-  `just coverage` locally on demand before a PR if you want the gate early.
+- **CI-only checks:** `just ci` runs coverage (`cargo llvm-cov` — the heaviest
+  gate, instrumented recompile), cross/feature/MSRV checks, docs, term-check and
+  nix-build. `just test-doc` runs in the CI doc job, but not in `just ci`. e2e
+  is in `just ci-local` only (opt-in in CI — see the e2e note below), so
+  `just ci` is green-able on a clean checkout. Run `just coverage` locally on
+  demand before a PR if you want the gate early.
 
 **`just test` is nextest only — doctests are `just test-doc`, CI-only.** The doc
 pass is a THIRD full-workspace compile (after clippy's and nextest's) and this
-repo has no runnable doctests to show for it: all ~10 doc fences are
-` ```text ` / ` ```ignore ` / ` ```sh ` — diagrams and shell recipes, not
-assertions. It stays in `just ci` and the CI `doc` job, so a genuinely runnable
-doctest added later is still gated; it is just no longer paid for on every push.
+repo has no runnable doctests to show for it: every doc fence is tagged non-Rust
+or `ignore`. It runs only in the CI `doc` job, not in `just ci`;
+`test/doctest-fence-guard.py` in `just ratchets` fails if a fence rustdoc would
+compile is added. The guard permits `text`, `ignore`, `sh`, `bash`, `toml`,
+`json`, `no_run`, and `compile_fail` fences.
 
 **A `PreToolUse` hook enforces this policy for AI agents** (`.claude/settings.json`
 → `test/heavy-guard.sh`): the full-workspace gates are refused with a pointer to
@@ -374,6 +376,8 @@ crate graph. Three things now hold it down, and they are defaults, not knobs:
   above `disk_free_warn`. The active worktree, a running build, and (for the
   idle rule) uncommitted work are always exempt. Policy is pure and tested in
   `thegn_core::disk_reclaim`; it runs at the tail of the background disk scan.
+  Worktrees seeded onto an SSH host are measured and reclaimed on that host, on
+  a separate lane, against that host's own free space.
   **Generation pruning** also runs there for profiles measured in that round,
   plus the active/main checkout even when its size walk is skipped.
   `[disk] generation_min_age_days = 14`: the two newest generations per

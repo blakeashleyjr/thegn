@@ -8,6 +8,7 @@
 
 use std::fmt::Write as _;
 pub mod client;
+mod egress;
 pub mod files;
 pub mod job;
 pub mod login;
@@ -18,12 +19,14 @@ pub mod usage;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::BoxFuture;
 use thegn_core::vercel::api::{self, SandboxView, Scope, SessionStatus};
+use thegn_core::vercel::egress::NetworkLists;
 use thegn_core::vercel::usage::{SessionUsage, SnapshotUsage};
 use thegn_core::vercel::{admit, policy};
 
@@ -144,12 +147,6 @@ trait Api: Send + Sync {
         &'a self,
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>>;
-    fn set_session_network_policy<'a>(
-        &'a self,
-        name: &'a str,
-        session: &'a str,
-        body: &'a serde_json::Value,
-    ) -> BoxFuture<'a, Result<()>>;
     fn run_wait<'a>(
         &'a self,
         session: &'a str,
@@ -248,16 +245,6 @@ impl Api for client::VercelClient {
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<api::ObservedPolicy>>> {
         Box::pin(client::VercelClient::network_policy(self, name))
-    }
-    fn set_session_network_policy<'a>(
-        &'a self,
-        _name: &'a str,
-        session: &'a str,
-        body: &'a serde_json::Value,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(client::VercelClient::set_session_network_policy(
-            self, session, body,
-        ))
     }
     fn run_wait<'a>(
         &'a self,
@@ -551,15 +538,17 @@ pub struct VercelProvider {
     worktree: Option<String>,
     /// name -> current session id and its plan-ceiling warning state.
     sessions: Mutex<HashMap<String, SessionState>>,
-    /// name -> (session id, estimated expiry in unix ms). Sessions this process
-    /// did not start are estimated as already due, so the bridge extends early
-    /// rather than late (the lifetime ceiling still bounds every extension).
-    expiry: Mutex<HashMap<String, (String, i64)>>,
-    /// name -> the network rules last applied by this process.
-    policies: Mutex<HashMap<String, Vec<PolicyRule>>>,
-    /// name -> session id whose configured egress policy was confirmed. The
-    /// session id matters because policy requests target one running session.
-    egress_applied: Mutex<HashMap<String, String>>,
+    /// name -> when its current session times out.
+    expiry: Mutex<HashMap<String, Expiry>>,
+    /// name -> the network policy last applied by this process.
+    policies: Mutex<HashMap<String, AppliedPolicy>>,
+    /// name -> the resume this process made whose effective policy has not been
+    /// accepted yet. A session merely found running is never in here, so a read
+    /// cannot replace a policy another process narrowed (THE-4664).
+    egress_owed: Mutex<HashMap<String, u64>>,
+    /// Numbers the entries of `egress_owed`, so a slow request for an earlier
+    /// resume cannot settle a later one.
+    resumes: AtomicU64,
     /// The ledger directory (`None` ⇒ `registry::dir()`).
     ledger_dir: Option<PathBuf>,
     poll: Duration,
@@ -573,17 +562,49 @@ pub struct DeleteWithSnapshotsReport {
     /// Whether the sandbox was confirmed absent before snapshot cleanup.
     pub confirmed_absent: bool,
     /// Whether this call issued a DELETE and confirmed the sandbox gone.
-    /// False when the first GET already answered 404, which after an
-    /// ambiguous create may only mean the create is not visible yet.
+    /// `false` when it was already absent at the first GET; after an ambiguous
+    /// create, that may only mean the create is not visible yet.
     pub delete_confirmed: bool,
     /// Snapshot cleanup status, kept separate so callers can retire local
     /// sandbox state while still reporting cleanup failures.
     pub snapshot_cleanup: Result<()>,
 }
 
+/// One applied network policy: the domains sent to Vercel, and the lists they
+/// were computed from (what a read-back reports as rules).
+#[derive(Clone)]
+struct AppliedPolicy {
+    domains: Vec<String>,
+    lists: NetworkLists,
+}
+
 struct SessionState {
     id: String,
     ceiling_warned: bool,
+}
+
+/// What is known about when one session times out, in unix ms.
+struct Expiry {
+    session: String,
+    /// Used only until the control plane reports an expiry. A session this
+    /// process did not start is guessed as already due, so a keep-alive extends
+    /// early rather than late (the lifetime ceiling still bounds it).
+    guess_ms: i64,
+    /// The latest expiry the control plane reported.
+    reported_ms: Option<i64>,
+    /// Where this process's acknowledged extensions of a reported expiry lead.
+    /// Kept apart from `reported_ms`, because a report may already include an
+    /// extension whose reply is still pending.
+    extended_ms: Option<i64>,
+}
+
+impl Expiry {
+    fn at_ms(&self) -> i64 {
+        self.reported_ms.map_or(self.guess_ms, |reported| {
+            self.extended_ms
+                .map_or(reported, |extended| extended.max(reported))
+        })
+    }
 }
 
 impl VercelProvider {
@@ -605,7 +626,8 @@ impl VercelProvider {
             sessions: Mutex::new(HashMap::new()),
             expiry: Mutex::new(HashMap::new()),
             policies: Mutex::new(HashMap::new()),
-            egress_applied: Mutex::new(HashMap::new()),
+            egress_owed: Mutex::new(HashMap::new()),
+            resumes: AtomicU64::new(0),
             ledger_dir: None,
             poll: POLL_INTERVAL,
             destroy_budget: DESTROY_CONFIRM_BUDGET,
@@ -757,7 +779,15 @@ impl VercelProvider {
         InventoryReport::from_inventory(listed.map_rows(|view| sandbox_info(&view)))
     }
 
-    fn remember_session(&self, name: &str, session: &str, started_here: bool) {
+    /// Track `session` as current. `reported` is the expiry the control plane
+    /// gave for it, if any.
+    fn remember_session(
+        &self,
+        name: &str,
+        session: &str,
+        started_here: bool,
+        reported: Option<i64>,
+    ) {
         let mut sessions = self.sessions.lock().unwrap();
         let fresh_session = sessions.get(name).is_none_or(|known| known.id != session);
         if fresh_session {
@@ -771,22 +801,50 @@ impl VercelProvider {
         }
         drop(sessions);
         let mut expiry = self.expiry.lock().unwrap();
-        let fresh = expiry.get(name).is_none_or(|(known, _)| known != session);
-        if started_here || fresh {
-            // A session this process did not start is treated as already due.
-            let est = if started_here {
-                now_ms().saturating_add(policy::INITIAL_TIMEOUT_MS as i64)
-            } else {
-                now_ms()
-            };
-            expiry.insert(name.to_string(), (session.to_string(), est));
+        match expiry.get_mut(name) {
+            // Another process may have extended it. Never move a report back: a
+            // reply that predates an extend would buy a second one.
+            Some(known) if !started_here && known.session == session => {
+                known.reported_ms = known.reported_ms.max(reported);
+            }
+            _ => {
+                let guess_ms = if started_here {
+                    now_ms().saturating_add(policy::INITIAL_TIMEOUT_MS as i64)
+                } else {
+                    now_ms()
+                };
+                let fresh = Expiry {
+                    session: session.to_string(),
+                    guess_ms,
+                    reported_ms: reported,
+                    extended_ms: None,
+                };
+                expiry.insert(name.to_string(), fresh);
+            }
         }
     }
 
+    /// Whether the tracked session has too little time left to wait one
+    /// [`policy::EXTEND_CHECK_SECS`] interval before the first keep-alive check.
+    fn session_near_expiry(&self, name: &str) -> bool {
+        let floor = now_ms().saturating_add(policy::EXTEND_WHEN_REMAINING_MS as i64);
+        self.expiry
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_none_or(|known| known.at_ms() < floor)
+    }
+
     fn forget_session(&self, name: &str) {
+        self.forget_observed_session(name);
+        self.egress_owed.lock().unwrap().remove(name);
+    }
+
+    /// `forget_session` for a read that saw the sandbox stopped. An owed policy
+    /// stays owed: a resume whose answer was lost may still take effect.
+    fn forget_observed_session(&self, name: &str) {
         self.sessions.lock().unwrap().remove(name);
         self.expiry.lock().unwrap().remove(name);
-        self.egress_applied.lock().unwrap().remove(name);
     }
 
     /// Whether a session-scoped request was refused because the session stopped
@@ -811,38 +869,53 @@ impl VercelProvider {
             match view.status {
                 SessionStatus::Running => {
                     if let Some(session) = view.session_id.as_deref() {
-                        self.apply_egress_for_session(name, session).await?;
-                        self.remember_session(name, session, resumed);
+                        self.settle_owed_egress(name).await?;
+                        self.remember_session(name, session, resumed, view.expires_at_ms);
                         return Ok(session.to_string());
                     }
                 }
                 SessionStatus::Pending => {}
                 SessionStatus::Stopped | SessionStatus::Failed | SessionStatus::Aborted => {
                     if wake == Wake::Never {
-                        self.forget_session(name);
+                        self.forget_observed_session(name);
                         bail!(STOPPED_TEXT);
                     }
                     if !resumed {
                         resumed = true;
-                        // `forget_session` invalidates prior policy confirmation,
-                        // even if the control plane reuses its session id.
                         self.forget_session(name);
-                        let view =
-                            self.api().get(name, true).await?.ok_or_else(|| {
-                                anyhow!("vercel: sandbox {name} not found on resume")
-                            })?;
+                        // Owed before the request: it may start the sandbox
+                        // even if its answer is lost or this future is dropped.
+                        // Settled once the session is seen running.
+                        let resume = self.resumes.fetch_add(1, Ordering::Relaxed);
+                        self.egress_owed
+                            .lock()
+                            .unwrap()
+                            .insert(name.to_string(), resume);
+                        let view = match self.api().get(name, true).await {
+                            Ok(Some(view)) => view,
+                            Ok(None) => {
+                                self.cancel_owed_egress(name, resume);
+                                bail!("vercel: sandbox {name} not found on resume");
+                            }
+                            Err(error) => {
+                                if error.downcast_ref::<client::SnapshotExpired>().is_some() {
+                                    self.cancel_owed_egress(name, resume);
+                                }
+                                return Err(error);
+                            }
+                        };
                         if view.status == SessionStatus::Running
                             && let Some(session) = view.session_id.as_deref()
                         {
-                            self.apply_egress_for_session(name, session).await?;
-                            self.remember_session(name, session, true);
+                            self.settle_owed_egress(name).await?;
+                            self.remember_session(name, session, true, view.expires_at_ms);
                             return Ok(session.to_string());
                         }
                     }
                 }
                 SessionStatus::Stopping | SessionStatus::Snapshotting | SessionStatus::Unknown => {
                     if wake == Wake::Never {
-                        self.forget_session(name);
+                        self.forget_observed_session(name);
                         bail!(STOPPED_TEXT);
                     }
                 }
@@ -854,37 +927,125 @@ impl VercelProvider {
         }
     }
 
-    /// Apply the env's configured egress policy (deny by default) to a sandbox
-    /// that just resumed, so a resumed session never runs on a stale policy. A
+    /// Drop the debt of `resume`, which definitely started nothing.
+    fn cancel_owed_egress(&self, name: &str, resume: u64) {
+        let mut debts = self.egress_owed.lock().unwrap();
+        if debts.get(name) == Some(&resume) {
+            debts.remove(name);
+        }
+    }
+
+    /// Send the effective egress policy of a sandbox this process resumed, once
+    /// it is running, so the resumed session never runs on a stale policy. A
     /// failure is an error: the sandbox is not handed out, and the next
     /// `session_for` on this provider tries again until the policy is applied.
-    async fn apply_configured_egress(&self, name: &str, session: &str) -> Result<()> {
-        let body = api::network_policy_body(&self.spec.egress);
-        self.api()
-            .set_session_network_policy(name, session, &body)
+    /// A session this process merely found running is left alone: its policy may
+    /// be narrower on purpose (a model login, THE-4664).
+    async fn settle_owed_egress(&self, name: &str) -> Result<()> {
+        if !self.egress_owed.lock().unwrap().contains_key(name) {
+            return Ok(());
+        }
+        let applied = async {
+            let lists = self.recorded_lists(name).await?.unwrap_or_default();
+            let domains = self.effective_egress(&lists)?;
+            self.send_policy(name, domains, lists).await
+        };
+        applied
             .await
-            .context("vercel: applying the egress policy on resume failed")?;
+            .context("vercel: applying the egress policy on resume failed")
+    }
+
+    /// The one effective egress policy of a sandbox running with `lists`: the
+    /// env's `egress` + `egress_allow` + allowed - blocked hosts.
+    fn effective_egress(&self, lists: &NetworkLists) -> Result<Vec<String>> {
+        lists
+            .effective(&self.spec.egress)
+            .map_err(|e| anyhow!("vercel: {e}"))
+    }
+
+    /// Send `domains` to sandbox `name` and its session (the two stay equal),
+    /// and settle the resume it covers.
+    async fn send_policy(
+        &self,
+        name: &str,
+        domains: Vec<String>,
+        lists: NetworkLists,
+    ) -> Result<()> {
+        let owed = self.egress_owed.lock().unwrap().get(name).copied();
+        let body = api::network_policy_body(&domains);
+        if let Err(error) = self.api().set_network_policy(name, &body).await {
+            self.policies.lock().unwrap().remove(name);
+            return Err(error);
+        }
+        self.policies
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), AppliedPolicy { domains, lists });
+        let mut debts = self.egress_owed.lock().unwrap();
+        if owed.is_some() && debts.get(name).copied() == owed {
+            debts.remove(name);
+        }
         Ok(())
     }
 
-    /// Apply the configured egress policy unless this exact session id has
-    /// already been confirmed. Confirmation is recorded only after success.
-    async fn apply_egress_for_session(&self, name: &str, session: &str) -> Result<()> {
-        if self
-            .egress_applied
-            .lock()
-            .unwrap()
-            .get(name)
-            .is_some_and(|confirmed| confirmed == session)
-        {
-            return Ok(());
+    /// Record the `[sandbox]` network lists sandbox `name` runs with, so every
+    /// later resume (from any process on this host) sends them too.
+    pub async fn record_network_lists(
+        &self,
+        name: &str,
+        allow: &[String],
+        block: &[String],
+    ) -> Result<()> {
+        self.write_lists(name, NetworkLists::new(allow, block))
+            .await
+    }
+
+    /// Whether `observed` is the policy of a sandbox running with `lists`: the
+    /// effective one, or the narrower one a model-login upload left in place.
+    fn runs_with(&self, lists: &NetworkLists, observed: &api::ObservedPolicy) -> Result<bool> {
+        let expected =
+            observed_from_body(&api::network_policy_body(&self.effective_egress(lists)?))?;
+        if observed_matches(observed, &expected) {
+            return Ok(true);
         }
-        self.apply_configured_egress(name, session).await?;
-        self.egress_applied
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), session.to_string());
-        Ok(())
+        Ok(
+            self.spec.model_credentials == thegn_core::config::ModelCredentials::Upload
+                && matches!(
+                    observed,
+                    api::ObservedPolicy::Custom { allowed_domains: Some(domains) }
+                        if lists.is_login_narrowed(domains)
+                ),
+        )
+    }
+
+    async fn write_lists(&self, name: &str, lists: NetworkLists) -> Result<()> {
+        let (dir, name) = (self.ledger_dir(), name.to_string());
+        tokio::task::spawn_blocking(move || egress::write_at(&dir, &name, &lists))
+            .await
+            .context("vercel: network list worker failed")?
+    }
+
+    async fn recorded_lists(&self, name: &str) -> Result<Option<NetworkLists>> {
+        let (dir, name) = (self.ledger_dir(), name.to_string());
+        tokio::task::spawn_blocking(move || egress::read_at(&dir, &name))
+            .await
+            .context("vercel: network list worker failed")?
+    }
+
+    /// Drop the recorded lists of a sandbox that is gone. A leftover is
+    /// harmless: the next create of the same name replaces it.
+    async fn forget_lists(&self, name: &str) {
+        let (dir, owned) = (self.ledger_dir(), name.to_string());
+        let removed = tokio::task::spawn_blocking(move || egress::remove_at(&dir, &owned)).await;
+        match removed {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(sandbox = %name, "vercel: network list removal failed: {error:#}");
+            }
+            Err(error) => {
+                tracing::debug!(sandbox = %name, "vercel: network list worker failed: {error:#}");
+            }
+        }
     }
 
     /// Resume a stopped sandbox.
@@ -949,7 +1110,7 @@ impl VercelProvider {
         else {
             return Ok(None);
         };
-        self.remember_session(name, session, false);
+        self.remember_session(name, session, false, view.expires_at_ms);
         if self
             .sessions
             .lock()
@@ -966,14 +1127,14 @@ impl VercelProvider {
         let now = now_ms();
         // A GET just saw this session Running, so it has not expired: an estimate in
         // the past is stale bookkeeping, not expiry. The lifetime ceiling still bounds it.
-        let est = self
+        let (est, reported) = self
             .expiry
             .lock()
             .unwrap()
             .get(name)
-            .map(|(_, est)| *est)
-            .unwrap_or(now)
-            .max(now);
+            .map_or((now, false), |known| {
+                (known.at_ms().max(now), known.reported_ms.is_some())
+            });
         let Some(ms) = policy::next_extension(
             now,
             est,
@@ -984,14 +1145,21 @@ impl VercelProvider {
         };
         match self.api().extend(session, ms).await? {
             client::ExtendOutcome::Extended => {
-                if let Some((current_session, stored)) = self.expiry.lock().unwrap().get_mut(name)
-                    && current_session == session
+                if let Some(stored) = self.expiry.lock().unwrap().get_mut(name)
+                    && stored.session == session
                 {
                     // Extend from the same base the due check used: a stale
                     // estimate in the past would stay too early, and concurrent
-                    // successful extends must each advance the current estimate.
+                    // successful extends must each advance the estimate. An
+                    // extend of a mere guess stays a guess, so the next report
+                    // replaces it.
                     let step = i64::try_from(ms).unwrap_or(i64::MAX);
-                    *stored = (*stored).max(est).saturating_add(step);
+                    let advance = |from: i64| from.max(est).saturating_add(step);
+                    if reported {
+                        stored.extended_ms = Some(advance(stored.extended_ms.unwrap_or(est)));
+                    } else {
+                        stored.guess_ms = advance(stored.guess_ms);
+                    }
                 }
                 Ok(Some(ms))
             }
@@ -1036,17 +1204,28 @@ impl VercelProvider {
             .map_err(|e| anyhow!("vercel: command refused: {e}"))
     }
 
-    /// One `/cmd` run on `session` with the keep-alive checks (today's loop body).
+    /// One `/cmd` run on `session`. With `keep_alive`, the session is checked
+    /// every [`policy::EXTEND_CHECK_SECS`] and extended when due; the first
+    /// check is immediate only when the session is near (or of unknown) expiry.
+    /// Without it, the command never extends the session.
     async fn run_exec_once(
         &self,
         name: &str,
         session: &str,
         body: &serde_json::Value,
+        keep_alive: bool,
     ) -> Result<(i32, Vec<u8>, String)> {
         let run = self.api().run_wait_with_stderr(session, body, EXEC_OUT_CAP);
+        if !keep_alive {
+            return run.await;
+        }
         tokio::pin!(run);
-        let mut check =
-            tokio::time::interval(std::time::Duration::from_secs(policy::EXTEND_CHECK_SECS));
+        let period = Duration::from_secs(policy::EXTEND_CHECK_SECS);
+        let mut first = tokio::time::Instant::now();
+        if !self.session_near_expiry(name) {
+            first += period;
+        }
+        let mut check = tokio::time::interval_at(first, period);
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -1069,7 +1248,8 @@ impl VercelProvider {
     /// One-shot command: `(exit_code, output)`. The env is allowlisted.
     /// A refusal because the session stopped (`client::SessionStopped`: the command never
     /// started) resolves the session again and retries once under `Wake::Allow` (the SDK's
-    /// withResume rule).
+    /// withResume rule). Only [`Wake::Allow`] keeps the session alive while the command
+    /// runs: under [`Wake::Never`] (a chrome read) it buys no session time.
     pub async fn run_exec(
         &self,
         name: &str,
@@ -1079,10 +1259,11 @@ impl VercelProvider {
         wake: Wake,
     ) -> Result<(i32, String)> {
         let body = self.command_body(argv, cwd, env, true)?;
+        let keep_alive = wake == Wake::Allow;
         let mut retried = false;
         loop {
             let session = self.session_for(name, wake).await?;
-            match self.run_exec_once(name, &session, &body).await {
+            match self.run_exec_once(name, &session, &body, keep_alive).await {
                 Err(error) if error.downcast_ref::<client::SessionStopped>().is_some() => {
                     self.forget_session(name);
                     if wake == Wake::Never {
@@ -1155,7 +1336,7 @@ impl VercelProvider {
         }
         self.forget_session(name);
         self.policies.lock().unwrap().remove(name);
-        self.egress_applied.lock().unwrap().remove(name);
+        self.forget_lists(name).await;
         let snapshot_cleanup = async {
             let (snapshots, complete) = self.api().snapshots_for(name).await?;
             let mut failed = 0usize;
@@ -1376,19 +1557,20 @@ impl VercelProvider {
     /// name and the interactive default; a selected Job attempt passes its own
     /// per-attempt name and a deadline-derived timeout.
     pub(crate) async fn create_named(&self, name: &str, timeout_ms: u64) -> Result<SandboxHandle> {
-        self.create_named_with_egress(name, timeout_ms, self.spec.egress.clone())
+        self.create_named_with_lists(name, timeout_ms, NetworkLists::default())
             .await
     }
 
-    /// `create_named` with an explicit egress allow list
-    /// (a selected Job widens the env's list for its toolchain hosts).
-    pub(crate) async fn create_named_with_egress(
+    /// `create_named` with network lists on top of the env's egress
+    /// (a selected Job adds its toolchain hosts).
+    pub(crate) async fn create_named_with_lists(
         &self,
         name: &str,
         timeout_ms: u64,
-        egress: Vec<String>,
+        lists: NetworkLists,
     ) -> Result<SandboxHandle> {
         let name = checked_name(name)?.to_string();
+        let egress = self.effective_egress(&lists)?;
         // 1. Controller id (refuses before any request when unreadable).
         let controller = self.controller().await?;
         // 2. The plan and its body, rendered before any ledger write.
@@ -1480,11 +1662,23 @@ impl VercelProvider {
         let reserved_intent = intent.clone();
         let reserve_dir = dir.clone();
         let reserve_result = tokio::task::spawn_blocking(move || {
-            registry::reserve_at(
+            // An unresolved `creating` intent may belong to an ambiguous POST
+            // that has not landed yet: a same-name retry must not overwrite it
+            // (and later retire it) until the reaper has reconciled it.
+            registry::reserve_checked_at(
                 &reserve_dir,
                 &intent,
                 cap,
                 registry::ReserveScope::Provider(LEDGER_PROVIDER),
+                |existing| {
+                    if existing.state == "creating" {
+                        anyhow::bail!(
+                            "an earlier create of {} is unresolved; wait for the reaper to reconcile it before retrying",
+                            existing.name
+                        );
+                    }
+                    Ok(())
+                },
             )
         })
         .await
@@ -1513,9 +1707,12 @@ impl VercelProvider {
             armed: true,
         };
         drop(create_lock);
+        // Recorded before the request, so it holds whatever status the create
+        // answers and whichever process resumes the sandbox.
+        self.write_lists(&name, lists).await?;
 
         // 4. The POST. From here the intent survives unless the create was
-        // definitively refused or a cleanup DELETE landed.
+        // definitively refused or a cleanup DELETE of a listed sandbox landed.
         guard.preserve();
         let created = match self.api().create(&body).await {
             Ok(view) => view,
@@ -1579,11 +1776,7 @@ impl VercelProvider {
         if created.status == SessionStatus::Running
             && let Some(session) = created.session_id.as_deref()
         {
-            self.remember_session(&name, session, true);
-            self.egress_applied
-                .lock()
-                .unwrap()
-                .insert(name.clone(), session.to_string());
+            self.remember_session(&name, session, true, created.expires_at_ms);
         }
 
         // 6. The handle rides the `vercel-exec` self-bridge.
@@ -1645,10 +1838,10 @@ impl VercelProvider {
     }
 
     /// After a create POST that may have taken effect: best-effort delete,
-    /// clearing the intent only when the delete landed. A first GET that
-    /// answers 404 is not proof the create failed (an accepted create may not
-    /// be visible yet), so the intent is kept and the reaper's stale-`creating`
-    /// pass reconciles it.
+    /// clearing the intent only when a DELETE of a listed sandbox landed. An
+    /// absent sandbox keeps the intent, because the create may still appear;
+    /// the reaper's stale-`creating` sweep resolves it. A failed delete keeps
+    /// the record so the reaper and `destroy` can reconcile the leak.
     async fn cleanup_after_failed_create(&self, name: &str) {
         match self.delete_with_snapshots_record(name).await {
             Ok((report, record)) if report.delete_confirmed => match report.snapshot_cleanup {
@@ -1682,14 +1875,10 @@ impl ProviderEgress for VercelProvider {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             checked_name(id)?;
-            let (domains, rules) = vercel_policy_domains(allow, block)?;
-            let body = api::network_policy_body(&domains);
-            if let Err(error) = self.api().set_network_policy(id, &body).await {
-                self.policies.lock().unwrap().remove(id);
-                return Err(error);
-            }
-            self.policies.lock().unwrap().insert(id.to_string(), rules);
-            Ok(())
+            let lists = NetworkLists::new(allow, block);
+            let domains = self.effective_egress(&lists)?;
+            self.send_policy(id, domains, lists).await?;
+            self.record_network_lists(id, allow, block).await
         })
     }
 
@@ -1701,16 +1890,14 @@ impl ProviderEgress for VercelProvider {
                 .network_policy(id)
                 .await?
                 .ok_or_else(|| anyhow!("vercel: sandbox {id} reports no network policy"))?;
+            let rules_of = |lists: &NetworkLists| {
+                crate::provider::rules_from(&lists.allow, &lists.block).map_err(|e| anyhow!("{e}"))
+            };
             let remembered = self.policies.lock().unwrap().get(id).cloned();
-            if let Some(rules) = remembered {
-                let domains = rules
-                    .iter()
-                    .filter(|rule| rule.action == "allow")
-                    .map(|rule| rule.domain.clone())
-                    .collect::<Vec<_>>();
-                let expected = observed_from_body(&api::network_policy_body(&domains))?;
+            if let Some(applied) = remembered {
+                let expected = observed_from_body(&api::network_policy_body(&applied.domains))?;
                 if observed_matches(&observed, &expected) {
-                    return Ok(rules);
+                    return rules_of(&applied.lists);
                 }
                 if matches!(
                     (&observed, &expected),
@@ -1725,8 +1912,15 @@ impl ProviderEgress for VercelProvider {
                         sandbox = %id,
                         "vercel: network policy applied, not verified (the provider echoes only the mode)"
                     );
-                    return Ok(rules);
+                    return rules_of(&applied.lists);
                 }
+            }
+            if let Some(lists) = self.recorded_lists(id).await?
+                && self.runs_with(&lists, &observed)?
+            {
+                // Another process applied it. Reporting the recorded lists keeps
+                // admission from replacing the merged or login-narrowed policy.
+                return rules_of(&lists);
             }
             match observed {
                 api::ObservedPolicy::DenyAll => Ok(vec![PolicyRule {
@@ -1779,43 +1973,27 @@ fn observed_matches(observed: &api::ObservedPolicy, expected: &api::ObservedPoli
     }
 }
 
-/// Lower the general policy rules to Vercel's allow-list form, refusing
-/// explicit denies that Vercel cannot represent beneath an allowed wildcard.
-fn vercel_policy_domains(
-    allow: &[String],
-    block: &[String],
-) -> Result<(Vec<String>, Vec<PolicyRule>)> {
-    let rules = crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
-    let domains: Vec<String> = rules
+/// The exact domains of a model-login policy: `allow` (already narrowed) minus
+/// `block`, in the same grammar as the effective policy but never merged with
+/// the env's egress. Refuses a block that Vercel cannot represent beneath an
+/// allowed wildcard, and a list that leaves the agent no model host (such as
+/// `network_block = ["*"]`): that login could not work.
+fn vercel_policy_domains(allow: &[String], block: &[String]) -> Result<Vec<String>> {
+    // Entry validation only (IP literals, malformed names).
+    crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
+    let domains = NetworkLists::new(&[], block)
+        .effective(allow)
+        .map_err(|e| anyhow!("vercel: {e}"))?;
+    if !domains
         .iter()
-        .filter(|r| r.action == "allow")
-        .map(|r| r.domain.clone())
-        .collect();
-    // Vercel denies unlisted domains, so explicit blocks are implied unless
-    // they overlap a wildcard allow. A block-only policy cannot be expressed.
-    if domains.is_empty() && !rules.is_empty() {
+        .any(|host| thegn_core::vercel::creds::is_model_egress_host(host))
+    {
         bail!(
-            "vercel: egress supports allow lists only; refusing a policy with no allowed \
-             domain"
+            "vercel: network_block blocks every model host the agent needs, so its login could \
+             not work"
         );
     }
-    let covered = rules
-        .iter()
-        .filter(|r| r.action == "deny" && r.domain != "*")
-        .any(|d| {
-            domains.iter().any(|a| {
-                a == "*"
-                    || a.strip_prefix("*.")
-                        .is_some_and(|s| d.domain == s || d.domain.ends_with(&format!(".{s}")))
-            })
-        });
-    if covered {
-        bail!(
-            "vercel: egress cannot block a domain inside an allowed wildcard; narrow the \
-             allow list"
-        );
-    }
-    Ok((domains, rules))
+    Ok(domains)
 }
 
 #[cfg(test)]

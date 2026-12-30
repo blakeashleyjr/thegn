@@ -1764,10 +1764,8 @@ command = "git diff"
 # resolver scheme and thegn runs the command at launch (off-loop, never
 # persisted; a failure degrades to skipping the key):
 # [secrets]
-# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
-#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
-# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
 # key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key, or keychain:ACCOUNT (macOS login Keychain); seals the managed file store
+#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
 # [secrets.resolvers]
 # pass = "pass show {ref}"        # value "pass:work/anthropic" → runs `pass show work/anthropic`
 # op   = "op read {value}"        # {value} = the full "op://vault/item/field"
@@ -2331,8 +2329,10 @@ max_concurrent = 2          # bounded off-loop actions (1..16)
 queue_capacity = 64         # pending action plans before overflow drops (1..1024)
 action_timeout_secs = 300   # per-action deadline (1..3600)
 audit_retention_per_rule = 200 # newest audit rows retained per rule (1..10000)
-max_concurrent_lanes = 2    # automation-started lanes active at once (0..64; 0 = none)
-max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = none)
+# One lane budget for every launcher: automation, the Lead and tracked
+# `thegn agent run --track`. 0 stops automation and the Lead, not the operator.
+max_concurrent_lanes = 40   # lanes active at once (0..64)
+max_spawns_per_day = 200    # new lanes and sessions per rolling 24 h (0..1000); later stages are free
 
 # One rule is exactly one normalized event (`when`) and one catalog action
 # (`then.cap`). Rules run in file order. Unknown events/caps/params, duplicate or
@@ -2437,8 +2437,8 @@ max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = n
 # queue_capacity = 64
 # action_timeout_secs = 300
 # audit_retention_per_rule = 200
-# max_concurrent_lanes = 2
-# max_spawns_per_day = 12
+# max_concurrent_lanes = 40
+# max_spawns_per_day = 200
 # [[profiles.work.automations.rules]]
 # name = "profile-rule"
 # enabled = true
@@ -3966,7 +3966,8 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # extra_args = []
 # [env.gpu-box.builder]    # optional; only valid for placement = "ssh"
 # min_free_ram_mib = 4096  # fail closed if free RAM is unknown or below 4 GiB
-# min_free_disk_mib = 10240 # fail closed if free disk is unknown or below 10 GiB
+# min_free_disk_mib = 10240 # the default, even without this table: fail closed if
+#                          #   free disk is unknown or below 10 GiB; 0 disables it
 # max_load = 8.0           # require 1-minute load below 8; 0.0 disables this gate
 # # data = "sshfs" FUSE-mounts [sandbox.remote] remote_dir at
 # # <thegn-dir>/mounts/<host-slug>; data = "sync" keeps a local working copy
@@ -5228,8 +5229,8 @@ reset_attempts_on_push = true # with pause_on_foreign_push disabled, a new head 
                               #   refills it, so an agent can't top up its own budget by pushing.
 pause_on_foreign_push = true  # if the head moved and thegn didn't move it, someone else pushed —
                               #   stop and ask for a human rather than racing them
-own_prs_only = true           # never let the agent write to a PR you didn't author (watching and
-                              #   displaying someone else's PR is still fine)
+own_prs_only = true           # never let the agent write to, merge or arm auto-merge for a PR you
+                              #   didn't author, or delete its branch (watching it is fine)
 #
 # Merging. The default hands the decision to the forge on purpose.
 merge_mode = "auto_merge"     # auto_merge | thegn | ready
@@ -5501,6 +5502,9 @@ poll_interval_secs = 3
 # macos_keychain = true              # macOS only: allow login-keychain access in the Lead Seatbelt sandbox
 # token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
 # outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
+# coder = "codex"                   # [[agents]] entry the Lead opens to write code (default: the "code"/"coder" pipeline stage's agent)
+# reviewer = "claude"               # [[agents]] entry the Lead opens to review (default: the "review"/"reviewer" pipeline stage's agent)
+# base = "main"                     # branch lanes start from and are reviewed against (default: each repo's default branch)
 # preview = false                   # written by the in-app setup flow: keeps [lead] active on the stable channel (preview)
 
 # ── Voice mode (stable, opt-in) ─────────────────────────────────────────────

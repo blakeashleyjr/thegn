@@ -1,0 +1,620 @@
+# ── Sandbox / containers ──────────────────────────────────────────────────────
+# Run each worktree's interactive process (agent/shell/tools) inside a
+# container/sandbox. The git worktree stays on the host and is bind-mounted in
+# at its real path, so the sidebar/panel/PR (which read git host-side) keep
+# working while the agent/shell only sees the worktree and its git metadata.
+#
+# Backend comparison (for NixOS / host-toolchain users):
+#   bwrap           — bubblewrap: no daemon, no image, sub-millisecond spawn.
+#                     Exposes the host filesystem selectively; your Nix-store
+#                     shell and tools are available without any extra mounts.
+#                     Best default for NixOS users who just want containment.
+#   podman-rootless — OCI image (Debian, Ubuntu, custom). Reproducible env,
+#                     persistent named container, but ~50-200 ms per spawn and
+#                     the host shell path (/run/current-system/sw/bin/zsh)
+#                     doesn't exist inside the image — thegn probes for
+#                     zsh/bash/sh at runtime and uses the first one found.
+#   host            — no sandbox; process runs directly in the worktree dir.
+#
+# Per-repo overrides go in `.thegn.{toml,yaml,yml,json}` at the repo root
+# under a `[sandbox]` table — only the keys you set override these globals.
+# A repo with multiple `.devcontainer/<name>/devcontainer.json` variants may
+# add the top-level selector `devcontainer = "gpu"` to that same repo file;
+# it chooses a file but grants no trust for its contents.
+[sandbox]
+# Repo-authored `.devcontainer/devcontainer.json` overlay mode. `auto` reads
+# and trust-gates supported categories; `off` ignores the file before parsing.
+devcontainer = "auto"
+
+enabled = true
+
+# ── Hardening preset ─────────────────────────────────────────────────────────
+# A named bundle of OS-isolation knobs applied to the worktree's container.
+# Selectable per level: here (global), per workspace/repo via a `.thegn.toml`
+# overlay, or the THEGN_SANDBOX_PROFILE env var.
+#   open     — no hardening; pre-preset behavior (escape hatch / back-compat).
+#   standard — read-only root + no-new-privileges + a process (pids) cap, with
+#              networking and Linux capabilities left intact so interactive dev
+#              (fetch/clone/build, debuggers, ping) keeps working. The default.
+#              `hardened` is accepted as an older name.
+#   sealed   — full lockdown: network=none, read-only root, drop ALL caps,
+#              no-new-privileges, tighter pids cap. For untrusted workloads.
+# Under a read-only-root profile (standard/sealed, the default), everything
+# OUTSIDE the worktree is read-only — including your $HOME — so a sandboxed
+# agent can't `cd` out and modify/delete host files. Writable: the worktree, its
+# git dir, build caches, /tmp, and a narrow set of $HOME carve-outs for shell
+# state (~/tmp, ~/.local/state, ~/.local/share, plus the legacy history files
+# ~/.zsh_history and ~/.bash_history). ~/.keychain is carved for interactive
+# (standard) panes but NOT the sealed agent — it stores scripts your host login
+# shells later *source*, so a writable ~/.keychain from a sealed sandbox would
+# be a persistence vector. Coding-agent config dirs (CLAUDE_CONFIG_DIR /
+# CODEX_HOME, or the ~/.claude / ~/.codex default) are also carved writable — for
+# EVERY non-sealed pane, so an agent CLI you run *manually* in a sandbox shell
+# can persist its runtime state (session-env, todos, shell snapshots) instead of
+# its startup hooks dying "read-only file system". ~/.claude-profiles is carved
+# too, for HOME-swapping profile wrappers (claude-profile / claude-multiplex).
+# `profile = "open"` restores a fully-writable $HOME (zsh history/zoxide/
+# keychain) as the escape hatch; add more writable paths under `mounts` below.
+profile = "standard"
+
+# ── Backend selection ────────────────────────────────────────────────────────
+# Which containment backend to use. "auto" walks backend_chain until one works.
+#   auto | podman-rootless | podman-rootful | docker | bwrap | bubblewrap |
+#   systemd | systemd-run | apple | container | jobobject | none | host
+# Reserved (accepted by config, never selected; warns and resolves via
+# backend_chain): smol, wsl, appcontainer.
+# NixOS tip: set "bwrap" here to skip the podman probes and get instant panes.
+#
+# "Available" means the runtime ANSWERS, not merely that its client is on PATH:
+# a stopped dockerd, a quit Docker Desktop, or Apple's `container` installed but
+# never started all count as unavailable, and the chain moves past them instead
+# of selecting one and failing every pane. Backends that cannot run on this OS
+# (bwrap on macOS, apple on Linux) are skipped without probing at all.
+#
+# When nothing in the chain is usable, panes run on the host with NO kernel
+# boundary. Enabled sandboxed launches refuse before opening a host process;
+# choose `isolation_floor = "off"`, `backend = "none"`, disable sandboxing, or
+# use the one-shot run-on-host choice to opt in. `thegn doctor` shows each
+# backend and how to install or start it.
+backend = "auto"
+
+# Pre-selected backend in the new-worktree picker ("auto" = use backend_chain).
+default_backend = "auto"
+
+# The named execution environment (`[env.<name>]`, documented below) every
+# worktree uses by default unless it/its workspace/repo selects another. Empty
+# = the implicit "default" env (this `[sandbox]` block + `[sandbox.remote]`).
+default_env = ""
+
+# Branch-aware override of `default_env` for a worktree on the repo's PRIMARY
+# branch (origin/HEAD — e.g. main/master). Empty (default) = branch is never
+# consulted and `default_env` applies to every branch. Set both to run the main
+# checkout locally while feature branches go to a remote provider, e.g.:
+#   main_env    = "host"        # `[env.host]`     placement = "local"
+#   default_env = "machine0"    # `[env.machine0]` placement = "provider"
+# Applies when no explicit worktree/workspace/repo selection exists. Selection
+# precedence is worktree > workspace > repo `.thegn.toml` env = > main/default.
+# `thegn env set <remote> --workspace` keeps the root checkout on this local
+# `main_env` by recording it as a worktree selection when no explicit root
+# selection exists; linked worktrees inherit the workspace env. A repo
+# `.thegn.toml` `env =` is only a hint: a repo env that would weaken user policy
+# is ignored with a warning. A repo may NOT set `main_env` (or `default_env`)
+# directly; it picks its env via the top-level `env = "…"` key instead.
+main_env = ""
+
+# Probe order for "auto". First backend that is installed and usable wins.
+# A chain-listed "host" is only a fallback preference; the default isolation
+# floor still refuses an uncontained launch.
+# One list serves every OS: each OS-native entry probes Absent off its own OS.
+# NixOS users: move "bwrap" first if podman isn't installed.
+# macOS: "apple" is Apple's `container` CLI (each container gets its own Linux
+# VM, so it is the strongest isolation any backend offers). It is probed only on
+# macOS; "bwrap"/"systemd" are Linux-only, so a Mac with no runtime installed
+# refuses enabled sandboxed panes until a runtime is installed or the floor is
+# explicitly set to "off".
+# Native Windows: the OCI entries decline (Linux containers can't bind-mount
+# the worktree at its real path — use WSL2 for container sandboxes); panes are
+# scoped by "jobobject" (kill-on-close Job Objects) instead.
+backend_chain = ["podman-rootless", "podman-rootful", "docker", "apple", "bwrap", "jobobject"]
+
+# ── OCI image (podman / docker only) ────────────────────────────────────────
+# Empty  = thegn's built-in default: debian:stable, PINNED BY DIGEST so the
+#          containment boundary cannot be changed by retargeting a tag.
+# Named  = pulled on first use (e.g. "ghcr.io/org/devenv:latest"). A plain
+#          tag is yours to choose, but it is mutable: prefer
+#          "name:tag@sha256:<digest>" for anything you rely on.
+# bwrap / systemd ignore this — they use the host filesystem directly.
+image = ""
+
+# Docker Compose file to bring up before the first pane in a workspace.
+# The named container is expected to be running when panes are spawned.
+# compose = "docker-compose.yml"
+
+# ── Network ──────────────────────────────────────────────────────────────────
+# nat  — egress only, no inbound ports. Required for API-backed agents.
+# host — share the host network stack (no isolation; fastest for local services).
+# none — no network (offline/air-gapped agents).
+# allowlist — accepted but currently fails closed as none until egress filtering exists.
+network = "nat"
+
+# Host ports to publish from the container: ["host_port:container_port", ...].
+# E.g. expose a dev server started by the agent on port 3000:
+# ports = ["3000:3000", "8080:8080"]
+ports = []
+
+# Outbound hostname rules are advisory: no local backend enforces them; only
+# the Sprites and Vercel providers translate them to their own policy API. Set
+# network = "none" to deny egress. A block entry "*" lowers the sandbox to
+# network = "none" (offline).
+network_allow = []
+network_block = []
+# Subscribe the podman `network` event stream (container network attach/detach)
+# into the sandbox audit table. Podman backends only; NOT a DNS-query or
+# connection log.
+network_audit = false
+
+# ── Filesystem ───────────────────────────────────────────────────────────────
+# How much of the host filesystem the sandbox can see:
+#   worktree            — only the worktree dir (most isolated).
+#   worktree_plus_caches — worktree + auto-detected language build caches
+#                          (~/.cargo, ~/.npm, ~/.cache/pip, etc.). Default.
+#   all / host          — entire host filesystem (read-write, least isolated).
+#   none                — no filesystem access beyond the container root.
+#   custom              — only the explicit mounts list below.
+# Note: regardless of file_access, the default `standard` profile makes
+# everything outside the worktree/caches READ-ONLY (see `profile` above). To get
+# a fully writable host filesystem use `file_access = "all"`; for the strictest
+# scoping use `"custom"`/`"none"`. Both file_access and profile are overridable
+# per-repo via a `.thegn.toml` overlay.
+file_access = "worktree_plus_caches"
+
+# Mount common language build caches from the host when file_access is
+# worktree_plus_caches. Disable to get a fully cold cache on every pane.
+auto_caches = true
+
+# Compiler-cache policy INSIDE sandboxes. This is the sole authority: `[disk]`
+# and a Nix devShell may supply sccache paths/settings, but cannot authorize the
+# wrapper across the containment boundary.
+#   off  — default; strip inherited sccache/kache wrappers, endpoints, and
+#          cache credential selectors, then use rustc.
+#   auto — for a local bwrap sandbox, probe the executable and writable data
+#          path in the actual sandbox, use a private /tmp UDS, and fall back to
+#          rustc only when a bounded compiler-version transport probe confirms
+#          a server/transport I/O error. Compiler failures are preserved
+#          without retry. This currently admits sccache only; kache and other
+#          backends are reported as not proven and use rustc directly.
+# One-run override: THEGN_SANDBOX_COMPILER_CACHE=auto.
+compiler_cache = "off"
+
+# Extra bind mounts beyond what file_access provides.
+# Formats: "host_path"              → rw at same path inside container
+#          "host_path:ro"           → read-only at same path
+#          "host_path:rw"           → rw at same path (explicit suffix)
+#          "host_path:dest"         → rw at dest inside container
+#          "host_path:dest:ro"      → read-only at dest
+#          "host_path:dest:rw"      → rw at dest inside container
+#          "host_path:dest:cache"   → read-write cache (shown in sandbox summary)
+# Malformed entries (relative dest, unknown suffix, empty field) are ignored
+# with a warning; `thegn config validate` lists them.
+# ~ is expanded to $HOME.
+# This is also the extension point for extra writable carve-outs under the
+# read-only $HOME: a read-write DIRECTORY under $HOME (e.g. "~/.gnupg") is kept
+# and overmounts the read-only parent. An EXISTING FILE is carved the same way
+# (e.g. "~/.histfile" for a custom history path) — bwrap overmounts the existing
+# inode. Only a NON-existent path can't be carved (bwrap can't create the
+# mount-point under the read-only $HOME). A read-only FILE (e.g.
+# "~/.gitconfig:ro") is served read-only by the $HOME bind when explicitly added.
+# This is the GLOBAL ("all projects") scope for default bind dirs. For a
+# single project, add `sandbox_mounts` under `[project.<slug>]` (see above);
+# those extend this list. A repo-root `.thegn.toml` `[sandbox] mounts` can
+# also override per repo.
+mounts = ["~/.gitconfig:ro"]
+
+# ── GPU passthrough (OCI only) ───────────────────────────────────────────────
+# Expose a GPU device to the container. Values depend on the runtime:
+#   "all"             — all GPUs (--gpus all / --device nvidia.com/gpu=all)
+#   "/dev/dri/card0"  — specific device path
+# Leave commented to disable GPU passthrough.
+# gpu = "all"
+
+# ── Environment ──────────────────────────────────────────────────────────────
+# Host env vars forwarded into the SANDBOX. Extend this list if your agent needs
+# additional credentials or toolchain vars.
+#
+# NOTE: separately, EVERY pane (sandboxed or not) is spawned clear-then-allowlist
+# — it does NOT inherit thegn's whole environment, so the launching shell's
+# GH_TOKEN / ANTHROPIC_API_KEY / SSH_AUTH_SOCK etc. do not leak into panes. A
+# curated infrastructure base (PATH/HOME/locale/terminal/display + the XDG/DBus
+# vars a rootless runtime needs) is seeded, then the pane's bundle/profile
+# identity is layered on. To re-admit a specific var into a plain (non-sandbox)
+# shell, set it via a [bundle.*] `env` entry.
+# THE-66 tightening: the `sealed` / `sealed-tunnel` tiers DROP SSH_AUTH_SOCK from
+# this list by default (a sealed pane must not reach the user's ssh-agent), and
+# `/run/user` is NO LONGER a default mount on ANY tier — so the OS keyring (via
+# the session bus) and the agent socket are unreachable from inside a pane unless
+# you add `/run/user` back to `mounts` explicitly. `thegn doctor` lists exactly
+# what each tier exposes.
+# Mounting `/run/user` (or `$XDG_RUNTIME_DIR`) whole also exposes the user bus,
+# podman, docker and the systemd user manager, each of which runs code outside
+# the sandbox. bwrap masks those entries after the bind; the container and
+# remote backends do not, and `thegn config validate` warns on such a mount.
+# Prefer the narrow paths a pane needs: `/run/user/<uid>/gnupg` and the
+# ssh-agent socket path.
+# Named profiles do not receive ambient credentials from this list. Share a
+# variable with `[profiles.<name>.sandbox] env_passthrough`; that list replaces
+# this one for the profile, while infrastructure names such as TERM always pass.
+# `thegn doctor` shows denied/shared names. The share list is read at startup.
+# GH_TOKEN / GITHUB_TOKEN are withheld (from sandboxes and provider
+# provisioning) unless [sandbox.git] sets mode = "full" with
+# credential = "repo-token" | "user-token": by default credentials stay with
+# thegn. ANTHROPIC_API_KEY (agent auth) is unaffected.
+env_passthrough = [
+  "SSH_AUTH_SOCK",      # agent socket (dropped on sealed tiers; needs /run/user mounted to work)
+  "GH_TOKEN",           # GitHub CLI auth (only with [sandbox.git] credential = repo-/user-token)
+  "GITHUB_TOKEN",       # GitHub Actions / API compat alias (same gate)
+  "ANTHROPIC_API_KEY",
+  "TERM",
+  "COLORTERM",
+  "GIT_CONFIG_GLOBAL",  # profile git identity into the sandbox (H)
+  "GH_CONFIG_DIR",      # profile gh config into the sandbox (H)
+]
+
+# ── Shell ─────────────────────────────────────────────────────────────────────
+# Shell for plain "shell" panes inside the sandbox.
+# ""   = auto: for OCI containers thegn probes zsh → bash → sh at runtime
+#        so it works even when the image doesn't have the host shell installed
+#        (e.g. a Debian image has bash but not /run/current-system/sw/bin/zsh).
+#        For bwrap / host the host's $SHELL path is used directly.
+# Set an explicit name ("bash") or absolute path ("/usr/bin/zsh") to pin one.
+shell = ""
+
+# ── Init script ───────────────────────────────────────────────────────────────
+# POSIX sh snippet run INSIDE the sandbox before each agent/shell starts (runs
+# in every pane, before the login shell `exec`s). Useful for first-run tool
+# installation, env setup, or container git config.
+# init_script = "mise install 2>/dev/null || true"
+init_script = ""
+
+# ── Prepare hooks (host-side, one-time per worktree) ──────────────────────────
+# Commands run ON THE HOST (off-loop, via `sh -lc` in the worktree) once when a
+# worktree is created, before its first pane spawns. Unlike `init_script` these
+# run on the host — with the writable Nix store, the Nix daemon, and full
+# network — so they suit heavyweight setup that a sandboxed pane can't do
+# itself. Repository `.envrc` files are never evaluated by this lifecycle path.
+# prepare = ["mise install || true", "pnpm install --frozen-lockfile || true"]
+prepare = []
+
+# ── direnv compatibility ─────────────────────────────────────────────────────
+# Host direnv evaluation, cache mutation, detached warming, and generated
+# approval commands are disabled. The historical values "auto" and
+# "allowed-only" remain parseable for compatibility but warn and behave as off.
+warm_direnv = "off"
+
+# Wrap the inner command in `devenv shell --`. Auto-enabled if devenv.nix is
+# present in the worktree root and the `devenv` binary is on PATH.
+devenv = false
+
+# ── Nix devShell tooling ──────────────────────────────────────────────────────
+# Tier A: inject an already-existing cached repo Nix flake `devShell` toolchain
+# (its PATH + safe exported vars) into worktree panes. Off by default. Opt in
+# here, per project, or per environment; a repo's `.thegn.toml` request needs
+# approval with `thegn repo trust . --approve <id>`.
+# Cold caches are a no-op; this setting never evaluates the repository on the
+# host or writes a cache. Target-side setup remains available in the sandbox.
+inject_devshell = false
+# Which flake devShell a sandbox/sprite enters. Empty = the flake default (same as
+# host dev — the FULL closure). Set to a leaner attr so a remote sprite builds/seeds
+# a much smaller closure. thegn's own flake ships two lean attrs: "sandbox" (rust +
+# just only) and "sprite-full" (the full lint/test/coverage/openspec replica MINUS
+# rust-docs, the darwin/windows cross-targets, and the muse e2e harness — so
+# `just ci` works, but not `just check-cross`/`just e2e`). Exported as THEGN_DEVSHELL
+# into the sandbox; the repo's `.envrc` must read it and enter the matching flake
+# devShell when set (`use flake ".#$THEGN_DEVSHELL"`) — thegn's own `.envrc` is
+# exactly that one line, falling back to the full default on the host where
+# THEGN_DEVSHELL is unset. Missing tools are then a
+# `nix shell nixpkgs#<tool>` away in-pane. Override PER-ENV with
+# `[env.<name>.sandbox] devshell = "..."` (e.g. give sprites the lean "sprite-full"
+# while a bigger VPS env keeps the full default).
+# devshell = "sandbox"
+# Host Nix daemon access is automatic only for standalone local interactive
+# terminal panes using native local bwrap/systemd on NixOS, with a compatible
+# socket, NAT networking without extra network/VPN policy, and a non-sealed
+# profile. It stays off for agents, unattended/SSH/provider runs, and OCI
+# backends (local or remotely addressed). The socket grants authority to request
+# arbitrary builds and access host Nix store paths.
+# Omit this key for the local NixOS default; true explicitly requests the
+# integration, false opts out for this sandbox configuration.
+# nix_daemon = true
+# nix_daemon = false
+
+# ── Missing backend behaviour ─────────────────────────────────────────────────
+# What to do when no sandbox backend in backend_chain is available and the
+# chain itself names `host` (the default floor still refuses a host launch):
+#   warn   — open the pane on the host and show a banner (legacy explicit policy).
+#   prompt — currently behaves like warn (the picker layer may offer choices).
+#   fail   — refuse that pane or command with an error; a later backend_chain
+#            entry that works is still used.
+on_missing = "warn"
+
+# ── Failover when the SELECTED environment can't be brought up ─────────────────
+# Distinct from on_missing (which governs only the local Auto backend chain).
+# When a *named* [env.<name>] or an explicit non-local placement (provider/k8s/
+# ssh) fails to come up — e.g. a managed provider rejects the token / hits its
+# machine limit, or a pod won't schedule — what should thegn do?
+#   "halt" — (default) HALT that worktree's pane and show a warning modal with
+#            the real cause + a retry. A remote/managed env is often required for
+#            correctness or safety, so a silent drop to the host is refused.
+#   "ask"  — block and PROMPT: a modal shows the real failure cause and lets you
+#            [r] retry bring-up or [h] run on the host for now. The honest middle
+#            ground — you always know when you're NOT on the env you picked.
+#   "auto" — accepted for compatibility but no longer authorizes a host shell:
+#            a failed selected/remote env halts exactly like "halt". Only an
+#            explicit local host policy (`backend = "none"`, sandbox disabled,
+#            or the modal's "run on host") runs a pane on the host.
+# Legacy booleans still parse: true ⇒ "auto", false ⇒ "halt".
+# Override per environment with `[env.<name>] failover = "halt"|"ask"|"auto"`.
+failover = "halt"
+
+# What to do when a pane would run uncontained because a container runtime is
+# INSTALLED BUT NOT RUNNING — a stopped `dockerd`, a `podman machine` that was
+# never started, colima down. Distinct from `failover` above, which is about a
+# selected env failing to come up: this is a runtime one command from working,
+# and it used to be folded into "absent" and silently skipped.
+#   "ask"    — (default) modal: [s] start it, [h] run on the host anyway, [n] cancel.
+#              The start command is shown verbatim before you approve it.
+#   "start"  — run the start command unattended, then re-probe and retry. Falls
+#              back to "ask" for a runtime with no unattended start (rootful
+#              podman needs a password, which a launch path will not prompt for).
+#   "host"   — request the host. The default isolation floor still refuses an
+#              uncontained launch unless the floor is explicitly set to "off".
+#              The pane is labelled `host`, never the runtime you asked for.
+#   "cancel" — refuse to launch rather than run without a kernel boundary.
+# Only applies when the launch made an EXPLICIT pick — `backend = "podman-rootless"`
+# here, or the per-worktree/terminal choice from the wizard. `backend = "auto"`
+# means "walk backend_chain"; a host entry still has to meet the isolation floor.
+# Also skipped when the worktree is pinned to the host — a standing answer to
+# this same question. (`failover = "auto"` no longer is one.)
+on_dormant = "ask"
+
+# Drive the OCI runtime against a REMOTE daemon instead of SSH-wrapping the whole
+# backend argv (an alternative reach to `[env.<name>] placement = "ssh"`, for when
+# the container daemon — not just the shell — lives on another box). Empty = local.
+#   podman — a connection URL ("ssh://user@host/run/user/1000/podman/podman.sock")
+#            injected as `--url`, or a configured connection name as `--connection`.
+#   docker — a host ("ssh://user@host") injected as `docker -H`.
+# Applies to create/inspect/exec/teardown alike. (Local backend detection still
+# probes the local host; set this only when you know the remote daemon is up.
+# Other backends ignore it.)
+oci_host = ""
+
+# OCI runtime to run worktree containers under (`podman/docker --runtime <value>`).
+# Empty = the daemon default (runc/crun) — a shared-kernel container. Set a stronger
+# boundary when running untrusted code (only applies to engines that accept
+# `--runtime`: podman, podman-rootful and docker; other backends ignore it, and an
+# unavailable runtime warns + falls back to the default):
+#   "runsc" — gVisor: a userspace application kernel services the container's syscalls
+#             (no /dev/kvm needed). Reported as isolation class `userspace-kernel`.
+#   "krun"  — libkrun: the container runs inside a hardware-virtualized microVM
+#             (needs read/write access to /dev/kvm). Reported as isolation class
+#             `guest-kernel`.
+# The worktree bind stays path-preserving either way, so host-side git keeps working.
+# `thegn doctor` reports the resolved isolation class. Only a local Linux
+# placement is probed; remote and macOS placements keep the requested runtime.
+oci_runtime = ""
+
+# ── Isolation floor (demandable minimum boundary) ─────────────────────────────
+# Demand that whatever a launch actually enters is at least this strong. Unlike
+# `backend_chain` (a preference that may list host as a fallback), this is a
+# DEMAND, compared over the HONEST isolation class after backend selection and any
+# `oci_runtime` degrade — so a `krun` that fell back to the daemon default counts
+# as `shared-kernel`, and a macOS local OCI container counts as `guest-kernel`.
+# When omitted, enabled sandboxed launches require `shared-kernel`, unless
+# sandbox is disabled, `backend = "none"`, or run-on-host is chosen.
+#   "off"             — explicit opt-in to an uncontained launch.
+#   "shared-kernel"   — a namespaced container (podman/docker/bwrap/systemd). A
+#                       Windows Job Object is host-process class and does NOT meet it.
+#   "userspace-kernel"— gVisor (`oci_runtime = "runsc"`) or stronger.
+#   "guest-kernel"    — a microVM / VM-backed container (`oci_runtime = "krun"`,
+#                       the `apple` backend, or macOS VM-mediated podman/docker).
+# `host-process` is not a valid floor — it is always met. A managed provider
+# placement is out of scope (reported `provider-managed`, never counted as a tier).
+# Explicit floor values always apply, even to deliberate host choices.
+# A repo-root `.thegn.toml` may only RAISE this, never lower it.
+# `thegn doctor` shows the enforcement matrix and whether the floor is met.
+# isolation_floor = "shared-kernel"
+
+# What to do when the resolved launch cannot meet `isolation_floor`:
+#   "degrade" — launch anyway for an explicitly configured floor, mark the
+#               worktree degraded, and warn
+#               naming the floor and the class actually provided (fail-safe: right
+#               for interactive work, where you are present to see the warning).
+#   "fail"    — (default) refuse to launch; NO process spawns on the host. The error names
+#               the floor, the best class available here, and how to satisfy it
+#               (fail-closed: right for unattended/agent workloads and explicit
+#               demands — the VPN `on_error = "fail"` precedent).
+# A repo-root `.thegn.toml` may only HARDEN this (`degrade` → `fail`).
+on_floor_miss = "fail"
+
+# ── Personal environment layer ────────────────────────────────────────────────
+# [sandbox.home] makes a sandbox/remote feel like LOCAL by reproducing *your*
+# setup in it — independent of any repo. The PROJECT toolchain is derived
+# automatically from the repo (flake.nix/devenv.nix/.envrc, .tool-versions,
+# language manifests); this table is the generic, declarative PERSONAL layer on
+# top. Applied to every provider/remote sandbox on first open, then checkpointed
+# so it's one-time. Empty (the default) = nothing extra.
+# [sandbox.home]
+# # CLI tools installed in every sandbox. Nix-first (`nix profile install
+# # nixpkgs#<tool>`, consistent names) when Nix is present, else a best-effort
+# # native package manager (apt/apk/dnf). Bespoke installs go in `setup` below.
+# tools = ["fd", "fzf", "atuin", "ripgrep"]
+# # Host dotfiles (basenames under your $HOME) uploaded into the sandbox home.
+# dotfiles = [".zshrc", ".gitconfig", ".tmux.conf"]
+# # OR clone a dotfiles repo + run its install.sh/bootstrap.sh/setup.sh.
+# dotfiles_repo = ""
+# # Bring-your-own setup — inline commands run (in order) in every sandbox, e.g.
+# # install an agent CLI or internal tooling that isn't a package.
+# setup = []
+# # OR a setup script (host path uploaded + run, or an in-sandbox path).
+# setup_script = ""
+# # Coding agents to make work out-of-the-box INSIDE the sandbox: known CLIs are
+# # installed and every listed agent's host config/credentials are uploaded so
+# # it's logged-in there (claude code, codex, or a custom one like hermes). NOTE:
+# # this carries credentials into the remote VM — list only agents you trust there.
+# agents = ["claude", "codex"]
+# # Host services exposed INSIDE the sandbox via a reverse tunnel (over the
+# # resident bridge) so an in-sandbox process/agent reaching 127.0.0.1:<port> hits
+# # the HOST's service — a host localhost DB/API, or a host-bound MCP server.
+# # Specs: "5432" (same port), "8080:5432" (host loopback port), "8080:db.lan:5432".
+# reverse_forwards = ["5432", "11434"]
+# # Opt-in (default false): carry your atuin shell-history credentials + config into
+# # every sandbox so its history joins your atuin sync (host <-> sprites, via atuin's
+# # own auto_sync). Uploads the dereferenced ~/.config/atuin/config.toml + the
+# # key/session under ~/.local/share/atuin; NOT the history DBs (the server syncs
+# # those). No-op if atuin isn't installed / there's no host atuin config. Carries
+# # credentials into the remote — enable only where you trust it.
+# atuin = true
+# # How hard to reproduce YOUR host shell here (a ladder, default "portable"):
+# #   clean       — no personal dotfiles/tools; a plain rc-free shell. Bulletproof.
+# #   portable    — install tools + portable dotfiles, but SKIP (with a warning) a
+# #                 dotfile that hard-codes paths absent in the sandbox (e.g. a
+# #                 home-manager ~/.zshrc full of /nix/store/… paths) rather than
+# #                 shipping a broken shell. The safe default.
+# #   tool-parity — portable, plus install tools your rc references but didn't list.
+# #   host-parity — reproduce the host nix closure so your EXACT dotfiles work
+# #                 unchanged (experimental). Heavy — meant for long-lived boxes,
+# #                 set per-env (see [env.<name>] below). Transport, auto-selected:
+# #                   • P2P (no infra): with connect="ssh" + no binary_cache_url,
+# #                     the host store IS the cache — the closure (zsh + starship/
+# #                     atuin/direnv/fzf + what your rc sources) is pushed straight
+# #                     into the sandbox over the WSS ssh tunnel (nix copy --to
+# #                     ssh-ng://), then `nix profile install`ed onto PATH. No hosted
+# #                     cache, no signing key. (Re)create the sandbox with
+# #                     connect="ssh" first.
+# #                   • Hosted cache: set [env.<name>.provider] binary_cache_* and
+# #                     the host pushes there; the sandbox substitutes from it.
+# #                   • home-manager: else set nix_home_flake (below).
+# strategy = "portable"
+# # When true (default), under portable/tool-parity a dotfile that references absent
+# # store paths is skipped+warned instead of uploaded broken. false = upload anyway.
+# portable_dotfiles_only = true
+# # host-parity fallback: your home-manager flake for an in-sandbox `home-manager
+# # switch` when no binary cache is available (the cache-first closure copy reuses
+# # [env.<name>.provider] binary_cache_*). Empty = disabled.
+# nix_home_flake = ""
+
+# The personal layer is per-env overridable: keep a safe global default, but ask
+# for full parity on a long-lived box and a clean shell on an ephemeral sprite.
+# [env.bigbox.sandbox.home]
+# strategy = "host-parity"
+# [env.sprite.sandbox.home]
+# strategy = "clean"
+
+# ── Resource limits (cross-backend) ───────────────────────────────────────────
+# Cap CPU/memory for worktree panes so heavy work (a big `cargo build`) can't
+# peg the machine. Enforced on every backend:
+#   • OCI (podman/docker) — per-container `--cpus` / `--memory`.
+#   • bwrap / systemd / none — a systemd user-scope `CPUQuota` (cgroup v2). When
+#     the host lacks cgroup `cpu` delegation, thegn falls back to a soft `nice`
+#     (priority only, not a hard cap); `thegn doctor` shows which is in effect.
+#
+#   cpu       — PER-PANE ceiling, fractional cores: "0.5" = half a core, "2" = two.
+#               Panes ONLY: this is one tab's share of the machine, so thegn's own
+#               background jobs (the fold gate, agent handoffs, LSP servers) join
+#               the shared slice without it — they are already bounded by
+#               `cpu_total`, and capping a full gate build at one tab's width on
+#               top of that is a ceiling under a ceiling.
+#   memory    — per-pane memory: "512m", "2g". Unlike `cpu` this DOES apply to
+#               background jobs too: `MemoryMax` is per-process-tree protection
+#               against one runaway build, which a gate build needs as much as a
+#               pane does.
+#   cpu_total — AGGREGATE ceiling across ALL panes combined, in cores. Every pane
+#               joins a shared `thegn.slice` bounded by this. Default "auto" =
+#               leave 2 cores free (ncpu − 2, from the machine's physical core
+#               count — never the cgroup share this thegn happens to be inside,
+#               which is how nested instances used to ratchet the shared slice
+#               down). Set "off" (or "") to disable, or a number ("6") for an
+#               explicit aggregate. Applied to host-toolchain
+#               backends (bwrap/systemd/none); remote/OCI aggregate is not yet
+#               wired (per-pane `cpu`/`memory` still apply remotely via OCI).
+#   memory_total — AGGREGATE memory across all panes, on the same shared slice
+#               ("56g", "60%"). Set as `MemoryHigh`, NOT `MemoryMax`: over the
+#               line the kernel throttles the slice and reclaims inside it
+#               instead of OOM-killing. That is the difference between a slow
+#               build and a dead one — and, more to the point, between one
+#               cgroup reclaiming its own pages and the whole machine stalling
+#               in global direct reclaim. No "auto": unset = no aggregate
+#               memory cap. "off"/"" also disable.
+#   memory_high — per-pane high-water mark, set as `MemoryHigh` on the pane's
+#               scope: a size ("20g") or a percentage of `memory` ("85%").
+#               Past it the kernel throttles and reclaims inside the pane's
+#               cgroup BEFORE the hard `memory` cap OOM-kills. Default "85%"
+#               when `memory` is set; "off" disables.
+#   memory_swap — per-pane `MemorySwapMax` ("4g", "0" = no swap) so one pane
+#               cannot fill the machine's swap. Default "4g" when `memory` is
+#               set; "off" leaves swap unbounded.
+#   memory_swap_total — AGGREGATE swap cap on the shared slice (`MemorySwapMax`
+#               on thegn.slice). Opt-in: unset/"off" = no aggregate swap cap.
+#
+# NOTE: `cpu_total`/`memory_total` bound EVERYTHING thegn starts, not just the
+# panes you can see — the `[merge_queue]` fold gate and the queues' agent
+# handoffs join the same slice. On a 24-core / 96 GB box giving dev work two
+# thirds of the machine, that is roughly:
+#
+#   cpu = "8", memory = "24g", cpu_total = "16", memory_total = "56g"
+#
+# The slice also carries `CPUWeight`/`IOWeight` at half the default 100, so
+# under contention the desktop wins and builds yield — without lowering the
+# ceiling when the machine is otherwise idle.
+[sandbox.limits]
+# cpu          = "2"
+# memory       = "4g"
+# cpu_total    = "auto"
+# memory_total = ""
+# memory_high  = "85%"
+# memory_swap  = "4g"
+# memory_swap_total = "off"
+# heavy_slots  = 2       # concurrent host-local heavyweight gates (0 = off)
+# max_load     = 0.0     # absolute 1-minute load average ceiling (0 = off)
+
+# ── Named volumes (OCI only) ──────────────────────────────────────────────────
+# Persistent volumes that survive container recreations.
+# Key = volume name (created by podman/docker if absent), value = mount point
+# inside the container. Useful for package caches that shouldn't cold-start
+# on every `just build`.
+# [sandbox.volumes]
+# cargo-registry = "/root/.cargo/registry"
+# node-modules   = "/root/.npm"
+# pip-cache      = "/root/.cache/pip"
+
+# ── Git write policy ──────────────────────────────────────────────────────────
+# What a sandboxed pane may write in the repository's git common dir (bwrap
+# mounts, `thegn env pull` and push-lane pushes all apply it). A top-level
+# branch, the main checkout or an unknown merge target fall back to a
+# read-only git dir unless mode = "full". GH_TOKEN/GITHUB_TOKEN (and GitLab /
+# GitHub Enterprise tokens) are withheld unless mode = "full" and credential
+# passes them. See docs/sandboxing.md.
+#   read-only   — the git dir and the worktree are read-only.
+#   commit-only — (default) the git dir is read-only except the object store,
+#                 the worktree's own admin dir and the lane branch's ref
+#                 directory (e.g. refs/heads/tg/). main, tags, hooks, config
+#                 and packed-refs stay read-only. Needs a namespaced branch.
+#   push-lane   — commit-only, plus pushes (through thegn) of push_refs.
+#   full        — push-lane bounded only by deny_refs, with a credential.
+# Per env/profile: [env.<name>.sandbox.git] overrides individual keys. A repo
+# `.thegn.toml` may not set [sandbox.git].
+# [sandbox.git]
+# mode       = "commit-only"   # read-only | commit-only | push-lane | full
+# transport  = "bundle"        # bundle | clone: how commits come back to the host
+# credential = "none"          # none: no GitHub token in the sandbox (default).
+#                              # repo-token | user-token (mode = "full" only):
+#                              # pass the host GH_TOKEN/GITHUB_TOKEN through.
+#                              # deploy-key (mode = "full", local placements only):
+#                              # bind deploy_key read-only and set GIT_SSH_COMMAND;
+#                              # the host token stays withheld.
+#                              # github-app: accepted, not implemented
+# push_refs  = ["refs/heads/tg/*"]                  # trailing /* = one level, /** = any depth
+# deny_refs  = ["refs/heads/main", "refs/tags/*"]   # the merge target is always denied too
+# deploy_key = ""              # private key path for credential = "deploy-key" (~ ok);
+#                              # must be a regular file you own, not group/world
+#                              # readable, else no credential is passed (warned)
+

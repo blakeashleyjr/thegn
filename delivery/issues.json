@@ -2121,6 +2121,13 @@
       ]
     },
     {
+      "issue": "THE-4663",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "recover-sprites-across-instances"
+      ]
+    },
+    {
       "issue": "THE-3137",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2856,6 +2863,13 @@
       ]
     },
     {
+      "issue": "THE-4074",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-4074-approval-detail-modal"
+      ]
+    },
+    {
       "issue": "THE-4084",
       "project": "Cross-Platform Support & Verification",
       "changes": [
@@ -2867,6 +2881,13 @@
       "project": "Agent & Workflow Platform",
       "changes": [
         "lead-stable-preview-gate"
+      ]
+    },
+    {
+      "issue": "THE-4050",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "unify-automations-kill-switch"
       ]
     },
     {
@@ -2898,6 +2919,13 @@
       ]
     },
     {
+      "issue": "THE-4634",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3710-server-image"
+      ]
+    },
+    {
       "issue": "THE-4214",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2909,6 +2937,20 @@
       "project": "Runtime Security & Host Architecture",
       "changes": [
         "channel-follows-instance"
+      ]
+    },
+    {
+      "issue": "THE-3986",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "add-control-openapi-projection"
+      ]
+    },
+    {
+      "issue": "THE-4107",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "enforce-own-prs-merge-gate"
       ]
     }
   ]

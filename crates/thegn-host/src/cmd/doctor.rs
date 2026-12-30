@@ -953,7 +953,7 @@ fn devcontainer_json(cfg: &Config) -> serde_json::Value {
     let firewall = thegn_core::profile::CredentialFirewall::active();
     let local_env = |key: &str| {
         (allowed.iter().any(|allowed_key| allowed_key == key) && firewall.admits(key))
-            .then(|| std::env::var(key).ok())
+            .then(|| thegn_core::secret_env::var(key))
             .flatten()
     };
     let allow_local_env =
@@ -4078,13 +4078,19 @@ pub(super) fn doctor_db() -> DoctorDb {
     match Db::open_read_only_current() {
         Ok(None) => DoctorDb::Absent,
         Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
-        Ok(Some(db)) => match thegn_core::db::on_disk_schema_version() {
-            Some(on_disk) if on_disk == thegn_core::db::SCHEMA_VERSION => DoctorDb::Ready(db),
-            Some(on_disk) => DoctorDb::OtherSchema {
+        // Diagnostics never rely on the per-process integrity memo: this
+        // read-only open does a full page scan so corruption is reported here.
+        Ok(Some(db)) => match db
+            .verify_integrity(&thegn_core::db::state_db_path())
+            .map(|()| thegn_core::db::on_disk_schema_version())
+        {
+            Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
+            Ok(Some(on_disk)) if on_disk == thegn_core::db::SCHEMA_VERSION => DoctorDb::Ready(db),
+            Ok(Some(on_disk)) => DoctorDb::OtherSchema {
                 on_disk,
                 build: thegn_core::db::SCHEMA_VERSION,
             },
-            None => DoctorDb::Unavailable("schema version unreadable".into()),
+            Ok(None) => DoctorDb::Unavailable("schema version unreadable".into()),
         },
     }
 }
@@ -4447,6 +4453,19 @@ fn instance_coherence_status() -> String {
     crate::instance_coherence_status()
 }
 
+/// The newest daemon exit in the always-on lifecycle record (THE-4618).
+fn last_daemon_exit() -> Option<crate::daemon::lifecycle_record::Record> {
+    use crate::daemon::lifecycle_record as record;
+    record::last_exit(&record::read())
+}
+
+fn last_daemon_exit_line() -> String {
+    last_daemon_exit().map_or_else(
+        || "(none recorded)".to_string(),
+        |exit| crate::daemon::lifecycle_record::describe(&exit),
+    )
+}
+
 /// Report thegn's own identity: version, channel, build, OS, the daemon's
 /// version + reachability, the `[log]` sinks with sizes/caps, and recent crash
 /// reports — the first questions any bug report needs answered.
@@ -4466,6 +4485,7 @@ fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option
         dstate,
         dver.as_deref().unwrap_or("unknown")
     );
+    outln!("  last exit     {}", last_daemon_exit_line());
     outln!("  run id        {}", thegn_core::diagnostics::run_id());
     build_parity_lines();
     outln!("");
@@ -4548,6 +4568,7 @@ fn identification_json_with_daemon(
         "arch": id.arch,
         "run_id": thegn_core::diagnostics::run_id(),
         "daemon": { "state": dstate, "version": dver },
+        "last_daemon_exit": last_daemon_exit(),
         "log": {
             "level": cfg.log.level.as_str(),
             "dir": cfg.log.dir_path().display().to_string(),
@@ -5119,7 +5140,7 @@ fn key_ref_state(raw: &str) -> String {
     }
     if let Some(var) = raw.strip_prefix("env:") {
         let var = var.trim();
-        return if std::env::var_os(var).is_some() {
+        return if thegn_core::secret_env::var_os(var).is_some() {
             format!("env:{var} (set)")
         } else {
             format!("env:{var} (NOT SET)")
@@ -5789,34 +5810,75 @@ fn with_transport_note(mut row: serde_json::Value, placement: &Placement) -> ser
 }
 
 fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
+    // A `[host.*]` and the env bound to it share a jump host: ask it once.
+    let mut asked = std::collections::HashMap::new();
+    let mut jump_answers = |jump: &thegn_core::placement::SshPlacement| {
+        *asked
+            .entry(crate::ssh_probe::placement_key(jump))
+            .or_insert_with(|| crate::ssh_probe::jump_host_answers(jump))
+    };
     let mut rows = Vec::new();
     for (name, placement) in remote_ssh_placements(cfg) {
         let mosh_transport = pane_uses_mosh(&placement);
-        rows.push(ssh_persistence_row(
-            "host",
-            &name,
+        rows.push(with_jump_host_answer(
+            ssh_persistence_row("host", &name, &placement, mosh_transport),
             &placement,
-            mosh_transport,
+            &mut jump_answers,
         ));
     }
     for (name, ssh, mosh_transport) in ssh_env_placements(cfg) {
-        rows.push(ssh_persistence_row(
-            "env",
-            &name,
-            &Placement::Ssh(ssh),
-            mosh_transport,
+        let placement = Placement::Ssh(ssh);
+        rows.push(with_jump_host_answer(
+            ssh_persistence_row("env", &name, &placement, mosh_transport),
+            &placement,
+            &mut jump_answers,
         ));
     }
     if let Some(placement) = sandbox_remote_placement(cfg) {
         let mosh_transport = pane_uses_mosh(&placement);
-        rows.push(ssh_persistence_row(
-            "sandbox.remote",
-            "default",
+        rows.push(with_jump_host_answer(
+            ssh_persistence_row("sandbox.remote", "default", &placement, mosh_transport),
             &placement,
-            mosh_transport,
+            &mut jump_answers,
         ));
     }
     serde_json::Value::Array(rows)
+}
+
+/// For an unreachable target behind a jump host, record whether the jump host
+/// itself answers, so the report can name the hop that failed.
+fn with_jump_host_answer(
+    mut row: serde_json::Value,
+    placement: &Placement,
+    jump_answers: &mut impl FnMut(&thegn_core::placement::SshPlacement) -> Option<bool>,
+) -> serde_json::Value {
+    if row["reachable"].as_bool() == Some(false)
+        && let Placement::Ssh(ssh) = placement
+        && let Some(jump) = crate::ssh_probe::jump_host_placement(ssh)
+        && let Some(answers) = jump_answers(&jump)
+    {
+        row["jump_host_reachable"] = answers.into();
+    }
+    row
+}
+
+/// Which hop failed for an unreachable target behind a jump host. `None` when
+/// the target answered, has no jump host, or the jump host was not asked.
+fn failed_hop_line(row: &serde_json::Value) -> Option<&'static str> {
+    row["jump_host_reachable"].as_bool().map(|reachable| {
+        if reachable {
+            concat!(
+                "jump host reachable, target not reachable behind it: check that the target ",
+                "(for example a VM) is running, that its sshd listens on the configured port ",
+                "and that it accepts your key"
+            )
+        } else {
+            concat!(
+                "jump host not reachable, so the target behind it could not be checked: check ",
+                "that the jump host is awake, on the network and accepts your key"
+            )
+        }
+    })
 }
 
 fn ssh_persistence_unverified(cfg: &Config) -> serde_json::Value {
@@ -5895,6 +5957,9 @@ fn ssh_persistence_report(report: &serde_json::Value) {
         );
         if let Some(note) = row["transport_note"].as_str() {
             outln!("    note: {note}");
+        }
+        if let Some(line) = failed_hop_line(row) {
+            outln!("    {line}");
         }
         if row["status"] == "not_persistent" {
             let remedy = ssh_persistence_remedy(row["transport"] == "mosh");
@@ -6440,7 +6505,9 @@ impl LaunchTarget {
 }
 
 /// Every `[env.X] placement = "ssh"` as `(name, placement, panes use mosh)`.
-fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
+pub(crate) fn ssh_env_placements(
+    cfg: &Config,
+) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
     ssh_env_placements_at(cfg, &LaunchTarget::current())
 }
 
@@ -6586,6 +6653,9 @@ fn ssh_env_report(cfg: &Config, persistence: &serde_json::Value) {
             &runtimes,
         ) {
             outln!("{line}");
+        }
+        if let Some(line) = row.and_then(failed_hop_line) {
+            outln!("    {line}");
         }
     }
     outln!("");
@@ -10768,6 +10838,7 @@ mod tests {
                 load1_milli: 1250,
                 load1_available: true,
                 disk_free_bytes: 10 * 1024 * 1024 * 1024,
+                disk_free_available: true,
                 containers_running: 2,
             }),
             last_headroom: Some(95),
@@ -10833,6 +10904,48 @@ mod tests {
         assert_eq!(rows[0]["saved_checkpoint"], serde_json::Value::Null);
     }
 
+    /// `doctor` bypasses the per-process integrity memo and reports in-place
+    /// page corruption instead of reading a damaged database (THE-4144).
+    #[test]
+    fn doctor_db_reports_in_place_corruption() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let path = thegn_core::db::state_db_path();
+        drop(Db::open_at(&path).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE corruption_probe (payload BLOB); \
+             INSERT INTO corruption_probe VALUES (zeroblob(20000)); \
+             PRAGMA wal_checkpoint(TRUNCATE); \
+             PRAGMA journal_mode=DELETE;",
+        )
+        .unwrap();
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let root_page: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'corruption_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start((page_size * (root_page - 1)) as u64))
+            .unwrap();
+        file.write_all(&[0; 100]).unwrap();
+        drop(file);
+
+        match doctor_db() {
+            DoctorDb::Unavailable(reason) => {
+                assert!(reason.contains("corrupt"), "unexpected reason: {reason}");
+            }
+            other => panic!("corrupt database was accepted: {}", other.describe()),
+        }
+    }
+
     #[test]
     fn builder_status_uses_cloud_binding_identity_and_sandbox_image_fallback() {
         use thegn_core::store::HostStore as _;
@@ -10891,6 +11004,7 @@ mod tests {
                 load1_milli: 0,
                 load1_available: false,
                 disk_free_bytes: 0,
+                disk_free_available: false,
                 containers_running: 0,
             }),
             last_headroom: Some(95),
@@ -10955,6 +11069,45 @@ mod tests {
         );
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("reachable   NO"), "{lines:?}");
+    }
+
+    #[test]
+    fn unreachable_target_names_the_hop_that_failed() {
+        use thegn_core::placement::{SshPlacement, TransportKind};
+
+        let mut ssh =
+            SshPlacement::plain("build@127.0.0.1".into(), 60022, false, TransportKind::Ssh);
+        let direct = Placement::Ssh(ssh.clone());
+        ssh.jump_host = Some("me@example-host".into());
+        let jumped = Placement::Ssh(ssh);
+        let mut asked = Vec::new();
+        let mut probe = |placement: &Placement, reachable: bool, answer: Option<bool>| {
+            with_jump_host_answer(
+                serde_json::json!({ "reachable": reachable }),
+                placement,
+                &mut |jump: &SshPlacement| {
+                    asked.push(jump.host.clone());
+                    answer
+                },
+            )
+        };
+
+        let vm_down = probe(&jumped, false, Some(true));
+        let jump_down = probe(&jumped, false, Some(false));
+        let no_client = probe(&jumped, false, None);
+        let healthy = probe(&jumped, true, Some(true));
+        let no_jump = probe(&direct, false, Some(true));
+        assert_eq!(asked, ["me@example-host"; 3]);
+
+        assert_eq!(vm_down["jump_host_reachable"], true);
+        assert_eq!(jump_down["jump_host_reachable"], false);
+        let vm_line = failed_hop_line(&vm_down).expect("VM down line");
+        let jump_line = failed_hop_line(&jump_down).expect("jump host down line");
+        assert!(vm_line.starts_with("jump host reachable, target not reachable"));
+        assert!(jump_line.starts_with("jump host not reachable"));
+        for row in [no_client, healthy, no_jump] {
+            assert_eq!(failed_hop_line(&row), None, "{row}");
+        }
     }
 
     #[cfg(unix)]

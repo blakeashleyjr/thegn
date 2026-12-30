@@ -3,7 +3,8 @@
 
 use crate::pane_source::ExecSource;
 use anyhow::anyhow;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use thegn_svc::provider::{ExecControl, ExecSession};
 use tokio::sync::mpsc;
 
@@ -12,6 +13,102 @@ pub(crate) enum Recovery {
     Absent,
     Cancelled,
     Exhausted(anyhow::Error),
+}
+
+/// One unexpected stop of the local pane daemon, shared by every pane whose
+/// session died with it so the loop shows exactly one status for it.
+#[derive(Debug, Default)]
+pub struct DaemonOutage {
+    /// Sessions lost and the daemon's exit reason, fixed when the first pane
+    /// confirms its loss.
+    settled: std::sync::OnceLock<(usize, Option<String>)>,
+    published: std::sync::atomic::AtomicBool,
+}
+
+impl DaemonOutage {
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled.get().is_some()
+    }
+
+    /// Fix the cost of the outage. The first call wins.
+    pub(crate) fn settle(&self, lost: usize, reason: Option<String>) {
+        self.settled.get_or_init(|| (lost, reason));
+    }
+
+    pub(crate) fn message(&self) -> String {
+        let (lost, reason) = self.settled.get().cloned().unwrap_or_default();
+        let sessions = if lost == 1 { "session" } else { "sessions" };
+        let reason = reason
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        format!("pane daemon stopped unexpectedly; {lost} {sessions} lost{reason}")
+    }
+
+    /// The status line, for the first caller only: every pane of the outage
+    /// reports it, in whichever drain its relay gets there.
+    pub(crate) fn publish(&self) -> Option<String> {
+        let first = !self
+            .published
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        first.then(|| self.message())
+    }
+}
+
+/// What the relay knows about the session behind a pane. An exit code alone
+/// cannot say whether a session that stopped answering is still alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionReach {
+    /// The first attach to a saved session has not settled yet.
+    Attaching,
+    /// The pane has a session (or is not relay-backed at all).
+    Live,
+    /// The first attach ran out of retries; the session may be alive.
+    Unreached,
+    /// A session that had been live stopped answering; it may be alive.
+    Lost,
+    /// The host proved the session absent and no replacement took its place.
+    Gone,
+}
+
+/// The relay's `SessionReach`, shared with its pane. The instant is when the
+/// session last became `Live` after a wait; `None` if the pane never waited.
+pub(crate) struct ReachCell(Mutex<(SessionReach, Option<Instant>)>);
+
+impl ReachCell {
+    pub(crate) fn new(reach: SessionReach) -> Self {
+        Self(Mutex::new((reach, None)))
+    }
+
+    pub(crate) fn get(&self) -> SessionReach {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    pub(crate) fn set(&self, reach: SessionReach) {
+        let mut cell = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if reach == SessionReach::Live && cell.0 != SessionReach::Live {
+            cell.1 = Some(Instant::now());
+        }
+        cell.0 = reach;
+    }
+
+    /// The reconnect ladder gave up. Proven absence outranks a later failure
+    /// to reach the host.
+    pub(crate) fn lose(&self) {
+        if self.get() != SessionReach::Gone {
+            self.set(SessionReach::Lost);
+        }
+    }
+
+    /// Whether a blank pane is explained by its saved session: the session is
+    /// not reached, or it was reached less than `grace` ago.
+    pub(crate) fn awaiting_session(&self, grace: Duration) -> bool {
+        let cell = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match cell.0 {
+            SessionReach::Attaching | SessionReach::Unreached | SessionReach::Lost => true,
+            SessionReach::Live => cell.1.is_some_and(|since| since.elapsed() <= grace),
+            SessionReach::Gone => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

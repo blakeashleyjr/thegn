@@ -102,7 +102,7 @@ read-only.
   admission, so they do not spend the rule once key or spawn budget.
   Human output makes terminal controls in stored/provider text inert; `--json`
   preserves the machine-readable values.
-- `thegn automations pause` and `resume`: see Pause and resume below.
+- `thegn automations pause` and `resume`: see Automations kill switch below.
 
 CLI-added rules are Lead-class: they use the restricted action list and may
 request `pipeline.start` at `review` or `merge`, but a new or edited request is
@@ -268,31 +268,26 @@ Two safety rules apply now:
 Untrusted text (issue titles and bodies, notification text) never becomes a
 command, path, branch name, scope, rule or autonomy level.
 
-## Pause and resume
-
-`thegn automations pause` stops every rule: each event is audited as skipped
-(`paused`) and nothing runs. The flag survives restarts and shows as a banner in
-`list`. A Lead may pause; `thegn automations resume` is operator-only (never
-available over MCP), so the Lead can stop rules but not restart them.
-
 ## Budgets
 
-Two `[automations]` keys bound how much work automation may start on its own:
+Two `[automations]` keys form one lane budget. Automation, the Lead and tracked
+launches (`thegn agent run --track <issue>`) all draw on it:
 
 ```toml
 [automations]
-max_concurrent_lanes = 2  # automation-started lanes active at once
-max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
+max_concurrent_lanes = 40  # lanes active at once
+max_spawns_per_day = 200   # new lanes and sessions in a rolling 24 h window
 ```
 
-- An active lane is a tracker issue with a dispatch row that an automation
-  rule started, whose status is queued, spawning or running and whose worker
+- An active lane is a tracker issue with a dispatch row, from any launcher,
+  whose status is queued, spawning or running and whose worker
   has not recorded an exit (parked `waiting_human` and `pr_open` rows and
   finished rows never hold a slot), plus each
   `pipeline.start` or `autopilot.run` run still in flight (a run left
   unfinished by a crash stops holding its lane after six hours, though it
-  still counts as a spawn for the 24 h window). Manual dispatches never
-  count; autopilot runs and the Lead's manual spawns do. The shared occupancy
+  still counts as a spawn for the 24 h window). A manual row that is still
+  queued and has no session does not count. Neither does an `agent run`
+  without `--track`: it has no dispatch row. The shared occupancy
   rule counts queued, spawning or running dispatches whose worker has neither
   an exit code nor an exit timestamp. `thegn lead status` (`all lanes`) and the
   Lead footer (`all N` after the meter, where it fits) show each occupied
@@ -307,16 +302,23 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
   run may still have started something; a `pipeline.start` at `propose` is
   not a spawn: it starts nothing, but approving the proposal records its start
   as a `pipeline.start` spawn of the proposal's rule. The other actions open a
-  session at any autonomy, so they count at `propose` too), plus each stage the executor advances an automation lane
-  to. Several rules firing on one event share the budget: each takes a slot
-  in turn, and the ones past the limit are skipped. Audit pruning never drops
-  a spawn inside the 24 h window.
-- A new lane needs both a free lane slot and a spawn; the next stage of an
-  existing lane, a session and a Lead wake need only a spawn.
-- `0` in either key means automation may spawn nothing.
+  session at any autonomy, so they count at `propose` too). Several
+  rules firing on one event share the budget: each takes a slot in turn, and
+  the ones past the limit are skipped. Audit pruning never drops a spawn inside
+  the 24 h window.
+- A new lane needs both a free lane slot and a spawn; a rule's session and a
+  Lead wake need only a spawn. A later stage of a lane that already ran needs
+  neither, whether the executor, the Lead or a tracked launch opens it, so a
+  lane is one spawn however many stages it runs.
+- `0` in either key means automation and the Lead may spawn nothing. It does not
+  limit your own tracked launches.
 - Budgets are checked when a rule fires, again just before the action runs,
-  and before every executor advance or land. A refused run is audited as skipped (`budget`) and the first refusal
-  each day files one automation notification.
+  and before every executor advance or land. For an advance or a land, only a
+  `0` limit or an unreadable usage can refuse. A refused run is audited as
+  skipped (`budget`) and the first refusal each day files one automation
+  notification.
+- A tracked launch over the budget is refused before anything opens, and the
+  message names the key to raise.
 - If the usage cannot be read from the database, the spawn is refused
   ("budget unreadable"): a budget failure never lets work through.
 
@@ -326,29 +328,72 @@ both default 30.
 
 `thegn lead status` shows usage against both limits.
 
-## Kill switch
+## Automations kill switch
 
-`thegn lead pause` is the stop button for everything automation and the Lead
-started:
+There is one switch, with two names for the operator:
 
-- it sets the pause flag (as `thegn automations pause` does), so rules are
-  audited `paused`, the stage executor and approval effects do nothing, and a
-  Lead's `sessions.open` and `dispatches.put` are refused;
-- it kills every live session an automation rule opened or a Lead opened;
+```sh
+thegn automations pause [--kill-sessions] [--json]
+thegn lead pause [--keep-sessions] [--json]
+```
+
+`thegn lead pause` is the same as `thegn automations pause --kill-sessions`, and
+`thegn lead pause --keep-sessions` is the same as `thegn automations pause`.
+Either way:
+
+- it sets the pause flag, so every rule is audited as skipped (`paused`), the
+  stage executor and approval effects do nothing, and a Lead's `sessions.open`
+  and `dispatches.put` are refused;
 - it cancels in-flight executor validations;
 - it prints what it stopped.
 
+The flag survives restarts and shows as a banner in `thegn automations list`.
+
+When sessions are killed, that means every live session an automation rule or a
+Lead opened.
 If the dispatch roster cannot be read, pause warns that other automation
 sessions may still be running.
+The Lead tab itself stays open: it is your chat.
+A headless Lead turn (a `lead.wake` with no tab open) cannot be cancelled yet;
+it ends at its own timeout, and every spawn it asks for while paused is refused.
 
-`--keep-sessions` sets the flag but leaves running sessions alone. The Lead
-tab itself stays open: it is your chat. A headless Lead turn (a `lead.wake`
-with no tab open) cannot be cancelled yet; it ends at its own timeout, and
-every spawn it asks for while paused is refused.
+The exit code says what happened:
 
-`thegn lead resume` clears the flag. Sessions the pause killed are not
-restarted. The Lead can pause, but it cannot halt sessions or resume: both
-are operator-only (admin scope, never over MCP).
+- `0`: the daemon confirmed the switch, including the session kills asked for;
+- `3`: the flag is set, but the daemon was down or did not confirm, or sessions
+  may still be running; run it again;
+- `1`: the flag is not set, so automations are not paused. With a remote server
+  selected, `1` also covers a halt that server did not confirm: automations there
+  may or may not be paused, and `failure` tells the cases apart.
+
+A usage error (a mistyped flag) exits `2` and changes nothing.
+
+`--json` prints one object:
+
+```json
+{
+  "halted": false,
+  "flag_set": true,
+  "killed": [],
+  "failure": "connection_failed",
+  "error": "..."
+}
+```
+
+`failure` and `error` are present only when `halted` is false.
+`failure` is `connection_failed`, `daemon_response`, `outcome_unknown`,
+`kill_failed`, `roster_unreadable` or `flag_write_failed`.
+`kill_failed` means at least one session could not be killed; `error` names the
+sessions that may still be running.
+`connection_failed` also covers a remote server that could not be selected, for
+example because its token is missing: nothing was sent.
+`killed` lists the sessions the daemon reported killed.
+
+`thegn automations resume` (or `thegn lead resume`) clears the flag.
+Sessions the switch killed are not restarted.
+A Lead may set the flag over MCP (`automations.pause`), so it can stop rules,
+but it cannot kill sessions or resume: both are operator-only (admin scope,
+never over MCP).
 
 `thegn lead status [--json]` prints Lead status, the flag, budget usage,
 pending approvals and live automation lanes. Lead status comes from the daemon
@@ -361,7 +406,10 @@ selects (or `THEGN_CONTROL_ADDR` with its token; see [[native-client]]), else on
 this machine, and print which one as `server:`. With a remote server selected,
 every section of `status` comes from that server and the local pause flag is
 never touched. If the server cannot be reached or refuses, the command fails and
-exits non-zero.
+exits non-zero. On such a failure, `pause --json` prints `flag_set` as false,
+meaning not confirmed, and `error` names the server. If the selection itself
+cannot be resolved, for example because the token is missing, `error` says what
+to fix instead.
 
 On a remote server `pause` and `resume` need an admin token. `status` needs the
 `lead` topic grant, which no scope includes, not even admin. For a token that can

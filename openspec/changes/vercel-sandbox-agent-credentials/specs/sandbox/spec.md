@@ -27,8 +27,13 @@ doctor, fleet or any read.
 
 #### Scenario: Egress narrowing fails
 
-- **WHEN** the egress policy cannot be applied, including when an explicit block is covered by a widened allow pattern
+- **WHEN** the egress policy cannot be applied, including when a block inside an allowed `*.x.com` cannot be expressed or the blocks leave the agent no model host
 - **THEN** nothing is uploaded
+
+#### Scenario: A blocked host stays blocked during a login
+
+- **WHEN** `network_allow = ["api.x.com"]` and `network_block = ["x.com"]`
+- **THEN** the narrowed list carries neither `api.x.com` nor `*.api.x.com`
 
 #### Scenario: Not a tmpfs
 

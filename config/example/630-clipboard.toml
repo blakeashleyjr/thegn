@@ -1,0 +1,28 @@
+# ── Clipboard image paste (optional) ───────────────────────────────────────
+# Paste a screenshot straight into a pane. Copy an image, then run the
+# "Paste image" palette command (`paste-image`) — or the register paste `"` `+`
+# when the clipboard holds no text. thegn reads the image ONCE (only inside that
+# explicit action — never a watcher/timer/startup read), size-gates it, and:
+#   • local pane  → writes a generated-name PNG to $XDG_RUNTIME_DIR/thegn/paste/
+#                    (dir 0700, file 0600) and pastes its absolute path;
+#   • remote pane → streams the bytes over the worktree's EXISTING ssh control
+#                    channel (no scp/sftp) into a confined drop dir in your own
+#                    account on the remote, and pastes the REMOTE path.
+# Filenames are always thegn-generated (clipboard metadata is untrusted and
+# discarded); image bytes are never logged. Stale drops are swept age-based on
+# the next paste — no background timer. Text paste is unchanged and always wins
+# when both text and an image are on the clipboard.
+#
+# Needs a platform clipboard-image tool: wl-paste (Wayland), xclip (X11),
+# pngpaste (macOS). Missing tool ⇒ an honest status message, nothing sent.
+[clipboard]
+copy_pane = "screen"          # screen or scrollback; history copies are refused above the 1 MiB clipboard cap
+image_paste = true             # master switch; false ⇒ paste-image inert, no `"+` image fallback
+max_image_bytes = 10485760     # refuse clipboard images larger than this (10 MiB), before any byte leaves the machine
+remote_dir = "~/.cache/thegn/paste"  # confined remote drop dir (0700); leading ~ expands via the remote $HOME
+keep_hours = 24                # sweep drops older than this on the next paste (age-based; no reaper thread)
+persist_registers = false      # true ⇒ yanked text is kept in thegn.db across restarts; default keeps it in memory only
+allow_pane_writes = false      # true ⇒ pane OSC 52 sets may write the outer terminal clipboard; reads remain disabled
+copy_on_select = true          # false ⇒ a mouse selection only highlights; the copy key copies it
+word_separators = ",│`|:\"' ()[]{}<>\t"  # characters that end a word when a double click selects one
+

@@ -319,6 +319,15 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
   `unreachable (not probed: earlier backend probe was unreachable)` in text and
   `"unreachable (not probed)"` in JSON, distinct from an observed `unreachable`
 
+#### Scenario: Doctor names the failed hop behind a jump host
+
+- **WHEN** `thegn doctor` finds an SSH target with a `jump_host` unreachable
+- **THEN** it probes the jump host on its own with a bounded ssh call and
+  reports either that the jump host is not reachable, or that the jump host is
+  reachable and the target behind it is not
+- **AND** the target's `ssh_persistence` JSON row carries the answer as
+  `jump_host_reachable`, which is absent when the jump host was not probed
+
 #### Scenario: Doctor bounds ControlMaster and systemd slice checks
 
 - **WHEN** `thegn doctor` checks SSH ControlMaster status or the live
@@ -1544,6 +1553,12 @@ After a successful VPS create POST, thegn SHALL record the vendor instance id
 on the `creating` intent, SHALL retry transient readiness-poll failures within
 the readiness budget, and on a terminal readiness failure SHALL destroy the
 instance, keeping the ledger record only if that destroy fails.
+When an ensure finds a listed VPS whose ledger record is still `creating` for
+the same provider kind and account, thegn SHALL finish that create: it SHALL
+require this controller's label and any recorded vendor instance id to match the
+listed instance, wait for readiness, and publish the `ready` record and SSH
+custody only while the reservation is unchanged. A failed resume SHALL return
+an error and keep the ledger record.
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
 resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
@@ -1600,6 +1615,13 @@ empty).
   ledger record, regardless of its age
 - **THEN** a reaper pass quarantines it for reconciliation and does not delete
   it
+
+#### Scenario: Ensure finishes an interrupted VPS create
+
+- **WHEN** an ensure lists a VPS carrying this controller's label whose ledger
+  record is still `creating`, and one readiness poll answers 502
+- **THEN** the poll is retried, and the ledger record becomes `ready` with the
+  instance id and address before the ensure returns
 
 #### Scenario: Explicit destroy refuses a foreign ledger record
 
@@ -1781,6 +1803,25 @@ identified as unknown rather than guessed.
 - **WHEN** a managed Vercel sandbox is stopped or parked
 - **THEN** it continues to count toward `max_instances` until destroyed
 
+### Requirement: Ambiguous Vercel creates retain their intent
+
+When a Vercel create may have taken effect, failed-create cleanup SHALL remove
+the `creating` ledger record only after it deleted a listed sandbox and
+finished its snapshot cleanup. A sandbox that cleanup finds absent SHALL keep
+the record for the reaper's stale-`creating` sweep. A definite create rejection
+SHALL remove the record at once.
+
+#### Scenario: A timed-out create is not visible to cleanup
+
+- **WHEN** a Vercel create POST times out or answers HTTP 5xx and the cleanup
+  lookup answers 404
+- **THEN** the `creating` ledger record is retained for reconciliation
+
+#### Scenario: A refused create leaves no record
+
+- **WHEN** a Vercel create POST answers HTTP 400
+- **THEN** the `creating` ledger record is removed and no DELETE is sent
+
 ### Requirement: VPS envs have no checkpoint semantics; speed comes from baked images
 
 Because a stopped VPS still bills, thegn SHALL NOT expose
@@ -1914,6 +1955,16 @@ endpoint selects the provider default and SHALL be accepted.
 - **AND** an existing empty app that failed the initial ownership check is
   preserved
 - **AND** a failed Machine inventory lookup does not authorize app deletion
+
+#### Scenario: Destroy finishes when the recorded Fly app is already gone
+
+- **WHEN** a Fly destroy finds a `ready` or `destroying` row, or a `creating`
+  row that records a successful app create, and the app GET answers 404
+- **THEN** destroy skips the Machine ownership proof and the DELETE, succeeds,
+  and retires the scoped row and custody records
+- **AND** any other app GET failure refuses the destroy and keeps the row
+- **AND** a `creating` row that has not recorded its app create is kept, because
+  that create may still be in flight
 
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 
@@ -2189,6 +2240,16 @@ with a fresh probe MUST perform zero transfers and zero installs.
   reaps rsync, and drains stderr independently while keeping `--partial --inplace`
   resume behavior
 
+#### Scenario: A runtime outside the login PATH is found on a remote host
+
+- **WHEN** a remote host has its container runtime in a common Homebrew, Podman
+  installer or Nix directory that its non-interactive login shell leaves off PATH
+- **THEN** the probe, headroom and later provisioning commands search that
+  directory after the host's own PATH and find the runtime, while commands on
+  the local machine keep the local PATH unchanged
+- **AND** an rsync transfer starts the remote rsync server through the same
+  lookup, so a reported rsync can also be launched
+
 ### Requirement: Concurrent provisioning of one host is single-flight
 
 thegn SHALL serialize provisioning per host: when N worktrees (or the CLI)
@@ -2392,6 +2453,23 @@ input.
   shell metacharacters and backslashes
 - **THEN** the remote login shell passes only the fixed wrapper to the script
   interpreter, and the value reaches the command as literal data
+
+### Requirement: Checkpoint restore refuses to discard unpulled work
+
+`thegn env restore` SHALL pull the sandbox's commits before it sends the
+restore request. When the pull fails, cannot bring the sandbox's work home, or
+cannot prove the sandbox clean or present, the command SHALL fail without
+sending the restore request. With `--force` it SHALL warn and restore.
+
+#### Scenario: A failed pull stops the restore
+
+- **WHEN** `thegn env restore <id>` runs and the pull from a listed sandbox fails
+- **THEN** the command returns an error and no restore request is sent
+
+#### Scenario: Force accepts the loss
+
+- **WHEN** the same command runs with `--force`
+- **THEN** it warns that unpulled work is lost and restores the checkpoint
 
 ### Requirement: SSH worktree commits can be pulled back and cleaned up
 

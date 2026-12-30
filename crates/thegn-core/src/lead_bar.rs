@@ -18,21 +18,32 @@ pub enum LeadState {
     Idle,
     Working,
     WaitingOnYou,
-    Paused,
     Unknown,
     Error,
+    /// `[lead]` is configured, but the stable channel clamped it off.
+    Disabled,
 }
 
 impl LeadState {
+    /// Every state a configured, enabled Lead can be in.
+    pub const ALL: [LeadState; 6] = [
+        LeadState::NotStarted,
+        LeadState::Idle,
+        LeadState::Working,
+        LeadState::WaitingOnYou,
+        LeadState::Unknown,
+        LeadState::Error,
+    ];
+
     pub fn token(self) -> &'static str {
         match self {
             Self::NotStarted => "not_started",
             Self::Idle => "idle",
             Self::Working => "working",
             Self::WaitingOnYou => "waiting_on_you",
-            Self::Paused => "paused",
             Self::Unknown => "unknown",
             Self::Error => "error",
+            Self::Disabled => "disabled",
         }
     }
 
@@ -42,23 +53,46 @@ impl LeadState {
             "idle" => Self::Idle,
             "working" => Self::Working,
             "waiting_on_you" => Self::WaitingOnYou,
-            "paused" => Self::Paused,
             "error" => Self::Error,
+            "disabled" => Self::Disabled,
             _ => Self::Unknown,
         }
     }
 
-    /// "not started", "idle", "working", "needs you", "paused", "unknown", "error".
+    /// "not started", "idle", "working", "needs you", "unknown", "error",
+    /// "off on stable".
     pub fn word(self) -> &'static str {
         match self {
             Self::NotStarted => "not started",
             Self::Idle => "idle",
             Self::Working => "working",
             Self::WaitingOnYou => "needs you",
-            Self::Paused => "paused",
             Self::Unknown => "unknown",
             Self::Error => "error",
+            Self::Disabled => "off on stable",
         }
+    }
+
+    /// The state's own mark, distinct per state in every glyph tier.
+    pub fn mark(self, g: &crate::termcaps::GlyphSet) -> &'static str {
+        match self {
+            Self::NotStarted => g.caret_closed,
+            Self::Idle => g.dot_hollow,
+            Self::Working => g.dot_filled,
+            Self::WaitingOnYou => g.attention,
+            Self::Unknown => g.sidebar_mode_hidden,
+            Self::Error => g.cross,
+            Self::Disabled => g.middot,
+        }
+    }
+}
+
+/// The not-started call to action, worded the same in the panel footer and the
+/// sidebar row.
+pub fn start_cta(chord: Option<&str>) -> String {
+    match chord.filter(|c| !c.is_empty()) {
+        Some(chord) => format!("{chord} to start"),
+        None => "click to start".to_string(),
     }
 }
 
@@ -91,6 +125,9 @@ impl Meter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeadBar {
     pub state: LeadState,
+    /// The global automation kill switch is on (read OK and true). Shown beside
+    /// the state, never instead of it.
+    pub automations_paused: bool,
     pub tabs: u32,
     /// Pending approval requests; None means unreadable.
     pub approvals: Option<u32>,
@@ -107,6 +144,23 @@ pub struct LeadBar {
 }
 
 impl LeadBar {
+    /// The footer for a `[lead]` the stable channel clamped off (no `preview = true`).
+    pub fn disabled() -> LeadBar {
+        LeadBar {
+            state: LeadState::Disabled,
+            automations_paused: false,
+            tabs: 0,
+            approvals: Some(0),
+            first_request: None,
+            lanes: None,
+            all_lanes: None,
+            spawns: None,
+            last: None,
+            last_age: None,
+            error: None,
+        }
+    }
+
     /// "1 approval", "2 approvals", "99+ approvals"; None for 0 or unreadable.
     pub fn approvals_text(&self) -> Option<String> {
         self.approvals
@@ -153,6 +207,8 @@ pub const HEADLESS_GRACE_SECS: i64 = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeadLocal {
+    /// `[lead]` was clamped off by the stable channel: the bar is [`LeadBar::disabled`].
+    pub disabled: bool,
     pub started: bool,
     pub tabs: usize,
     pub launch_error: Option<String>,
@@ -238,14 +294,13 @@ pub fn status_view(facts: LeadFacts) -> crate::view::LeadStatusView {
         LeadState::WaitingOnYou
     } else {
         match &facts.paused {
-            Ok(true) => LeadState::Paused,
-            Ok(false)
+            Ok(_)
                 if facts.headless_running
                     || in_flight_until.is_some_and(|until| until > facts.now_secs) =>
             {
                 LeadState::Working
             }
-            Ok(false) => LeadState::NotStarted,
+            Ok(_) => LeadState::NotStarted,
             Err(_) => LeadState::Unknown,
         }
     };
@@ -281,6 +336,9 @@ pub fn bar_from_view(
     local: &LeadLocal,
     now_secs: i64,
 ) -> LeadBar {
+    if local.disabled {
+        return LeadBar::disabled();
+    }
     let error = local
         .launch_error
         .as_ref()
@@ -292,8 +350,6 @@ pub fn bar_from_view(
         LeadState::WaitingOnYou
     } else if view.is_none_or(|v| v.paused.is_none()) {
         LeadState::Unknown
-    } else if view.is_some_and(|v| v.paused == Some(true)) {
-        LeadState::Paused
     } else if view.is_some_and(|v| {
         v.headless_running || v.in_flight_until.is_some_and(|until| until > now_secs)
     }) || (started
@@ -322,6 +378,7 @@ pub fn bar_from_view(
         .map(|at| crate::info_model::age(now_secs, at));
     LeadBar {
         state,
+        automations_paused: view.and_then(|v| v.paused) == Some(true),
         tabs,
         approvals: view.and_then(|v| v.approvals),
         first_request: view.and_then(|v| v.first_request.clone()),
@@ -360,15 +417,15 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
         .launch_error
         .map(|error| crate::info_model::clean(&error, ERROR_MAX_CHARS));
 
+    let automations_paused = matches!(inputs.paused, Ok(true));
     let state = if error.is_some() {
         LeadState::Error
     } else if approvals.is_some_and(|count| count > 0) {
         LeadState::WaitingOnYou
     } else {
         match inputs.paused {
-            Ok(true) => LeadState::Paused,
             Err(_) => LeadState::Unknown,
-            Ok(false)
+            Ok(_)
                 if headless_in_flight_from_result(
                     &inputs.runs,
                     inputs.now_secs,
@@ -377,7 +434,7 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
             {
                 LeadState::Working
             }
-            Ok(false)
+            Ok(_)
                 if inputs.started
                     && inputs
                         .output_age_secs
@@ -385,8 +442,8 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
             {
                 LeadState::Working
             }
-            Ok(false) if inputs.started => LeadState::Idle,
-            Ok(false) => LeadState::NotStarted,
+            Ok(_) if inputs.started => LeadState::Idle,
+            Ok(_) => LeadState::NotStarted,
         }
     };
 
@@ -407,6 +464,7 @@ pub fn summarize(inputs: LeadInputs) -> LeadBar {
 
     LeadBar {
         state,
+        automations_paused,
         tabs: u32::try_from(inputs.tabs).unwrap_or(u32::MAX),
         approvals,
         first_request,
@@ -596,9 +654,9 @@ mod tests {
             (LeadState::Idle, "idle"),
             (LeadState::Working, "working"),
             (LeadState::WaitingOnYou, "needs you"),
-            (LeadState::Paused, "paused"),
             (LeadState::Unknown, "unknown"),
             (LeadState::Error, "error"),
+            (LeadState::Disabled, "off on stable"),
         ];
         for (state, word) in words {
             assert_eq!(state.word(), word);
@@ -618,15 +676,7 @@ mod tests {
 
     #[test]
     fn state_tokens_round_trip() {
-        for state in [
-            LeadState::NotStarted,
-            LeadState::Idle,
-            LeadState::Working,
-            LeadState::WaitingOnYou,
-            LeadState::Paused,
-            LeadState::Unknown,
-            LeadState::Error,
-        ] {
+        for state in LeadState::ALL.into_iter().chain([LeadState::Disabled]) {
             assert_eq!(LeadState::from_token(state.token()), state);
         }
         assert_eq!(LeadState::from_token("future-state"), LeadState::Unknown);
@@ -637,6 +687,7 @@ mod tests {
         let started_at = 1_000;
         let bound_secs = 30 + HEADLESS_GRACE_SECS;
         let local = LeadLocal {
+            disabled: false,
             started: false,
             tabs: 0,
             launch_error: None,
@@ -699,6 +750,32 @@ mod tests {
         );
     }
 
+    /// The daemon's own Lead view must not turn a clamped-off Lead back on.
+    #[test]
+    fn disabled_bar_ignores_the_view_and_has_no_meters_or_error() {
+        let local = LeadLocal {
+            disabled: true,
+            started: false,
+            tabs: 0,
+            launch_error: None,
+            output_age_secs: None,
+            quiet_grace_secs: 60.0,
+        };
+        let view = crate::view::LeadStatusView {
+            paused: Some(false),
+            headless_running: true,
+            approvals: Some(2),
+            ..Default::default()
+        };
+        for view in [None, Some(&view)] {
+            let bar = bar_from_view(view, &local, 1_000);
+            assert_eq!(bar, LeadBar::disabled());
+            assert_eq!(bar.state, LeadState::Disabled);
+            assert!(bar.lanes.is_none() && bar.spawns.is_none() && bar.error.is_none());
+            assert_eq!(bar.approvals_text(), None);
+        }
+    }
+
     #[test]
     fn headless_running_flag_is_working_without_a_run_row() {
         let view = crate::view::LeadStatusView {
@@ -707,6 +784,7 @@ mod tests {
             ..Default::default()
         };
         let local = LeadLocal {
+            disabled: false,
             started: false,
             tabs: 0,
             launch_error: None,
@@ -766,7 +844,7 @@ mod tests {
                     paused: Ok(true),
                     ..inputs()
                 },
-                LeadState::Paused,
+                LeadState::NotStarted,
             ),
             (
                 LeadInputs {
@@ -800,6 +878,70 @@ mod tests {
         input.pending = Ok(vec![req("THE-1", "review", 1_000)]);
         input.paused = Ok(true);
         assert_eq!(summarize(input).state, LeadState::WaitingOnYou);
+    }
+
+    #[test]
+    fn state_marks_and_words_are_distinct_in_every_tier() {
+        use crate::termcaps::{UnicodeLevel, glyphs};
+        let states: Vec<_> = LeadState::ALL
+            .into_iter()
+            .chain([LeadState::Disabled])
+            .collect();
+        for level in [UnicodeLevel::Full, UnicodeLevel::Basic, UnicodeLevel::Ascii] {
+            let g = glyphs(level);
+            for (i, a) in states.iter().enumerate() {
+                for b in &states[i + 1..] {
+                    assert_ne!(a.mark(g), b.mark(g), "{a:?} {b:?}");
+                    assert_ne!(a.word(), b.word(), "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pause_is_a_flag_not_a_state() {
+        let mut input = inputs();
+        input.paused = Ok(true);
+        input.started = true;
+        input.output_age_secs = Some(1.0);
+        let bar = summarize(input);
+        assert_eq!(bar.state, LeadState::Working);
+        assert!(bar.automations_paused);
+
+        let mut input = inputs();
+        input.paused = Ok(true);
+        let bar = summarize(input);
+        assert_eq!(bar.state, LeadState::NotStarted);
+        assert!(bar.automations_paused);
+
+        let mut input = inputs();
+        input.paused = Err("unreadable".to_string());
+        let bar = summarize(input);
+        assert_eq!(bar.state, LeadState::Unknown);
+        assert!(!bar.automations_paused);
+
+        let local = LeadLocal {
+            disabled: false,
+            started: true,
+            tabs: 1,
+            launch_error: None,
+            output_age_secs: None,
+            quiet_grace_secs: 60.0,
+        };
+        let view = crate::view::LeadStatusView {
+            paused: Some(true),
+            ..Default::default()
+        };
+        let bar = bar_from_view(Some(&view), &local, 1_000);
+        assert_eq!(bar.state, LeadState::Idle);
+        assert!(bar.automations_paused);
+    }
+
+    #[test]
+    fn start_cta_falls_back_to_click() {
+        assert_eq!(start_cta(Some("Alt i")), "Alt i to start");
+        assert_eq!(start_cta(Some("")), "click to start");
+        assert_eq!(start_cta(None), "click to start");
     }
 
     #[test]

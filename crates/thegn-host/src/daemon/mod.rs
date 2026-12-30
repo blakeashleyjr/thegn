@@ -32,9 +32,11 @@ pub(crate) mod info_rows;
 pub(crate) mod iroh_advert;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
+pub(crate) mod lifecycle_record;
 pub(crate) mod native_actions;
 pub(crate) mod native_connections;
 pub(crate) mod native_rows;
+pub(crate) mod outage;
 pub(crate) mod pipeline_reaper;
 pub(crate) mod pipeline_retry;
 pub(crate) mod plugins_status;
@@ -1575,6 +1577,31 @@ fn relay_policy_from_config(
     }
 }
 
+/// The `/ready` reason while no configured relay is connected. It names each
+/// custom relay by host and port only: the health listener is unauthenticated,
+/// and config validation already refuses URLs that carry credentials.
+#[cfg(feature = "iroh")]
+fn relay_not_connected_reason(policy: &thegn_svc::control::iroh::RelayPolicy) -> String {
+    use thegn_svc::control::iroh::RelayPolicy;
+
+    let relays = match policy {
+        RelayPolicy::Custom(urls) => urls
+            .iter()
+            .map(|url| {
+                format!(
+                    "{}:{}",
+                    url.host_str().unwrap_or("unknown"),
+                    url.port_or_known_default().unwrap_or(443)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        RelayPolicy::N0 => "n0 public relays".to_string(),
+        RelayPolicy::Disabled => "relays disabled".to_string(),
+    };
+    format!("configured Iroh relay is not connected ({relays})")
+}
+
 fn registry_control_origin(
     transport: &thegn_core::config_daemon::ServeTransportPolicy,
     actual_bind_port: u16,
@@ -1636,6 +1663,61 @@ fn direct_invitation_command(
 #[cfg(feature = "iroh")]
 fn shell_quote_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Print the peer id, addresses and invitation command of the Iroh listener.
+#[cfg(feature = "iroh")]
+fn announce_iroh_control(
+    address: &iroh::EndpointAddr,
+    policy: &thegn_svc::control::iroh::RelayPolicy,
+) -> Result<()> {
+    let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
+    let relay_urls: Vec<String> = address.relay_urls().map(ToString::to_string).collect();
+    if *policy == thegn_svc::control::iroh::RelayPolicy::Disabled {
+        thegn_core::outln!("direct Iroh control peer: {}", address.id);
+    } else {
+        thegn_core::outln!("Iroh control peer: {} (relay mode)", address.id);
+    }
+    for address in &addresses {
+        thegn_core::outln!("  direct address: {address}");
+    }
+    for relay_url in &relay_urls {
+        thegn_core::outln!("  relay URL: {relay_url}");
+    }
+    if !addresses.is_empty() || !relay_urls.is_empty() {
+        thegn_core::outln!(
+            "create a protected direct invitation: {}",
+            direct_invitation_command(
+                &std::env::current_exe().context("resolve current CLI executable")?,
+                &thegn_core::profile::name(),
+                &address.id.to_string(),
+                &addresses,
+                &relay_urls,
+                admin_wrapper_from_env().as_deref(),
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Publish the live Iroh address so `pair phone` can use the running daemon.
+#[cfg(feature = "iroh")]
+fn publish_iroh_advert_for(
+    db: &Arc<Mutex<thegn_core::db::Db>>,
+    daemon_id: &str,
+    scope: &str,
+    address: &iroh::EndpointAddr,
+) {
+    let advert = iroh_advert::ServingIroh {
+        daemon_id: daemon_id.to_owned(),
+        endpoint_id: address.id.to_string(),
+        addresses: address.ip_addrs().map(ToString::to_string).collect(),
+        relay_urls: address.relay_urls().map(ToString::to_string).collect(),
+    };
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(error) = iroh_advert::publish(&db, scope, &advert) {
+        tracing::warn!(target: "thegn::daemon", %error, "could not publish the Iroh control endpoint; `thegn pair phone` will need --endpoint-id");
+    }
 }
 
 /// `[lead] token_ttl_secs` for a listener's sliding Lead-token refresh; `0`
@@ -1866,6 +1948,12 @@ async fn run(
     let legacy_scope = state_dir.to_str();
     {
         let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Before any sweep deletes them: a row whose process is gone was never
+        // torn down (THE-4618).
+        lifecycle_record::record_vanished(
+            &dead_scope_rows(&*db, &scope, legacy_scope, pid_alive),
+            now_ms(),
+        );
         if let Some(reason) =
             startup_registry_block_after_sweep(&*db, &scope, legacy_scope, pid_alive)?
         {
@@ -2105,7 +2193,14 @@ async fn run(
         endpoint: std::sync::RwLock::new(ep.display()),
         workers: Default::default(),
         shares: Default::default(),
+        lifecycle: Default::default(),
     });
+    lifecycle_record::append(&svc.lifecycle.start(
+        &daemon_id,
+        daemon_row.pid,
+        &daemon_row.version,
+        daemon_row.started_at,
+    ));
     // The view publisher builds topics through the service it lives in.
     svc.views
         .bind(Arc::new(views::ServiceBuilder(Arc::downgrade(&svc))));
@@ -2197,7 +2292,13 @@ async fn run(
         // SIGTERM/SIGINT (console-close on Windows) → the same graceful-shutdown
         // path as the shutdown RPC, so `kill <daemon>` still deregisters and
         // unlinks the socket.
-        crate::platform::spawn_shutdown_notifier(shutdown.clone(), shutdown_signal);
+        let signalled = svc.clone();
+        crate::platform::spawn_shutdown_notifier(shutdown.clone(), async move {
+            let signal = shutdown_signal.await;
+            signalled
+                .lifecycle
+                .cause(lifecycle_record::Reason::from_signal(signal));
+        });
         // Heartbeat (registry freshness for discovery).
         tokio::spawn(heartbeat_loop(db.clone(), daemon_id.clone()));
         // Lease bookkeeping: idle/busy transitions + expiry reaping.
@@ -2290,6 +2391,10 @@ async fn run(
         ));
         let app = thegn_svc::control::http::normalize_assembled_router(app);
 
+        // The health listener starts before the control listeners, so `/ready`
+        // stays 503 until the end of startup sets this.
+        let control_serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE,
         // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
         // is plaintext: direct mode is loopback-only; declared TLS termination and
@@ -2356,95 +2461,48 @@ async fn run(
             let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
             let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
+            // The health listener starts before the Iroh setup, so `/ready` can
+            // report a relay that is down at boot. The probe reads "not
+            // connected" until the endpoint below is bound.
             #[cfg(feature = "iroh")]
-            let mut relay_probe = health::probe(health::Check::disabled);
-            #[cfg(not(feature = "iroh"))]
-            let relay_probe = health::probe(health::Check::disabled);
+            let relay_endpoint = Arc::new(std::sync::OnceLock::<iroh::Endpoint>::new());
             #[cfg(feature = "iroh")]
-            if let Some(policy) = iroh_policy {
-                let endpoint =
-                    thegn_svc::control::iroh::bind_control(direct_control_secret()?, &policy)
-                        .await?;
-                let relay_configured = policy != thegn_svc::control::iroh::RelayPolicy::Disabled;
-                let health_endpoint = endpoint.clone();
-                relay_probe = health::probe(move || {
-                    if !relay_configured {
-                        return health::Check::disabled();
-                    }
+            let relay_probe = {
+                let not_connected = iroh_policy
+                    .as_ref()
+                    .filter(|policy| **policy != thegn_svc::control::iroh::RelayPolicy::Disabled)
+                    .map(relay_not_connected_reason);
+                let relay_endpoint = relay_endpoint.clone();
+                health::probe(move || {
                     use iroh::Watcher as _;
-                    let mut watcher = health_endpoint.home_relay_status();
-                    if watcher.get().iter().any(|status| status.is_connected()) {
+                    let Some(not_connected) = &not_connected else {
+                        return health::Check::disabled();
+                    };
+                    let connected = relay_endpoint.get().is_some_and(|endpoint| {
+                        let mut watcher = endpoint.home_relay_status();
+                        watcher.get().iter().any(|status| status.is_connected())
+                    });
+                    if connected {
                         health::Check::ready()
                     } else {
-                        health::Check::failed("configured Iroh relay is not connected")
+                        health::Check::failed(not_connected.as_str())
                     }
-                });
-                let address = thegn_svc::control::iroh::control_address(&endpoint, &policy).await?;
-                let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
-                let relay_urls: Vec<String> =
-                    address.relay_urls().map(ToString::to_string).collect();
-                {
-                    let advert = iroh_advert::ServingIroh {
-                        daemon_id: daemon_row.daemon_id.clone(),
-                        endpoint_id: address.id.to_string(),
-                        addresses: addresses.clone(),
-                        relay_urls: relay_urls.clone(),
-                    };
-                    let db = db.lock().expect("daemon db lock");
-                    // Only the `pair phone` defaults depend on this record.
-                    if let Err(error) = iroh_advert::publish(&db, &daemon_row.scope, &advert) {
-                        tracing::warn!(target: "thegn::daemon", %error, "could not publish the Iroh control endpoint; `thegn pair phone` will need --endpoint-id");
-                    }
-                }
-                if policy == thegn_svc::control::iroh::RelayPolicy::Disabled {
-                    thegn_core::outln!("direct Iroh control peer: {}", address.id);
-                } else {
-                    thegn_core::outln!("Iroh control peer: {} (relay mode)", address.id);
-                }
-                for address in &addresses {
-                    thegn_core::outln!("  direct address: {address}");
-                }
-                for relay_url in &relay_urls {
-                    thegn_core::outln!("  relay URL: {relay_url}");
-                }
-                if policy == thegn_svc::control::iroh::RelayPolicy::N0 {
-                    thegn_core::outln!(
-                        "WARNING: serve.iroh.relay = \"n0\" uses n0's public third-party relays; they see connection metadata (IP addresses, timing, volume) but not content"
-                    );
-                }
-                if !addresses.is_empty() || !relay_urls.is_empty() {
-                    thegn_core::outln!(
-                        "create a protected direct invitation: {}",
-                        direct_invitation_command(
-                            &std::env::current_exe().context("resolve current CLI executable")?,
-                            &thegn_core::profile::name(),
-                            &address.id.to_string(),
-                            &addresses,
-                            &relay_urls,
-                            admin_wrapper_from_env().as_deref(),
-                        )
-                    );
-                }
-                let shutdown_direct = shutdown.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = shutdown_direct.cancelled_owned() => {}
-                        result = thegn_svc::control::iroh::serve(endpoint, direct_state) => {
-                            if let Err(error) = result {
-                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
-                            }
-                        }
-                    }
-                });
-            }
+                })
+            };
+            #[cfg(not(feature = "iroh"))]
+            let relay_probe = health::probe(health::Check::disabled);
             if let Some(health_bind) = health_bind {
                 let db_probe = health::db_probe(db.clone());
                 let daemon_probe = {
                     let svc = svc.clone();
                     let shutdown = shutdown.clone();
+                    let control_serving = control_serving.clone();
                     health::probe(move || {
                         if shutdown.is_cancelled() {
                             return health::Check::failed("serve is shutting down");
+                        }
+                        if !control_serving.load(std::sync::atomic::Ordering::Acquire) {
+                            return health::Check::failed("control listeners are still starting");
                         }
                         if !svc.accepting.load(std::sync::atomic::Ordering::Acquire) {
                             return health::Check::failed("daemon is not accepting sessions");
@@ -2475,6 +2533,75 @@ async fn run(
                 thegn_core::outln!(
                     "health probe listening on {health_actual} (GET /health, /ready)"
                 );
+            }
+            #[cfg(feature = "iroh")]
+            if let Some(policy) = iroh_policy {
+                use thegn_svc::control::iroh as control_iroh;
+
+                let endpoint =
+                    control_iroh::bind_control(direct_control_secret()?, &policy).await?;
+                relay_endpoint.get_or_init(|| endpoint.clone());
+                if policy == control_iroh::RelayPolicy::N0 {
+                    thegn_core::outln!(
+                        "WARNING: serve.iroh.relay = \"n0\" uses n0's public third-party relays; they see connection metadata (IP addresses, timing, volume) but not content"
+                    );
+                }
+                match control_iroh::control_address(&endpoint, &policy).await {
+                    Ok(address) => {
+                        publish_iroh_advert_for(
+                            &db,
+                            &daemon_row.daemon_id,
+                            &daemon_row.scope,
+                            &address,
+                        );
+                        announce_iroh_control(&address, &policy)?;
+                    }
+                    // A relay outage degrades serve instead of ending it: local
+                    // admin, TCP and direct peers keep working, and the endpoint
+                    // keeps dialing the relay.
+                    Err(error) if error.is::<control_iroh::RelayUnreachable>() => {
+                        tracing::warn!(target: "thegn::daemon", %error, "Iroh relay unreachable at startup; serving without it");
+                        thegn_core::outln!(
+                            "WARNING: {error}; serving without the relay until it connects"
+                        );
+                        let endpoint = endpoint.clone();
+                        let shutdown = shutdown.clone();
+                        let db = db.clone();
+                        let daemon_id = daemon_row.daemon_id.clone();
+                        let scope = daemon_row.scope.clone();
+                        tokio::spawn(async move {
+                            let announced = tokio::select! {
+                                () = shutdown.cancelled_owned() => return,
+                                address = control_iroh::control_address_when_online(&endpoint, &policy) => {
+                                    address.and_then(|address| {
+                                        publish_iroh_advert_for(&db, &daemon_id, &scope, &address);
+                                        announce_iroh_control(&address, &policy)
+                                    })
+                                }
+                            };
+                            match announced {
+                                Ok(()) => {
+                                    tracing::info!(target: "thegn::daemon", "Iroh relay connected after startup");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "could not announce the Iroh control address");
+                                }
+                            }
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
+                let shutdown_direct = shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = shutdown_direct.cancelled_owned() => {}
+                        result = control_iroh::serve(endpoint, direct_state) => {
+                            if let Err(error) = result {
+                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
+                            }
+                        }
+                    }
+                });
             }
             let shutdown_tcp = shutdown.clone();
             tokio::spawn(async move {
@@ -2568,6 +2695,8 @@ async fn run(
         )
         .with_graceful_shutdown(shutdown.clone().cancelled_owned());
         let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(serve));
+        // Every startup step that can fail is done, and every control socket is bound.
+        control_serving.store(true, std::sync::atomic::Ordering::Release);
         // The drain deadline starts at shutdown, not at startup: serving runs
         // until cancellation, then open control connections get
         // CONTROL_DRAIN_DEADLINE to finish.
@@ -2608,6 +2737,10 @@ async fn with_daemon_teardown(
     // coordinator call ensures they share the same actor/process teardown as
     // the shutdown RPC before registry/lease state is retired.
     svc.shutdown_sessions().await;
+    // Written before the row goes, so a kill from here on is not "vanished".
+    if let Some(record) = svc.lifecycle.exit(now_ms()) {
+        lifecycle_record::append(&record);
+    }
     // The service's merge-queue workers (THE-3713) saw the cancel through
     // their probe; give a running gate or fold a bounded time to stop.
     match tokio::task::spawn_blocking(|| {
@@ -2735,6 +2868,39 @@ fn boot_sweep_targets(
         })
         .map(|r| r.daemon_id.clone())
         .collect()
+}
+
+/// Registry rows of this state directory whose process is gone, from the same
+/// bounded windows the startup sweeps delete from.
+fn dead_scope_rows(
+    store: &dyn ControlStore,
+    scope: &str,
+    legacy_scope: Option<&str>,
+    pid_alive: impl Fn(i64) -> bool,
+) -> Vec<DaemonRow> {
+    let cutoff = now_ms().saturating_sub(thegn_svc::control::client::DAEMON_HEARTBEAT_TTL_MS);
+    // A failed read loses the vanished evidence, never the start.
+    let unreadable = |error: &dyn std::fmt::Display| {
+        tracing::debug!(target: "thegn::daemon", %error, "could not read dead daemon rows");
+    };
+    let mut rows = match scoped_registry_rows(store, scope, legacy_scope) {
+        Ok(registry) => registry.rows,
+        Err(error) => {
+            unreadable(&error);
+            Vec::new()
+        }
+    };
+    for candidate in [Some(scope), legacy_scope.filter(|legacy| *legacy != scope)]
+        .into_iter()
+        .flatten()
+    {
+        match store.expired_daemons_in_scope(candidate, cutoff, MAX_SCOPE_REGISTRY_ROWS) {
+            Ok(expired) => rows.extend(expired),
+            Err(error) => unreadable(&error),
+        }
+    }
+    rows.retain(|row| !pid_alive(row.pid));
+    rows
 }
 
 /// The registry rows a starting daemon decides on: its own scope plus the legacy path scope (THE-295 slice f).
@@ -3176,6 +3342,7 @@ async fn idle_exit_loop(
         }
         let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
         if since.elapsed() >= idle_exit && close_admission_if_idle(&svc, seen_opens).await {
+            svc.lifecycle.cause(lifecycle_record::Reason::Idle);
             tracing::info!(target: "thegn::daemon", "idle for {:?}; exiting", idle_exit);
             shutdown.cancel();
             return;
@@ -3796,6 +3963,22 @@ mod tests {
         let error =
             super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");
         assert!(error.to_string().contains("relay_urls"), "{error}");
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn relay_not_connected_reason_names_every_custom_relay_host_and_port() {
+        use thegn_svc::control::iroh::RelayPolicy;
+
+        let policy = RelayPolicy::Custom(vec![
+            "https://relay-a.example.test".parse().unwrap(),
+            "https://relay-b.example.test:3340".parse().unwrap(),
+        ]);
+        let reason = super::relay_not_connected_reason(&policy);
+        assert!(
+            reason.ends_with("(relay-a.example.test:443, relay-b.example.test:3340)"),
+            "{reason}"
+        );
     }
 
     #[cfg(unix)]

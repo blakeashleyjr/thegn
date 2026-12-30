@@ -286,7 +286,8 @@ mod db_open_memo;
 /// instead of a full journal scan on every append (HUNT2-perf-core-38).
 /// v148: agent_dispatches.daemon_epoch, the boot epoch of the daemon hosting a run (THE-4042).
 /// v149: lead_events, the Lead control-call log behind `thegn lead log` (THE-4058).
-pub const SCHEMA_VERSION: i64 = 149;
+/// v150: agent_dispatches.launch_backend + launch_env, recorded with native_session_id at launch (THE-4640).
+pub const SCHEMA_VERSION: i64 = 150;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1332,6 +1333,7 @@ impl Db {
     /// which lets daemon workers release the service mutex before resolution.
     /// A read-only handle yields a read-only peer with the same immutable or
     /// WAL-aware mode.
+    #[track_caller]
     pub fn open_peer(&self) -> Result<Db> {
         if let Some(uri) = &self.memory_uri {
             let conn = Connection::open_with_flags(
@@ -1363,7 +1365,9 @@ impl Db {
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
+    #[track_caller]
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         refuse_real_state_write(path)?;
         // Only a missing file is absence. A directory, a dangling link or a
         // path that cannot be inspected is an error, not an empty store.
@@ -1966,6 +1970,24 @@ fn shared_db_path(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// Run SQLite's `quick_check` on `conn` and refuse a corrupt database with the
+/// recovery guidance. This is the uncached scan: callers decide whether to
+/// memoize it.
+fn check_integrity(conn: &Connection, file: &Path) -> Result<()> {
+    #[cfg(test)]
+    db_open_memo::count_integrity_check();
+    let verdict: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .with_context(|| format!("check state database integrity at {}", file.display()))?;
+    if verdict != "ok" {
+        anyhow::bail!(
+            "state database at {} is corrupt (quick_check: {verdict}); preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
     // These errors already carry the exact refusal and remedy. Wrapping them
     // would make ordinary `Display` show only generic open guidance and hide
@@ -2012,6 +2034,7 @@ fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
 impl Db {
     #[track_caller]
     pub fn open() -> Result<Db> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         // Timed for the loop-thread open counter (THE-179). Only opens on the
         // render/input thread are recorded — those are the ones that can freeze
         // a frame, since SQLite's `busy_timeout` here is 5 SECONDS. Off the loop
@@ -2102,16 +2125,19 @@ impl Db {
     /// (dir creation + on-disk connection + migration) without mutating the
     /// process-global `XDG_STATE_HOME`. Used by tests and by host integration
     /// tests across the workspace, hence `pub`.
+    #[track_caller]
     pub fn open_at(path: &std::path::Path) -> Result<Db> {
         Self::open_at_with_busy_timeout(path, std::time::Duration::from_millis(5000))
     }
 
     /// Open a file-backed database with a caller-bounded SQLite busy timeout.
     /// This is used by deadline-sensitive background work such as lease renewal.
+    #[track_caller]
     pub fn open_at_with_busy_timeout(
         path: &std::path::Path,
         busy_timeout: std::time::Duration,
     ) -> Result<Db> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         refuse_real_state_write(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
@@ -2167,10 +2193,12 @@ impl Db {
 
     /// Explicit-path form of [`Self::open_compatible`], used by the
     /// compatibility matrix and by callers operating on a named state file.
+    #[track_caller]
     pub fn open_compatible_at(
         path: &std::path::Path,
         operation: SchemaOperation,
     ) -> Result<Option<CompatibleDb>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             refuse_real_state_write(path)?;
         }
@@ -2251,7 +2279,9 @@ impl Db {
     /// Unlike [`Self::open_read_only_at`], this may use existing WAL/SHM
     /// sidecars so a real migration preflight sees the latest target rows. It
     /// still performs no schema initialization, migration, or startup prune.
+    #[track_caller]
     pub fn open_read_only_wal_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
@@ -2282,7 +2312,9 @@ impl Db {
     /// whose dry-run contract is strictly read-only. An absent file is
     /// represented as `None` so callers can inspect an empty, not-yet-created
     /// target without manufacturing a database.
+    #[track_caller]
     pub fn open_read_only_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
@@ -2367,12 +2399,21 @@ impl Db {
     }
 
     /// Read-only counterpart to [`Db::open`] for dry-run command paths.
+    #[track_caller]
     pub fn open_read_only() -> Result<Option<Db>> {
         Self::open_read_only_at(&db_path())
     }
 
+    /// Run an uncached `quick_check` on this connection. Diagnostic and
+    /// maintenance commands call this after opening, because the per-process
+    /// memo used by ordinary opens never applies to them. It only reads.
+    pub fn verify_integrity(&self, file: &std::path::Path) -> Result<()> {
+        check_integrity(&self.conn, file)
+    }
+
     /// Read the current state DB without creating, migrating, pruning, or
     /// changing its journal mode.
+    #[track_caller]
     pub fn open_read_only_current() -> Result<Option<Db>> {
         Self::open_read_only_current_at(&db_path())
     }
@@ -2499,26 +2540,32 @@ impl Db {
             );
         }
 
-        // Schema verification can be memoized, but `quick_check` must run on
-        // every open: another process can corrupt a data page in place while
-        // leaving the schema stamp readable.
+        // Schema-shape probes and `quick_check` are each memoized per
+        // `VerificationKey` (freshly resolved identity of the opened file + schema
+        // version + schema cookie), once per process. The key comes from the opened
+        // path, never the cached lease path, so a retargeted alias cannot borrow the
+        // previous file's memo. Full-init and migration opens, unshared paths and
+        // files without a reliable identity have no key and are checked on every
+        // open. In-place page corruption that leaves the schema cookie unchanged is
+        // detected by the next process (deliberate: THE-4144; quick_check reads
+        // every page and Db::open is called on hot paths).
         let verification_key = if open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && shared_path.is_some()
         {
             let schema_cookie: i64 =
                 conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-            shared_path.and_then(|path| {
-                db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
-            })
+            filesystem_path
+                .filter(|file| !file.as_os_str().is_empty())
+                .and_then(|file| {
+                    db_open_memo::VerificationKey::for_path(file, SCHEMA_VERSION, schema_cookie)
+                })
         } else {
             None
         };
-        let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
-            && ver == SCHEMA_VERSION
-            && verification_key
-                .as_ref()
-                .is_some_and(db_open_memo::is_verified);
+        let schema_verified = verification_key
+            .as_ref()
+            .is_some_and(db_open_memo::is_verified);
 
         if let Some(file) = filesystem_path.filter(|file| !file.as_os_str().is_empty()) {
             let metadata = std::fs::metadata(file).with_context(|| {
@@ -2528,18 +2575,20 @@ impl Db {
                 )
             })?;
             if metadata.len() > 0 {
-                #[cfg(test)]
-                db_open_memo::count_integrity_check();
-                let verdict: String = conn
-                    .query_row("PRAGMA quick_check", [], |row| row.get(0))
-                    .with_context(|| {
-                        format!("check state database integrity at {}", file.display())
-                    })?;
-                if verdict != "ok" {
-                    anyhow::bail!(
-                        "state database at {} is corrupt (quick_check: {verdict}); preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
-                        file.display()
-                    );
+                match &verification_key {
+                    Some(key) => db_open_memo::verify_integrity_once(key, || {
+                        check_integrity(&conn, file)?;
+                        // Memoize only if the path still names the identity that
+                        // was keyed before the scan.
+                        Ok(db_open_memo::VerificationKey::for_path(
+                            file,
+                            SCHEMA_VERSION,
+                            key.schema_cookie(),
+                        )
+                        .as_ref()
+                            == Some(key))
+                    })?,
+                    None => check_integrity(&conn, file)?,
                 }
             }
             if ver == 0 && metadata.len() > 0 {
@@ -2700,6 +2749,7 @@ impl Db {
                     crate::db_migrate::verify_v147_schema(&conn)?;
                     crate::db_migrate::verify_v148_schema(&conn)?;
                     crate::db_lead_events::verify_v149_schema(&conn)?;
+                    crate::db_migrate::verify_v150_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3483,6 +3533,7 @@ impl Db {
         crate::db_migrate::migrate_v147(&conn)?;
         crate::db_migrate::migrate_v148(&conn)?;
         crate::db_lead_events::migrate_v149(&conn)?;
+        crate::db_migrate::migrate_v150(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3625,6 +3676,7 @@ impl Db {
             crate::db_migrate::verify_v147_schema(&conn)?;
             crate::db_migrate::verify_v148_schema(&conn)?;
             crate::db_lead_events::verify_v149_schema(&conn)?;
+            crate::db_migrate::verify_v150_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {

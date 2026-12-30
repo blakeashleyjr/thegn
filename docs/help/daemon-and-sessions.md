@@ -26,10 +26,37 @@ names the redacted reason and says it will not survive closing thegn. If a
 saved pane session cannot be reattached, a fresh pane opens and the notice
 says its previous process and scrollback were not restored. Each kind of
 notice is posted once per run, while the compositor is active.
+If the local pane daemon itself dies while thegn is open, thegn starts one
+replacement and every affected pane reopens in place with a fresh shell; splits
+keep their layout. The processes in the old sessions are gone. The status line
+says so once, for example "pane daemon stopped unexpectedly; 2 sessions lost",
+with the daemon's exit reason when one was recorded. If the replacement cannot be
+started, panes opened in this run continue in-process, and thegn does not try
+again until a pane daemon is running. A remote daemon is never restarted this
+way.
 On the dev channel, a restored remote pane whose SSH-over-WebSocket or
 provider exec attach fails and takes another launch path also gets a notice
 once per kind per run. It says the pane may not be connected to the remote
 environment or session; the notice and log include the redacted reason.
+
+## Control the daemon
+
+thegn starts the daemon when a pane first needs it. To control it yourself:
+
+- `thegn daemon start` starts it in the background, or says it is already
+  running.
+- `thegn daemon status` shows its pid, version, uptime, live sessions and last
+  recorded exit. It exits 1 when none is running. Only an unclean exit is
+  recorded, and the next daemon to start clears that record.
+- `thegn daemon restart` stops it and starts it again. This ends every session
+  it hosts, so it asks first when any are live; `--yes` skips the question, and
+  without a terminal it refuses unless you pass `--yes`. Run it from a terminal
+  outside thegn. It does not replace a `thegn serve` daemon: restart that
+  command instead.
+
+`thegn agent run` starts the daemon if none is running. It refuses, and says
+why, when `[daemon] enabled` is false, when `THEGN_NO_DAEMON` is set, or inside
+a sandbox. `thegn daemon start` works even with `[daemon] enabled = false`.
 
 `thegn daemon stop` stops every pane daemon this state directory knows about
 (registered current and pre-upgrade daemons, the configured socket, and a live
@@ -61,6 +88,14 @@ and its pre-upgrade scope. If that older scope is larger, startup removes dead
 rows among the checked batch and checks again. If rows remain unchecked, it
 refuses to start and asks you to retry so the next batch can be swept; stop
 any old daemon that is still running.
+
+Every daemon records its start and its exit in
+`daemon-lifecycle.jsonl` in the state directory, whatever `[log]` says.
+An exit record gives the reason (`rpc`, `idle`, `sigterm`, `sigint` or `error`), the live session count and the uptime.
+When a start finds a registered daemon whose process is gone, it records that the daemon vanished without teardown, with its last heartbeat.
+If a client is still running when the daemon it spawned exits non-zero or on a signal, it records that status too.
+The file is rotated to one backup at 64 KiB.
+`thegn doctor` prints the most recent exit as `last exit`.
 
 After starting a pane daemon, thegn waits up to 3 seconds for it to answer and
 reports an error if it does not. A daemon that cannot acquire its control-socket
@@ -405,13 +440,28 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   `session`, `row`, `dispatch_run`, `env`, `status`, `exit_code`,
   `output_tail` and `duration_ms`; `dispatch_run` identifies the issue,
   session, row and run generation when tracking is enabled, and `status` is
-  `exited` or `timeout`. With `--track`, the observed exit closes
+  `exited`, `timeout`, `unreachable` or `daemon_lost`. With `--track`, the observed exit closes
   the row too — `dispatch <row> done` after exit 0, `dispatch <row> failed`
   otherwise; a timeout leaves the row running with the session. The close is
   fenced on the run that opened it, so a republished session or a supervisor
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- If the observer loses its stream, `--wait` reattaches with a growing delay
+  (up to 5 seconds) until the same `--timeout`, so a brief drop does not change
+  the result. Two outcomes are left, both with exit code 2 and, under `--json`,
+  the usual object (`session` and `row` included) plus `error` and `message`:
+  - `"error": "daemon_lost"` (`status` `daemon_lost`): the local daemon process
+    that hosted the session has ended, and the session stayed missing for 10
+    seconds. Sessions end with their daemon, so the agent did not finish. A
+    tracked row closes `failed`, `--pull` still runs, and the machine is stopped
+    unless a live session uses the worktree.
+  - `"error": "daemon_unreachable"` (`status` `unreachable`): the daemon could
+    not be reached by the deadline, refused the token, or did not list the
+    session for 10 seconds although it is not known to have ended. A remote
+    daemon is never reported as lost. The session may still be running, so this
+    is handled like a timeout: the row stays running and the machine is stopped
+    once the session exits.
 - If the bounded tail contains a failed Codex command event with the complete
   bubblewrap capability bootstrap diagnostic, `--wait` prints a warning that
   task completion is unverified even when the harness exits 0. `--json` adds
@@ -495,16 +545,18 @@ machine (or another window) can attach.
 
 1. `thegn serve` starts the listener — `127.0.0.1:5380` by default.
 2. `thegn pair new --scope read,write` mints a **single-use** pairing URL.
-   The code is printed **once**; only its hash is stored.
+   The code is printed **once**; only its hash is stored. Use
+   `--preset tui` instead of `--scope` for a terminal UI client.
 3. The client redeems the URL for a token.
 
 When `[serve] health_bind` is set, `thegn serve` opens a second,
 unauthenticated listener that serves only `GET /health` and `GET /ready`. It is
 isolated from the control API, browser bundle, and pairing routes, so it
 cannot expose privileged routes or credentials. `/health` is liveness;
-`/ready` returns HTTP 503 unless the state database answers, the daemon is
-accepting sessions, and any configured Iroh relay is connected. Bind it only
-on a private interface.
+`/ready` returns HTTP 503 unless the state database answers, the control
+listeners have started, the daemon is accepting sessions, and any configured
+Iroh relay is connected. While no relay is connected, the response names each
+custom relay's host and port. Bind it only on a private interface.
 
 `thegn pair list` shows every pairing, its device kind (`phone`, or `-` for
 an ordinary token) and its state; `--json` also reports the device policy and

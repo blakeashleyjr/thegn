@@ -55,26 +55,26 @@ the composed GUI view natively (its audited route stays `HostOnly`).
 
 ### Native equivalents and partial implementations of the last Local, Session and Catalog rows
 
-The GUI implements 137 of the 171 ids. The eight that closed the Local, Session
+The GUI implements 136 of the 171 ids. The eight that closed the Local, Session
 and Catalog routes needed no new daemon verb and no new `SessionOp`, and every
 route stands as audited. The count is stated in three parts, because "implemented"
 covers three different things:
 
 | Route            | Implemented | Total   |
 | ---------------- | ----------- | ------- |
-| `Local`          | 52          | 60      |
+| `Local`          | 51          | 60      |
 | `Session`        | 49          | 51      |
 | `Catalog`        | 27          | 31      |
 | `CatalogMissing` | 1           | 13      |
 | `HostOnly`       | 8           | 16      |
-| **Total**        | **137**     | **171** |
+| **Total**        | **136**     | **171** |
 
-| Kind                       | Count | Ids                                                                                 |
-| -------------------------- | ----- | ----------------------------------------------------------------------------------- |
-| Implemented                | 137   | every id in the table above                                                         |
-| of which native equivalent | 4     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`                    |
-| of which partial           | 6     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info` |
-| The TUI's own, in full     | 127   | the rest                                                                            |
+| Kind                       | Count | Ids                                                                                                                                 |
+| -------------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented                | 136   | every id in the table above                                                                                                         |
+| of which native equivalent | 7     | `toggle-recorder`, `setup-wizard`, `enter-replay`, `export-cast`, `apply-layout`, `import-layout`, `export-layout`                  |
+| of which partial           | 8     | `search-global`, `files-drawer`, `yazi`, `drawer-cycle`, `drawer-pick`, `open-info`, `new-worktree-from-template`, `toggle-sidebar` |
+| The TUI's own, in full     | 121   | the rest                                                                                                                            |
 
 - `sandbox-profile` (`Catalog`, `worktrees.sandbox_profile_set`; **implemented**):
   the pin is read first (`worktrees.sandbox_profile`, read scope) and the picker
@@ -113,28 +113,51 @@ covers three different things:
   with a per-launch token and rejects stale launch replies. Hiding detaches this
   client and leaves the recorded process available for reopen. A reducer release
   with `Kill` ends the process, while `Detach` preserves it. Focus belongs to this
-  GUI client. Limits: a fixed pair of occupants (the file manager running `yazi`
-  and lazygit), with no configured `[[tools]]` catalog; no shared daemon pane
-  identity or concurrent cross-client launch guard; no authority-side effective
-  isolation check (the GUI only reads its own profile view); no private
-  file-manager config or systemd memory containment; a missing program shows an
-  error in the pane rather than the TUI's shell fallback; and `files-drawer` has
-  only its leader form because `Ctrl+Alt+F` is GUI file search.
+  GUI client. Limits: two fixed occupants (the file manager `yazi`, and
+  `lazygit`), whose commands come from the `[[tools]]` entries of those names
+  through `launch.open`, but no other `[[tools]]` entry can be an occupant; an
+  occupant with no entry is refused; no shared daemon pane identity or concurrent
+  cross-client launch guard; no private file-manager config or systemd memory
+  containment; a missing program shows an error in the pane rather than the TUI's
+  shell fallback; and `files-drawer` has only its leader form because `Ctrl+Alt+F`
+  is GUI file search.
+- `apply-layout`, `import-layout` (`Session`, `ApplyLayout`) and `export-layout`
+  (`Local`; **native equivalent**): apply offers the GUI's built-in presets
+  (`LAYOUT_PRESETS`), never a saved layout. Export copies the focused tab's split
+  tree (`CenterTree` JSON) to the clipboard, and import applies such JSON from the
+  clipboard. The TUI's saved layouts (DB, `queue_apply_layout`) and its
+  `LayoutSpec` files, which carry each pane's command, are neither read nor
+  written. The real fix is THE-2513 (layout verbs on top of `session.apply`).
+- `new-worktree-from-template` (`Catalog`, `worktrees.create`; **partial**): the
+  picker lists the configured templates and passes `template` on
+  `worktrees.create`. The daemon takes only the template's `base` from it. Its
+  branch prefix, sandbox and agent, and the TUI's post-create step (the layout,
+  commands or preset, and the pins), are not applied.
+- `new-tab`, splits, `lazygit`, `editor` (`Session`): a pane opened in a worktree
+  goes through `launch.open` (`shell`, `tool:<name>`), so the daemon applies the
+  worktree's launch policy, placement and identity. It needs the `exec` scope;
+  without it the pane and a toast say so and nothing opens. A tool with no
+  `[[tools]]` entry is refused, with the entry to add. It never falls back to raw
+  argv on the host: `worktrees.sandbox_profile` reports only the pin, and an
+  inherited profile or a zone floor can still make the worktree sealed. Limit: a
+  pane with no worktree (the terminals group, a pin) is still raw argv.
+- `toggle-sidebar` (`Local`; **partial**): show or hide only (in a narrow window, a
+  focus toggle). There is no rail mode, and the state belongs to this window: it is
+  not persisted as `sidebar_mode`. The fix is tracked as GP-06.
 
 #### Owner decisions on the drawer (not code)
 
 - **Sealed worktrees (D4).** The daemon runs a raw-argv session on the host,
-  outside the worktree's sandbox. Conservative default until decided: the GUI reads
-  the isolation profile before a launch and refuses the drawer when the worktree is
-  sealed or the read fails ("Drawers run on the host; not available in a sealed
-  worktree"). **The TUI has the same gap**: its drawer spawns the manager locally,
-  unsandboxed, in a sealed worktree. The proper fix is daemon-side (refuse raw
-  opens of a sealed worktree, or a daemon-resolved drawer program kind that applies
-  the profile).
-- **Effective isolation owner decision.** The GUI's profile read does not
-  establish the effective inherited worktree policy at the shared launch
-  authority. A parity-lead decision and daemon-side enforcement are still needed
-  before GUI and TUI drawer launches can share this route safely.
+  outside the worktree's sandbox. The GUI no longer sends one for a worktree: its
+  shells, tool tabs and drawer launch by catalog id, and an occupant with no
+  `[[tools]]` entry is refused. **The TUI still has the gap**: its drawer spawns the
+  manager locally, unsandboxed, in a sealed worktree. The proper fix for other
+  clients is daemon-side (refuse raw opens of a sealed worktree, or a
+  daemon-resolved drawer program kind that applies the profile).
+- **Effective isolation owner decision.** No reply reports a worktree's effective
+  isolation, only its pin. A parity-lead decision and daemon-side enforcement are
+  still needed before the TUI drawer can share the GUI's route, or an unconfigured
+  tool can run on the host where that is allowed.
 - **Containment and the file-manager seam (D5).** A daemon drawer program kind that
   runs the TUI's `resolve_launch` and `contain_drawer_argv`.
 - **Warm or killed on hide (D8).** Kill on hide is closest to the TUI (its pool
@@ -754,3 +777,6 @@ original 158. All 11 are judgement calls, not yet audited arm by arm:
 - `mark-unread`, `open-keys`, `open-logs`, `open-repo-map`, `palette-content`,
   `palette-files`, `placement-explain`, `placement-plan`: Local (overlays,
   pickers and per-client sidebar presentation).
+
+THE-4070 later added `lead-approvals`: Local (it widens this client's System
+scope and focuses its Notifications panel). The GUI does not implement it yet.

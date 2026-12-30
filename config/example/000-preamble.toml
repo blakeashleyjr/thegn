@@ -1,0 +1,97 @@
+# thegn config — copy to ~/.config/thegn/config.toml and edit.
+#:schema https://raw.githubusercontent.com/blakeashleyjr/thegn/main/docs/api/config-v1.json
+# All keys are optional (sane defaults apply). Home-manager users get this
+# generated automatically from programs.thegn.
+# Numeric duration maxima: polling cadences 31 days; other durations ten
+# 365-day years, in each key's documented units. Existing zero/floor semantics
+# still apply. See docs/duration-policy.md for strict checks and runtime recovery.
+
+# ── Release channel ───────────────────────────────────────────────────────────
+# thegn ships in two channels. The regular (stable) build runs the AI-free
+# workspace shell — git/worktrees/panes/sidebar/panel, the command palette,
+# sessions, sandboxing, and the CLI merge/land/integrate queue. Stable admits
+# Kubernetes and provider environments plus the configured host pool. When
+# Iroh is compiled in, direct-Iroh commands share the stable `Remote` channel
+# gate. Individual surfaces may still restrict access; for example,
+# `thegn fleet` filters stable inventory to Sprites and Vercel. Plugin app tabs
+# and issue trackers are available in stable. Voice mode remains experimental
+# and disabled in stable even if `[voice]` is configured. The Lead agent
+# remains experimental except when in-app setup writes `[lead] preview = true`;
+# config resolution preserves that preview setting. The new sandbox backends
+# and related confinement, egress, plugin, preset, and escalation features are
+# experimental. `thegn doctor` lists each feature's channel status.
+# To enable the experimental subsystems, run the dev build (`nix run .#dev`,
+# installed as `thegn-dev`), the dev instance (`just live`), or set the root
+# `channel` key below. `thegn doctor` prints the resolved channel and which
+# features it allows. THEGN_CHANNEL cannot override an installed instance.
+
+# ── macOS ─────────────────────────────────────────────────────────────────────
+# Nothing here is a config key — these are the four things that bite on macOS
+# and are settable nowhere else. `thegn doctor` reports all of them.
+#
+#  1. OPTION MUST SEND ALT. thegn's primary chords are Alt-based (Alt-w, Alt-o,
+#     Alt-s, Alt-., every Ctrl-Alt toggle) and macOS composes characters with
+#     Option by default, so they type "∑" and read as dead keys. Set it in your
+#     TERMINAL, not here — Terminal.app: Settings → Profiles → Keyboard → "Use
+#     Option as Meta key"; Ghostty: macos-option-as-alt = true; Alacritty:
+#     [window] option_as_alt = "Both"; kitty: macos_option_as_alt yes. The
+#     profiles thegn ships (config/alacritty.toml, config/ghostty.config)
+#     already set it.
+#  2. KEEP XDG_STATE_HOME SHORT. The pane-daemon socket lives under it, and
+#     macOS caps a unix socket path at 104 bytes (Linux allows 108). thegn
+#     relocates the socket under $TMPDIR when it would overflow — but a launchd
+#     or scrubbed-ssh environment has no TMPDIR, and then it cannot.
+#  3. [sandbox] backend_chain INCLUDES "apple" — Apple's `container` CLI, which
+#     gives each container its own Linux VM (a real kernel boundary, unlike
+#     podman/docker's shared one). It needs `container system start`. podman and
+#     docker both need their VM running too (`podman machine start`,
+#     `colima start` or Docker Desktop); with none of them usable, enabled
+#     sandboxed panes refuse before opening a host process. Opt in with
+#     `isolation_floor = "off"`, `backend = "none"`, or the run-on-host choice.
+#  4. NO CPU CAPS. [sandbox] cpu / the aggregate cap are cgroup features; macOS
+#     has no equivalent, so they degrade to `nice` (soft) or nothing.
+
+# Where worktrees live (grouped per repo) and where remote URLs are cloned.
+worktrees_dir = "~/.thegn/worktrees"
+projects_dir = "~/code"
+
+# Compatibility: workspaces_dir, [workspace.<slug>],
+# confirm_delete_workspace, sidebar_workspace_sort, and
+# THEGN_WORKSPACES_DIR remain accepted for 3 stable releases. Canonical values
+# win when both spellings are present; removal is planned for the fourth stable
+# release after introduction.
+
+# Roots scanned by the project repo picker (new-project / bare `thegn`).
+# Defaults to [projects_dir] if omitted.
+repo_roots = ["~/code", "~/src"]
+repo_scan_depth = 5
+
+# Base ref for new worktrees: "auto" = current branch, else the repo default.
+base_branch = "auto"
+window_margin = 0
+# The dev instance (THEGN_CHANNEL=dev) defaults to "tgd/".
+branch_prefix = "tg/"
+# Optional sidebar folder for headlessly created worktrees (`wt new`).
+# An explicit `wt new --folder` takes precedence; omit this to leave them unfiled.
+# default_folder = "Agents"
+
+# Release channel of this instance: "stable" | "dev". Omit it for the default
+# (the stable instance runs stable, the dev instance runs dev). Read only from
+# this file, at startup: profile overlays, --config, --set and .thegn.toml do
+# not change the channel, and a THEGN_CHANNEL that disagrees is ignored.
+# channel = "dev"
+
+# Picker UI: "auto" | "gum" | "fzf" | "select"
+picker = "auto"
+
+# Worktree location: "global" | "in_repo" (<repo>/.worktrees)
+worktree_mode = "global"
+
+# Auto branch naming: "words" (tg/brisk-otter) | "numbered" (tg/pane-1)
+name_scheme = "words"
+
+# Remove the worktree automatically when its pane closes.
+auto_remove_worktree = false
+# Ask before destructive worktree actions (sidebar delete-from-disk).
+confirm_delete = true
+

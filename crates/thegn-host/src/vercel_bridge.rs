@@ -7,11 +7,13 @@
 //!
 //! - **Capture** (stdin not a tty): chrome git/fs reads. `run_exec` under
 //!   [`Wake::Never`]; a stopped sandbox exits [`EXIT_STOPPED`] with
-//!   [`STOPPED_LINE`] on stderr, so a read never buys compute. No keep-alive.
+//!   [`STOPPED_LINE`] on stderr, so a read never buys compute: `run_exec` makes
+//!   no keep-alive check under `Never`, however slow the read.
 //! - **TTY** (panes, daemon headless sessions): raw mode, `open_exec` (the
 //!   `/interactive` PTY), else `open_stream` with [`STREAM_NOTICE`] once.
 //!   While the session runs, the `thegn-vx-keep` thread extends the Vercel
-//!   session timeout when due; it is the only extension timer anywhere.
+//!   session timeout when due. The only other extension timer is the one inside
+//!   a [`Wake::Allow`] `run_exec` (provisioning).
 //!   Vercel has no reattach: a stream lost without an exit means the remote
 //!   process is gone, so the bridge exits [`EXIT_STOPPED`] (75) with one line.
 //!

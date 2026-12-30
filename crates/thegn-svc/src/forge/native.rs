@@ -47,7 +47,7 @@ fn github_parts(identity: &ForgeRepoIdentity) -> Option<(String, String)> {
 /// path, not as a dependency). Returns `None` if no token is available.
 pub fn resolve_token() -> Option<String> {
     token_from(
-        |k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()),
+        |k| thegn_core::secret_env::var(k).filter(|v| !v.trim().is_empty()),
         gh_auth_token,
     )
 }
@@ -1019,7 +1019,7 @@ impl Probe for GithubNative {
     fn probe(&self) -> ProbeReport {
         let env_token = ["GH_TOKEN", "GITHUB_TOKEN"]
             .iter()
-            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+            .any(|k| thegn_core::secret_env::var(k).is_some_and(|v| !v.trim().is_empty()));
         let availability = if env_token {
             Availability::Ready
         } else {
@@ -1124,6 +1124,10 @@ const TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_TOKEN_BYTES: u64 = 16 * 1024;
 
 fn gh_auth_token() -> Option<String> {
+    thegn_core::remote_tripwire::note(
+        thegn_core::remote_tripwire::Forbidden::Forge,
+        std::panic::Location::caller(),
+    );
     let mut command = std::process::Command::new("gh");
     command.args(["auth", "token", "--hostname", "github.com"]);
     token_command(command, TOKEN_TIMEOUT)

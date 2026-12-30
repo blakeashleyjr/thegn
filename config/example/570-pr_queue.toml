@@ -1,0 +1,110 @@
+# ── PR queue (team mode) ────────────────────────────────────────────────────
+# The merge queue's counterpart for a SHARED repo. Where the merge queue folds
+# local branches onto a local target, the PR queue watches **pull requests** on
+# the forge: it polls each queued PR, works out what is blocking it (red checks,
+# a conflict with the base, requested changes), optionally hands that blocker to
+# an agent in the PR's own worktree, and lets the PR merge once it is green.
+#
+# The guarantee is the mirror of the merge queue's. There the agent never pushes
+# and thegn does the fold. Here the agent DOES push (that is the only way a pull
+# request advances) but never merges — by default thegn just switches on the
+# forge's own auto-merge, so branch protection, required reviews, and any
+# server-side merge queue stay in charge.
+#
+# OFF by default: this is the one part of the shell that makes network *writes*.
+# CLI: `thegn pr queue add|list|rm|clear|status|drain`.
+#
+# PER-REPO: like [merge_queue], these describe a *repository* — its review rules,
+# its merge style — so a repo that differs belongs in a
+# `[project.<slug>.pr_queue]` block (same all-Option overlay shape).
+# Native Windows rejects headless agent handoffs before any queue attempt;
+# `thegn config validate` warns when these settings are configured there.
+[pr_queue]
+enabled = false               # master switch; false ⇒ no polling, no command, no panel section
+poll_interval_secs = 60       # how often a queued PR's remote state is refreshed (floored at 15s
+                              #   so a typo can't hammer the forge's rate limit)
+auto_enqueue = "off"          # off | worktree — whether opening a PR from a worktree queues it.
+                              #   Off by default: a queued PR is one thegn may write to.
+watch = ["ci", "conflict", "review"]   # which blocker classes may wake the agent. A class left out
+                              #   is still tracked and displayed — it just never gets an agent.
+# On each existing poll (there is no second review timer), an explicitly queued
+# row whose `watch` includes "review" gets one durable task per unresolved
+# provider thread. The current `agent` role and `[pr_queue.prompts].review` are
+# captured in each bounded task; another comment on the same thread revises that
+# task in place. Nothing scans or watches every forge PR by default.
+#
+# The agent, exactly as in [merge_queue]: name an [[agents]] entry, or spell out
+# a command. Placeholders are shell-quoted, so write them BARE. With neither set,
+# blockers are reported but never fixed.
+agent = ""                    # e.g. "claude" — an [[agents]] name
+agent_command = ""            # e.g. 'claude -p {prompt}'; overrides `agent`
+agent_max_attempts = 2        # agent-dispatch cycles per PR before it is marked "needs_human"
+agent_timeout_secs = 900      # watchdog per agent invocation; 0 = 6-hour ceiling (not unbounded), >30 days clamps
+#
+# Run the fixing agent INSIDE the resolved sandbox. As in [merge_queue], the
+# queue floor can raise but never weaken the `[sandbox]` floor in force
+# (default: shared-kernel, refusing on a miss). With `agent_sandbox = false`,
+# fail-closed floors hold, explicit degrade floors label host runs, and an off
+# floor permits them. Set `[sandbox].isolation_floor` to `"off"` or disable the
+# sandbox to permit uncontained queue agents. A fail-closed floor miss or an
+# unbuildable sandbox is an INFRASTRUCTURE failure that HOLDS the PR and NEVER
+# marks it failed (the "don't blame a good branch" doctrine).
+agent_sandbox = false
+agent_isolation_floor = ""     # "" | shared-kernel | userspace-kernel | guest-kernel
+agent_on_floor_miss = "degrade"  # degrade | fail  (recommended: fail on Linux)
+#
+# Team safety. These are the rules that make an agent safe to point at a shared
+# repo, and the defaults assume you have colleagues:
+reset_attempts_on_push = true # with pause_on_foreign_push disabled, a new head commit refills the
+                              #   attempt budget. A PR lives for days, so a one-shot budget would
+                              #   exhaust once and stick forever. Only a head thegn did NOT create
+                              #   refills it, so an agent can't top up its own budget by pushing.
+pause_on_foreign_push = true  # if the head moved and thegn didn't move it, someone else pushed —
+                              #   stop and ask for a human rather than racing them
+own_prs_only = true           # never let the agent write to a PR you didn't author (watching and
+                              #   displaying someone else's PR is still fine)
+#
+# Merging. The default hands the decision to the forge on purpose.
+merge_mode = "auto_merge"     # auto_merge | thegn | ready
+                              #   auto_merge = switch on the forge's auto-merge; IT merges, under
+                              #                its own branch protection (the safe default)
+                              #   thegn      = thegn merges it directly when its own gates pass
+                              #   ready      = never merge; just mark it ready and tell you
+merge_method = "squash"       # squash | merge | rebase — strategy requested of the forge
+delete_branch_on_merge = true # ask the forge to delete the head branch after merging
+require_approval = true       # hold a PR until its review decision is approving. Merging unreviewed
+                              #   work is exactly what a team does not want automated.
+require_checks = true         # hold a PR until every check has passed
+#
+# Sidebar organization, same shape as [merge_queue]'s.
+organize_folders = true       # master switch for the folder automation
+queued_folder = "In review"   # file a worktree here when its PR is queued ("" ⇒ don't)
+failed_folder = "Needs attention"  # folder for a PR that needs a human ("" ⇒ leave it be)
+
+# ── Selected job runner ─────────────────────────────────────────────────────
+# `thegn job run <cargo-build|cargo-test>` snapshots the current worktree, pins
+# its digest, and runs the recipe on ONE explicitly selected runner: an
+# [env.<name>] whose provider is "sprites" or "vercel", or whose placement is
+# "ssh". Provider runners use their env's token reference and project binding;
+# SSH runners use the host-side SSH connection and builder capacity floors.
+# Empty = none selected (pass `--runner <env>`). `config validate` refuses an
+# unsupported runner.
+# [jobs]
+# runner = ""
+# admission_timeout_secs = 30   # a routed job waits this long for the runner to admit it,
+#                               # then fails closed (THEGN_JOB_LOCAL=1 runs it locally); 0 = no wait
+# attempt_deadline_secs = 1800  # longest one sprites/vercel attempt may run (floor 60); a ceiling
+#                               # on `--deadline`, whose own default is 1800
+# transfer_budget_secs = 900    # time to upload the snapshot, outside the deadline (floor 30).
+#                               # Vercel: deadline + transfer + 300 must fit 18000 (5 h) and the
+#                               # env's max_lifetime_secs. Per env: job_attempt_deadline_secs and
+#                               # job_transfer_budget_secs in [env.<name>.provider]
+#
+# Per-project binding: a trusted `[project.<slug>.jobs]` block overrides the
+# global runner for that project only (a repo's `.thegn.*` overlay cannot set
+# it). `thegn job route` shows the effective runner and why.
+# [project.my-repo.jobs]
+# runner = ""
+# route = "off"   # "auto": a terminal agent's bare `cargo build`/`cargo test` runs
+#                 # on the runner via the `thegn job shim-install` wrapper
+

@@ -394,6 +394,26 @@ pub(crate) fn handle_session_fallback(ctx: &mut crate::pty_drain::DrainCtx<'_>, 
     );
 }
 
+/// A pane's session died with the local daemon. The first pane of the outage
+/// to get here shows its one status; each marks itself so that its own fallback
+/// or exit, possibly many drains later, does not replace that status.
+pub(crate) fn apply_daemon_outage(
+    panes: &mut Panes,
+    model: &mut crate::chrome::FrameModel,
+    dirty: &mut bool,
+    id: u32,
+    outage: &crate::pane_recovery::DaemonOutage,
+) {
+    if let Some(pane) = panes.table.get_mut(&id) {
+        pane.set_lost_to_outage(true);
+    }
+    if let Some(status) = outage.publish() {
+        tracing::info!(target: "thegn::daemon", %status, "showing the pane daemon outage");
+        model.status = status;
+        *dirty = true;
+    }
+}
+
 /// Replace a fresh daemon pane whose local daemon could not be ensured.
 pub(crate) fn handle_daemon_open_failed(
     ctx: &mut crate::pty_drain::DrainCtx<'_>,
@@ -456,6 +476,8 @@ pub(crate) fn apply_session_fallback(
     let Some(p) = panes.table.get_mut(&id) else {
         return;
     };
+    let named_by_outage = p.lost_to_outage();
+    p.set_lost_to_outage(false);
     let restore = p.take_fallback_restore();
     let mut relaunch = None;
     let mut restored = false;
@@ -472,14 +494,18 @@ pub(crate) fn apply_session_fallback(
     // The two degrade shapes are honest and distinct: with a relaunch offer the
     // Enter hint stands; a scrollback repaint says what was restored; a bare
     // reopen (no persisted payload — the reconnect ladder's fresh session) just
-    // says the shell is new.
-    model.status = if relaunch.is_some() {
-        "Persistent session expired; press Enter to relaunch (Esc for a shell)".into()
-    } else if restored {
-        "Session died with the daemon — restored its last output into a fresh shell".into()
-    } else {
-        "Session died with the daemon — opened a fresh shell".into()
-    };
+    // says the shell is new. A pane lost to a daemon outage says nothing: the
+    // outage already has its one status, and a relaunch offer still shows in
+    // the pane itself.
+    if !named_by_outage {
+        model.status = if relaunch.is_some() {
+            "Persistent session expired; press Enter to relaunch (Esc for a shell)".into()
+        } else if restored {
+            "Session died with the daemon — restored its last output into a fresh shell".into()
+        } else {
+            "Session died with the daemon — opened a fresh shell".into()
+        };
+    }
     if visible.contains(&id) {
         dirty_panes.insert(id);
     }
@@ -599,6 +625,16 @@ mod tests {
             }
         }
 
+        fn lose(&mut self, id: u32, outage: &crate::pane_recovery::DaemonOutage) {
+            apply_daemon_outage(
+                &mut self.panes,
+                &mut self.model,
+                &mut self.dirty,
+                id,
+                outage,
+            );
+        }
+
         fn apply(&mut self, id: u32) {
             let visible = self.visible.clone();
             apply_session_fallback(
@@ -663,6 +699,38 @@ mod tests {
         assert_eq!(
             h.model.status,
             "Persistent session expired; press Enter to relaunch (Esc for a shell)"
+        );
+    }
+
+    /// Two panes of one outage recover in different drain calls, with another
+    /// status in between: the outage is published once, neither fallback says
+    /// anything of its own, and a later unrelated fallback does again.
+    #[test]
+    fn staggered_panes_of_one_outage_show_one_status() {
+        const OUTAGE: &str = "pane daemon stopped unexpectedly; 2 sessions lost";
+        let mut h = FallbackHarness::with_pane(9);
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        h.panes
+            .table
+            .insert(10, crate::pane::PtyPane::test_stream(ctrl_tx, 24, 80));
+        let outage = crate::pane_recovery::DaemonOutage::default();
+        outage.settle(2, None);
+
+        h.lose(9, &outage);
+        assert_eq!(h.model.status, OUTAGE, "shown when the loss is known");
+        assert!(h.dirty);
+        h.apply(9);
+        assert_eq!(h.model.status, OUTAGE);
+
+        h.model.status = "something newer".into();
+        h.lose(10, &outage);
+        h.apply(10);
+        assert_eq!(h.model.status, "something newer", "not published again");
+
+        h.apply(9);
+        assert_eq!(
+            h.model.status,
+            "Session died with the daemon — opened a fresh shell"
         );
     }
 
@@ -732,7 +800,7 @@ mod tests {
     /// `kill_sessions` is best-effort: against an unreachable daemon every
     /// kill fails and the landed count is 0 (no error, no panic). The
     /// kill→SessionExit happy path over the real router is already pinned by
-    /// `daemon::service::tests::ws_warm_attach_pipeline_over_a_real_socket`.
+    /// `daemon::service::tests::sessions::ws_warm_attach_pipeline_over_a_real_socket`.
     #[tokio::test]
     async fn kill_sessions_is_best_effort_against_an_unreachable_daemon() {
         use thegn_svc::control::client::{ControlAddr, ControlClient};

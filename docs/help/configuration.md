@@ -311,7 +311,8 @@ explicit: there is no placement fallback to another runner.
 An SSH environment can declare build-host capacity floors in its trusted
 `[env.<name>.builder]` table. `min_free_ram_mib` and `min_free_disk_mib` are
 minimum free RAM and disk in MiB; `max_load` is the maximum one-minute load
-average. Each value defaults to zero, which disables that floor. When enabled,
+average. `min_free_disk_mib` defaults to 10240 (10 GiB), even without the
+table; the other two default to zero. Zero disables a floor. When enabled,
 an unavailable measurement or a sample below a minimum (or at or above the load
 maximum) refuses admission after the job reaches the SSH builder's queue.
 The SSH runner uses the builder's shared queue with `max_heavy = 1`.
@@ -449,7 +450,7 @@ never from a repo overlay, and a change needs a restart.
 `[ui] confirm_quit = true` (default) makes `Ctrl-q` ask before the UI closes.
 The prompt defaults to Confirm. Press `Ctrl-q` again or `y` to confirm; `Down`
 or `j` selects Cancel, and `Enter` accepts the highlighted row. `n`, `q`,
-`Esc`, `Ctrl-c` or `Ctrl-g` cancels. Daemon-backed panes survive a quit either
+`Esc`, `Ctrl+c` or `Ctrl+g` cancels. Daemon-backed panes survive a quit either
 way. Set it to `false` to quit at once. A change applies the next time you
 press `Ctrl-q` (no restart needed).
 

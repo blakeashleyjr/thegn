@@ -57,6 +57,53 @@ be refused. Panes and the view stream MUST use the same resolved selection.
   `sidebar.v1`
 - **THEN** the TUI refuses the view stream with a message naming each missing
   feature and the thegn version the server needs
+- **AND** it checks again on a 30 second timer, so it connects once the server
+  offers the features
+
+### Requirement: The terminal UI reports an ended view stream
+
+While any view topic is wanted, the terminal UI SHALL show a status-bar banner
+whenever its view stream has ended, and SHALL clear it when a new stream is
+connected. A configuration diagnostic MUST stay visible beside that banner. A
+lost transport or a sequence gap MUST reconnect at once and say so. A clean end
+MUST be retried on a 30 second timer, and the retry MUST be cancelled when no
+view topic is wanted any more. A protocol failure, or a policy close other than
+a revocation, MUST show its own message and MUST NOT be retried on the timer. A
+close for a revoked or expired credential MUST NOT be retried automatically,
+neither on the timer nor by a configuration reload.
+
+#### Scenario: The service closes the stream
+
+- **WHEN** the service ends the view stream with a normal or going-away close
+- **THEN** the TUI keeps the last data, shows that the views are disconnected,
+  and retries on the timer
+
+#### Scenario: The connection is lost
+
+- **WHEN** the view stream's transport drops
+- **THEN** the TUI shows that it is reconnecting before the first attempt ends
+
+#### Scenario: The credential is revoked
+
+- **WHEN** the service closes the view stream because the pairing was revoked or
+  expired
+- **THEN** the TUI says that access was revoked and to re-pair
+- **AND** a later configuration reload neither reconnects nor replaces that
+  message
+
+#### Scenario: The peer breaks the stream contract
+
+- **WHEN** the view stream ends because the peer sent an invalid frame, such as
+  a second greeting
+- **THEN** the TUI says that the views stopped and to restart
+- **AND** it does not reconnect on the timer
+
+#### Scenario: The configuration is degraded during an outage
+
+- **WHEN** a configuration reload fails while the view stream is down
+- **THEN** the status bar shows both the view message and the configuration
+  diagnostic
+- **AND** recovery of the view stream removes only the view message
 
 ### Requirement: The graphical client is a paired thin client
 
@@ -320,6 +367,25 @@ they run in an interactive pane and are not sent to its program.
 - **THEN** the pane's visible screen is copied to the clipboard
 - **AND** the chord is not sent to the PTY
 
+### Requirement: The Android shell uses the system clipboard
+
+On Android the graphical client SHALL read and write the operating system's
+clipboard for paste and copy, off the event loop. The touch accessory row SHALL
+offer a Paste key that behaves as the ordinary paste action. A read or write
+that fails SHALL be reported to the user as a notice.
+
+#### Scenario: Paste text copied in another app
+
+- **WHEN** the user copies text in another app, returns to an interactive pane
+  and taps Paste in the accessory row
+- **THEN** the text is pasted into the focused pane
+- **AND** it is bracketed when the pane's program enabled bracketed paste
+
+#### Scenario: Copy a pane selection to another app
+
+- **WHEN** the user copies a pane selection
+- **THEN** the text is on the system clipboard and pastes into another app
+
 ### Requirement: The GUI selects and persists a local monospace family
 
 The GUI SHALL offer locally discovered monospace families through the
@@ -365,6 +431,30 @@ Expired typed input MUST be reported as discarded, and input whose application
 cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
 may be retried only when the daemon advertises `idempotency.v1`, using one key
 for that logical operation; unkeyed mutations MUST NOT be retried.
+On the native TCP, local IPC and Iroh transports, a refused WebSocket upgrade
+MUST be reported with the daemon's status, stable error code and message, as an
+ordinary call is. Reading its body MUST be bounded in size and by the connect
+deadline, and an incomplete body MUST NOT supply a stable error code. The
+browser WebSocket API hides the refused response, so the browser transport
+reports a connect failure instead.
+
+#### Scenario: A revoked token opens a stream
+
+- **WHEN** the daemon refuses an event or view socket with `unauthorized` over
+  the native TCP, local IPC or Iroh transport
+- **THEN** the client reports the token as rejected and stops retrying
+
+#### Scenario: A token awaiting approval opens the event stream
+
+- **WHEN** the daemon refuses the event socket with `pending_approval` over the
+  native TCP, local IPC or Iroh transport
+- **THEN** the client shows that it is waiting for approval and keeps retrying
+
+#### Scenario: A refused upgrade has an unusable body
+
+- **WHEN** the body of an upgrade refused over the native TCP, local IPC or Iroh
+  transport is oversized, stalled, cut short or not JSON
+- **THEN** the client still reports the HTTP status, without a stable error code
 
 #### Scenario: A phone returns from the background
 
@@ -473,3 +563,30 @@ attachments.
 - **WHEN** a frontend hides and reopens the worktree drawer
 - **THEN** the drawer keeps its selected occupant and daemon pane session
 - **AND** keyboard focus remains local to the frontend that moved focus
+
+### Requirement: The Android client survives a second activity
+
+The Android client SHALL stop its shell and let Android complete the destroy
+when its activity is destroyed. An activity that starts in a process whose
+shell has stopped SHALL be restarted in a new process. An activity SHALL NOT
+end the process while another activity's shell is running in it, and a repeated
+launch SHALL reuse the running activity. Starting the entry point in a process
+that already has a logger SHALL NOT panic. Orientation, screen size, smallest
+screen size, screen layout, density, font and locale changes SHALL be handled
+without recreating the activity.
+
+#### Scenario: Android destroys the activity in the background
+
+- **WHEN** the user leaves the app, Android destroys its activity, and the user
+  opens the app again
+- **THEN** the app starts in a new process and shows its window
+
+#### Scenario: The app is launched while it is running
+
+- **WHEN** the launcher or another app starts the activity again
+- **THEN** the running activity comes to the front and keeps its state
+
+#### Scenario: The app enters split screen
+
+- **WHEN** the user moves the app into split screen
+- **THEN** the same activity resizes and keeps its state

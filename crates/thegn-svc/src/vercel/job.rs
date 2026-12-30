@@ -57,16 +57,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thegn_cas::Digest;
-use thegn_core::fsperm::{PrivateDir, ensure_private_dir, open_private_dir, owned_by_current_user};
+use thegn_core::fsperm::PrivateDir;
 use thegn_core::vercel::admit;
 use thegn_core::vercel::api::LogLine;
 use thegn_core::vercel::ustar::TarEntry;
@@ -79,13 +77,17 @@ use super::VercelProvider;
 use super::client::WAIT_COMMAND_DEADLINE;
 use super::files::fits_tar;
 use crate::provider::{ProviderFiles, RemoteProvider, STDERR_TAIL_CAP, join_remote};
+pub use crate::selected_job::attempt::{AttemptState, Cleanup, OwnerLease};
+use crate::selected_job::attempt::{LEASE_HEARTBEAT, attempt_from_file, millis_i64, state_name};
+use crate::selected_job::ledger::{self, LedgerRecord, lock_ledger, store_error};
+pub use crate::selected_job::ledger::{ReserveRefusal, ReserveRequest};
+use crate::selected_job::recovery::{cost, outstanding, recovery_is_stale};
 pub use crate::sprites::job::{
-    AttemptState, CancelToken, Cleanup, DirSnapshot, OwnerLease, ReconcileOutcome, Reconciled,
-    Resume, SnapshotContent, SnapshotSource, root_digest,
+    CancelToken, DirSnapshot, ReconcileOutcome, Reconciled, Resume, SnapshotContent,
+    SnapshotSource, root_digest,
 };
 use crate::sprites::job::{
-    LEASE_HEARTBEAT, Tail, alias_is_valid, attempt_file, attempt_from_file, bound_log,
-    checked_component, checked_rel_path, hex, millis_i64, nonce, signal_of, state_name,
+    Tail, alias_is_valid, bound_log, checked_component, checked_rel_path, hex, nonce, signal_of,
 };
 
 /// The provider name written into every record and receipt.
@@ -120,32 +122,6 @@ const SANDBOX_SLACK: Duration = Duration::from_secs(5 * 60);
 /// letting the create request answer 4xx.
 pub const PLAN_MAX_SANDBOX_TIMEOUT: Duration = Duration::from_secs(5 * 60 * 60);
 
-/// Time a recovery pass leaves a non-terminal row alone beyond the owner's own
-/// budgets: the kill and delete budget may still be running in a live owner.
-const RECONCILE_SLACK: Duration = Duration::from_secs(60);
-
-/// Extra margin on the staleness test. The ledger deadline is wall-clock but a
-/// live owner times its stream on the monotonic clock, which stops while the
-/// host is suspended; the margin only absorbs small skew. A suspend longer than
-/// it can still make a live row look stale unless the owner lease in the row
-/// (live heartbeat or live owner process) vouches for it.
-const RECONCILE_CLOCK_MARGIN: Duration = Duration::from_secs(120);
-
-fn recovery_is_stale(record: &AttemptRecord, now_ms: i64) -> bool {
-    if record
-        .lease
-        .as_ref()
-        .is_some_and(|lease| lease.is_live(now_ms))
-    {
-        return false;
-    }
-    let allowance = Duration::from_secs(record.transfer_budget_secs)
-        + CLEANUP_BUDGET
-        + RECONCILE_SLACK
-        + RECONCILE_CLOCK_MARGIN;
-    now_ms >= record.deadline_ms.saturating_add(millis_i64(allowance))
-}
-
 /// Consecutive command-status errors tolerated while waiting for an exit.
 const WAIT_ERROR_LIMIT: u32 = 3;
 
@@ -173,12 +149,6 @@ if [ -s "$t/mine" ]; then
 fi
 printf 'THEGN-VERIFY-END\n'
 "#;
-
-/// Largest ledger record read back.
-const RECORD_LIMIT: u64 = 256 * 1024;
-
-const BINDING_FILE: &str = "binding.json";
-const RESERVE_LOCK: &str = ".reserve.lock";
 
 /// How long the kill, stop and delete calls together may take before cleanup is
 /// reported pending.
@@ -614,296 +584,64 @@ impl AttemptRecord {
     }
 }
 
-/// Why a reservation was refused. Nothing was sent to Vercel in any case.
-#[derive(Debug)]
-pub enum ReserveRefusal {
-    /// The attempt number is already recorded.
-    Duplicate(AttemptState),
-    /// The project's spend envelope cannot cover one more attempt.
-    EnvelopeExhausted {
-        committed: u64,
-        cap: u64,
-        envelope: u64,
-    },
-    /// The ledger is pinned to another Vercel team or project.
-    IdentityMismatch { pinned: String, requested: String },
-    /// The ledger could not be read or written.
-    Store(anyhow::Error),
-}
+impl LedgerRecord for AttemptRecord {
+    const PROVIDER: &'static str = PROVIDER;
+    const LEDGER_DIR: &'static str = "vercel-jobs";
+    const CLEANUP_BUDGET: Duration = CLEANUP_BUDGET;
+    type Binding = BindingRecord;
 
-impl std::fmt::Display for ReserveRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Duplicate(state) => {
-                write!(f, "attempt is already recorded as {}", state_name(*state))
-            }
-            Self::EnvelopeExhausted {
-                committed,
-                cap,
-                envelope,
-            } => write!(
-                f,
-                "spend envelope exhausted ({committed} committed + {cap} cap > {envelope} micros)"
-            ),
-            Self::IdentityMismatch { pinned, requested } => write!(
-                f,
-                "this ledger is pinned to Vercel {pinned}, not {requested}; refusing to claim"
-            ),
-            Self::Store(error) => write!(f, "attempt ledger: {error:#}"),
-        }
+    fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    fn lease(&self) -> Option<&OwnerLease> {
+        self.lease.as_ref()
+    }
+
+    fn set_lease(&mut self, lease: OwnerLease) {
+        self.lease = Some(lease);
+    }
+
+    // The inherent methods win path resolution, so these do not recurse.
+    fn is_terminal(&self) -> bool {
+        AttemptRecord::is_terminal(self)
+    }
+
+    fn may_have_reached_provider(&self) -> bool {
+        // A Reserved row that never named a sandbox touched nothing. One that did
+        // (cleanup Pending) may name a live sandbox left by a crash during
+        // create or transfer: settle it once stale.
+        self.state != AttemptState::Reserved
+            || (!self.sandbox.is_empty() && self.cleanup == Cleanup::Pending)
+    }
+
+    fn deadline_ms(&self) -> i64 {
+        self.deadline_ms
+    }
+
+    fn transfer_budget_secs(&self) -> u64 {
+        self.transfer_budget_secs
+    }
+
+    fn committed_micros(&self) -> u64 {
+        AttemptRecord::committed_micros(self)
+    }
+
+    fn cleanup(&self) -> Cleanup {
+        self.cleanup
+    }
+
+    fn mark_cleaned_in_place(&mut self) {
+        self.cleanup = Cleanup::Done;
+        self.sandbox_deleted = true;
     }
 }
 
-/// The requested reservation of one attempt.
-pub struct ReserveRequest<'a> {
-    /// An explicit attempt number, or `None` for the next free one.
-    pub attempt: Option<u64>,
-    pub recipe: Recipe,
-    pub source: &'a Digest,
-    pub checkout_root: &'a str,
-    pub deadline_ms: i64,
-    pub transfer_budget_secs: u64,
-    pub spend_cap_micros: u64,
-    pub spend_envelope_micros: u64,
-}
+/// The Vercel attempt ledger for one project
+/// (`<state home>/thegn/vercel-jobs/<project>`).
+pub type AttemptStore = ledger::AttemptStore<AttemptRecord>;
 
-/// The durable attempt ledger for one project, as a private file store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttemptStore {
-    dir: PathBuf,
-}
-
-fn store_error<T>(result: Result<T>) -> Result<T, ReserveRefusal> {
-    result.map_err(ReserveRefusal::Store)
-}
-
-/// How long `lock_ledger` retries a held lock before refusing. Long enough to
-/// outwait a running attempt's heartbeat or a reserve, short enough that a stuck
-/// holder is still a prompt, retryable refusal.
-const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(1);
-
-/// Take the ledger's reservation lock, retrying a held lock with a short
-/// backoff for at most `LEDGER_LOCK_WAIT`: a writer that keeps it longer is a
-/// retryable refusal, never an unbounded block. Callers run on blocking threads.
-fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
-    lock_ledger_with_wait(root, std::thread::sleep)
-}
-
-fn lock_ledger_with_wait(
-    root: &PrivateDir,
-    mut wait: impl FnMut(Duration),
-) -> Result<std::fs::File> {
-    let file = root
-        .open_or_create_regular_nofollow(RESERVE_LOCK)
-        .context("vercel job ledger: cannot open the ledger lock")?;
-    let started = std::time::Instant::now();
-    let mut backoff = Duration::from_millis(5);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let waited = started.elapsed();
-                if waited >= LEDGER_LOCK_WAIT {
-                    bail!("vercel job ledger: another attempt is reserving; retry");
-                }
-                wait(backoff.min(LEDGER_LOCK_WAIT - waited));
-                backoff = (backoff * 2).min(Duration::from_millis(100));
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(error).context("vercel job ledger: cannot take the ledger lock");
-            }
-        }
-    }
-}
-
-impl AttemptStore {
-    /// `<state home>/thegn/vercel-jobs/<project>`.
-    pub fn for_project(project: &str) -> Self {
-        Self {
-            dir: thegn_core::util::xdg_state_home()
-                .join("thegn")
-                .join("vercel-jobs")
-                .join(project),
-        }
-    }
-
-    /// A ledger at an explicit directory (tests, or an operator-chosen root).
-    pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Open the ledger root, optionally creating it. Absent is `None`; anything
-    /// that is not an owned real directory is an error.
-    fn open(&self, create: bool) -> Result<Option<PrivateDir>> {
-        if create {
-            ensure_private_dir(&self.dir)
-                .context("vercel job ledger: not an owned private directory")?;
-            return open_private_dir(&self.dir)
-                .map(Some)
-                .context("vercel job ledger: not an owned private directory");
-        }
-        let metadata = match std::fs::symlink_metadata(&self.dir) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("vercel job ledger: cannot stat the ledger"),
-        };
-        ensure!(
-            !metadata.file_type().is_symlink()
-                && metadata.is_dir()
-                && owned_by_current_user(&metadata),
-            "vercel job ledger: {} is not an owned real directory",
-            self.dir.display()
-        );
-        open_private_dir(&self.dir)
-            .map(Some)
-            .context("vercel job ledger: not an owned private directory")
-    }
-
-    fn read_record<T: DeserializeOwned>(&self, root: &PrivateDir, name: &str) -> Result<Option<T>> {
-        let Some(bytes) = root
-            .read_regular(name, RECORD_LIMIT)
-            .with_context(|| format!("vercel job ledger: cannot read {name}"))?
-        else {
-            return Ok(None);
-        };
-        let record = serde_json::from_slice(&bytes)
-            .with_context(|| format!("vercel job ledger: {name} is not a valid record"))?;
-        Ok(Some(record))
-    }
-
-    /// The team/project this ledger directory is pinned to.
-    pub fn binding(&self) -> Result<Option<BindingRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(None);
-        };
-        self.read_record(&root, BINDING_FILE)
-    }
-
-    /// Every attempt record, oldest first. An unreadable record is an error,
-    /// not a skip.
-    pub fn records(&self) -> Result<Vec<AttemptRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(Vec::new());
-        };
-        let mut records: Vec<AttemptRecord> = Vec::new();
-        for name in root
-            .file_names()
-            .context("vercel job ledger: cannot list")?
-        {
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if attempt_from_file(name).is_none() {
-                continue;
-            }
-            if let Some(record) = self.read_record(&root, name)? {
-                records.push(record);
-            }
-        }
-        records.sort_by_key(|record| record.attempt);
-        Ok(records)
-    }
-
-    pub fn read(&self, attempt: u64) -> Result<Option<AttemptRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(None);
-        };
-        self.read_record(&root, &attempt_file(attempt))
-    }
-
-    /// Publish a record atomically (tmp + fsync + rename).
-    pub fn mark(&self, record: &AttemptRecord) -> Result<()> {
-        let root = self
-            .open(true)?
-            .context("vercel job ledger: the ledger root vanished")?;
-        let bytes = serde_json::to_vec_pretty(record).context("vercel job ledger: encode")?;
-        root.write_owner_only_atomic(&attempt_file(record.attempt), &bytes)
-            .with_context(|| {
-                format!(
-                    "vercel job ledger: cannot publish attempt {}",
-                    record.attempt
-                )
-            })?;
-        Ok(())
-    }
-
-    /// Move the owner's heartbeat to `now_ms` by compare-and-swap against
-    /// `record`, under the ledger lock: the stored row must be non-terminal and
-    /// carry this run's lease; only the lease is rewritten. False means a
-    /// recovery took the row and nothing was written: the owner must stop
-    /// trusting its own state. `record.lease` is updated only on success.
-    pub fn refresh_lease(&self, record: &mut AttemptRecord, now_ms: i64) -> Result<bool> {
-        let Some(lease) = record.lease.clone() else {
-            return Ok(true);
-        };
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let Some(mut current) =
-            self.read_record::<AttemptRecord>(&root, &attempt_file(record.attempt))?
-        else {
-            return Ok(false);
-        };
-        // Ownership, not equality: the run changes other fields locally between
-        // persists. Recovery always clears or replaces the lease when it settles
-        // a row, so a changed lease or a terminal row means the run lost it.
-        if current.is_terminal() || current.lease.as_ref() != Some(&lease) {
-            return Ok(false);
-        }
-        let refreshed = lease.refreshed(now_ms);
-        current.lease = Some(refreshed.clone());
-        self.mark(&current)?;
-        record.lease = Some(refreshed);
-        Ok(true)
-    }
-
-    /// Publish `record` only when the stored row still equals `expected` (the
-    /// row as a recovery pass read it). The check and the write happen under the
-    /// ledger lock, so a recovery never overwrites what the owning run wrote in
-    /// between. False when the row changed or vanished; nothing is written.
-    pub fn mark_if_unchanged(
-        &self,
-        expected: &AttemptRecord,
-        record: &AttemptRecord,
-    ) -> Result<bool> {
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let current = self.read_record::<AttemptRecord>(&root, &attempt_file(expected.attempt))?;
-        if current.as_ref() != Some(expected) {
-            return Ok(false);
-        }
-        self.mark(record)?;
-        Ok(true)
-    }
-
-    /// Confirm the sandbox of a cancelled or indeterminate attempt is gone.
-    /// Idempotent; a record that is not pending is left alone. The re-read and
-    /// the write happen under the ledger lock.
-    pub fn mark_cleaned(&self, attempt: u64) -> Result<bool> {
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let Some(mut record) = self.read_record::<AttemptRecord>(&root, &attempt_file(attempt))?
-        else {
-            return Ok(false);
-        };
-        if record.cleanup != Cleanup::Pending {
-            return Ok(false);
-        }
-        record.cleanup = Cleanup::Done;
-        record.sandbox_deleted = true;
-        self.mark(&record)?;
-        Ok(true)
-    }
-
+impl ledger::AttemptStore<AttemptRecord> {
     /// What a later submission of `attempt` may do.
     pub fn resume_attempt(&self, attempt: u64) -> Result<Resume> {
         Ok(self
@@ -923,12 +661,9 @@ impl AttemptStore {
             team_id: binding.team_id().to_owned(),
             project_id: binding.project_id().to_owned(),
         };
-        match self.read_record::<BindingRecord>(root, BINDING_FILE)? {
+        match self.read_binding(root)? {
             None => {
-                let bytes =
-                    serde_json::to_vec_pretty(&intended).context("vercel job ledger: encode")?;
-                root.write_owner_only_atomic(BINDING_FILE, &bytes)
-                    .context("vercel job ledger: cannot publish the binding")?;
+                self.write_binding(root, &intended)?;
                 Ok(None)
             }
             Some(existing) if existing == intended => Ok(None),
@@ -945,7 +680,7 @@ impl AttemptStore {
     ) -> Result<AttemptRecord, ReserveRefusal> {
         let root = store_error(self.open(true))?
             .ok_or_else(|| ReserveRefusal::Store(anyhow!("the ledger root vanished")))?;
-        let _lock = store_error(lock_ledger(&root))?;
+        let _lock = store_error(lock_ledger(&root, PROVIDER))?;
         if let Some(existing) = store_error(self.pin_binding(&root, binding))? {
             return Err(ReserveRefusal::IdentityMismatch {
                 pinned: format!("{}/{}", existing.team_id, existing.project_id),
@@ -1015,7 +750,7 @@ impl AttemptStore {
             error: None,
             lease: None,
         };
-        store_error(self.mark(&record))?;
+        store_error(self.write_record(&root, &record))?;
         Ok(record)
     }
 }
@@ -1341,16 +1076,6 @@ impl VercelSelectedRunner {
         self.provider.session_for(name, super::Wake::Never).await
     }
 
-    /// Publish a record on a blocking thread (the ledger does synchronous file
-    /// I/O with fsync and rename).
-    async fn persist(&self, record: &AttemptRecord) -> Result<()> {
-        let store = self.store.clone();
-        let record = record.clone();
-        tokio::task::spawn_blocking(move || store.mark(&record))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
     async fn reserve(
         &self,
         recipe: Recipe,
@@ -1492,13 +1217,13 @@ impl VercelSelectedRunner {
         record.lease = Some(OwnerLease::current(thegn_core::util::now_ms()));
         record.sandbox = name.clone();
         record.cleanup = Cleanup::Pending;
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             return Err(self.reject(record, error, Cleanup::NotNeeded, None).await);
         }
-        let egress = thegn_core::vercel::egress::job_egress(&self.provider.spec.egress);
+        let lists = thegn_core::vercel::egress::NetworkLists::for_job();
         if let Err(error) = self
             .provider
-            .create_named_with_egress(&name, timeout_ms, egress)
+            .create_named_with_lists(&name, timeout_ms, lists)
             .await
         {
             let cleanup = if super::definite_create_rejection(&error) {
@@ -1570,7 +1295,7 @@ impl VercelSelectedRunner {
         // The fence. Written before the command starts: a crash from here on
         // reads back as an unknown dispatch and is never rerun blindly.
         record.state = AttemptState::Dispatching;
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             return Err(self.reject_and_teardown(record, error, begun).await);
         }
         // The build clock starts at dispatch, after the transfer.
@@ -1604,7 +1329,7 @@ impl VercelSelectedRunner {
         };
         record.command = Some(command.clone());
         record.state = AttemptState::Running;
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             // The handles are not durable, so a success would be unreconcilable:
             // stop the command and report indeterminate.
             record.error = Some(format!("cannot persist the command handle: {error:#}"));
@@ -1645,7 +1370,7 @@ impl VercelSelectedRunner {
                             break;
                         }
                         _ = beat.tick() => {
-                            if !self.refresh_lease(&mut record).await {
+                            if !self.store.heartbeat(&mut record).await {
                                 fenced = true;
                                 break;
                             }
@@ -1718,7 +1443,7 @@ impl VercelSelectedRunner {
                     cancelled = true;
                     break;
                 }
-                if !self.refresh_lease(&mut record).await {
+                if !self.store.heartbeat(&mut record).await {
                     fenced = true;
                     break;
                 }
@@ -1852,14 +1577,14 @@ impl VercelSelectedRunner {
         } else {
             match billed_since {
                 None => Some(0),
-                Some(since) => self.cost(since.elapsed()).0,
+                Some(since) => cost(since.elapsed(), self.options.micros_per_second).0,
             }
         };
         record.outputs_fenced = true;
         record.finished_ms = Some(thegn_core::util::now_ms());
         record.lease = None;
         record.error = Some(format!("{error:#}"));
-        if let Err(write_error) = self.persist(&record).await {
+        if let Err(write_error) = self.store.persist(&record).await {
             tracing::warn!(
                 target: "thegn::vercel::job",
                 %write_error,
@@ -2111,7 +1836,7 @@ impl VercelSelectedRunner {
             Cleanup::Pending
         };
         record.sandbox_deleted = deleted;
-        let (cost_micros, cost_basis) = self.cost(begun.elapsed());
+        let (cost_micros, cost_basis) = cost(begun.elapsed(), self.options.micros_per_second);
         record.state = match completion {
             SelectedCompletion::Exited(_) => AttemptState::Finished,
             SelectedCompletion::Signalled(_) => AttemptState::Signalled,
@@ -2133,8 +1858,8 @@ impl VercelSelectedRunner {
         record.spent_micros = if deleted { cost_micros } else { None };
         record.outputs = hashed.outputs.clone();
         let written = match guard {
-            None => self.persist(&record).await.map(|()| true),
-            Some(expected) => self.persist_if_unchanged(expected, &record).await,
+            None => self.store.persist(&record).await.map(|()| true),
+            Some(expected) => self.store.persist_if_unchanged(expected, &record).await,
         };
         match written {
             Ok(true) => {}
@@ -2187,86 +1912,9 @@ impl VercelSelectedRunner {
         }
     }
 
-    /// The per-attempt estimate: elapsed time (transfer included) at the
-    /// configured rate, or an explicitly unlabeled (`None`) cost when no rate is
-    /// configured.
-    fn cost(&self, elapsed: Duration) -> (Option<u64>, String) {
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        if self.options.micros_per_second == 0 {
-            return (None, format!("elapsed {elapsed_ms}ms (no configured rate)"));
-        }
-        let micros = elapsed_ms.saturating_mul(self.options.micros_per_second) / 1000;
-        (
-            Some(micros),
-            format!(
-                "elapsed {elapsed_ms}ms x {} micros/s (configured estimate)",
-                self.options.micros_per_second
-            ),
-        )
-    }
-
     fn unavailable(&self, error: impl std::fmt::Display) -> RunnerRefusal {
         // `{:#}` keeps the cause chain: a refusal is the operator's only clue.
         RunnerRefusal::NotStarted(format!("{}: {error:#}", self.alias))
-    }
-
-    /// `persist` guarded by [`AttemptStore::mark_if_unchanged`].
-    async fn persist_if_unchanged(
-        &self,
-        expected: &AttemptRecord,
-        record: &AttemptRecord,
-    ) -> Result<bool> {
-        let store = self.store.clone();
-        let expected = expected.clone();
-        let record = record.clone();
-        tokio::task::spawn_blocking(move || store.mark_if_unchanged(&expected, &record))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
-    async fn read_attempt(&self, attempt: u64) -> Result<Option<AttemptRecord>> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.read(attempt))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
-    /// False for a row whose owner lease is live, whatever its age; otherwise
-    /// the age-only rule (rows without a lease keep it).
-    fn is_stale(&self, record: &AttemptRecord, now_ms: i64) -> bool {
-        recovery_is_stale(record, now_ms)
-    }
-
-    /// Refresh the owner's heartbeat by compare-and-swap against the row this
-    /// run last wrote. False means a recovery settled the row: the owner must
-    /// stop trusting its own state. A failed write is retried on the next tick.
-    async fn refresh_lease(&self, record: &mut AttemptRecord) -> bool {
-        let store = self.store.clone();
-        let mut held = record.clone();
-        let now_ms = thegn_core::util::now_ms();
-        let result = tokio::task::spawn_blocking(move || {
-            let ours = store.refresh_lease(&mut held, now_ms)?;
-            anyhow::Ok((ours, held))
-        })
-        .await
-        .map_err(|error| anyhow!("ledger task failed: {error}"))
-        .and_then(|inner| inner);
-        match result {
-            Ok((true, held)) => {
-                *record = held;
-                true
-            }
-            Ok((false, _)) => false,
-            Err(error) => {
-                tracing::warn!(
-                    target: "thegn::vercel::job",
-                    %error,
-                    attempt = record.attempt,
-                    "cannot refresh the owner lease heartbeat"
-                );
-                true
-            }
-        }
     }
 
     /// Cancel the owned work of `attempt` from outside the run that owns it:
@@ -2305,31 +1953,14 @@ impl VercelSelectedRunner {
 
     /// One [`reconcile_pending`](Self::reconcile_pending) pass at `now_ms`.
     pub async fn reconcile_pending_at(&self, now_ms: i64) -> Result<Vec<Reconciled>> {
-        let store = self.store.clone();
-        let records = tokio::task::spawn_blocking(move || store.records())
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))??;
+        let records = self.store.load_all().await?;
+        let due = outstanding(records, now_ms, |record| {
+            record.project == self.binding.project()
+                && record.team_id == self.binding.team_id()
+                && record.project_id == self.binding.project_id()
+        });
         let mut touched = Vec::new();
-        for record in records {
-            if record.project != self.binding.project()
-                || record.team_id != self.binding.team_id()
-                || record.project_id != self.binding.project_id()
-            {
-                continue;
-            }
-            if record.is_terminal() {
-                if record.cleanup != Cleanup::Pending {
-                    continue;
-                }
-            } else if (record.state == AttemptState::Reserved
-                && (record.sandbox.is_empty() || record.cleanup != Cleanup::Pending))
-                || !self.is_stale(&record, now_ms)
-            {
-                // A Reserved row that never named a sandbox touched nothing. One
-                // that did (cleanup Pending) may name a live sandbox left by a
-                // crash during create or transfer: settle it once stale.
-                continue;
-            }
+        for record in due {
             let attempt = record.attempt;
             let outcome = match self.settle_outcome(attempt, false).await {
                 Ok((_, true)) => ReconcileOutcome::Superseded,
@@ -2359,7 +1990,8 @@ impl VercelSelectedRunner {
     /// state was kept. Callers that only return the record discard it.
     async fn settle_outcome(&self, attempt: u64, cancel: bool) -> Result<(AttemptRecord, bool)> {
         let record = self
-            .read_attempt(attempt)
+            .store
+            .load(attempt)
             .await?
             .ok_or_else(|| anyhow!("vercel job ledger: attempt {attempt} is not recorded"))?;
         // Recovery checks the recorded identity before any provider call.
@@ -2367,7 +1999,7 @@ impl VercelSelectedRunner {
         if record.is_terminal() && record.cleanup != Cleanup::Pending {
             return Ok((record, true));
         }
-        if !record.is_terminal() && !self.is_stale(&record, thegn_core::util::now_ms()) {
+        if !record.is_terminal() && !recovery_is_stale(&record, thegn_core::util::now_ms()) {
             bail!(
                 "vercel job ledger: attempt {attempt} is still {} and may belong to a live run; \
                  refusing to kill it before it is stale",
@@ -2394,7 +2026,7 @@ impl VercelSelectedRunner {
                     );
                     // Re-read right before the kill: a row its owner moved on is
                     // never killed.
-                    if self.read_attempt(attempt).await?.as_ref() != Some(&expected) {
+                    if self.store.load(attempt).await?.as_ref() != Some(&expected) {
                         return Ok((self.superseded(attempt).await?, true));
                     }
                     self.kill_command(&record).await;
@@ -2421,9 +2053,9 @@ impl VercelSelectedRunner {
         if gone && estimate_reserved_spend {
             let elapsed_ms = thegn_core::util::now_ms().saturating_sub(record.created_ms);
             let elapsed = Duration::from_millis(u64::try_from(elapsed_ms).unwrap_or(u64::MAX));
-            record.spent_micros = self.cost(elapsed).0;
+            record.spent_micros = cost(elapsed, self.options.micros_per_second).0;
         }
-        if self.persist_if_unchanged(&expected, &record).await? {
+        if self.store.persist_if_unchanged(&expected, &record).await? {
             Ok((record, false))
         } else {
             Ok((self.superseded(attempt).await?, true))
@@ -2437,7 +2069,8 @@ impl VercelSelectedRunner {
             attempt,
             "the ledger row changed during recovery; its newer state is kept"
         );
-        self.read_attempt(attempt)
+        self.store
+            .load(attempt)
             .await?
             .ok_or_else(|| anyhow!("vercel job ledger: attempt {attempt} vanished"))
     }
@@ -2502,6 +2135,7 @@ impl SelectedRunner for VercelSelectedRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selected_job::recovery::{RECONCILE_CLOCK_MARGIN, RECONCILE_SLACK};
 
     fn snapshot(entries: &[(&str, &[u8], bool)]) -> SnapshotContent {
         let mut content = SnapshotContent::new();
@@ -2722,35 +2356,43 @@ mod tests {
     }
 
     #[test]
-    fn the_ledger_lock_waits_out_a_brief_holder_but_not_a_stuck_one() {
+    fn an_owner_write_waits_for_a_recovery_holding_the_ledger_lock() {
         let dir = tempfile::tempdir().unwrap();
         let store = AttemptStore::at(dir.path().join("ledger"));
+        let binding = JobBinding::new("p", "team_abc123", "prj_abc123").unwrap();
+        // Reserving publishes under the lock it already holds.
+        let read = store
+            .reserve(
+                &binding,
+                ReserveRequest {
+                    attempt: None,
+                    recipe: Recipe::CargoBuild,
+                    source: &Digest::of(b"x"),
+                    checkout_root: DEFAULT_CHECKOUT_ROOT,
+                    deadline_ms: 0,
+                    transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
+                    spend_cap_micros: 0,
+                    spend_envelope_micros: 0,
+                },
+            )
+            .unwrap();
+        // A recovery is inside its compare-and-swap: it holds the lock and has
+        // read the row it expects.
         let root = store.open(true).unwrap().unwrap();
-        // A heartbeat-length hold is waited out, not refused.
-        let held = lock_ledger(&root).unwrap();
-        let (retrying, observed_retry) = std::sync::mpsc::channel();
-        let waiter_store = store.clone();
-        let waiter = std::thread::spawn(move || {
-            let waiter_root = waiter_store.open(true).unwrap().unwrap();
-            lock_ledger_with_wait(&waiter_root, |duration| {
-                retrying.send(()).unwrap();
-                std::thread::sleep(duration);
-            })
-        });
-        observed_retry
-            .recv_timeout(Duration::from_secs(1))
-            .expect("the waiter observes the held lock before release");
-        drop(held);
-        let second = waiter
-            .join()
-            .unwrap()
-            .expect("the brief holder is waited out");
-        // A holder that never lets go is still a bounded, retryable refusal.
-        let started = std::time::Instant::now();
-        let error = lock_ledger(&root).expect_err("a stuck holder is refused");
-        assert!(format!("{error:#}").contains("another attempt is reserving"));
-        assert!(started.elapsed() <= LEDGER_LOCK_WAIT + Duration::from_secs(1));
-        drop(second);
+        let lock = lock_ledger(&root, PROVIDER).unwrap();
+        let mut owner = read.clone();
+        owner.state = AttemptState::Finished;
+        owner.exit = Some(0);
+        // Returns once the write is seen waiting for the lock; a write that
+        // never waits fails here.
+        let writer = {
+            let (store, owner) = (store.clone(), owner.clone());
+            ledger::contention::spawn_contending(move || store.mark(&owner))
+        };
+        assert_eq!(store.read(read.attempt).unwrap().as_ref(), Some(&read));
+        drop(lock);
+        writer.join().unwrap().unwrap();
+        assert_eq!(store.read(read.attempt).unwrap(), Some(owner));
     }
 
     #[test]

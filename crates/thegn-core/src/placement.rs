@@ -1851,6 +1851,7 @@ mod tests {
             .arg("-c")
             .arg(script)
             .env("PATH", "")
+            .env("USER", "") // hides a dtach in the developer's per-user profile
             .envs(crate::testenv::state_env_all(home.path()))
             .current_dir(home.path())
             .output()
@@ -1932,6 +1933,7 @@ mod tests {
             .arg(&argv[2])
             .args(&argv[3..])
             .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+            .env("USER", "") // hides a dtach in the developer's per-user profile
             .output();
         std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
         let output = output.expect("run fake mosh and SSH launch");

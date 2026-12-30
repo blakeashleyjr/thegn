@@ -355,6 +355,9 @@ pub(crate) fn spawn_issue_cache_refresh(
     app_cfg: thegn_core::config::Config,
     waker: Option<TerminalWaker>,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     let retry_path = cwd.clone();
     match request_issue_refresh(cwd, app_cfg, waker, None) {
         RefreshStart::Started | RefreshStart::Coalesced => {}

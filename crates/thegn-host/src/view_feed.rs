@@ -60,13 +60,21 @@ use crate::control_handle::{
     open_for_tui, remote_feature_refusal,
 };
 
-/// Connection attempts before the feed gives up until something asks again (a
-/// config reload that changes what is wanted). With [`reconnect_delay`] this
-/// spans about fifteen seconds; a daemon that cannot start in that time is
-/// reported and the widgets stay as they were, rather than a retry loop that
-/// never ends.
+/// Connection attempts in one burst. With [`reconnect_delay`] this spans about
+/// fifteen seconds; a daemon that cannot start in that time is reported, the
+/// widgets stay as they were, and the next burst waits [`RETRY_INTERVAL`].
 const MAX_CONNECT_ATTEMPTS: u32 = 5;
-const VIEW_OFFLINE_BANNER: &str = "views offline; retrying automatically";
+/// Wait before a feed that is not connected tries again on its own: after
+/// exhausted attempts, a version-skew refusal, or a clean stream end.
+// mechanism: reconnect pacing for a feed that heals itself; nothing to tune
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const VIEW_RECONNECTING_BANNER: &str = "views disconnected; reconnecting";
+const VIEW_ENDED_BANNER: &str = "views disconnected by the service; retrying automatically";
+const VIEW_REVOKED_BANNER: &str = "access revoked; re-pair, then restart thegn";
+const VIEW_PROTOCOL_BANNER: &str = "views stopped: stream refused or invalid; restart thegn";
+/// Cells the view banner keeps when it shares the status bar with a
+/// configuration diagnostic, so an 80-column bar shows the start of both.
+const SHARED_BANNER_COLS: usize = 44;
 const VIEW_CONNECT_ERROR_PREFIX: &str = "views connection failed; retrying automatically: ";
 const REQUIRED_VIEW_FEATURES: &[&str] = &[FEATURE_VIEWS_V1, FEATURE_SIDEBAR_V1];
 
@@ -115,6 +123,10 @@ pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
     // Sidebar interaction state (selection, scroll, filters, collapse marks
     // and pins) remains in the TUI.
     let mut wanted = vec![TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions];
+    if crate::remote_mode::active() {
+        // Names the server, which selects this client's own state directory.
+        wanted.push(TopicId::Status);
+    }
     if cfg.weather.is_active() {
         wanted.push(TopicId::Weather);
     }
@@ -231,7 +243,8 @@ enum Msg {
     Connected(Box<Connected>),
     Refused(String),
     GaveUp(String),
-    Retry,
+    /// The [`RetryTimer`] with this `seq` ran out.
+    Retry(u64),
 }
 
 enum Link {
@@ -240,14 +253,40 @@ enum Link {
     /// A connect task is running; its answer arrives on the inbox.
     Connecting,
     Live(Box<Live>),
-    /// The connect task exhausted its attempts. A bounded-delay retry is
-    /// armed while topics remain wanted.
+    /// Not connected, with no connect task running: the attempts ran out, the
+    /// service was refused for version skew, or the stream ended. A
+    /// bounded-delay retry is armed while topics remain wanted, except after a
+    /// protocol failure, which only a config reload tries again.
     GaveUp,
+    /// The service revoked this process's credential. Final: the credential is
+    /// resolved once per process, so neither a timer nor a config reload may
+    /// connect with it again.
+    Revoked,
 }
 
 struct Live {
     _service: ControlHandle,
     stream: ControlStream,
+}
+
+struct ShownBanner {
+    text: String,
+    /// The configuration diagnostic `text` was composed with.
+    config: Option<String>,
+}
+
+/// A pending retry. Dropping it cancels the sleep, so a superseded or unwanted
+/// retry never wakes the loop.
+struct RetryTimer {
+    /// Tells this timer's message from one an earlier timer had already queued.
+    seq: u64,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for RetryTimer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// The loop's end of the view stream. See the module docs.
@@ -265,9 +304,15 @@ pub(crate) struct ViewFeed {
     subscribed: HashSet<TopicId>,
     tx: Sender<Msg>,
     inbox: Receiver<Msg>,
-    restart_banner: Option<String>,
-    offline: bool,
-    offline_reason: Option<String>,
+    /// Why the widgets are not updating, for the status bar. Set whenever the
+    /// feed loses or fails to get a connection, cleared by the next one.
+    banner: Option<String>,
+    /// What this feed last put in the model's banner.
+    shown: Option<ShownBanner>,
+    retry_interval: Duration,
+    retry_seq: u64,
+    /// The armed retry, if any. Set only while the link is [`Link::GaveUp`].
+    retry: Option<RetryTimer>,
     degraded_logged: bool,
 }
 
@@ -297,9 +342,11 @@ impl ViewFeed {
             subscribed: HashSet::new(),
             tx,
             inbox,
-            restart_banner: None,
-            offline: false,
-            offline_reason: None,
+            banner: None,
+            shown: None,
+            retry_interval: RETRY_INTERVAL,
+            retry_seq: 0,
+            retry: None,
             degraded_logged: false,
         };
         feed.set_wanted(wanted_topics(cfg));
@@ -327,13 +374,20 @@ impl ViewFeed {
         }
         self.wanted = topics;
         match self.link {
+            // No reload revives a revoked credential; only the banner follows
+            // whether anything is wanted.
+            Link::Revoked => {
+                self.banner = (!self.wanted.is_empty()).then(|| VIEW_REVOKED_BANNER.into());
+            }
             Link::Idle | Link::GaveUp if !self.wanted.is_empty() => self.connect(),
-            Link::Live(_) | Link::Connecting if self.wanted.is_empty() => {
+            _ if self.wanted.is_empty() => {
                 // Nothing left to draw: release the service (and with it every
                 // topic task and, in-process, the hosted service itself).
                 self.link = Link::Idle;
                 self.subscribed.clear();
                 self.cache.clear();
+                self.banner = None;
+                self.retry = None;
             }
             _ => {}
         }
@@ -345,6 +399,7 @@ impl ViewFeed {
 
     /// Start a connect task. Exists only while disconnected.
     fn connect(&mut self) {
+        self.retry = None;
         self.link = Link::Connecting;
         let cfg = self.cfg.clone();
         let connect_flag = self.connect_flag.clone();
@@ -375,14 +430,21 @@ impl ViewFeed {
         });
     }
 
-    /// Retry an exhausted connection while this feed still has consumers.
-    fn arm_retry(&self) {
+    /// Try again after [`RETRY_INTERVAL`], replacing any retry already armed.
+    fn arm_retry(&mut self) {
+        self.retry_seq += 1;
+        let seq = self.retry_seq;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        self.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            send(&tx, &waker, Msg::Retry);
-        });
+        let interval = self.retry_interval;
+        let task = self
+            .rt
+            .spawn(async move {
+                tokio::time::sleep(interval).await;
+                send(&tx, &waker, Msg::Retry(seq));
+            })
+            .abort_handle();
+        self.retry = Some(RetryTimer { seq, task });
     }
 
     /// Bring the live stream's topic set in line with what is wanted.
@@ -486,28 +548,8 @@ impl ViewFeed {
     pub(crate) fn apply_pending(&mut self, model: &mut crate::chrome::FrameModel) -> Applied {
         let mut applied = Applied::default();
         let updated = self.drain().updated;
-        let offline_banner = self
-            .offline_reason
-            .as_deref()
-            .map(|reason| format!("{VIEW_CONNECT_ERROR_PREFIX}{reason}"));
-        let banner = self
-            .restart_banner
-            .as_deref()
-            .or(offline_banner.as_deref())
-            .or_else(|| self.offline.then_some(VIEW_OFFLINE_BANNER));
-        match banner {
-            Some(message) if model.config_banner.as_deref() != Some(message) => {
-                model.config_banner = Some(message.to_string());
-                applied.raise(Channel::Statusbar);
-            }
-            None if model.config_banner.as_deref().is_some_and(|banner| {
-                banner == VIEW_OFFLINE_BANNER || banner.starts_with(VIEW_CONNECT_ERROR_PREFIX)
-            }) =>
-            {
-                model.config_banner = None;
-                applied.raise(Channel::Statusbar);
-            }
-            _ => {}
+        if self.show_banner(&mut model.config_banner) {
+            applied.raise(Channel::Statusbar);
         }
         if model.view_remote != self.remote {
             model.view_remote = self.remote;
@@ -515,6 +557,14 @@ impl ViewFeed {
         }
         for topic in updated {
             match topic {
+                TopicId::Status => {
+                    if let Some(view) = self.cache.status().filter(|v| !v.daemon_id.is_empty()) {
+                        crate::client_prefs::bind_remote(
+                            crate::remote_mode::client_root(&view.daemon_id),
+                            self.waker.clone(),
+                        );
+                    }
+                }
                 TopicId::Weather => {
                     if apply_weather(&mut model.weather, self.cache.weather()) {
                         applied.raise(channel(&topic));
@@ -612,6 +662,35 @@ impl ViewFeed {
         applied
     }
 
+    /// Bring the model's banner in line with the feed's. Returns whether it
+    /// changed. The slot belongs to the configuration diagnostic, which the
+    /// loop rewrites on every reload and hydration: while the views are down
+    /// both are shown, and on recovery only the view part goes.
+    fn show_banner(&mut self, slot: &mut Option<String>) -> bool {
+        if self.banner.is_none() && self.shown.is_none() {
+            return false;
+        }
+        let config = match self.shown.take() {
+            Some(shown) if slot.as_ref() == Some(&shown.text) => shown.config,
+            // The loop wrote the slot since: that is the current diagnostic.
+            _ => slot.clone(),
+        };
+        let next = match (&self.banner, &config) {
+            (Some(view), Some(config)) => {
+                let view = crate::seg::clip_end(view, SHARED_BANNER_COLS);
+                Some(format!("{view} | {config}"))
+            }
+            (Some(view), None) => Some(view.clone()),
+            (None, _) => config.clone(),
+        };
+        if self.banner.is_some() {
+            self.shown = next.clone().map(|text| ShownBanner { text, config });
+        }
+        let changed = *slot != next;
+        *slot = next;
+        changed
+    }
+
     /// Apply daemon-owned provider fields after the controller has rebuilt the
     /// rows from the registry-shaped tree inputs.
     pub(crate) fn apply_cached_sidebar_metadata(
@@ -668,31 +747,30 @@ impl ViewFeed {
                     }
                     self.cache.clear();
                     self.subscribed.clear();
-                    self.offline = false;
-                    self.offline_reason = None;
-                    self.restart_banner = None;
+                    self.banner = None;
                     self.link = Link::Live(Box::new(Live {
                         _service: handle,
                         stream,
                     }));
                 }
                 Ok(Msg::Refused(message)) => {
-                    tracing::warn!(target: "thegn::views", %message, "view stream unavailable due to version skew");
-                    self.restart_banner = Some(message);
-                    self.link = Link::GaveUp;
+                    if matches!(self.link, Link::Connecting) {
+                        tracing::warn!(target: "thegn::views", %message, "view stream unavailable due to version skew");
+                        // The service may be upgraded while this UI runs.
+                        self.link = Link::GaveUp;
+                        self.banner = Some(message);
+                        self.arm_retry();
+                    }
                 }
                 Ok(Msg::GaveUp(reason)) => {
                     if matches!(self.link, Link::Connecting) {
                         self.link = Link::GaveUp;
-                        self.offline = true;
-                        self.offline_reason = Some(reason);
-                        if !self.wanted.is_empty() {
-                            self.arm_retry();
-                        }
+                        self.banner = Some(format!("{VIEW_CONNECT_ERROR_PREFIX}{reason}"));
+                        self.arm_retry();
                     }
                 }
-                Ok(Msg::Retry) => {
-                    if matches!(self.link, Link::GaveUp) && !self.wanted.is_empty() {
+                Ok(Msg::Retry(seq)) => {
+                    if self.retry.as_ref().is_some_and(|retry| retry.seq == seq) {
                         self.connect();
                     }
                 }
@@ -704,9 +782,27 @@ impl ViewFeed {
     fn on_ended(&mut self, why: &StreamEnded) {
         tracing::debug!(target: "thegn::views", ?why, "view stream ended");
         self.subscribed.clear();
-        self.link = Link::Idle;
-        if why.reconnects() && !self.wanted.is_empty() {
+        self.retry = None;
+        if self.wanted.is_empty() {
+            self.link = Link::Idle;
+            return;
+        }
+        // The widgets keep their last data, so every end says so.
+        if why.reconnects() {
+            self.banner = Some(VIEW_RECONNECTING_BANNER.into());
             self.connect();
+        } else if why.access_revoked() {
+            self.link = Link::Revoked;
+            self.banner = Some(VIEW_REVOKED_BANNER.into());
+        } else if matches!(why, StreamEnded::Protocol(_)) {
+            // The same peer would break or refuse the next stream too.
+            tracing::warn!(target: "thegn::views", ?why, "view stream stopped by a protocol failure; not retried");
+            self.link = Link::GaveUp;
+            self.banner = Some(VIEW_PROTOCOL_BANNER.into());
+        } else {
+            self.link = Link::GaveUp;
+            self.banner = Some(VIEW_ENDED_BANNER.into());
+            self.arm_retry();
         }
     }
 }
@@ -759,7 +855,37 @@ fn apply_sidebar_tree_inputs(model: &mut crate::chrome::FrameModel, view: &Sideb
         model.sidebar_db_worktrees = worktrees;
         model.sidebar_db_folders = folders;
     }
+    if crate::remote_mode::active() {
+        // Hydration lists the projects of a local client. A remote one has
+        // only the stream, which names each worktree's project.
+        let projects = streamed_projects(view);
+        if model.sidebar_workspaces != projects {
+            model.sidebar_workspaces = projects;
+            return true;
+        }
+    }
     changed
+}
+
+/// The `(slug, name, kind, repo path)` project list of the streamed worktrees,
+/// in stream order. A project without a worktree is not on the wire.
+fn streamed_projects(view: &SidebarView) -> Vec<(String, String, String, String)> {
+    let mut projects: Vec<(String, String, String, String)> = Vec::new();
+    for row in &view.worktrees {
+        if !projects
+            .iter()
+            .any(|(slug, ..)| *slug == row.workspace_slug)
+        {
+            let (name, kind) = view.workspace_of(row);
+            projects.push((
+                row.workspace_slug.clone(),
+                name.to_owned(),
+                kind.to_owned(),
+                row.repo_root.clone(),
+            ));
+        }
+    }
+    projects
 }
 
 /// Use the composed sidebar rows for their rich tree data, gated by the

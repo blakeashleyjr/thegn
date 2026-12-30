@@ -1,0 +1,110 @@
+[usage]
+# AI-account usage tracker: a statusbar gauge, a System ▸ Usage panel section,
+# and a detail overlay (Alt-u, or the palette's "AI account usage") showing every
+# tracked account's rate-limit windows (session / weekly / …) as usage bars with
+# a "resets in …" countdown, modeled on orca. Strictly additive — the AI-free
+# shell never depends on it. It only READS credentials the harnesses already
+# wrote locally; thegn never asks for or stores an API key.
+# Gather local usage by default. Set false to stop all usage polls, transcript
+# scans, and credential reads. Live Claude and Antigravity fetches remain off
+# until allow_network is enabled below.
+enabled = true
+# Allow live fetches for Claude and Antigravity. Claude's /api/oauth/usage is
+# undocumented, and Anthropic documents subscription OAuth for native apps;
+# enabling this sends the saved token to an unsupported third-party endpoint.
+# The Usage overlay names this limitation before asking for consent. No
+# credential is read and no network call is made until consent is enabled.
+# Codex's local session snapshot is read offline. Default: false.
+allow_network = false
+# Account labels or credential-home paths to hide from the overlay and badge.
+# Press `t` in the Usage overlay to reveal these accounts for this session.
+hidden = []
+# The always-on statusbar gauge. By default it uses the general Claude window
+# on the first Claude account; "worst" restores the all-window behavior, and
+# another value selects an exact provider window label.
+# Unlike the other badges it is NOT silent when healthy: it is a gauge, not an
+# alarm, and one that only appears when you are nearly out is no use. Turn it off
+# to keep the overlay and panel section without spending statusbar width.
+statusbar = true
+# Which window drives the gauge: "general", "worst", or an exact label such
+# as "weekly Fable". Default: "general".
+statusbar_window = "general"
+# Optional account label to pin the gauge. Empty prefers an account matching
+# the running profile name, then falls back to the first Claude account.
+statusbar_account = ""
+# Percent used at which a window turns amber / red. These also drive the alert
+# thresholds below unless [usage.alerts] overrides them.
+warn_percent = 75.0
+crit_percent = 90.0
+# Poll cadence in seconds. Floored at 60 no matter what is written here, so a
+# stray 0 can't spin against the provider's own rate limit.
+poll_interval_secs = 300
+# Which harnesses to track, in display order. Unknown ids are ignored.
+providers = ["codex", "claude", "antigravity"]
+# Find additional credential homes by scanning `profile_roots`, so several logins
+# are tracked without configuring each one. Both Codex and Claude Code locate
+# their whole credential home from one env var (CODEX_HOME / CLAUDE_CONFIG_DIR),
+# which is how a machine ends up with many side by side.
+discover_profiles = true
+# Roots whose immediate children are scanned. A child counts as a home when it
+# holds the harness's auth marker (.credentials.json / auth.json), either at the
+# child itself (an adopted CLAUDE_CONFIG_DIR) or one level in (a fake-$HOME
+# profile dir, e.g. ~/.claude-profiles/work/.claude). Absent roots are ignored.
+profile_roots = ["~/.claude-profiles"]
+# Extra Codex homes (CODEX_HOME directories) to track, in addition to both
+# $CODEX_HOME and ~/.codex (each tracked when it exists). A home with no auth.json shows as "signed out", not unavailable.
+# An explicit [[usage.accounts]] with provider = "codex" works too.
+codex_homes = []
+# Aggregate token counts from the harnesses' local transcripts. HOST-WIDE ONLY,
+# and deliberately labelled as such in the UI: transcript records carry no
+# account field, and profiles routinely share one transcript directory, so these
+# totals cannot honestly be filed under an account.
+token_rollups = true
+# Days of usage history to keep for the trend sparkline and the reset forecast.
+# 0 disables history (and the forecast with it).
+history_days = 14
+
+# Extra credential homes, and overrides for discovered ones. Three jobs: ADD a
+# home discovery wouldn't find, RENAME one whose auto-derived label is unhelpful,
+# and EXCLUDE one (enabled = false) — which is why naming an already-discovered
+# dir is useful. Every field is optional.
+# [[usage.accounts]]
+# name = "work"                         # stable id; the label when `label` is empty
+# provider = "claude"                   # "claude" | "codex" | "antigravity"
+# dir = "~/.claude-profiles/work/.claude"  # the credential home
+# label = "Work (Acme)"                 # display override; beats the account's own identity
+# enabled = true                        # false excludes it even if discovery finds it
+#
+# A Codex login in a non-default CODEX_HOME:
+# [[usage.accounts]]
+# name = "codex-pipeline"
+# provider = "codex"
+# dir = "~/.codex-pipeline"
+
+# Warn as an account approaches its limit. Same knob vocabulary as
+# [stats.alerts] — sustain/repeat/clear_margin/notify_clear mean exactly what
+# they mean there — because two threshold systems that behave differently is how
+# a user learns to distrust both.
+[usage.alerts]
+enabled = true
+# Also record to the notification inbox, not just an in-app toast. On by default
+# here (unlike [stats.alerts]): a quota you are about to exhaust is worth finding
+# later. Each reset period and alert level keeps one inbox row, updated in place.
+notify = true
+# Seconds past a threshold before firing. Usage moves in poll-sized steps, so
+# this is mostly a guard against one bad API response.
+sustain_secs = 0
+# Minimum seconds between in-app toast reminders for a standing alert. Inbox
+# repeats update the existing row in place without changing its read state.
+# 0 disables reminders.
+repeat_secs = 3600
+# Fractional retreat below the threshold required before an alert clears, so a
+# window hovering on the line cannot flap.
+clear_margin = 0.05
+# Emit an event when an alert clears (usually because the window reset).
+notify_clear = false
+# Percent used. 0 disables that level. Left at 0/0 these inherit warn_percent /
+# crit_percent above, so the alert lines and the bar colors have exactly one
+# place to be set and cannot disagree.
+# used = { warn = 0.0, critical = 0.0 }
+
