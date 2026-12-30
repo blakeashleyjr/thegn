@@ -10,7 +10,7 @@ use termwiz::terminal::TerminalWaker;
 use thegn_core::approval_digest::{EffectKind, effect_kind};
 use thegn_core::approval_request::{Decision, parse_source_ref};
 use thegn_core::notification::{Notification, Priority};
-use thegn_core::pipeline_report::display_cell;
+use thegn_core::pipeline_report::{display_cell, display_clip};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chrome::FrameModel;
@@ -23,12 +23,14 @@ const APPROVER: &str = "panel";
 
 const UNVERIFIED_LINE: &str =
     "UNVERIFIED: no stored record vouches for this request; it can only be rejected here";
-const REFUSE_UNVERIFIED: &str =
-    "approval refused: unverified request (no stored record vouches for it); press n to reject";
+const REFUSE_UNVERIFIED: &str = "approval refused: unverified request; if you trust it, approve \
+     from your phone or with `thegn api call approvals.resolve`, or press n to reject";
 
 /// Detail modal columns: the label gutter and the value wrap width.
 const LABEL_COLS: usize = 11;
 const VALUE_COLS: usize = 60;
+/// Most columns of a description the one-line result toast carries.
+const TOAST_COLS: usize = 160;
 
 /// The `approvals.resolve` body (pure).
 pub(crate) fn resolve_body(
@@ -62,7 +64,10 @@ pub(crate) struct ApprovalDetail {
     /// Still waiting for an answer; an answered request is read-only.
     pub pending: bool,
     pub worktree: String,
-    pub requester: &'static str,
+    /// What approving would do, read from the shape of the triple. Not who
+    /// asked: other callers can raise the same shapes, and no requester is
+    /// recorded.
+    pub kind: &'static str,
     pub age: String,
     /// Cached branch-vs-base totals of the worktree, as text.
     pub diff: Option<String>,
@@ -78,11 +83,11 @@ pub(crate) fn approval_detail(
     ttl_secs: u64,
 ) -> Option<ApprovalDetail> {
     let (issue, stage, sha) = parse_source_ref(&n.source_ref)?;
-    let requester = match effect_kind(&issue, &stage) {
+    let kind = match effect_kind(&issue, &stage) {
         EffectKind::RuleArm => "rule arming",
         EffectKind::Proposal => "automation proposal",
-        EffectKind::Lane => "lane executor",
-        EffectKind::Outward => "outward gate",
+        EffectKind::Lane => "lane land",
+        EffectKind::Outward => "outward action",
     };
     let diff = model
         .sidebar_rows
@@ -101,7 +106,7 @@ pub(crate) fn approval_detail(
             .cloned(),
         pending: is_pending_approval(&model.panel, n),
         worktree: n.worktree_path.clone(),
-        requester,
+        kind,
         age: thegn_core::util::age(n.created_at_ms),
         diff,
         ttl_secs,
@@ -120,8 +125,9 @@ fn ttl_text(secs: u64) -> String {
     }
 }
 
-/// The modal's body rows (pure). Long values wrap instead of being clipped, so
-/// the whole request is readable before it is answered.
+/// The modal's body rows (pure). Long values wrap instead of being clipped. The
+/// description (or the unverified warning) comes first and the least important
+/// rows last, because a short screen drops body rows from the end.
 pub(crate) fn detail_lines(d: &ApprovalDetail) -> Vec<String> {
     let sha7: String = d.sha.chars().take(7).collect();
     let diffstat = match &d.diff {
@@ -133,33 +139,32 @@ pub(crate) fn detail_lines(d: &ApprovalDetail) -> Vec<String> {
     } else {
         d.worktree.clone()
     };
-    let fields: [(&str, String); 8] = [
+    let fields: [(&str, String); 9] = [
         ("issue", d.issue.clone()),
         ("stage", d.stage.clone()),
+        ("kind", d.kind.into()),
         ("commit", format!("{sha7} {}", d.sha)),
         ("diffstat", diffstat),
         ("worktree", worktree),
-        ("requester", d.requester.into()),
         ("age", d.age.clone()),
         ("grant TTL", ttl_text(d.ttl_secs)),
+        ("requester", "not recorded".into()),
     ];
-    let mut lines = Vec::new();
+    let description = d.description.as_deref().unwrap_or(UNVERIFIED_LINE);
+    let mut lines = wrap_message(&display_cell(description), LABEL_COLS + VALUE_COLS);
     for (mut label, value) in fields {
         for part in wrap_message(&display_cell(&value), VALUE_COLS) {
             lines.push(format!("{label:<LABEL_COLS$}{part}"));
             label = "";
         }
     }
-    let description = d.description.as_deref().unwrap_or(UNVERIFIED_LINE);
-    lines.extend(wrap_message(
-        &display_cell(description),
-        LABEL_COLS + VALUE_COLS,
-    ));
     lines
 }
 
 /// The detail modal (pure). The cursor starts on cancel so a stray Enter does
-/// nothing, and an unverified request has no approve item at all.
+/// nothing, and an unverified request has no approve item at all. The answer
+/// hotkeys differ from the `y` / `n` that open the modal, so a held or repeated
+/// key never answers the request.
 pub(crate) fn approval_menu(d: &ApprovalDetail) -> MenuOverlay {
     let trusted = d.description.is_some();
     let title = match (d.pending, trusted) {
@@ -180,9 +185,9 @@ pub(crate) fn approval_menu(d: &ApprovalDetail) -> MenuOverlay {
     let mut items = Vec::new();
     if d.pending {
         if trusted {
-            items.push(answer('y', "approve", "approval-approve"));
+            items.push(answer('a', "approve", "approval-approve"));
         }
-        items.push(answer('n', "reject", "approval-reject"));
+        items.push(answer('r', "reject", "approval-reject"));
     }
     let cancel = items.len();
     items.push(MenuItem {
@@ -255,6 +260,7 @@ pub(crate) fn resolve(
             return;
         }
     };
+    let description = display_clip(&description, TOAST_COLS);
     let (tx, waker) = (tx.clone(), waker.clone());
     // Resolve the runtime up front: without one the resolve cannot run, and
     // the user must hear so rather than see the keypress do nothing.
@@ -309,7 +315,9 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::MenuOutcome;
     use crate::sidebar::{GitGlyphs, RowKind, SidebarRow};
+    use termwiz::input::{KeyCode, Modifiers};
     use thegn_core::approval_request::source_ref;
     use thegn_core::notification::NotificationKind;
 
@@ -360,7 +368,7 @@ mod tests {
             description: Some("land linear:THE-1 after stage code @ 4babb09".into()),
             pending: true,
             worktree: WORKTREE.into(),
-            requester: "lane executor",
+            kind: "lane land",
             age: "5m".into(),
             diff: Some("+310 -84".into()),
             ttl_secs: 3600,
@@ -396,15 +404,16 @@ mod tests {
         assert_eq!(
             detail_lines(&detail()),
             [
+                "land linear:THE-1 after stage code @ 4babb09",
                 "issue      linear:THE-1",
                 "stage      code",
+                "kind       lane land",
                 "commit     4babb09 4babb0901f2c3d4e5f60718293a4b5c6d7e8f901",
                 "diffstat   +310 -84 (branch vs base, as of now)",
                 "worktree   /repo/worktrees/feat",
-                "requester  lane executor",
                 "age        5m",
                 "grant TTL  1h once approved",
-                "land linear:THE-1 after stage code @ 4babb09",
+                "requester  not recorded",
             ]
         );
     }
@@ -425,7 +434,7 @@ mod tests {
         ] {
             assert!(lines.iter().any(|line| line == expected), "{lines:?}");
         }
-        assert!(lines.join(" ").ends_with(UNVERIFIED_LINE), "{lines:?}");
+        assert!(lines.join(" ").starts_with(UNVERIFIED_LINE), "{lines:?}");
     }
 
     #[test]
@@ -451,7 +460,7 @@ mod tests {
         let (model, n) = fixture(Some("land it"));
         let d = approval_detail(&model, &n, 60).expect("approval row");
         assert_eq!(d.diff.as_deref(), Some("+0 -0"));
-        assert_eq!(d.requester, "lane executor");
+        assert_eq!(d.kind, "lane land");
         assert!(d.pending);
         let text = detail_lines(&d).join("\n");
         assert!(text.contains("land it"), "{text}");
@@ -488,6 +497,39 @@ mod tests {
             let menu = menu.expect("menu opens");
             assert_eq!(tags(&menu), ["approval-approve", "approval-reject"]);
             assert_eq!(menu.items()[menu.selected()].choice, MenuChoice::Dismiss);
+        }
+    }
+
+    #[test]
+    fn detail_names_the_kind_but_never_a_requester() {
+        let (model, mut n) = fixture(None);
+        for (issue, stage, kind) in [
+            ("outward:linear:THE-1", "issues.comment", "outward action"),
+            ("rule:lead:x", "arm", "rule arming"),
+            ("linear:THE-1", "start.code", "automation proposal"),
+        ] {
+            n.source_ref = source_ref(issue, stage, SHA);
+            let d = approval_detail(&model, &n, 60).expect("approval row");
+            assert_eq!(d.kind, kind);
+            let lines = detail_lines(&d);
+            assert!(
+                lines.iter().any(|line| line == "requester  not recorded"),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeating_the_opening_key_never_answers() {
+        for (pressed, key) in [(Decision::Approve, 'y'), (Decision::Reject, 'n')] {
+            let (mut model, n) = fixture(Some("land it"));
+            let mut menu = None;
+            open(&mut model, &mut menu, &n, Some(pressed), 3600);
+            assert_eq!(
+                menu.expect("menu opens")
+                    .handle_key(&KeyCode::Char(key), Modifiers::NONE),
+                MenuOutcome::Pending
+            );
         }
     }
 

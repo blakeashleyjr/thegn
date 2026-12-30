@@ -302,10 +302,13 @@ capped at `review`; their spawn templates cannot interpolate `{message}`.
 ## Approvals
 
 The Lead never grants an approval. It asks (`approvals_request`) and you
-answer: press `y` or `n` on the request in the Notifications section, check
+answer: press `y` or `n` on the request in the Notifications section to open its
+details and decide there, check
 `thegn lead status` for pending requests, or answer from your phone (see [[mobile-access]]). Calls
 that reach outside thegn, such as `issues.comment` and `issues.update`, ask
 you first unless the cap is listed in `[lead] outward_allow` (default empty).
+The Notifications section can only reject these outward requests: approve them
+from your phone or with `thegn api call approvals.resolve` (see [[notifications]]).
 
 ## Worker defaults
 

@@ -27,9 +27,13 @@ selected, and an empty pending queue SHALL leave approval review disabled.
 
 Enter, `y` and `n` on a pending approval row SHALL open one modal showing the
 issue, stage, short and full commit, the worktree branch's cached diffstat,
-worktree, requester kind, age, grant lifetime and trusted description. The
-decision SHALL be made only by picking approve or reject in that modal, with the
-cursor starting on cancel and no time window. Opening the modal SHALL NOT run
+worktree, approval kind, age, grant lifetime and complete trusted description,
+with the description first. The kind (lane land, rule arming, automation
+proposal or outward action) names what an approval would do. A request does not
+record who raised it, so the modal SHALL say that the requester is not recorded
+rather than infer one. The decision SHALL be made only by picking approve or
+reject in that modal, with the cursor starting on cancel and no time window. The
+keys that open the modal SHALL NOT answer the request inside it. Opening the modal SHALL NOT run
 git or read the database on the event loop, and SHALL NOT show the requester's
 own message. A request without a trusted description MUST NOT be approvable
 from the panel: `y` SHALL be refused with a reason and the modal SHALL offer no
@@ -72,6 +76,17 @@ still trusted when approving, before it sends the decision.
   and cancel selected
 - **AND** nothing is resolved until approve or reject is picked, however long
   the modal stays open
+
+#### Scenario: The opening key is held down
+
+- **WHEN** the user holds or repeats `y` or `n` on a pending approval row
+- **THEN** nothing is resolved
+
+#### Scenario: A long description is shown whole
+
+- **WHEN** a rule arming request has a description longer than its list row
+- **THEN** the panel keeps the complete description and the modal wraps it,
+  including the action and autonomy level at its end
 
 #### Scenario: Unverified request cannot be approved
 

@@ -28679,9 +28679,16 @@ async fn event_loop<T: Terminal>(
                                                 &panel_ui,
                                             )
                                             .cloned();
-                                            if let Some(n) = selected.as_ref().filter(|n| {
+                                            let approval = selected.as_ref().filter(|n| {
                                                 crate::panel::sections::notifications::is_approval(n)
-                                            }) {
+                                            });
+                                            if approval.is_some()
+                                                && lead_approvals_hydration.is_some()
+                                            {
+                                                // Rows of the previous scope are inert,
+                                                // as they are for `y` and `n`.
+                                                model.status = "approvals are still loading".into();
+                                            } else if let Some(n) = approval {
                                                 crate::handlers::approvals::open(
                                                     &mut model,
                                                     &mut active_menu,

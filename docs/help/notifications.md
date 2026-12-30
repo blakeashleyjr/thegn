@@ -121,11 +121,16 @@ Notifications section in an Approvals group. Each row shows the description the
 daemon computed from its own records, never the text the requester wrote, and
 reads "unverified request" when no stored record vouches for it.
 
-Press `↵`, `y` or `n` on a request to open its details: issue, stage, commit,
-the worktree branch's current diffstat against its base, worktree, requester,
-age, how long a grant lasts, and the trusted description. Inside, `y` approves,
-`n` rejects and `c` or `Esc` cancels. The cursor starts on cancel and there is
-no time limit. A request that was already answered opens read-only.
+Press `↵`, `y` or `n` on a request to open its details: the full trusted
+description, issue, stage, kind (lane land, rule arming, automation proposal or
+outward action), commit, the worktree branch's current diffstat against its
+base, worktree, age, and how long a grant lasts. Requests do not record who
+raised them, so the requester reads "not recorded".
+
+Inside, `a` approves, `r` rejects and `c` or `Esc` cancels. `y` and `n` do
+nothing there, so holding the key that opened the details cannot answer the
+request. The cursor starts on cancel and there is no time limit. A request that
+was already answered opens read-only.
 
 An unverified request can only be rejected here: `y` is refused with the reason,
 and its details offer no approve choice. Requests for outward actions, such as a
