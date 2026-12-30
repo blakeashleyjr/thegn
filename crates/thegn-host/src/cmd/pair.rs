@@ -619,54 +619,6 @@ fn parse_invitation(bytes: &[u8]) -> Result<Invitation> {
     Invitation::parse(bytes).map_err(anyhow::Error::msg)
 }
 
-#[cfg(feature = "iroh")]
-fn relay_policy(urls: &[String]) -> Result<thegn_svc::control::iroh::RelayPolicy> {
-    use thegn_svc::control::iroh::RelayPolicy;
-
-    if urls.is_empty() {
-        return Ok(RelayPolicy::Disabled);
-    }
-    let urls = urls
-        .iter()
-        .enumerate()
-        .map(|(index, url)| {
-            anyhow::ensure!(
-                thegn_core::control_invite::is_valid_relay_url(url),
-                "invalid relay URL at index {index}: expected HTTPS without credentials, query, or fragment"
-            );
-            iroh::RelayUrl::from_str(url)
-                .with_context(|| format!("invalid relay URL at index {index}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RelayPolicy::Custom(urls))
-}
-
-#[cfg(feature = "iroh")]
-fn invitation_endpoint(
-    invite: &Invitation,
-) -> Result<(iroh::EndpointAddr, thegn_svc::control::iroh::RelayPolicy)> {
-    let id = iroh::EndpointId::from_str(&invite.endpoint_id)
-        .context("invalid invitation endpoint ID")?;
-    let policy = relay_policy(&invite.relay_urls)?;
-    let mut addrs = Vec::with_capacity(invite.addresses.len() + invite.relay_urls.len());
-    for address in &invite.addresses {
-        let socket = std::net::SocketAddr::from_str(address)
-            .with_context(|| format!("invalid direct socket address {address:?}"))?;
-        anyhow::ensure!(
-            !socket.ip().is_unspecified() && socket.port() != 0,
-            "invitation address must have a concrete IP and port"
-        );
-        addrs.push(iroh::TransportAddr::Ip(socket));
-    }
-    for (index, url) in invite.relay_urls.iter().enumerate() {
-        addrs.push(iroh::TransportAddr::Relay(
-            iroh::RelayUrl::from_str(url)
-                .with_context(|| format!("invalid relay URL at index {index}"))?,
-        ));
-    }
-    Ok((iroh::EndpointAddr::from_parts(id, addrs), policy))
-}
-
 /// Printed with every `--qr` code: a phone that scans it gets none of the
 /// `device_kind = "phone"` restrictions that `redeem` applies.
 #[cfg(feature = "iroh")]
