@@ -18,9 +18,9 @@ path with a per-match preview.
 | `Ctrl-Shift-H` | open the Search & Replace surface                  |
 | `Tab`          | move between the **search** and **replace** fields |
 | `↑` / `↓`      | move the selection through the results             |
-| `Ctrl-t`       | toggle the selected match (or whole file) on/off   |
+| `Ctrl+t`       | toggle the selected match (or whole file) on/off   |
 | `↵`            | apply the selected replacements                    |
-| `Ctrl-o`       | open the selected match in `$EDITOR` at its line   |
+| `Ctrl+o`       | open the selected match in `$EDITOR` at its line   |
 | `Esc`          | close                                              |
 
 You can also reach it from the command palette (the **Search & Replace** row),
@@ -32,12 +32,12 @@ Toggle with `Alt` chords while the surface is open:
 
 | Chord   | Option                                                                       |
 | ------- | ---------------------------------------------------------------------------- |
-| `Alt-r` | **regex** mode — capture groups `$1`, `${2}`, `$0` expand in the replacement |
-| `Alt-c` | **case**-sensitive match                                                     |
-| `Alt-w` | **whole-word** match                                                         |
-| `Alt-s` | **structural** (AST) mode — needs `ast-grep` on `PATH`                       |
-| `Alt-h` | include **hidden** files                                                     |
-| `Alt-i` | ignore `.gitignore` (**no-ignore**)                                          |
+| `Alt+r` | **regex** mode — capture groups `$1`, `${2}`, `$0` expand in the replacement |
+| `Alt+c` | **case**-sensitive match                                                     |
+| `Alt+w` | **whole-word** match                                                         |
+| `Alt+s` | **structural** (AST) mode — needs `ast-grep` on `PATH`                       |
+| `Alt+h` | include **hidden** files                                                     |
+| `Alt+i` | ignore `.gitignore` (**no-ignore**)                                          |
 
 Literal mode folds ASCII letters only when case-sensitive matching is off.
 Literal whole-word boundaries always use ASCII `\w` characters, regardless of
@@ -63,7 +63,7 @@ byte-identical.
 
 ## Structural rewrites
 
-`Alt-s` selects AST mode. The overlay currently hands structural searches off to
+`Alt+s` selects AST mode. The overlay currently hands structural searches off to
 the CLI; run `thegn search --structural` with the pattern and language options
 shown by `thegn search --help`. ast-grep only **computes** matches and
 replacement text (argv-only, JSON) — every write still goes through thegn's

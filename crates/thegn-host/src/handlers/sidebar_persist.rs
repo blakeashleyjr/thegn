@@ -80,6 +80,12 @@ pub(crate) struct SidebarState {
     pub(crate) focus_detail_override: Option<thegn_core::config::FocusDetail>,
     /// Display mode cycled by `ToggleSidebar`: full panel, slim rail, hidden.
     pub(crate) mode: crate::layout::SidebarMode,
+    /// The full tree is temporarily open on a screen too narrow for it
+    /// (`FocusSidebar` below `SIDEBAR_MIN_COLS`). Overrides `mode` while set and
+    /// closes when focus leaves the sidebar. NEVER persisted: it says something
+    /// about this terminal's width, and the preferences file is shared with the
+    /// user's wide terminals.
+    pub(crate) overlay: bool,
     /// Top visible-row index of the scroll window. FIRST-CLASS state,
     /// independent of the cursor: `build_sidebar` only clamps it to
     /// `[0, max_sidebar_scroll]`, and revealing the cursor is

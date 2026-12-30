@@ -11,6 +11,7 @@ excludes = [
   "result",
   ".direnv/*",
   ".git/*",
+  "config/example/*",            # Byte-exact slices of config.toml.example; taplo would realign them.
   "vendor/termwiz/*",            # Preserve exact upstream source outside the documented teardown patch.
   "vendor/alacritty_terminal/*", # Likewise; the `pty` feature patch is in its PATCH.md.
 ]

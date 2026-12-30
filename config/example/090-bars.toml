@@ -1,0 +1,33 @@
+# The customizable widget bars framing the workspace. Each slot is an ordered
+# list of widget ids; unknown ids are skipped. Top-bar widgets: "brand"
+# (thegn + version), "cpu", "mem", "disk" (free space on the worktrees' fs,
+# color-coded; see [stats]), "gpu" (NVIDIA only; hidden if absent), "net",
+# "date", "clock". Bottom-bar widgets: "keyhints" (context-dependent keybinds
+# for the focused zone), "pr" (forge + PR number, state-colored), "tests"
+# (✓pass ✗fail rollup of the last test run; green all-pass, red on failure;
+# hidden until a run), "loc" (tokei line count), "disk" (the active worktree's
+# size, incl. target/), "status" (transient messages), and "mq" (the scoped
+# merge-queue summary; opt-in because it is absent from the default list).
+[bars]
+top_left = ["brand"]
+# Widgets: cpu, mem, disk (free %), gpu, temp (CPU °C), net, swap, freq (CPU
+# GHz), load (1-min load avg, unix only), uptime, battery, weather, fleet, date,
+# clock. "weather" ships in the list but draws nothing until [weather] enabled =
+# true — the same way "gpu" is inert on a machine without one. "fleet" (the
+# estimated $/h of provider VMs; click for the per-VM popup) is likewise inert
+# until an [env.*] names an API provider (fly, sprites, hetzner, …). A "fleet"
+# burn of $0.00/h is hidden while nothing is burning; set fleet_always_show to
+# keep the meter on the bar at zero.
+top_right = ["cpu", "mem", "disk", "gpu", "temp", "net", "battery", "weather", "fleet", "date", "clock"]
+fleet_always_show = false
+# "help" is the clickable `?` chip that opens the built-in help (same as F1,
+# at the page for whatever has focus). Remove it to hide the button.
+bottom_left = ["help", "drawer", "keyhints"]
+bottom_right = ["pr", "tests", "loc", "disk", "status"]   # "loc"=tokei line count; "disk"=worktree size
+# chrono format strings for the date/clock widgets. Validated at load — an
+# invalid specifier warns and falls back to the default rather than panicking
+# mid-render. If either renders seconds (%S, %T, %r, %X), the clock ticks once a
+# second instead of once a minute; otherwise it wakes only on minute boundaries.
+date_format = "%a %b %-d"
+clock_format = "%H:%M"
+

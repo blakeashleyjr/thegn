@@ -815,6 +815,9 @@ pub(crate) fn poll(
     waker: &TerminalWaker,
     sweep: bool,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     if !cfg.auto_fetch || thegn_core::connectivity::is_offline() {
         return;
     }
