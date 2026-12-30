@@ -119,10 +119,28 @@ worktree-created alert remains live after 24 hours.
 Approval requests raised by agents and automations are pinned at the top of the
 Notifications section in an Approvals group. Each row shows the description the
 daemon computed from its own records, never the text the requester wrote, and
-reads "unverified request" when the daemon cannot vouch for it. Press `y` to
-approve or `n` to reject the highlighted request; each asks you to press the key
-again to confirm. Answering needs the daemon running, otherwise the status line
-says "approvals need the daemon".
+reads "unverified request" when no stored record vouches for it.
+
+Press `↵`, `y` or `n` on a request to open its details: the full trusted
+description, issue, stage, kind (lane land, rule arming, automation proposal or
+outward action), commit, the worktree branch's current diffstat against its
+base, worktree, age, and how long a grant lasts. Requests do not record who
+raised them, so the requester reads "not recorded".
+
+Inside, `a` approves, `r` rejects and `c` or `Esc` cancels. `y` and `n` do
+nothing there, so holding the key that opened the details cannot answer the
+request. The cursor starts on cancel and there is no time limit. A request that
+was already answered opens read-only.
+
+An unverified request can only be rejected here: `y` is refused with the reason,
+and its details offer no approve choice. Requests for outward actions, such as a
+Lead commenting on an issue, are recorded only in the daemon's memory, so they
+read as unverified in the panel. Answer those from your phone, or check the
+request and approve it with `thegn api call approvals.resolve` (see
+[[pipeline-board]]).
+
+Answering needs the daemon running, otherwise the status line says "approvals
+need the daemon".
 
 ## Sound effects
 

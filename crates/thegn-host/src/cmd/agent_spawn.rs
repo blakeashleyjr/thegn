@@ -19,7 +19,9 @@ use thegn_core::pipeline_report::display_cell;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
 use thegn_core::{msg, outln};
-use thegn_svc::control::client::{AttachControl, ControlClient};
+use thegn_svc::control::client::{AttachControl, ControlAddr, ControlClient};
+
+use crate::platform::ProcessIdentity;
 
 /// Bytes of session output `--wait` keeps (a ring: the oldest bytes drop).
 pub(crate) const TAIL_BYTES: usize = 256 * 1024;
@@ -246,211 +248,6 @@ where
     }
 }
 
-/// The dispatch run a tracked `--wait` owns. Every write is fenced on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrackedRun {
-    run: DispatchRunRef,
-    /// The exited first session while the row is reserved for a quota retry;
-    /// `None` while `run` names a session this run published.
-    reserved_from: Option<String>,
-}
-
-/// Run a roster read/write off the async runtime.
-async fn with_roster<T, F>(f: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&Db) -> Result<T> + Send + 'static,
-{
-    tokio::task::spawn_blocking(move || f(&Db::open()?))
-        .await
-        .map_err(|e| anyhow::anyhow!("agent run dispatch task failed: {e}"))?
-}
-
-/// Reserve the tracked row for a quota retry as soon as the quota exit is
-/// seen, so neither the reaper nor a late exit event of the first session can
-/// park it while the retry is chosen and opened. An error means the row belongs
-/// to someone else (or could not be written) and no retry may start.
-async fn reserve_tracked_retry(
-    tracked: &mut TrackedRun,
-    code: Option<i32>,
-    note: String,
-) -> Result<()> {
-    let run = tracked.run.clone();
-    let reserved =
-        with_roster(move |db| db.reserve_dispatch_retry(&run, code.map(i64::from), &note)).await?;
-    let Some(reserved) = reserved else {
-        anyhow::bail!(
-            "a newer verdict owns dispatch {}, so the quota retry was not started",
-            tracked.run.id
-        );
-    };
-    let first = std::mem::replace(&mut tracked.run, reserved);
-    tracked.reserved_from = Some(first.session_id);
-    Ok(())
-}
-
-/// Why a quota retry is not running under this run's control.
-#[derive(Debug)]
-struct RetryOpenFailure {
-    error: anyhow::Error,
-    /// A session that was opened and could not be stopped.
-    live: Option<String>,
-}
-
-/// Open the quota retry and publish it on the row `reserve_tracked_retry`
-/// reserved. `tracked` always describes what this run left in the roster, so
-/// the caller can close the row after a failure. A session opened for a row
-/// that changed meanwhile has no roster owner and is killed.
-async fn open_quota_retry<O, K, KF>(
-    tracked: Option<&mut TrackedRun>,
-    open: O,
-    kill: K,
-) -> Result<(thegn_svc::control::SessionInfo, Option<DispatchRunRef>), RetryOpenFailure>
-where
-    O: std::future::Future<Output = Result<thegn_svc::control::SessionInfo>>,
-    K: FnOnce(String) -> KF,
-    KF: std::future::Future<Output = Result<()>>,
-{
-    let info = open
-        .await
-        .map_err(|error| RetryOpenFailure { error, live: None })?;
-    let Some(tracked) = tracked else {
-        return Ok((info, None));
-    };
-    let (reserved, retry) = (tracked.run.clone(), info.id.clone());
-    let published = with_roster(move |db| {
-        let run = db.publish_dispatch_retry(&reserved, &retry)?;
-        run.ok_or_else(|| {
-            anyhow::anyhow!(
-                "dispatch {} changed while the quota retry was opening",
-                reserved.id
-            )
-        })
-    })
-    .await;
-    match published {
-        Ok(run) => {
-            *tracked = TrackedRun {
-                run: run.clone(),
-                reserved_from: None,
-            };
-            Ok((info, Some(run)))
-        }
-        Err(error) => {
-            let session = display_cell(&info.id);
-            Err(match kill(info.id.clone()).await {
-                Ok(()) => RetryOpenFailure {
-                    error: error.context(format!("quota retry session {session} was stopped")),
-                    live: None,
-                },
-                Err(kill) => RetryOpenFailure {
-                    error: error.context(format!(
-                        "quota retry session {session} could not be stopped and may still be running: {kill:#}"
-                    )),
-                    live: Some(info.id),
-                },
-            })
-        }
-    }
-}
-
-/// Watch the quota retry until its outcome is known. A lost observer is not an
-/// outcome: a tombstone still has the exit code, and a session that is live, or
-/// whose daemon does not answer, is watched again until `timeout`. Only a
-/// session the daemon no longer knows ends without a code. The error says why
-/// the result is incomplete.
-async fn observe_quota_retry(
-    client: &ControlClient,
-    session: &str,
-    timeout: Duration,
-    progress: bool,
-) -> ((WaitStatus, Vec<u8>), Option<anyhow::Error>) {
-    let started = Instant::now();
-    let mut lost: Option<anyhow::Error> = None;
-    loop {
-        let elapsed = started.elapsed();
-        if lost.is_some() && wait_timed_out(elapsed, timeout) {
-            return ((WaitStatus::Timeout, Vec::new()), lost);
-        }
-        let remaining = timeout.saturating_sub(elapsed);
-        let error = match observe_until_exit(client, session, remaining, progress).await {
-            Ok(observed) => return (observed, None),
-            Err(error) => error,
-        };
-        match result_status(client, session).await {
-            Ok(ResultStatus::Exited(code)) => {
-                let output = match client.snapshot(session).await {
-                    Ok((_, _, _, bytes)) => bytes,
-                    Err(error) => {
-                        tracing::debug!(%error, session, "could not read exited retry snapshot");
-                        Vec::new()
-                    }
-                };
-                return ((WaitStatus::Exited(code), output), None);
-            }
-            Ok(ResultStatus::Unknown) => {
-                return ((WaitStatus::Exited(None), Vec::new()), Some(error));
-            }
-            Ok(ResultStatus::Running) => {}
-            Err(roster) => {
-                tracing::debug!(error = %roster, session, "could not read the retry session status");
-            }
-        }
-        if lost.is_none() {
-            msg::warn(&format!(
-                "agent run: lost the quota retry session {}; still waiting for its exit: {error:#}",
-                display_cell(session)
-            ));
-        }
-        lost = Some(error);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-/// What a run did once its session had exited.
-#[derive(Debug, Default)]
-struct PostExit {
-    row_close: Option<RowCloseOutcome>,
-    pull: Option<PullOutcome>,
-    stop: Option<StopOutcome>,
-}
-
-/// The one finalizer every exited run goes through, whether or not a quota
-/// retry replaced its first session: close the tracked row, then `pull`, then
-/// `stop` (told whether the pull completed). None of it changes the agent's
-/// exit code.
-async fn finish_exited_run<P, S, SF>(
-    tracked: Option<TrackedRun>,
-    code: Option<i32>,
-    pull: Option<P>,
-    stop: Option<S>,
-) -> PostExit
-where
-    P: std::future::Future<Output = PullOutcome>,
-    S: FnOnce(bool) -> SF,
-    SF: std::future::Future<Output = Option<StopOutcome>>,
-{
-    let row_close = match tracked {
-        Some(tracked) => Some(close_result(
-            with_roster(move |db| close_tracked_run(db, &tracked, code)).await,
-        )),
-        None => None,
-    };
-    let pull = match pull {
-        Some(pull) => Some(pull.await),
-        None => None,
-    };
-    let stop = match stop {
-        Some(stop) => stop(pull_completed_for_stop(pull.as_ref())).await,
-        None => None,
-    };
-    PostExit {
-        row_close,
-        pull,
-        stop,
-    }
-}
-
 /// What the CLI preflights say about a quota-retry backend.
 #[derive(Debug, PartialEq, Eq)]
 enum RetryCli {
@@ -488,6 +285,7 @@ async fn retry_cli_gate(
         }
     }
 }
+
 /// The per-project model-credential answer remembered for `wt`'s project and
 /// `provider`. A failed read is logged and treated as no answer, so the
 /// refusal stands (fail closed).
@@ -596,6 +394,13 @@ pub(crate) enum WaitStatus {
     Exited(Option<i32>),
     /// The timeout elapsed first; the session was left running.
     Timeout,
+    /// Contact with the session was lost and its fate is unknown: the daemon
+    /// could not be reached, refused the caller or does not list the session,
+    /// which may still be running.
+    Unreachable,
+    /// The process that hosted the session is gone, and the session with it:
+    /// the agent did not finish.
+    DaemonLost,
 }
 
 impl WaitStatus {
@@ -603,24 +408,34 @@ impl WaitStatus {
         match self {
             WaitStatus::Exited(_) => "exited",
             WaitStatus::Timeout => "timeout",
+            WaitStatus::Unreachable => "unreachable",
+            WaitStatus::DaemonLost => "daemon_lost",
         }
+    }
+
+    /// The session may still be running, so its machine is stopped later.
+    fn may_still_run(self) -> bool {
+        matches!(self, WaitStatus::Timeout | WaitStatus::Unreachable)
     }
 
     pub(crate) fn exit_code(self) -> Option<i32> {
         match self {
             WaitStatus::Exited(code) => code,
-            WaitStatus::Timeout => None,
+            WaitStatus::Timeout | WaitStatus::Unreachable | WaitStatus::DaemonLost => None,
         }
     }
 }
 
 /// The process exit code for a `--wait` outcome: 0 on a clean exit, 1 on any
-/// other (or unknown) exit code, `EXIT_RETRYABLE` on timeout.
+/// other (or unknown) exit code, `EXIT_RETRYABLE` when no exit was observed
+/// (timeout, unreachable daemon, lost daemon).
 pub(crate) fn process_exit_code(status: WaitStatus) -> i32 {
     match status {
         WaitStatus::Exited(Some(0)) => crate::cmd::EXIT_OK,
         WaitStatus::Exited(_) => crate::cmd::EXIT_ERROR,
-        WaitStatus::Timeout => crate::cmd::EXIT_RETRYABLE,
+        WaitStatus::Timeout | WaitStatus::Unreachable | WaitStatus::DaemonLost => {
+            crate::cmd::EXIT_RETRYABLE
+        }
     }
 }
 
@@ -1587,6 +1402,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         crate::cmd::session::PlainOpen {
             agent: Some(agent.clone()),
             backend: backend.clone(),
+            resume: None,
             stage: None,
             worktree: Some(worktree.clone()),
             prompt: prompt.clone(),
@@ -1672,27 +1488,16 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Ok(crate::cmd::EXIT_OK);
     }
-
-    let mut tracked = dispatch_run.clone().map(|run| TrackedRun {
-        run,
-        reserved_from: None,
-    });
-    // Why a wanted quota retry did not run to an observed exit. The first
-    // session is over by then, so the run still finishes below.
-    let mut retry_error: Option<String> = None;
-    // A retry session this run opened, does not track and could not stop.
-    let mut live_retry: Option<String> = None;
-    let mut observed = match observe_until_exit(
+    let mut tracked_session = info.id.clone();
+    let mut observed = observe_until_exit(
         &client,
+        daemon_owner(&client).await,
         &info.id,
         Duration::from_secs(timeout_secs),
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        ReattachPolicy::DEFAULT,
     )
-    .await
-    {
-        Ok(observed) => observed,
-        Err(error) => return emit_wait_failure(json, &error),
-    };
+    .await;
     // A quota response is the only failure that triggers an automatic retry.
     // Retry at most once and only on a distinct backend with known headroom;
     // an unknown snapshot may select the initial launch but cannot justify a
@@ -1706,23 +1511,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             .iter()
             .find(|candidate| candidate.name == current)
             .map(|candidate| candidate.harness.as_str());
-        let quota_hit = matches!(observed.0, WaitStatus::Exited(Some(code)) if code != 0)
+        let quota_hit = matches!(observed.status, WaitStatus::Exited(Some(code)) if code != 0)
             && harness.is_some_and(|harness| {
-                thegn_core::agent_error::is_quota_error(harness, &output_tail(&observed.1))
+                thegn_core::agent_error::is_quota_error(harness, &output_tail(&observed.output))
             });
         let current_harness = harness.unwrap_or_default();
-        let mut may_retry = quota_hit && pinned_backend.is_none() && role.backends.len() > 1;
-        // First, before anything slow: choosing a backend and checking its
-        // credentials must not leave the exited run for the reaper to park.
-        if may_retry && let Some(tracked) = tracked.as_mut() {
-            let note = format!(
-                "agent run --wait: quota limit on backend {current}; choosing another backend"
-            );
-            if let Err(error) = reserve_tracked_retry(tracked, observed.0.exit_code(), note).await {
-                retry_error = Some(sanitize(&format!("{error:#}")));
-                may_retry = false;
-            }
-        }
         if quota_hit {
             let (cfg_for_cooldown, agent_for_cooldown) = (cfg.clone(), agent.clone());
             let current_backend = current.to_string();
@@ -1734,13 +1527,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 )
             })
             .await
-            .map_err(|e| anyhow::anyhow!("agent quota cooldown task failed: {e}"))
-            .and_then(|r| r);
+            .map_err(|e| anyhow::anyhow!("agent quota cooldown task failed: {e}"))?;
             if let Err(error) = cooldown {
                 tracing::warn!(%error, "could not persist agent backend quota cooldown");
             }
         }
-        if may_retry {
+        if quota_hit && pinned_backend.is_none() {
             let attempted = vec![current.to_string()];
             let (cfg_for_select, agent_for_select) = (cfg.clone(), agent.clone());
             let next = tokio::task::spawn_blocking(move || {
@@ -1751,14 +1543,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 )
             })
             .await
-.map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))
-            .and_then(|r| r)
-            .unwrap_or_else(|error| {
-                retry_error = Some(sanitize(&format!("{error:#}")));
-                None
-            });
-            // For a different harness, check credentials and the selected backend's CLI
-            // before retrying. Remote daemons own their credentials and skip host-local checks.
+            .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
+            // The retry may start a different harness (pi → claude): check
+            // whether its credentials will be available, then preflight its
+            // CLI before retrying. Remote daemons own their credentials and
+            // skip this host-local refusal check.
             let next = match next {
                 Some(next_backend) => {
                     let next_harness = run_harness(cfg, &agent, Some(&next_backend));
@@ -1770,8 +1559,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                             current,
                             next_backend.clone(),
                             current_harness,
-                            observed.0,
-                            &output_tail(&observed.1),
+                            observed.status,
+                            &output_tail(&observed.output),
                             pinned_backend.is_some(),
                             async {
                                 if remote.is_some() {
@@ -1804,65 +1593,103 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 }
                 None => None,
             };
-            if let Some(next_backend) = next {
+            // A tracked row must follow the retry (THE-4115): reserve it before
+            // the open, fenced on the first run, so neither the reaper nor the
+            // close below reads the retry through the first session's exit.
+            let next = match (next, row) {
+                (Some(next_backend), Some(row)) => {
+                    let first = tracked_session.clone();
+                    match with_blocking_db(move |db| reserve_quota_retry(db, row, &first)).await {
+                        Ok(Some(run)) => Some((next_backend, Some(run))),
+                        Ok(None) => {
+                            thegn_core::msg::warn(&format!(
+                                "agent run: dispatch {row} has a newer verdict; not retrying on {next_backend}"
+                            ));
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, row, "could not reserve the dispatch row; skipping the quota retry");
+                            None
+                        }
+                    }
+                }
+                (next, _) => next.map(|next_backend| (next_backend, None)),
+            };
+            if let Some((next_backend, reserved)) = next {
                 thegn_core::msg::info(&format!(
                     "agent run: quota limit on backend {current}; retrying once on {next_backend}"
                 ));
-                let open = crate::cmd::session::open_retry(
+                let mut launcher = ClientRetryLauncher {
                     cfg,
-                    &client,
-                    crate::cmd::session::PlainOpen {
+                    client: &client,
+                    open: Some(crate::cmd::session::PlainOpen {
                         agent: Some(agent.clone()),
                         backend: Some(next_backend.clone()),
+                        resume: None,
                         stage: None,
                         worktree: Some(worktree),
                         prompt,
                         headless: true,
                         bind: true,
                         adopt: false,
-                        // The row already exists: `open_quota_retry` moves it
-                        // onto the new session.
                         track: None,
                         supersede: false,
                         permissions: Vec::new(),
                         widen_permissions: false,
-                    },
-                    row,
-                );
-                let kill = |session: String| {
-                    let client = &client;
-                    async move { client.kill(&session).await }
+                    }),
                 };
-                match open_quota_retry(tracked.as_mut(), open, kill).await {
-                    Err(failure) => {
-                        retry_error = Some(sanitize(&format!("{:#}", failure.error)));
-                        live_retry = failure.live;
-                    }
-                    Ok((retry_info, retry_run)) => {
-                        info = retry_info;
-                        if retry_run.is_some() {
-                            dispatch_run = retry_run;
-                        }
-                        backend = Some(next_backend);
-                        provider_sandbox = provider_sandbox_summary(&info);
-                        let (outcome, lost) = observe_quota_retry(
-                            &client,
-                            &info.id,
-                            Duration::from_secs(timeout_secs),
-                            std::io::IsTerminal::is_terminal(&std::io::stderr()),
-                        )
-                        .await;
-                        observed = outcome;
-                        retry_error = lost.map(|error| sanitize(&format!("{error:#}")));
-                    }
+                let retry = match start_quota_retry(&mut launcher, reserved, &next_backend).await {
+                    Ok(retry) => retry,
+                    Err(error) => return emit_wait_failure(json, &error),
+                };
+                tracked_session = retry.tracked_session;
+                if retry.dispatch_run.is_some() {
+                    dispatch_run = retry.dispatch_run;
                 }
+                let retry_info = retry.info;
+                info = retry_info;
+                backend = Some(next_backend);
+                provider_sandbox = provider_sandbox_summary(&info);
+                observed = observe_until_exit(
+                    &client,
+                    daemon_owner(&client).await,
+                    &info.id,
+                    Duration::from_secs(timeout_secs),
+                    std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                    ReattachPolicy::DEFAULT,
+                )
+                .await;
             }
         }
     }
-    if let Some(error) = &retry_error {
-        msg::warn(&format!("agent run: the quota retry failed: {error}"));
-    }
-    let (status, raw) = observed;
+    let Observation {
+        status,
+        output: raw,
+        cause,
+    } = observed;
+    let owner_lost = status == WaitStatus::DaemonLost;
+    // The daemon may have recorded the exit before contact was lost: a known
+    // exit code beats any verdict about the daemon.
+    let status = match (row, status) {
+        (Some(row), WaitStatus::Unreachable | WaitStatus::DaemonLost) => {
+            let session = info.id.clone();
+            let recorded = tokio::task::spawn_blocking(move || {
+                recorded_exit_code(&Db::open()?, row, &session)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("agent run exit lookup task failed: {e}"))
+            .and_then(|r| r);
+            match recorded {
+                Ok(Some(code)) => WaitStatus::Exited(Some(code)),
+                Ok(None) => status,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the recorded agent exit");
+                    status
+                }
+            }
+        }
+        _ => status,
+    };
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     let tail = output_tail(&raw);
     let harness = run_harness(cfg, &agent, backend.as_deref());
@@ -1895,50 +1722,60 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     // actually exited, close the row here — `done` on exit 0, `failed` for
     // any other exit — instead of leaving it `running` for a supervisor that
     // never comes (the transport-retry observer skips exits someone is
-    // watching, and `--wait` is watching). A timed-out run leaves the row
-    // alone, exactly like the session. A close failure never changes the
-    // agent's exit code.
-    //
-    // `--pull`: only once the agent actually exited (a timed-out session is
-    // still running); a failure never changes the agent's exit code.
-    //
+    // watching, and `--wait` is watching). A lost daemon took the session with
+    // it, so that row closes `failed` too: left `running`, it would refuse the
+    // retry. A timed-out or unreachable run leaves the row alone, exactly like
+    // the session. A close failure never changes the agent's exit code.
+    let row_close = match (row, status) {
+        (Some(row), WaitStatus::Exited(_) | WaitStatus::DaemonLost) => {
+            let session = tracked_session.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let db = Db::open()?;
+                match status {
+                    WaitStatus::Exited(code) => close_tracked_row(&db, row, &session, code),
+                    _ => close_lost_row(&db, row, &session),
+                }
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("agent run dispatch close task failed: {e}"))
+            .and_then(|r| r);
+            Some(close_result(res))
+        }
+        _ => None,
+    };
+    // `--pull`: only once the session is over (a timed-out session is still
+    // running); a failure never changes the agent's exit code.
+    let pull_outcome = if pull && !status.may_still_run() {
+        let cfg = cfg.clone();
+        let wt = wt.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::provider_git::pull_back_if_provider(&cfg, &wt)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("agent run pull task failed: {e}"))
+        .and_then(|r| r);
+        Some(pull_result(res.map(|r| r.map(|rep| rep.summary()))))
+    } else {
+        None
+    };
     // Fly / machine0: a started machine bills until stopped, so once the run
     // has exited (and after a completed `--pull`) park it, unless
     // `--keep-running` or another live session still uses the worktree. A
     // failed pull leaves the safety pull to `stop_after_run` (and refuses the
     // stop if it still fails). A failure never changes the agent's exit code.
-    let PostExit {
-        row_close,
-        pull: pull_outcome,
-        stop: stop_outcome,
-    } = match status {
-        WaitStatus::Exited(code) => {
-            let pull = pull.then_some(async {
-                let (cfg, wt) = (cfg.clone(), wt.clone());
-                let res = tokio::task::spawn_blocking(move || {
-                    crate::provider_git::pull_back_if_provider(&cfg, &wt)
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("agent run pull task failed: {e}"))
-                .and_then(|r| r);
-                pull_result(res.map(|r| r.map(|rep| rep.summary())))
-            });
-            let stop = (!keep_running)
-                .then_some(|pulled| stop_after_run(cfg, &client, &wt, &info.id, pulled));
-            finish_exited_run(tracked, code, pull, stop).await
-        }
-        WaitStatus::Timeout => PostExit::default(),
+    let pull_completed = pull_completed_for_stop(pull_outcome.as_ref());
+    let stop_outcome = if !status.may_still_run() && !keep_running {
+        stop_after_run(cfg, &client, &wt, &info.id, pull_completed, owner_lost).await
+    } else {
+        None
     };
-    // A timed-out run leaves the session (and its machine) running: record a
-    // durable stop for when that session exits (THE-4128). Never changes the
-    // agent's exit code. The same goes for a retry that could not be stopped.
-    let left_running = match status {
-        WaitStatus::Timeout => Some(info.id.clone()),
-        WaitStatus::Exited(_) => live_retry,
-    };
-    let stop_after_exit = match &left_running {
-        Some(session) if !keep_running => record_stop_after_exit(cfg, &client, &wt, session).await,
-        _ => None,
+    // A timed-out run leaves the session (and its machine) running, and an
+    // unreachable one may: record a durable stop for when that session exits
+    // (THE-4128). Never changes the agent's exit code.
+    let stop_after_exit = if status.may_still_run() && !keep_running {
+        record_stop_after_exit(cfg, &client, &wt, &info.id).await
+    } else {
+        None
     };
     let mut obj = serde_json::json!({
         "session": info.id,
@@ -1963,14 +1800,13 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         map.insert("exit_hint".to_string(), serde_json::json!(hint));
     }
     add_pane_refusal_json(&mut obj, pane_refused.as_deref());
+    let lost = wait_lost_message(status, &info.id, cause.as_deref());
+    add_wait_lost_json(&mut obj, status, lost.as_deref());
     if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
         map.insert("pull".to_string(), p.json());
     }
     if let (Some(s), Some(map)) = (&stop_outcome, obj.as_object_mut()) {
         map.insert("stopped".to_string(), s.json());
-    }
-    if let (Some(e), Some(map)) = (&retry_error, obj.as_object_mut()) {
-        map.insert("retry_error".to_string(), serde_json::json!(e));
     }
     if let (Some(c), Some(map)) = (&row_close, obj.as_object_mut()) {
         map.insert("row_close".to_string(), c.json());
@@ -2003,17 +1839,19 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                 "[agent run: timed out after {timeout_secs}s; session {id} is still running — \
                  `thegn session wait {id}` or `thegn session close {id}`]"
             ),
+            WaitStatus::Unreachable | WaitStatus::DaemonLost => {
+                if let Some(lost) = &lost {
+                    outln!("[agent run: {lost}]");
+                }
+            }
         }
-        let left = left_running
-            .as_deref()
-            .map_or_else(|| id.clone(), display_cell);
         match &stop_after_exit {
             Some(StopAfterExit::Recorded) => outln!(
-                "[agent run: the machine is stopped once session {left} exits (it bills while started)]"
+                "[agent run: the machine is stopped once session {id} exits (it bills while started)]"
             ),
             Some(StopAfterExit::Stopped(o)) => outln!("{}", o.line()),
             Some(StopAfterExit::Failed(e)) => outln!(
-                "[agent run: could not record the stop for session {left}: {e}; stop it with \
+                "[agent run: could not record the stop for session {id}: {e}; stop it with \
                  `thegn env down --stop --worktree {wt}`]"
             ),
             None => {}
@@ -2072,6 +1910,38 @@ fn add_pane_refusal_json(obj: &mut serde_json::Value, refusal: Option<&str>) {
     if let (Some(refusal), Some(map)) = (refusal, obj.as_object_mut()) {
         map.insert("error".to_string(), serde_json::json!("pane_refused"));
         map.insert("message".to_string(), serde_json::json!(refusal));
+    }
+}
+
+/// What to tell the caller when the wait ended without an exit or a plain
+/// timeout. `None` for every other outcome.
+fn wait_lost_message(status: WaitStatus, session: &str, cause: Option<&str>) -> Option<String> {
+    let id = display_cell(session);
+    let head = match status {
+        WaitStatus::DaemonLost => {
+            format!("the pane daemon was lost and session {id} with it; the agent did not finish")
+        }
+        WaitStatus::Unreachable => format!(
+            "contact with session {id} was lost; it may still be running — \
+             `thegn session wait {id}` once the pane daemon answers again"
+        ),
+        WaitStatus::Exited(_) | WaitStatus::Timeout => return None,
+    };
+    Some(match cause {
+        Some(cause) => format!("{head} ({})", sanitize(cause)),
+        None => head,
+    })
+}
+
+fn add_wait_lost_json(obj: &mut serde_json::Value, status: WaitStatus, message: Option<&str>) {
+    let error = match status {
+        WaitStatus::DaemonLost => "daemon_lost",
+        WaitStatus::Unreachable => "daemon_unreachable",
+        WaitStatus::Exited(_) | WaitStatus::Timeout => return,
+    };
+    if let (Some(message), Some(map)) = (message, obj.as_object_mut()) {
+        map.insert("error".to_string(), serde_json::json!(error));
+        map.insert("message".to_string(), serde_json::json!(message));
     }
 }
 
@@ -2204,6 +2074,114 @@ impl StopOutcome {
             Some(e) => format!("[agent run: could not stop {}: {e}]", self.name),
         }
     }
+}
+
+/// What closing a tracked run's dispatch row after its observed exit
+/// decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackedClose {
+    /// The row moved to this terminal status (`done` on exit 0, `failed`
+    /// otherwise).
+    Closed(AgentDispatchStatus),
+    /// A newer verdict owns the row — its session was republished (a
+    /// transport-retry relaunch) or its status moved (a human's `dispatch
+    /// finish/fail/abandon`) — so the close matched nothing, and the row now
+    /// reads this status.
+    Kept(AgentDispatchStatus),
+}
+
+/// The terminal status a tracked run's observed exit closes its row with:
+/// `done` only when the agent exited 0, `failed` for any other exit — the
+/// same line `process_exit_code` draws for the process itself.
+pub(crate) fn tracked_exit_status(code: Option<i32>) -> AgentDispatchStatus {
+    if code == Some(0) {
+        AgentDispatchStatus::Done
+    } else {
+        AgentDispatchStatus::Failed
+    }
+}
+
+/// The roster note recorded with the close: what the run observed.
+fn tracked_exit_note(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("agent run --wait: session exited {code}"),
+        None => "agent run --wait: session exit code was not reaped".into(),
+    }
+}
+
+/// Close a tracked run's dispatch row after the run observed its session
+/// exit, fenced on the run recorded at the open: a row whose session was
+/// republished (a transport-retry relaunch) or whose status moved (a
+/// human's `dispatch finish/fail/abandon`) matches nothing and is preserved.
+/// `Kept` carries the row's current status so the report can say what won.
+/// Blocking (roster read/write): call from `spawn_blocking`, or pass an
+/// isolated `Db` in tests.
+pub(crate) fn close_tracked_row(
+    db: &Db,
+    row: i64,
+    session: &str,
+    code: Option<i32>,
+) -> Result<TrackedClose> {
+    close_row_as(
+        db,
+        row,
+        session,
+        WaitStatus::Exited(code),
+        tracked_exit_status(code),
+        &tracked_exit_note(code),
+    )
+}
+
+/// Close a tracked run's row as `failed` because its daemon was lost, under
+/// the same fence as [`close_tracked_row`]. Blocking.
+fn close_lost_row(db: &Db, row: i64, session: &str) -> Result<TrackedClose> {
+    close_row_as(
+        db,
+        row,
+        session,
+        WaitStatus::DaemonLost,
+        AgentDispatchStatus::Failed,
+        "agent run --wait: the pane daemon was lost before the agent finished",
+    )
+}
+
+fn close_row_as(
+    db: &Db,
+    row: i64,
+    session: &str,
+    status: WaitStatus,
+    target: AgentDispatchStatus,
+    note: &str,
+) -> Result<TrackedClose> {
+    let run = db
+        .dispatch_run_ref(row)?
+        .ok_or_else(|| anyhow::anyhow!("no dispatch with id {row}"))?;
+    if run.session_id.as_str() != session {
+        return Ok(TrackedClose::Kept(kept_status(db, row)?));
+    }
+    let closed = db.compare_and_set_dispatch_status_run(
+        &run,
+        AgentDispatchStatus::Running,
+        target,
+        Some(note),
+    )?;
+    Ok(if closed {
+        // Persist the exit this run observed against the exact run it closed,
+        // so `agent result --row` can still recover it once the daemon's
+        // tombstone is gone (a fast retry may have exited before anything
+        // else stamped it). The stamp is fenced on session and generation: a
+        // replacement published since matches nothing and keeps its own
+        // evidence. The row is already closed, so a stamp failure only costs
+        // that recovery and never the verdict.
+        if let WaitStatus::Exited(code) = status
+            && let Err(error) = db.stamp_dispatch_exit(&run, code.map(i64::from))
+        {
+            tracing::warn!(%error, row, "could not persist the observed exit on the closed dispatch row");
+        }
+        TrackedClose::Closed(target)
+    } else {
+        TrackedClose::Kept(kept_status(db, row)?)
+    })
 }
 
 /// Reserve a tracked row for an `agent run --wait` quota retry, fenced on the
@@ -2397,84 +2375,13 @@ async fn with_blocking_db<T: Send + 'static>(
         .map_err(|e| anyhow::anyhow!("agent run dispatch task failed: {e}"))?
 }
 
-
-/// Close the currently published run for a row, preserving a moved session.
-pub(crate) fn close_tracked_row(
-    db: &Db, row: i64, session: &str, code: Option<i32>,
-) -> Result<TrackedClose> {
-    let Some(run) = db.dispatch_run_ref(row)? else {
-        return Ok(TrackedClose::Kept(AgentDispatchStatus::Unknown));
-    };
-    if run.session_id != session {
-        let status = db.get_dispatch(row)?.map(|row| row.status).unwrap_or(AgentDispatchStatus::Unknown);
-        return Ok(TrackedClose::Kept(status));
-    }
-    close_tracked_run(db, &TrackedRun { run, reserved_from: None }, code)
-}
-
-/// What closing a tracked run's dispatch row after its observed exit
-/// decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TrackedClose {
-    /// The row moved to this terminal status (`done` on exit 0, `failed`
-    /// otherwise).
-    Closed(AgentDispatchStatus),
-    /// A newer verdict owns the row — its session was republished (a
-    /// transport-retry relaunch) or its status moved (a human's `dispatch
-    /// finish/fail/abandon`) — so the close matched nothing, and the row now
-    /// reads this status.
-    Kept(AgentDispatchStatus),
-}
-
-/// The terminal status a tracked run's observed exit closes its row with:
-/// `done` only when the agent exited 0, `failed` for any other exit — the
-/// same line `process_exit_code` draws for the process itself.
-pub(crate) fn tracked_exit_status(code: Option<i32>) -> AgentDispatchStatus {
-    if code == Some(0) {
-        AgentDispatchStatus::Done
-    } else {
-        AgentDispatchStatus::Failed
-    }
-}
-
-/// The roster note recorded with the close: what the run observed.
-fn tracked_exit_note(code: Option<i32>) -> String {
-    match code {
-        Some(code) => format!("agent run --wait: session exited {code}"),
-        None => "agent run --wait: session exit code was not reaped".into(),
-    }
-}
-
-/// Close a tracked run's dispatch row after the run observed its session
-/// exit, fenced on the exact run this process last wrote: a row whose session
-/// was republished (a transport-retry relaunch) or whose status moved (a
-/// human's `dispatch finish/fail/abandon`) matches nothing and is preserved.
-/// A row still reserved for a quota retry that never ran is closed from the
-/// reservation, under the first session's id.
-/// `Kept` carries the row's current status so the report can say what won.
-/// Blocking (roster read/write): call from `spawn_blocking`, or pass an
-/// isolated `Db` in tests.
-fn close_tracked_run(db: &Db, tracked: &TrackedRun, code: Option<i32>) -> Result<TrackedClose> {
-    let (run, note) = (&tracked.run, tracked_exit_note(code));
-    let target = tracked_exit_status(code);
-
-    let closed = match &tracked.reserved_from {
-        Some(first) => db.close_dispatch_retry_reservation(run, first, target, &note)?,
-        None => db.compare_and_set_dispatch_status_run(
-            run,
-            AgentDispatchStatus::Running,
-            target,
-            Some(&note),
-        )?,
-    };
-    if closed {
-        return Ok(TrackedClose::Closed(target));
-    }
-    let kept = db
-        .get_dispatch(run.id)?
-        .ok_or_else(|| anyhow::anyhow!("no dispatch with id {}", run.id))?;
-    Ok(TrackedClose::Kept(kept.status))
-
+/// The status a preserved row reads now (best effort — `Unknown` when it
+/// vanished between the refused close and this read).
+fn kept_status(db: &Db, row: i64) -> Result<AgentDispatchStatus> {
+    Ok(db
+        .get_dispatch(row)?
+        .map(|row| row.status)
+        .unwrap_or(AgentDispatchStatus::Unknown))
 }
 
 /// What closing a tracked run's dispatch row after the observed exit did, as
@@ -2656,29 +2563,6 @@ pub(crate) fn claim_stop_after_exit(db: &Db, worktree: &str, session: &str) -> R
     db.del_ui_state_if(STOP_AFTER_EXIT_SCOPE, &stop_intent_key(worktree), session)
 }
 
-/// The stops a test run asked for: `("now" | "after_exit", session, pulled)`.
-#[cfg(test)]
-type StopCalls = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, String, bool)>>>;
-
-#[cfg(test)]
-tokio::task_local! {
-    /// While set, stops are recorded here instead of reaching a provider.
-    static STOP_PROBE: StopCalls;
-}
-
-/// Record a stop with the test's probe; `false` when the task has none.
-#[cfg(test)]
-fn probe_stop(kind: &'static str, session: &str, pulled: bool) -> bool {
-    STOP_PROBE
-        .try_with(|calls| {
-            calls
-                .lock()
-                .unwrap()
-                .push((kind, session.to_string(), pulled));
-        })
-        .is_ok()
-}
-
 /// After a timeout: record the stop intent for the still-running session. If
 /// the session exited before the write landed (the exit hook already ran),
 /// claim it back and stop now. `None` when no stop applies.
@@ -2688,10 +2572,6 @@ async fn record_stop_after_exit(
     wt: &str,
     own: &str,
 ) -> Option<StopAfterExit> {
-    #[cfg(test)]
-    if probe_stop("after_exit", own, false) {
-        return Some(StopAfterExit::Recorded);
-    }
     let recorded = {
         let cfg = cfg.clone();
         let wt = wt.to_string();
@@ -2715,14 +2595,13 @@ async fn record_stop_after_exit(
         Ok(true) => {}
         Err(e) => return Some(StopAfterExit::Failed(format!("{e:#}"))),
     }
-    // The session may have exited between the timeout and the write.
-    let gone = match client.sessions().await {
-        Ok(sessions) => sessions
+    // The session may have exited between the timeout and the write. One that is
+    // not listed may still run, so only a recorded exit counts.
+    let gone = client.sessions().await.is_ok_and(|sessions| {
+        sessions
             .iter()
-            .find(|s| s.id == own)
-            .is_none_or(|s| s.exited_at_ms.is_some()),
-        Err(_) => false,
-    };
+            .any(|s| s.id == own && s.exited_at_ms.is_some())
+    });
     if !gone {
         return Some(StopAfterExit::Recorded);
     }
@@ -2735,7 +2614,7 @@ async fn record_stop_after_exit(
             .and_then(|r| r)
     };
     match claimed {
-        Ok(true) => stop_after_run(cfg, client, wt, own, false)
+        Ok(true) => stop_after_run(cfg, client, wt, own, false, false)
             .await
             .map(StopAfterExit::Stopped),
         // Another consumer (the exit hook) already took it.
@@ -2747,17 +2626,18 @@ async fn record_stop_after_exit(
 /// After an observed exit: park a Fly / machine0 sandbox that no other live
 /// session uses. `None` when no stop applies. Provider calls run in
 /// `spawn_blocking`, never on the async loop.
+///
+/// `owner_lost`: the process that hosted the run's session is known to be gone.
+/// Only then does a missing listener mean that no session is left, and only
+/// then can `own` itself still count as live, on a successor that has it again.
 async fn stop_after_run(
     cfg: &Config,
     client: &ControlClient,
     wt: &str,
     own: &str,
     pulled: bool,
+    owner_lost: bool,
 ) -> Option<StopOutcome> {
-    #[cfg(test)]
-    if probe_stop("now", own, pulled) {
-        return Some(stop_result(own.to_string(), Ok(())));
-    }
     let target = {
         let cfg = cfg.clone();
         let wt = wt.to_string();
@@ -2770,7 +2650,8 @@ async fn stop_after_run(
         return None;
     }
     let other_live = match client.sessions().await {
-        Ok(sessions) => other_live_sessions(&sessions, wt, own),
+        Ok(sessions) => other_live_sessions(&sessions, wt, if owner_lost { "" } else { own }),
+        Err(e) if owner_lost && shows_no_listener(client, &e) => 0,
         Err(e) => {
             return Some(StopOutcome {
                 ok: false,
@@ -3135,95 +3016,334 @@ async fn detach(control: &tokio::sync::mpsc::Sender<AttachControl>) {
     }
 }
 
+/// How a `--wait` ended and what it saw.
+struct Observation {
+    status: WaitStatus,
+    /// The bounded raw output.
+    output: Vec<u8>,
+    /// The last failure, when the daemon was lost or unreachable.
+    cause: Option<String>,
+}
+
+impl Observation {
+    fn new(status: WaitStatus, output: Vec<u8>) -> Self {
+        Self {
+            status,
+            output,
+            cause: None,
+        }
+    }
+}
+
+/// Timing of the reattach after a lost stream.
+#[derive(Clone, Copy)]
+struct ReattachPolicy {
+    /// First retry delay; doubles up to `max`.
+    first: Duration,
+    max: Duration,
+    /// How long the session must stay missing before the wait gives up on it.
+    grace: Duration,
+}
+
+impl ReattachPolicy {
+    const DEFAULT: Self = Self {
+        first: Duration::from_millis(250),
+        max: Duration::from_secs(5),
+        grace: Duration::from_secs(10),
+    };
+}
+
+/// What the daemon says about a session whose stream was lost.
+enum SessionProbe {
+    Exited(Observation),
+    Live,
+    /// No daemon listens, or the one that `answered` does not list the session.
+    /// Neither says why: a listing hides sessions outside a device's policy and
+    /// forgets old exits, and a socket path can vanish under a live daemon.
+    Missing {
+        cause: String,
+        answered: bool,
+    },
+    /// Nothing can be concluded; worth another try.
+    Unreachable(String),
+    /// The daemon refused this caller; retrying cannot help.
+    Refused(String),
+}
+
+/// The process whose death takes the sessions behind `client` with it. `None`
+/// for a remote address, whose daemon cannot be proven dead from here.
+async fn daemon_owner(client: &ControlClient) -> Option<ProcessIdentity> {
+    match client.addr() {
+        ControlAddr::Unix(path) => ProcessIdentity::of_unix_listener(path).await,
+        _ => None,
+    }
+}
+
+/// Whether `error` shows that nothing listens at the client's address. Only a
+/// local socket can: a refused remote address may be a dropped tunnel.
+fn shows_no_listener(client: &ControlClient, error: &anyhow::Error) -> bool {
+    matches!(client.addr(), ControlAddr::Unix(_))
+        && crate::daemon::client::proves_no_listener(error)
+}
+
+/// Ask the daemon about `session`, giving up at `until`. An exit code the
+/// listing reports is kept even when the final screen cannot be read in time.
+async fn probe_session(
+    client: &ControlClient,
+    session: &str,
+    output: Vec<u8>,
+    until: tokio::time::Instant,
+) -> SessionProbe {
+    let sessions = match tokio::time::timeout_at(until, client.sessions()).await {
+        Ok(Ok(sessions)) => sessions,
+        Ok(Err(error)) => {
+            let cause = format!("{error:#}");
+            let refused = error
+                .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+                .is_some_and(|e| matches!(e.status(), 401 | 403));
+            return if refused {
+                SessionProbe::Refused(cause)
+            } else if shows_no_listener(client, &error) {
+                SessionProbe::Missing {
+                    cause,
+                    answered: false,
+                }
+            } else {
+                SessionProbe::Unreachable(cause)
+            };
+        }
+        Err(_) => return SessionProbe::Unreachable("the session listing timed out".to_string()),
+    };
+    if let Some((status, output)) =
+        recover_exited_session(client, &sessions, session, output, until).await
+    {
+        return SessionProbe::Exited(Observation::new(status, output));
+    }
+    if sessions.iter().any(|candidate| candidate.id == session) {
+        SessionProbe::Live
+    } else {
+        SessionProbe::Missing {
+            cause: "the daemon does not list the session".to_string(),
+            answered: true,
+        }
+    }
+}
+
+/// How one attached stream ended.
+enum StreamOutcome {
+    Exited(Option<i32>),
+    Timeout,
+    Lost,
+}
+
 /// Observe `session` (an observer attach: never resizes, never types) until
 /// it exits or `timeout` elapses, keeping the last `TAIL_BYTES` of output.
 /// On timeout the observer detaches and the session keeps running.
+///
+/// A lost stream is reattached with bounded backoff until the same deadline.
+/// Before each reattach the daemon's listing, which keeps tombstones, is asked
+/// how the session is doing, so an exit during the gap is still reported.
+///
+/// `owner` is the process hosting the session (see `daemon_owner`). The daemon
+/// counts as lost only when that process is gone and the session stayed missing
+/// for the whole grace period; every other gap ends as `Unreachable`.
 async fn observe_until_exit(
     client: &ControlClient,
+    owner: Option<ProcessIdentity>,
     session: &str,
     timeout: Duration,
     progress: bool,
-) -> Result<(WaitStatus, Vec<u8>)> {
-    use thegn_core::control_wire::EventFrame;
+    policy: ReattachPolicy,
+) -> Observation {
     let observed = tokio::time::Instant::now();
     let deadline = wait_deadline(observed, timeout);
-    let mut next_note = observed + PROGRESS_EVERY;
+    // An unrepresentable deadline still bounds each step, so elapsed time is
+    // re-checked.
+    let step_end = || deadline.unwrap_or_else(|| tokio::time::Instant::now() + PROGRESS_EVERY);
     let mut ring = TailRing::new(TAIL_BYTES);
     let client_id = format!("agent-run-{}", std::process::id());
-    let mut stream = match client.attach(session, &client_id, 0, 0, true).await {
-        Ok(stream) => stream,
-        Err(attach_error) => {
-            if let Some(observed) = recover_exited_session(client, session, ring.bytes()).await? {
-                return Ok(observed);
+    let mut backoff = policy.first;
+    let mut warned = false;
+    loop {
+        let attached = tokio::time::Instant::now();
+        let attach = client.attach(session, &client_id, 0, 0, true);
+        match tokio::time::timeout_at(step_end(), attach).await {
+            Ok(Ok(mut stream)) => {
+                let outcome =
+                    follow_stream(&mut stream, session, observed, timeout, progress, &mut ring)
+                        .await;
+                detach(&stream.control).await;
+                match outcome {
+                    StreamOutcome::Exited(code) => {
+                        return Observation::new(WaitStatus::Exited(code), ring.bytes());
+                    }
+                    StreamOutcome::Timeout => {
+                        return Observation::new(WaitStatus::Timeout, ring.bytes());
+                    }
+                    StreamOutcome::Lost => {}
+                }
+                // A stream that held resets the backoff; a flapping one does not.
+                if attached.elapsed() >= policy.max {
+                    backoff = policy.first;
+                }
             }
-            return Err(attach_error);
+            Ok(Err(error)) => {
+                // Once: the session listing still tells how the run ends.
+                if !std::mem::replace(&mut warned, true) {
+                    msg::warn(&format!(
+                        "agent run: could not attach to session {}: {}",
+                        display_cell(session),
+                        sanitize(&format!("{error:#}"))
+                    ));
+                }
+            }
+            Err(_) => {}
         }
-    };
+        if progress && !wait_timed_out(observed.elapsed(), timeout) {
+            msg::info(&format!(
+                "agent run: no stream to session {}; reattaching",
+                display_cell(session)
+            ));
+        }
+        let mut missing_since: Option<tokio::time::Instant> = None;
+        loop {
+            // What to report if the deadline passes before the next answer.
+            // Never `DaemonLost`: a sample inside the grace proves nothing.
+            let mut pending = Observation::new(WaitStatus::Unreachable, Vec::new());
+            let mut live = false;
+            match probe_session(client, session, ring.bytes(), step_end()).await {
+                SessionProbe::Exited(observation) => return observation,
+                SessionProbe::Live => {
+                    live = true;
+                    pending.status = WaitStatus::Timeout;
+                }
+                SessionProbe::Missing { cause, answered } => {
+                    pending.cause = Some(cause);
+                    let now = tokio::time::Instant::now();
+                    let since = *missing_since.get_or_insert(now);
+                    if now.duration_since(since) >= policy.grace {
+                        let lost = owner.is_some_and(ProcessIdentity::is_gone);
+                        if lost {
+                            pending.status = WaitStatus::DaemonLost;
+                        }
+                        // A daemon that keeps answering without the session has
+                        // nothing more to tell; a missing listener may return.
+                        if lost || answered {
+                            pending.output = ring.bytes();
+                            return pending;
+                        }
+                    }
+                }
+                SessionProbe::Unreachable(cause) => {
+                    missing_since = None;
+                    pending.cause = Some(cause);
+                }
+                SessionProbe::Refused(cause) => {
+                    pending.cause = Some(cause);
+                    pending.output = ring.bytes();
+                    return pending;
+                }
+            }
+            if !wait_timed_out(observed.elapsed(), timeout) {
+                let wake = tokio::time::Instant::now() + backoff;
+                tokio::time::sleep_until(deadline.map_or(wake, |d| d.min(wake))).await;
+                backoff = (backoff * 2).min(policy.max);
+            }
+            if wait_timed_out(observed.elapsed(), timeout) {
+                pending.output = ring.bytes();
+                return pending;
+            }
+            if live {
+                break;
+            }
+        }
+    }
+}
+
+/// The exit code the daemon recorded on the tracked `row` for `session`. `None`
+/// when there is none: a successor stamps a dead daemon's runs without a code.
+/// Blocking (roster read).
+fn recorded_exit_code(db: &Db, row: i64, session: &str) -> Result<Option<i32>> {
+    Ok(db
+        .get_dispatch(row)?
+        .filter(|dispatch| dispatch.session_id.as_deref() == Some(session))
+        .and_then(|dispatch| dispatch.exit_code)
+        .and_then(|code| i32::try_from(code).ok()))
+}
+
+/// Read one attached stream until the session exits, the wait times out or
+/// the stream is lost.
+async fn follow_stream(
+    stream: &mut thegn_svc::control::client::AttachStream,
+    session: &str,
+    observed: tokio::time::Instant,
+    timeout: Duration,
+    progress: bool,
+    ring: &mut TailRing,
+) -> StreamOutcome {
+    use thegn_core::control_wire::EventFrame;
+    let deadline = wait_deadline(observed, timeout);
+    let mut next_note = tokio::time::Instant::now() + PROGRESS_EVERY;
+    let mut first = true;
     loop {
         let wait_until = deadline.map_or(next_note, |deadline| deadline.min(next_note));
         match tokio::time::timeout_at(wait_until, stream.frames.recv()).await {
             Err(_) => {
-                if deadline.is_none_or(|deadline| next_note <= deadline) {
-                    if deadline.is_none() && wait_timed_out(observed.elapsed(), timeout) {
-                        detach(&stream.control).await;
-                        return Ok((WaitStatus::Timeout, ring.bytes()));
-                    }
-                    if progress {
-                        msg::info(&progress_line(session, observed.elapsed(), &ring.bytes()));
-                    }
-                    next_note += PROGRESS_EVERY;
-                    continue;
+                if wait_timed_out(observed.elapsed(), timeout) {
+                    return StreamOutcome::Timeout;
                 }
-                detach(&stream.control).await;
-                return Ok((WaitStatus::Timeout, ring.bytes()));
+                if progress {
+                    msg::info(&progress_line(session, observed.elapsed(), &ring.bytes()));
+                }
+                next_note += PROGRESS_EVERY;
             }
-            Ok(None) => break,
+            Ok(None) => return StreamOutcome::Lost,
             Ok(Some(frame)) => match frame {
                 EventFrame::PaneSnapshot { bytes, .. } | EventFrame::PaneDelta { bytes, .. } => {
+                    // The attach snapshot carries the history, including
+                    // output missed while detached: it replaces the ring
+                    // instead of repeating what an earlier stream delivered.
+                    if first && !bytes.is_empty() {
+                        *ring = TailRing::new(TAIL_BYTES);
+                    }
+                    first = false;
                     ring.push(&bytes);
                 }
-                EventFrame::SessionExit { code, .. } => {
-                    detach(&stream.control).await;
-                    return Ok((WaitStatus::Exited(code), ring.bytes()));
-                }
+                EventFrame::SessionExit { code, .. } => return StreamOutcome::Exited(code),
                 _ => {}
             },
         }
     }
-    // The stream ended without an exit frame (the session exited between the
-    // open and the attach, or the transport dropped): ask the daemon's
-    // listing, which keeps tombstones, how it ended.
-    if let Some(observed) = recover_exited_session(client, session, ring.bytes()).await? {
-        return Ok(observed);
-    }
-    anyhow::bail!(
-        "lost the attach stream to session {} before it exited; it may still be running",
-        display_cell(session)
-    )
 }
 
-/// Recover a session that exited before observer attach completed. Tombstones
-/// keep the final screen, so read its snapshot as well as the recorded status.
+/// Recover a session that exited while no observer was attached. Tombstones
+/// keep the final screen, so read its snapshot as well as the recorded status;
+/// one that fails or has not arrived by `until` leaves `fallback_output`.
 async fn recover_exited_session(
     client: &ControlClient,
+    sessions: &[thegn_svc::control::SessionInfo],
     session: &str,
     fallback_output: Vec<u8>,
-) -> Result<Option<(WaitStatus, Vec<u8>)>> {
-    let sessions = client.sessions().await?;
+    until: tokio::time::Instant,
+) -> Option<(WaitStatus, Vec<u8>)> {
     if !sessions
         .iter()
         .any(|candidate| candidate.id == session && candidate.exited_at_ms.is_some())
     {
-        return Ok(None);
+        return None;
     }
-    let output = match client.snapshot(session).await {
-        Ok((_, _, _, bytes)) => bytes,
-        Err(error) => {
+    let output = match tokio::time::timeout_at(until, client.snapshot(session)).await {
+        Ok(Ok((_, _, _, bytes))) => bytes,
+        Ok(Err(error)) => {
             tracing::debug!(%error, session, "could not read exited agent session snapshot");
             fallback_output
         }
+        Err(_) => {
+            tracing::debug!(session, "exited agent session snapshot timed out");
+            fallback_output
+        }
     };
-    Ok(exited_session_observation(&sessions, session, output))
+    exited_session_observation(sessions, session, output)
 }
 
 fn exited_session_observation(
@@ -3241,23 +3361,25 @@ fn exited_session_observation(
 mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY,
-        STOP_AFTER_EXIT_SCOPE, TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, TrackedRun,
-        QuotaRetryLauncher, ResultStatus, RetryCli, WaitStatus, add_pane_refusal_json,
-        agent_cli_preflight_with, agent_program, claim_stop_after_exit, cli_check_argv,
-        cli_check_outcome, cli_missing_warning, close_result, close_tracked_run,
-        close_tracked_row, credential_refusal, credential_refusal_blocking,
-        dispatch_run_evidence, effective_agent_program, emit_wait_failure, env_choice,
-        exit_hint, exited_session_observation, fallback_json, local_fallback_env,
-        model_credentials_required, other_live_sessions, output_tail, pane_refused_outcome,
-        pin_env_for_run, process_exit_code, progress_line, project_wait_result_warning,
-        provider_sandbox_summary, pull_completed_for_stop, pull_result, quota_retry_gate,
+        QuotaRetryLauncher, ReattachPolicy, ResultStatus, RetryCli, STOP_AFTER_EXIT_SCOPE,
+        StopAfterExit, TAIL_BYTES, TAIL_LINES, TailRing, TrackedClose, WaitStatus,
+        add_pane_refusal_json, add_wait_lost_json, agent_cli_preflight_with, agent_program,
+        claim_stop_after_exit, cli_check_argv, cli_check_outcome, cli_missing_warning,
+        close_lost_row, close_result, close_tracked_row, credential_refusal,
+        credential_refusal_blocking, dispatch_run_evidence, effective_agent_program,
+        emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
+        local_fallback_env, model_credentials_required, observe_until_exit, other_live_sessions,
+        output_tail, pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
+        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop,
+        pull_result, quota_retry_gate, record_stop_after_exit, recorded_exit_code,
         refusal_evidence, remembered_consent, reserve_quota_retry, retry_cli_gate,
         retry_cli_preflight_with, row_result_target, run_harness, sandbox_launch_warning,
-        settle_quota_retry, should_record_stop_after_exit,
-        should_stop_after_run, ssh_cli_preflight_error, start_quota_retry, status_from_sessions,
-        stop_result, strip_ansi, tail_lines, tracked_exit_status, wait_deadline, wait_failure_json,
-
+        settle_quota_retry, should_record_stop_after_exit, should_stop_after_run,
+        ssh_cli_preflight_error, start_quota_retry, status_from_sessions, stop_after_run,
+        stop_intent_key, stop_result, strip_ansi, tail_lines, tracked_exit_status, wait_deadline,
+        wait_failure_json, wait_lost_message,
     };
+    use crate::platform::ProcessIdentity;
     use std::time::Duration;
     use thegn_core::config::Config;
     use thegn_core::config::EnvProviderKind;
@@ -3266,6 +3388,7 @@ mod tests {
     use thegn_core::issue::AgentDispatchStatus;
     use thegn_core::store::WorkspaceStore;
     use thegn_core::testenv::IsolatedState;
+    use thegn_svc::control::client::{ControlAddr, ControlClient};
 
     #[test]
     fn agent_run_unset_sprites_credentials_refuse_with_typed_json_error() {
@@ -5326,6 +5449,9 @@ mod tests {
         assert_eq!(other_live_sessions(&sessions, "/wt/a", "own"), 1);
         assert_eq!(other_live_sessions(&sessions[..1], "/wt/a", "own"), 0);
         assert_eq!(other_live_sessions(&sessions, "/wt/b", "own"), 1);
+        // After a lost daemon the waited session gets no exemption: listed
+        // live again, it keeps its machine.
+        assert_eq!(other_live_sessions(&sessions[..1], "/wt/a", ""), 1);
     }
 
     #[test]
@@ -5365,27 +5491,6 @@ mod tests {
         row
     }
 
-    /// Close `row` as a run that published `session` on it.
-    fn close_row(
-        db: &Db,
-        row: i64,
-        session: &str,
-        code: Option<i32>,
-    ) -> anyhow::Result<TrackedClose> {
-        let stored = db.dispatch_run_ref(row)?;
-        let run = thegn_core::issue::DispatchRunRef {
-            id: row,
-            issue_id: "linear:THE-2681".into(),
-            session_id: session.into(),
-            run_gen: stored.map_or(0, |run| run.run_gen),
-        };
-        let tracked = TrackedRun {
-            run,
-            reserved_from: None,
-        };
-        close_tracked_run(db, &tracked, code)
-    }
-
     #[test]
     fn tracked_exit_status_matches_the_process_exit_line() {
         assert_eq!(tracked_exit_status(Some(0)), AgentDispatchStatus::Done);
@@ -5405,7 +5510,7 @@ mod tests {
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "session-1");
         assert_eq!(
-            close_row(&db, row, "session-1", Some(0)).expect("close"),
+            close_tracked_row(&db, row, "session-1", Some(0)).expect("close"),
             TrackedClose::Closed(AgentDispatchStatus::Done)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
@@ -5443,10 +5548,11 @@ mod tests {
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "session-1");
         assert_eq!(
-            close_row(&db, row, "session-1", Some(3)).expect("close"),
+            close_tracked_row(&db, row, "session-1", Some(3)).expect("close"),
             TrackedClose::Closed(AgentDispatchStatus::Failed)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.exit_code, Some(3));
         assert_eq!(read.status, AgentDispatchStatus::Failed);
         assert_eq!(
             db.dispatch_notes(row, None, 0)
@@ -5472,7 +5578,7 @@ mod tests {
         )
         .expect("park");
         assert_eq!(
-            close_row(&db, row, "session-1", Some(0)).expect("close"),
+            close_tracked_row(&db, row, "session-1", Some(0)).expect("close"),
             TrackedClose::Kept(AgentDispatchStatus::WaitingHuman)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
@@ -5486,7 +5592,7 @@ mod tests {
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "session-2");
         assert_eq!(
-            close_row(&db, row, "session-1", Some(0)).expect("close"),
+            close_tracked_row(&db, row, "session-1", Some(0)).expect("close"),
             TrackedClose::Kept(AgentDispatchStatus::Running)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
@@ -5925,7 +6031,7 @@ mod tests {
     fn close_tracked_row_names_a_missing_row() {
         let _state = IsolatedState::new();
         let db = Db::open_memory().expect("db");
-        let error = close_row(&db, 99, "session-1", Some(0))
+        let error = close_tracked_row(&db, 99, "session-1", Some(0))
             .expect_err("a row that does not exist is an error, not a silent no-op");
         assert!(format!("{error:#}").contains("no dispatch with id 99"));
     }
@@ -5959,536 +6065,422 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    mod quota_retry {
-        use super::super::{
-            PullOutcome, STOP_PROBE, StopCalls, StopOutcome, finish_exited_run, open_quota_retry,
-            reserve_tracked_retry, run_async,
-        };
-        use super::*;
-        use std::sync::{Arc, Mutex};
-        use thegn_core::store::NotificationStore;
-        use thegn_svc::control::SessionInfo;
+    /// What the fake daemon does with an attach.
+    #[derive(Clone, Copy)]
+    enum FakeAttach {
+        /// Greets, sends a snapshot and drops the stream.
+        Drop,
+        /// Greets, sends a snapshot and the session's exit code.
+        Exit(i32),
+        /// Refuses the upgrade.
+        Refuse,
+    }
 
-        const ISSUE: &str = "linear:THE-4636";
+    /// One listing of the fake daemon; `None` hangs.
+    type FakeRoster = Option<Vec<thegn_svc::control::SessionInfo>>;
 
-        /// What the fake daemon does with the second (retry) open.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Retry {
-            OpenFails,
-            Exits(i32),
-            /// The session vanishes from the roster before it can be observed.
-            Vanishes,
-            /// The first roster read after the open fails; the next one finds
-            /// a clean exit.
-            RosterFailsOnce,
-            /// The observer cannot attach while the session is live; it exits 0
-            /// a few reads later.
-            ExitsUnwatched,
-            /// The session is live, and cannot be attached, to the end.
-            StaysLive,
-            /// A supervisor gives the row this status while the retry opens.
-            RowMoved(AgentDispatchStatus),
-            /// The row is abandoned, and then the retry cannot be killed.
-            KillFails,
-        }
+    /// A TCP control server serving only the roster and the attach stream; a
+    /// snapshot request hangs. `attaches[n]` scripts the n-th attach (the last
+    /// one repeats) and `roster(n)` answers the n-th listing. Dropping the task
+    /// drops the server.
+    async fn fake_daemon(
+        attaches: Vec<FakeAttach>,
+        roster: impl Fn(usize) -> FakeRoster + Send + Sync + 'static,
+    ) -> (
+        thegn_svc::control::client::ControlClient,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use axum::extract::ws::{Message, WebSocketUpgrade};
+        use axum::response::IntoResponse as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thegn_core::control_wire::{EventFrame, Hello, PROTO_VERSION};
 
-        /// `(status, session, run generation)` of the tracked row.
-        type RowState = (AgentDispatchStatus, String, i64);
-
-        #[derive(Default)]
-        struct Seen {
-            opens: usize,
-            killed: Vec<String>,
-            /// Roster reads since the retry was opened.
-            retry_reads: usize,
-            /// The row after a reaper pass during the retry open, then after
-            /// one once the retry was published.
-            reaped: Vec<RowState>,
-            /// The stops the run asked for, from `STOP_PROBE`.
-            stops: Vec<(&'static str, String, bool)>,
-        }
-
-        fn the_row() -> thegn_core::issue::AgentDispatch {
-            Db::open()
-                .expect("db")
-                .get_dispatch(1)
-                .expect("read")
-                .expect("tracked row")
-        }
-
-        fn reap(live: &[&str]) -> RowState {
-            let live: Vec<String> = live.iter().map(|id| (*id).to_string()).collect();
-            crate::daemon::pipeline_reaper::reap_pass_for_test(&live);
-            let run = Db::open()
-                .expect("db")
-                .dispatch_run_ref(1)
-                .expect("read")
-                .expect("run");
-            (the_row().status, run.session_id, run.run_gen)
-        }
-
-        /// What the hosting daemon does with an open that names a dispatch row:
-        /// bind the session and record its epoch.
-        fn bind(spec: &serde_json::Value, session: &str) {
-            let row = spec["env"]
-                .as_array()
-                .and_then(|env| {
-                    env.iter()
-                        .find(|pair| pair[0] == thegn_core::issue::DISPATCH_ROW_ENV)
-                })
-                .and_then(|pair| pair[1].as_str())
-                .and_then(|row| row.parse::<i64>().ok())
-                .expect("the open names its dispatch row");
-            Db::open()
-                .expect("db")
-                .bind_dispatch_session_in_epoch(row, session, Some("fake-daemon"))
-                .expect("bind");
-        }
-
-        /// A daemon whose first session dies on a quota error and whose second
-        /// open behaves as `retry` says. Attaches are refused, so the run reads
-        /// both exits from the roster.
-        fn fake_daemon(retry: Retry, seen: Arc<Mutex<Seen>>) -> axum::Router {
-            use axum::http::StatusCode;
-            use axum::routing::{delete, get};
-            use axum::{Json, extract::Path};
-            use base64::Engine as _;
-            let session = |id: &str, exit: Option<i32>| SessionInfo {
-                id: id.into(),
-                exited_at_ms: exit.map(|_| 1),
-                exit_code: exit,
-                honoured: vec!["env_scrub".into(), "egress_lease".into(), "shell".into()],
-                ..SessionInfo::default()
-            };
-            let (open_seen, list_seen, kill_seen) = (seen.clone(), seen.clone(), seen);
-            let open = move |Json(spec): Json<serde_json::Value>| {
-                let seen = open_seen.clone();
-                async move {
-                    let mut seen = seen.lock().unwrap();
-                    seen.opens += 1;
-                    if seen.opens == 1 {
-                        bind(&spec, "session-1");
-                        return Ok(Json(session("session-1", None)));
-                    }
-                    // The reaper ticks while the retry is still opening.
-                    let reaped = reap(&[]);
-                    seen.reaped.push(reaped);
-                    match retry {
-                        Retry::OpenFails => {
-                            return Err((
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(serde_json::json!({"error": "no capacity"})),
-                            ));
-                        }
-                        Retry::RowMoved(status) => {
-                            Db::open()
-                                .expect("db")
-                                .update_dispatch_status(1, status)
-                                .expect("supervisor");
-                        }
-                        Retry::KillFails => {
-                            Db::open()
-                                .expect("db")
-                                .update_dispatch_status(1, AgentDispatchStatus::Abandoned)
-                                .expect("abandon");
-                        }
-                        _ => {}
-                    }
-                    bind(&spec, "session-2");
-                    Ok(Json(session("session-2", None)))
-                }
-            };
-            let list = move || {
-                let seen = list_seen.clone();
-                async move {
-                    let mut seen = seen.lock().unwrap();
-                    let mut sessions = vec![session("session-1", Some(1))];
-                    if seen.opens > 1 && retry != Retry::OpenFails {
-                        seen.retry_reads += 1;
-                        // Every read comes after the row was published to the
-                        // retry: nothing else may stand between the two.
-                        if seen.retry_reads == 1 {
-                            let reaped = reap(&["session-2"]);
-                            seen.reaped.push(reaped);
-                        }
-                        let exit = match retry {
-                            Retry::RosterFailsOnce if seen.retry_reads == 1 => {
-                                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                            }
-                            Retry::Exits(code) => Some(code),
-                            Retry::RosterFailsOnce => Some(0),
-                            Retry::ExitsUnwatched => (seen.retry_reads > 2).then_some(0),
-                            _ => None,
-                        };
-                        if retry != Retry::Vanishes {
-                            sessions.push(session("session-2", exit));
-                        }
-                    }
-                    Ok(Json(serde_json::json!({ "sessions": sessions })))
-                }
-            };
-            let snapshot = |Path(id): Path<String>| async move {
-                let text = if id == "session-1" {
-                    "You've hit your usage limit. quota exceeded"
-                } else {
-                    "all done"
-                };
-                let ansi = base64::engine::general_purpose::STANDARD.encode(text);
-                Json(serde_json::json!({
-                    "session": id, "seq": 1, "rows": 24, "cols": 80, "ansi_b64": ansi,
-                }))
-            };
-            let kill = move |Path(id): Path<String>| {
-                kill_seen.lock().unwrap().killed.push(id);
-                async move {
-                    if retry == Retry::KillFails {
-                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                    }
-                    Ok(Json(serde_json::json!({})))
-                }
-            };
-            axum::Router::new()
-                .route(
-                    "/health",
-                    get(|| async { Json(serde_json::json!({"ok": true})) }),
-                )
-                .route(
-                    "/daemon/scope",
-                    get(|| async {
-                        Json(serde_json::json!({"scope": crate::daemon::scope_key()}))
-                    }),
-                )
-                .route("/v1/sessions", get(list).post(open))
-                .route("/v1/sessions/{id}", delete(kill))
-                .route("/v1/sessions/{id}/snapshot", get(snapshot))
-        }
-
-        /// Drive a whole tracked `agent run --wait` against `fake_daemon`.
-        /// With `keep_running` it also asks for `--pull`.
-        async fn run_with(
-            retry: Retry,
-            keep_running: bool,
-        ) -> (anyhow::Result<i32>, Seen, IsolatedState) {
-            let state = IsolatedState::new();
-            let worktree = state.root().join("repo");
-            std::fs::create_dir_all(&worktree).expect("repo dir");
-            for args in [
-                &["init", "-q"][..],
-                &["config", "user.email", "test@example.com"],
-                &["config", "user.name", "Test"],
-                &[
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "-q",
-                    "--allow-empty",
-                    "-m",
-                    "base",
-                ],
-            ] {
-                assert!(thegn_core::util::git_ok(&worktree, args), "git {args:?}");
-            }
-            // Two codex accounts with a fresh usage snapshot below the limit.
-            let now = thegn_core::util::now();
-            let home = |name: &str| {
-                let home = state.root().join(name);
-                let sessions = home.join("sessions");
-                std::fs::create_dir_all(&sessions).expect("codex home");
-                std::fs::write(
-                    sessions.join("rollout-1.jsonl"),
-                    serde_json::json!({
-                        "timestamp": now,
-                        "payload": {
-                            "type": "token_count",
-                            "rate_limits": {"primary": {
-                                "used_percent": 12.5,
-                                "window_minutes": 300,
-                                "resets_at": now + 3600,
-                            }},
-                        },
-                    })
-                    .to_string(),
-                )
-                .expect("usage snapshot");
-                home.to_string_lossy().into_owned()
-            };
-            let socket = state.root().join("quota-control.sock");
-            let mut cfg: Config = toml::from_str(&format!(
-                "[usage]\nallow_network = false\ndiscover_profiles = false\n\
-                 providers = [\"codex\"]\n\
-                 [[agents]]\nname = \"coder\"\nharness = \"codex\"\ncommand = \"codex\"\n\
-                 [[agents.backends]]\nname = \"first\"\nharness = \"codex\"\naccount = {:?}\n\
-                 [[agents.backends]]\nname = \"second\"\nharness = \"codex\"\naccount = {:?}\n",
-                home("codex-a"),
-                home("codex-b"),
-            ))
-            .expect("config parses");
-            cfg.daemon.socket = socket.to_string_lossy().into_owned();
-            let seen = Arc::new(Mutex::new(Seen::default()));
-            let app = fake_daemon(retry, seen.clone());
-            let listener = thegn_svc::ipc::IpcListener::Unix(
-                tokio::net::UnixListener::bind(&socket).expect("bind fake control daemon"),
-            );
-            let server = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
-                )
-                .await
-                .expect("serve fake control daemon");
-            });
-            let stops = StopCalls::default();
-            let run = run_async(
-                &cfg,
-                super::super::RunArgs {
-                    agent: "coder".into(),
-                    backend: None,
-                    worktree: worktree.to_string_lossy().into_owned(),
-                    env: None,
-                    brief_file: None,
-                    prompt: Some("task".into()),
-                    vars: Vec::new(),
-                    track: Some(ISSUE.into()),
-                    supersede: false,
-                    wait: true,
-                    pull: keep_running,
-                    keep_running,
-                    timeout_secs: if retry == Retry::StaysLive { 2 } else { 30 },
-                    json: true,
-                },
-            );
-            let result = STOP_PROBE.scope(stops.clone(), run).await;
-            server.abort();
-            let mut seen = std::mem::take(&mut *seen.lock().unwrap());
-            seen.stops = std::mem::take(&mut *stops.lock().unwrap());
-            (result, seen, state)
-        }
-
-        fn now(session: &str) -> (&'static str, String, bool) {
-            ("now", session.to_string(), false)
-        }
-
-        fn after_exit(session: &str) -> (&'static str, String, bool) {
-            ("after_exit", session.to_string(), false)
-        }
-
-        #[tokio::test]
-        async fn a_failed_retry_open_closes_the_tracked_row_and_stops() {
-            let (result, seen, _state) = run_with(Retry::OpenFails, false).await;
-            assert_eq!(
-                result.expect("the run still reports"),
-                crate::cmd::EXIT_ERROR
-            );
-            assert_eq!(seen.opens, 2, "the quota exit is retried once");
-            assert_eq!(seen.stops, [now("session-1")]);
-            let row = the_row();
-            assert_eq!(row.status, AgentDispatchStatus::Failed);
-            assert_eq!(row.session_id.as_deref(), Some("session-1"));
-        }
-
-        #[tokio::test]
-        async fn a_reaper_pass_during_the_retry_leaves_the_row_alone() {
-            let (result, seen, _state) = run_with(Retry::Exits(0), false).await;
-            assert_eq!(result.expect("run"), crate::cmd::EXIT_OK);
-            let [reserved, published] = seen.reaped.as_slice() else {
-                panic!("two reaper passes: {:?}", seen.reaped);
-            };
-            assert_eq!(reserved.0, AgentDispatchStatus::Spawning);
-            assert_eq!(reserved.1, "", "the dead session is off the row");
-            assert_eq!(published.0, AgentDispatchStatus::Running);
-            assert_eq!(published.1, "session-2");
-            assert_eq!(published.2, reserved.2 + 1, "the retry is a new run");
-            assert_eq!(seen.stops, [now("session-2")]);
-            let row = the_row();
-            assert_eq!(row.status, AgentDispatchStatus::Done);
-            assert_eq!(row.session_id.as_deref(), Some("session-2"));
-            assert_eq!(row.exit_code, None, "the first session's exit is cleared");
-            assert_eq!(
-                Db::open()
-                    .expect("db")
-                    .dispatch_daemon_epoch(row.id)
-                    .expect("epoch")
-                    .as_deref(),
-                Some("fake-daemon")
-            );
-        }
-
-        #[tokio::test]
-        async fn a_retry_that_vanished_closes_its_row() {
-            let (result, _seen, _state) = run_with(Retry::Vanishes, false).await;
-            assert_eq!(
-                result.expect("the run still reports"),
-                crate::cmd::EXIT_ERROR
-            );
-            let row = the_row();
-            assert_eq!(row.status, AgentDispatchStatus::Failed);
-            assert_eq!(row.session_id.as_deref(), Some("session-2"));
-        }
-
-        /// The daemon accepted the retry, and then its roster read failed: the
-        /// retry is already tracked, and its tombstone has the real result.
-        #[tokio::test]
-        async fn a_failed_roster_read_keeps_the_retry_and_its_result() {
-            let (result, seen, _state) = run_with(Retry::RosterFailsOnce, false).await;
-            assert_eq!(result.expect("run"), crate::cmd::EXIT_OK);
-            assert_eq!(seen.reaped[1].1, "session-2", "tracked before the read");
-            assert!(seen.killed.is_empty());
-            assert_eq!(seen.stops, [now("session-2")]);
-            assert_eq!(the_row().status, AgentDispatchStatus::Done);
-        }
-
-        #[tokio::test]
-        async fn a_live_retry_is_watched_until_it_exits() {
-            let (result, seen, _state) = run_with(Retry::ExitsUnwatched, true).await;
-            assert_eq!(result.expect("run"), crate::cmd::EXIT_OK);
-            assert!(seen.stops.is_empty(), "--keep-running");
-            assert_eq!(the_row().status, AgentDispatchStatus::Done);
-        }
-
-        #[tokio::test]
-        async fn a_retry_still_live_at_the_timeout_keeps_its_row_and_arranges_a_stop() {
-            let (result, seen, _state) = run_with(Retry::StaysLive, false).await;
-            result.expect("the run still reports");
-            assert_eq!(seen.stops, [after_exit("session-2")]);
-            let row = the_row();
-            assert_eq!(row.status, AgentDispatchStatus::Running);
-            assert_eq!(row.session_id.as_deref(), Some("session-2"));
-        }
-
-        #[tokio::test]
-        async fn a_supervisors_decision_during_the_retry_open_kills_the_retry() {
-            for status in [
-                AgentDispatchStatus::Abandoned,
-                AgentDispatchStatus::WaitingHuman,
-            ] {
-                let (result, seen, _state) = run_with(Retry::RowMoved(status), false).await;
-                assert_eq!(
-                    result.expect("the run still reports"),
-                    crate::cmd::EXIT_ERROR
-                );
-                assert_eq!(seen.killed, ["session-2"]);
-                assert_eq!(the_row().status, status);
-            }
-        }
-
-        #[tokio::test]
-        async fn a_retry_that_cannot_be_killed_is_stopped_once_it_exits() {
-            let (result, seen, _state) = run_with(Retry::KillFails, false).await;
-            assert_eq!(
-                result.expect("the run still reports"),
-                crate::cmd::EXIT_ERROR
-            );
-            assert_eq!(seen.killed, ["session-2"]);
-            assert_eq!(seen.stops, [now("session-1"), after_exit("session-2")]);
-            assert_eq!(the_row().status, AgentDispatchStatus::Abandoned);
-        }
-
-        /// A tracked row on disk whose first session has exited.
-        fn exited_first_run(wt: &str) -> TrackedRun {
-            let db = Db::open().expect("db");
-            let row = db
-                .put_agent_dispatch(thegn_core::issue::NewDispatch::new(ISSUE, wt, "coder"))
-                .expect("row");
-            assert!(db.bind_dispatch_session(row, "session-1").expect("bind"));
-            db.update_dispatch_status(row, AgentDispatchStatus::Running)
-                .expect("running");
-            let run = db.dispatch_run_ref(row).expect("read").expect("run");
-            db.stamp_dispatch_exit(&run, Some(1)).expect("stamp");
-            TrackedRun {
-                run,
-                reserved_from: None,
-            }
-        }
-
-        #[tokio::test]
-        async fn a_failed_retry_open_still_pulls_and_stops() {
-            let _state = IsolatedState::new();
-            let mut tracked = exited_first_run("/wt/quota");
-            reserve_tracked_retry(&mut tracked, Some(1), "retrying".into())
-                .await
-                .expect("reserve");
-            let failure = open_quota_retry(
-                Some(&mut tracked),
-                async { Err(anyhow::anyhow!("no capacity")) },
-                |_| async { panic!("nothing was opened, so nothing is killed") },
-            )
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect_err("the open failed");
-            assert!(failure.error.to_string().contains("no capacity"));
-            assert_eq!(failure.live, None);
-
-            let stopped = Arc::new(Mutex::new(Vec::new()));
-            let stop_calls = stopped.clone();
-            let post = finish_exited_run(
-                Some(tracked.clone()),
-                Some(1),
-                Some(async {
-                    PullOutcome {
-                        ok: true,
-                        reference: None,
-                        error: None,
+            .expect("bind fake daemon");
+        let addr = listener.local_addr().expect("fake daemon address");
+        let attached = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attached);
+        let listed = AtomicUsize::new(0);
+        let roster = Arc::new(move || roster(listed.fetch_add(1, Ordering::SeqCst)));
+        let attaches = Arc::new(attaches);
+        let app = axum::Router::new()
+            .route(
+                "/v1/sessions",
+                axum::routing::get(move || {
+                    let sessions = roster();
+                    async move {
+                        if sessions.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                        axum::Json(serde_json::json!({ "sessions": sessions }))
                     }
                 }),
-                Some(move |pulled| {
-                    stop_calls.lock().unwrap().push(pulled);
-                    async {
-                        Some(StopOutcome {
-                            ok: true,
-                            name: "m0-wt".into(),
-                            error: None,
+            )
+            .route(
+                "/v1/sessions/{session}/snapshot",
+                axum::routing::get(std::future::pending::<axum::http::StatusCode>),
+            )
+            .route(
+                "/v1/sessions/{session}/attach",
+                axum::routing::get(move |upgrade: WebSocketUpgrade| {
+                    let n = seen.fetch_add(1, Ordering::SeqCst);
+                    let step = attaches[n.min(attaches.len() - 1)];
+                    async move {
+                        if matches!(step, FakeAttach::Refuse) {
+                            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        upgrade.on_upgrade(move |mut socket| async move {
+                            let mut frames = vec![
+                                EventFrame::Hello(Hello {
+                                    proto: PROTO_VERSION,
+                                    proto_min: PROTO_VERSION,
+                                    proto_max: PROTO_VERSION,
+                                    server: "fake daemon".into(),
+                                    features: Vec::new(),
+                                    scopes: Vec::new(),
+                                    limits: Box::default(),
+                                }),
+                                EventFrame::PaneSnapshot {
+                                    session: "s1".into(),
+                                    seq: 0,
+                                    cols: 80,
+                                    rows: 24,
+                                    bytes: format!("attach {n}\r\n").into_bytes(),
+                                },
+                            ];
+                            if let FakeAttach::Exit(code) = step {
+                                frames.push(EventFrame::SessionExit {
+                                    session: "s1".into(),
+                                    code: Some(code),
+                                });
+                            }
+                            for frame in frames {
+                                if socket
+                                    .send(Message::Binary(frame.encode().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                         })
                     }
                 }),
-            )
-            .await;
-            assert_eq!(post.row_close.expect("row close").status, Some("failed"));
-            assert!(post.pull.expect("pull").ok);
-            assert!(post.stop.expect("stop").ok);
-            assert_eq!(*stopped.lock().unwrap(), [true], "one stop, after the pull");
-            assert_eq!(the_row().status, AgentDispatchStatus::Failed);
-        }
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve fake daemon");
+        });
+        let client = thegn_svc::control::client::ControlClient::new(
+            thegn_svc::control::client::ControlAddr::Tcp {
+                addr: addr.to_string(),
+                token: "fixture".into(),
+            },
+        );
+        (client, server, attached)
+    }
 
-        /// The row is parked before the quota exit is handled, and then no retry
-        /// can be chosen: the daemon's park gives way to the observed exit, a
-        /// supervisor's stays.
-        #[tokio::test]
-        async fn an_unchosen_retry_closes_a_daemon_park_but_not_a_supervisors() {
-            for (note, want) in [
-                (
-                    "reaped (daemon): worker vanished",
-                    AgentDispatchStatus::Failed,
-                ),
-                (
-                    "set-status waiting_human: hold this",
-                    AgentDispatchStatus::WaitingHuman,
-                ),
-            ] {
-                let _state = IsolatedState::new();
-                let mut tracked = exited_first_run("/wt/quota");
-                Db::open()
-                    .expect("db")
-                    .update_dispatch_status_with_note(
-                        tracked.run.id,
-                        AgentDispatchStatus::WaitingHuman,
-                        note,
-                    )
-                    .expect("park");
-                let reserved =
-                    reserve_tracked_retry(&mut tracked, Some(1), "retrying".into()).await;
-                assert_eq!(reserved.is_ok(), want == AgentDispatchStatus::Failed);
-                let post = finish_exited_run(
-                    Some(tracked),
-                    Some(1),
-                    None::<std::future::Ready<PullOutcome>>,
-                    None::<fn(bool) -> std::future::Ready<Option<StopOutcome>>>,
-                )
-                .await;
-                assert!(post.row_close.is_some());
-                let row = the_row();
-                assert_eq!(row.status, want);
-                assert_eq!(row.session_id.as_deref(), Some("session-1"));
-            }
+    fn roster_session(exit: Option<i32>) -> thegn_svc::control::SessionInfo {
+        thegn_svc::control::SessionInfo {
+            id: "s1".into(),
+            exited_at_ms: exit.map(|_| 1),
+            exit_code: exit,
+            ..Default::default()
         }
+    }
+
+    const FAST_REATTACH: ReattachPolicy = ReattachPolicy {
+        first: Duration::from_millis(10),
+        max: Duration::from_millis(40),
+        grace: Duration::from_millis(200),
+    };
+
+    /// No pid is ever this large.
+    const DEAD_OWNER: ProcessIdentity = ProcessIdentity {
+        pid: 0x7fff_ffff,
+        start_ticks: None,
+    };
+
+    fn live_owner() -> ProcessIdentity {
+        ProcessIdentity {
+            pid: std::process::id(),
+            start_ticks: None,
+        }
+    }
+
+    /// A client of a local socket nobody listens on.
+    fn missing_socket(dir: &std::path::Path) -> ControlClient {
+        ControlClient::new(ControlAddr::Unix(dir.join("missing.sock")))
+    }
+
+    /// Wait for "s1" with the fast policy.
+    async fn observe_s1(
+        client: &ControlClient,
+        owner: Option<ProcessIdentity>,
+        timeout: Duration,
+    ) -> super::Observation {
+        observe_until_exit(client, owner, "s1", timeout, false, FAST_REATTACH).await
+    }
+
+    // THE-4635: any stream end used to leave the wait loop for good.
+    #[tokio::test]
+    async fn wait_reattaches_after_a_dropped_stream_and_returns_the_real_exit_code() {
+        let (client, server, attached) =
+            fake_daemon(vec![FakeAttach::Drop, FakeAttach::Exit(7)], |_| {
+                Some(vec![roster_session(None)])
+            })
+            .await;
+        let seen = observe_s1(&client, None, Duration::from_secs(30)).await;
+        server.abort();
+        assert_eq!(seen.status, WaitStatus::Exited(Some(7)));
+        assert_eq!(seen.cause, None);
+        assert_eq!(attached.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            output_tail(&seen.output),
+            "attach 1",
+            "the reattach snapshot replaces the output instead of repeating it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_while_detached_is_kept_when_its_snapshot_stalls() {
+        let (client, server, _) = fake_daemon(vec![FakeAttach::Drop, FakeAttach::Refuse], |n| {
+            Some(vec![roster_session((n > 1).then_some(3))])
+        })
+        .await;
+        let seen = observe_s1(&client, None, Duration::from_secs(2)).await;
+        server.abort();
+        assert_eq!(seen.status, WaitStatus::Exited(Some(3)));
+        assert_eq!(output_tail(&seen.output), "attach 0", "the buffered tail");
+    }
+
+    #[tokio::test]
+    async fn wait_with_a_live_session_and_no_stream_is_a_plain_timeout() {
+        let (client, server, _) = fake_daemon(vec![FakeAttach::Refuse], |_| {
+            Some(vec![roster_session(None)])
+        })
+        .await;
+        let seen = observe_s1(&client, None, Duration::from_millis(300)).await;
+        server.abort();
+        assert_eq!(seen.status, WaitStatus::Timeout);
+    }
+
+    // A listing can hide a live session, so only the owner's death is a loss.
+    #[tokio::test]
+    async fn an_unlisted_session_is_daemon_lost_only_if_its_owner_died() {
+        for (owner, expected) in [
+            (Some(DEAD_OWNER), WaitStatus::DaemonLost),
+            (Some(live_owner()), WaitStatus::Unreachable),
+            (None, WaitStatus::Unreachable),
+        ] {
+            let (client, server, _) =
+                fake_daemon(vec![FakeAttach::Drop], |_| Some(Vec::new())).await;
+            let started = std::time::Instant::now();
+            let seen = observe_s1(&client, owner, Duration::from_secs(60)).await;
+            server.abort();
+            assert_eq!(seen.status, expected, "{owner:?}");
+            assert!(started.elapsed() >= FAST_REATTACH.grace);
+            assert!(started.elapsed() < Duration::from_secs(60));
+            assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_survives_a_roster_gap_shorter_than_the_grace() {
+        let (client, server, _) = fake_daemon(vec![FakeAttach::Drop, FakeAttach::Exit(0)], |n| {
+            Some(if n == 0 {
+                Vec::new()
+            } else {
+                vec![roster_session(None)]
+            })
+        })
+        .await;
+        let seen = observe_s1(&client, Some(DEAD_OWNER), Duration::from_secs(30)).await;
+        server.abort();
+        assert_eq!(seen.status, WaitStatus::Exited(Some(0)));
+    }
+
+    #[tokio::test]
+    async fn a_missing_listener_is_daemon_lost_only_if_the_owner_died() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = missing_socket(dir.path());
+        let seen = observe_s1(&local, Some(DEAD_OWNER), Duration::from_secs(60)).await;
+        assert_eq!(seen.status, WaitStatus::DaemonLost);
+        assert!(seen.cause.is_some());
+
+        // A socket path can vanish under a live daemon, and a refused remote
+        // address may be a dropped tunnel: keep trying until the deadline, and
+        // never claim that the agent died.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+            listener.local_addr().expect("address").port()
+        };
+        let remote = ControlClient::new(ControlAddr::Tcp {
+            addr: format!("127.0.0.1:{port}"),
+            token: "fixture".into(),
+        });
+        let timeout = FAST_REATTACH.grace * 3;
+        let alive = Some(live_owner());
+        for (client, owner) in [(&local, alive), (&local, None), (&remote, None)] {
+            let started = std::time::Instant::now();
+            let seen = observe_s1(client, owner, timeout).await;
+            assert_eq!(seen.status, WaitStatus::Unreachable, "{owner:?}");
+            assert!(started.elapsed() >= timeout, "retried until the deadline");
+            assert!(seen.cause.is_some());
+            assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+        }
+    }
+
+    // However long the outage, a confirmed loss never becomes an unknown exit.
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_loss_stays_daemon_lost_after_the_tombstone_ttl() {
+        let ttl = Duration::from_millis(
+            u64::try_from(crate::daemon::tombstone::TOMBSTONE_TTL_MS).expect("positive ttl"),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = ReattachPolicy {
+            grace: ttl * 2,
+            ..ReattachPolicy::DEFAULT
+        };
+        let client = missing_socket(dir.path());
+        let started = tokio::time::Instant::now();
+        let seen =
+            observe_until_exit(&client, Some(DEAD_OWNER), "s1", ttl * 10, false, policy).await;
+        assert_eq!(seen.status, WaitStatus::DaemonLost);
+        assert!(started.elapsed() > ttl);
+        assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+    }
+
+    #[tokio::test]
+    async fn a_deadline_inside_the_grace_is_inconclusive() {
+        // First missed just before the deadline.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = missing_socket(dir.path());
+        let seen = observe_s1(&client, Some(DEAD_OWNER), FAST_REATTACH.grace / 4).await;
+        assert_eq!(seen.status, WaitStatus::Unreachable);
+        assert!(seen.cause.is_some());
+
+        // Missed once, then the listing stalls until the deadline.
+        let (client, server, _) =
+            fake_daemon(vec![FakeAttach::Drop], |n| (n == 0).then(Vec::new)).await;
+        let seen = observe_s1(&client, Some(DEAD_OWNER), FAST_REATTACH.grace * 3).await;
+        server.abort();
+        assert_eq!(seen.status, WaitStatus::Unreachable);
+        assert_eq!(process_exit_code(seen.status), crate::cmd::EXIT_RETRYABLE);
+    }
+
+    #[test]
+    fn a_recorded_exit_code_counts_only_for_the_waited_session() {
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "s1");
+        assert_eq!(recorded_exit_code(&db, row, "s1").expect("read"), None);
+        let run = db
+            .dispatch_run_ref(row)
+            .expect("read run")
+            .expect("run exists");
+        db.stamp_dispatch_exit(&run, Some(7)).expect("stamp exit");
+        assert_eq!(recorded_exit_code(&db, row, "s1").expect("read"), Some(7));
+        assert_eq!(recorded_exit_code(&db, row, "other").expect("read"), None);
+    }
+
+    #[test]
+    fn lost_waits_name_the_error_and_session() {
+        let mut obj = serde_json::json!({ "session": "s1", "row": 4 });
+        let message = wait_lost_message(WaitStatus::DaemonLost, "s1", Some("refused\x1b[2J"))
+            .expect("message");
+        assert!(message.contains("s1") && message.contains("did not finish"));
+        assert!(!message.contains("may still be running"));
+        assert!(!message.contains('\x1b'));
+        add_wait_lost_json(&mut obj, WaitStatus::DaemonLost, Some(&message));
+        assert_eq!(obj["error"], "daemon_lost");
+        assert_eq!(obj["session"], "s1");
+        assert_eq!(obj["row"], 4);
+
+        let message = wait_lost_message(WaitStatus::Unreachable, "s1", None).expect("message");
+        assert!(message.contains("may still be running"));
+        add_wait_lost_json(&mut obj, WaitStatus::Unreachable, Some(&message));
+        assert_eq!(obj["error"], "daemon_unreachable");
+
+        for status in [WaitStatus::Timeout, WaitStatus::Exited(Some(1))] {
+            assert_eq!(wait_lost_message(status, "s1", None), None);
+            let mut obj = serde_json::json!({});
+            add_wait_lost_json(&mut obj, status, None);
+            assert_eq!(obj, serde_json::json!({}));
+        }
+    }
+
+    #[test]
+    fn a_lost_daemon_closes_the_tracked_row_so_a_retry_is_admitted() {
+        use thegn_core::store::NotificationStore;
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "s1");
+        assert_eq!(
+            close_lost_row(&db, row, "other").expect("fenced close"),
+            TrackedClose::Kept(AgentDispatchStatus::Running),
+            "a republished session keeps its row"
+        );
+        assert_eq!(
+            close_lost_row(&db, row, "s1").expect("close"),
+            TrackedClose::Closed(AgentDispatchStatus::Failed)
+        );
+        let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.exited_at_ms, None);
+    }
+
+    /// A registered worktree whose environment is a Fly machine.
+    fn fly_worktree(state: &IsolatedState) -> (Config, String) {
+        let (wt, root) = worktree_fixture(state);
+        let cfg: Config = toml::from_str(
+            "[env.vm]\nplacement = \"provider\"\n[env.vm.provider]\nprovider = \"fly\"\n",
+        )
+        .expect("config parses");
+        let db = Db::open().expect("db");
+        db.put_worktree(
+            "wt",
+            &root.to_string_lossy(),
+            &wt,
+            "branch",
+            Some(&thegn_core::remote::GitLoc::provider_db_string(
+                &["fly".into()],
+                "/workspace",
+            )),
+            None,
+        )
+        .expect("register worktree");
+        db.set_worktree_env(&wt, "vm").expect("bind env");
+        (cfg, wt)
+    }
+
+    // No listener is no proof that no session is left: a live daemon's socket
+    // path can vanish. Parking the machine then would kill its sessions.
+    #[tokio::test]
+    async fn an_unconfirmed_owner_loss_leaves_the_machine_running() {
+        let state = IsolatedState::new();
+        let (cfg, wt) = fly_worktree(&state);
+        let client = missing_socket(state.root());
+        let outcome = stop_after_run(&cfg, &client, &wt, "s1", true, false)
+            .await
+            .expect("a refused stop is reported");
+        assert!(!outcome.ok);
+        let error = outcome.error.expect("reason");
+        assert!(error.contains("left running"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_daemon_still_leaves_the_stop_intent() {
+        let state = IsolatedState::new();
+        let (cfg, wt) = fly_worktree(&state);
+        let client = missing_socket(state.root());
+        let outcome = record_stop_after_exit(&cfg, &client, &wt, "s1").await;
+        assert!(matches!(outcome, Some(StopAfterExit::Recorded)));
+        assert_eq!(
+            Db::open()
+                .expect("db")
+                .get_ui_state(STOP_AFTER_EXIT_SCOPE, &stop_intent_key(&wt))
+                .expect("intent"),
+            Some("s1".to_string())
+        );
     }
 }

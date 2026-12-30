@@ -74,6 +74,33 @@ Closing a worktree SHALL capture its location, repo root and env before deleting
 - **WHEN** a worktree is closed
 - **THEN** the background close and auto-checkpoint use the captured snapshot
 
+### Requirement: An unchanged sprite gets no automatic close checkpoint
+
+With `auto_checkpoint` enabled, closing a worktree SHALL NOT checkpoint its
+sprite when the last automatic checkpoint is still listed and a complete sweep
+of the sprite finds nothing changed since it, ignoring temporary files, `/run`
+and `/var/log`. If any part of that check fails or is inconclusive, or the
+configured workdir is under an ignored path, thegn SHALL create the checkpoint.
+thegn SHALL record the id of each automatic checkpoint,
+and `thegn env snapshots` SHALL mark recorded ones as automatic.
+
+#### Scenario: Idle closes do not accumulate checkpoints
+
+- **WHEN** a sprite's worktree is closed several times with no change after the
+  first automatic checkpoint
+- **THEN** no further checkpoint is created
+
+#### Scenario: The change check is inconclusive
+
+- **WHEN** the checkpoint list or the sweep fails, or the sprite was restored to
+  another checkpoint
+- **THEN** the close creates a checkpoint
+
+#### Scenario: A user checkpoint is not marked
+
+- **WHEN** `thegn env snapshots` lists a checkpoint thegn did not record
+- **THEN** it is shown without the automatic mark
+
 ### Requirement: Search is literal by default
 
 Search SHALL match literally with smart case, ranked by match quality then recency, and

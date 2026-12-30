@@ -1,0 +1,7 @@
+- [x] 1. Keep reattaching through a long outage, with a paused-clock test of 5 minutes of failures followed by success
+- [x] 2. Stop at once on a 404, naming the session and the `--attach` command
+- [x] 3. Retry every answer that does not say the session is gone
+- [x] 4. `--attach` picks PTY framing with or without roster metadata
+- [x] 5. Bound held input by bytes without cutting a paste; help pages
+- [ ] 6. Run the central `thegn-svc` and `thegn-host` tests and clippy, and record the result in the issue handoff
+- [ ] 7. Verify against a live sprite that a pane survives an outage longer than 30 s and that the printed command reattaches

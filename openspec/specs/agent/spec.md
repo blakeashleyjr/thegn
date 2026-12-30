@@ -1618,8 +1618,8 @@ diagnostic, and `--json` SHALL emit exactly one
 NOT be reported as a missing executable.
 
 A waited JSON `agent run` SHALL emit exactly one JSON object on command
-failure, including failures while pinning the environment, opening a retry, or
-observing a session. These failures SHALL use a nonzero exit status and SHALL
+failure, including failures while pinning the environment or opening a retry,
+and when the observed session's daemon is lost or unreachable. These failures SHALL use a nonzero exit status and SHALL
 preserve a more specific refusal object when one has already been selected.
 
 #### Scenario: SSH host has no configured agent CLI

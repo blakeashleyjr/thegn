@@ -17,7 +17,16 @@ worktree was refused by the other on reattach until the user ran
   held by another controller still refuses with the `thegn env adopt` line.
 - The ledger never rewrites an existing record, so a sprite recorded by
   another controller, account or provider is never taken.
+- An automatic adoption counts only once the new owner's marker is on the
+  sprite. Until then the record proves nothing and a retry resumes it.
+- An adoption leaves the previous owner's ledger record behind, so destroy,
+  reattach, restore and lease renewal read the marker first. A sprite another
+  controller took over is neither deleted nor restamped, and the stale record
+  becomes `disowned`.
+- Only recorded evidence of a handover (`thegn env adopt`, or our own checkpoint
+  restore) makes a foreign marker ours, never a comparison of timestamps from
+  two clocks. The evidence is a tag in the ledger record's existing `intent_id`.
 
 ## Impact
 
-Sprites provider reattach. No config key or schema change. Help: environments.
+Sprites provider reattach, renewal, restore and destroy. No config key or schema change. Help: environments.

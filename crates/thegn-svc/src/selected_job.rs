@@ -10,6 +10,7 @@
 
 pub mod attempt;
 pub mod ledger;
+pub(crate) mod recovery;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
