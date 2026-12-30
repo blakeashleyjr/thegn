@@ -23,9 +23,14 @@ pub enum PairAction {
     /// Mint a single-use pairing code and print its pairing URL. The code is
     /// shown ONCE (only its hash is stored).
     New {
-        /// Scopes the redeemed token will hold (csv of read,write,git,merge_add,exec,admin).
-        #[arg(long, default_value = "read")]
-        scope: String,
+        /// Scopes the redeemed token will hold (csv of
+        /// read,write,git,merge_add,exec,admin). Default: read.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Named scope bundle: `tui` = read,write,git,exec plus every
+        /// user-level topic (never admin), for `thegn --connect`.
+        #[arg(long, value_parser = ["tui"])]
+        preset: Option<String>,
         /// Human label shown in `pair list` and approval prompts.
         #[arg(long, default_value = "")]
         label: String,
@@ -294,6 +299,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
     match action {
         PairAction::New {
             scope,
+            preset,
             label,
             ttl_mins,
             allow_topics,
@@ -313,6 +319,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             let transport = effective_serve
                 .resolve_transport(None, false)
                 .map_err(anyhow::Error::msg)?;
+            let (scope, allow_topics) = resolve_grant(preset.as_deref(), scope, allow_topics)?;
             let scopes = ScopeSet::parse(&scope);
             if scopes.is_empty() {
                 anyhow::bail!(
@@ -1832,21 +1839,106 @@ mod tests {
     }
 }
 
+/// The fixed user-level topics. A calendar month is a separate grant each, so
+/// it is not in this list (see [`is_user_view_topic_allowed`]).
+const USER_VIEW_TOPICS: &[&str] = &[
+    "config",
+    "weather",
+    "usage",
+    "notifications",
+    "shares",
+    "plugins",
+    "lead",
+];
+
+/// What `--preset tui` grants: enough to draw and drive a remote terminal UI.
+const TUI_PRESET_SCOPES: &str = "read,write,git,exec";
+
+/// The scopes and topics `pair new` mints from its flags. A preset owns the
+/// scopes, so naming both is refused rather than merged; `--allow-topic` adds
+/// to a preset's topics (a calendar month, for one).
+fn resolve_grant(
+    preset: Option<&str>,
+    scope: Option<String>,
+    allow_topics: Vec<String>,
+) -> Result<(String, Vec<String>)> {
+    let Some(preset) = preset else {
+        return Ok((scope.unwrap_or_else(|| "read".into()), allow_topics));
+    };
+    if scope.is_some() {
+        anyhow::bail!("--preset {preset} sets the scopes itself; drop --scope");
+    }
+    anyhow::ensure!(
+        !ScopeSet::parse(TUI_PRESET_SCOPES).allows(thegn_core::control::Scope::Admin),
+        "the {preset} preset must not grant admin"
+    );
+    let mut topics: Vec<String> = USER_VIEW_TOPICS.iter().map(|t| (*t).to_owned()).collect();
+    for topic in allow_topics {
+        if !topics.contains(&topic) {
+            topics.push(topic);
+        }
+    }
+    Ok((TUI_PRESET_SCOPES.to_owned(), topics))
+}
+
 /// The user-level topics a pairing can be granted: the fixed ones, and one
 /// canonical `calendar:<yyyy-mm>` per month (a month is a separate grant).
 fn is_user_view_topic_allowed(topic: &str) -> bool {
-    matches!(
-        topic,
-        "config" | "weather" | "usage" | "notifications" | "shares" | "plugins" | "lead"
-    ) || matches!(
-        thegn_core::view::TopicId::parse(topic),
-        thegn_core::view::TopicId::Calendar { .. }
-    )
+    USER_VIEW_TOPICS.contains(&topic)
+        || matches!(
+            thegn_core::view::TopicId::parse(topic),
+            thegn_core::view::TopicId::Calendar { .. }
+        )
 }
 
 #[cfg(test)]
 mod view_topic_tests {
-    use super::is_user_view_topic_allowed;
+    use super::{USER_VIEW_TOPICS, is_user_view_topic_allowed, resolve_grant};
+    use thegn_core::control::{Scope, ScopeSet};
+
+    #[test]
+    fn tui_preset_has_no_admin_and_all_user_topics() {
+        let (scope, topics) = resolve_grant(
+            Some("tui"),
+            None,
+            vec!["weather".into(), "calendar:2026-03".into()],
+        )
+        .unwrap();
+        let scopes = ScopeSet::parse(&scope);
+        for granted in [Scope::Read, Scope::Write, Scope::Git, Scope::Exec] {
+            assert!(scopes.allows(granted), "{granted:?}");
+        }
+        assert!(!scopes.allows(Scope::Admin));
+        let mut expected: Vec<&str> = USER_VIEW_TOPICS.to_vec();
+        expected.push("calendar:2026-03");
+        assert_eq!(topics, expected, "asked-for topics add, without duplicates");
+        assert!(topics.iter().all(|t| is_user_view_topic_allowed(t)));
+    }
+
+    #[test]
+    fn tui_preset_rejects_explicit_scope() {
+        // Even the value the preset would pick, or the plain default: the
+        // person asked for two different things.
+        for scope in ["read", "admin", "read,write,git,exec"] {
+            let error = resolve_grant(Some("tui"), Some(scope.into()), Vec::new()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--preset tui sets the scopes itself; drop --scope"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_preset_the_scope_defaults_to_read() {
+        assert_eq!(
+            resolve_grant(None, None, Vec::new()).unwrap(),
+            ("read".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            resolve_grant(None, Some("read,exec".into()), vec!["usage".into()]).unwrap(),
+            ("read,exec".to_owned(), vec!["usage".to_owned()])
+        );
+    }
 
     #[test]
     fn pair_allowlist_accepts_the_user_level_topics() {

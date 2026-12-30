@@ -5107,3 +5107,55 @@ fn notification_scope_is_per_hydrated_panel() {
     assert_eq!(pane_b.notifications.len(), 1);
     assert_eq!(pane_b.notifications[0].source_ref, "B-1");
 }
+
+/// Ask for a refresh the way the event loop does, with no waker or heal gate.
+fn ask_for_refresh() -> tokio_mpsc::UnboundedReceiver<(u64, FrameModel)> {
+    let (tx, rx) = tokio_mpsc::unbounded_channel();
+    request_model_refresh(
+        tx,
+        7,
+        Session::default(),
+        None,
+        HydrateHints::default(),
+        None,
+    );
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_model_refresh_is_a_noop_in_remote_mode() {
+    let _remote = crate::remote_mode::set_for_test();
+    let mut rx = ask_for_refresh();
+    // The only sender went into the call. A closed, empty channel means it was
+    // dropped there: no worker holds one, so no model can arrive later either.
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio_mpsc::error::TryRecvError::Disconnected)
+    ));
+}
+
+#[test]
+fn request_model_refresh_builds_a_model_in_local_mode() {
+    let _state = crate::testenv::IsolatedState::new();
+    let rt = tokio::runtime::Runtime::new().expect("test runtime");
+    let (generation, _model) = rt
+        .block_on(async {
+            let mut rx = ask_for_refresh();
+            tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await
+        })
+        .expect("a local refresh answers")
+        .expect("with a model");
+    assert_eq!(generation, 7);
+}
+
+#[test]
+fn a_remote_client_starts_with_an_empty_session_and_no_database() {
+    let state = crate::testenv::IsolatedState::new();
+    let _remote = crate::remote_mode::set_for_test();
+    let (session, seeded, db) = load_or_seed_session_with_db(
+        std::path::Path::new("/"),
+        &thegn_core::config::Config::default(),
+    );
+    assert!(session.worktrees.is_empty() && !seeded && db.is_none());
+    assert!(!state.state_home().join("thegn/thegn.db").exists());
+}

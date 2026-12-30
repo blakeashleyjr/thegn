@@ -280,3 +280,4 @@ calendar-weekday-thu-two = 木
 calendar-weekday-fri-two = 金
 calendar-weekday-sat-two = 土
 calendar-weekday-sun-two = 日
+remote-gap = リモートサーバーではまだ利用できません ({ $issue })

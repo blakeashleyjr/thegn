@@ -3339,6 +3339,10 @@ pub fn draw_panel(
     if rect.rows == 0 || rect.cols == 0 {
         return;
     }
+    if let Some(text) = crate::remote_mode::placeholder(crate::element::Zone::Panel) {
+        crate::remote_mode::draw_placeholder(surface, rect, &text);
+        return;
+    }
     if model.panel_pending {
         // Cold-switch skeleton: dim placeholder bars while hydration is in
         // flight (static — no animation, so no timer wakes).
@@ -4219,6 +4223,8 @@ pub fn render_panes<'a>(
                 col(S::Panel),
             );
         }
+    } else if let Some(text) = crate::remote_mode::placeholder(crate::element::Zone::Center) {
+        crate::remote_mode::draw_placeholder(surface, chrome.center, &text);
     } else {
         crate::logotype::draw_splash(surface, chrome.center, model);
     }

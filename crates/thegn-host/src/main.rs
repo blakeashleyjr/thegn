@@ -287,6 +287,7 @@ mod recorder;
 mod refresh_schedule;
 mod remote_enqueue_auth;
 mod remote_health_sampler;
+mod remote_mode;
 mod remote_poll;
 mod remote_session_reaper;
 mod remote_sync;
@@ -1712,6 +1713,102 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn install_credential_audit_sink() {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(512);
+    if !thegn_core::secret_audit::install_persistence_sink(sender) {
+        return;
+    }
+    let result = std::thread::Builder::new()
+        .name("credential-audit-writer".into())
+        .spawn(move || persist_audit_rows(&receiver, thegn_core::db::Db::open));
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not start credential audit writer");
+    }
+}
+
+/// Write audit rows until the sender goes away. The database opens on the first
+/// row, not at launch: this thread starts before `main` installs the migration
+/// policy and decides remote mode, so an open here would race the first
+/// migration of a fresh database and touch this machine's state on behalf of a
+/// remote client.
+fn persist_audit_rows(
+    receiver: &std::sync::mpsc::Receiver<thegn_core::db_credentials::CredentialAuditRow>,
+    open: impl Fn() -> anyhow::Result<thegn_core::db::Db>,
+) {
+    let mut db = None;
+    while let Ok(row) = receiver.recv() {
+        if remote_mode::active() {
+            continue; // the audit trail lives in a database this client must not open
+        }
+        if db.is_none() {
+            match open() {
+                Ok(opened) => db = Some(opened),
+                Err(error) => {
+                    tracing::debug!(%error, "credential audit DB unavailable");
+                    return;
+                }
+            }
+        }
+        if let Some(db) = &db
+            && let Err(error) = db.record_credential_audit(&row)
+        {
+            tracing::warn!(%error, "could not persist credential audit row");
+        }
+    }
+}
+
+#[cfg(test)]
+mod credential_audit_writer_tests {
+    use std::cell::Cell;
+
+    fn row() -> thegn_core::db_credentials::CredentialAuditRow {
+        thegn_core::db_credentials::CredentialAuditRow {
+            at: thegn_core::util::now(),
+            actor: "itest".into(),
+            action: "resolve".into(),
+            credential_id: None,
+            worktree: None,
+            sandbox: None,
+            outcome: "resolved".into(),
+        }
+    }
+
+    /// Run the writer over `rows` to the end; returns how often it opened.
+    fn opens_for(rows: usize, path: &std::path::Path) -> usize {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..rows {
+            tx.send(row()).unwrap();
+        }
+        drop(tx);
+        let opens = Cell::new(0);
+        super::persist_audit_rows(&rx, || {
+            opens.set(opens.get() + 1);
+            thegn_core::db::Db::open_at(path)
+        });
+        opens.get()
+    }
+
+    #[test]
+    fn the_database_opens_on_the_first_row_and_not_at_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        assert_eq!(opens_for(0, &path), 0);
+        assert!(!path.exists(), "a launch with nothing to audit opens nothing");
+        assert_eq!(opens_for(2, &path), 1);
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        assert_eq!(db.credential_audit(0, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_remote_client_never_opens_the_audit_database() {
+        let _remote = crate::remote_mode::set_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        assert_eq!(opens_for(2, &path), 0);
+        assert!(!path.exists());
+    }
+}
+
 #[cfg(test)]
 mod user_error_tests {
     use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
@@ -2511,11 +2608,14 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("profile selection refused: {error}"))?;
 
+    // A remote client never reads this machine's database, its schema included.
+    let remote_launch = cli.command.is_none() && remote_mode::selected(cli.connect.as_deref());
     if check_instance_coherence(read_only_state_command)?.is_none() {
         cmd::instance::mark_unmanaged();
     }
-
-    if std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if !remote_launch
+        && std::env::var_os("THEGN_INSTANCE_SELECTED").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
         let observed = match thegn_core::db::Db::open_read_only_current()? {
             Some(db) => Some(db.schema_version()?),
             None => None,
@@ -2609,6 +2709,10 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         );
     }
 
+    // Decide remote mode before anything below touches local state: the profile
+    // lock, the configuration's host rows and the session all live in it.
+    remote_mode::set(remote_mode::selected(cli.connect.as_deref()));
+
     // The interactive compositor is long-lived and owns the semantic-index growth bound.
     thegn_core::db::enable_semantic_sweep();
 
@@ -2618,16 +2722,16 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     // refusal would break running thegn inside thegn). The default profile is
     // silent for compatibility. The guard is held for the whole process
     // (released on exit/death, never stale).
-    let _profile_lock = thegn_core::profile::acquire_singleton();
+    let _profile_lock = (!remote_mode::active()).then(thegn_core::profile::acquire_singleton);
     if matches!(
         _profile_lock,
-        thegn_core::profile::Singleton::MigrationInProgress
+        Some(thegn_core::profile::Singleton::MigrationInProgress)
     ) {
         anyhow::bail!("the active profile is migrating a session; retry after it completes");
     }
     if matches!(
         _profile_lock,
-        thegn_core::profile::Singleton::AlreadyRunning(_)
+        Some(thegn_core::profile::Singleton::AlreadyRunning(_))
     ) && !thegn_core::profile::active().is_default()
     {
         thegn_core::msg::warn(&format!(
@@ -2680,10 +2784,12 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     if !client_prefs::flush(std::time::Duration::from_secs(2)) {
         tracing::warn!("client preferences did not flush at shutdown");
     }
-    let db_flush = db_task::shutdown_flush(std::time::Duration::from_secs(2));
-    if let Some(notice) = db_task::shutdown_notice(&db_flush) {
-        tracing::warn!(%notice, "database writes did not all flush at shutdown");
-        report_db_shutdown(&notice);
+    if !remote_mode::active() {
+        let db_flush = db_task::shutdown_flush(std::time::Duration::from_secs(2));
+        if let Some(notice) = db_task::shutdown_notice(&db_flush) {
+            tracing::warn!(%notice, "database writes did not all flush at shutdown");
+            report_db_shutdown(&notice);
+        }
     }
     // A daemon-disabled resurrect fire-and-forgets kills for the daemon
     // sessions it claimed; their pane_sessions records are already consumed,
@@ -2707,6 +2813,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     rt.block_on(crate::media_art::shutdown(
         std::time::Duration::from_millis(500),
     ));
+    remote_mode::report();
     rt.shutdown_background();
     report_kept_sessions(handlers::daemon_lifecycle::kept_sessions());
     // The outer process wrapper prints the error after the compositor has torn
