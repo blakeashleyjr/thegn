@@ -1,0 +1,88 @@
+# Visual tuning. The focus accent recolors every thegn surface (plugins,
+# pickers, dashboard). `focus_border` frames whatever owns focus — the focused
+# pane's border ring, the active tab chip, the active worktree row, and the
+# focused chrome edge. Unfocused frames use `colors.border`.
+[theme]
+# Named palette preset: "prism" (default), "storm", "light", "abyss", "ember",
+# "aurora", or a local theme name from $XDG_CONFIG_HOME/thegn/themes.
+# Cycle live with Ctrl+Alt+t; [theme.colors] / [theme.hues] overrides apply on top.
+preset = "prism"
+accent = "#6ee7d8"
+focus_border = "#6ee7d8"
+# Horizontal breathing room (cells) between a pane's frame and its content.
+pane_padding = 0
+# Curly underlines (conflict squiggles): "auto" sniffs the terminal
+# ($TERM / $TERM_PROGRAM / $VTE_VERSION); "on" / "off" force it. Unsupported
+# terminals degrade to a single underline.
+undercurl = "auto"
+# Color fidelity. "auto" sniffs the terminal (COLORTERM / $TERM / WT_SESSION /
+# NO_COLOR) and degrades truecolor -> 256 -> 16 -> mono as needed; pin a level
+# with "truecolor", "256", "16", or "none"/"mono". The NO_COLOR env var forces
+# "none" unless you set an explicit value here. (env: THEGN_THEME_COLOR)
+color = "auto"
+# Glyph fidelity for chrome (box drawing, status dots, arrows, the logotype).
+# "auto" sniffs the locale (UTF-8?) and terminal; "unicode" forces the rounded
+# Unicode look; "ascii" forces 7-bit fallbacks (+ - | * o ^ v) for bare
+# terminals / fonts without box-drawing glyphs. Run `thegn doctor` to see
+# what your terminal resolves to. (env: THEGN_THEME_GLYPHS)
+glyphs = "auto"
+# Marker style for the per-worktree agent indicator in the sidebar tree.
+# "letter" (default) uses universal 1-2 letter marks (C=claude, Cx=codex,
+# Y=yazi, Lg=lazygit, Ed=editor, D=diff) that render in any font; "symbol"
+# uses compact Unicode marks (yazi ⊞, lazygit ↟, editor ✎, diff ±) for
+# Nerd-Font / rich terminals, degrading to letters on ASCII-only terminals;
+# "auto" uses symbols only on a confirmed-modern emulator. The focused sidebar
+# row spells the agent's name out beside its glyph either way.
+# (env: THEGN_THEME_AGENT_GLYPHS)
+agent_glyphs = "letter"
+
+# Loading-splash mascot drawn above the wordmark when the center is tall
+# enough. "owl" (default) — the perched sentinel, whose plumage recolors with
+# the active preset; "knight" — the Sutton Hoo helm bust; "off" — no sprite,
+# plain wordmark splash.
+mascot = "owl"
+
+# Splash-mascot motion. "blink" (default) lets the owl blink, but only on
+# wakes that are already repainting the splash — nothing schedules a redraw
+# for it, so an idle loop stays at 0% CPU and an idle owl holds its stare.
+# "still" pins the eyes open.
+mascot_motion = "blink"
+
+# Optional: override any chrome surface/text color (all "#rrggbb"; unset keys
+# keep the preset's palette). Invalid hex warns and keeps the default.
+[theme.colors]
+# bg0 = "#0b0e16"       # deepest background (sidebar + pane background)
+# bg1 = "#10141f"       # bars / surfaces (tabbar, statusbar, panel)
+# panel = "#151a28"     # panel lists
+# panel_alt = "#10141f" # alternate list tint (sidebar project blocks alternate
+#                       #   onto it; unset derives a shade of panel toward bg0)
+# panel2 = "#1a2031"    # selection / hover
+# raise = "#222942"     # raised (context menus)
+# border = "#6f788e"    # pane/edge frame lines
+# text = "#edf0f8"      # primary text
+# dim = "#aab1c5"       # secondary text
+# faint = "#7a8197"     # tertiary / labels
+# ghost = "#6f788e"     # connectors / disabled (faintest readable tier, ~3:1+)
+# ghost2 = "#677084"    # structural glyphs (below ghost)
+# ghost3 = "#60687b"    # deepest structural fg (rules, bar tracks)
+# shadow_bg = "#05070c" # layer shadow cell background
+# shadow_fg = "#1c2233" # layer shadow cell foreground
+# chip_fg = "#0b0e16"   # text inside inverse chips (defaults to bg0)
+# activity_active = "#edf0f8"   # sidebar dot: agent/worktree working (white)
+# activity_waiting = "#ef6f6f"  # sidebar dot: agent BLOCKED on you — it asked a question,
+#                               #   or a queue needs a human (red; the urgent one)
+# activity_done = "#e6c264"     # sidebar dot: agent FINISHED and awaiting you (amber)
+
+# Optional: override the eight semantic hues (identity + status colors).
+# Unset keys keep the preset's hues; legacy presets default to the prism set
+# ("light" ships darker, paper-legible hues).
+[theme.hues]
+# teal = "#6ee7d8"
+# magenta = "#ef8fc4"
+# purple = "#b69cf2"
+# green = "#7fdca0"
+# amber = "#e6c264"
+# red = "#ef6f6f"
+# blue = "#7fb4ec"
+# orange = "#f09d6a"
+

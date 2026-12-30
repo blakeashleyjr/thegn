@@ -1151,6 +1151,8 @@ policy_const_paths := "crates/thegn-host/src gui/thegn-gui/src crates/thegn-svc/
 ratchets:
     python3 -B test/reqwest-provider-ratchet.py
     python3 -B test/treefmt-cache-guard.py
+    # config/config.toml.example must match its fragments in config/example/.
+    python3 -B scripts/gen_config_example.py --check
     bash test/blocking-handler-ratchet.sh
     bash test/client-caps-boundary-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
@@ -1413,7 +1415,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -2130,6 +2132,14 @@ third-party-notices-check:
 # Hermetic test for the notices generator; pure Python, no Cargo.
 test-third-party-notices:
     python3 -B test/third_party_notices_test.py
+
+# Regenerate config/config.toml.example from config/example/*.toml (commit both).
+config-example:
+    python3 -B scripts/gen_config_example.py
+
+# Hermetic test for the config example generator; pure Python.
+test-config-example:
+    python3 -B test/gen_config_example_test.py
 
 # Install/update the native thegn host onto your PATH (standalone, non-Nix):
 # builds release artifacts, installs `tg` as the dedicated alacritty launcher,
