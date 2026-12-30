@@ -70,6 +70,7 @@ mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         }
     }
 
@@ -80,6 +81,7 @@ mod tests {
             session: None,
             path: None,
             args: serde_json::Value::Null,
+            remote_composed: false,
         }
     }
 

@@ -1628,6 +1628,7 @@ mod tests {
             secret_env_file_path: None,
             program: None,
             parent_session: None,
+            remote_composed: false,
         };
         let launch = AgentLaunch {
             agent: "claude".into(),

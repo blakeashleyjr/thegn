@@ -418,6 +418,10 @@ pub struct ActionInvokeReq {
     pub path: Option<String>,
     #[serde(default)]
     pub args: serde_json::Value,
+    /// Set by the server's transport, never on the wire. It becomes
+    /// [`OpenSpec::remote_composed`] for an action that opens a session.
+    #[serde(skip)]
+    pub remote_composed: bool,
 }
 
 /// Result of a successfully dispatched native action.
@@ -599,6 +603,14 @@ pub struct OpenSpec {
     /// detach/relay-lease rule, exactly as a TUI quitting normally does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
+    /// The raw `argv` was written by a caller on another machine.
+    ///
+    /// The server's transport sets this after authentication. It is never
+    /// serialised and never read from a request, so no client can set or clear
+    /// it. The daemon then takes nothing from the shape of `argv`: it adopts no
+    /// file named there and does not accept a wrapper there as its own CPU cap.
+    #[serde(skip)]
+    pub remote_composed: bool,
 }
 
 /// Cached check counts displayed beside a PR queue row.
@@ -2217,6 +2229,19 @@ mod program_tests {
         .unwrap();
         assert_eq!(tui.program, Some(SessionProgram::Tui));
         assert_eq!(tui.parent_session.as_deref(), Some("s1"));
+
+        // The provenance marker belongs to the server: a request can neither
+        // carry it nor learn of it.
+        let claimed: OpenSpec =
+            serde_json::from_str(r#"{"argv":["sh"],"rows":24,"cols":80,"remote_composed":true}"#)
+                .unwrap();
+        assert!(!claimed.remote_composed);
+        let marked = serde_json::to_value(OpenSpec {
+            remote_composed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(marked.get("remote_composed").is_none());
         assert!(
             serde_json::from_str::<OpenSpec>(r#"{"argv":[],"rows":1,"cols":1,"program":"sh"}"#)
                 .is_err(),

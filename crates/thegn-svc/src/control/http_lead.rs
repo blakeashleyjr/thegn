@@ -551,6 +551,7 @@ mod tests {
             lead_confined,
             allow_topics: allow_topics.iter().map(|t| (*t).to_string()).collect(),
             admitted: None,
+            same_user_peer: false,
         }
     }
 
@@ -619,6 +620,7 @@ mod tests {
             lead_confined: true,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         });
         assert_eq!(lead.lead_label.as_deref(), Some("lead:g/0"));
         assert!(!lead.admin);
@@ -630,6 +632,7 @@ mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         });
         assert!(!phone.admin && phone.lead_label.is_none());
         // A confined caller is never admin, even with an admin grant.
@@ -641,6 +644,7 @@ mod tests {
             lead_confined: true,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         });
         assert!(!odd.admin);
     }

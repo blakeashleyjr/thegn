@@ -370,6 +370,7 @@ mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         }
     }
 

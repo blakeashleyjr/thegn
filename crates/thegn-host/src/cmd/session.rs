@@ -1816,6 +1816,7 @@ fn plain_open_spec<'a>(
         secret_env_file_path: None,
         program: None,
         parent_session: None,
+        remote_composed: false,
         argv: Vec::new(),
         cwd: None,
         env: Vec::new(),
@@ -2825,17 +2826,14 @@ pub(crate) async fn open_stage_dispatch(
             &parent_artifact,
             row_id,
         );
-        let prompt = crate::stage_prompt::render_stage_with_task(
-            &stage.name,
-            &stage.prompt,
-            &vars,
-            d.task,
-        )
-        .map_err(|error| stage_prompt_refusal(row_id, &stage.name, &error))?;
+        let prompt =
+            crate::stage_prompt::render_stage_with_task(&stage.name, &stage.prompt, &vars, d.task)
+                .map_err(|error| stage_prompt_refusal(row_id, &stage.name, &error))?;
         let spec = OpenSpec {
             automation_origin: d.automation_origin.clone(),
             program: None,
             parent_session: None,
+            remote_composed: false,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -3427,6 +3425,7 @@ async fn resume_work(
             automation_origin: None,
             program: None,
             parent_session: None,
+            remote_composed: false,
             argv: Vec::new(),
             cwd: None,
             env,

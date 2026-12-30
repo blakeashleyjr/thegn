@@ -18,6 +18,7 @@ mod iroh_client;
 mod issues;
 mod lead;
 mod pairing;
+mod peer_open;
 mod scopes;
 mod tickets;
 mod wire;

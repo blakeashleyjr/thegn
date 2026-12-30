@@ -3229,6 +3229,7 @@ impl DaemonService {
                             cwd: spec.cwd.clone(),
                             env: spec.env.clone(),
                             worktree: spec.worktree.clone(),
+                            remote_composed: spec.remote_composed,
                         },
                     )),
                     None,
@@ -3337,19 +3338,13 @@ impl DaemonService {
             env.extend(spec.env.iter().cloned());
             let env = session_identity_env(&id, &self.endpoint(), &env);
             if resolved.is_none() {
-                let raw_argv = std::mem::take(&mut argv);
-                let launch_env = env.clone();
-                let already_capped = spec.already_capped;
-                let (wrapped, _, _) = tokio::task::spawn_blocking(move || {
-                    thegn_core::sandbox_cpucap::wrap_control_argv_reporting_for_env(
-                        raw_argv,
-                        already_capped,
-                        &launch_env,
-                    )
-                })
-                .await
-                .map_err(|error| ControlError::Internal(anyhow::Error::new(error)))?;
-                argv = wrapped;
+                argv = super::fork::cap_raw_argv(
+                    argv,
+                    spec.already_capped,
+                    spec.remote_composed,
+                    env.clone(),
+                )
+                .await?;
             }
             let program = match &spec.agent {
                 Some(a) => a.agent.clone(),
@@ -3359,17 +3354,13 @@ impl DaemonService {
             let resolved_secret_env_file = resolved
                 .as_mut()
                 .and_then(|launch| launch.secret_env_file.take());
-            let secret_env_file = requested_secret_env_file
-                .or(resolved_secret_env_file)
-                .or_else(|| {
-                    argv.iter().find_map(|arg| {
-                        arg.strip_prefix("EnvironmentFile=").and_then(|path| {
-                            thegn_core::sandbox::SecretEnvFile::adopt_private_path(
-                                std::path::PathBuf::from(path),
-                            )
-                        })
-                    })
-                });
+            // A launch this daemon resolved hands its file over explicitly. The
+            // argv is searched only when it was composed on this machine: a
+            // remote caller may name any file there, in a prompt included.
+            let secret_env_file = match requested_secret_env_file.or(resolved_secret_env_file) {
+                None if !spec.remote_composed => super::fork::adopt_argv_env_file(&argv),
+                owned => owned,
+            };
             let agent_launch = spec.agent.is_some();
             if let Some(origin) = &spec.automation_origin {
                 crate::automation_runtime::register_session_origin(
@@ -5792,7 +5783,6 @@ mod identity_env_tests;
 #[cfg(test)]
 #[path = "service_tests/merge_claim_conflict_tests.rs"]
 mod merge_claim_conflict_tests;
-
 
 #[cfg(test)]
 mod integration_tests {

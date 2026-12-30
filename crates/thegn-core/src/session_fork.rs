@@ -20,6 +20,9 @@ pub struct RawLaunchRecipe {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub worktree: Option<String>,
+    /// The argv came from a caller on another machine, so a fork of the
+    /// session trusts it no more than the open did.
+    pub remote_composed: bool,
 }
 
 impl std::fmt::Debug for RawLaunchRecipe {
@@ -29,6 +32,7 @@ impl std::fmt::Debug for RawLaunchRecipe {
             .field("cwd", &self.cwd)
             .field("env", &RedactedEnv(&self.env))
             .field("worktree", &self.worktree)
+            .field("remote_composed", &self.remote_composed)
             .finish()
     }
 }
@@ -497,6 +501,7 @@ mod tests {
                     ("THEGN_SESSION_ID".into(), "spoofed".into()),
                 ],
                 worktree: Some("/wt/old".into()),
+                remote_composed: false,
             }),
         }
     }
@@ -679,6 +684,7 @@ mod tests {
             cwd: Some("/work".into()),
             env: vec![("GITHUB_TOKEN".into(), secret_env.into())],
             worktree: None,
+            remote_composed: false,
         };
         let source = ForkSource::DaemonSession {
             id: "daemon-1".into(),

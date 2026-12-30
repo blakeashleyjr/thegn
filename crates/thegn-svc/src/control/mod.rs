@@ -58,6 +58,7 @@ pub mod lead_audit;
 mod locality_ratchet_tests;
 pub mod open_fields;
 pub mod openapi;
+mod peer_open;
 mod promotion;
 pub mod route_docs;
 pub mod route_types;
@@ -90,6 +91,7 @@ pub use thegn_core::control_dto::{
     WaitOutcome, WorkspaceAddReq, WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq,
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
+pub use thegn_core::control_dto::{AgentRunReply, AgentRunReq};
 pub use thegn_core::control_dto::{
     AutomationTestReply, AutomationTestRequest, CiLogsReply, PushedNote, SessionSearchHit,
     SessionSearchReply, ToolRunRequest, ZoneAssignReply, ZoneListReply, ZoneListReq,
@@ -100,7 +102,6 @@ pub use thegn_core::control_dto::{
     PrStatusRow, ProfileEnvReply, ProfileServerEnv, SandboxProfileQuery, SandboxProfileReply,
     StageBody, WorktreeCreateReq, WorktreeQuery,
 };
-pub use thegn_core::control_dto::{AgentRunReply, AgentRunReq};
 pub use thegn_core::control_dto::{
     ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
     ShareStartReq, ShareStopReply, ShareStopReq,

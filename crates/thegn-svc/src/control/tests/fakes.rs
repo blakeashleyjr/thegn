@@ -6,6 +6,10 @@ use super::*;
 #[derive(Default)]
 pub(in crate::control) struct FakeApi {
     pub(super) calls: Mutex<Vec<String>>,
+    /// Every spec `open` received, after the transport's own checks.
+    pub(super) opened: Mutex<Vec<OpenSpec>>,
+    /// Every request `invoke_action` received.
+    pub(super) invoked: Mutex<Vec<crate::control::ActionInvokeReq>>,
     pub(super) facts: Mutex<HashMap<String, crate::control::SessionFacts>>,
     pub(super) wait_timeouts: Mutex<Vec<Option<i64>>>,
     pub(super) active_attachments: Mutex<usize>,
@@ -291,6 +295,7 @@ impl ControlApi for FakeApi {
         req: crate::control::ActionInvokeReq,
     ) -> BoxFuture<'_, ControlResult<crate::control::ActionInvokeReply>> {
         self.record(&format!("invoke_action:{}", req.id));
+        self.invoked.lock().unwrap().push(req.clone());
         Box::pin(async move {
             Ok(crate::control::ActionInvokeReply {
                 id: req.id,
@@ -1012,8 +1017,9 @@ impl ControlApi for FakeApi {
             })
         })
     }
-    fn open(&self, _spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+    fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         self.record("open");
+        self.opened.lock().unwrap().push(spec);
         Box::pin(async {
             Ok(SessionInfo {
                 id: "s1".into(),

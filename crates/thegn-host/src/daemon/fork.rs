@@ -127,17 +127,62 @@ impl Drop for HandoffOwner {
     }
 }
 
+/// Adopt the private sandbox env-file `argv` names, for a launch composed on
+/// this machine whose caller did not hand the file over explicitly. The session
+/// deletes an adopted file when it ends, so an argv written on another machine
+/// must never reach this.
+pub(crate) fn adopt_argv_env_file(argv: &[String]) -> Option<thegn_core::sandbox::SecretEnvFile> {
+    argv.iter().find_map(|arg| {
+        arg.strip_prefix("EnvironmentFile=").and_then(|path| {
+            thegn_core::sandbox::SecretEnvFile::adopt_private_path(PathBuf::from(path))
+        })
+    })
+}
+
+/// Apply this server's CPU cap to a raw argv, off the runtime threads.
+/// `already_capped` is only ever true for a launch composed on this machine:
+/// the transport clears it for every other caller.
+pub(crate) async fn cap_raw_argv(
+    argv: Vec<String>,
+    already_capped: bool,
+    remote_composed: bool,
+    env: Vec<(String, String)>,
+) -> ControlResult<Vec<String>> {
+    tokio::task::spawn_blocking(move || {
+        if remote_composed && !already_capped {
+            thegn_core::sandbox_cpucap::wrap_remote_control_argv(argv)
+        } else {
+            thegn_core::sandbox_cpucap::wrap_control_argv_reporting_for_env(
+                argv,
+                already_capped,
+                &env,
+            )
+            .0
+        }
+    })
+    .await
+    .map_err(|error| ControlError::Internal(anyhow::Error::new(error)))
+}
+
+/// Every argv handed to a PTY, by session id, so a test can see what launch
+/// preparation produced.
+#[cfg(test)]
+static SPAWNED_ARGV: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn spawned_argv(id: &str) -> Option<Vec<String>> {
+    SPAWNED_ARGV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(session, _)| session == id)
+        .map(|(_, argv)| argv.clone())
+}
+
 pub(crate) async fn spawn_session(
     service: &DaemonService,
     request: SpawnRequest,
 ) -> ControlResult<SessionInfo> {
-    let secret_env_file = request.secret_env_file.or_else(|| {
-        request.argv.iter().find_map(|arg| {
-            arg.strip_prefix("EnvironmentFile=").and_then(|path| {
-                thegn_core::sandbox::SecretEnvFile::adopt_private_path(PathBuf::from(path))
-            })
-        })
-    });
     if !service.accepting.load(std::sync::atomic::Ordering::Acquire) {
         return Err(ControlError::Conflict("daemon is shutting down".into()));
     }
@@ -155,6 +200,11 @@ pub(crate) async fn spawn_session(
     }
     let (pane_tx, pane_rx) = mpsc::channel(256);
     let cwd = request.cwd.as_ref().map(std::path::PathBuf::from);
+    #[cfg(test)]
+    SPAWNED_ARGV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((request.id.clone(), request.argv.clone()));
     let pty = crate::pane_pty::open_pty(
         0,
         &request.argv,
@@ -165,7 +215,7 @@ pub(crate) async fn spawn_session(
         pane_tx,
         None,
         None,
-        secret_env_file,
+        request.secret_env_file,
     )
     .map_err(ControlError::Internal)?;
     let meta = SessionMeta {
@@ -328,6 +378,13 @@ fn run_with_writer<'a>(
                 Lookup::Unknown => return Err(DaemonService::not_found(&spec.session)),
             }
         };
+        let remote_composed = matches!(
+            &source,
+            ForkSource::DaemonSession {
+                recipe: DaemonRecipe::Raw(recipe),
+                ..
+            } if recipe.remote_composed
+        );
         let options = thegn_core::session_fork::ForkOptions {
             cwd: spec.cwd.clone(),
             worktree: spec.worktree.clone(),
@@ -368,18 +425,8 @@ fn run_with_writer<'a>(
                 worktree,
                 ..
             } => {
-                let raw_argv = argv.clone();
                 let recipe_argv = argv.clone();
-                let launch_env = env.clone();
-                let (argv, _, _) = tokio::task::spawn_blocking(move || {
-                    thegn_core::sandbox_cpucap::wrap_control_argv_reporting_for_env(
-                        raw_argv,
-                        false,
-                        &launch_env,
-                    )
-                })
-                .await
-                .map_err(|error| ControlError::Internal(anyhow::Error::new(error)))?;
+                let argv = cap_raw_argv(argv.clone(), false, remote_composed, env.clone()).await?;
                 (
                     argv,
                     cwd.clone(),
@@ -391,6 +438,7 @@ fn run_with_writer<'a>(
                         cwd: cwd.clone(),
                         env: env.clone(),
                         worktree: worktree.clone(),
+                        remote_composed,
                     }),
                     None,
                 )
@@ -433,6 +481,7 @@ fn run_with_writer<'a>(
                     secret_env_file_path: None,
                     program: None,
                     parent_session: None,
+                    remote_composed: false,
                 };
                 let snapshot = service.config.clone();
                 let launch = open.agent.as_ref().expect("fork agent").clone();
@@ -509,13 +558,10 @@ fn run_with_writer<'a>(
             plan.lineage(),
             handoff_s.as_deref(),
         );
-        let secret_env_file = resolved_secret_env_file.or_else(|| {
-            argv.iter().find_map(|arg| {
-                arg.strip_prefix("EnvironmentFile=").and_then(|path| {
-                    thegn_core::sandbox::SecretEnvFile::adopt_private_path(PathBuf::from(path))
-                })
-            })
-        });
+        let secret_env_file = match resolved_secret_env_file {
+            None if !remote_composed => adopt_argv_env_file(&argv),
+            owned => owned,
+        };
         // No bound endpoint (an in-process host before its socket is up):
         // export nothing rather than an empty path, as `open` does.
         env.retain(|(key, value)| key != "THEGN_CONTROL_SOCKET" || !value.is_empty());

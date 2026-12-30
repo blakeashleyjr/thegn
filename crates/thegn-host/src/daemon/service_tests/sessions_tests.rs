@@ -706,6 +706,128 @@ async fn daemon_pty_owns_secret_through_child_exit_and_pre_exec_failure() {
     svc.shutdown_sessions().await;
 }
 
+/// THE-4789: an argv written on another machine can name one of this server's
+/// private env files. Neither the open nor a fork of that session may take the
+/// file over and delete it; the same argv composed here still hands it over.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_argv_cannot_hand_over_a_private_env_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state = crate::testenv::IsolatedState::new();
+    let secret_dir = state.state_home().join("thegn/run/sandbox-env");
+    std::fs::create_dir_all(&secret_dir).expect("create secret directory");
+    std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict secret directory");
+    let path = secret_dir.join("other-pane.env");
+    std::fs::write(&path, "API_KEY=sentinel\n").expect("write sentinel");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict sentinel");
+    let open = |remote_composed| OpenSpec {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "while :; do sleep 1; done".into(),
+            format!("EnvironmentFile={}", path.display()),
+        ],
+        rows: 24,
+        cols: 80,
+        remote_composed,
+        ..Default::default()
+    };
+
+    let (svc, _events) = service(0);
+    let source = svc.open(open(true)).await.expect("open the remote argv");
+    svc.fork(ForkSpec {
+        session: source.id,
+        ..Default::default()
+    })
+    .await
+    .expect("fork the remote argv");
+    svc.shutdown_sessions().await;
+    // An adopted file goes when the PTY reader ends, just after the session.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(path.exists(), "a remote argv took over the server's file");
+
+    let (svc, _events) = service(0);
+    svc.open(open(false)).await.expect("open the local argv");
+    svc.shutdown_sessions().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!path.exists(), "a local argv still hands its file over");
+}
+
+/// THE-4789: with a cap configured, the argv the daemon hands to the PTY for a
+/// remote raw open carries this server's cap even when it is written to look
+/// already capped. Any mechanism counts: which one applies depends on the host.
+///
+/// Publishing the policy is process-wide; nextest gives each test a process.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_argv_that_looks_capped_still_gets_the_servers_cap() {
+    assert!(
+        thegn_core::util::have("nice"),
+        "the fixture needs at least the soft cap"
+    );
+    thegn_core::sandbox_cpucap::publish_background_limits(
+        thegn_core::sandbox::SandboxLimits::default(),
+    );
+    let _state = crate::testenv::IsolatedState::new();
+    let (svc, _events) = service(0);
+    // Reads as thegn's own scope wrapper, but only runs a shell.
+    let look_alike: Vec<String> = [
+        "env",
+        "XDG_RUNTIME_DIR=/nonexistent",
+        "sh",
+        "-c",
+        "while :; do sleep 1; done",
+        "systemd-run",
+        "--scope",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut prepared = Vec::new();
+    for remote_composed in [true, false] {
+        let opened = svc
+            .open(OpenSpec {
+                argv: look_alike.clone(),
+                rows: 24,
+                cols: 80,
+                remote_composed,
+                ..Default::default()
+            })
+            .await
+            .expect("open");
+        prepared.push(crate::daemon::fork::spawned_argv(&opened.id).expect("argv recorded"));
+        if remote_composed {
+            let forked = svc
+                .fork(ForkSpec {
+                    session: opened.id,
+                    ..Default::default()
+                })
+                .await
+                .expect("fork");
+            prepared.push(crate::daemon::fork::spawned_argv(&forked.id).expect("argv recorded"));
+        }
+    }
+    svc.shutdown_sessions().await;
+    let [remote, forked, local] = prepared.as_slice() else {
+        panic!("three launches: {prepared:?}");
+    };
+    for capped in [remote, forked] {
+        assert!(
+            capped.len() > look_alike.len() && capped.ends_with(&look_alike),
+            "{capped:?}"
+        );
+    }
+    assert_eq!(
+        local, &look_alike,
+        "a launch composed here is not wrapped twice"
+    );
+}
+
 #[tokio::test]
 async fn migration_fence_refuses_matching_open_after_initial_listing() {
     let (svc, _events) = service(0);

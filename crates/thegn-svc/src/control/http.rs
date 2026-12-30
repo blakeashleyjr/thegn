@@ -1122,8 +1122,10 @@ pub(super) async fn authenticate(
     } else {
         None
     };
-    let in_process = token.is_none()
-        && auth::implicit_local_admin(state.local_admin, state.daemon_euid, headers.peer.as_ref());
+    // The transport's own answer, whatever `[serve] local_admin` says; only the
+    // implicit admin below also needs that setting.
+    let same_user_peer = auth::implicit_local_admin(true, state.daemon_euid, headers.peer.as_ref());
+    let in_process = token.is_none() && state.local_admin && same_user_peer;
     // An admitted capability only ever rides an in-process dispatch. If one
     // shows up on any other path, refuse rather than guess: the ctx below would
     // not carry the admission.
@@ -1135,7 +1137,7 @@ pub(super) async fn authenticate(
             "an admitted capability is only valid in-process",
         ));
     }
-    let ctx = if in_process {
+    let mut ctx = if in_process {
         match headers.admitted_capability.as_deref() {
             // On behalf of a remote sender: the admitted capability alone.
             Some(capability) => AuthCtx::admitted(capability),
@@ -1304,6 +1306,9 @@ pub(super) async fn authenticate(
     if let Some(promotion) = &headers.iroh_promotion {
         promotion.promote();
     }
+    // Set for every caller: a redeemed ticket carries the ctx of the request
+    // that minted it, not of this one.
+    ctx.same_user_peer = same_user_peer;
     Ok(ctx)
 }
 
@@ -2437,6 +2442,9 @@ pub(super) async fn actions_invoke(
     {
         return error.into_response();
     }
+    if let Err(error) = super::peer_open::guard_action(&ctx, &mut req) {
+        return error.into_response();
+    }
     // `new-terminal` carries an `OpenSpec` in its args.
     if req.id == "new-terminal"
         && !headers.is_local_peer()
@@ -2653,6 +2661,9 @@ pub(super) async fn open_session(
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
+    if let Err(error) = super::peer_open::guard_spec(&ctx, &mut body.0) {
+        return error.into_response();
+    }
     if !headers.is_local_peer()
         && let Err(error) = super::restrict_remote_open(&mut body.0)
     {
@@ -3317,9 +3328,10 @@ pub(super) async fn split(
     Path(s): Path<String>,
     body: axum::Json<SplitBody>,
 ) -> Response {
-    if let Err(r) = authed_target(&state, &headers, Verb::Split, &s).await {
-        return r;
-    }
+    let ctx = match authed_target(&state, &headers, Verb::Split, &s).await {
+        Ok(ctx) => ctx,
+        Err(r) => return r,
+    };
     let b = body.0;
     let spec = OpenSpec {
         argv: b.argv,
@@ -3327,6 +3339,7 @@ pub(super) async fn split(
         env: b.env,
         rows: b.rows,
         cols: b.cols,
+        remote_composed: !ctx.composes_launches_here(),
         ..Default::default()
     };
     match state.api.split(&s, b.dir, spec).await {
