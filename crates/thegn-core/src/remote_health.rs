@@ -22,6 +22,13 @@ pub const MAX_OOM_LINES: usize = 5;
 /// Memory use at or above this share of the limit is "under pressure".
 pub const MEM_PRESSURE_PERCENT: u64 = 90;
 
+/// Disk use of `/` at or above this share raises a disk-pressure event.
+pub const DISK_PRESSURE_PERCENT: u64 = 90;
+
+/// Disk use must fall below this share before disk pressure can be raised
+/// again, so a disk hovering around [`DISK_PRESSURE_PERCENT`] alerts once.
+pub const DISK_PRESSURE_CLEAR_PERCENT: u64 = 85;
+
 /// The in-sandbox probe: POSIX sh, read-only, no package dependencies; every
 /// read tolerates a missing file. One line per fact, `key value…`.
 pub const PROBE_SCRIPT: &str = r#"echo 'thegn-health v1'
@@ -120,6 +127,12 @@ pub struct HealthSample {
     pub net_rx_bytes: Option<u64>,
     #[serde(default)]
     pub net_tx_bytes: Option<u64>,
+    /// Whether the disk-pressure event has been raised and not yet cleared.
+    /// Not a probe fact: [`HealthSample::carry_disk_pressure`] sets it from
+    /// the previous sample before this one is kept, so the hysteresis survives
+    /// a thegn restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_pressure: bool,
 }
 
 impl HealthSample {
@@ -148,6 +161,24 @@ impl HealthSample {
         let total = self.disk_total_kib?;
         let used = self.disk_used_kib?;
         (total > 0).then(|| used.saturating_mul(100) / total)
+    }
+
+    /// Set [`HealthSample::disk_pressure`] from this sample's disk use and the
+    /// state `prev` left. Call it after [`classify`] and before keeping the
+    /// sample as the next comparison's `prev`.
+    pub fn carry_disk_pressure(&mut self, prev: Option<&HealthSample>) {
+        self.disk_pressure = under_disk_pressure(prev, self);
+    }
+}
+
+/// Whether the disk is under pressure at `cur`: at or above
+/// [`DISK_PRESSURE_PERCENT`] yes, below [`DISK_PRESSURE_CLEAR_PERCENT`] no,
+/// and in between (or when `cur` has no disk reading) unchanged from `prev`.
+fn under_disk_pressure(prev: Option<&HealthSample>, cur: &HealthSample) -> bool {
+    match cur.disk_percent() {
+        Some(p) if p >= DISK_PRESSURE_PERCENT => true,
+        Some(p) if p < DISK_PRESSURE_CLEAR_PERCENT => false,
+        _ => prev.is_some_and(|p| p.disk_pressure),
     }
 }
 
@@ -313,12 +344,19 @@ pub enum HealthEvent {
     },
     /// The kernel killed processes in the current boot since the last sample.
     OomKilled { kills: Vec<OomKill> },
+    /// `/` filled to [`DISK_PRESSURE_PERCENT`] or more. Raised once per
+    /// crossing: again only after use fell below
+    /// [`DISK_PRESSURE_CLEAR_PERCENT`].
+    DiskPressure {
+        percent: u64,
+        avail_bytes: Option<u64>,
+    },
 }
 
 /// Compare the previous sample (if any) with the current one.
 ///
 /// A restart needs both boot ids; without a previous sample, OOM kills in the
-/// current boot are reported as-is.
+/// current boot and a full disk are reported as-is.
 pub fn classify(prev: Option<&HealthSample>, cur: &HealthSample) -> Vec<HealthEvent> {
     let mut events = Vec::new();
     let rebooted_from = prev.filter(|p| {
@@ -363,6 +401,15 @@ pub fn classify(prev: Option<&HealthSample>, cur: &HealthSample) -> Vec<HealthEv
         .collect();
     if !new.is_empty() {
         events.push(HealthEvent::OomKilled { kills: new });
+    }
+    if under_disk_pressure(prev, cur)
+        && !prev.is_some_and(|p| p.disk_pressure)
+        && let Some(percent) = cur.disk_percent()
+    {
+        events.push(HealthEvent::DiskPressure {
+            percent,
+            avail_bytes: cur.disk_avail_kib.map(|kib| kib.saturating_mul(1024)),
+        });
     }
     events
 }
@@ -417,6 +464,13 @@ pub fn warning(what: &str, event: &HealthEvent) -> String {
                 })
                 .collect();
             format!("{what} out of memory: kernel killed {}", named.join(", "))
+        }
+        HealthEvent::DiskPressure {
+            percent,
+            avail_bytes,
+        } => {
+            let free = avail_bytes.map_or_else(String::new, |b| format!(" ({} free)", gb(b)));
+            format!("{what} disk is {percent}% full{free}")
         }
     }
 }
@@ -486,11 +540,12 @@ pub fn lifetime_warning(what: &str, left_secs: i64) -> Option<String> {
     }
 }
 
-/// The journal `kind` of an event (`restart` / `oom_kill`, per the design).
+/// The journal `kind` of an event (`restart` / `oom_kill` / `disk_pressure`).
 pub fn event_kind(event: &HealthEvent) -> &'static str {
     match event {
         HealthEvent::Restarted { .. } => "restart",
         HealthEvent::OomKilled { .. } => "oom_kill",
+        HealthEvent::DiskPressure { .. } => "disk_pressure",
     }
 }
 
@@ -951,6 +1006,50 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
                 })
                 .collect(),
             ..HealthSample::default()
+        }
+    }
+
+    #[test]
+    fn disk_pressure_is_raised_once_per_crossing_with_hysteresis() {
+        // (disk percent or no reading, raises)
+        let steps = [
+            (Some(85), false),
+            (Some(91), true),
+            (Some(92), false),
+            // Between the two thresholds, or unread: still the same crossing.
+            (Some(87), false),
+            (Some(90), false),
+            (None, false),
+            (Some(91), false),
+            (Some(84), false),
+            (Some(89), false),
+            (Some(90), true),
+        ];
+        let mut prev: Option<HealthSample> = None;
+        for (i, (percent, raises)) in steps.into_iter().enumerate() {
+            let mut cur = HealthSample {
+                boot_id: Some("a".into()),
+                disk_total_kib: percent.map(|_| 100_000_000),
+                disk_used_kib: percent.map(|p| p * 1_000_000),
+                disk_avail_kib: percent.map(|p| (100 - p) * 1_000_000),
+                ..HealthSample::default()
+            };
+            let events = classify(prev.as_ref(), &cur);
+            assert_eq!(!events.is_empty(), raises, "step {i}: {percent:?}");
+            if let (true, Some(p)) = (raises, percent) {
+                assert_eq!(event_kind(&events[0]), "disk_pressure");
+                assert_eq!(
+                    warning("ssh host box", &events[0]),
+                    format!(
+                        "ssh host box disk is {p}% full ({} free)",
+                        gb((100 - p) * 1_024_000_000)
+                    )
+                );
+            }
+            cur.carry_disk_pressure(prev.as_ref());
+            // The state survives the state DB's JSON round trip.
+            let stored = serde_json::to_string(&cur).unwrap();
+            prev = Some(serde_json::from_str(&stored).unwrap());
         }
     }
 

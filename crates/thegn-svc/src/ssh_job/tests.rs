@@ -429,6 +429,67 @@ fn the_doctor_line_names_reachability_the_repo_and_the_disk() {
 }
 
 #[test]
+fn the_doctor_line_flags_a_builder_below_its_disk_floor() {
+    let report = |free: &str, floor_mib: u64| CheckReport {
+        disk_floor_kb: floor_mib * 1024,
+        ..CheckReport::parse(&format!("WRITABLE\nGIT\nCARGO\n{free}"))
+    };
+    let low = report("FREE_KB 1048576\n", 10_240);
+    assert!(!low.healthy());
+    assert_eq!(
+        low.line("box", "h", 1),
+        "ssh runner box (h): reachable, bare repo writable, 1.0 GiB free, max_heavy 1, \
+         disk LOW: below the 10240 MiB floor (jobs are refused)"
+    );
+    let unknown = report("", 10_240);
+    assert!(!unknown.healthy());
+    assert!(unknown.line("box", "h", 1).contains("disk NOT CHECKED"));
+    // Exactly at the floor, or with no floor set, nothing is flagged.
+    for ok in [report("FREE_KB 1048576\n", 1024), report("FREE_KB 1\n", 0)] {
+        assert!(ok.healthy(), "{ok:?}");
+        assert!(!ok.line("box", "h", 1).contains("floor"), "{ok:?}");
+    }
+}
+
+#[test]
+fn the_doctor_probe_judges_the_configured_disk_floor() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let config = EnvBuilderConfig {
+        min_free_disk_mib: u64::MAX / 1024,
+        ..EnvBuilderConfig::default()
+    };
+    let report = rig.runner().with_builder_config(config).check();
+    assert!(report.reachable && !report.healthy(), "{report:?}");
+    assert!(report.line("box", "h", 1).contains("disk LOW"));
+    let by_limits = rig
+        .runner()
+        .with_limits(BuilderLimits::new(0, u64::MAX / 1024, 0.0))
+        .check();
+    assert!(!by_limits.healthy(), "{by_limits:?}");
+}
+
+#[test]
+fn the_health_probe_runs_over_the_runners_ssh() {
+    if cfg!(windows) {
+        return; // the fake builder is a POSIX sh script
+    }
+    let rig = Rig::new(QUICK_CARGO);
+    let (code, output) = rig
+        .runner()
+        .health_probe(Duration::from_secs(20))
+        .expect("the probe runs");
+    assert_eq!(code, 0);
+    let sample = thegn_core::remote_health::parse_probe(&output).expect("a probe reply");
+    assert!(sample.disk_percent().is_some(), "{output}");
+
+    let down = rig.runner().with_programs("false", "git");
+    assert!(down.health_probe(Duration::from_secs(20)).is_err());
+}
+
+#[test]
 fn a_job_runs_the_pinned_commit_with_a_warm_target_dir_and_cleans_up() {
     if cfg!(windows) {
         return; // the fake builder is a POSIX sh script

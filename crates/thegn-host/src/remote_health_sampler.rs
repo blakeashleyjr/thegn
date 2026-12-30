@@ -8,9 +8,14 @@
 //! reports **running**. A cold, warm or stopped sandbox is never probed: the
 //! exec would wake and bill it.
 //!
+//! The pass also probes the host of each `placement = "ssh"` env (once per
+//! distinct target) with the same script over ssh. No provider reports on such
+//! a host, so a probe that cannot reach it is the only "down" signal; its
+//! events belong to the host, not to one worktree.
+//!
 //! Each reading is compared with the stored previous one
-//! (`record_sample`): restart and OOM events are classified, refined with the
-//! provider facts, journaled in `remote_events`, and raised once as
+//! (`record_sample`): restart, OOM and disk-pressure events are classified,
+//! refined with the provider facts, journaled in `remote_events`, and raised once as
 //! `resource_alert` notifications, as is a lifetime under one hour. A probe
 //! that fails or times out stores nothing (never a fabricated sample) and backs
 //! that sandbox off for `BACKOFF`.
@@ -31,6 +36,7 @@ use thegn_core::placement::fleet_cost;
 use thegn_core::remote_health::{self, HealthEvent, HealthSample, ProviderFacts};
 use thegn_core::store::NotificationStore;
 use thegn_svc::provider::Provider;
+use thegn_svc::ssh_job::{SshRunnerSpec, SshSelectedRunner};
 
 /// Probe cadence while a thegn client is attached (every hydrate pass runs in
 /// one). Keep periodic health reads bounded; exec stream ends still probe at
@@ -90,6 +96,9 @@ fn noun(provider: &str) -> &'static str {
     }
 }
 
+/// The `Target::provider` word of an SSH host.
+const SSH: &str = "ssh";
+
 /// Per-sandbox schedule: when it is next due, and whether the provider showed
 /// it cold since its last sample (an idle-sleep clue).
 #[derive(Default)]
@@ -133,16 +142,18 @@ fn millis(d: Duration) -> i64 {
 
 /// One probe exec (the test seam: production wraps a provider).
 pub(crate) trait Prober {
-    /// `(exit code, stdout)` of the probe script in sandbox `id` of env `env`.
+    /// `(exit code, stdout)` of the probe script in sandbox `id` of env `env`
+    /// (for an SSH env, on its host).
     fn probe(&self, env: &str, id: &str) -> Result<(i32, String)>;
 }
 
-/// A sandbox the sampler may probe.
+/// A sandbox or SSH host the sampler may probe.
 pub(crate) struct Target {
     pub(crate) env: String,
     pub(crate) id: String,
     pub(crate) provider: String,
     pub(crate) state: Option<String>,
+    /// The owning worktree; empty for an SSH host, which no worktree owns.
     pub(crate) worktree: String,
     pub(crate) created_ms: Option<i64>,
     pub(crate) max_lifetime_secs: u64,
@@ -151,6 +162,16 @@ pub(crate) struct Target {
 impl Target {
     fn key(&self) -> String {
         remote_health::sandbox_key(&self.env, &self.id)
+    }
+
+    /// What warnings call it. An SSH host is named by its env: its alert has no
+    /// worktree to tell it apart by.
+    fn noun(&self) -> String {
+        if self.provider == SSH {
+            format!("ssh host {}", self.env)
+        } else {
+            noun(&self.provider).to_string()
+        }
     }
 }
 
@@ -186,8 +207,10 @@ pub(crate) fn record_sample(
         .into_iter()
         .map(|event| remote_health::refine(event, &facts))
         .collect();
-    db.put_remote_health(&key, now_ms, cur, target.state.as_deref())?;
-    let what = noun(&target.provider);
+    let mut stored = cur.clone();
+    stored.carry_disk_pressure(prev.as_ref());
+    db.put_remote_health(&key, now_ms, &stored, target.state.as_deref())?;
+    let what = target.noun();
     for event in &events {
         let kind = remote_health::event_kind(event);
         let detail = serde_json::to_string(event)?;
@@ -195,7 +218,7 @@ pub(crate) fn record_sample(
         db.put_notification_once(
             NotificationKind::ResourceAlert.as_str(),
             &format!("remote:{key}:{kind}:{now_ms}"),
-            &remote_health::warning(what, event),
+            &remote_health::warning(&what, event),
             &target.worktree,
         )?;
     }
@@ -208,7 +231,7 @@ pub(crate) fn raise_lifetime(db: &Db, target: &Target, now_ms: i64) -> Result<bo
     let Some(left) = lifetime_left_secs(target.created_ms, target.max_lifetime_secs, now_ms) else {
         return Ok(false);
     };
-    let Some(message) = remote_health::lifetime_warning(noun(&target.provider), left) else {
+    let Some(message) = remote_health::lifetime_warning(&target.noun(), left) else {
         return Ok(false);
     };
     // The expiry instant is fixed by creation time and lifetime. Deriving it
@@ -296,7 +319,9 @@ pub(crate) fn visit(
     match sample_from(prober.probe(&target.env, &target.id)) {
         Err(reason) => {
             schedule.failed(&key, now_ms);
-            remote_health::global().record_error(&target.worktree, reason.clone(), now_ms);
+            if !target.worktree.is_empty() {
+                remote_health::global().record_error(&target.worktree, reason.clone(), now_ms);
+            }
             Visit::ProbeFailed(reason)
         }
         Ok(sample) => match record_sample(db, target, &sample, schedule.was_cold(&key), now_ms) {
@@ -305,20 +330,21 @@ pub(crate) fn visit(
                     lifetime_left_secs(target.created_ms, target.max_lifetime_secs, now_ms);
                 let warning = events
                     .first()
-                    .map(|event| remote_health::warning(noun(&target.provider), event))
+                    .map(|event| remote_health::warning(&target.noun(), event))
                     .or_else(|| {
-                        lifetime_left.and_then(|left| {
-                            remote_health::lifetime_warning(noun(&target.provider), left)
-                        })
+                        lifetime_left
+                            .and_then(|left| remote_health::lifetime_warning(&target.noun(), left))
                     });
                 let lifetime_left = lifetime_left.and_then(|left| u64::try_from(left).ok());
-                remote_health::global().record(
-                    &target.worktree,
-                    sample,
-                    now_ms,
-                    warning,
-                    lifetime_left,
-                );
+                if !target.worktree.is_empty() {
+                    remote_health::global().record(
+                        &target.worktree,
+                        sample,
+                        now_ms,
+                        warning,
+                        lifetime_left,
+                    );
+                }
                 schedule.sampled(&key, now_ms, cadence(attached));
                 Visit::Sampled(events)
             }
@@ -339,13 +365,19 @@ fn probe_argv() -> Vec<String> {
 }
 
 /// Production prober: one provider per env, one exec at a time (one probe in
-/// flight per provider account).
+/// flight per provider account), or one ssh runner per SSH env.
 struct LiveProber {
     providers: HashMap<String, Provider>,
+    ssh_hosts: HashMap<String, SshSelectedRunner>,
 }
 
 impl Prober for LiveProber {
     fn probe(&self, env: &str, id: &str) -> Result<(i32, String)> {
+        if let Some(host) = self.ssh_hosts.get(env) {
+            return host
+                .health_probe(PROBE_DEADLINE)
+                .map_err(anyhow::Error::msg);
+        }
         let provider = self
             .providers
             .get(env)
@@ -359,16 +391,77 @@ impl Prober for LiveProber {
     }
 }
 
-/// Throttled entry: schedule one sampling pass when due. Free when no
-/// API-provider env is configured.
-pub fn tick(cfg: &Config) {
+/// Whether any env has an API provider whose fleet can be listed.
+fn has_provider_env(cfg: &Config) -> bool {
     use thegn_core::config::EnvProviderKind;
-    if !cfg.env.values().any(|envc| {
+    cfg.env.values().any(|envc| {
         !matches!(
             EnvProviderKind::of(&envc.provider.provider),
             EnvProviderKind::Custom | EnvProviderKind::ClaudeManaged
         ) && !envc.provider.provider.trim().is_empty()
-    }) {
+    })
+}
+
+/// Whether a pass could have anything to probe. Cheap: it runs on every
+/// hydration, so SSH targets are only resolved inside the pass.
+fn has_sampled_env(cfg: &Config) -> bool {
+    has_provider_env(cfg)
+        || cfg
+            .env
+            .values()
+            .any(|envc| envc.placement == thegn_core::config::PlacementMode::Ssh)
+}
+
+/// Each distinct SSH host among the `placement = "ssh"` envs, with the runner
+/// that probes it. Envs sharing one host yield one target, under the first env
+/// name, so its full disk alerts once.
+fn ssh_targets(cfg: &Config) -> Vec<(Target, SshSelectedRunner)> {
+    let mut out: Vec<(Target, SshSelectedRunner)> = Vec::new();
+    let mut seen = Vec::new();
+    for (env, placement, _mosh) in crate::cmd::doctor::ssh_env_placements(cfg) {
+        let mut ssh = crate::ssh_seed::ssh_target(&placement);
+        // The probe needs no agent, so it never forwards one to the host.
+        ssh.forward_agent = false;
+        if seen.contains(&ssh) {
+            continue;
+        }
+        let id = format!("{}:{}", ssh.host, ssh.port);
+        match SshSelectedRunner::new(SshRunnerSpec {
+            env: env.clone(),
+            project: "health".into(),
+            target: ssh.clone(),
+            max_heavy: 1,
+            root: std::path::PathBuf::new(),
+        }) {
+            Ok(runner) => {
+                seen.push(ssh);
+                out.push((
+                    Target {
+                        env,
+                        id,
+                        provider: SSH.into(),
+                        // No provider can report it asleep, and a probe bills
+                        // nothing: it is always worth trying.
+                        state: Some("running".into()),
+                        worktree: String::new(),
+                        created_ms: None,
+                        max_lifetime_secs: 0,
+                    },
+                    runner,
+                ));
+            }
+            Err(error) => {
+                tracing::debug!(target: "thegn::fleet", env = %env, error = %error, "remote health: ssh env not probed");
+            }
+        }
+    }
+    out
+}
+
+/// Throttled entry: schedule one sampling pass when due. Free when neither an
+/// API-provider nor an SSH env is configured.
+pub fn tick(cfg: &Config) {
+    if !has_sampled_env(cfg) {
         return;
     }
     static GATE: crate::reaper_policy::ReaperGate =
@@ -389,12 +482,17 @@ pub fn tick(cfg: &Config) {
 static SCHEDULE: Mutex<Option<Schedule>> = Mutex::new(None);
 
 fn run_pass(cfg: &Config, attached: bool) {
-    let view = match crate::fleet_read::gather(cfg, None) {
-        Ok(view) => view,
-        Err(error) => {
-            tracing::debug!(target: "thegn::fleet", error = %format!("{error:#}"), "remote health: fleet read failed");
-            return;
+    // A failed fleet read must not cost the SSH hosts their sample.
+    let rows = if has_provider_env(cfg) {
+        match crate::fleet_read::gather(cfg, None) {
+            Ok(view) => view.rows,
+            Err(error) => {
+                tracing::debug!(target: "thegn::fleet", error = %format!("{error:#}"), "remote health: fleet read failed");
+                Vec::new()
+            }
         }
+    } else {
+        Vec::new()
     };
     let db = match Db::open() {
         Ok(db) => db,
@@ -404,8 +502,7 @@ fn run_pass(cfg: &Config, attached: bool) {
         }
     };
     let mut providers = HashMap::new();
-    let targets: Vec<Target> = view
-        .rows
+    let mut targets: Vec<Target> = rows
         .iter()
         .filter_map(|row| {
             let worktree = row.worktree.clone()?;
@@ -429,7 +526,15 @@ fn run_pass(cfg: &Config, attached: bool) {
             })
         })
         .collect();
-    let prober = LiveProber { providers };
+    let mut ssh_hosts = HashMap::new();
+    for (target, runner) in ssh_targets(cfg) {
+        ssh_hosts.insert(target.env.clone(), runner);
+        targets.push(target);
+    }
+    let prober = LiveProber {
+        providers,
+        ssh_hosts,
+    };
     let mut guard = SCHEDULE.lock().unwrap_or_else(PoisonError::into_inner);
     let schedule = guard.get_or_insert_with(Schedule::default);
     let now_ms = thegn_core::util::now_ms();
@@ -559,6 +664,99 @@ mod tests {
             created_ms: None,
             max_lifetime_secs: 0,
         }
+    }
+
+    fn ssh_env(host: &str) -> thegn_core::config::EnvConfig {
+        let mut env = thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Ssh,
+            ..Default::default()
+        };
+        env.ssh.host = host.into();
+        env
+    }
+
+    #[test]
+    fn an_ssh_env_yields_one_target_per_host() {
+        let mut cfg = Config::default();
+        assert!(!has_sampled_env(&cfg));
+        cfg.env.insert("builder-a".into(), ssh_env("build-host-1"));
+        assert!(has_sampled_env(&cfg), "an ssh env alone starts the sampler");
+        assert!(!has_provider_env(&cfg), "and needs no fleet listing");
+
+        // A second env on the same host adds nothing; another port is another
+        // host; an env with no host has nothing to probe.
+        let mut shared = ssh_env("build-host-1");
+        shared.ssh.forward_agent = true;
+        cfg.env.insert("builder-b".into(), shared);
+        let mut other = ssh_env("build-host-1");
+        other.ssh.port = 2222;
+        cfg.env.insert("builder-c".into(), other);
+        cfg.env.insert("builder-d".into(), ssh_env(""));
+
+        let found: Vec<(String, String)> = ssh_targets(&cfg)
+            .into_iter()
+            .map(|(t, _)| {
+                assert!(probe_allowed(t.state.as_deref()));
+                (t.env, t.id)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("builder-a".to_string(), "build-host-1:22".to_string()),
+                ("builder-c".to_string(), "build-host-1:2222".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filling_ssh_host_alerts_once_per_crossing() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.env.insert("builder-a".into(), ssh_env("build-host-1"));
+        let (host, _runner) = ssh_targets(&cfg).remove(0);
+        let percents = [85, 91, 92, 80, 91];
+        let fake = Fake::new(
+            percents
+                .iter()
+                .map(|p| {
+                    let (used, free) = (p * 1_000_000, (100 - p) * 1_000_000);
+                    Ok((
+                        0,
+                        format!(
+                            "thegn-health v1\nboot_id boot-a\ndf /dev/sda1 100000000 {used} {free} {p}% /\n"
+                        ),
+                    ))
+                })
+                .collect(),
+        );
+        let raised: Vec<usize> = (0..percents.len())
+            .map(|i| {
+                // A new schedule each time: the crossing state must come from
+                // the state DB, as it does after a thegn restart.
+                let now = NOW + i as i64 * 300_000;
+                match visit(&db, &fake, &mut Schedule::default(), &host, true, now) {
+                    Visit::Sampled(events) => events.len(),
+                    other => panic!("expected a sample, got {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(raised, [0, 1, 0, 0, 1]);
+
+        let alerts = db.get_unread_notifications().unwrap();
+        assert_eq!(alerts.len(), 2);
+        for alert in &alerts {
+            assert_eq!(alert.kind, NotificationKind::ResourceAlert);
+            assert_eq!(
+                alert.message,
+                "ssh host builder-a disk is 91% full (9.2 GB free)"
+            );
+        }
+        let journal = db.remote_events(&host.key(), NOW + 1_500_000, 10).unwrap();
+        assert_eq!(journal.len(), 2);
+        assert!(journal.iter().all(|row| row.kind == "disk_pressure"));
+        // A host reading is not filed under an empty worktree path.
+        assert_eq!(remote_health::global().badge(""), None);
     }
 
     #[test]

@@ -570,11 +570,18 @@ cases remain called out below where they have not been exercised.
   changed boot id raises one notification naming the cause (`sprite restarted:
 likely out of memory (3.7 GB of 4.0 GB used before the restart)`, `it slept
 while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
-  raises one naming the process and its size, and a sandbox with under an hour
-  of lifetime left raises one. Each is also kept in a bounded per-sandbox event
+  raises one naming the process and its size, a disk (`/`) that reaches 90%
+  raises one (again only after it has dropped below 85%), and a sandbox with
+  under an hour of lifetime left raises one. Each is also kept in a bounded per-sandbox event
   journal (500 events, 30 days). When a `thegn sprite-exec` stream ends without
   an exit status and a fresh probe shows a new boot id, the specific warning is
   printed instead of `exec stream ended without an exit status`.
+- **SSH hosts are sampled too.** The same probe runs over ssh, on the same
+  5-minute cadence, on the host of each `placement = "ssh"` env; envs that share
+  one host are probed once. Restarts, OOM kills and a filling disk raise the
+  same notifications, naming the env (`ssh host builder-a disk is 91% full (9.2
+GB free)`). A host that cannot be reached is skipped until the next pass, and
+  the login must work without a prompt.
 - **Where health shows.** A remote worktree row in the sidebar carries a
   health dot (green `ok`, amber `warn`, faint `unknown`) and, when there is
   one, the warning text. The fleet popup adds `mem`, `up` and `life` columns
@@ -594,8 +601,8 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   health probe. A sandbox the provider reports cold, stopped or suspended is
   not probed (a probe would wake and bill it); its health shows `unknown` with
   that reason. `--watch` refreshes every 5 s (`--interval`, at least 1) and
-  prints a line when a restart or an out-of-memory kill is detected between
-  two probes. Within a running host process, SSH and mosh status reuses the
+  prints a line when a restart, an out-of-memory kill or a disk reaching 90% is
+  detected between two probes. Within a running host process, SSH and mosh status reuses the
   host/tool observation for up to five minutes across watch, control API and
   fleet reports. The same report is served read-only as `GET /v1/env/status`
   and the MCP tool `env_status` (read scope; both take an optional `worktree`).
@@ -800,7 +807,8 @@ cannot be confirmed. SSH jobs do not reattach after thegn restarts, and an
 interrupted or unreachable job is reported as indeterminate. One project may
 use one Sprite. An SSH runner stages the pinned commit on the builder and
 checks `[env.<name>.builder]` RAM, disk and load floors after queue admission.
-It refuses to launch when an enabled measurement is low or unavailable. For
+It refuses to launch when an enabled measurement is low or unavailable, and
+`thegn doctor` marks a builder below its `min_free_disk_mib` floor `disk LOW`. For
 Vercel, see [[vercel-sandbox]].
 
 ## Interactive remote panes

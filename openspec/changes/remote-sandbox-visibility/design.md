@@ -58,7 +58,7 @@ restart)`).
 
 A `remote_events` table in the state DB: `(sandbox_key, at_ms, kind, detail
 JSON)`, kinds `provision_step` (name, duration, exit), `exec_open`,
-`exec_close`, `exec_drop`, `restart`, `oom_kill`, `checkpoint`, `env_up`,
+`exec_close`, `exec_drop`, `restart`, `oom_kill`, `disk_pressure`, `checkpoint`, `env_up`,
 `env_down`, `pull`. Bounded to 500 rows per sandbox and 30 days; written from
 the existing provision step stream, the exec session drivers and the sampler.
 Schema bump and migration land with the slice that adds the table.
@@ -69,6 +69,8 @@ Schema bump and migration land with the slice that adds the table.
   the fixed 300 s gate schedules one probe per running remote sandbox. The
   sampler never probes a sandbox the provider reports cold or stopped (a probe
   would wake and bill it). No detached-client tick is wired here.
+- SSH hosts: the same pass probes each distinct `placement = "ssh"` host over
+  ssh, after the provider sandboxes. Its alert has no worktree.
 - Concurrency: one probe in flight per provider account (shares the provider
   control gate); a probe that times out backs the sandbox off to 5 min.
 - Exec stream end: when an exec ends without an exit status, the host runs
