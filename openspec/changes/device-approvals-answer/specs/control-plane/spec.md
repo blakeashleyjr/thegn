@@ -6,6 +6,12 @@ A paired device whose policy permits `approvals.list` SHALL receive no approval
 history. Its pending list SHALL contain only rows whose worktree is allowed by
 the device policy, preserving order and applying the caller's limit after
 filtering. Rows without an allowed worktree SHALL be omitted.
+Listing and answering SHALL match worktrees by the same rule as session access: trailing slashes are ignored and prefixes do not match.
+
+#### Scenario: A trailing slash does not hide an approval
+
+- **WHEN** a device policy names `/work/` and a pending request names `/work`
+- **THEN** the request is listed and can be answered, while a request in `/work2` stays hidden
 
 #### Scenario: Device list is filtered
 

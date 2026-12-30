@@ -483,14 +483,18 @@ pub fn check_worktree_fence(
 /// trailing slashes. Workspace roots are resolved into `worktrees` at
 /// authentication. This does not canonicalize paths or match prefixes.
 pub fn allows_worktree(policy: &DevicePolicy, path: &str) -> bool {
+    worktree_listed(&policy.worktrees, path)
+}
+
+/// The one path rule for an allowed-worktree list, for callers that hold the
+/// list without its [`DevicePolicy`]. Same matching as [`allows_worktree`]:
+/// trailing slashes are ignored, and a blank `path` never matches.
+pub fn worktree_listed(worktrees: &[String], path: &str) -> bool {
     if path.trim().is_empty() {
         return false;
     }
     let path = norm(path);
-    policy
-        .worktrees
-        .iter()
-        .any(|worktree| norm(worktree) == path)
+    worktrees.iter().any(|worktree| norm(worktree) == path)
 }
 
 /// Append registered worktrees whose repo root exactly matches a policy workspace.
@@ -650,6 +654,14 @@ mod tests {
         }
         assert!(allows_worktree(&policy, "/home/u/wt-a/"));
         assert!(allows_worktree(&policy, "/home/u/wt-b"));
+    }
+
+    #[test]
+    fn worktree_listed_ignores_trailing_slashes_but_not_siblings() {
+        let listed = ["/work/".to_string()];
+        assert!(worktree_listed(&listed, "/work"));
+        assert!(!worktree_listed(&listed, "/work2"));
+        assert!(!worktree_listed(&listed, ""));
     }
 
     #[test]
