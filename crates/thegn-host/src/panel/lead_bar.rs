@@ -33,6 +33,12 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
         ),
         LeadState::Idle => (g.dot_hollow, Tok::Slot(S::Dim), Tok::Slot(S::Text)),
         LeadState::NotStarted => (g.dot_hollow, Tok::Slot(S::Ghost2), Tok::Slot(S::Ghost2)),
+        LeadState::Disabled => {
+            return LeadFoot {
+                rows: foot_rows(disabled_lines(cols, height, jump_chord, g)),
+                approvals: None,
+            };
+        }
         LeadState::WaitingOnYou => (
             g.attention,
             Tok::State(StateRole::Warn),
@@ -117,12 +123,7 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
         1 => vec![Line::segs(single)],
         2 => vec![line_a, line_b],
         _ => vec![
-            Line::segs(vec![
-                sp(1),
-                seg(Tok::Slot(S::Dim), "LEAD").bold(),
-                sp(1),
-                seg(Tok::Slot(S::Border), g.box_h.repeat(cols.saturating_sub(7))),
-            ]),
+            header_rule(cols, g),
             line_a,
             line_b,
         ],
@@ -137,16 +138,79 @@ pub(crate) fn footer(bar: &LeadBar, cols: usize, rows: usize, jump_chord: &str) 
         })
     };
     LeadFoot {
-        rows: lines
-            .into_iter()
-            .map(|line| {
-                PanelRow::plain(line)
-                    .with_hit(PanelHit::LeadJump)
-                    .with_bg(Tok::Slot(S::Panel2))
-            })
-            .collect(),
+        rows: foot_rows(lines),
         approvals,
     }
+}
+
+/// Footer rows: every one jumps to the Lead (or its setup) on click.
+fn foot_rows(lines: Vec<Line>) -> Vec<PanelRow> {
+    lines
+        .into_iter()
+        .map(|line| {
+            PanelRow::plain(line)
+                .with_hit(PanelHit::LeadJump)
+                .with_bg(Tok::Slot(S::Panel2))
+        })
+        .collect()
+}
+
+/// The `LEAD` rule heading the three-row footer.
+fn header_rule(cols: usize, g: &thegn_core::termcaps::GlyphSet) -> Line {
+    Line::segs(vec![
+        sp(1),
+        seg(Tok::Slot(S::Dim), "LEAD").bold(),
+        sp(1),
+        seg(Tok::Slot(S::Border), g.box_h.repeat(cols.saturating_sub(7))),
+    ])
+}
+
+/// The footer while the stable channel clamps `[lead]` off: the state and the
+/// chord that opens the setup which enables the preview. No meters or chip.
+fn disabled_lines(
+    cols: usize,
+    height: usize,
+    jump_chord: &str,
+    g: &thegn_core::termcaps::GlyphSet,
+) -> Vec<Line> {
+    let ghost = Tok::Slot(S::Ghost2);
+    let status = vec![
+        sp(1),
+        seg(ghost, g.dot_hollow),
+        sp(1),
+        seg(ghost, LeadState::Disabled.word()),
+    ];
+    if height == 1 {
+        // The longest form that fits: name and hint, name, bare state.
+        let mut named = vec![sp(1), seg(Tok::Slot(S::Dim), "LEAD").bold()];
+        named.extend(status.iter().cloned());
+        let mut hinted = named.clone();
+        hinted.extend([
+            seg(Tok::Slot(S::Ghost3), format!(" {} ", g.middot)),
+            seg(Tok::Slot(S::Dim), jump_chord),
+            seg(ghost, " to enable preview"),
+        ]);
+        let line = [hinted, named]
+            .into_iter()
+            .find(|line| seg::seg_width(line) <= cols)
+            .unwrap_or_else(|| seg::cut(&status, cols));
+        return vec![Line::segs(line)];
+    }
+    let mut lines = vec![
+        Line::segs(status),
+        Line::split(
+            vec![seg(ghost, "[lead] needs preview = true")],
+            vec![
+                seg(Tok::Slot(S::Dim), jump_chord),
+                seg(ghost, " to enable preview"),
+                sp(1),
+            ],
+        ),
+    ];
+    if height > 2 {
+        lines.insert(0, header_rule(cols, g));
+    }
+    lines
 }
 
 fn approval_seg(bar: &LeadBar, g: &thegn_core::termcaps::GlyphSet, narrow: bool) -> Option<Seg> {
@@ -414,6 +478,42 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn disabled_footer_says_off_on_stable_with_enable_hint() {
+        for (cols, rows, height) in [(80, 20, 3), (40, 20, 2), (60, 10, 1), (40, 10, 1)] {
+            let foot = footer(&LeadBar::disabled(), cols, rows, "Alt i");
+            assert_eq!(foot.rows.len(), height);
+            assert!(foot.approvals.is_none());
+            for row in &foot.rows {
+                assert_eq!(row.hit, Some(PanelHit::LeadJump));
+                assert_eq!(row.bg, Some(Tok::Slot(S::Panel2)));
+            }
+            let all = foot.rows.iter().map(|r| text(&r.line)).collect::<String>();
+            assert!(all.contains("off on stable"), "{all:?}");
+            let hinted = all.contains("Alt i to enable preview");
+            if height > 1 {
+                assert!(hinted, "{all:?}");
+            } else {
+                assert!(all.contains("LEAD"), "{all:?}");
+                assert_eq!(hinted, cols == 60, "{all:?}");
+            }
+            for absent in ["lanes", "spawns", "approval", "no Lead activity yet"] {
+                assert!(!all.contains(absent), "{absent}: {all:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_single_row_fits_narrow_panel() {
+        let foot = footer(&LeadBar::disabled(), 20, 10, "Alt i");
+        assert_eq!(foot.rows.len(), 1);
+        let Line::Segs(segs) = &foot.rows[0].line else {
+            panic!("single row is not a segment line");
+        };
+        assert!(seg::seg_width(segs) <= 20);
+        assert!(text(&foot.rows[0].line).contains("off on stable"));
     }
 
     #[test]

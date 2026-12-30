@@ -195,7 +195,11 @@ with the normal new-tab key and it starts its own Lead process.
 
 With `[lead]` configured (on stable, as a preview), the right panel carries a pinned
 Lead footer at the bottom, whichever tab is open. There is no setting to hide
-it. Its height follows the panel:
+it. If a stable build has `[lead]` switched off because `preview = true` is
+missing, the footer stays and says **off on stable**, with no lanes, spawns or
+approvals; press `Alt i` or click it to open the setup that enables the
+preview. `thegn doctor` names the config layer that decided `lead.preview`.
+The footer's height follows the panel:
 
 | Panel size                  | Footer                                     |
 | --------------------------- | ------------------------------------------ |
@@ -218,7 +222,8 @@ reservation is in flight or an autopilot run is parked before dispatch. The
 suffix is left out where the row has no room for it. `thegn lead status` prints
 the same count as `all lanes` and lists only occupied automation dispatches.
 
-The state word is the first of these that applies:
+Unless the Lead is **off on stable**, the state word is the first of these that
+applies:
 
 1. **error**: the last launch of the Lead was refused;
 2. **needs you**: at least one approval is waiting;

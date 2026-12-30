@@ -3556,13 +3556,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     }
     // Neutralise experimental toggles a stable build doesn't ship (see run.rs).
     // Keep the outcome for actionable tracker refusals and config inspection;
-    // the WARN reaches the always-on diagnostics ring and optional THEGN_LOG
-    // sink without adding per-invocation stderr output.
+    // the WARN (once per config generation) reaches the always-on diagnostics
+    // ring and optional THEGN_LOG sink without adding per-invocation stderr output.
     let clamped = crate::channel_state::clamp_and_record(&mut cfg, channel);
-    if !clamped.is_empty() {
-        tracing::warn!(channel = channel.as_str(), clamped = ?clamped,
-            "release channel neutralised configured experimental features");
-    }
+    crate::channel_state::warn_clamped_once(channel, &clamped);
     let cfg = cfg;
     // Soft `[[presets]]` and `[[pipeline.stages]]` warnings never reach stderr
     // from an ordinary verb (that corrupts `--json` consumers on every call).

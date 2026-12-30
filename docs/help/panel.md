@@ -49,8 +49,9 @@ When the panel is narrow the tab strip compacts its labels first (`gt wk sy
 hp`, then `g w s h`) and only then hides tabs, marking the hidden ones with a
 trailing `+`. The active tab and `work` are never hidden.
 
-With `[lead]` configured, a pinned Lead footer takes up to 3 rows at the bottom
-of the panel at every width; see [[lead]].
+With `[lead]` configured, even when a stable build has it switched off, a pinned
+Lead footer takes up to 3 rows at the bottom of the panel at every width; see
+[[lead]].
 
 When the section list leaves blank rows, a dim **Layout keys** block sits at
 the bottom of the panel, just above the Lead footer (the Lead keeps priority).

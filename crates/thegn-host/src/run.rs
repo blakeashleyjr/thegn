@@ -1400,8 +1400,8 @@ pub async fn main(
                         continue;
                     };
                     let new_cfg_res = update.map(|admitted| {
-                        let mut c = crate::channel_state::runtime_config(
-                            admitted.config().clone(),
+                        let mut c = crate::channel_state::reloaded_config(
+                            &admitted,
                             crate::channel_state::current(),
                         );
                         crate::e2e_freeze::apply_to_config(&mut c);
@@ -16356,8 +16356,7 @@ async fn event_loop<T: Terminal>(
                 sb.load(&prefs.sidebar);
                 want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
                 sidebar_cols = sb.effective_cols(cols);
-                let restored =
-                    crate::panel_util::restore_panel_state(&prefs.panel, &mut panel_ui);
+                let restored = crate::panel_util::restore_panel_state(&prefs.panel, &mut panel_ui);
                 panel_cols_pref = restored.cols_pref;
                 help_persisted = restored.help_persisted;
                 panel_ui.apply_config(keymap.config());
