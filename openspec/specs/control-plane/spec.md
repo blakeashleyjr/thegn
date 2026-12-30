@@ -2395,7 +2395,10 @@ its own bidirectional stream of that connection, so later requests make no new
 handshake. Clones of a client SHALL share the session. When the connection is
 closed or a stream cannot be opened on it, the next request SHALL dial again
 with the same endpoint identity; a request that was already in flight on the
-lost connection SHALL fail and SHALL NOT be replayed. The client SHALL treat a
+lost connection SHALL fail and SHALL NOT be replayed. A dial SHALL have its own
+time limit, shorter than the default connect timeout. When a dial fails,
+expires, or is cancelled by its caller, the client SHALL discard its endpoint,
+and the next request SHALL bind a new one with the same endpoint identity. The client SHALL treat a
 wall-clock advance that exceeds the monotonic-clock advance by more than five
 seconds between uses as a resume from suspend. The client SHALL detect that
 clock jump while the session is live, invalidate the old connection before any
@@ -2436,6 +2439,18 @@ only.
   with the same identity
 - **THEN** the client's next request dials once more, succeeds, and presents
   the same client endpoint ID as before
+
+#### Scenario: A dial gets no answer
+
+- **WHEN** a dial's packets vanish without an error until the dial limit passes
+- **THEN** the request fails as a connect timeout, and the next request binds a
+  new endpoint that presents the same client endpoint ID
+
+#### Scenario: A caller gives up during a dial
+
+- **WHEN** a caller's own time limit cancels a dial before the dial limit passes
+- **THEN** the next request binds a new endpoint that presents the same client
+  endpoint ID
 
 #### Scenario: The client machine resumes from suspend
 
