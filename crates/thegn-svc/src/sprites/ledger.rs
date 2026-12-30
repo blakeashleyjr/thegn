@@ -13,8 +13,9 @@
 //! rewrites another provider's record.
 //!
 //! A create whose outcome could not be attributed (a 409 after an ambiguous
-//! attempt, the sprite older than the attempt) is kept as an `ambiguous`
-//! record: it never proves a sprite ours, and `thegn env adopt` upgrades it.
+//! attempt, the sprite older than the attempt), or that succeeded without
+//! confirming the requested backend, is kept as an `ambiguous` record: it never
+//! proves a sprite ours, and `thegn env adopt` upgrades it.
 //!
 //! [`adopt`] is the one exception to "only a record written before the create
 //! proves a sprite": adoption is the only way a sprite not created by this host

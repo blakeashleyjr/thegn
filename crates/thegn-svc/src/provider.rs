@@ -1454,7 +1454,8 @@ impl SpritesProvider {
     }
 
     /// Rewrite this fresh reservation as non-proving `ambiguous` (a 409 after
-    /// an ambiguous attempt that could not be attributed to this create).
+    /// an ambiguous attempt that could not be attributed to this create, or a
+    /// successful create that did not confirm the requested backend).
     async fn mark_ambiguous(
         &self,
         dir: &std::path::Path,
@@ -2229,20 +2230,6 @@ impl RemoteProvider for SpritesProvider {
                         let status = resp.status();
                         if status.is_success() {
                             let body = response_json(resp, "sprites", "POST /sprites").await?;
-                            if self.api_version == 2
-                                && body
-                                    .get("backend")
-                                    .or_else(|| {
-                                        body.get("sprite").and_then(|sprite| sprite.get("backend"))
-                                    })
-                                    .and_then(serde_json::Value::as_str)
-                                    != Some("sprites_2")
-                            {
-                                self.forget_reservation(&dir, &guard, &scope).await;
-                                return Err(anyhow!(
-                                    "sprites: create did not confirm backend sprites_2; refusing a Sprites 1 result"
-                                ));
-                            }
                             if let Some(echoed) =
                                 Self::parse_name(&body).filter(|echoed| *echoed != self.name)
                             {
@@ -2255,6 +2242,23 @@ impl RemoteProvider for SpritesProvider {
                                 return Err(anyhow!(
                                     "sprites: create answered with sprite name {shown:?}, not the requested {requested}; refusing it (if a sprite was made, thegn env reap --provider sprites --unrecorded lists it)",
                                     requested = self.name
+                                ));
+                            }
+                            if self.api_version == 2
+                                && body
+                                    .get("backend")
+                                    .or_else(|| {
+                                        body.get("sprite").and_then(|sprite| sprite.get("backend"))
+                                    })
+                                    .and_then(serde_json::Value::as_str)
+                                    != Some("sprites_2")
+                            {
+                                // The create succeeded, so the sprite exists:
+                                // keep a record instead of orphaning it.
+                                self.mark_ambiguous(&dir, &guard, &scope).await;
+                                return Err(anyhow!(
+                                    "sprites: create of {name} did not confirm backend sprites_2; refusing to use it, but the sprite may exist and be billed, so its record is kept (thegn env reap --provider sprites lists it; to take it under management so thegn can delete it: thegn env adopt {name} --env <env>)",
+                                    name = self.name
                                 ));
                             }
                             // The server may omit the name; use the requested one then.
@@ -7849,6 +7853,60 @@ mod tests {
             crate::vps::registry::read_checked_at(ledger.path(), "sprite")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn sprites2_create_backend_mismatch_keeps_an_ambiguous_record() {
+        for body in [
+            r#"{"name":"sprite","backend":"sprites_1"}"#,
+            r#"{"name":"sprite"}"#,
+        ] {
+            let _state = thegn_core::testenv::IsolatedState::new();
+            let ledger = tempfile::tempdir().unwrap();
+            let (base, server) =
+                http_sequence_server(vec![("200 OK".into(), body.into())], None).await;
+            let error = unrecorded_sprites(&base, ledger.path())
+                .with_api_version(2)
+                .create()
+                .await
+                .expect_err("an unconfirmed backend must be refused");
+            assert!(
+                error.to_string().contains("thegn env adopt sprite "),
+                "{error:#}"
+            );
+            assert_eq!(server.await.unwrap().len(), 1);
+            let record = crate::vps::registry::read_checked_at(ledger.path(), "sprite")
+                .unwrap()
+                .expect("the created sprite must stay recorded");
+            assert_eq!(record.state, "ambiguous");
+        }
+    }
+
+    #[tokio::test]
+    async fn sprites2_create_name_mismatch_wins_over_backend_mismatch() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let ledger = tempfile::tempdir().unwrap();
+        let (base, server) = http_sequence_server(
+            vec![(
+                "200 OK".into(),
+                r#"{"name":"other","backend":"sprites_1"}"#.into(),
+            )],
+            None,
+        )
+        .await;
+        let error = unrecorded_sprites(&base, ledger.path())
+            .with_api_version(2)
+            .create()
+            .await
+            .expect_err("another sprite's name must be refused");
+        assert!(error.to_string().contains("not the requested"), "{error:#}");
+        assert_eq!(server.await.unwrap().len(), 1);
+        assert!(
+            crate::vps::registry::read_checked_at(ledger.path(), "sprite")
+                .unwrap()
+                .is_none(),
+            "no record may name a sprite the server did not create"
         );
     }
 
