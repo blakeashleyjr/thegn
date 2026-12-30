@@ -1075,6 +1075,20 @@ input, so check it before you run the pipe again. A drop before any stdin was
 sent still reattaches. When every attempt fails it exits with
 `exec stream ended without an exit status` and the last reattach error.
 
+A TTY session (a sprite pane) uses the same delays, then retries every 15 s for
+as long as the sprite cannot be reached, so a laptop that slept or lost Wi-Fi
+gets its pane back. A one-line notice names the session while it retries. What
+you type meanwhile is sent after the reattach, up to 256 KiB; a paste that does
+not fit is dropped whole, with everything typed after it. After about 30 s the
+notice says that Ctrl-C stops the retries. It also stops at once when Sprites
+answers that the session is gone. Any other refusal is retried, so with an
+expired token press Ctrl-C: the last line then shows the refusal. If the stream
+keeps dropping within a minute of each reattach, it checks the session list
+after five drops and goes on only while the session is running or the list
+cannot be read. The last line names the session and gives the command to attach
+to it by hand: `thegn sprite-exec <sprite> --attach <session>`. Run it in a
+terminal to use the session interactively.
+
 ## Parity run summary
 
 `test/remote-parity.sh` ends with a `RUN SUMMARY` block listing each step's
