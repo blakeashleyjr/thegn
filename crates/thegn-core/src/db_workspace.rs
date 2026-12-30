@@ -394,6 +394,18 @@ fn claim_repo_slug(db: &Db, repo_path: &str, base: &str) -> Result<String> {
 }
 
 impl Db {
+    /// Drop the cached size when `location` differs from the recorded one: it
+    /// describes the tree at the old location.
+    fn forget_disk_size_on_move(&self, wt: &str, location: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM worktree_disk WHERE worktree=?1 AND EXISTS(\
+             SELECT 1 FROM worktrees WHERE worktree=?1 \
+             AND COALESCE(location,'') <> COALESCE(?2,''))",
+            params![wt, location],
+        )?;
+        Ok(())
+    }
+
     /// Whether another registered worktree records the same remote location.
     /// Shared legacy SSH paths must not be removed when one row is brought
     /// back locally.
@@ -690,6 +702,7 @@ impl WorkspaceStore for Db {
     }
 
     fn set_worktree_location(&self, wt: &str, location: &str) -> Result<()> {
+        self.forget_disk_size_on_move(wt, Some(location))?;
         self.conn().execute(
             "UPDATE worktrees SET location=?2 WHERE worktree=?1",
             params![wt, location],
@@ -698,6 +711,7 @@ impl WorkspaceStore for Db {
     }
 
     fn restore_worktree_location(&self, wt: &str, location: Option<&str>) -> Result<()> {
+        self.forget_disk_size_on_move(wt, location)?;
         self.conn().execute(
             "UPDATE worktrees SET location=?2 WHERE worktree=?1",
             params![wt, location],
@@ -2624,6 +2638,24 @@ mod tests {
         // Unknown path: Ok no-op — no row materializes.
         db.set_worktree_location("/wt/ghost", "blob").unwrap();
         assert_eq!(db.location_for("/wt/ghost").unwrap(), None);
+    }
+
+    #[test]
+    fn moving_a_worktree_drops_the_size_measured_at_its_old_location() {
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", "/repo", "/wt/r", "feat", None, None)
+            .unwrap();
+        db.put_worktree_disk("/wt/r", 5_000, 4_200).unwrap();
+        db.set_worktree_location("/wt/r", "remote-blob").unwrap();
+        assert!(db.get_worktree_disk("/wt/r").unwrap().is_none());
+
+        // Re-recording the same location keeps the size measured there.
+        db.put_worktree_disk("/wt/r", 9_000, 8_000).unwrap();
+        db.set_worktree_location("/wt/r", "remote-blob").unwrap();
+        assert!(db.get_worktree_disk("/wt/r").unwrap().is_some());
+
+        db.restore_worktree_location("/wt/r", None).unwrap();
+        assert!(db.get_worktree_disk("/wt/r").unwrap().is_none());
     }
 
     #[test]

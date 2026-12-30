@@ -241,6 +241,9 @@ next unit instead of displaying 1024 of the current unit. The optional
 rule (off by default) still uses recorded free-space history and fires when its
 runway drops below the configured number of hours. An empty cache says “no
 cached sizes yet”.
+A worktree seeded onto an SSH host is measured on that host, at most once every
+ten minutes, and shows no size until the host has answered. Idle and low-disk
+cleanup of its `target/` run there too, judged by that host's own free space.
 Opening the tab never starts a `du` walk, and a stale row shows its age rather
 than blocking on a rescan. `j`/`k` and the arrows move the highlighted
 worktree, and the panel scrolls to keep that row visible. `x` opens the existing

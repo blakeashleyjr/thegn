@@ -152,9 +152,49 @@ treated as no recorded reclaim, so the cooldown exemption cannot be applied.
 - **THEN** that worktree is skipped and the next least-recently-touched one is
   considered instead
 
+### Requirement: Seeded SSH worktrees are measured and reclaimed on their host
+
+For a worktree thegn seeded onto an SSH host, the background scan SHALL measure
+the checkout and its `target/` on that host with one bounded command per host,
+on a lane separate from the local scan, normally attempting each worktree at
+most once every ten minutes; a reclaimed worktree MAY be measured again on the
+next round. The idle and low-disk rules SHALL be planned per host: a host's
+candidates are judged only against that host's own free space, and idle age is
+computed from that host's own clock.
+
+A remote worktree MUST NOT report the size of its local checkout as its own. Its
+size is unknown until its host has answered, and a size cached for one location
+SHALL be dropped when the recorded location changes. A remote size MUST NOT be
+subtracted from the local repository root that contains the local checkout.
+
+Before removing a remote `target/`, thegn SHALL verify that the path is
+physically inside the host's seed tree, that `target` is a real directory, that
+no file in the worktree was modified within the recent-activity window and, where
+`flock` is available, that no Cargo build lock is held. Checkouts thegn did not
+seed, checkouts shared by several rows, and provider sandboxes SHALL NOT be
+measured or reclaimed by this pass.
+
+#### Scenario: Only one host is under pressure
+
+- **WHEN** two hosts hold reclaimable `target/` dirs and only one of them is at
+  or below `disk_free_critical`
+- **THEN** the low-disk rule picks only targets on that host
+
+#### Scenario: A worktree moves to an SSH host
+
+- **WHEN** a worktree with a cached local size is seeded onto an SSH host
+- **THEN** the local size is dropped and no size is shown until the host has
+  been measured
+
+#### Scenario: The host does not answer
+
+- **WHEN** the SSH host is unreachable or the measurement exceeds its deadline
+- **THEN** nothing is reclaimed there, local scans are not delayed, and the
+  attempted worktrees are not tried again before the next interval
+
 ### Requirement: Reclaim runs off the event loop and explains itself
 
-The reclaim pass SHALL run on the existing background measurement lane at the
+The local reclaim pass SHALL run on the existing background measurement lane at the
 tail of a disk-scan round — never on the event loop, never before the first
 frame, and adding no new wake source. It MUST decide only from measurements taken
 in that same round, so no reclaim is ever made from a stale size or mtime.
