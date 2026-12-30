@@ -421,12 +421,9 @@ pub fn begin_adoption_at(
 /// becomes `ready`, its lifetime counting from now.
 pub fn finish_adoption_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
     registry::update_locked_at(dir, name, |existing| match existing {
-        Some(existing) if ambiguous_ours(&existing, scope) => Ok(Some(record(
-            scope,
-            name,
-            "ready",
-            thegn_core::util::now(),
-        ))),
+        Some(existing) if ambiguous_ours(&existing, scope) => {
+            Ok(Some(record(scope, name, "ready", thegn_core::util::now())))
+        }
         Some(existing) if in_scope(&existing, scope) => Ok(None),
         _ => bail!("sprites: the ledger record for {name} changed; left alone"),
     })

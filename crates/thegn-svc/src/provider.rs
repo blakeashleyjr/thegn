@@ -1638,9 +1638,10 @@ impl SpritesProvider {
     /// controller is never overwritten while its lease is live.
     async fn attach_listed_sprite(&self, name: &str) -> Result<()> {
         self.prove_listed_sprite(name).await?;
-        let scope = self.scope.clone().ok_or_else(|| {
-            anyhow!("sprites: no controller id; refusing to use sprite {name}")
-        })?;
+        let scope = self
+            .scope
+            .clone()
+            .ok_or_else(|| anyhow!("sprites: no controller id; refusing to use sprite {name}"))?;
         let record = self.owned_record(&scope, name).await?.ok_or_else(|| {
             anyhow!("sprites: the ledger record for {name} is gone; refusing to use it")
         })?;
@@ -1673,9 +1674,10 @@ impl SpritesProvider {
     /// Stamp the marker after [`RemoteProvider::create`]. A create that found
     /// the sprite already there is a reattach.
     async fn stamp_created_sprite(&self, name: &str) -> Result<()> {
-        let scope = self.scope.clone().ok_or_else(|| {
-            anyhow!("sprites: no controller id; refusing to use sprite {name}")
-        })?;
+        let scope = self
+            .scope
+            .clone()
+            .ok_or_else(|| anyhow!("sprites: no controller id; refusing to use sprite {name}"))?;
         let record = self.owned_record(&scope, name).await?;
         if record.is_some_and(|record| crate::sprites::ledger::is_new_create(&record)) {
             self.write_marker(name).await;
@@ -9662,8 +9664,7 @@ mod tests {
                     } else if line.contains("/checkpoints/cp1/restore ") {
                         state.marker = state.checkpoint_marker.clone();
                         ("200 OK", b"{\"type\":\"complete\"}\n".to_vec())
-                    } else if line.starts_with("GET /sprites ")
-                        || line.starts_with("GET /sprites?")
+                    } else if line.starts_with("GET /sprites ") || line.starts_with("GET /sprites?")
                     {
                         let list = br#"{"sprites":[{"name":"sprite"}],"has_more":false}"#;
                         ("200 OK", list.to_vec())
