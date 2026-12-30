@@ -544,6 +544,8 @@ struct SleepyGit {
     starts: std::sync::Mutex<Vec<String>>,
     active: AtomicUsize,
     maximum: AtomicUsize,
+    /// Wall time spent inside reads, summed over every worker.
+    busy: std::sync::Mutex<Duration>,
 }
 
 impl SleepyGit {
@@ -553,16 +555,19 @@ impl SleepyGit {
             starts: std::sync::Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
             maximum: AtomicUsize::new(0),
+            busy: std::sync::Mutex::new(Duration::ZERO),
         }
     }
 
     fn read(&self, loc: &thegn_core::remote::GitLoc) -> thegn_svc::git::GlyphReads {
+        let started = std::time::Instant::now();
         self.starts.lock().unwrap().push(loc.path().to_string());
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.maximum.fetch_max(active, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(50));
         let result = self.inner.glyph_reads(loc);
         self.active.fetch_sub(1, Ordering::SeqCst);
+        *self.busy.lock().unwrap() += started.elapsed();
         result
     }
 }
@@ -683,7 +688,15 @@ async fn cold_glyph_reads_run_bounded_parallel() {
         .collect();
     let started = std::time::Instant::now();
     super::read_glyphs_in_background(hub.clone(), sleepy.clone(), queue, 4).await;
-    assert!(started.elapsed() < Duration::from_millis(3500));
+    let elapsed = started.elapsed();
+    // Each read also runs real git, so its cost follows the machine's load.
+    // Compare with the summed read time instead of a fixed limit: one reader
+    // at a time takes at least `busy`, four take about a quarter of it.
+    let busy = *sleepy.busy.lock().unwrap();
+    assert!(
+        elapsed < busy / 2,
+        "reads did not stay parallel: {elapsed:?} elapsed for {busy:?} of reads"
+    );
     assert_eq!(sleepy.maximum.load(Ordering::SeqCst), 4);
     assert_eq!(sleepy.starts.lock().unwrap().len(), 200);
     for n in 0..200 {

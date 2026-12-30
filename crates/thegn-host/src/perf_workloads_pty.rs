@@ -1363,14 +1363,26 @@ mod tests {
         assert_eq!(observation.joined_load_threads, 1);
         assert!(observation.quiet_progress.is_some_and(|chunks| chunks > 0));
         assert!(observation.factor_counts.recording_bytes > 0);
-        assert!(observation.factor_counts.log_burst_lines > 0);
+        // Nothing stops the burst early, so a joined thread wrote every line.
+        assert_eq!(observation.factor_counts.log_burst_lines, LOG_BURST_LINES);
+        // `join` returns once the kernel clears the thread's tid, slightly
+        // before the exiting task leaves `/proc/self/task`; wait for that.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut samples = Vec::new();
-        crate::platform::thread_census::sample_self(&mut samples, 256);
-        assert!(
-            !samples
+        loop {
+            crate::platform::thread_census::sample_self(&mut samples, 256);
+            if !samples
                 .iter()
                 .any(|sample| sample.comm_str() == "thegn-wl-log")
-        );
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the log burst thread is still listed after its join"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]
