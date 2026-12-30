@@ -687,6 +687,22 @@ async fn explain_stream_end(provider: &Provider, env: &str, id: &str) -> Option<
     crate::remote_health_sampler::explain_lost_stream(provider, "sprites", env, id).await
 }
 
+/// The error for a stream that dropped after piped stdin was sent. The exec
+/// protocol has no stdin offset or acknowledgement, so a reattach could continue
+/// after a gap.
+fn stdin_lost_message(session_id: Option<&str>) -> String {
+    let session = match session_id {
+        Some(session) => format!(
+            "; exec session {} may still be running",
+            session.escape_debug()
+        ),
+        None => String::new(),
+    };
+    format!(
+        "exec stream dropped after piped stdin was sent; some input may be lost, so not reattaching{session}"
+    )
+}
+
 /// How one exec stream ended.
 enum StreamEnd {
     /// The remote process exited with this code.
@@ -728,7 +744,8 @@ impl Drop for TtyGuard {
 /// poll loop lost its socket mid-build), the bridge reattaches to the announced
 /// exec session with the same backoff as the TTY path, resuming the output after
 /// the bytes already delivered. Progress notices go to stderr only; stdout stays
-/// the remote's exact byte stream. A reattach never re-runs the command.
+/// the remote's exact byte stream. A reattach never re-runs the command. A drop
+/// after any piped stdin was sent is an error instead (THE-4665).
 async fn run_streaming(provider: &Provider, env: &str, id: &str, argv: Vec<String>) -> Result<i32> {
     let spec = ExecSpec {
         argv,
@@ -783,6 +800,9 @@ async fn stream_attached(
         Some(stdin_rx)
     };
     let mut pending_stdin: Option<Vec<u8>> = None;
+    // Whether any attachment accepted stdin. The exec protocol never confirms
+    // that the process read it, not even after the EOF, so this never resets.
+    let mut stdin_sent = false;
     let mut delivered: u64 = 0;
     let mut session_id = session_id;
     let mut attempt = 0usize;
@@ -806,6 +826,7 @@ async fn stream_attached(
                 control: Some(control),
                 stdin: &mut stdin_rx,
                 pending: &mut pending_stdin,
+                sent: &mut stdin_sent,
                 delivered: &mut delivered,
             };
             stream_session(&mut frames, &mut io, &mut stdout).await
@@ -822,6 +843,12 @@ async fn stream_attached(
             (_, Some(fault)) => break 'session (Err(anyhow::Error::new(fault)), stderr),
             (Err(error), None) if error == STREAM_ENDED => {}
             (other, None) => break 'session (other.map_err(anyhow::Error::msg), stderr),
+        }
+        if stdin_sent {
+            let message = stdin_lost_message(session_id.as_deref());
+            // `main` prints no error for a stdio bridge, so say it here.
+            stderr_line(&format!("thegn: {message}"));
+            break 'session (Err(anyhow!(message)), stderr);
         }
 
         attempt = attempts_after_stream(attempt, started.elapsed());
@@ -880,13 +907,34 @@ pub(crate) fn reattach_line(id: &str, attempt: usize, delay: Duration) -> String
 
 /// The stdin side of one streaming attachment, carried across reattaches:
 /// `stdin` is the local reader's queue (`None` once it hit EOF or when stdin
-/// is a terminal), `pending` a chunk a dying session could not take, and
+/// is a terminal), `pending` a chunk a dying session could not take, `sent`
+/// whether any session accepted a chunk (which a drop may then lose), and
 /// `delivered` the stdout payload bytes received so far (the resume offset).
 struct StreamIo<'a> {
     control: Option<tokio::sync::mpsc::Sender<ExecControl>>,
     stdin: &'a mut Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     pending: &'a mut Option<Vec<u8>>,
+    sent: &'a mut bool,
     delivered: &'a mut u64,
+}
+
+impl StreamIo<'_> {
+    /// Hand one chunk to the session, or keep it for the next attachment when
+    /// this one is ending and refuses it.
+    async fn send_stdin(&mut self, bytes: Vec<u8>) {
+        let Some(control) = &self.control else {
+            *self.pending = Some(bytes);
+            return;
+        };
+        match control.send(ExecControl::Stdin(bytes)).await {
+            Ok(()) => *self.sent = true,
+            Err(error) => {
+                if let ExecControl::Stdin(bytes) = error.0 {
+                    *self.pending = Some(bytes);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -896,11 +944,13 @@ async fn stream_frames(
 ) -> std::result::Result<i32, String> {
     let mut stdin = None;
     let mut pending = None;
+    let mut sent = false;
     let mut delivered = 0;
     let mut io = StreamIo {
         control: None,
         stdin: &mut stdin,
         pending: &mut pending,
+        sent: &mut sent,
         delivered: &mut delivered,
     };
     stream_session(frames, &mut io, out).await
@@ -915,12 +965,8 @@ async fn stream_session(
     io: &mut StreamIo<'_>,
     out: &mut dyn std::io::Write,
 ) -> std::result::Result<i32, String> {
-    if let Some(bytes) = io.pending.take()
-        && let Some(control) = &io.control
-        && let Err(error) = control.send(ExecControl::Stdin(bytes)).await
-        && let ExecControl::Stdin(bytes) = error.0
-    {
-        *io.pending = Some(bytes);
+    if let Some(bytes) = io.pending.take() {
+        io.send_stdin(bytes).await;
     }
     if io.stdin.is_none() && io.pending.is_none() {
         io.control = None;
@@ -957,15 +1003,7 @@ async fn stream_session(
                     None => std::future::pending().await,
                 }
             }, if forwarding => match chunk {
-                Some(bytes) => {
-                    if let Some(control) = &io.control
-                        && let Err(error) = control.send(ExecControl::Stdin(bytes)).await
-                        && let ExecControl::Stdin(bytes) = error.0
-                    {
-                        // The session is ending; resend on the next attachment.
-                        *io.pending = Some(bytes);
-                    }
-                }
+                Some(bytes) => io.send_stdin(bytes).await,
                 None => {
                     // Local EOF: half-close the remote stdin.
                     *io.stdin = None;
@@ -1340,6 +1378,7 @@ mod tests {
         let (control, _control_rx) = tokio::sync::mpsc::channel(1);
         let mut stdin = None;
         let mut pending = None;
+        let mut sent = false;
         let mut delivered = 0;
         let mut output = Vec::new();
         let remote_code = {
@@ -1347,6 +1386,7 @@ mod tests {
                 control: Some(control),
                 stdin: &mut stdin,
                 pending: &mut pending,
+                sent: &mut sent,
                 delivered: &mut delivered,
             };
             stream_session(&mut frames, &mut io, &mut output)
@@ -1626,6 +1666,7 @@ mod tests {
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(8);
         let mut stdin = Some(stdin_rx);
         let mut pending = None;
+        let mut sent = false;
         let mut delivered = 0;
         stdin_tx.send(b"in".to_vec()).await.unwrap();
         drop(stdin_tx);
@@ -1650,6 +1691,7 @@ mod tests {
                 control: Some(control),
                 stdin: &mut stdin,
                 pending: &mut pending,
+                sent: &mut sent,
                 delivered: &mut delivered,
             };
             stream_session(&mut frames, &mut io, &mut output).await
@@ -1674,6 +1716,7 @@ mod tests {
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel(8);
         let mut stdin = Some(stdin_rx);
         let mut pending = None;
+        let mut sent = false;
         let mut delivered = 0;
         stdin_tx.send(b"keep".to_vec()).await.unwrap();
         drop(frames_tx);
@@ -1683,11 +1726,13 @@ mod tests {
                 control: Some(control),
                 stdin: &mut stdin,
                 pending: &mut pending,
+                sent: &mut sent,
                 delivered: &mut delivered,
             };
             stream_session(&mut frames, &mut io, &mut output).await
         };
         assert_eq!(first, Err(STREAM_ENDED.to_string()));
+        assert!(!sent, "a refused chunk is kept, not lost");
 
         // Second attachment: the bounced chunk goes first, then local EOF.
         drop(stdin_tx);
@@ -1706,6 +1751,7 @@ mod tests {
                 control: Some(control),
                 stdin: &mut stdin,
                 pending: &mut pending,
+                sent: &mut sent,
                 delivered: &mut delivered,
             };
             stream_session(&mut frames, &mut io, &mut output).await
