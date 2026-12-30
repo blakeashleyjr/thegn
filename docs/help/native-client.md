@@ -85,8 +85,11 @@ unavailable remotely.
 
 Deleting a worktree while connected deletes it on the server, never on the
 machine you are typing on. The server refuses to delete a worktree with
-uncommitted changes unless you pick **delete anyway**. If the server takes too
-long to answer, the status says it may still be deleting the worktree.
+uncommitted changes unless you pick **delete anyway**. Before it deletes the
+files it ends the sessions running in the worktree; if one does not end within
+10 seconds, it refuses and names that session, unless you pick **delete
+anyway**. If the server takes too long to answer, the status says it may still
+be deleting the worktree.
 
 These actions are not available on a remote connection yet; run them on the
 server:

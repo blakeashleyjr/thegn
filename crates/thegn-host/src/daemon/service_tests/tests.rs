@@ -35,7 +35,7 @@ mod tombstones;
 #[path = "worktrees_tests.rs"]
 mod worktrees;
 
-fn shutdown_test_entry(msg_tx: mpsc::Sender<SessionMsg>) -> SessionEntry {
+pub(crate) fn shutdown_test_entry(msg_tx: mpsc::Sender<SessionMsg>) -> SessionEntry {
     SessionEntry {
         msg_tx,
         exit_result: Arc::new(std::sync::Mutex::new(None)),

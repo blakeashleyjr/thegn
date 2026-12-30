@@ -45,6 +45,12 @@ const GIT_SYNC_DEADLINE: Duration = Duration::from_secs(15 * 60);
 /// How long `worktrees.remove` waits for destroy hooks, container teardown and
 /// `git worktree remove`.
 const REMOVE_DEADLINE: Duration = Duration::from_secs(10 * 60);
+/// How long a delete from disk waits for the worktree's sessions to end before
+/// it refuses (or, with `force`, goes ahead).
+// mechanism: outlasts a session's own bounded teardown (process grace, then the recording drain)
+const SESSION_END_DEADLINE: Duration = Duration::from_secs(10);
+// mechanism: how often that wait re-reads the in-memory session table
+const SESSION_END_POLL: Duration = Duration::from_millis(25);
 /// Most files a `git.diff` listing page carries, whatever `limit` asks for.
 const DIFF_FILE_PAGE: usize = 500;
 /// Most hunks one `git.diff` file page carries.
@@ -831,6 +837,7 @@ impl DaemonService {
     /// `worktrees.remove`: close (`worktree_delete::close_groups_durably`) or
     /// delete from disk (`cmd::wt::rm_for_control`, the transaction `wt rm`
     /// runs). Never the home checkout; deleting a dirty checkout needs `force`.
+    /// A delete ends the worktree's sessions before it touches the files.
     pub(crate) async fn native_worktree_remove(
         &self,
         req: WorktreeRemoveReq,
@@ -843,7 +850,7 @@ impl DaemonService {
             ));
         }
         if req.delete_files {
-            self.delete_worktree_files(&row, req.force).await?;
+            self.delete_worktree_files(&row, &req).await?;
         } else {
             let cfg = self.config.clone();
             let outcome = self
@@ -874,8 +881,8 @@ impl DaemonService {
             {
                 tracing::warn!(target: "thegn::worktree", worktree = %req.worktree, "{notice}");
             }
+            self.end_worktree_sessions(&req.worktree).await;
         }
-        self.end_worktree_sessions(&req.worktree).await;
         self.views.roster_changed();
         Ok(WorktreeRemoveReply {
             worktree: req.worktree,
@@ -883,7 +890,12 @@ impl DaemonService {
         })
     }
 
-    async fn delete_worktree_files(&self, row: &WorktreeRow, force: bool) -> ControlResult<()> {
+    async fn delete_worktree_files(
+        &self,
+        row: &WorktreeRow,
+        req: &WorktreeRemoveReq,
+    ) -> ControlResult<()> {
+        let force = req.force;
         if !force {
             let path = PathBuf::from(&row.worktree);
             let dirty = tokio::task::spawn_blocking(move || {
@@ -910,6 +922,21 @@ impl DaemonService {
                 "the worktree is already being removed".into(),
             ));
         };
+        // Past the checks above: end what runs in the checkout while its files
+        // are still there. The registry's spelling and the caller's can differ.
+        let spellings = [row.worktree.as_str(), req.worktree.as_str()];
+        let still_live = self.drain_worktree_sessions(&spellings).await;
+        if !still_live.is_empty() {
+            let ids = still_live.join(", ");
+            if !force {
+                return Err(ControlError::FailedPrecondition(format!(
+                    "the worktree was not deleted: these sessions did not end within {} s: {ids}; \
+                     retry, or pass force to delete it anyway (force also discards uncommitted changes)",
+                    SESSION_END_DEADLINE.as_secs()
+                )));
+            }
+            tracing::warn!(target: "thegn::control", worktree = %row.worktree, sessions = %ids, "worktrees.remove: deleting although sessions did not end");
+        }
         let cfg = self.config.clone();
         let path = row.worktree.clone();
         let task = tokio::task::spawn_blocking(move || {
@@ -931,7 +958,71 @@ impl DaemonService {
                 } else {
                     ControlError::FailedPrecondition(format!("{error:#}"))
                 }
+            })?;
+        // A session opened while the hooks ran would be left in a deleted
+        // directory. Not after a forced delete: its stragglers were waited for.
+        if still_live.is_empty() {
+            let late = self.drain_worktree_sessions(&spellings).await;
+            if !late.is_empty() {
+                tracing::warn!(target: "thegn::control", worktree = %row.worktree, sessions = %late.join(", "), "worktrees.remove: sessions opened during the delete did not end");
+            }
+        }
+        Ok(())
+    }
+
+    /// Ids of the sessions opened for any of these spellings of a worktree that
+    /// are still in the live table.
+    async fn live_worktree_sessions(&self, spellings: &[&str]) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .meta
+                    .worktree
+                    .as_deref()
+                    .is_some_and(|worktree| spellings.contains(&worktree))
             })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// End the worktree's live sessions and wait, at most
+    /// [`SESSION_END_DEADLINE`], until they have left the live table. A session
+    /// opened meanwhile is ended too. Returns the ids that are still live.
+    async fn drain_worktree_sessions(&self, spellings: &[&str]) -> Vec<String> {
+        let drain = async {
+            let mut asked = HashSet::new();
+            loop {
+                let live = self.live_worktree_sessions(spellings).await;
+                if live.is_empty() {
+                    return;
+                }
+                // Together, so one session with a full mailbox does not keep
+                // the others from being asked.
+                let fresh: Vec<String> = live
+                    .into_iter()
+                    .filter(|id| asked.insert(id.clone()))
+                    .collect();
+                futures::future::join_all(fresh.iter().map(|id| async move {
+                    if let Err(error) = self.kill(id).await
+                        && !matches!(error, ControlError::NotFound(_))
+                    {
+                        tracing::warn!(target: "thegn::control", session = %id, %error, "worktrees.remove could not end a session");
+                    }
+                }))
+                .await;
+                tokio::time::sleep(SESSION_END_POLL).await;
+            }
+        };
+        match tokio::time::timeout(SESSION_END_DEADLINE, drain).await {
+            Ok(()) => Vec::new(),
+            Err(_) => self.live_worktree_sessions(spellings).await,
+        }
     }
 
     /// End the live sessions opened for `worktree` (what the TUI does by
@@ -2206,6 +2297,147 @@ mod tests {
             matches!(error, ControlError::NotFound(_)),
             "closed: {error:?}"
         );
+    }
+
+    /// Add a registered `feat` worktree next to the rig's repository. The
+    /// removal transaction opens the on-disk registry, so seed that one too.
+    async fn feature_worktree(r: &Rig) -> PathBuf {
+        let wt = r.repo.parent().unwrap().join("app-feat");
+        let wt_s = wt.display().to_string();
+        git(&r.repo, &["worktree", "add", "-q", "-b", "feat", &wt_s]);
+        let root = r.root();
+        let seed = move |db: &thegn_core::db::Db| -> anyhow::Result<()> {
+            db.put_worktree("app/feat", &root, &wt_s, "feat", None, None)?;
+            thegn_core::repo::repo_slug_with_checked(db, Path::new(&root))?;
+            Ok(())
+        };
+        seed(&thegn_core::db::Db::open().unwrap()).unwrap();
+        r.svc.with_db(move |db| seed(db)).await.unwrap();
+        wt
+    }
+
+    /// Put a live session opened for `wt` in the table; the caller plays its
+    /// actor through the returned mailbox.
+    async fn live_session(
+        r: &Rig,
+        id: &str,
+        wt: &Path,
+    ) -> tokio::sync::mpsc::Receiver<crate::daemon::session::SessionMsg> {
+        let (msg_tx, msg_rx) = tokio::sync::mpsc::channel(4);
+        let mut entry = crate::daemon::service::tests::shutdown_test_entry(msg_tx);
+        entry.meta.id = id.into();
+        entry.meta.worktree = Some(wt.display().to_string());
+        r.svc.sessions.lock().await.insert(id.into(), entry);
+        msg_rx
+    }
+
+    fn delete_req(wt: &Path, force: bool) -> WorktreeRemoveReq {
+        WorktreeRemoveReq {
+            worktree: wt.display().to_string(),
+            delete_files: true,
+            force,
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_delete_ends_a_live_session_before_it_removes_the_directory() {
+        use crate::daemon::session::SessionMsg;
+        let r = rig().await;
+        let wt = feature_worktree(&r).await;
+        let mut mailbox = live_session(&r, "s1", &wt).await;
+        let sessions = std::sync::Arc::clone(&r.svc.sessions);
+        let checkout = wt.clone();
+        let actor = tokio::spawn(async move {
+            assert!(matches!(mailbox.recv().await, Some(SessionMsg::Kill)));
+            // A teardown that takes a while: the files must outlive all of it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut table = sessions.lock().await;
+            let checkout_was_there = checkout.join("a.txt").exists();
+            table.remove("s1");
+            checkout_was_there
+        });
+
+        let reply = r.svc.worktree_remove(delete_req(&wt, false)).await.unwrap();
+
+        assert!(reply.deleted_files);
+        assert!(!wt.exists(), "the checkout is deleted");
+        assert!(
+            actor.await.unwrap(),
+            "the checkout was deleted under a live session"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_delete_refused_as_dirty_leaves_its_session_running() {
+        let r = rig().await;
+        let wt = feature_worktree(&r).await;
+        let mut mailbox = live_session(&r, "s1", &wt).await;
+        std::fs::write(wt.join("dirty.txt"), "x").unwrap();
+
+        let error = r
+            .svc
+            .worktree_remove(delete_req(&wt, false))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, ControlError::FailedPrecondition(m) if m.contains("uncommitted")),
+            "{error:?}"
+        );
+        assert!(wt.exists());
+        assert!(
+            mailbox.try_recv().is_err(),
+            "the session was not asked to end"
+        );
+        assert!(r.svc.sessions.lock().await.contains_key("s1"));
+    }
+
+    /// The same order holds for the third refusal: a delete that loses to one
+    /// already running must not end the worktree's sessions.
+    #[tokio::test]
+    async fn worktree_delete_refused_as_already_running_leaves_its_session_running() {
+        let r = rig().await;
+        let wt = feature_worktree(&r).await;
+        let mut mailbox = live_session(&r, "s1", &wt).await;
+        let _claim = crate::worktree_lifecycle::try_scoped_destroy_path(&wt).unwrap();
+
+        let error = r
+            .svc
+            .worktree_remove(delete_req(&wt, true))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ControlError::Conflict(_)), "{error:?}");
+        assert!(
+            mailbox.try_recv().is_err(),
+            "the session was not asked to end"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_delete_names_a_session_that_does_not_end_unless_forced() {
+        let r = rig().await;
+        let wt = feature_worktree(&r).await;
+        // Its mailbox is open, but nothing ever acts on the kill.
+        let _mailbox = live_session(&r, "stuck-7", &wt).await;
+        let _other = live_session(&r, "elsewhere", &r.repo).await;
+        tokio::time::pause();
+
+        let error = r
+            .svc
+            .worktree_remove(delete_req(&wt, false))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ControlError::FailedPrecondition(m)
+                if m.contains("stuck-7") && m.contains("force") && !m.contains("elsewhere")),
+            "{error:?}"
+        );
+        assert!(wt.join("a.txt").exists(), "a refusal deletes nothing");
+
+        let reply = r.svc.worktree_remove(delete_req(&wt, true)).await.unwrap();
+        assert!(reply.deleted_files);
+        assert!(!wt.exists(), "force deletes it anyway");
     }
 
     #[tokio::test]

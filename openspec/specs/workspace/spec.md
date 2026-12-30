@@ -324,6 +324,30 @@ connection.
 - **THEN** the UI says the action is not available on a remote connection, and
   no fold, sweep or queue change starts on the UI's machine
 
+### Requirement: The service ends a worktree's sessions before deleting its files
+
+When `worktrees.remove` is asked to delete files, the service SHALL first run
+its own refusal checks (home worktree, uncommitted changes without `force`,
+removal already in progress). It SHALL then end the worktree's live sessions
+and wait a bounded time for them to end, and only then remove the directory. If
+a session does not end in time, the service MUST refuse, name the session and
+delete nothing, unless `force` is set.
+
+#### Scenario: A live session ends before the directory goes
+
+- **WHEN** a clean worktree with a live session is deleted
+- **THEN** the session has ended before the directory is removed
+
+#### Scenario: A refused delete leaves the sessions running
+
+- **WHEN** a worktree with uncommitted changes is deleted without `force`
+- **THEN** the service refuses and the worktree's sessions keep running
+
+#### Scenario: A session does not end in time
+
+- **WHEN** a session is still live after the bounded wait and `force` is not set
+- **THEN** the service refuses, names that session, and the directory stays
+
 ### Requirement: Forgetting a registered workspace by path is deliberate
 
 The offline `thegn repo forget` command SHALL resolve a nested path to a
