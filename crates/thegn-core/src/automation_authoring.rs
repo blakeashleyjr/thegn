@@ -462,6 +462,7 @@ fn unknown_keys(
 
 /// `automations.put` request.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LeadRulePut {
     pub rule: serde_json::Value,
 }
@@ -477,6 +478,7 @@ pub struct LeadRulePutReply {
 
 /// `automations.rm` request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LeadRuleRm {
     pub name: String,
 }
@@ -490,6 +492,7 @@ pub struct LeadRuleRmReply {
 
 /// `automations.enable` request.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LeadRuleEnable {
     pub name: String,
     pub enabled: bool,
@@ -504,7 +507,7 @@ pub struct LeadRuleEnableReply {
 
 /// `automations.runs` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AutomationRunsQuery {
     pub rule: Option<String>,
     pub limit: Option<usize>,

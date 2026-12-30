@@ -746,7 +746,7 @@ impl IssueRouter {
         let token_ref = SecretRef::parse(&account.token, BareAs::Literal);
         if !token_ref.is_configured() || token_ref.backend_kind() != "keyring" {
             return Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference",
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload",
             ));
         }
         let selected = Self::from_config_at(
@@ -1205,6 +1205,16 @@ impl IssueRouter {
         &self,
         filter: &IssueFilter,
     ) -> Vec<(String, &str, Result<Vec<Issue>, IssueError>)> {
+        without_dispatch(self.list_per_provider_inner(filter, false).await)
+    }
+
+    /// [`list_per_provider`](Self::list_per_provider) plus, per account, whether
+    /// a request was dispatched to its tracker. A backend can answer locally
+    /// (no scope configured), which says nothing about the network.
+    pub async fn list_per_provider_observed(
+        &self,
+        filter: &IssueFilter,
+    ) -> Vec<(String, &str, Result<Vec<Issue>, IssueError>, bool)> {
         self.list_per_provider_inner(filter, false).await
     }
 
@@ -1226,24 +1236,31 @@ impl IssueRouter {
                 "team and label filters require a configured Linear account",
             ));
         }
-        Ok(self.list_per_provider_inner(filter, linear_filter).await)
+        Ok(without_dispatch(
+            self.list_per_provider_inner(filter, linear_filter).await,
+        ))
     }
 
     async fn list_per_provider_inner(
         &self,
         filter: &IssueFilter,
         linear_filter: bool,
-    ) -> Vec<(String, &str, Result<Vec<Issue>, IssueError>)> {
+    ) -> Vec<(String, &str, Result<Vec<Issue>, IssueError>, bool)> {
         let futures = self
             .inner
             .iter()
             .filter(|backend| !linear_filter || backend.inner.provider_id() == "linear")
             .map(|b| {
-                let metadata = (b.display_account.clone(), b.inner.provider_id());
+                let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let metadata = (
+                    b.display_account.clone(),
+                    b.inner.provider_id(),
+                    Arc::clone(&sent),
+                );
                 let account = b.account.clone();
                 let unsupported_scope = (filter.team.is_some() || !filter.labels.is_empty())
                     && b.inner.provider_id() != "linear";
-                (metadata, async move {
+                let listing = async move {
                     if unsupported_scope {
                         return Err(IssueError::unsupported(
                             "team and label filters for non-Linear providers",
@@ -1290,15 +1307,17 @@ impl IssueRouter {
                         }
                         Err(error) => Err(error),
                     }
-                })
+                };
+                (metadata, http::observe_dispatch(sent, listing))
             })
             .collect();
         fan_out_until(futures, FANOUT_DEADLINE)
             .await
             .into_iter()
-            .map(|((account, provider), result)| {
+            .map(|((account, provider, sent), result)| {
                 let result = result.unwrap_or_else(Err);
-                (account, provider, result)
+                let sent = sent.load(std::sync::atomic::Ordering::Acquire);
+                (account, provider, result, sent)
             })
             .collect()
     }
@@ -1888,6 +1907,13 @@ fn stamp_issues(issues: Vec<Issue>, account: &str) -> Vec<Issue> {
         .collect()
 }
 
+/// Drop the dispatch flag for callers that only list.
+fn without_dispatch<T>(rows: Vec<(String, &str, T, bool)>) -> Vec<(String, &str, T)> {
+    rows.into_iter()
+        .map(|(account, provider, result, _)| (account, provider, result))
+        .collect()
+}
+
 async fn fan_out_until<M, T, Fut>(
     futures: Vec<(M, Fut)>,
     deadline: Duration,
@@ -2265,13 +2291,13 @@ mod tests {
         assert!(matches!(
             IssueRouter::for_create(&cfg, None, "linear", Some("excluded-env")),
             Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference"
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload"
             ))
         ));
         assert!(matches!(
             IssueRouter::for_create(&cfg, None, "linear", Some("excluded-file")),
             Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference"
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload"
             ))
         ));
     }
@@ -2292,7 +2318,7 @@ mod tests {
         assert!(matches!(
             IssueRouter::for_create(&cfg, None, "linear", Some("blank-keyring")),
             Err(IssueError::Policy(
-                "issue creation requires a keyring credential reference"
+                "issue creation requires a keyring credential reference; if the daemon config was edited, it may be stale: edit the config and check `thegn config validate`, then retry after the next successful reload"
             ))
         ));
     }
@@ -2567,11 +2593,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                runtime.block_on(router.kaneo_create_for_account(
-                    "work",
-                    "project-1",
-                    &draft,
-                )),
+                runtime.block_on(router.kaneo_create_for_account("work", "project-1", &draft,)),
                 Err(IssueError::Unsupported("parent or label issue creation"))
             ));
         }

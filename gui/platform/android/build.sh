@@ -9,5 +9,7 @@ cargo ndk -t arm64-v8a -o "$here/app/src/main/jniLibs" rustc \
   --crate-type cdylib
 gradle -p "$here" assembleDebug
 apk="$here/app/build/outputs/apk/debug/app-debug.apk"
-[ -f "$apk" ] || { echo "build.sh: assembleDebug produced no $apk" >&2; exit 1; }
+[ -f "$apk" ] || {
+  echo "build.sh: assembleDebug produced no $apk" >&2; exit 1
+}
 echo "build.sh: built $apk"

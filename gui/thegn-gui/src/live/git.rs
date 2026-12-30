@@ -398,19 +398,8 @@ pub(super) async fn review_fetch(ctx: Rc<Ctx>, surface: ReviewSurface, worktree:
     let mut data = serde_json::Map::new();
     match read_typed(&ctx, "pull request", api::pr_status(&()), Budget::Read).await {
         Ok(v) => {
-            let row = v
-                .get("prs")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|rows| {
-                    rows.iter().find(|r| {
-                        r.get("worktree").and_then(|w| w.as_str()) == Some(worktree.as_str())
-                    })
-                })
-                .cloned();
-            data.insert(
-                "pr".into(),
-                serde_json::json!({"prs": row.into_iter().collect::<Vec<_>>()}),
-            );
+            let row = v.prs.into_iter().find(|row| row.worktree == worktree);
+            data.insert("pr".into(), serde_json::json!({"prs": Vec::from_iter(row)}));
         }
         Err(e) => {
             data.insert("pr_error".into(), serde_json::Value::String(describe(&e)));

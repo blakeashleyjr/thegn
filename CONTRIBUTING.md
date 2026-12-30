@@ -193,8 +193,35 @@ style (`feat(scope):`, `fix(scope):`); branch off `main`.
 Roadmap and specs: `tasks.md` is the roadmap index; behavior specs live in
 `openspec/specs/` and in-flight changes in `openspec/changes/` (the
 `openspec` CLI is in the dev shell; agent slash-commands regenerate with
-`just openspec-setup`). Every config key is documented in
-[`config/config.toml.example`](config/config.toml.example).
+`just openspec-setup`). Every config key is documented in a
+fragment under `config/example/` (`NNN-<section>.toml`); `just config-example`
+regenerates [`config/config.toml.example`](config/config.toml.example) from
+them, and `just lint` fails if the two drift. Never edit the generated file: if
+a rebase conflicts in it, move your hunk into the matching fragment and
+regenerate. A commented-out table such as `# [env.<name>]` lives in the fragment
+of the active table above it, so find it with `rg` rather than by file name.
+
+The merge queue can regenerate the example when it is the only conflict. Only
+your own user config may set this (a repo overlay cannot run commands). The
+block must be bound to your main checkout with an absolute `repo_path`; an
+unbound block is refused, which turns the queue and auto-landing off. If you
+already have a bound `[project.thegn]` block, add only the `merge_queue` table
+to it:
+
+```toml
+[project.thegn]
+repo_path = "/absolute/path/to/thegn"  # your main checkout, not a linked worktree
+
+[project.thegn.merge_queue]
+regenerate_paths = ["config/config.toml.example"]
+regenerate_command = "python3 scripts/gen_config_example.py"
+```
+
+`regenerate_paths` replaces the default lockfile list, so with this snippet a
+lockfile conflict still defers. To regenerate lockfiles too, list them here
+**and** chain the command that rebuilds them with `&&`: one command serves every
+listed path, and each conflicted path starts from the incoming side, so a listed
+lockfile that nothing rebuilds would land stale.
 
 ### Early integration of dependent branches
 
@@ -264,7 +291,7 @@ which also holds the hardware and accounts checklist. THE-791 (owner decision
   ```text
   config-reference / help ratchet
   config_example test
-  test/env-overlay-ratchet.txt  (pin with a reason or a knob; secrets pinned OUT of the overlay)
+  env_contract GENERIC_DENY     (only for a trust, credential, isolation or spending key; give the reason)
   hm_module_drift disposition   (rendered or OMITTED)
   marked_definition_count_is_pinned  (each new config_enum!)
   capability::CATALOG row + required_scope + cli_control_caps()  (every control/daemon op)
@@ -292,14 +319,17 @@ fails the run.
   Linux-only. With no usable backend a sandboxed launch is refused (the
   default isolation floor refuses the host fallback); opt out with
   `[sandbox] enabled = false`, `backend = "none"`, or `isolation_floor = "off"`.
-- **Cross-checks are partial — mind the gap.** `just check-cross` type-checks
-  every crate that builds without a darwin cross C toolchain
-  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`) against
-  `aarch64-apple-darwin`. It stops at `thegn-core`, `thegn-svc` and
-  `thegn-host`, whose build scripts (`ring`,
-  bundled sqlite) compile C for the target — those **cannot** be
-  checked from Linux, so a darwin break in the host crate is invisible to the
-  routine gate. Cover it with the on-device checklist below, or the full macOS
+- **`thegn-host` is typechecked for macOS and Windows in `just release-gate`**,
+  through `just check-host-cross`: natively for `aarch64-apple-darwin` on a Mac,
+  and for `x86_64-pc-windows-gnu` with the dev shell's mingw cc. A target it
+  cannot check fails the gate. `thegn-core`, `thegn-svc` and `thegn-host`
+  **cannot** be checked for darwin from Linux, because their build scripts
+  (`ring`, bundled sqlite) compile C for the target, so run the gate on a Mac.
+  A caller that checks a target in another job names it in
+  `THEGN_CROSS_COVERED_ELSEWHERE` (space-separated triples). `just check-cross`
+  still checks only the C-free crates for darwin; `THEGN_CROSS_STRICT=1` makes
+  its skipped macOS and Windows legs fail. A typecheck runs nothing: use the
+  on-device checklist below, or the full macOS
   build+test job (`macos-15`), which is opt-in because GitHub bills those
   minutes at 10x. It runs only on a manual dispatch with `extras`:
   `gh workflow run ci.yml --ref <branch> -f extras=true`. (There is **no**
@@ -324,10 +354,12 @@ fails the run.
   `pbcopy` / `fc-list` / `mediaremote-adapter` are actually present. Each of
   those degrades silently at runtime, so check it before reporting a
   "missing feature".
-- Three legs self-skip on a Mac and say so — the `check-cross` windows-gnu leg
-  (the mingw cross-cc is gated to Linux), the podman-backed `sandbox-e2e-*`
-  tiers, and the muse `e2e` snapshot diffs (the committed baselines are all
-  `__linux`; the semantic asserts and the log guard still run).
+- **`just ci` has platform gaps on a Mac.** The `check-cross` windows-gnu leg
+  (the mingw cross-cc is gated to Linux) and podman-backed `sandbox-e2e-*` tiers
+  self-skip cleanly. Muse E2E snapshot diffs also skip because all 45 committed
+  baselines are `__linux`; the semantic assertions and log guard still run.
+  Until darwin baselines are recorded (`just e2e-update` on a Mac), run the
+  other gates individually when you need snapshot-diff coverage.
 
 ### On-device checklist
 
@@ -468,8 +500,8 @@ not establish Windows behavior. Scope a run with
 
 ## Testing on other platforms
 
-Linux is the only platform the local gates run on. `just check-cross` proves
-that macOS and Windows code compiles; only running it there proves it works.
+`just check-host-cross` proves that the macOS and Windows code in `thegn-host`
+compiles; only running it there proves it works.
 Use the platform ladder that matches the evidence needed: Wine for compatible
 Windows process behavior, CI for the hosted Windows gate, the local KVM VM for
 repeatable Windows checks, and a physical device for console and hardware

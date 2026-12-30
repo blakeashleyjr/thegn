@@ -191,13 +191,7 @@ fn reap_unambiguous(
                 continue;
             }
         };
-        let decision = expiry_decision(
-            &rec,
-            now,
-            created,
-            pc.max_lifetime_secs,
-            stale_create_secs,
-        );
+        let decision = expiry_decision(&rec, now, created, pc.max_lifetime_secs, stale_create_secs);
         match decision {
             thegn_core::time_policy::ResourceExpiry::Keep => continue,
             thegn_core::time_policy::ResourceExpiry::Quarantine(reason) => {

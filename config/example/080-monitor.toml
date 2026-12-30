@@ -1,0 +1,28 @@
+# Resource managers for the top-bar stats widgets (focus the masthead with
+# Ctrl+↑, walk the stats with ←/→, Enter opens the stat's history popup).
+# `system` backs the CPU and MEM segments; `gpu` backs the GPU segment.
+[monitor]
+system = "btm"   # CPU/RAM monitor (ClementTsang/bottom); e.g. "htop", "btop"
+gpu = "nvtop"    # GPU monitor
+
+# Defaults for the BUILT-IN system monitor (the tabbed modal, opened with the
+# `open-monitor` action or by pressing ↵ on a masthead stat chip). These are only
+# starting values: `[`/`]`, `g` and `s` change them live per tab, and the choice
+# is remembered per tab thereafter.
+#
+# The rungs `[`/`]` step through. Each is a duration (`30s`, `5m`, `24h`) or
+# `all` (everything retained). Entries that don't parse are ignored rather
+# than fatal, and an empty list falls back to this default — the keys never go
+# inert. A rung wider than collected history shows what it has and says so.
+window_ladder = ["30s", "1m", "5m", "10m", "30m", "1h", "6h", "12h", "24h"]
+default_window = "1m"      # snapped to the nearest window_ladder rung
+default_style = "area"     # area | line | spark
+default_scale = "window"   # window (relative to the visible max) | fixed | log
+proc_rows = 20             # rows on the Processes tab
+# Enumerating every process is the one genuinely expensive sample thegn takes, so
+# it runs ONLY while the Processes tab is open and unpaused. Set false to disable
+# the tab entirely.
+processes = true
+process_io = false         # also read per-process disk IO (one extra /proc read
+                           # per process; often permission-denied for other users)
+

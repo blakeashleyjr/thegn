@@ -1,0 +1,13 @@
+{
+  "change": "lead-in-app-setup",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2725",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Guided in-app Lead setup: agent, prerequisites, config, daemon restart, login, doctor, open, reset.",
+  "delivered_at": "2026-11-25"
+}

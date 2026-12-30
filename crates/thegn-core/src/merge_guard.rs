@@ -402,7 +402,9 @@ fn publish_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let staged = file.write_all(bytes).and_then(|()| set_executable_file(&file));
+        let staged = file
+            .write_all(bytes)
+            .and_then(|()| set_executable_file(&file));
         drop(file);
         if let Err(error) = staged {
             return Err(remove_staged(&temporary, error));
@@ -1052,7 +1054,11 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         assert_eq!(install(&hooks).unwrap().action, InstallAction::Wrote);
         assert_eq!(read(&stale_target), stale);
         assert_eq!(
-            std::fs::metadata(&stale_target).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&stale_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o644
         );
         assert!(!std::fs::symlink_metadata(&slot).unwrap().is_symlink());
@@ -1114,7 +1120,11 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         assert_eq!(install(&hooks).unwrap().action, InstallAction::Chained);
         assert_eq!(read(&stale_target), stale);
         assert_eq!(
-            std::fs::metadata(&stale_target).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&stale_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o644
         );
         let chained = hooks.join(CHAINED_NAME);

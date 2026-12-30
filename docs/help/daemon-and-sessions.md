@@ -31,6 +31,25 @@ provider exec attach fails and takes another launch path also gets a notice
 once per kind per run. It says the pane may not be connected to the remote
 environment or session; the notice and log include the redacted reason.
 
+## Control the daemon
+
+thegn starts the daemon when a pane first needs it. To control it yourself:
+
+- `thegn daemon start` starts it in the background, or says it is already
+  running.
+- `thegn daemon status` shows its pid, version, uptime, live sessions and last
+  recorded exit. It exits 1 when none is running. Only an unclean exit is
+  recorded, and the next daemon to start clears that record.
+- `thegn daemon restart` stops it and starts it again. This ends every session
+  it hosts, so it asks first when any are live; `--yes` skips the question, and
+  without a terminal it refuses unless you pass `--yes`. Run it from a terminal
+  outside thegn. It does not replace a `thegn serve` daemon: restart that
+  command instead.
+
+`thegn agent run` starts the daemon if none is running. It refuses, and says
+why, when `[daemon] enabled` is false, when `THEGN_NO_DAEMON` is set, or inside
+a sandbox. `thegn daemon start` works even with `[daemon] enabled = false`.
+
 `thegn daemon stop` stops every pane daemon this state directory knows about
 (registered current and pre-upgrade daemons, the configured socket, and a live
 legacy socket), skips sockets that belong to another state directory, waits
@@ -61,6 +80,14 @@ and its pre-upgrade scope. If that older scope is larger, startup removes dead
 rows among the checked batch and checks again. If rows remain unchecked, it
 refuses to start and asks you to retry so the next batch can be swept; stop
 any old daemon that is still running.
+
+Every daemon records its start and its exit in
+`daemon-lifecycle.jsonl` in the state directory, whatever `[log]` says.
+An exit record gives the reason (`rpc`, `idle`, `sigterm`, `sigint` or `error`), the live session count and the uptime.
+When a start finds a registered daemon whose process is gone, it records that the daemon vanished without teardown, with its last heartbeat.
+If a client is still running when the daemon it spawned exits non-zero or on a signal, it records that status too.
+The file is rotated to one backup at 64 KiB.
+`thegn doctor` prints the most recent exit as `last exit`.
 
 After starting a pane daemon, thegn waits up to 3 seconds for it to answer and
 reports an error if it does not. A daemon that cannot acquire its control-socket
@@ -384,6 +411,12 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   `dispatch list` and the sidebar see the run. It is optional: ad-hoc runs
   have no issue, and an issue that already has an active dispatch row is
   refused before the session is opened.
+- When `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` point at another host's
+  daemon (including through a local tunnel), `--track`, `--env` and `--pull` are
+  refused: they act on this host's thegn state, which that daemon does not use.
+  Run the command on the daemon's host instead. A run without them still opens
+  there, but this host does not provision the sandbox or stop its machine.
+  `session open --track` is refused the same way.
 - Without `--wait`, the command prints the session id (and
   `dispatch <row> tracked`) and returns. `--json` includes `session`, `row`,
   `dispatch_run` and `env`; `dispatch_run` identifies the issue, session, row
@@ -421,7 +454,11 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
 ### Reading a run you did not wait for
 
 Without `--wait`, `agent run` returns the session id and (with `--track`) the
-dispatch row. Two commands finish the job later:
+dispatch row. After the agent exits, the daemon's periodic reap (every five
+minutes) closes that row `done` on exit 0. Any other exit, or one whose code was
+lost to a daemon restart, parks it in `waiting_human` for you to decide;
+`thegn dispatch reap --apply` closes an exit-0 row without the wait. Two
+commands finish the job later:
 
 - `thegn dispatch wait --row <row>` **blocks** until the run exits.
 - `thegn agent result --row <row>` (or `--session <id>`) **reports now**: it
@@ -485,7 +522,8 @@ machine (or another window) can attach.
 
 1. `thegn serve` starts the listener — `127.0.0.1:5380` by default.
 2. `thegn pair new --scope read,write` mints a **single-use** pairing URL.
-   The code is printed **once**; only its hash is stored.
+   The code is printed **once**; only its hash is stored. Use
+   `--preset tui` instead of `--scope` for a terminal UI client.
 3. The client redeems the URL for a token.
 
 When `[serve] health_bind` is set, `thegn serve` opens a second,

@@ -100,6 +100,7 @@ fn store_cwd_hint(
 /// Capture each live pane's foreground command into its tab's `pane_cmds` so a
 /// resurrected or crashed pane can offer to relaunch it. An idle shell prompt
 /// clears any stale entry, so the hint always reflects what was last running.
+/// A pane that has not reached its saved session knows neither: its entry stays.
 fn capture_pane_cmds(session: &mut Session, panes: &Panes) {
     for g in &mut session.worktrees {
         for tab in &mut g.tabs {
@@ -107,6 +108,9 @@ fn capture_pane_cmds(session: &mut Session, panes: &Panes) {
                 let Some(p) = panes.table.get(&id) else {
                     continue;
                 };
+                if p.saved_session_unreached() {
+                    continue;
+                }
                 match p.foreground_command() {
                     Some(cmd) => {
                         tab.pane_cmds.insert(id, cmd);
@@ -151,7 +155,8 @@ pub(crate) fn capture_pane_sessions(session: &mut Session, panes: &Panes) {
 /// tail is not stored (any stale entry is cleared) — but a daemon pane's tail
 /// IS stored: after a reboot the daemon is gone and the reattach falls back
 /// to a fresh shell, which repaints this tail. `max_lines == 0` disables
-/// capture (blank restore, as before).
+/// capture (blank restore, as before). A pane that has not reached its saved
+/// session has shown at most the relay's error, so its entry stays.
 fn capture_pane_scrollback(session: &mut Session, panes: &Panes, max_lines: usize) {
     for g in &mut session.worktrees {
         for tab in &mut g.tabs {
@@ -159,6 +164,9 @@ fn capture_pane_scrollback(session: &mut Session, panes: &Panes, max_lines: usiz
                 let Some(p) = panes.table.get(&id) else {
                     continue;
                 };
+                if p.saved_session_unreached() {
+                    continue;
+                }
                 // A remote stream pane replays its own scrollback on reattach
                 // — don't double-store the host-side mirror.
                 let replays_server_side = !p.is_daemon_backed() && p.provider_session().is_some();
@@ -213,9 +221,8 @@ mod tests {
 
     #[test]
     fn non_utf8_cwd_is_not_saved_as_a_lossy_hint() {
-        let cwd = std::path::PathBuf::from(
-            crate::platform::config_file_capture::invalid_native_string(),
-        );
+        let cwd =
+            std::path::PathBuf::from(crate::platform::config_file_capture::invalid_native_string());
         if cwd.to_str().is_some() {
             // Unsupported platforms use a UTF-8 fallback fixture.
             return;

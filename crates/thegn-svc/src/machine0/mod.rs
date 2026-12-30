@@ -2710,7 +2710,10 @@ mod tests {
             .await
             .expect_err("destroy must refuse an unowned listed VM");
 
-        assert!(format!("{error:#}").contains("refusing to destroy"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("refusing to destroy"),
+            "{error:#}"
+        );
         assert_eq!(forbidden_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -2725,15 +2728,17 @@ mod tests {
             .await
             .expect_err("ensure-exists must refuse an unowned listed VM");
 
-        assert!(format!("{error:#}").contains("refusing to adopt"), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("refusing to adopt"),
+            "{error:#}"
+        );
         assert_eq!(forbidden_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn adopt_listed_pending_accepts_a_listed_vm_with_custody() {
         let _state = thegn_core::testenv::IsolatedState::new();
-        const PUBKEY: &str =
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
         let name = "tg-m0-owned-adopt";
         let (provider, forbidden_calls, _server) = listed_vm_provider(name).await;
         let account = thegn_core::managed_ssh::account_label(&provider.spec.key_path);
@@ -3405,7 +3410,9 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     };
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    if let Err(error) = stream.write_all(response.as_bytes()).await {
+                        tracing::debug!(%error, "fixture client hung up early");
+                    }
                 });
             }
         });
@@ -3456,8 +3463,7 @@ mod tests {
         })
         .await;
         let provider = provider_for_scope(&endpoint, "k", "acct");
-        *provider.endpoint.lock().unwrap() =
-            Some(("192.0.2.10".to_string(), "root".to_string()));
+        *provider.endpoint.lock().unwrap() = Some(("192.0.2.10".to_string(), "root".to_string()));
 
         provider
             .suspend("dev")
@@ -3492,8 +3498,7 @@ mod tests {
         })
         .await;
         let provider = provider_for_scope(&endpoint, "k", "acct");
-        *provider.endpoint.lock().unwrap() =
-            Some(("192.0.2.10".to_string(), "root".to_string()));
+        *provider.endpoint.lock().unwrap() = Some(("192.0.2.10".to_string(), "root".to_string()));
 
         provider
             .destroy("dev")
@@ -3791,10 +3796,7 @@ mod tests {
     fn parse_created_id_ignores_empty_ids() {
         assert_eq!(parse_created_id(&json!({ "id": "" })), None);
         assert_eq!(parse_created_id(&json!({ "id": "   " })), None);
-        assert_eq!(
-            parse_created_id(&json!({ "sshKey": { "id": "" } })),
-            None
-        );
+        assert_eq!(parse_created_id(&json!({ "sshKey": { "id": "" } })), None);
         assert_eq!(
             parse_created_id(&json!({ "id": "", "sshKeyId": "sk-9" })).as_deref(),
             Some("sk-9")

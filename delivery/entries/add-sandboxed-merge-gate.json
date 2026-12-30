@@ -1,0 +1,16 @@
+{
+  "change": "add-sandboxed-merge-gate",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2200",
+      "project": "Agent & Workflow Platform"
+    },
+    {
+      "issue": "THE-2367",
+      "project": "Agent & Workflow Platform"
+    }
+  ],
+  "summary": "Sealed merge gate implementation is present and defaults to sealed; unattended merge is not yet enabled in this release pending security review and live verification."
+}

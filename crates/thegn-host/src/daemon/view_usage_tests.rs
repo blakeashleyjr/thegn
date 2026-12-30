@@ -10,7 +10,7 @@ use thegn_core::view::UsageView;
 
 use super::*;
 use crate::daemon::in_process::InProcessSeed;
-use crate::testenv::IsolatedState;
+use crate::daemon::support::IsolatedState;
 
 fn service(state: &IsolatedState, config: Config) -> Arc<DaemonService> {
     DaemonService::new_in_process(InProcessSeed {
@@ -82,7 +82,10 @@ fn a_transcript_scan_is_single_flight_and_at_most_hourly() {
     assert!(scan_due(&scan, t0), "never scanned");
     scan.not_before = Some(t0 + ROLLUP_STARTUP_DELAY);
     assert!(!scan_due(&scan, t0), "inside the launch window");
-    assert!(scan_due(&scan, t0 + ROLLUP_STARTUP_DELAY), "after the launch window");
+    assert!(
+        scan_due(&scan, t0 + ROLLUP_STARTUP_DELAY),
+        "after the launch window"
+    );
     scan.not_before = None;
     scan.last_ok = Some(t0);
     assert!(!scan_due(&scan, t0), "just finished");
@@ -458,5 +461,8 @@ fn an_unwound_transcript_scan_releases_its_reservation() {
     });
     assert!(unwound.is_err(), "the simulated rollup panicked");
     let scans = SCANS.lock().unwrap();
-    assert!(scan_due(&scans[id], Instant::now()), "the next build may scan again");
+    assert!(
+        scan_due(&scans[id], Instant::now()),
+        "the next build may scan again"
+    );
 }

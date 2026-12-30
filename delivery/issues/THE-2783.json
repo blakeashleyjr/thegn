@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2783",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "ignore-thegn-metadata-when-pruning"
+  ]
+}

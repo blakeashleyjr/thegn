@@ -1,0 +1,13 @@
+{
+  "change": "admit-set-only-pane-clipboard",
+  "archive_path": "openspec/changes/archive/2026-10-21-admit-set-only-pane-clipboard/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-343",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "Admit only bounded complete clipboard sets with generation-fenced pending ownership."
+}

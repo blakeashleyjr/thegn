@@ -3,7 +3,7 @@ id: lead
 title: The Lead
 parent: workflows
 order: 21
-actions: [jump-lead]
+actions: [jump-lead, lead-approvals]
 ---
 
 # The Lead
@@ -20,7 +20,7 @@ surface: it reads overviews and notifications, opens workers, writes a few
 automation rules and asks you for approvals. It never edits a repository and
 it never lands work itself.
 
-On the dev channel `[lead]` always applies. On stable
+On the dev channel (see [[release-channels]]) `[lead]` always applies. On stable
 the Lead is a **preview**: `[lead]` is ignored unless `preview = true` is set
 under it, which the in-app setup writes for you. Until then the sidebar shows
 one "Lead — set up" row, on either channel.
@@ -146,8 +146,7 @@ open until that evidence is recorded.
 `thegn lead login` runs the Lead agent's own login in your terminal, on the
 host network, from a fresh temporary directory. It copies the credentials
 file into the Lead's private home and seeds `.claude.json` only when that file
-is absent there. On macOS, where Claude Code saves its login to the keychain,
-the login is moved from there into that file. `thegn lead login --mcp
+is absent there. On macOS, where Claude Code saves its login to the keychain, the login is moved into that file, so the Lead can use it even when `macos_keychain = false`. `thegn lead login --mcp
 <server>` does the same for one of the Lead's MCP servers (it must be listed in
 `[lead] mcp_profile`), using temporary package caches and copying back only
 token files. The Lead cannot influence either login. The verb is refused
@@ -196,7 +195,11 @@ with the normal new-tab key and it starts its own Lead process.
 
 With `[lead]` configured (on stable, as a preview), the right panel carries a pinned
 Lead footer at the bottom, whichever tab is open. There is no setting to hide
-it. Its height follows the panel:
+it. If a stable build has `[lead]` switched off because `preview = true` is
+missing, the footer stays and says **off on stable**, with no lanes, spawns or
+approvals; press `Alt i` or click it to open the setup that enables the
+preview. `thegn doctor` names the config layer that decided `lead.preview`.
+The footer's height follows the panel:
 
 | Panel size                  | Footer                                     |
 | --------------------------- | ------------------------------------------ |
@@ -211,7 +214,8 @@ it. Its height follows the panel:
  PROJ-12 review asked 4m              Alt i
 ```
 
-`lanes` is the automation lane budget. `all N` after it shows the exact count of
+`lanes` is the lane budget every launcher shares (see [[automations]]). `all N`
+after it shows the exact count of
 occupied dispatch rows with nonempty session IDs across all launchers, such as
 `thegn agent run`. Multiple sessions on one issue each count, and rows without
 a session do not. The count can be lower than the budget meter while a lane
@@ -219,7 +223,8 @@ reservation is in flight or an autopilot run is parked before dispatch. The
 suffix is left out where the row has no room for it. `thegn lead status` prints
 the same count as `all lanes` and lists only occupied automation dispatches.
 
-The state word is the first of these that applies:
+Unless the Lead is **off on stable**, the state word is the first of these that
+applies:
 
 1. **error**: the last launch of the Lead was refused;
 2. **needs you**: at least one approval is waiting;
@@ -232,19 +237,20 @@ The state word is the first of these that applies:
 7. **not started**: the Lead has not been opened yet.
 
 The approval count covers every repo, the same list `approvals.list` returns;
-the chip is amber and inverse, and reads `99+` at the cap. Click it to open
-System > Notifications on the first row (approvals sort first) with row mode
-on, so `y` and `n` work at once. If that row is not an approval, the request
-is in another repo: the status line says so and names `g` to widen the scope.
+the chip is amber and inverse, and reads `99+` at the cap. Click it, or
+press `Alt I` (**Lead: Review pending approvals**, `lead-approvals`), to widen
+System to every repo and open System > Notifications on the first pending
+approval with row mode on, so `y` and `n` work at once.
 Clicking anywhere else on the footer jumps to the Lead, exactly like `Alt i`.
 
 The last-action line shows the newest of three things, in plain words: a
 control call the Lead made ("opened worker x", or "refused: opened worker x"),
 a Lead rule or `lead.wake` run (skipped and dropped runs are ignored), or a
 pending request ("asked <issue> <stage>"). It never shows refusal text or
-arguments; see "Log" for those. The right side shows `y/n` while you are
-needed, `thegn lead resume` when paused or `thegn lead pause` otherwise (wide
-footers only), and the live chord for **Jump to the Lead**.
+arguments; see "Log" for those. The right side shows the chord for **Lead:
+Review pending approvals** and `review` while you are needed, `thegn lead
+resume` when paused or `thegn lead pause` otherwise (wide footers only), and
+the live chord for **Jump to the Lead**.
 
 Limits: calls that only read are not recorded, so they never appear, and the
 line can lag a call by up to 15 seconds. The working mark is a static dot,
@@ -301,13 +307,30 @@ answer: press `y` or `n` on the request in the Notifications section, check
 that reach outside thegn, such as `issues.comment` and `issues.update`, ask
 you first unless the cap is listed in `[lead] outward_allow` (default empty).
 
+## Worker defaults
+
+Three optional `[lead]` keys tell the Lead what to dispatch:
+
+- `coder`: the `[[agents]]` entry it opens to write code. Unset, it uses the
+  agent of the pipeline stage named `code` or `coder`.
+- `reviewer`: the `[[agents]]` entry it opens to review. Unset, it uses the
+  agent of the pipeline stage named `review` or `reviewer`.
+- `base`: the branch lanes start from and are reviewed against. Unset, it is
+  each repository's default branch.
+
+The Lead reads them from its skill file, which is rewritten at each launch, so a
+change applies the next time the Lead opens. They are defaults, not limits: you
+can name another agent or branch in the chat.
+
 ## Automation and the kill switch
 
 Rules the Lead writes may only notify, open sessions, wake the Lead or start a
 pipeline at `propose`. They are bounded by the `[automations]` budgets, and
-`thegn lead pause` stops the Lead's automation and kills the sessions it
-started. `thegn lead resume` and `thegn lead status` are described in
-[[automations]]. The Lead can pause, but only you can resume.
+`thegn lead pause` turns on the automations kill switch and kills the sessions
+automation and the Lead started. It is the same as
+`thegn automations pause --kill-sessions`. Its exit codes, `--json` output,
+`thegn lead resume` and `thegn lead status` are described in [[automations]].
+The Lead can pause, but only you can resume.
 
 The Lead cannot write `autopilot.run`; it is available only to trusted config
 rules and always runs at `review`. A budget refusal leaves an autopilot issue

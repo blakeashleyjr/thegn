@@ -720,7 +720,10 @@ done
         )
         .unwrap_err();
         let rendered = error.to_string();
-        assert!(rendered.contains("malformed plugin run_detail reply"), "{rendered}");
+        assert!(
+            rendered.contains("malformed plugin run_detail reply"),
+            "{rendered}"
+        );
         assert!(!rendered.contains(marker), "{rendered}");
 
         let error = bounded_log(serde_json::json!({
@@ -729,7 +732,10 @@ done
         }))
         .unwrap_err();
         let rendered = error.to_string();
-        assert!(rendered.contains("malformed plugin logs reply"), "{rendered}");
+        assert!(
+            rendered.contains("malformed plugin logs reply"),
+            "{rendered}"
+        );
         assert!(!rendered.contains(marker), "{rendered}");
     }
 

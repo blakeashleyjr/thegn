@@ -69,6 +69,7 @@
     "test/network-dependency-ratchet.txt"
     "test/support" # `#[path]` test modules in thegn-svc and thegn-host
     "test/surface-gaps-ratchet.txt"
+    "test/tui-default-chords.tsv" # read by the thegn-host keymap_specs.rs test
     "test/view-invalidation-ratchet.txt"
   ];
   allRoots = roots ++ lib.optionals withTests testRoots;

@@ -1,0 +1,12 @@
+{
+  "change": "fix-linked-worktree-ref-watch",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2531",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Permit normal linked-worktree registration when private refs are absent, rearm safely when they appear, and keep ARM Linux and Darwin proof open."
+}

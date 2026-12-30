@@ -1,0 +1,7 @@
+{
+  "issue": "THE-508",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "isolate-ssh-projections-by-environment"
+  ]
+}

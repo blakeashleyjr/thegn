@@ -252,7 +252,9 @@ impl Upstream {
             let (code, message) = route::breaker_open_error(&self.name);
             return Err((code, message, None));
         }
-        if self.child_exited() && let Err(e) = self.respawn() {
+        if self.child_exited()
+            && let Err(e) = self.respawn()
+        {
             self.breaker.on_failure(crate::mcp_proxy::now_ms());
             return Err((
                 -32000,

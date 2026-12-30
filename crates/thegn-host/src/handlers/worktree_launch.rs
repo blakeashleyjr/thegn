@@ -774,8 +774,7 @@ mod tests {
         with_state("resume-default", |state| {
             // The real built-in `[[agents]]` list (post_process), with the
             // fixture's host sandbox settings around it.
-            let loaded =
-                Config::load_layered(&NoEnv, &[], Some(state.join("missing-config.toml")));
+            let loaded = Config::load_layered(&NoEnv, &[], Some(state.join("missing-config.toml")));
             let mut cfg = cfg_with(&[]);
             cfg.agents = loaded.agents;
             let home = state.join("claude-home");

@@ -64,6 +64,9 @@ pub(crate) fn spawn_launch_sweep(
     refresh_tx: tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
     waker: TerminalWaker,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     tokio::task::spawn_blocking(move || {
         use thegn_core::store::WorkspaceStore;
 
@@ -173,14 +176,7 @@ pub(crate) fn request(
         } = target;
         let root = std::path::Path::new(&repo_root);
         let observed = thegn_core::db::Db::open().and_then(|db| db.observe_merge_claim(&old_path));
-        let (want, result) = rename_checked(
-            root,
-            &old_path,
-            &old_branch,
-            &text,
-            &cfg,
-            observed,
-        );
+        let (want, result) = rename_checked(root, &old_path, &old_branch, &text, &cfg, observed);
         let git_identity = result.as_ref().ok().and_then(|path| {
             let db = thegn_core::db::Db::open().ok()?;
             crate::drawer_state::capture_renamed_identity(&db, &cfg, &old_path, root, path)
@@ -881,10 +877,8 @@ mod tests {
 
     #[test]
     fn dedupe_refuses_a_name_under_an_existing_branch() {
-        let taken = thegn_core::worktree::BranchSet::from_names([
-            "tg".to_string(),
-            "feature".to_string(),
-        ]);
+        let taken =
+            thegn_core::worktree::BranchSet::from_names(["tg".to_string(), "feature".to_string()]);
         let error = dedupe_against(taken, "feature", "tg/new").unwrap_err();
         assert!(error.contains("branch 'tg' already exists"), "{error}");
         assert!(error.contains("nothing was changed"), "{error}");
@@ -1005,7 +999,11 @@ mod tests {
         );
         assert_eq!(want, "tg/new");
         let new_path = result.expect("rename after recovery succeeds");
-        assert!(new_path.is_dir(), "renamed checkout at {}", new_path.display());
+        assert!(
+            new_path.is_dir(),
+            "renamed checkout at {}",
+            new_path.display()
+        );
         for (branch, expected) in [("alpha", true), ("tg", false), ("tg/new", true)] {
             let ref_name = format!("refs/heads/{branch}");
             let status = thegn_core::util::git_cmd(&repo)

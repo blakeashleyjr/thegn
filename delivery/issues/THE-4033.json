@@ -1,0 +1,7 @@
+{
+  "issue": "THE-4033",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "select-installed-instance"
+  ]
+}

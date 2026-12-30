@@ -30,6 +30,13 @@ pub(crate) enum ProviderPaneRoute {
         shell: Box<crate::agent::NativeShell>,
         program: String,
     },
+    /// Native exec during the provider's failure cooldown: used only by a leaf
+    /// whose saved session lives in this sandbox. Any other leaf opens through
+    /// its launch spec, as with `Bridge`.
+    NativeSavedOnly {
+        shell: Box<crate::agent::NativeShell>,
+        program: String,
+    },
     /// The active provider account could not be read: open a plain local shell
     /// and say why, instead of starting a provider pane under the wrong account.
     PlainShell { reason: String },
@@ -42,6 +49,10 @@ impl ProviderPaneRoute {
     ) -> Self {
         match attempt {
             crate::agent::PaneNativeExec::Ready(shell) => Self::Native {
+                shell,
+                program: program(),
+            },
+            crate::agent::PaneNativeExec::Cooling(shell) => Self::NativeSavedOnly {
                 shell,
                 program: program(),
             },

@@ -349,9 +349,7 @@ async fn reconnect_wait(
     state: &mut WatchState,
 ) -> bool {
     let started = tokio::time::Instant::now();
-    let expiry = state
-        .freshness
-        .until_expiry(started, state.grace);
+    let expiry = state.freshness.until_expiry(started, state.grace);
     if let Some(expiry) = expiry {
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
@@ -424,7 +422,7 @@ fn backoff_after_stream(
     }
 }
 
-fn jittered(backoff: std::time::Duration, sample: u32) -> std::time::Duration {
+pub(crate) fn jittered(backoff: std::time::Duration, sample: u32) -> std::time::Duration {
     let lower = backoff.as_nanos() / 2;
     let span = backoff.as_nanos() - lower;
     let nanos = lower + span * u128::from(sample) / u128::from(u32::MAX);
@@ -434,7 +432,7 @@ fn jittered(backoff: std::time::Duration, sample: u32) -> std::time::Duration {
     )
 }
 
-fn jitter_sample() -> u32 {
+pub(crate) fn jitter_sample() -> u32 {
     let mut bytes = [0_u8; 4];
     if getrandom::fill(&mut bytes).is_err() {
         return u32::MAX;
@@ -775,10 +773,8 @@ async fn run_with<R, F>(
                                 if !publish_stale_expiry(&tx, &waker, generation, &mut state) {
                                     return;
                                 }
-                                tokio::time::sleep(
-                                    wait.saturating_sub(spacing_started.elapsed()),
-                                )
-                                .await;
+                                tokio::time::sleep(wait.saturating_sub(spacing_started.elapsed()))
+                                    .await;
                             }
                         } else {
                             tokio::time::sleep(wait).await;
@@ -809,15 +805,7 @@ async fn run_with<R, F>(
                     tracing::debug!(target: "thegn::media", "MPRIS signal stream ended; reconnecting");
                     backoff = backoff_after_stream(backoff, connected_at.elapsed());
                     let reconnect_delay = jittered(backoff, jitter_sample());
-                    if !reconnect_wait(
-                        reconnect_delay,
-                        &tx,
-                        &waker,
-                        generation,
-                        &mut state,
-                    )
-                    .await
-                    {
+                    if !reconnect_wait(reconnect_delay, &tx, &waker, generation, &mut state).await {
                         return;
                     }
                     backoff = (backoff * 2).min(max_backoff);
@@ -1517,7 +1505,10 @@ mod tests {
         assert_eq!(deadline, None);
         assert_eq!(last_full, Some(now + std::time::Duration::from_millis(400)));
         super::schedule_trailing_full(last_full, &mut deadline);
-        assert_eq!(deadline, last_full.map(|at| at + std::time::Duration::from_millis(900)));
+        assert_eq!(
+            deadline,
+            last_full.map(|at| at + std::time::Duration::from_millis(900))
+        );
 
         let second = MediaSnapshot {
             state: MediaState {
@@ -1950,21 +1941,10 @@ mod tests {
         let (tx, mut rx) = watch::channel(None);
         let started = tokio::time::Instant::now();
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let task = tokio::spawn(run_with(
-            MediaConfig::default(),
-            1,
-            tx,
-            waker,
-            move || {
-                let reads = reads.clone();
-                async move {
-                    Ok(stale_loop_client(
-                        reads,
-                        push.then_some(silent_watch),
-                    ))
-                }
-            },
-        ));
+        let task = tokio::spawn(run_with(MediaConfig::default(), 1, tx, waker, move || {
+            let reads = reads.clone();
+            async move { Ok(stale_loop_client(reads, push.then_some(silent_watch))) }
+        }));
 
         let mut deliveries = Vec::new();
         for _ in 0..3 {
@@ -2016,16 +1996,10 @@ mod tests {
         let (tx, mut rx) = watch::channel(None);
         let started = tokio::time::Instant::now();
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let task = tokio::spawn(run_with(
-            MediaConfig::default(),
-            1,
-            tx,
-            waker,
-            move || {
-                let reads = reads.clone();
-                async move { Ok(stale_loop_client(reads, Some(ended_watch))) }
-            },
-        ));
+        let task = tokio::spawn(run_with(MediaConfig::default(), 1, tx, waker, move || {
+            let reads = reads.clone();
+            async move { Ok(stale_loop_client(reads, Some(ended_watch))) }
+        }));
 
         let mut health = Vec::new();
         for _ in 0..3 {
@@ -2173,9 +2147,7 @@ mod tests {
                 .reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.stale_sequence && read == 1 {
-                Box::pin(async {
-                    Err(thegn_media::MediaError::Unavailable("test outage".into()))
-                })
+                Box::pin(async { Err(thegn_media::MediaError::Unavailable("test outage".into())) })
             } else if self.stale_sequence && read > 1 {
                 Box::pin(std::future::pending())
             } else {

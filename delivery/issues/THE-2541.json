@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2541",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "existing-scoped-control-origin"
+  ]
+}

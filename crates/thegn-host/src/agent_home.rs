@@ -660,9 +660,7 @@ mod tests {
             let secret = outside.path().join("secret");
             std::fs::write(&secret, b"secret").unwrap();
             crate::platform::test_symlink(&secret, &nested.join("session")).unwrap();
-            assert!(
-                load_home_relative(home.path(), ".local/share/atuin/session").is_err()
-            );
+            assert!(load_home_relative(home.path(), ".local/share/atuin/session").is_err());
         }
     }
 

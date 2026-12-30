@@ -1,0 +1,7 @@
+{
+  "issue": "THE-51",
+  "project": "Plugin UI Platform",
+  "changes": [
+    "extend-localization-surfaces"
+  ]
+}

@@ -62,10 +62,11 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    for the exact `main` commit you intend to tag, with the opt-in jobs enabled.
    The Linux job builds the GNU release candidate with the 2.28 glibc floor,
    then runs `just release-gate` against it. That gate runs release-feature
-   clippy, every shell leg of `just test`, `just smoke`, and the first-run smoke
-   plus its harness test in the release Ubuntu image. The macOS job builds the
-   Darwin release candidate and runs the first-run smoke and harness test under
-   the isolated `nobody` account.
+   clippy, a macOS and Windows typecheck of `thegn-host` (each job covers the
+   target the other cannot), every shell leg of `just test`, `just smoke`, and
+   the first-run smoke plus its harness test in the release Ubuntu image. The
+   macOS job builds the Darwin release candidate and runs the first-run smoke
+   and harness test under the isolated `nobody` account.
 
    ```sh
    gh workflow run ci.yml --ref main -f extras=true
@@ -251,12 +252,14 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    replacement builds.
 
    **Moving the owner's stable instance.** Once the release is PUBLISHED (not a
-   draft: `releasePackage` fetches the published gnu archive), bump the tag in
-   both thegn inputs of the system flake and rebuild:
+   draft: `thegn-release` fetches the published gnu archive), edit both thegn
+   inputs of the system flake to the new tag: the `thegn` url and both places in
+   the `thegn-release` archive URL (input shape in the
+   [README](README.md#nix--home-manager-recommended)). Then update the lock and
+   rebuild:
 
    ```sh
-   nix flake lock --override-input thegn github:blakeashleyjr/thegn/v<version> \
-     --override-input thegn-release github:blakeashleyjr/thegn/v<version>
+   nix flake update thegn thegn-release
    sudo nixos-rebuild switch --flake .#<host>
    ```
 
@@ -422,7 +425,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 ## Public-alpha release rehearsal checklist
 
 - [ ] Version bumped and `CHANGELOG.md` has a dated release heading.
-- [ ] `just third-party-notices` regenerated the notices, `just third-party-notices-check` reports them up to date, and `just test-third-party-notices` is green.
+- [ ] `just third-party-notices` regenerated the notices, `just third-party-notices-check` reports them up to date, and `just test-third-party-notices` is green. The `release` workflow's `completions` job repeats the check on the admitted commit, so a stale file fails the run before upload.
 - [ ] `just nix-build-full`, `just release-artifacts v<version>`, and `just release-verify v<version>` are green.
 - [ ] The `release` workflow run is green end to end, including `verify-manifest`.
 - [ ] The draft has the exact asset set, including `SHA256SUMS` and `thegn-<tag>-THIRD_PARTY_NOTICES.md`.

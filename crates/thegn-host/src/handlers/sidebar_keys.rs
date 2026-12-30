@@ -19,6 +19,9 @@ use crate::handlers::sidebar_persist::SidebarState;
 use crate::sidebar_keytable::{SidebarKeyId as Id, chord_of};
 use crate::sidebar_view::{RowMenuEntry, menu_step};
 
+/// Refusal shown for a width change while the narrow-screen overlay is open.
+pub(crate) const OVERLAY_WIDTH_FIXED: &str = "Sidebar width is fixed on a screen this narrow";
+
 /// What the event loop should do after a sidebar key was handled.
 pub(crate) enum SidebarOutcome {
     /// Key wasn't for the sidebar; let normal dispatch handle it.
@@ -1083,6 +1086,13 @@ impl SidebarState {
                     self.sync(model);
                     return SidebarOutcome::Redraw;
                 }
+                // The narrow-screen overlay has a fixed width for the same
+                // reason: a nudge here would only resize the wide layout.
+                if self.overlay {
+                    model.status = OVERLAY_WIDTH_FIXED.into();
+                    self.sync(model);
+                    return SidebarOutcome::Redraw;
+                }
                 if id == Id::ToggleWide {
                     // Toggle the Wide expand (mirrors the panel's `e`): ~half
                     // the window vs. the fine-nudged width.
@@ -1161,12 +1171,8 @@ impl SidebarState {
         // path.
         let repo_root = Self::workspace_repo_path(model, &workspace_slug)
             .or_else(|| {
-                match model_repo_root_for_row(
-                    model,
-                    &path,
-                    &workspace_slug,
-                    Some(branch.as_str()),
-                ) {
+                match model_repo_root_for_row(model, &path, &workspace_slug, Some(branch.as_str()))
+                {
                     ModelRepoRoot::Git(root) => Some(root),
                     ModelRepoRoot::NotGit => None,
                     ModelRepoRoot::Unknown => {
@@ -1642,8 +1648,10 @@ impl SidebarState {
     /// panel's Esc collapse). Returns whether anything changed so the caller can
     /// gate a relayout. Persists "0" so an unfocused bar doesn't re-expand on
     /// restart, matching `adjust_width`'s "drops out of Wide + sticks" rule.
+    /// A no-op under the narrow-screen overlay: the expand is not on screen
+    /// there, so dismissing the overlay must not cost the wide layout its width.
     pub(crate) fn collapse_wide(&mut self) -> bool {
-        if !self.expanded {
+        if self.overlay || !self.expanded {
             return false;
         }
         self.expanded = false;
@@ -2968,9 +2976,7 @@ mod tests {
             SidebarOutcome::Redraw
         ));
         assert_eq!(model.status, PLAIN_DIR_REFUSAL);
-        let menu = sb
-            .menu_for_cursor(&model, &session)
-            .expect("home row menu");
+        let menu = sb.menu_for_cursor(&model, &session).expect("home row menu");
         assert!(menu.entries.iter().any(|entry| entry.id == "fork"));
         assert!(matches!(
             sb.run_menu_action("fork", &mut model, &session),
@@ -2998,9 +3004,7 @@ mod tests {
             .iter()
             .filter(|row| row.visible)
             .position(|row| {
-                row.kind == RowKind::Worktree
-                    && row.workspace_slug == "repo"
-                    && row.label == "home"
+                row.kind == RowKind::Worktree && row.workspace_slug == "repo" && row.label == "home"
             })
             .expect("dormant Git home row");
         let mut model = FrameModel {

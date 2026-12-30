@@ -1893,9 +1893,7 @@ mod worktree_key_tests {
         std::fs::create_dir(&wt).unwrap();
         let db = Db::open_memory().unwrap();
 
-        assert!(super::land_worktree_key(&db, &repo, &wt)
-            .unwrap()
-            .is_none());
+        assert!(super::land_worktree_key(&db, &repo, &wt).unwrap().is_none());
     }
 
     #[test]

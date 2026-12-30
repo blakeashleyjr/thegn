@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2720",
+  "project": "Agent & Workflow Platform",
+  "changes": [
+    "issue-triggered-agent-dispatch"
+  ]
+}
