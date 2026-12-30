@@ -6453,6 +6453,8 @@ impl Provider {
     /// record is adopted (readiness, provisioning, custody) and the record retired;
     /// an adoption failure is an error and keeps the record. A listed VM with
     /// neither this machine's pending record nor managed SSH custody is refused.
+    /// A listed VPS that still has a `creating` ledger row is waited for and
+    /// finalized; a failure is an error and keeps the row.
     pub async fn ensure_exists(&self, name: &str) -> Result<bool> {
         self.ensure_exists_with_object(name)
             .await
@@ -6477,6 +6479,9 @@ impl Provider {
         if let Some(object) = self.list().await?.into_iter().find(|object| object == name) {
             if let Provider::Machine0(provider) = self {
                 provider.adopt_listed_pending(&object).await?;
+            }
+            if let Provider::Vps(provider) = self {
+                provider.resume_listed_create(&object).await?;
             }
             if let Provider::Sprites(provider) = self {
                 provider.prove_listed_sprite(&object).await?;
