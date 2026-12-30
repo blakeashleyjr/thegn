@@ -21,6 +21,12 @@ use crate::host::{HostCaps, HostFailure, HostStep, RuntimeInfo, RuntimeKind, Vol
 use crate::host_config::InstallConsent;
 use crate::image::{DeliveryStrategy, Digest, ImageRef, LocalCaps, ResolvedImage, select_delivery};
 
+/// Shown when a probed Mac has no container runtime: thegn does not install one
+/// there, so the failure carries the commands to run.
+const MAC_RUNTIME_REMEDY: &str = "no container runtime on this Mac and thegn cannot install one \
+     on macOS — on the Mac, run \
+     `brew install podman && podman machine init && podman machine start`";
+
 /// The machine's states. Only [`HostState::durable_tag`] states are persisted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostState {
@@ -343,6 +349,7 @@ pub fn step(state: &HostState, ctx: &mut MachineCtx, ev: HostEvent) -> Transitio
             ctx.strategies = select_delivery(&ctx.local, &caps, &ctx.delivery_prefs);
             let runtime = caps.runtime.clone();
             let can_install = caps.can_install_runtime;
+            let is_mac = caps.os == "darwin";
             ctx.caps = Some(caps);
             match runtime {
                 Some(rt) => {
@@ -357,6 +364,11 @@ pub fn step(state: &HostState, ctx: &mut MachineCtx, ev: HostEvent) -> Transitio
                     t
                 }
                 None => match ctx.consent {
+                    // The install step is Linux-only, whichever package
+                    // manager the Mac has.
+                    InstallConsent::Auto | InstallConsent::Ask if is_mac => {
+                        fail(HostStep::Install, MAC_RUNTIME_REMEDY, false)
+                    }
                     InstallConsent::Auto if can_install => Transition {
                         next: HostState::Installing {
                             runtime: RuntimeKind::Podman,
@@ -961,6 +973,37 @@ mod tests {
         };
         assert!(!f.retryable);
         assert!(f.error.contains("package manager"));
+    }
+
+    #[test]
+    fn mac_without_runtime_fails_with_the_mac_remedy() {
+        // `apt` too: a stray Linux package manager on a Mac must not start
+        // the Linux install script.
+        for pkgmgr in ["brew", "none", "apt"] {
+            for consent in [InstallConsent::Auto, InstallConsent::Ask] {
+                let probed =
+                    HostCaps::parse_probe(&format!("ARCH=arm64\nOS=Darwin\nPKGMGR={pkgmgr}\n"))
+                        .unwrap();
+                let mut c = ctx(consent, vols());
+                let t = step(&HostState::Probing, &mut c, HostEvent::Probed(probed));
+                assert!(!has_effect(&t, |e| matches!(
+                    e,
+                    HostEffect::Install { .. } | HostEffect::AskConsent { .. }
+                )));
+                let HostState::Failed(f) = t.next else {
+                    panic!("{pkgmgr}/{consent:?}: {:?}", t.next)
+                };
+                assert_eq!(f.step, HostStep::Install);
+                assert!(!f.retryable);
+                assert!(
+                    f.error.contains(
+                        "brew install podman && podman machine init && podman machine start"
+                    ),
+                    "{}",
+                    f.error
+                );
+            }
+        }
     }
 
     #[test]

@@ -11,7 +11,8 @@ Configure an SSH host when you want thegn to connect to a machine for a
 worktree. Add the machine under `[host.<name>]`, then bind an SSH environment
 to it. A host needs SSH access and a container runtime such as Podman or Docker
 for sandboxed work. You can install and configure the runtime yourself, or
-allow thegn to install one with `install_runtime = "auto"`.
+allow thegn to install Podman on a Linux host with `install_runtime = "auto"`.
+Thegn does not install a runtime on macOS.
 
 An SSH environment can also run pinned build, test and lint jobs, including
 `cargo-clippy` and `cargo-nextest`. Select it with
@@ -22,8 +23,14 @@ including jump hosts stays with the host process running the command.
 
 ## macOS host
 
-Install and start a supported container runtime on the Mac, then add its SSH
-address to your thegn config. For example:
+Install and start a supported container runtime on the Mac. For example, with
+Homebrew and Podman:
+
+```sh
+brew install podman && podman machine init && podman machine start
+```
+
+Then add the Mac's SSH address to your thegn config:
 
 ```toml
 [host.mac-builder]
@@ -43,11 +50,13 @@ min_free_disk_mib = 10240
 max_load = 8.0
 ```
 
-`install_runtime = "never"` leaves runtime installation to you. Set it to
-`"auto"` to let thegn install a runtime when none is found. Builder limits are
-admission floors for SSH jobs. The disk floor is on by default at 10 GiB, even
-without a `builder` table; `min_free_disk_mib = 0` disables it. The RAM and
-load limits are off until you set them. The runner checks enabled RAM, disk
+`install_runtime = "never"` leaves runtime installation to you. On a Mac with
+no runtime, `"auto"` and `"ask"` do not install one either: provisioning stops
+and shows the commands above. On Linux, `"auto"` lets thegn install a runtime
+when none is found. Builder limits are admission floors for SSH jobs. The disk
+floor is on by default at 10 GiB, even without a `builder` table;
+`min_free_disk_mib = 0` disables it. The RAM and load limits are off until you
+set them. The runner checks enabled RAM, disk
 and load limits after queue admission and refuses to start when a measurement
 is unavailable, free RAM or disk is below its floor, or load reaches its
 ceiling.
