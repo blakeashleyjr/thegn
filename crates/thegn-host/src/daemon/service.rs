@@ -1652,10 +1652,17 @@ fn map_with_db_error(error: anyhow::Error) -> ControlError {
 }
 
 /// Resolution errors can contain paths, SQL, or provider details. Keep the
-/// public control error internal and expose a stable recovery hint only.
+/// public control error internal and expose a stable recovery hint only. A
+/// missing local sandbox backend is told apart, with fixed text.
 fn map_launch_resolution_error(error: anyhow::Error) -> ControlError {
     if let Some(name_error) = error.downcast_ref::<super::agent_open::AgentNameError>() {
         return ControlError::InvalidArgument(name_error.to_string());
+    }
+    if error
+        .downcast_ref::<crate::agent::SandboxHalt>()
+        .is_some_and(crate::agent::SandboxHalt::no_local_backend)
+    {
+        return ControlError::FailedPrecondition(crate::agent::NO_LOCAL_BACKEND_REFUSAL.into());
     }
     ControlError::Internal(error.context("agent launch could not be resolved"))
 }
@@ -8053,6 +8060,32 @@ mod integration_tests {
                 .to_string()
                 .contains("check daemon health with `thegn doctor` and retry")
         );
+    }
+
+    #[test]
+    fn missing_local_backend_is_a_typed_launch_refusal_without_details() {
+        let halt = |placement: &str| {
+            anyhow::Error::new(crate::agent::SandboxHalt {
+                env_name: "default".into(),
+                placement: placement.into(),
+                reason: format!(
+                    "/private/SENTINEL; {}",
+                    thegn_core::sandbox_floor::no_backend_fix(false)
+                ),
+                ask: true,
+                dormant: None,
+                sealed_home: false,
+            })
+        };
+        let error = map_launch_resolution_error(halt("local"));
+        assert_eq!(
+            error.code(),
+            thegn_svc::control::ControlErrorCode::FailedPrecondition
+        );
+        assert!(error.to_string().contains("no sandbox backend is usable"));
+        assert!(!error.to_string().contains("SENTINEL"));
+        let remote = map_launch_resolution_error(halt("ssh:build-host-1"));
+        assert!(matches!(remote, ControlError::Internal(_)));
     }
 
     #[test]

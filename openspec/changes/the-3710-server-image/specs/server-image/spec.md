@@ -134,6 +134,29 @@ an existing config file. The Fly recipe SHALL supply a seed that sets
 - **WHEN** an operator edits the seeded config and the container starts again
 - **THEN** the file is unchanged
 
+### Requirement: Control-plane-only agent policy
+
+The image SHALL NOT run a local agent, shell or terminal tab on the host because
+a sandbox backend is missing. It SHALL default `[sandbox] on_missing` to `fail`
+through its environment, for the server and for both admin wrappers, including
+over a volume whose config file already exists. Provider environments SHALL NOT
+be affected. `thegn-admin doctor` SHALL say whether agents can run on the server
+and why, and a refused launch SHALL tell the control client that no sandbox
+backend is usable.
+
+#### Scenario: Doctor in a fresh container
+
+- **WHEN** an operator runs `thegn-admin doctor` in a fresh container
+- **THEN** the `local agents` row says `no` and names `on_missing = "fail"` and
+  the missing sandbox backend
+
+#### Scenario: Local agent launch without a backend
+
+- **WHEN** a client launches an agent in a local worktree, with `backend_chain`
+  naming `host` and `isolation_floor = "off"`
+- **THEN** the launch is refused with that reason and the agent command does not
+  run
+
 ### Requirement: Host-selected publication target
 
 The image publication recipe SHALL accept a complete registry image reference

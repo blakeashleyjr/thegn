@@ -3527,6 +3527,16 @@ pub(crate) fn configured_tool_refusal(
     ))
 }
 
+/// The fixed local-launch refusal, when that is exactly what the daemon sent.
+pub(crate) fn no_local_backend_refusal(
+    error: &thegn_svc::control::client::ControlRequestError,
+) -> Option<String> {
+    let refusal = crate::agent::NO_LOCAL_BACKEND_REFUSAL;
+    (error.code() == Some(thegn_svc::control::ControlErrorCode::FailedPrecondition)
+        && error.message().strip_prefix("failed precondition: ") == Some(refusal))
+    .then(|| refusal.to_string())
+}
+
 pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
     crate::public_refusal(format!(
         "dispatch {row_id} session open did not complete; inspect the row status and daemon configuration"

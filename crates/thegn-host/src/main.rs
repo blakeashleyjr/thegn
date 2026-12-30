@@ -1348,6 +1348,9 @@ fn user_error_message(error: &anyhow::Error) -> String {
         if let Some(message) = crate::cmd::session::configured_tool_refusal(request) {
             return message;
         }
+        if let Some(message) = crate::cmd::session::no_local_backend_refusal(request) {
+            return message;
+        }
         match request.code() {
             Some(thegn_svc::control::ControlErrorCode::NoScope) => {
                 return "The daemon refused this request because the client lacks the required authorization scope.".to_string();
@@ -2282,6 +2285,25 @@ mod user_error_tests {
         );
         let rendered = user_error_message(&anyhow::Error::new(untrusted));
         assert!(!rendered.contains("SENTINEL"));
+    }
+
+    #[test]
+    fn missing_local_backend_refusal_keeps_its_reason() {
+        let refusal = crate::agent::NO_LOCAL_BACKEND_REFUSAL;
+        let render = |message: String| {
+            user_error_message(&anyhow::Error::new(
+                thegn_svc::control::client::ControlRequestError::with_code(
+                    412,
+                    message,
+                    Some(thegn_svc::control::ControlErrorCode::FailedPrecondition),
+                ),
+            ))
+        };
+        // The daemon's own rendering is what the client must recognize.
+        let sent = thegn_svc::control::ControlError::FailedPrecondition(refusal.into());
+        assert_eq!(render(sent.to_string()), refusal);
+        let extended = render(format!("{sent} /private/SENTINEL"));
+        assert!(!extended.contains("SENTINEL"));
     }
 
     #[test]

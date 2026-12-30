@@ -303,6 +303,27 @@ pub struct SandboxHalt {
     pub sealed_home: bool,
 }
 
+/// The halt reason when only the host is left and `on_missing = "fail"` refuses it.
+const ON_MISSING_REFUSED: &str =
+    "no container backend available and `[sandbox] on_missing = \"fail\"`";
+
+/// The fixed text a control client sees for a `SandboxHalt::no_local_backend`
+/// refusal. It carries no path or diagnostic, so it is safe to show as is.
+pub(crate) const NO_LOCAL_BACKEND_REFUSAL: &str = "local launch refused: no sandbox backend is \
+     usable on this host, and thegn does not run it unsandboxed; see \"local agents\" in \
+     `thegn doctor` on that host, or use a provider environment";
+
+impl SandboxHalt {
+    /// Whether this halt means a local launch found no usable sandbox backend.
+    pub(crate) fn no_local_backend(&self) -> bool {
+        self.placement == "local"
+            && (self.reason == ON_MISSING_REFUSED
+                || self
+                    .reason
+                    .contains(thegn_core::sandbox_floor::NO_BACKEND_MARKER))
+    }
+}
+
 fn local_backend_failure(requested: thegn_core::config::SandboxBackend) -> Option<String> {
     let backend = thegn_core::sandbox::Backend::from_config(requested)?;
     match backend {
@@ -1787,8 +1808,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             return Err(SandboxHalt {
                 env_name: env_name.clone(),
                 placement: placement_label.clone(),
-                reason: "no container backend available and `[sandbox] on_missing = \"fail\"`"
-                    .to_string(),
+                reason: ON_MISSING_REFUSED.to_string(),
                 ask: false,
                 dormant: None,
                 sealed_home: false,
