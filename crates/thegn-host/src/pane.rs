@@ -2320,6 +2320,9 @@ async fn relay_exec_owned(
                                 "re-opened a FRESH exec session (resumed the sandbox)"
                             );
                             source.report_health(true);
+                            // A later transport loss is about this session,
+                            // not the absent one it replaced.
+                            reach.replaced();
                             // A rerun queued during recovery belongs to the
                             // dead shell. Never replay it into this fresh one.
                             if !discard_recovery_stdin(

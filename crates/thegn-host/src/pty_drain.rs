@@ -1901,8 +1901,10 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             }
         }
         // `exit_code == None` is a transport-loss exit (the relay's reconnect
-        // ladder or initial attach exhausted, pane.rs) — the daemon/provider
-        // session may still be alive, unless its host proved it absent.
+        // ladder or initial attach exhausted, pane.rs): the daemon/provider
+        // session may still be alive. Keep its record so materialize can
+        // warm-reattach instead of orphaning it, unless its host proved it
+        // absent.
         let transport_loss = exit_code.is_none() && reach != Some(SessionReach::Gone);
         if sole {
             // NO respawn happens here. The dead id already left `panes.table`
@@ -2046,7 +2048,14 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                         }
                     }
                 }
-            } else if settle_split_exit(tab, id, transport_loss, oom_restart, respawn_tail) {
+            } else if settle_split_exit(
+                tab,
+                id,
+                exit_code,
+                transport_loss,
+                oom_restart,
+                respawn_tail,
+            ) {
                 if let Some(failure) = pending_connect_failure.take() {
                     queue_fast_connect_failure(
                         ctx.pending_connect_failures,
@@ -2063,7 +2072,16 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 let give_up = !oom_restart
                     && crate::handlers::crash::respawn_action(crashes, failed)
                         == crate::handlers::crash::RespawnAction::GiveUp;
-                if is_active_tab && give_up {
+                // No exit code and no session to reattach: the host proved it
+                // absent, and a replacement may still have started.
+                if exit_code.is_none() && !transport_loss {
+                    ctx.panes.held_leaves.insert(id);
+                    ctx.pending_connect_failures.remove(&id);
+                    if is_active_tab {
+                        ctx.model.status =
+                            "Session ended; no replacement confirmed. Close this pane.".into();
+                    }
+                } else if is_active_tab && give_up {
                     *ctx.center_dormant = true;
                     ctx.model.status = crate::handlers::crash::keeps_crashing_status(&crash_tail);
                     ctx.pending_connect_failures.remove(&id);
@@ -2131,18 +2149,19 @@ fn respawn_status(
 /// reattach in place.
 ///
 /// An OOM kill keeps the leaf (`mem_watch::carry_over` hands the agent's
-/// continue command to the fresh shell). So does `transport_loss`: the session
-/// may still be running, and dropping the leaf would lose both the layout and
-/// the way back to it. Any other exit removes the leaf, including one whose
-/// session the host proved absent.
+/// continue command to the fresh shell). So does any exit without a code. A
+/// lost transport may still have a running session, so its record stays; for
+/// a session proven absent the record is dropped and the caller holds the leaf
+/// out of materialize. A reported exit removes the leaf.
 fn settle_split_exit(
     tab: &mut crate::session::Tab,
     id: u32,
+    exit_code: Option<i32>,
     transport_loss: bool,
     oom_restart: bool,
     scrollback_tail: Option<String>,
 ) -> bool {
-    if !oom_restart && !transport_loss {
+    if !oom_restart && exit_code.is_some() {
         tab.remove_pane_and_refocus(id);
         return false;
     }
@@ -3795,7 +3814,7 @@ mod tests {
         };
 
         let mut lost = split();
-        assert!(settle_split_exit(&mut lost, 2, true, false, None));
+        assert!(settle_split_exit(&mut lost, 2, None, true, false, None));
         assert_eq!(lost.center.pane_ids(), vec![1, 2]);
         assert_eq!(lost.focused_pane, 2);
         assert_eq!(lost.pane_sessions[&2].session, "agent-sid");
@@ -3803,13 +3822,19 @@ mod tests {
         // A reported exit still closes the pane, unless it was an OOM kill;
         // that respawns in place but has no session left to reattach.
         let mut exited = split();
-        assert!(!settle_split_exit(&mut exited, 2, false, false, None));
+        let code = Some(0);
+        assert!(!settle_split_exit(&mut exited, 2, code, false, false, None));
         assert_eq!(exited.center.pane_ids(), vec![1]);
         assert!(exited.pane_sessions.is_empty());
         let mut oom = split();
-        assert!(settle_split_exit(&mut oom, 2, false, true, None));
+        assert!(settle_split_exit(&mut oom, 2, Some(137), false, true, None));
         assert_eq!(oom.center.pane_ids(), vec![1, 2]);
         assert!(oom.pane_sessions.is_empty());
+        // A proven-absent session keeps the leaf but not the record.
+        let mut absent = split();
+        assert!(settle_split_exit(&mut absent, 2, None, false, false, None));
+        assert_eq!(absent.center.pane_ids(), vec![1, 2]);
+        assert!(absent.pane_sessions.is_empty());
     }
 
     #[test]

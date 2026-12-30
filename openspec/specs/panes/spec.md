@@ -516,7 +516,11 @@ reconnect budget.
 
 When a pane's transport ends without an exit code, the host SHALL keep the
 pane's leaf and its session record, whether or not the pane shares its tab with
-others, so that the pane can reattach in place.
+others, so that the pane can reattach in place. Keeping the leaf does not by
+itself make it eligible to reattach or reopen. When the pane shares its tab and
+its host proved the session absent, the host SHALL keep the leaf, drop the
+session record, and not reopen the leaf automatically while it runs: there is
+nothing to reattach, and a retry could open a second replacement shell.
 
 #### Scenario: A remote peer is unreachable for ten minutes
 
@@ -526,8 +530,16 @@ others, so that the pane can reattach in place.
 
 #### Scenario: A split pane loses its transport
 
-- **WHEN** a pane that shares its tab with others ends without an exit code
+- **WHEN** a pane that shares its tab with others ends without an exit code and
+  its session was not proven absent
 - **THEN** its leaf and session record stay in the tab
+
+#### Scenario: A split pane's session is absent and its replacement is unknown
+
+- **WHEN** a pane that shares its tab with others ends without an exit code after
+  its session was proven absent
+- **THEN** its leaf stays, its session record is dropped, and no shell is opened
+  in it automatically
 
 #### Scenario: A remote peer returns with another protocol version
 
