@@ -119,8 +119,9 @@ The server image and its per-host recipes share one contract:
 
 `packaging/fly-server/fly.toml` declares no `[[services]]` or `[http_service]`,
 so the app needs no public services or IP allocations; its top-level health
-checks probe `/health` and `/ready` over 6PN. Provision the app, volume, secrets,
-and image with:
+checks probe `/health` and `/ready` over 6PN. Clients connect through an Iroh
+relay that the server dials out to, so no inbound port or tunnel is needed.
+Provision the app, volume, secrets, and image with:
 
 ```sh
 fly apps create thegn-server
@@ -136,6 +137,29 @@ empty. Validate the recipe with
 `fly config validate --config packaging/fly-server/fly.toml` (CI runs the same
 command).
 
+The recipe sets `THEGN_CHANNEL = "dev"` because relay mode is dev-channel only:
+on the stable channel, `listen = "relay"` stops `thegn serve` from starting. The
+dev channel also enables the other experimental features, and new worktree
+branches default to the `tgd/` prefix unless `branch_prefix` is set.
+
+The seed selects n0's public relays (`relay = "n0"`). They are third-party
+servers that see connection metadata (IP addresses, timing, volume) but not
+content. To use [your own relay](../packaging/iroh-relay/README.md), set
+`relay = "custom"` and `relay_urls` in the seed before the first boot.
+
+A relay outage does not stop the server. If no relay is reachable at startup, it
+warns and keeps running: `/health` answers 200 and `/ready` answers 503 until a
+relay connects. It prints the peer ID, relay URL and invitation command only once
+that happens.
+
+A volume seeded by an earlier recipe keeps its config. After you deploy this
+recipe, turn the listener on from a root shell in the server, then restart it:
+
+```sh
+thegn-admin config set serve.iroh.relay n0
+thegn-admin config set serve.iroh.listen relay
+```
+
 ## First boot
 
 Run these from a root shell in the container (`fly ssh console` or
@@ -143,23 +167,21 @@ Run these from a root shell in the container (`fly ssh console` or
 `thegn-admin-shell -c '<command>'` for other commands that write under `/data`.
 This keeps files owned by the server user.
 
-The Fly recipe needs no hand-written config.
-`packaging/fly-server/fly.toml` sets both `THEGN_SERVER_SEED_CONFIG` and
-`THEGN_CONFIG_SEED`. On an empty `/data` volume, the image copies
-`packaging/fly-server/config.toml` to `/data/.config/thegn/config.toml` first;
-the inline seed is a matching fallback for hosts that configure the image
-directly.
-That seed sets `idle_exit_secs = 0`, the `THEGN_SEAL_KEY` key source, the health
-bind, `projects_dir = "/data/repos"`, and one remote listener,
-`[serve.iroh] listen = "relay"`.
-Operators may add `[serve] bind` or `worktrees_dir = "/data/worktrees"` to the
-config as needed. On hosts without a seed, write the config yourself or run
-`thegn setup` while attached to the TUI.
-The recipe also sets `THEGN_CHANNEL = "dev"`, because relay mode is dev-channel
-only until the listener graduates.
-An existing config is never overwritten.
-To move an older volume to relay mode, add those settings to its config yourself.
+The Fly recipe needs no hand-written config. `packaging/fly-server/fly.toml`
+sets both `THEGN_SERVER_SEED_CONFIG` and `THEGN_CONFIG_SEED`. On an empty
+`/data` volume, the image copies `packaging/fly-server/config.toml` to
+`/data/.config/thegn/config.toml` first; the inline seed is a matching fallback
+for hosts that configure the image directly. Both seeds set `idle_exit_secs = 0`,
+the `THEGN_SEAL_KEY` key source, the health bind, `projects_dir = "/data/repos"`,
+and one remote listener, `[serve.iroh] listen = "relay"`. The recipe selects the
+dev channel because relay mode is dev-channel only. Existing config is never
+overwritten; to move an older volume to relay mode, add those settings yourself.
+Operators may add `[serve] bind` or `worktrees_dir = "/data/worktrees"` as needed.
 The image must be built from a release that ships the seed.
+
+1. Start the image with an empty `/data` volume. For other hosts without a seed,
+   write the config with `thegn-admin config set`, or run `thegn-admin setup`
+   while attached to the TUI. For example:
 
 The seed uses n0's public relays (`relay = "n0"`).
 They are third-party servers that see connection metadata (IP addresses, timing,
@@ -206,58 +228,78 @@ settings to the seeded file, such as `[serve] bind`, then restart.
    cap is not a dollar budget.
 5. Restart the container so the server reads its `[serve]` settings, then wait
    until `thegn-admin session list --json` succeeds; it fails while no server is
-   running. If you set `serve.health_bind`, as on Fly, also wait for `/health`
-   and `/ready` on that address; without it neither endpoint exists. Then mint
-   client pairings with `thegn-admin pair new --scope read,write`.
+   running. If you set `serve.health_bind`, also wait for `/health` and `/ready`
+   on that address; without it neither endpoint exists.
+6. Pair a client. On Fly, follow
+   [Pair a client with the Fly server](#pair-a-client-with-the-fly-server). On a
+   host that you reach through a declared tunnel or TLS terminator, mint a
+   pairing URL with `thegn-admin pair new --scope read,write`.
 
 On another host, write `/data/.config/thegn/config.toml` as that host's recipe
-says, then follow the same steps.
+says, then follow the same validation and pairing steps.
 
-## Pairing a laptop with the Fly server
+### Pair a client with the Fly server
 
-The laptop needs `flyctl` and a `thegn` build with Iroh support (the Nix
-packages have it).
-It can be on any network with outbound access to the relay, and the Fly app
-keeps no public IPs.
+The client needs a `thegn` build with Iroh support (the release and Nix packages
+have it), plus `flyctl` to transfer the invitation. It can run the stable
+channel and be on any network with outbound HTTPS. If the app has more than one
+Machine, add `--machine <machine-id>` to every `fly logs`, `fly ssh console` and
+`fly ssh sftp get` command, cleanup included, and use the same ID each time. The
+peer ID and invitation belong to that Machine.
 
-1. Find the invitation command in the server's startup log
-   (`fly logs --app thegn-server`).
-   It follows `create a protected direct invitation:` and looks like this, with
-   the real peer ID, addresses and relay URL filled in:
+1. On your machine, find the invitation command the server printed when it last
+   connected to its relay. It carries the server's peer ID and relay URL:
 
    ```sh
-   '/bin/thegn-admin' --profile 'default' pair direct new \
-     --endpoint-id '<peer-id>' --address '<ip:port>' --relay-url '<relay-url>' \
-     --scope read,write,git,exec --label desktop --ttl-mins 10 \
+   fly logs --app thegn-server --no-tail | grep 'create a protected direct invitation'
+   ```
+
+   If the line is missing, check readiness with
+   `fly checks list --app thegn-server` before restarting. A healthy server whose
+   `/ready` check is failing may still be waiting for its relay and prints the
+   line when it connects. If `/ready` passes and the line has left the log
+   buffer, restart the Machine and run the command again.
+
+2. In a root shell on the server (`fly ssh console --app thegn-server`), run the
+   `pair direct new` command from that line, with `--scope` changed to `read`:
+
+   ```sh
+   thegn-admin pair direct new --endpoint-id <peer-id> --relay-url <relay-url> \
+     --scope read --label desktop --ttl-mins 10 \
      --out /data/tmp/desktop.invite
    ```
 
-2. Run that command, as printed, inside `fly ssh console --app thegn-server`.
-   The code is single-use and expires after 10 minutes.
-   `--out` never overwrites, so remove an old invitation file first.
-3. On the laptop, fetch the file over Fly's private channel, keep it owner-only
-   (redeem refuses a world-readable file) and redeem it:
+   `read` is enough to check the connection and view terminal contents. Add
+   `write`, `git` or `exec` only when needed. The printed command may include
+   machine addresses; those can be omitted. The file must not exist yet, so
+   remove one left by an earlier attempt. The code is single-use and expires
+   after ten minutes.
+
+3. On your machine, fetch the invitation over Fly's private channel, keep it
+   owner-only (redeem refuses a world-readable file), and redeem it:
 
    ```sh
-   fly ssh sftp get /data/tmp/desktop.invite desktop.invite --app thegn-server
+   (umask 077 && fly ssh sftp get /data/tmp/desktop.invite desktop.invite --app thegn-server)
    chmod 600 desktop.invite
    thegn pair direct redeem fly --invitation-file desktop.invite
    thegn pair direct me fly
    ```
 
-   `me` prints the paired identity and the path it used.
+   On a headless Linux client without an OS keyring, store a profile key first
+   with `thegn secret set iroh-client-fly`. `me` prints the peer, pairing ID,
+   granted scopes and path in use. Open sessions with `thegn --connect peer:fly`.
+   To change scopes, pair again under the same name, then revoke the old pairing
+   on the server with `thegn-admin pair revoke <pairing-id>`.
 
 4. Delete both copies of the invitation:
 
    ```sh
    rm desktop.invite
-   fly ssh console --app thegn-server -C "rm /data/tmp/desktop.invite"
+   fly ssh console --app thegn-server --command 'rm /data/tmp/desktop.invite'
    ```
 
-The saved profile dials only the relay URLs in its invitation.
-If `me` stops connecting after a redeploy, compare the `relay URL:` line in the
-startup log with the one you paired with, and pair again if it changed.
-Revoke a client with `thegn-admin pair revoke <pairing-id>`.
+The saved profile dials the relay URL from its invitation. If the server later
+prints a different relay URL and the profile stops connecting, pair again.
 
 The secrets checklist is:
 
@@ -268,9 +310,8 @@ The secrets checklist is:
   Secrets Manager (AWS), or systemd-creds or an owner-only 0600 file
   (`file:PATH`) on plain Linux. Keep the source available across restarts or
   sealed entries cannot be read.
-- Fly secrets carry `SPRITES_TOKEN` and `THEGN_SEAL_KEY`.
-  GitHub and agent credentials live as files on `/data` or in the managed
-  secret store.
+- Fly secrets carry `SPRITES_TOKEN` and `THEGN_SEAL_KEY`. GitHub and agent
+  credentials live as files on `/data` or in the managed secret store.
 - Never put tokens in `fly.toml`, repository config, or shell history. Use
   `fly secrets set` or `thegn-admin secret set`; `thegn-admin secret seal`
   seals existing managed file entries.

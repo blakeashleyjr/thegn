@@ -314,6 +314,13 @@ fn resolve_managed_file_ref_in(
     let account = match read_account_sidecar_with(&private, &sidecar) {
         Ok(account) => account,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Neither file exists: nothing was ever stored, so there is nothing
+            // to repair. First use of an identity depends on this answer.
+            match private.entry_exists_nofollow(token_name) {
+                Ok(true) => {}
+                Ok(false) => return Some(Err(SecretError::not_found(token_name))),
+                Err(error) => return Some(Err(SecretError::denied(error.to_string()))),
+            }
             let hint = if sidecarless_token_account(token_name).is_some() {
                 "managed secret has no identity sidecar; run `thegn secret seal` to repair it"
             } else {
@@ -4512,6 +4519,24 @@ mod tests {
         let legacy = legacy_token_path_in(temp.path(), "acct").unwrap();
         write_private(&legacy, "old").unwrap();
         assert_eq!(file_get_in(temp.path(), "acct").unwrap(), "old");
+    }
+
+    #[test]
+    fn managed_ref_never_stored_is_missing_but_a_sidecarless_token_is_denied() {
+        // `pair direct redeem` creates a profile's Iroh key only when the store
+        // answers "missing"; "denied" refuses the first use of every profile.
+        let temp = private_temp();
+        let path = token_path_in(temp.path(), "iroh-client-fly").unwrap();
+        let absent = resolve_managed_file_ref_in(&path, temp.path())
+            .expect("the path is inside the managed store")
+            .unwrap_err();
+        assert_eq!(absent.class(), thegn_core::seam::ErrorClass::NotFound);
+
+        write_private(&path, "value").unwrap();
+        let sidecarless = resolve_managed_file_ref_in(&path, temp.path())
+            .expect("the path is inside the managed store")
+            .unwrap_err();
+        assert_eq!(sidecarless.class(), thegn_core::seam::ErrorClass::Auth);
     }
 
     #[test]

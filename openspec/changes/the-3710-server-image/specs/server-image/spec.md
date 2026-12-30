@@ -164,13 +164,22 @@ When the host sets `THEGN_CONFIG_SEED` and `/data/.config/thegn/config.toml`
 does not exist, the entrypoint SHALL write the seed text to that file as uid
 1000 before it starts the server. The entrypoint SHALL NOT overwrite or modify
 an existing config file. The Fly recipe SHALL supply a seed that sets
-`[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`, and
+`[daemon] idle_exit_secs = 0`, `[serve] health_bind = "[::]:8080"`,
+`[serve.iroh] listen = "relay"` with a relay policy, and
 `[secrets] key_source = "env:THEGN_SEAL_KEY"`.
 
 #### Scenario: Empty volume with the Fly seed
 
-- **WHEN** the container starts with an empty `/data` volume and the Fly seed
+- **WHEN** the container starts with an empty `/data` volume and the Fly seed,
+  and its relay is reachable
 - **THEN** `/health` and `/ready` answer 200 on port 8080
+- **AND** startup prints the Iroh control peer in relay mode
+
+#### Scenario: Fly seed while the relay is unreachable
+
+- **WHEN** the container starts with the Fly seed and no relay is reachable
+- **THEN** the server stays up, `/health` answers 200 and `/ready` answers 503
+- **AND** it prints the invitation command once a relay connects
 
 #### Scenario: Restart over an edited config
 

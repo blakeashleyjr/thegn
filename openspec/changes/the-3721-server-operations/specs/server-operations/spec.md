@@ -9,14 +9,15 @@ default and validated by `config validate` and serve startup. When non-empty,
 `thegn serve` SHALL bind a separate listener serving only `GET /health` and
 `GET /ready`; every other path, including control API, browser bundle, pairing,
 and gRPC routes, SHALL be absent from that listener. The listener SHALL start
-before the Iroh relay setup, so it can report a relay that is down at boot, and
-SHALL stop on the serve shutdown token.
+before Iroh relay setup so it can report a relay that is down at boot, and SHALL
+stop on the serve shutdown token.
 
 `GET /health` SHALL report liveness. `GET /ready` SHALL return HTTP 503 unless
 the state database answers a query, the control listeners have finished
-starting, the daemon is accepting sessions and not shutting down, and every configured Iroh relay is connected; an unconfigured or
-disabled relay is not a readiness failure. The probe listener SHALL never grant
-access to privileged control handlers or pairing credentials.
+starting, the daemon is accepting sessions and not shutting down, and every
+configured Iroh relay is connected; an unconfigured or disabled relay is not a
+readiness failure. The probe listener SHALL never grant access to privileged
+control handlers or pairing credentials.
 
 #### Scenario: Health listener serves only its two routes
 
@@ -68,14 +69,13 @@ RT-48.
 `packaging/fly-server/fly.toml` SHALL declare no services or HTTP service and
 no public IP allocations, a 40 GB `/data` volume with `snapshot_retention = 14`,
 an always-restart policy, top-level HTTP checks over 6PN for `/health` and
-`/ready`, and the Fly secret as the first sealed-store key source. CI SHALL run
-`fly config validate` against the recipe.
-
-The recipe SHALL enable exactly one remote listener, the Iroh relay listener,
-through a seed config that the server image copies to `/data` only when no
-config exists there, and SHALL select the dev channel while relay mode is
-dev-only.
-The control backend SHALL stay on loopback.
+`/ready`, and the Fly secret as the first sealed-store key source. The recipe
+SHALL enable exactly one remote listener, the Iroh relay listener, through a
+seed config that the server image copies to `/data` only when no config exists
+there, and SHALL select the dev channel while relay mode is dev-only. The
+control backend SHALL stay on loopback. The runbook SHALL document pairing a
+client over that listener. CI SHALL run `fly config validate` against the
+recipe.
 
 #### Scenario: Validate the Fly recipe
 
@@ -91,3 +91,9 @@ The control backend SHALL stay on loopback.
 
 - **WHEN** `/data/.config/thegn/config.toml` already exists
 - **THEN** the image leaves it unchanged
+
+#### Scenario: Pair a client on another network
+
+- **WHEN** an operator follows the runbook against a machine with no public IPs
+- **THEN** `thegn pair direct me <name>` succeeds from a client on another
+  network through the relay
