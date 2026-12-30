@@ -159,7 +159,7 @@ fn configured_tool_name_is_a_typed_agent_launch_refusal() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_agent_open_reads_the_service_database() {
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let worktree = tempfile::tempdir().expect("isolated worktree");
     let mut config = thegn_core::config::Config::default();
     config.sandbox.enabled = false;
@@ -625,8 +625,8 @@ fn spawning_relaunch_guard_protects_a_row_until_its_last_guard_drops() {
 async fn daemon_pty_owns_secret_through_child_exit_and_pre_exec_failure() {
     use std::os::unix::fs::PermissionsExt;
 
-    let state = crate::testenv::IsolatedState::new();
-    let secret_dir = state.state_home().join("thegn/sandbox-env");
+    let state = crate::daemon::support::IsolatedState::new();
+    let secret_dir = state.state_home().join("thegn/run/sandbox-env");
     std::fs::create_dir_all(&secret_dir).expect("create secret directory");
     std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
         .expect("restrict secret directory");
@@ -1255,7 +1255,7 @@ async fn oversized_resize_and_attach_are_refused_before_the_actor() {
 /// `open` refuses an oversized geometry before registering anything.
 #[tokio::test]
 async fn oversized_open_is_refused_before_registration() {
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (svc, _rx) = service(0);
     let result = svc
         .open(OpenSpec {
@@ -1598,7 +1598,7 @@ async fn ws_detach_then_reattach_keeps_the_session_and_its_screen() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_opened_by_a_session_carry_and_follow_their_parent() {
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (svc, _events) = service(0);
     let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
     let spec = |parent: Option<&str>| OpenSpec {
@@ -1645,7 +1645,7 @@ async fn sessions_opened_by_a_session_carry_and_follow_their_parent() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_open_retains_the_provider_used_by_fresh_resolution() {
-    let state = crate::testenv::IsolatedState::new();
+    let state = crate::daemon::support::IsolatedState::new();
     let worktree = tempfile::tempdir().expect("isolated worktree");
     let config_dir = state.config_home().join("thegn");
     std::fs::create_dir_all(&config_dir).expect("config directory");
@@ -1749,7 +1749,7 @@ async fn agent_open_retains_the_provider_used_by_fresh_resolution() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_open_preserves_identity_from_fresh_named_agent_config() {
-    let state = crate::testenv::IsolatedState::new();
+    let state = crate::daemon::support::IsolatedState::new();
     let worktree = tempfile::tempdir().expect("isolated worktree");
     let config_dir = state.config_home().join("thegn");
     std::fs::create_dir_all(&config_dir).expect("config directory");
@@ -1815,7 +1815,7 @@ async fn sessions_open_holds_prompt_file_through_prepare_until_actor_teardown() 
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .expect("private worktree");
-    let state = crate::testenv::IsolatedState::new();
+    let state = crate::daemon::support::IsolatedState::new();
     let config_dir = state.config_home().join("thegn");
     std::fs::create_dir_all(&config_dir).expect("config directory");
     std::fs::write(

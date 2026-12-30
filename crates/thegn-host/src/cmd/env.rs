@@ -88,7 +88,9 @@ pub enum Action {
         #[arg(long)]
         stop: bool,
         /// Provider envs: destroy even when the pull-back fails (commits made
-        /// inside the sandbox that were not pulled back are lost).
+        /// inside the sandbox that were not pulled back are lost), or when a
+        /// sprite's creation marker cannot be read. A sprite another thegn
+        /// instance has taken over is never destroyed.
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -142,6 +144,10 @@ pub enum Action {
     /// Restore the env's sandbox to a checkpoint id.
     Restore {
         id: String,
+        /// Restore even when the sandbox's commits could not be pulled or it
+        /// holds uncommitted changes (that work is lost).
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         target: super::target::WorktreeTarget,
     },
@@ -308,7 +314,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         } => deprovision(cfg, target.get(), id, all, env, yes),
         Action::Snapshot { label, target } => snapshot(cfg, target.get(), label),
         Action::Snapshots { target } => snapshots(cfg, target.get()),
-        Action::Restore { id, target } => restore(cfg, target.get(), &id),
+        Action::Restore { id, force, target } => restore(cfg, target.get(), &id, force),
         Action::ImageBake { target } => super::env_image::run(cfg, target.get()),
         Action::Create {
             name,
@@ -1208,7 +1214,7 @@ impl EgressSteps for ProviderEgressSteps<'_> {
     }
 
     fn destroy(&self, id: &str) -> Result<()> {
-        self.runtime.block_on(self.provider.destroy(id))
+        self.runtime.block_on(self.provider.destroy_new_create(id))
     }
 }
 
@@ -1254,17 +1260,23 @@ fn snapshots(cfg: &Config, worktree: Option<String>) -> Result<()> {
     if list.is_empty() {
         outln!("no checkpoints for {id}");
     }
+    let automatic = crate::agent_teardown::auto_checkpoint::automatic_ids(&id, &list);
     for c in list {
+        let mark = if automatic.contains(&c.id) {
+            "  (automatic)"
+        } else {
+            ""
+        };
         match c.label {
-            Some(l) => outln!("{}  {l}", c.id),
-            None => outln!("{}", c.id),
+            Some(l) => outln!("{}  {l}{mark}", c.id),
+            None => outln!("{}{mark}", c.id),
         }
     }
     Ok(())
 }
 
 /// Restore the env's sandbox to a checkpoint.
-fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
+fn restore(cfg: &Config, worktree: Option<String>, cp: &str, force: bool) -> Result<()> {
     let env = resolve_for(cfg, worktree.clone())?;
     if cfg
         .env
@@ -1279,21 +1291,20 @@ fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
         .to_string_lossy()
         .into_owned();
     let (provider, id) = provider_and_id(cfg, worktree)?;
-    let notes = crate::provider_git::destroy_guard(
+    let rt = tokio::runtime::Runtime::new()?;
+    guarded_restore(
         crate::provider_git::pull_before_destroy(cfg, &wt),
         &id,
-        true,
-    )
-    .map_err(anyhow::Error::msg)?;
-    for note in notes {
-        if note.warn {
-            msg::warn(&note.text);
-        } else {
-            outln!("{}", note.text);
-        }
-    }
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(provider.restore(&id, cp))?;
+        force,
+        |note| {
+            if note.warn {
+                msg::warn(&note.text);
+            } else {
+                outln!("{}", note.text);
+            }
+        },
+        || rt.block_on(provider.restore(&id, cp)),
+    )?;
     let egress = crate::egress_admit::reverify_restored_egress(
         &ProviderEgressSteps {
             provider: &provider,
@@ -1324,6 +1335,23 @@ fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Send the restore request only once the sandbox's work is home, or `force`
+/// accepts losing it.
+fn guarded_restore(
+    pre: Result<crate::provider_git::BeforeDestroy>,
+    sandbox: &str,
+    force: bool,
+    mut notice: impl FnMut(&crate::provider_git::GuardNote),
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let notes =
+        crate::provider_git::restore_guard(pre, sandbox, force).map_err(anyhow::Error::msg)?;
+    for note in &notes {
+        notice(note);
+    }
+    restore()
 }
 
 /// How `env down` leaves a provider sandbox.
@@ -1632,8 +1660,14 @@ fn down_provider(
         result
     };
     let mut destroy = || {
-        let result = crate::agent::block_on_provider(|| async { provider.destroy(id).await })
-            .map_err(|e| anyhow::anyhow!("env down failed: destroy {id} failed: {e}"));
+        let result = crate::agent::block_on_provider(|| async {
+            if opts.force {
+                provider.destroy_forced(id).await
+            } else {
+                provider.destroy(id).await
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("env down failed: destroy {id} failed: {e}"));
         if result.is_err() {
             reset_deferred_journal(id, wt, env_name);
         }
@@ -4515,6 +4549,56 @@ mod down_tests {
         assert!(!is_provider_location("/wt", Some(&ssh)));
         assert!(!is_provider_location("/wt", Some("")));
         assert!(!is_provider_location("/wt", None));
+    }
+}
+
+#[cfg(test)]
+mod restore_guard_tests {
+    use super::guarded_restore;
+
+    #[test]
+    fn failed_pull_sends_no_restore_request() {
+        let mut sent = false;
+        let error = guarded_restore(
+            Err(anyhow::anyhow!("exec timed out")),
+            "sbx-9",
+            false,
+            |_| {},
+            || {
+                sent = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!sent);
+        assert!(
+            error.to_string().contains("nothing was restored"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn force_warns_about_a_failed_pull_and_restores() {
+        let mut sent = false;
+        let mut warnings = Vec::new();
+        guarded_restore(
+            Err(anyhow::anyhow!("exec timed out")),
+            "sbx-9",
+            true,
+            |note| {
+                if note.warn {
+                    warnings.push(note.text.clone());
+                }
+            },
+            || {
+                sent = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(sent);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("restoring it anyway"), "{warnings:?}");
     }
 }
 

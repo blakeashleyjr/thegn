@@ -58,14 +58,26 @@ pub fn enqueue() -> String {
 
 /// Refresh the caller's queue entry, drop entries nobody has refreshed for two
 /// minutes (a client or job that died), and print the caller's zero-based
-/// position. `ADMIT` is printed when that position is below the capacity.
+/// position. `ADMIT` is printed when that position is below the capacity. A
+/// stale entry is kept while its job has a `running` marker and a live pid:
+/// after the builder sleeps, the job may not have refreshed it yet.
 /// Arguments: queue entry name, capacity.
 pub fn admit() -> String {
     format!(
         r#"{PRELUDE}{REMOTE_PATH_PRELUDE}q="$base/queue"
 [ -e "$q/$1" ] || {{ echo LOST; exit 0; }}
 touch "$q/$1"
-find "$q" -type f -mmin +2 -exec rm -f {{}} + 2>/dev/null
+find "$q" -type f -mmin +2 2>/dev/null | while IFS= read -r stale; do
+    live=
+    for run in "$base"/runs/*/"${{stale##*/}}"; do
+        [ -e "$run/running" ] || continue
+        pid=
+        read -r pid <"$run/pid" 2>/dev/null
+        case $pid in '' | *[!0-9]*) continue ;; esac
+        kill -0 "$pid" 2>/dev/null && live=1
+    done
+    [ -n "$live" ] || rm -f "$stale"
+done
 pos=0
 for e in $(ls -1 "$q" | LC_ALL=C sort); do
     [ "$e" = "$1" ] && break

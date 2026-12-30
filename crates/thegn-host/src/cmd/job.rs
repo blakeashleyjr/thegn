@@ -49,6 +49,13 @@ pub enum Action {
     /// Run a build, test or lint recipe on the project's selected runner, then
     /// print its receipt and exit with the job's exit code.
     Run(RunArgs),
+    /// Resume an SSH job that lost contact: follow it on the builder, print its
+    /// receipt and exit with the job's exit code. Ctrl-C cancels the job.
+    Attach {
+        /// The `attempt id` of an SSH receipt.
+        #[arg(value_name = "ATTEMPT_ID")]
+        attempt_id: String,
+    },
     /// Show where this project's build/test recipes run and why, without
     /// dispatching anything.
     Route {
@@ -119,11 +126,67 @@ pub struct RunArgs {
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
     match action {
         Action::Run(args) => run_recipe(cfg, &args),
+        Action::Attach { attempt_id } => attach(attempt_id),
         Action::Route { json } => route(cfg, json),
         Action::Shim(args) => super::job_shim::shim(cfg, &args),
         Action::ShimInstall(args) => super::job_shim::install(&args),
         Action::Match(args) => super::job_shim::match_line(&args),
     }
+}
+
+/// `thegn job attach`: everything needed is in the attempt file, so it works
+/// from any directory and after the config changed.
+fn attach(attempt_id: String) -> Result<()> {
+    refuse_recursion(selected_job::inside_selected_job())?;
+    let runner = thegn_svc::ssh_job::SshSelectedRunner::from_attempt(
+        &thegn_svc::ssh_job::attempts_root(),
+        &attempt_id,
+    )?;
+    let alias = runner.alias().to_owned();
+    thegn_core::msg::info(&format!(
+        "attaching to {attempt_id} on {alias}; Ctrl-C cancels the job"
+    ));
+    let guard = crate::platform::InterruptGuard::install();
+    let cancel = SelectedCancel::new();
+    let work = {
+        let cancel = cancel.clone();
+        thegn_core::thread_name::spawn_named("thegn-attach", move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            runner.attach(&attempt_id, &cancel)
+        })
+    };
+    let mut interrupted = false;
+    while !work.is_finished() {
+        if !interrupted && guard.fired() {
+            interrupted = true;
+            cancel.cancel();
+            thegn_core::msg::warn("interrupt received: cancelling the remote job");
+        }
+        if guard.count() >= 2 {
+            thegn_core::msg::warn(
+                "second interrupt: leaving now. The job may still be running; run \
+                 `thegn job attach` again to check it",
+            );
+            std::process::exit(130);
+        }
+        std::thread::sleep(INTERRUPT_POLL);
+    }
+    let attached = match work.join() {
+        Ok(attached) => attached,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+    drop(guard);
+    let (result, deadline_secs) = attached?;
+    let env_name = alias.strip_prefix("ssh-").unwrap_or(&alias);
+    outln!(
+        "{}",
+        render_receipt(env_name, &alias, deadline_secs, &result, None)
+    );
+    let code = exit_code(result.completion);
+    if code != super::EXIT_OK {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// The effective destination for one project, as the route inspector shows it.
@@ -354,6 +417,7 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
         selected_runner::build(cfg, env_name, &project, &worktree, rt.handle().clone())?
     });
     let alias = runner.alias().to_owned();
+    let ssh = ssh_commit.is_some();
     let recipe = args.recipe.recipe();
     let deadline = Duration::from_secs(args.deadline);
     let admission = Duration::from_secs(cfg.jobs.admission_timeout_secs);
@@ -402,11 +466,7 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
             thegn_core::msg::warn("interrupt received: cancelling the remote job");
         }
         if guard.count() >= 2 {
-            thegn_core::msg::warn(
-                "second interrupt: leaving now. A remote attempt may still be running; it \
-                 stops at its deadline, and the next daemon start (or a later `thegn job run`) \
-                 reconciles its ledger row",
-            );
+            thegn_core::msg::warn(&second_interrupt_text(ssh, &project));
             std::process::exit(130);
         }
         std::thread::sleep(INTERRUPT_POLL);
@@ -452,6 +512,24 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// What a second Ctrl-C leaves behind. SSH jobs have no ledger row to
+/// reconcile; only `job attach` picks them up.
+fn second_interrupt_text(ssh: bool, project: &str) -> String {
+    if ssh {
+        let attempts = thegn_svc::ssh_job::attempts_root().join(project);
+        format!(
+            "second interrupt: leaving now. The job may still be running on the builder; run \
+             `thegn job attach <attempt-id>` with the newest file name (without .json) in {}",
+            attempts.display()
+        )
+    } else {
+        "second interrupt: leaving now. A remote attempt may still be running; it stops at its \
+         deadline, and the next daemon start (or a later `thegn job run`) reconciles its \
+         ledger row"
+            .to_owned()
+    }
+}
+
 /// The message for a refusal before dispatch. An unavailable runner names the
 /// bound that was waited and the explicit local escape.
 pub(crate) fn refusal_text(refusal: &RunnerRefusal, admission: Duration) -> String {
@@ -486,6 +564,8 @@ fn completion_text(completion: SelectedCompletion, deadline_secs: u64) -> String
     match completion {
         SelectedCompletion::Exited(code) => format!("exited {code}"),
         SelectedCompletion::Cancelled => "cancelled".to_owned(),
+        // An attempt file from before deadlines were saved has none to name.
+        SelectedCompletion::TimedOut if deadline_secs == 0 => "timed out".to_owned(),
         SelectedCompletion::TimedOut => format!("timed out (deadline {deadline_secs}s)"),
         SelectedCompletion::Signalled(signal) => format!("killed by signal {signal}"),
         SelectedCompletion::Indeterminate => "indeterminate".to_owned(),

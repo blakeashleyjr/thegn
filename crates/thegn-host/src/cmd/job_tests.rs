@@ -80,6 +80,18 @@ fn job_run_accepts_only_the_closed_recipe_set() {
 }
 
 #[test]
+fn job_attach_takes_exactly_one_attempt_id() {
+    match parse(&["job", "attach", "0001-a-0"]).unwrap().command {
+        Some(crate::Command::Job {
+            action: Action::Attach { attempt_id },
+        }) => assert_eq!(attempt_id, "0001-a-0"),
+        _ => panic!("not a job attach"),
+    }
+    assert!(parse(&["job", "attach"]).is_err());
+    assert!(parse(&["job", "attach", "a", "b"]).is_err());
+}
+
+#[test]
 fn job_route_reports_valid_and_invalid_ssh_bindings_without_building_a_runner() {
     let mut cfg = thegn_core::config::Config::default();
     cfg.jobs.runner = "builder".into();

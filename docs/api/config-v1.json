@@ -15962,8 +15962,8 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "description": "Minimum free disk in MiB required to start a build. 0 disables the gate.",
-          "default": 0
+          "description": "Minimum free disk in MiB required to start a build. Default 10 GiB; 0 disables the gate.",
+          "default": 10240
         },
         "max_load": {
           "type": "number",

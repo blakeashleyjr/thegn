@@ -3966,7 +3966,8 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # extra_args = []
 # [env.gpu-box.builder]    # optional; only valid for placement = "ssh"
 # min_free_ram_mib = 4096  # fail closed if free RAM is unknown or below 4 GiB
-# min_free_disk_mib = 10240 # fail closed if free disk is unknown or below 10 GiB
+# min_free_disk_mib = 10240 # the default, even without this table: fail closed if
+#                          #   free disk is unknown or below 10 GiB; 0 disables it
 # max_load = 8.0           # require 1-minute load below 8; 0.0 disables this gate
 # # data = "sshfs" FUSE-mounts [sandbox.remote] remote_dir at
 # # <thegn-dir>/mounts/<host-slug>; data = "sync" keeps a local working copy
@@ -5229,8 +5230,8 @@ reset_attempts_on_push = true # with pause_on_foreign_push disabled, a new head 
                               #   refills it, so an agent can't top up its own budget by pushing.
 pause_on_foreign_push = true  # if the head moved and thegn didn't move it, someone else pushed —
                               #   stop and ask for a human rather than racing them
-own_prs_only = true           # never let the agent write to a PR you didn't author (watching and
-                              #   displaying someone else's PR is still fine)
+own_prs_only = true           # never let the agent write to, merge or arm auto-merge for a PR you
+                              #   didn't author, or delete its branch (watching it is fine)
 #
 # Merging. The default hands the decision to the forge on purpose.
 merge_mode = "auto_merge"     # auto_merge | thegn | ready
