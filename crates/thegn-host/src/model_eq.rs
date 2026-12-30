@@ -42,6 +42,15 @@ impl ContentRevision {
     }
 }
 
+/// What an accepted hydration changed versus the frame on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HydrationDelta {
+    /// Something rendered changed, so the frame must repaint.
+    pub model_changed: bool,
+    /// The panel changed, so its hunk previews were dropped.
+    pub panel_changed: bool,
+}
+
 impl FrameModel {
     /// The compositor's sole live process publisher. Reconcile visibility
     /// before final take so a sample queued across pause cannot replace the
@@ -93,6 +102,27 @@ impl FrameModel {
             // monitor is open); a hydration swap must not blank it.
             self.pane_owners = std::mem::take(&mut current.pane_owners);
         }
+    }
+
+    /// Prepare this accepted hydration to replace `current`: carry the panel
+    /// fields the event loop owns, compare, then drop the hunk previews if the
+    /// panel really changed. One step, because comparing before the carry reads
+    /// the empty defaults as a change on every tick.
+    pub(crate) fn settle_hydration(
+        &mut self,
+        current: &Self,
+        worktree: &std::path::Path,
+        ui: &mut crate::panel::PanelUi,
+    ) -> HydrationDelta {
+        self.panel.carry_loop_owned_from(&current.panel, worktree);
+        let delta = HydrationDelta {
+            model_changed: !current.hydration_eq(self),
+            panel_changed: self.panel != current.panel,
+        };
+        if delta.panel_changed {
+            ui.clear_hunks();
+        }
+        delta
     }
 
     /// True when a freshly hydrated model carries no render-affecting change
@@ -286,6 +316,24 @@ mod tests {
         model
     }
 
+    const UNCHANGED: HydrationDelta = HydrationDelta {
+        model_changed: false,
+        panel_changed: false,
+    };
+
+    /// Settle `next` against `current` as the event loop does, with one hunk
+    /// preview open. Returns the decisions and whether the preview stayed.
+    fn settle(
+        next: &mut FrameModel,
+        current: &FrameModel,
+        worktree: &str,
+    ) -> (HydrationDelta, bool) {
+        let mut ui = crate::panel::PanelUi::default();
+        ui.hunks.insert("src/lib.rs".into(), Vec::new());
+        let delta = next.settle_hydration(current, std::path::Path::new(worktree), &mut ui);
+        (delta, ui.hunks.contains_key("src/lib.rs"))
+    }
+
     /// Regression (THE-4810): non-empty loop-owned panel fields made every
     /// hydration compare as changed, forcing a repaint and a hunk refetch.
     #[test]
@@ -294,16 +342,29 @@ mod tests {
         let mut next = hydrated_model();
         assert!(!current.hydration_eq(&next), "fixture must need the carry");
 
-        next.panel
-            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/a"));
-        assert!(current.hydration_eq(&next));
-        assert!(current.panel == next.panel, "hunk previews must be kept");
+        assert_eq!(settle(&mut next, &current, "/repo/a"), (UNCHANGED, true));
 
+        let mut next = hydrated_model();
         next.panel.branch = "feature".into();
-        assert!(
-            !current.hydration_eq(&next),
-            "a real change must still repaint"
-        );
+        let changed = HydrationDelta {
+            model_changed: true,
+            panel_changed: true,
+        };
+        assert_eq!(settle(&mut next, &current, "/repo/a"), (changed, false));
+        assert_eq!(next.panel.branch, "feature");
+    }
+
+    /// A change outside the panel repaints but keeps the hunk previews.
+    #[test]
+    fn non_panel_change_repaints_without_dropping_hunk_previews() {
+        let current = model_with_loop_owned_panel("/repo/a");
+        let mut next = hydrated_model();
+        next.loc = Some(thegn_core::loc::LocReport::total_only(42));
+        let repaint_only = HydrationDelta {
+            model_changed: true,
+            panel_changed: false,
+        };
+        assert_eq!(settle(&mut next, &current, "/repo/a"), (repaint_only, true));
     }
 
     /// Regression (THE-4810): the first hydration after a map loaded erased it.
@@ -312,8 +373,7 @@ mod tests {
         let current = model_with_loop_owned_panel("/repo/a");
 
         let mut same = hydrated_model();
-        same.panel
-            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/a"));
+        settle(&mut same, &current, "/repo/a");
         assert!(same.panel.repo_map.is_some());
         assert!(same.panel.repo_map_has_indexable_files);
         assert_eq!(same.panel.repo_map_worktree, "/repo/a");
@@ -321,9 +381,8 @@ mod tests {
         assert_eq!(same.panel.symbols_note, "note");
 
         let mut other = hydrated_model();
-        other
-            .panel
-            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/b"));
+        let (delta, _) = settle(&mut other, &current, "/repo/b");
+        assert!(delta.model_changed, "dropping the map must repaint");
         assert!(other.panel.repo_map.is_none());
         assert!(!other.panel.repo_map_has_indexable_files);
         assert!(other.panel.repo_map_worktree.is_empty());
@@ -338,9 +397,7 @@ mod tests {
         let mut current = hydrated_model();
         current.panel.symbols_note = "no references".into();
         let mut next = hydrated_model();
-        next.panel
-            .carry_loop_owned_from(&current.panel, std::path::Path::new("/repo/a"));
-        assert!(current.hydration_eq(&next));
+        assert_eq!(settle(&mut next, &current, "/repo/a"), (UNCHANGED, true));
         assert_eq!(next.panel.symbols_note, "no references");
     }
 

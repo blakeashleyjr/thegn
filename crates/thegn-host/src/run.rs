@@ -15460,15 +15460,8 @@ async fn event_loop<T: Terminal>(
             // review source is updated.
             let review_for_diff_view = next_model.panel.review_snapshot.clone();
             let review_status_for_diff_view = next_model.panel.review_snapshot_status.clone();
-            // Loop-owned panel fields (now-playing, task runs, Problems, Logs,
-            // Symbols, repo map) are never filled by hydration. Seed them BEFORE
-            // the equality checks below, or the empty defaults read as a panel
-            // change and defeat both the idle guard and the hunk-preview cache
-            // on every tick.
-            next_model
-                .panel
-                .carry_loop_owned_from(&model.panel, &active_tab_path(&session));
-            // Loop-owned watcher health follows its now-playing snapshot.
+            // Loop-owned watcher health follows the now-playing snapshot that
+            // `settle_hydration` carries below.
             next_model.media_stale = model.media_stale;
             // Same contract for AI-account usage: loop-owned (the `usage` view
             // topic pushes it), so hydration must carry it or the badge blanks
@@ -15515,13 +15508,17 @@ async fn event_loop<T: Terminal>(
             // carries any render-affecting change; if not, we still apply it
             // (keeping the model fresh + seeding the switch cache) but skip the
             // repaint, so an untouched session sits at ~0% CPU.
-            let model_changed = !model.hydration_eq(&next_model);
+            // This also seeds the loop-owned panel fields hydration never
+            // fills, so it runs after every other edit to `next_model.panel`.
+            let crate::model_eq::HydrationDelta {
+                model_changed,
+                panel_changed,
+            } = next_model.settle_hydration(&model, &active_tab_path(&session), &mut panel_ui);
             // Fresh git data invalidates the inline hunk previews (the 2s
             // safety tick sends identical panels, so only real changes
             // clear); the selected row's preview is refetched immediately so
             // an open preview never sticks on stale content.
-            if next_model.panel != model.panel {
-                panel_ui.clear_hunks();
+            if panel_changed {
                 hunk_inflight.clear();
                 if let Some(path) = panel_ui.git.staging.as_ref().map(|s| s.path.clone())
                     && let Some(untracked) = gitui::staging_refetch(
