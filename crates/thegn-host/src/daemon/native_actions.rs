@@ -569,14 +569,12 @@ pub(crate) async fn invoke(
         match req.id.as_str() {
             // This action is the SessionOp equivalent of opening a terminal;
             // it reuses the same daemon open method as `sessions.open`.
-            "new-terminal" => value(
-                api.open(action_args_with::<OpenSpec>(
-                    &req,
-                    "worktree",
-                    req.worktree.as_deref(),
-                )?)
-                .await?,
-            )?,
+            "new-terminal" => {
+                let mut spec =
+                    action_args_with::<OpenSpec>(&req, "worktree", req.worktree.as_deref())?;
+                spec.remote_composed = req.remote_composed;
+                value(api.open(spec).await?)?
+            }
             _ => {
                 return Err(ControlError::Unimplemented(
                     "action_session_operation_unavailable",
@@ -808,6 +806,7 @@ mod tests {
             session: None,
             path: None,
             args: serde_json::json!({"op": "not-an-operation"}),
+            remote_composed: false,
         };
         assert_eq!(
             action_args::<GitSyncReq>(&req).unwrap_err().code(),
@@ -849,7 +848,11 @@ mod tests {
             Box::pin(async { Ok(Vec::new()) })
         }
 
-        fn open(&self, _spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(("sessions.open", spec.remote_composed.into()));
             Box::pin(async {
                 Ok(SessionInfo {
                     id: "session-1".into(),
@@ -1029,7 +1032,31 @@ mod tests {
             session: None,
             path: None,
             args,
+            remote_composed: false,
         }
+    }
+
+    /// THE-4789: the open an action becomes keeps the provenance the transport
+    /// recorded, whatever the args say.
+    #[tokio::test]
+    async fn new_terminal_carries_the_transports_provenance_into_the_open() {
+        let api = ActionApi::default();
+        for remote_composed in [true, false] {
+            let args = serde_json::json!({
+                "argv": ["sh"], "rows": 24, "cols": 80, "remote_composed": !remote_composed,
+            });
+            let mut request = req("new-terminal", None, args);
+            request.remote_composed = remote_composed;
+            invoke(&api, request).await.unwrap();
+        }
+        let seen = api.seen.lock().unwrap();
+        assert_eq!(
+            *seen,
+            vec![
+                ("sessions.open", serde_json::json!(true)),
+                ("sessions.open", serde_json::json!(false)),
+            ]
+        );
     }
 
     #[tokio::test]

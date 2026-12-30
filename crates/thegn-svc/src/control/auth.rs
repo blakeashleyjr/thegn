@@ -38,6 +38,11 @@ pub struct AuthCtx {
     /// travels with the ctx so no handler has to remember to consult a
     /// separate header: such a caller is never the local owner.
     pub(crate) admitted: Option<String>,
+    /// The transport verified that this request comes from the daemon's own
+    /// user on this machine, whether or not it also presented a token. Set for
+    /// each request at authentication, never stored. It grants no scope: see
+    /// [`AuthCtx::composes_launches_here`].
+    pub(crate) same_user_peer: bool,
 }
 
 /// The device policy and transport peer bound when the pairing was redeemed.
@@ -71,6 +76,16 @@ impl AuthCtx {
     /// goes through.
     pub fn is_local_owner(&self) -> bool {
         self.is_local() && self.admitted.is_none()
+    }
+
+    /// Whether a launch this caller composed was composed on this machine, by
+    /// this user: its paths are paths here, and its claims about them can be
+    /// true. Unlike [`Self::is_local_owner`] this holds for a same-user peer
+    /// that authenticates with a token. It is not an entitlement: scopes still
+    /// decide what the caller may do. A dispatch admitted for a remote sender
+    /// never qualifies.
+    pub fn composes_launches_here(&self) -> bool {
+        self.same_user_peer && self.admitted.is_none()
     }
 
     /// Whether this principal may read a registered user-level view topic.
@@ -114,6 +129,7 @@ impl AuthCtx {
             lead_confined: false,
             allow_topics: vec!["*".into()],
             admitted: None,
+            same_user_peer: true,
         }
     }
 
@@ -142,6 +158,7 @@ impl AuthCtx {
             allow_topics: Vec::new(),
             device: None,
             admitted: Some(capability.to_string()),
+            same_user_peer: false,
         }
     }
 
@@ -162,6 +179,7 @@ impl AuthCtx {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         }
     }
 
@@ -458,6 +476,7 @@ fn verify_checked_with_lifetime(
             device,
             allow_topics: row.allow_topics,
             admitted: None,
+            same_user_peer: false,
         },
         lifetime,
     )))
@@ -1749,6 +1768,7 @@ pub(super) mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         };
         assert!(!token.is_local() && !token.is_local_owner());
     }
@@ -1777,6 +1797,7 @@ pub(super) mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         };
         assert!(!naked.may_route_merge("/w"));
     }
@@ -1794,6 +1815,7 @@ pub(super) mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         };
         assert_eq!(real.principal(), "t:0123456789abcdef");
         assert_ne!(real.principal(), local.principal());
@@ -1809,6 +1831,7 @@ pub(super) mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         };
         // The same token arriving on the Lead listener is confined.
         let confined = plain.clone().on_listener(true);
@@ -1836,6 +1859,7 @@ pub(super) mod tests {
             lead_confined: false,
             allow_topics: vec!["weather".into()],
             admitted: None,
+            same_user_peer: false,
         };
         assert!(remote.allows_user_topic("weather"));
         assert!(!remote.allows_user_topic("usage"));
@@ -2059,6 +2083,7 @@ pub(super) mod tests {
             lead_confined: confined,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         }
     }
 

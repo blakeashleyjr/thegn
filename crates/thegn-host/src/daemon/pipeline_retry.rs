@@ -774,6 +774,7 @@ fn retry_open_spec(row: &AgentDispatch, prompt: String, resume: Option<String>) 
         automation_origin: None,
         program: None,
         parent_session: None,
+        remote_composed: false,
         argv: Vec::new(),
         cwd: None,
         // The row exists before a retry is opened. Carry its identity so the

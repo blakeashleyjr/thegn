@@ -333,6 +333,8 @@ async fn http_split_resolves_target_once_and_inherits_its_context() {
             worktree: Some("/w".into()),
             rows: 40,
             cols: 120,
+            // The transport could not place this caller on this machine.
+            remote_composed: true,
             ..Default::default()
         }]
     );

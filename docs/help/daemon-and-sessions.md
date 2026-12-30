@@ -107,7 +107,7 @@ daemon-backed; select it for the full session rollup. See [[bars]].
 
 ## Live sessions from any shell
 
-Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`. When an open requests a security-relevant field such as `secret_env_file_path`, the client requires the daemon to echo it in `honoured`; a daemon that predates the field is refused with `daemon-skew` and the fresh session is killed rather than reported as established. Over a remote connection the server refuses `secret_env_file_path`, because it names a file on the server, and ignores `already_capped`: it always applies its own CPU cap.
+Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`. When an open requests a security-relevant field such as `secret_env_file_path`, the client requires the daemon to echo it in `honoured`; a daemon that predates the field is refused with `daemon-skew` and the fresh session is killed rather than reported as established. Over a remote connection the server refuses `secret_env_file_path`, because it names a file on the server, and ignores `already_capped`: a raw command gets the server's own CPU cap even when it is written to look capped already. As with any session, there is no cap when `[sandbox.limits]` turns it off or the server has no way to apply one.
 
 `thegn session list` shows what the daemon is holding. Each row has an id
 the other verbs take:

@@ -126,6 +126,7 @@ async fn script(h: &ControlHandle) -> Vec<String> {
                 ..Default::default()
             })
             .unwrap(),
+            remote_composed: false,
         })
         .await
         .unwrap();
@@ -142,6 +143,7 @@ async fn script(h: &ControlHandle) -> Vec<String> {
         session: None,
         path: None,
         args: serde_json::json!({}),
+        remote_composed: false,
     })
     .await
     .unwrap();
@@ -1605,6 +1607,7 @@ async fn actions_invoke_scope_refusals_match_the_http_listener() {
                 session: None,
                 path: None,
                 args: serde_json::json!({}),
+                remote_composed: false,
             })
             .await;
         match missing {
@@ -1653,6 +1656,7 @@ async fn an_authorised_action_is_audited_against_its_worktree() {
                 session: None,
                 path: None,
                 args: serde_json::json!({}),
+                remote_composed: false,
             })
             .await,
     );

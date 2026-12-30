@@ -313,6 +313,7 @@ mod tests {
                 session: session.map(Into::into),
                 path: path.map(Into::into),
                 args: serde_json::Value::Null,
+                remote_composed: false,
             };
         assert_eq!(
             invoke_resource(&req(Some("/w"), Some("/p"), Some("s"))),
@@ -395,6 +396,7 @@ mod tests {
                     session: None,
                     path: path.map(Into::into),
                     args,
+                    remote_composed: false,
                 }
             };
         let drain_args = serde_json::json!({ "worktree": "/b" });

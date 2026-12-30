@@ -42,6 +42,7 @@ pub fn body(action: &Invoke) -> ActionInvokeReq {
         session: action.session.clone(),
         path: None,
         args: action.args.to_value(),
+        remote_composed: false,
     }
 }
 

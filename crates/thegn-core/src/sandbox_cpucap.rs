@@ -1521,7 +1521,7 @@ fn background_wrap_outcome_for_argv(
 ///
 /// Callers must be off the event loop — the scope usability probe can spawn.
 pub fn wrap_background_argv_reporting(argv: Vec<String>) -> (Vec<String>, BackgroundWrap) {
-    wrap_reporting_inner(argv, false, None, false, None, true)
+    wrap_reporting_inner(argv, false, None, false, None, true, true)
 }
 
 /// Wrap an argv the **control plane** is about to spawn (the pane daemon's
@@ -1564,7 +1564,7 @@ pub fn wrap_control_argv_reporting(
 ) -> (Vec<String>, BackgroundWrap) {
     // Control API calls can arrive before startup finishes warming the probe.
     // They must never spend the probe deadline on a daemon async worker.
-    wrap_reporting_inner(argv, already_capped, None, false, None, false)
+    wrap_reporting_inner(argv, already_capped, None, false, None, false, true)
 }
 
 /// Like [`wrap_control_argv_reporting`], using the launch environment overlay
@@ -1582,6 +1582,7 @@ pub fn wrap_control_argv_reporting_for_env(
         false,
         Some(bus_env.clone()),
         false,
+        true,
     );
     let wrapped = match (has_systemd_scope(&wrapped), bus_env.as_ref()) {
         (true, Some(bus_env)) => keep_bus_for_scope_only(wrapped, bus_env),
@@ -1591,6 +1592,36 @@ pub fn wrap_control_argv_reporting_for_env(
         .then(|| scope_probe_key_for_argv(&wrapped, env))
         .flatten();
     (wrapped, outcome, key)
+}
+
+/// Like [`wrap_control_argv`], for an argv written by a caller on another
+/// machine.
+///
+/// An argv that already looks like thegn's own scope wrapper is wrapped anyway:
+/// thegn did not compose it, so it proves nothing about a cap. The scope is
+/// asked of this process's own user manager, never of one named in the caller's
+/// environment. As for every control launch, the argv comes back unchanged when
+/// no policy is published or this host has no way to apply one.
+pub fn wrap_remote_control_argv(argv: Vec<String>) -> Vec<String> {
+    let bus_env = current_scope_bus_env();
+    let given = argv.len();
+    let (wrapped, _) = wrap_reporting_inner(
+        argv,
+        false,
+        None,
+        false,
+        Some(bus_env.clone()),
+        false,
+        false,
+    );
+    // Only a scope added here gets the bus variables; `systemd-run` words the
+    // caller wrote are not rewritten.
+    let scope_added =
+        wrapped.len() > given && wrapped.first().map(String::as_str) == Some("systemd-run");
+    match bus_env {
+        Some(bus_env) if scope_added => keep_bus_for_scope_only(wrapped, &bus_env),
+        _ => wrapped,
+    }
 }
 
 /// What a named background scope runs — the attribution popup groups the
@@ -1713,7 +1744,7 @@ pub fn wrap_background_argv_tagged_reporting(
     argv: Vec<String>,
     tag: &ScopeTag,
 ) -> (Vec<String>, BackgroundWrap) {
-    wrap_reporting_inner(argv, false, Some(tag), false, None, true)
+    wrap_reporting_inner(argv, false, Some(tag), false, None, true, true)
 }
 
 /// Like [`wrap_background_argv_tagged_reporting`], for entries whose child
@@ -1721,7 +1752,7 @@ pub fn wrap_background_argv_tagged_reporting(
 /// systemd client gets the validated host values, while systemd removes them
 /// from the inner service environment.
 pub fn wrap_background_argv_tagged_scrubbed(argv: Vec<String>, tag: &ScopeTag) -> Vec<String> {
-    wrap_reporting_inner(argv, false, Some(tag), true, None, true).0
+    wrap_reporting_inner(argv, false, Some(tag), true, None, true, true).0
 }
 
 fn wrap_reporting_inner(
@@ -1731,6 +1762,7 @@ fn wrap_reporting_inner(
     scrubbed: bool,
     bus_env_override: Option<Option<ScopeBusEnv>>,
     probe_scope: bool,
+    trust_wrapper: bool,
 ) -> (Vec<String>, BackgroundWrap) {
     if already_capped {
         return (
@@ -1769,14 +1801,12 @@ fn wrap_reporting_inner(
                 background_wrap_outcome(false, true, false, false, false),
             );
         }
-        let nice_wrapped = cap_prefix_named(
-            Backend::None,
-            true,
+        let nice_wrapped = background_cap(
             limits,
             argv.clone(),
             CpuCap::NiceSoft,
-            CapRole::Background,
             None,
+            trust_wrapper,
         );
         return (
             nice_wrapped,
@@ -1805,15 +1835,7 @@ fn wrap_reporting_inner(
     let unit = tag
         .filter(|_| mech == CpuCap::ScopeHard)
         .map(next_scope_unit);
-    let wrapped = cap_prefix_named(
-        Backend::None,
-        true,
-        limits,
-        argv.clone(),
-        mech,
-        CapRole::Background,
-        unit.as_deref(),
-    );
+    let wrapped = background_cap(limits, argv.clone(), mech, unit.as_deref(), trust_wrapper);
     let wraps_with_scope = has_systemd_scope(&wrapped);
     // Only the scope path can break the inner command; `nice` cannot.
     let outcome = background_wrap_outcome_for_argv(false, true, &wrapped, scope_ready);
@@ -1826,6 +1848,24 @@ fn wrap_reporting_inner(
         wrapped
     };
     (wrapped, outcome)
+}
+
+/// The background cap for a local host argv. With `trust_wrapper` an argv that
+/// already starts with a scope wrapper stays as it is, so thegn's own wrapper is
+/// not doubled. An argv thegn did not compose is always wrapped.
+fn background_cap(
+    limits: &SandboxLimits,
+    argv: Vec<String>,
+    mech: CpuCap,
+    unit: Option<&str>,
+    trust_wrapper: bool,
+) -> Vec<String> {
+    let role = CapRole::Background;
+    if trust_wrapper {
+        cap_prefix_named(Backend::None, true, limits, argv, mech, role, unit)
+    } else {
+        cap_prefix_always(limits, argv, mech, role, unit)
+    }
 }
 
 fn macos_background_argv(argv: Vec<String>, proven: bool, fallback: Vec<String>) -> Vec<String> {
@@ -1936,6 +1976,18 @@ fn cap_prefix_named(
     {
         return argv;
     }
+    cap_prefix_always(limits, argv, mech, role, unit)
+}
+
+/// The wrapping half of [`cap_prefix_named`]: it does not look at what `argv`
+/// already starts with.
+fn cap_prefix_always(
+    limits: &SandboxLimits,
+    argv: Vec<String>,
+    mech: CpuCap,
+    role: CapRole,
+    unit: Option<&str>,
+) -> Vec<String> {
     let per_pane = match role {
         CapRole::Pane => limits.cpu.as_deref().and_then(cpu_cores_to_percent),
         // The slice is the background job's ceiling; the pane quota is not.
@@ -3252,6 +3304,36 @@ mod tests {
     /// THE background/pane split: a background job joins the slice and keeps
     /// `MemoryMax`, but must NOT inherit the per-pane `CPUQuota`. Applying it
     /// capped a full merge-queue gate build at the size of one tab.
+    /// THE-4789: an argv that only looks capped is capped when thegn did not
+    /// compose it, and is not wrapped twice when it did.
+    #[test]
+    fn a_wrapper_thegn_did_not_compose_does_not_stand_in_for_the_cap() {
+        let limits = limits(None, None, Some("4"));
+        for look_alike in [
+            sv(&["systemd-run", "--user", "--scope", "--", "sh"]),
+            sv(&["env", "XDG_RUNTIME_DIR=/x", "systemd-run", "--scope", "sh"]),
+        ] {
+            let cap = |trust_wrapper| {
+                background_cap(
+                    &limits,
+                    look_alike.clone(),
+                    CpuCap::ScopeHard,
+                    None,
+                    trust_wrapper,
+                )
+            };
+            assert_eq!(cap(true), look_alike);
+            let capped = cap(false);
+            let (prefix, rest) = capped.split_at(capped.len() - look_alike.len());
+            assert_eq!(rest, look_alike.as_slice());
+            assert_eq!(prefix.first().map(String::as_str), Some("systemd-run"));
+            assert!(
+                prefix.contains(&format!("--slice={CPU_SLICE}")),
+                "{capped:?}"
+            );
+        }
+    }
+
     #[test]
     fn background_drops_the_per_pane_quota_but_keeps_slice_and_memory() {
         let l = limits(Some("8"), Some("24g"), Some("16"));

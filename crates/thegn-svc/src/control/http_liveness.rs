@@ -159,6 +159,7 @@ mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         };
         let admission = FeedAdmission::with_caps(1, 1);
         let slot = admission.admit(&ctx).unwrap();
@@ -222,6 +223,7 @@ mod tests {
             lead_confined: false,
             allow_topics: Vec::new(),
             admitted: None,
+            same_user_peer: false,
         };
         let admission = FeedAdmission::with_caps(1, 1);
         let slot = admission.admit(&ctx).unwrap();
