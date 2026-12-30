@@ -5364,6 +5364,19 @@ pub fn is_definite_exec_rejection(error: &anyhow::Error) -> bool {
     })
 }
 
+/// True when a failed exec open got an HTTP 404 for the upgrade: the sandbox no
+/// longer exists, so retrying the same id cannot succeed. Only the typed status
+/// counts, never a `404` in the message text.
+pub fn is_exec_target_missing(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(response))
+                if response.status().as_u16() == 404
+        )
+    })
+}
+
 fn exec_argv(spec: &ExecSpec) -> Result<Vec<String>> {
     let Some(cwd) = spec.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty()) else {
         return Ok(spec.argv.clone());
@@ -10323,6 +10336,20 @@ mod tests {
         assert_eq!(ws_scheme("http://localhost:8080"), "ws://localhost:8080");
         // Already a ws(s) base is left alone.
         assert_eq!(ws_scheme("wss://x/y"), "wss://x/y");
+    }
+
+    #[test]
+    fn only_a_typed_404_means_the_exec_target_is_missing() {
+        use tokio_tungstenite::tungstenite::{Error, http::Response};
+        let rejected = |status: u16| {
+            let response = Response::builder().status(status).body(None).unwrap();
+            anyhow::Error::from(Error::Http(response.into())).context("sprites: exec ws connect")
+        };
+        assert!(is_exec_target_missing(&rejected(404)));
+        for status in [401, 403, 408, 429, 500, 503] {
+            assert!(!is_exec_target_missing(&rejected(status)), "{status}");
+        }
+        assert!(!is_exec_target_missing(&anyhow!("404 Not Found")));
     }
 
     #[test]
