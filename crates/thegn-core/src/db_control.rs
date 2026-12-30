@@ -1871,7 +1871,11 @@ mod tests {
 
         assert!(replace("peer-b", 2_000).is_none(), "another endpoint");
         assert!(replace("peer-a", 10_000).is_none(), "expired code");
-        assert_eq!(pairing_by_id(&db, "tok-r"), token, "refusals change nothing");
+        assert_eq!(
+            pairing_by_id(&db, "tok-r"),
+            token,
+            "refusals change nothing"
+        );
 
         let replaced = replace("peer-a", 2_000).expect("same endpoint, still parked");
         let mut expected = token.clone();
