@@ -2813,6 +2813,25 @@ and provisioning SHALL continue so the sandbox can use its other substituters.
 - **THEN** the process is terminated, the warning reports the timeout without
   revealing cache credentials, and sandbox provisioning continues
 
+### Requirement: Sprites checkpoint and restore outlast the control timeout
+
+Sprites checkpoint create and restore requests SHALL have their own deadline of
+10 minutes, not the 30-second control timeout, and SHALL fail when the progress
+stream is silent for 2 minutes. When a restore request may have reached the
+provider but no result arrived, `thegn env restore` SHALL still re-verify a
+declared network policy and SHALL fail, reporting the sandbox's state as unknown.
+
+#### Scenario: A slow restore completes
+
+- **WHEN** the completion event arrives 40 seconds after the restore request
+- **THEN** the restore succeeds
+
+#### Scenario: A restore stops reporting
+
+- **WHEN** the restore stream is silent past the idle limit
+- **THEN** the network policy is re-verified and the restore is reported failed
+  with an unknown state
+
 ### Requirement: Sprite checkpoints are captured and spares recycle in place
 
 thegn SHALL persist the checkpoint id created at the end of sprite

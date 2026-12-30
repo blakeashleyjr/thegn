@@ -61,6 +61,11 @@ pub(crate) const CONTROL_GLOBAL_PRIORITY_RESERVE: usize = 2;
 pub(crate) const CONTROL_PER_AUTHORITY_PRIORITY_RESERVE: usize = 1;
 /// File contents use a separate, longer policy than metadata/control calls.
 pub(crate) const FILE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Checkpoint create and restore stream progress until they finish, so their
+/// deadline covers the whole operation on a large filesystem.
+const CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Longest silence allowed between two chunks of a checkpoint/restore stream.
+const CHECKPOINT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 pub(crate) const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
 const SPRITES2_LIST_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const TRANSFER_GLOBAL_CONCURRENCY: usize = 16;
@@ -92,10 +97,21 @@ pub(crate) async fn response_text(
 }
 
 pub(crate) async fn response_bytes(
+    response: reqwest::Response,
+    provider: &str,
+    operation: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    response_bytes_idle(response, provider, operation, limit, None).await
+}
+
+/// `response_bytes` that also fails when no chunk arrives within `idle`.
+async fn response_bytes_idle(
     mut response: reqwest::Response,
     provider: &str,
     operation: &str,
     limit: usize,
+    idle: Option<Duration>,
 ) -> Result<Vec<u8>> {
     if let Some(declared) = response.content_length()
         && declared > limit as u64
@@ -106,11 +122,23 @@ pub(crate) async fn response_bytes(
     }
 
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| redacted_transport_error(provider, operation, &error))?
-    {
+    loop {
+        let next = match idle {
+            Some(idle) => tokio::time::timeout(idle, response.chunk())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "{provider}: {operation} timed out: no stream event for {} seconds",
+                        idle.as_secs()
+                    )
+                })?,
+            None => response.chunk().await,
+        };
+        let Some(chunk) =
+            next.map_err(|error| redacted_transport_error(provider, operation, &error))?
+        else {
+            break;
+        };
         anyhow::ensure!(
             chunk.len() <= limit.saturating_sub(bytes.len()),
             "{provider}: {operation} response exceeded the {limit}-byte body limit"
@@ -119,6 +147,38 @@ pub(crate) async fn response_bytes(
     }
     Ok(bytes)
 }
+
+/// The text of a checkpoint/restore progress stream, bounded in size and in the
+/// silence between events.
+async fn operation_stream_text(
+    response: reqwest::Response,
+    provider: &str,
+    operation: &str,
+) -> Result<String> {
+    let bytes = response_bytes_idle(
+        response,
+        provider,
+        operation,
+        CONTROL_BODY_LIMIT,
+        Some(CHECKPOINT_IDLE_TIMEOUT),
+    )
+    .await?;
+    String::from_utf8(bytes)
+        .with_context(|| format!("{provider}: decode {operation} response text"))
+}
+
+/// A restore request that may have reached the provider but whose result never
+/// arrived: the sandbox may or may not have been rolled back.
+#[derive(Debug)]
+pub struct RestoreOutcomeUnknown(pub String);
+
+impl fmt::Display for RestoreOutcomeUnknown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl StdError for RestoreOutcomeUnknown {}
 
 /// A stable, value-free description of a failed provider HTTP exchange.
 ///
@@ -428,7 +488,8 @@ pub(crate) static CONTROL_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
     )
 });
 
-/// Bounds simultaneous long-running file transfers independently of control calls.
+/// Bounds simultaneous long-running operations (file transfers, checkpoint
+/// create and restore streams) independently of control calls.
 pub(crate) static TRANSFER_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
     ControlGate::new(
         TRANSFER_GLOBAL_CONCURRENCY,
@@ -3023,7 +3084,8 @@ impl ProviderCheckpoints for SpritesProvider {
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             self.prove_listed_sprite(id).await?;
-            let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+            // Held while the progress stream is read, so not a control permit.
+            let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
             let mut body = serde_json::Map::new();
             if let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) {
                 body.insert("comment".into(), l.into());
@@ -3033,7 +3095,7 @@ impl ProviderCheckpoints for SpritesProvider {
                 .post(self.checkpoint_create_url(id)?)
                 .bearer_auth(&self.token)
                 .headers(self.request_headers())
-                .timeout(CONTROL_TIMEOUT)
+                .timeout(CHECKPOINT_TIMEOUT)
                 .json(&serde_json::Value::Object(body))
                 .send()
                 .await
@@ -3045,7 +3107,7 @@ impl ProviderCheckpoints for SpritesProvider {
             if !status.is_success() {
                 return Err(anyhow!("sprites checkpoint failed ({status})"));
             }
-            let text = response_text(resp, "sprites", "POST /checkpoint").await?;
+            let text = operation_stream_text(resp, "sprites", "POST /checkpoint").await?;
             match Self::stream_outcome(&text) {
                 Err(error) => return Err(anyhow!("sprites checkpoint failed: {error}")),
                 Ok(false) => {
@@ -3120,7 +3182,7 @@ impl ProviderCheckpoints for SpritesProvider {
     fn restore<'a>(&'a self, id: &'a str, checkpoint: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.prove_listed_sprite(id).await?;
-            let permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+            let control_permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let checkpoint_resp = self
                 .client
                 .get(self.checkpoint_url(id, checkpoint)?)
@@ -3142,7 +3204,7 @@ impl ProviderCheckpoints for SpritesProvider {
             }
             if checkpoint_status == reqwest::StatusCode::NOT_FOUND {
                 return Err(anyhow!(
-                    "sprites: no checkpoint {checkpoint} on {id}; not restoring"
+                    "sprites: no checkpoint {checkpoint} on {id}; not restoring it"
                 ));
             }
             if checkpoint_status.is_success() {
@@ -3169,9 +3231,10 @@ impl ProviderCheckpoints for SpritesProvider {
                     "sprites: checkpoint check failed ({checkpoint_status})"
                 ));
             }
+
             let (scope, before, record) = Box::pin(self.begin_restore(id)).await?;
+            drop(control_permit);
             let outcome = Box::pin(self.post_restore(id, checkpoint)).await;
-            drop(permit);
             match outcome {
                 Ok(()) => Box::pin(self.reclaim_restored(&scope, &record)).await,
                 Err(RestoreFailure { refused, error }) => {
@@ -3237,7 +3300,7 @@ impl SpritesProvider {
         Ok((scope, before, record))
     }
 
-    /// Send the restore itself. The caller holds the control permit.
+    /// Send the restore itself under the transfer gate.
     async fn post_restore(
         &self,
         id: &str,
@@ -3249,38 +3312,46 @@ impl SpritesProvider {
         };
         let unknown = |error| RestoreFailure {
             refused: false,
-            error,
+            error: anyhow::Error::new(RestoreOutcomeUnknown(format!("{error:#}"))),
         };
         let url = self.restore_url(id, checkpoint).map_err(refused)?;
+        let _permit = TRANSFER_GATE
+            .acquire(&self.authority().map_err(refused)?)
+            .await
+            .map_err(refused)?;
         let resp = self
             .client
             .post(url)
             .bearer_auth(&self.token)
             .headers(self.request_headers())
-            .timeout(CONTROL_TIMEOUT)
+            .timeout(CHECKPOINT_TIMEOUT)
             .send()
             .await
             .map_err(|error| {
-                unknown(redacted_transport_error(
+                let failure = redacted_transport_error(
                     "sprites",
                     "POST /checkpoints/{id}/restore",
                     &error,
-                ))
+                );
+                if error.is_connect() || error.is_builder() {
+                    refused(failure)
+                } else {
+                    unknown(failure)
+                }
             })?;
         let status = resp.status();
         if self.api_version == 2 && status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(refused(anyhow::Error::new(sprites_rate_limit(
-                &resp, "restore",
-            ))));
+            return Err(refused(anyhow::Error::new(sprites_rate_limit(&resp, "restore"))));
         }
         if !status.is_success() {
-            // A 5xx may still have restored it.
-            return Err(RestoreFailure {
-                refused: status.is_client_error(),
-                error: anyhow!("sprites restore failed ({status})"),
+            let error = anyhow!("sprites restore failed ({status})");
+            return Err(if status.is_client_error() {
+                refused(error)
+            } else {
+                unknown(error)
             });
         }
-        let text = response_text(resp, "sprites", "POST /checkpoints/{id}/restore")
+        let text = operation_stream_text(resp, "sprites", "POST /checkpoints/{id}/restore")
             .await
             .map_err(unknown)?;
         match Self::stream_outcome(&text) {

@@ -150,6 +150,8 @@ Sprites checkpoint, thegn reads the checkpoint: a missing one (404) refuses with
 "no checkpoint", a non-empty `health` refuses as unhealthy, and any other failed
 read refuses too, so nothing is rolled back to a checkpoint that is gone or
 broken.
+A Sprites checkpoint or restore may run for up to 10 minutes, and fails sooner if its progress stream is silent for 2 minutes.
+If a restore does not report a result, `thegn env restore` still checks the network policy, then fails and says the sandbox's state is unknown.
 
 With `auto_checkpoint = true`, closing a worktree checkpoints its sprite only
 when files changed since the last automatic checkpoint. Temporary files, `/run`
