@@ -1580,6 +1580,34 @@ fn paste_reads_the_clipboard_and_brackets_when_asked() {
 }
 
 #[test]
+fn the_touch_paste_key_reads_the_clipboard_and_releases_ctrl() {
+    use crate::surfaces::{SurfaceHit, TouchKey};
+    fn press(a: &mut App, key: TouchKey) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        let hit = Hit::Surface(SurfaceHit::TouchKey(key));
+        let taken = a.surface_press(hit, PointerButton::Left, &mut fx);
+        assert!(taken, "the pane below never sees the press");
+        fx
+    }
+    let mut a = app();
+    a.update(UiEvent::Action(UiAction::NewSession));
+    // The row is not shown without a touch device: nothing is read.
+    let fx = press(&mut a, TouchKey::Paste);
+    assert!(fx.is_empty(), "{fx:?}");
+
+    a.update(UiEvent::TouchDevice(true));
+    assert!(a.touch_accessory_visible());
+    press(&mut a, TouchKey::Control);
+    assert!(a.touch_control);
+    let fx = press(&mut a, TouchKey::Paste);
+    assert!(
+        fx.iter().any(|e| matches!(e, Effect::ReadClipboard)),
+        "{fx:?}"
+    );
+    assert!(!a.touch_control, "Ctrl does not stay latched after a paste");
+}
+
+#[test]
 fn zoom_changes_the_font_and_resizes_each_interactive_pane_once() {
     let mut a = app();
     a.update(UiEvent::Action(UiAction::NewSession));

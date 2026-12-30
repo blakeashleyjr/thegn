@@ -123,6 +123,12 @@ fn on_loop_thread() -> bool {
     LOOP_THREAD.get() == Some(&std::thread::current().id())
 }
 
+/// Report a file-backed open that is about to happen, before it creates a
+/// directory or a file. Only the remote-mode tripwire listens.
+pub fn note_attempt(location: &'static Location<'static>) {
+    crate::remote_tripwire::note(crate::remote_tripwire::Forbidden::DbOpen, location);
+}
+
 /// Record one completed `Db::open` of `micros`, if it happened on the loop.
 ///
 /// Takes the duration rather than timing internally so the caller brackets

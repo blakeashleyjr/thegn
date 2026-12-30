@@ -31,7 +31,11 @@ pub mod keys;
 pub mod layout;
 pub mod live;
 pub mod loop_core;
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(
+    target_os = "ios",
+    target_os = "android",
+    all(test, not(target_arch = "wasm32"))
+))]
 mod mobile;
 pub mod model;
 pub mod net;

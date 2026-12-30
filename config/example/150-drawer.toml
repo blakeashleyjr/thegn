@@ -1,0 +1,45 @@
+# Bottom file-manager drawer (hidden by default; toggle with Ctrl+Alt+f or
+# Alt+y). Runs a pinned, bundled yazi with its own config kept separate from the
+# system. Inside the drawer, `q` closes it and `<C-e>` opens the hovered file.
+[drawer]
+# File-manager provider (the seam kind): "yazi" (default, fully integrated),
+# "custom" (runs `command` below with no integrations), or the reserved "lf" /
+# "broot" (accepted but not implemented in this build; `config validate
+# --strict` rejects them). Leave unset to infer: a non-empty `command` means
+# "custom", otherwise the pinned yazi — so existing configs keep working. An
+# explicit kind = "yazi" beside a `command` is ambiguous (the command wins;
+# `thegn doctor` says so). Only yazi gets git-status, accent theming, the
+# private config home, the image-preview policy and the drawer control channel.
+# kind = "yazi"
+# File manager to run. Empty = the bundled, pinned yazi. A non-empty value with
+# no explicit kind selects the "custom" provider (split on whitespace into argv).
+command = ""
+# yazi config dir (YAZI_CONFIG_HOME). Empty = a private ~/.thegn/yazi, seeded
+# with thegn's bundled config and recolored to match [theme] accent. Use
+# "system" to point at your own ~/.config/yazi instead, or give an explicit path.
+config_home = ""
+# Drawer geometry. height: "35%" or a row count. width: "full" | "center".
+height = "35%"
+width = "full"
+# Image previews are off by default in the bundled/private yazi config. Text/code
+# previews remain on. With config_home = "system", thegn does not rewrite your
+# yazi config, so containment below is still the safety net.
+image_previews = false
+# Show git status as a linemode in the drawer (added/modified/deleted/etc.).
+# Seeds the bundled git.yazi plugin into the private config and registers it as a
+# fetcher; set false to remove it. Ignored with config_home = "system".
+git_status = true
+# Run yazi and preview helper children in a bounded user systemd scope when
+# systemd-run is available. Empty limit strings omit that property.
+contain = true
+memory_max = "2G"
+memory_swap_max = "512M"
+cpu_quota = "200%"
+# Hidden-drawer keepalive: pool_limit caps how many hidden yazi panes are kept
+# warm (oldest evicted past the limit; 0 = hide kills the pane). prewarm spawns a
+# hidden drawer for the ACTIVE worktree so even the first open is instant — on by
+# default (one memory-capped yazi at a time); set false to never spawn an
+# unopened yazi.
+pool_limit = 1
+prewarm = true
+

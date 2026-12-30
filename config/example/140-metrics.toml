@@ -1,0 +1,39 @@
+# Prometheus scrape targets for the sidebar METRICS section. thegn scrapes
+# each /metrics endpoint directly; no Prometheus server is required. Values are
+# filtered by the allowlist below before reaching the UI.
+[metrics]
+interval_secs = 5        # Scrape interval in seconds (THEGN_METRICS_INTERVAL_SECS)
+timeout_ms = 500         # Request timeout in milliseconds
+max_body_bytes = 1048576 # Max response size (1 MiB)
+# (kebab-case spellings — interval-secs, timeout-ms, max-body-bytes — are
+# accepted as aliases.)
+
+# Example: monitor a local model-proxy service (a Prometheus HTTP scrape — the
+# default kind).
+# [[metrics.targets]]
+# name = "model-proxy"
+# url = "http://127.0.0.1:9091/metrics"
+# metrics = [
+#   "http_requests_total",
+#   "process_resident_memory_bytes",
+#   "model_proxy_active_requests",
+#]
+# labels = { instance = "local" } # optional exact-match labels
+
+# Command collector: run an argv (NO shell) and parse its stdout as Prometheus
+# text format. Anything that can print that format becomes a metrics target —
+# e.g. a vendor GPU tool with no HTTP endpoint. Runs on the same off-thread
+# supervisor at `interval_secs`, with `timeout_ms` and `max_body_bytes` applied
+# to the command exactly as to a scrape; a hung/failing collector marks its
+# target errored and never blocks the others or the UI.
+#
+# GLOBAL CONFIG ONLY: a command collector is a config-driven code-execution door,
+# so a repo/workspace `.thegn.*` overlay cannot define one — an overlay that tries
+# is rejected at load with a warning. A collector needing a secret reads it from
+# its own environment, never from thegn config.
+# [[metrics.targets]]
+# name = "gpu-vendor-x"
+# kind = "command"                    # default is "prometheus"
+# command = ["vendor-smi", "--prometheus"]   # argv[0] is the program, no shell
+# metrics = ["vendorx_gpu_busy"]      # same allowlist filter as a scrape
+
