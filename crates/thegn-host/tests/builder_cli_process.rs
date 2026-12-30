@@ -36,7 +36,7 @@ running=0
 queued=0
 if [ "$BUILDER_FIXTURE_MODE" = busy ]; then running=1; queued=2; fi
 if [ "$BUILDER_FIXTURE_MODE" = floor ]; then mem=1024; fi
-printf '%s\n' 'NPROC=8' 'MEM_TOTAL_KB=16777216' "MEM_AVAIL_KB=$mem" 'LOAD1_MILLI=1200' 'DISK_FREE=4294967296' 'CONTAINERS=0' "RUNNING=$running" "QUEUED=$queued"
+printf '%s\n' 'NPROC=8' 'MEM_TOTAL_KB=16777216' "MEM_AVAIL_KB=$mem" 'LOAD1_MILLI=1200' 'DISK_FREE=21474836480' 'CONTAINERS=0' "RUNNING=$running" "QUEUED=$queued"
 "##,
         )
         .unwrap();

@@ -170,7 +170,7 @@ mod tests {
         let cli = parse(&["thegn", "env", "restore", "cp1", "/x"]).unwrap();
         match cli.command.unwrap() {
             crate::Command::Env {
-                action: cmd::env::Action::Restore { id, target },
+                action: cmd::env::Action::Restore { id, target, .. },
             } => {
                 assert_eq!(id, "cp1");
                 assert_eq!(target.get().as_deref(), Some("/x"));

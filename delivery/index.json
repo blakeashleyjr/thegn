@@ -2194,6 +2194,18 @@
       "summary": "Expose zone choices and membership through control API; GUI parity and Mac verification remain."
     },
     {
+      "change": "enforce-own-prs-merge-gate",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4107",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Require fresh authorship proof before PR queue merge and auto-merge writes."
+    },
+    {
       "change": "extend-localization-surfaces",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3606,9 +3618,13 @@
       "change": "recover-sprites-across-instances",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
-      "owners": [],
-      "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
-      "summary": "A sprite created by another thegn instance on the same account is adopted on reattach from its creation marker, without a manual env adopt.",
+      "owners": [
+        {
+          "issue": "THE-4663",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "A sprite created by another thegn instance on the same account is adopted on reattach from its creation marker, without a manual env adopt; the previous owner can then neither delete nor restamp it.",
       "delivered_at": "2026-11-25"
     },
     {
@@ -4794,9 +4810,13 @@
         {
           "issue": "THE-3710",
           "project": "Distribution & Release Readiness"
+        },
+        {
+          "issue": "THE-4634",
+          "project": "Distribution & Release Readiness"
         }
       ],
-      "summary": "Build a versioned host-neutral server OCI image with supervised startup and a host-selected registry publication target."
+      "summary": "Build a versioned host-neutral server OCI image with supervised startup, secrets kept out of process environments, and a host-selected registry publication target."
     },
     {
       "change": "the-3721-server-operations",
@@ -4833,6 +4853,19 @@
         }
       ],
       "summary": "Harden the AWS EC2 host recipe; private readiness qualification and live AWS deployment remain open."
+    },
+    {
+      "change": "the-4074-approval-detail-modal",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-4074",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Approvals are decided from a detail modal without a timer, and unverified requests can only be rejected from the panel.",
+      "delivered_at": "2026-12-30"
     },
     {
       "change": "the-527-s1-s1-version-warm-spares",

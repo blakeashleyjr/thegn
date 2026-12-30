@@ -37,6 +37,8 @@ pub(super) struct DiskWtRow {
     /// Age of the cached measurement in seconds, `None` when unknown/unstamped.
     pub age_secs: Option<u64>,
     pub measured_at_secs: Option<u64>,
+    /// The checkout lives on another machine, so `x` cannot clean it from here.
+    pub remote: bool,
 }
 
 /// Everything the overlay hands the renderer for one tab. A struct rather than a
@@ -159,6 +161,7 @@ pub(super) fn worktree_disk_rows(model: &FrameModel, now_secs: u64) -> Vec<DiskW
                 target_bytes: (*target).max(0) as u64,
                 age_secs,
                 measured_at_secs,
+                remote: model.sidebar_status.disk_remote.contains(path),
             }
         })
         .collect();

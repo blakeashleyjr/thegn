@@ -4295,6 +4295,32 @@ pub(crate) fn verify_v149_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v151: `agent_dispatches.launch_backend` and `.launch_env`, the backend and
+/// execution env names of the current run. They are written together with
+/// `native_session_id` and only read when that is set (THE-4640). Names only,
+/// never environment values. Additive and idempotent.
+pub(crate) fn migrate_v151(conn: &Connection) -> Result<()> {
+    for column in ["launch_backend", "launch_env"] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} TEXT"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Verify the v151 columns before the version stamp.
+pub(crate) fn verify_v151_schema(conn: &Connection) -> Result<()> {
+    if let Some(column) =
+        first_missing_column(conn, "agent_dispatches", &["launch_backend", "launch_env"])
+    {
+        bail!("schema v151 migration did not add agent_dispatches.{column}");
+    }
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -10066,6 +10092,38 @@ mod tests {
         super::migrate_v147(&conn).unwrap();
         super::migrate_v147(&conn).unwrap();
         super::verify_v147_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn open_at_upgrades_a_v149_roster_without_launch_facts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let row_id = {
+            let db = Db::open_at(&path).unwrap();
+            let row_id = db
+                .put_agent_dispatch(crate::issue::NewDispatch::new(
+                    "linear:THE-4640",
+                    "/wt/legacy",
+                    "claude",
+                ))
+                .unwrap();
+            assert!(db.bind_dispatch_session(row_id, "s-legacy").unwrap());
+            db.conn()
+                .execute_batch(
+                    "ALTER TABLE agent_dispatches DROP COLUMN launch_backend;
+                     ALTER TABLE agent_dispatches DROP COLUMN launch_env;
+                     PRAGMA user_version=149;",
+                )
+                .unwrap();
+            assert!(super::verify_v151_schema(db.conn()).is_err());
+            row_id
+        };
+
+        let upgraded = Db::open_at(&path).unwrap();
+        super::verify_v151_schema(upgraded.conn()).unwrap();
+        super::migrate_v151(upgraded.conn()).unwrap();
+        let run = upgraded.dispatch_run_ref(row_id).unwrap().unwrap();
+        assert_eq!(upgraded.dispatch_resume_command(&run).unwrap(), None);
     }
 
     #[test]

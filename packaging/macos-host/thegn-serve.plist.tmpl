@@ -43,8 +43,9 @@
   <!-- Back off between restarts so a crash loop cannot spin the CPU. -->
   <key>ThrottleInterval</key>
   <integer>10</integer>
+  <!-- The server hosts interactive panes, agents and builds, so not Background, which launchd resource-limits. -->
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
   <key>ExitTimeOut</key>
   <integer>30</integer>
   <key>Umask</key>

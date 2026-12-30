@@ -996,7 +996,9 @@ impl ProcSignal {
 }
 
 mod signal_identity;
-pub use signal_identity::{ProcStart, SignalError, process_start_ticks, signal_identity};
+pub use signal_identity::{
+    ProcStart, ProcessIdentity, SignalError, process_start_ticks, signal_identity,
+};
 mod priority;
 pub(crate) use priority::{
     IONICE_SUPPORTED, IoClass, PriorityError, current_nice, get_ioprio, get_nice, set_ioprio,
@@ -1151,6 +1153,9 @@ pub(crate) mod gate_path;
 /// Descriptor-relative no-symlink open for a regular file beneath a root.
 pub(crate) mod open_beneath;
 pub(crate) mod private_fs;
+
+/// Secrets passed through an inherited descriptor instead of the environment.
+pub(crate) mod secret_handoff;
 
 /// Private custody of the merge queue's temp bundle (per-OS exclusive creation
 /// and identity-verified cleanup); `merge_remote.rs` stays platform-free.

@@ -289,7 +289,8 @@ mod db_open_memo;
 /// v149: lead_events, the Lead control-call log behind `thegn lead log` (THE-4058).
 /// v150: reconcile both independent v149 additions so databases from either lane
 /// receive both schemas when opened after the merge.
-pub const SCHEMA_VERSION: i64 = 150;
+/// v151: agent_dispatches.launch_backend + launch_env, recorded with native_session_id at launch (THE-4640).
+pub const SCHEMA_VERSION: i64 = 151;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1972,6 +1973,24 @@ fn shared_db_path(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// Run SQLite's `quick_check` on `conn` and refuse a corrupt database with the
+/// recovery guidance. This is the uncached scan: callers decide whether to
+/// memoize it.
+fn check_integrity(conn: &Connection, file: &Path) -> Result<()> {
+    #[cfg(test)]
+    db_open_memo::count_integrity_check();
+    let verdict: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .with_context(|| format!("check state database integrity at {}", file.display()))?;
+    if verdict != "ok" {
+        anyhow::bail!(
+            "state database at {} is corrupt (quick_check: {verdict}); preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
     // These errors already carry the exact refusal and remedy. Wrapping them
     // would make ordinary `Display` show only generic open guidance and hide
@@ -2388,6 +2407,13 @@ impl Db {
         Self::open_read_only_at(&db_path())
     }
 
+    /// Run an uncached `quick_check` on this connection. Diagnostic and
+    /// maintenance commands call this after opening, because the per-process
+    /// memo used by ordinary opens never applies to them. It only reads.
+    pub fn verify_integrity(&self, file: &std::path::Path) -> Result<()> {
+        check_integrity(&self.conn, file)
+    }
+
     /// Read the current state DB without creating, migrating, pruning, or
     /// changing its journal mode.
     #[track_caller]
@@ -2517,26 +2543,32 @@ impl Db {
             );
         }
 
-        // Schema verification can be memoized, but `quick_check` must run on
-        // every open: another process can corrupt a data page in place while
-        // leaving the schema stamp readable.
+        // Schema-shape probes and `quick_check` are each memoized per
+        // `VerificationKey` (freshly resolved identity of the opened file + schema
+        // version + schema cookie), once per process. The key comes from the opened
+        // path, never the cached lease path, so a retargeted alias cannot borrow the
+        // previous file's memo. Full-init and migration opens, unshared paths and
+        // files without a reliable identity have no key and are checked on every
+        // open. In-place page corruption that leaves the schema cookie unchanged is
+        // detected by the next process (deliberate: THE-4144; quick_check reads
+        // every page and Db::open is called on hot paths).
         let verification_key = if open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && shared_path.is_some()
         {
             let schema_cookie: i64 =
                 conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-            shared_path.and_then(|path| {
-                db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
-            })
+            filesystem_path
+                .filter(|file| !file.as_os_str().is_empty())
+                .and_then(|file| {
+                    db_open_memo::VerificationKey::for_path(file, SCHEMA_VERSION, schema_cookie)
+                })
         } else {
             None
         };
-        let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
-            && ver == SCHEMA_VERSION
-            && verification_key
-                .as_ref()
-                .is_some_and(db_open_memo::is_verified);
+        let schema_verified = verification_key
+            .as_ref()
+            .is_some_and(db_open_memo::is_verified);
 
         if let Some(file) = filesystem_path.filter(|file| !file.as_os_str().is_empty()) {
             let metadata = std::fs::metadata(file).with_context(|| {
@@ -2546,18 +2578,20 @@ impl Db {
                 )
             })?;
             if metadata.len() > 0 {
-                #[cfg(test)]
-                db_open_memo::count_integrity_check();
-                let verdict: String = conn
-                    .query_row("PRAGMA quick_check", [], |row| row.get(0))
-                    .with_context(|| {
-                        format!("check state database integrity at {}", file.display())
-                    })?;
-                if verdict != "ok" {
-                    anyhow::bail!(
-                        "state database at {} is corrupt (quick_check: {verdict}); preserve it and restore a verified pre-migration backup from the same directory. See docs/help/upgrading-and-uninstalling.md",
-                        file.display()
-                    );
+                match &verification_key {
+                    Some(key) => db_open_memo::verify_integrity_once(key, || {
+                        check_integrity(&conn, file)?;
+                        // Memoize only if the path still names the identity that
+                        // was keyed before the scan.
+                        Ok(db_open_memo::VerificationKey::for_path(
+                            file,
+                            SCHEMA_VERSION,
+                            key.schema_cookie(),
+                        )
+                        .as_ref()
+                            == Some(key))
+                    })?,
+                    None => check_integrity(&conn, file)?,
                 }
             }
             if ver == 0 && metadata.len() > 0 {
@@ -2719,6 +2753,7 @@ impl Db {
                     crate::db_migrate::verify_v148_schema(&conn)?;
                     crate::db_migrate::verify_v149_schema(&conn)?;
                     crate::db_lead_events::verify_v149_schema(&conn)?;
+                    crate::db_migrate::verify_v151_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3503,6 +3538,7 @@ impl Db {
         crate::db_migrate::migrate_v148(&conn)?;
         crate::db_migrate::migrate_v149(&conn)?;
         crate::db_lead_events::migrate_v149(&conn)?;
+        crate::db_migrate::migrate_v151(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3646,6 +3682,7 @@ impl Db {
             crate::db_migrate::verify_v148_schema(&conn)?;
             crate::db_migrate::verify_v149_schema(&conn)?;
             crate::db_lead_events::verify_v149_schema(&conn)?;
+            crate::db_migrate::verify_v151_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
