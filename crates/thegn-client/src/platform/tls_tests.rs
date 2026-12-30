@@ -84,8 +84,30 @@ impl Daemon {
     }
 }
 
+/// Replies that [`serve`] follows with a bare TCP close, without the TLS
+/// `close_notify`: path, bytes, and whether the framing shows the reply is whole.
+const ABRUPT: [(&str, &str, bool); 4] = [
+    (
+        "/abrupt/length",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        true,
+    ),
+    (
+        "/abrupt/chunked",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        true,
+    ),
+    (
+        "/abrupt/truncated",
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}",
+        false,
+    ),
+    ("/abrupt/unframed", "HTTP/1.1 200 OK\r\n\r\n{}", false),
+];
+
 /// One connection: `/v1/events` upgrades to a WebSocket that echoes one
-/// message; anything else is answered with the request's own head as the body.
+/// message; an [`ABRUPT`] path gets its reply and no TLS shutdown; anything else
+/// is answered with the request's own head as the body.
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, seen: &AtomicUsize) {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -119,6 +141,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, seen: &AtomicUsize)
             tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
         let message = ws.next().await.unwrap().unwrap();
         ws.send(message).await.unwrap();
+        return;
+    }
+    let path = text.split(' ').nth(1).unwrap();
+    if let Some((_, reply, _)) = ABRUPT.iter().find(|(p, ..)| *p == path) {
+        io.write_all(reply.as_bytes()).await.unwrap();
+        io.flush().await.unwrap();
+        // Dropping the stream closes TCP; only `shutdown` sends `close_notify`.
         return;
     }
     let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", head.len());
@@ -172,6 +201,28 @@ async fn http_and_websocket_work_over_tls_with_a_trusted_ca() {
         let mut ws = transport.websocket("/v1/events".into()).await.unwrap();
         ws.send(WsOutgoing::Text("ping".into())).await.unwrap();
         assert!(matches!(ws.recv().await, WsIncoming::Text(t) if t == "ping"));
+    }
+}
+
+#[tokio::test]
+async fn a_close_without_close_notify_keeps_only_a_complete_framed_reply() {
+    let daemon = Daemon::spawn("localhost").await;
+    let transport = daemon.trusted("https", "localhost");
+    for (path, _, whole) in ABRUPT {
+        let request = HttpRequest {
+            path: path.into(),
+            ..sessions()
+        };
+        match transport.request(request).await {
+            Ok(reply) => {
+                assert!(whole, "{path}: a possibly truncated reply was accepted");
+                assert_eq!((reply.status, reply.body), (200, b"{}".to_vec()), "{path}");
+            }
+            Err(e) => {
+                assert!(!whole, "{path}: {e}");
+                assert!(matches!(e, ClientError::Transport(_)), "{path}: {e}");
+            }
+        }
     }
 }
 

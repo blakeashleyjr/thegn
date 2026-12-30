@@ -1118,13 +1118,24 @@ mod tests {
     }
 
     #[test]
-    fn an_https_origin_is_accepted_without_the_plaintext_flag() {
+    fn an_https_origin_needs_a_build_with_tls_not_the_plaintext_flag() {
         let a = parse(&argv("--connect https://host")).unwrap();
         assert_eq!(a.connect.as_deref(), Some("https://host"));
         assert!(!a.allow_plaintext_remote);
-        assert_eq!(check_remote("https://host", false), Ok(()));
-        assert_eq!(check_remote("https://box.example:8443", false), Ok(()));
-        assert_eq!(check_remote("wss://host", false), Ok(()));
+        // Cargo.toml enables TLS on every native target but these two. Keyed on
+        // the target, not on `NATIVE_TLS`, so a desktop build that lost the
+        // feature fails here.
+        let tls_free = cfg!(any(target_os = "ios", target_os = "android"));
+        for origin in ["https://host", "https://box.example:8443", "wss://host"] {
+            if tls_free {
+                for allow_plaintext in [false, true] {
+                    let refused = check_remote(origin, allow_plaintext).unwrap_err();
+                    assert!(refused.contains("needs TLS"), "{refused}");
+                }
+            } else {
+                assert_eq!(check_remote(origin, false), Ok(()));
+            }
+        }
         assert!(check_remote("https://host/path", false).is_err());
         assert!(check_remote("not a url", true).is_err());
     }

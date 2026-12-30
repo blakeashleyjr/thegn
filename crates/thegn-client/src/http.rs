@@ -63,6 +63,23 @@ fn invalid(msg: impl Into<String>) -> ClientError {
 /// Parse a complete response (everything read until EOF).
 #[cfg(not(target_arch = "wasm32"))] // byte-stream framing: the browser uses fetch
 pub(crate) fn decode_response(raw: &[u8]) -> Result<HttpResponse, ClientError> {
+    parse_response(raw).map(|(response, _)| response)
+}
+
+/// Parse what arrived before the stream failed, when the response's own framing
+/// proves that nothing is missing. `None` for a truncated response, and for one
+/// delimited by the close: without a clean EOF its end is unknown.
+#[cfg(not(target_arch = "wasm32"))] // byte-stream framing: the browser uses fetch
+pub(crate) fn decode_framed_response(raw: &[u8]) -> Option<HttpResponse> {
+    match parse_response(raw) {
+        Ok((response, true)) => Some(response),
+        _ => None,
+    }
+}
+
+/// The response in `raw`, and whether its framing (rather than EOF) ends it.
+#[cfg(not(target_arch = "wasm32"))] // byte-stream framing: the browser uses fetch
+fn parse_response(raw: &[u8]) -> Result<(HttpResponse, bool), ClientError> {
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -113,7 +130,9 @@ pub(crate) fn decode_response(raw: &[u8]) -> Result<HttpResponse, ClientError> {
     } else {
         rest.to_vec()
     };
-    Ok(HttpResponse { status, body })
+    // 204 and 304 never have a body, so their headers are the whole message.
+    let framed = chunked || length.is_some() || matches!(status, 204 | 304);
+    Ok((HttpResponse { status, body }, framed))
 }
 
 #[cfg(not(target_arch = "wasm32"))] // byte-stream framing: the browser uses fetch
@@ -234,6 +253,37 @@ mod tests {
         assert_eq!((r.status, r.body), (404, b"abcde".to_vec()));
         let r = decode_response(b"HTTP/1.0 204 No Content\r\nX: y\r\n\r\nrest").unwrap();
         assert_eq!((r.status, r.body), (204, b"rest".to_vec()));
+    }
+
+    #[test]
+    fn only_a_complete_self_delimited_response_survives_a_failed_read() {
+        let complete: [(&[u8], &[u8]); 3] = [
+            (
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi",
+                b"hi",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+                b"hi",
+            ),
+            (b"HTTP/1.1 204 No Content\r\n\r\n", b""),
+        ];
+        for (raw, body) in complete {
+            assert_eq!(decode_framed_response(raw).unwrap().body, body);
+        }
+        for raw in [
+            &b""[..],
+            b"HTTP/1.1 200 OK\r\ncontent-le",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nhi",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n",
+            b"HTTP/1.1 200 OK\r\n\r\nhi",
+        ] {
+            assert!(
+                decode_framed_response(raw).is_none(),
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 
     #[test]

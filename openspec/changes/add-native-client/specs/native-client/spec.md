@@ -378,8 +378,9 @@ MUST resynchronize panes from a fresh snapshot and views from fresh topic
 snapshots. It MUST refuse a non-loopback plaintext origin and say why.
 The desktop client MUST accept an `https://` or `wss://` origin for both HTTP
 and WebSocket traffic, MUST verify the server certificate against trusted roots
-and the origin's host before it sends anything, and MUST NOT offer a way to skip
-that verification. A native build without TLS MUST refuse such an origin.
+and the origin's host before it sends any HTTP request or WebSocket upgrade, and
+MUST NOT offer a way to skip that verification. A native build without TLS MUST
+refuse such an origin.
 The shared client MUST replay only sequenced typed input whose original age is
 within the input TTL measured by a clock that advances while the machine is
 suspended, using the same sequence so the daemon applies it at most once. Paste
@@ -411,6 +412,13 @@ for that logical operation; unkeyed mutations MUST NOT be retried.
 
 - **WHEN** the server's certificate is untrusted or names another host
 - **THEN** the client refuses the connection and never sends the bearer token
+
+#### Scenario: A TLS peer closes without a close_notify
+
+- **WHEN** the server closes TCP after its HTTP reply without a TLS
+  `close_notify`
+- **THEN** the client accepts the reply only when its `Content-Length` or chunked
+  framing, or a status that has no body, shows that it is complete
 
 #### Scenario: A lost input acknowledgement
 

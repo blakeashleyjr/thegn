@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::client::Endpoint;
 use crate::error::ClientError;
-use crate::http::{decode_response, encode_request};
+use crate::http::{decode_framed_response, decode_response, encode_request};
 use crate::platform::{WebOrigin, check_bearer_token};
 use crate::transport::{
     BoxFuture, HttpRequest, HttpResponse, Transport, WsConnection, WsIncoming, WsOutgoing,
@@ -262,15 +262,18 @@ pub(super) async fn exchange_over(
         .map_err(|e| ClientError::Transport(format!("send request: {e}")))?;
     let mut raw = Vec::new();
     let cap = max_response as u64 + 1;
-    (&mut io)
-        .take(cap)
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|e| ClientError::Transport(format!("read response: {e}")))?;
+    let read = (&mut io).take(cap).read_to_end(&mut raw).await;
     if raw.len() > max_response {
         return Err(ClientError::InvalidResponse(format!(
             "response exceeds {max_response} bytes"
         )));
+    }
+    if let Err(e) = read {
+        // A TLS peer may close TCP without a `close_notify`, which rustls
+        // reports as an error after the data. The reply still counts when its
+        // own framing shows it is whole; anything else may be truncated.
+        return decode_framed_response(&raw)
+            .ok_or_else(|| ClientError::Transport(format!("read response: {e}")));
     }
     decode_response(&raw)
 }
