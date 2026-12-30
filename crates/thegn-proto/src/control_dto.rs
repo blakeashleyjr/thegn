@@ -2191,10 +2191,9 @@ mod program_tests {
 
         // The provenance marker belongs to the server: a request can neither
         // carry it nor learn of it.
-        let claimed: OpenSpec = serde_json::from_str(
-            r#"{"argv":["sh"],"rows":24,"cols":80,"remote_composed":true}"#,
-        )
-        .unwrap();
+        let claimed: OpenSpec =
+            serde_json::from_str(r#"{"argv":["sh"],"rows":24,"cols":80,"remote_composed":true}"#)
+                .unwrap();
         assert!(!claimed.remote_composed);
         let marked = serde_json::to_value(OpenSpec {
             remote_composed: true,

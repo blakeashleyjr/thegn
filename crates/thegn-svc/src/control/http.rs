@@ -1107,8 +1107,7 @@ pub(super) async fn authenticate(
     };
     // The transport's own answer, whatever `[serve] local_admin` says; only the
     // implicit admin below also needs that setting.
-    let same_user_peer =
-        auth::implicit_local_admin(true, state.daemon_euid, headers.peer.as_ref());
+    let same_user_peer = auth::implicit_local_admin(true, state.daemon_euid, headers.peer.as_ref());
     let in_process = token.is_none() && state.local_admin && same_user_peer;
     // An admitted capability only ever rides an in-process dispatch. If one
     // shows up on any other path, refuse rather than guess: the ctx below would

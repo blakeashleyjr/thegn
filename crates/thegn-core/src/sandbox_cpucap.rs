@@ -1801,13 +1801,8 @@ fn wrap_reporting_inner(
                 background_wrap_outcome(false, true, false, false, false),
             );
         }
-        let nice_wrapped = background_cap(
-            limits,
-            argv.clone(),
-            CpuCap::NiceSoft,
-            None,
-            trust_wrapper,
-        );
+        let nice_wrapped =
+            background_cap(limits, argv.clone(), CpuCap::NiceSoft, None, trust_wrapper);
         return (
             nice_wrapped,
             background_wrap_outcome(false, true, false, false, false),

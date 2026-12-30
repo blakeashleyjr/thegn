@@ -822,7 +822,10 @@ async fn a_remote_argv_that_looks_capped_still_gets_the_servers_cap() {
             "{capped:?}"
         );
     }
-    assert_eq!(local, &look_alike, "a launch composed here is not wrapped twice");
+    assert_eq!(
+        local, &look_alike,
+        "a launch composed here is not wrapped twice"
+    );
 }
 
 #[tokio::test]
