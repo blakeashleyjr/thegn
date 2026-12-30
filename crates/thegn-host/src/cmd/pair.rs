@@ -64,6 +64,9 @@ pub enum PairAction {
         /// Also allow listing and answering approvals in these worktrees.
         #[arg(long)]
         approvals: bool,
+        /// Also allow listing these worktrees' notifications and marking them read.
+        #[arg(long)]
+        inbox: bool,
         /// Human label shown in `pair list` and approval prompts.
         #[arg(long, default_value = "")]
         label: String,
@@ -377,6 +380,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             worktree,
             workspace,
             approvals,
+            inbox,
             label,
             ttl_mins,
             endpoint_id,
@@ -419,6 +423,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             } else {
                 policy
             };
+            let policy = if inbox { policy.with_inbox() } else { policy };
             minted.row.device_policy = Some(policy.to_json()?);
             // Never an HTTP link: a phone code redeems only over Iroh.
             let prepared =
@@ -429,6 +434,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             outln!("worktrees  : {}", policy.worktrees.join(", "));
             outln!("workspaces : {}", policy.workspaces.join(", "));
             outln!("approvals  : {}", approvals);
+            outln!("inbox      : {}", inbox);
             outln!("expires    : in {} min", ttl_mins.max(1));
             outln!("peer       : {}", prepared.peer);
             outln!(
@@ -1755,6 +1761,19 @@ mod tests {
     #[test]
     fn phone_requires_worktree_or_workspace() {
         assert!(PairCli::try_parse_from(["thegn", "phone"]).is_err());
+    }
+
+    #[test]
+    fn phone_inbox_flag_is_off_by_default() {
+        for (args, expected) in [
+            (vec!["thegn", "phone", "--worktree", "/w"], false),
+            (vec!["thegn", "phone", "--worktree", "/w", "--inbox"], true),
+        ] {
+            match PairCli::try_parse_from(args).unwrap().action {
+                PairAction::Phone { inbox, .. } => assert_eq!(inbox, expected),
+                _ => panic!("expected phone action"),
+            }
+        }
     }
 
     #[test]

@@ -216,6 +216,13 @@ pub const PHONE_CAPABILITIES: &[&str] = &[
 /// Additional capability ids for phone approval access.
 pub const PHONE_APPROVAL_CAPABILITIES: &[&str] = &["approvals.list", "approvals.answer"];
 
+/// Additional capability ids for phone inbox access (THE-4321).
+pub const PHONE_INBOX_CAPABILITIES: &[&str] = &[
+    "notifications.list",
+    "notify.mark_read",
+    "notify.mark_all_read",
+];
+
 /// A device's explicit capability, worktree, and input policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -266,6 +273,14 @@ impl DevicePolicy {
                 .iter()
                 .map(|id| (*id).to_owned()),
         );
+        self
+    }
+
+    /// Add listing and marking read the notifications of this phone's worktrees.
+    #[must_use]
+    pub fn with_inbox(mut self) -> Self {
+        self.capabilities
+            .extend(PHONE_INBOX_CAPABILITIES.iter().map(|id| (*id).to_owned()));
         self
     }
 
@@ -818,6 +833,25 @@ mod tests {
         assert!(!policy.capabilities.contains("approvals.resolve"));
         for id in &policy.capabilities {
             assert!(crate::capability::lookup(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn with_inbox_adds_list_and_mark_read_only() {
+        let policy = phone().with_inbox();
+        assert_eq!(policy.capabilities.len(), 9);
+        for id in PHONE_INBOX_CAPABILITIES {
+            assert!(policy.capabilities.contains(*id), "{id}");
+            assert!(lookup(id).is_some(), "{id}");
+        }
+        assert!(!policy.capabilities.contains("notifications.ack"));
+        for verb in [
+            Verb::NotificationsList,
+            Verb::NotifyMarkRead,
+            Verb::NotifyMarkAllRead,
+        ] {
+            assert!(!phone().allows(verb), "{verb:?}");
+            assert!(policy.allows(verb), "{verb:?}");
         }
     }
 
