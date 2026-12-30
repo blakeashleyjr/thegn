@@ -284,7 +284,10 @@ impl ControlApi for FakeApi {
         approver: String,
         _allowed_worktrees: Vec<String>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        self.record(&format!("approvals_answer:{approver}:{}", req["notification_id"]));
+        self.record(&format!(
+            "approvals_answer:{approver}:{}",
+            req["notification_id"]
+        ));
         Box::pin(async { Ok(serde_json::json!({ "resolved": true })) })
     }
 
@@ -2484,41 +2487,26 @@ async fn pairing_store_routes_wait_for_store_without_blocking_executor() {
     }
 
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "GET", "/v1/pairings", None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "GET", "/v1/pairings", None).await, StatusCode::OK);
     })
     .await;
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "POST", "/v1/pairings", None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "POST", "/v1/pairings", None).await, StatusCode::OK);
     })
     .await;
     let approve_path = format!("/v1/pairings/{}/approve", pending.row.pairing_id);
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "POST", &approve_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "POST", &approve_path, None).await, StatusCode::OK);
     })
     .await;
     let revoke_path = format!("/v1/pairings/{}", pairing_id_of(&token_bearer));
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "DELETE", &revoke_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "DELETE", &revoke_path, None).await, StatusCode::OK);
     })
     .await;
     let local_path = format!("/_local/pairings/{}", code.row.pairing_id);
     with_store_held_by_other_thread(Arc::clone(&r.db), async {
-        assert_eq!(
-            call(&r, "DELETE", &local_path, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(call(&r, "DELETE", &local_path, None).await, StatusCode::OK);
     })
     .await;
 }
@@ -2659,10 +2647,14 @@ async fn device_post_json(
     bearer: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let response = device_call_response(rig, "POST", path, Some(bearer), Some(&body.to_string())).await;
+    let response =
+        device_call_response(rig, "POST", path, Some(bearer), Some(&body.to_string())).await;
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
@@ -3830,14 +3822,15 @@ async fn peer_mismatch_does_not_slide_device_expiry() {
             "GET",
             "/v1/me",
             Some(&minted.token),
-            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId(
+                "other-peer".into()
+            )),
         )
         .await,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        r.db
-            .lock()
+        r.db.lock()
             .unwrap()
             .pairing_by_id(&minted.row.pairing_id)
             .unwrap()
@@ -3851,15 +3844,14 @@ async fn peer_mismatch_does_not_slide_device_expiry() {
         device_call(&r, "GET", "/v1/me", Some(&minted.token)).await,
         StatusCode::OK
     );
-    let slid = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&minted.row.pairing_id)
-        .unwrap()
-        .unwrap()
-        .expires_at
-        .unwrap();
+    let slid =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .unwrap();
     assert!(slid > expires_at, "matching peer slides the idle expiry");
 }
 
@@ -4098,9 +4090,7 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
                             .body()
                             .as_deref()
                             .and_then(|b| serde_json::from_slice::<super::ErrorBody>(b).ok())
-                            .map_or((String::new(), None), |e| {
-                                (e.error, Some(e.code))
-                            });
+                            .map_or((String::new(), None), |e| (e.error, Some(e.code)));
                         (response.status().as_u16(), error)
                     }
                     Err(e) => panic!("{cap}: websocket handshake failed: {e}"),
@@ -4139,17 +4129,10 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
             if allowed {
                 let reached_handler = match *cap {
                     "overview.get" => {
-                        status == 501
-                            && error.1 == Some(super::ControlErrorCode::Unimplemented)
+                        status == 501 && error.1 == Some(super::ControlErrorCode::Unimplemented)
                     }
-                    "me"
-                    | "sessions.list"
-                    | "sessions.snapshot"
-                    | "sessions.wait"
-                    | "sessions.input" =>
-                    {
-                        (200..300).contains(&status)
-                    }
+                    "me" | "sessions.list" | "sessions.snapshot" | "sessions.wait"
+                    | "sessions.input" => (200..300).contains(&status),
                     _ => false,
                 };
                 if reached_handler {
@@ -7551,7 +7534,10 @@ async fn pair_flood_is_rate_limited_before_the_store() {
         );
         let app = router(r.state.clone());
         set.spawn(async move {
-            let res = app.oneshot(pair_request(&code.token, "phone")).await.unwrap();
+            let res = app
+                .oneshot(pair_request(&code.token, "phone"))
+                .await
+                .unwrap();
             let retry_after = res.headers().contains_key("retry-after");
             let status = res.status();
             let body = res.into_body().collect().await.unwrap().to_bytes();
@@ -7572,7 +7558,10 @@ async fn pair_flood_is_rate_limited_before_the_store() {
             other => panic!("unexpected status {other}"),
         }
     }
-    assert!(limited >= 30, "at most the burst is admitted, got {limited} 429s");
+    assert!(
+        limited >= 30,
+        "at most the burst is admitted, got {limited} 429s"
+    );
     assert!(
         store.lock().unwrap().pairing_lookups() <= 20,
         "refused attempts must not read the store"
@@ -10731,13 +10720,15 @@ async fn device_approvals_list_is_filtered() {
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, body) = device_post_json(&r, "/v1/approvals/list", &phone, serde_json::json!({})).await;
+    let (status, body) =
+        device_post_json(&r, "/v1/approvals/list", &phone, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["approvals"], serde_json::json!([]));
     assert_eq!(body["pending"].as_array().unwrap().len(), 1);
     assert_eq!(body["pending"][0]["notification_id"], 1);
     let ordinary = token(&r, "write");
-    let (status, body) = post_json(&r, "/v1/approvals/list", &ordinary, serde_json::json!({})).await;
+    let (status, body) =
+        post_json(&r, "/v1/approvals/list", &ordinary, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["approvals"].as_array().unwrap().len(), 1);
     assert_eq!(body["pending"].as_array().unwrap().len(), 3);
@@ -10783,8 +10774,7 @@ async fn device_notifications_list_only_shows_allowed_worktrees() {
         (serde_json::json!({}), vec![1, 4, 5, 6]),
         (serde_json::json!({ "limit": 1 }), vec![1]),
     ] {
-        let (status, body) =
-            device_post_json(&r, "/v1/notifications/list", &phone, request).await;
+        let (status, body) = device_post_json(&r, "/v1/notifications/list", &phone, request).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let ids: Vec<i64> = body["notifications"]
             .as_array()
@@ -10944,30 +10934,74 @@ async fn device_answer_outside_allowlist_is_403() {
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, body) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    let (status, body) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(refusal_text(&body).contains("not allowed for this device"), "{body}");
-    assert!(!r.api.calls.lock().unwrap().iter().any(|call| call.starts_with("approvals_answer:")));
-    assert!(captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("device_policy")));
-    assert!(!captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:2")));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":999,"decision":"approve"})).await;
+    assert!(
+        refusal_text(&body).contains("not allowed for this device"),
+        "{body}"
+    );
+    assert!(
+        !r.api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("approvals_answer:"))
+    );
+    assert!(
+        captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("device_policy")
+            )
+    );
+    assert!(
+        !captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("ok")
+                    && record.get("resource").map(String::as_str) == Some("notification:2")
+            )
+    );
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":999,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let ordinary = token(&r, "write");
-    let (status, _) = post_json(&r, "/v1/approvals/answer", &ordinary,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+    let (status, _) = post_json(
+        &r,
+        "/v1/approvals/answer",
+        &ordinary,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
     let no_answer_policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
-        .to_json().unwrap();
-    let no_answer = device_token_with_scopes(&r, "phone-readonly", "read,write", Some(&no_answer_policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &no_answer,
-        serde_json::json!({"notification_id":2,"decision":"approve"})).await;
+        .to_json()
+        .unwrap();
+    let no_answer =
+        device_token_with_scopes(&r, "phone-readonly", "read,write", Some(&no_answer_policy));
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &no_answer,
+        serde_json::json!({"notification_id":2,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -11004,23 +11038,53 @@ async fn device_answer_is_audited() {
         .to_json()
         .unwrap();
     let phone = device_token_with_scopes(&r, "phone", "read,write", Some(&policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &phone,
-        serde_json::json!({"notification_id":9,"decision":"approve"})).await;
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &phone,
+        serde_json::json!({"notification_id":9,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(r.api.calls.lock().unwrap().iter().filter(|call| call.as_str() == format!("approvals_answer:device:{}:9", thegn_core::control::parse_token(&phone).unwrap().1.id)).count(), 1);
-    let successes = captured.records().into_iter().filter(|record|
+    assert_eq!(
+        r.api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.as_str()
+                == format!(
+                    "approvals_answer:device:{}:9",
+                    thegn_core::control::parse_token(&phone).unwrap().1.id
+                ))
+            .count(),
+        1
+    );
+    let successes = captured.records().into_iter().filter(|record| {
         record.get("capability").map(String::as_str) == Some("approvals.answer")
             && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:9"));
+            && record.get("resource").map(String::as_str) == Some("notification:9")
+    });
     assert_eq!(successes.count(), 1);
     let read_only = device_token_with_scopes(&r, "phone-read", "read", Some(&policy));
-    let (status, _) = device_post_json(&r, "/v1/approvals/answer", &read_only,
-        serde_json::json!({"notification_id":9,"decision":"approve"})).await;
+    let (status, _) = device_post_json(
+        &r,
+        "/v1/approvals/answer",
+        &read_only,
+        serde_json::json!({"notification_id":9,"decision":"approve"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(captured.records().iter().any(|record|
-        record.get("capability").map(String::as_str) == Some("approvals.answer")
-            && record.get("outcome").map(String::as_str) == Some("ok")
-            && record.get("resource").map(String::as_str) == Some("notification:9")));
+    assert!(
+        captured
+            .records()
+            .iter()
+            .any(
+                |record| record.get("capability").map(String::as_str) == Some("approvals.answer")
+                    && record.get("outcome").map(String::as_str) == Some("ok")
+                    && record.get("resource").map(String::as_str) == Some("notification:9")
+            )
+    );
 }
 
 /// b155 review: a non-Lead Write token on a token-authenticated listener
@@ -13456,12 +13520,9 @@ async fn token_backed_ws_ticket_waits_for_store_without_blocking_executor() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         release_tx.send(()).unwrap();
     });
-    let (stream, _) = ws_with_protocols(
-        &format!("{base}/v1/events"),
-        &ticket_protocols(&ticket),
-    )
-    .await
-    .expect("ticket opens the feed once the store frees");
+    let (stream, _) = ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+        .await
+        .expect("ticket opens the feed once the store frees");
     drop(stream);
     release.await.unwrap();
     assert!(

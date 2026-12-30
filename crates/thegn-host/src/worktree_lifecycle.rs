@@ -2610,14 +2610,8 @@ pub fn create_failure_with_add_state(
     mode: HookExecutionMode,
 ) -> String {
     let primary = primary.into();
-    let rolled_back = rollback_remove_with_branch_created(
-        cfg,
-        repo_root,
-        worktree,
-        branch,
-        branch_created,
-        mode,
-    );
+    let rolled_back =
+        rollback_remove_with_branch_created(cfg, repo_root, worktree, branch, branch_created, mode);
     match rolled_back {
         Ok(()) => primary,
         Err(cleanup) => format!("{primary}; rollback failed: {cleanup}"),

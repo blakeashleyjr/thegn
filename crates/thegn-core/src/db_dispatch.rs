@@ -2050,7 +2050,6 @@ impl Db {
         )? != 0)
     }
 
-
     /// Reserve an exited run for a relaunch by the process that watched it:
     /// `spawning`, with no session. Without a session a late exit event of the
     /// old worker matches nothing, and the daemon hosting the replacement can
@@ -2204,8 +2203,6 @@ impl Db {
         Ok(closed)
     }
 
-
-
     /// Reserve a `running` row for a replacement launch (a quota retry),
     /// fenced on the exact run the caller observed. In one transaction the row
     /// moves to `spawning`, forgets the dead run's session and exit evidence
@@ -2288,7 +2285,6 @@ impl Db {
             run_gen: reserved.run_gen + 1,
         }))
     }
-
 
     /// Count one transport failure for this exact dispatch run generation.
     /// A duplicate observation, settled row, or moved run returns `None`

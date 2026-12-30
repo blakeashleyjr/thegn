@@ -4114,7 +4114,10 @@ mod folder_tests {
         // The store refuses to pin sealed-tunnel, so this one is rolled back.
         let sealed_tunnel = Some(thegn_core::config::SandboxProfile::SealedTunnel);
         create("tg/rolled-back", sealed_tunnel, true).unwrap_err();
-        assert!(!thegn_core::worktree::branch_exists(&repo, "tg/rolled-back"));
+        assert!(!thegn_core::worktree::branch_exists(
+            &repo,
+            "tg/rolled-back"
+        ));
         assert!(!ran.exists(), "a hook ran");
 
         // The same config does run its hooks for an ordinary create.

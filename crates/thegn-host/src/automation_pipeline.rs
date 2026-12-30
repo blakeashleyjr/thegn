@@ -173,27 +173,25 @@ pub(crate) async fn start(
             )
             .await
         }
-        StartPlan::Start => {
-            start_stage(
-                cfg,
-                StartAs {
-                    autonomy: action.autonomy,
-                    rule_id: action.rule_id.clone(),
-                    origin,
-                },
-                StartTarget {
-                    repo_root,
-                    issue_id,
-                    stage,
-                    linked,
-                    agent: None,
-                    prompt: None,
-                    skip_hooks: false,
-                },
-            )
-            .await
-            .map(|_| ())
-        }
+        StartPlan::Start => start_stage(
+            cfg,
+            StartAs {
+                autonomy: action.autonomy,
+                rule_id: action.rule_id.clone(),
+                origin,
+            },
+            StartTarget {
+                repo_root,
+                issue_id,
+                stage,
+                linked,
+                agent: None,
+                prompt: None,
+                skip_hooks: false,
+            },
+        )
+        .await
+        .map(|_| ()),
     }
 }
 
@@ -564,7 +562,9 @@ pub(crate) async fn launch_stage(
         request.agent = lane.agent.as_deref();
         request.task = lane.prompt.as_deref();
         request.automation_origin = Some(origin);
-        handle.block_on(crate::cmd::session::open_stage_dispatch(&cfg, &client, request))
+        handle.block_on(crate::cmd::session::open_stage_dispatch(
+            &cfg, &client, request,
+        ))
     })
     .await??;
 

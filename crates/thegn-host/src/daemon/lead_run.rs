@@ -23,7 +23,9 @@ use thegn_core::control::Verb;
 use thegn_core::db::Db;
 use thegn_core::lead_confine::{ConfineRefusal, LeadRun, LeadRunTarget, check_agent_run};
 use thegn_core::store::{AutomationStore, AutopilotStore, NewAutomationRun, WorkspaceStore};
-use thegn_svc::control::{AgentRunReply, AutomationOrigin, ControlError, ControlResult, LeadCaller};
+use thegn_svc::control::{
+    AgentRunReply, AutomationOrigin, ControlError, ControlResult, LeadCaller,
+};
 
 use super::service::{DaemonService, lead_refusal_for};
 use crate::automation_pipeline::{
@@ -152,9 +154,7 @@ fn admit(
     run: &LeadRun,
     now_ms: i64,
 ) -> anyhow::Result<Result<(StartTarget, i64), Refused>> {
-    let precondition = |why: String| {
-        Ok(Err(Refused::Precondition(format!("agents.run: {why}"))))
-    };
+    let precondition = |why: String| Ok(Err(Refused::Precondition(format!("agents.run: {why}"))));
     let Some(repo_root) = find_registered_repo(db, &run.repo)? else {
         return Ok(Err(Refused::Confined(ConfineRefusal::UnregisteredRepo(
             run.repo.clone(),
@@ -277,7 +277,11 @@ fn run_row(event: String, now_ms: i64) -> NewAutomationRun {
 /// logged and never changes the reply.
 async fn finish(db: super::service::SharedDb, run_id: i64, error: Option<String>) {
     let written = tokio::task::spawn_blocking(move || {
-        let outcome = if error.is_some() { "failed" } else { "succeeded" };
+        let outcome = if error.is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        };
         let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         db.finish_automation_run(
             run_id,
@@ -459,10 +463,7 @@ mod tests {
         let key = thegn_core::autopilot::AutopilotIssueKey::new("linear", "work", "THE-1");
         db.claim_autopilot(&key, "/r", 1, 1, 42).unwrap();
         let cfg = config(9);
-        for target in [
-            LeadRunTarget::New,
-            LeadRunTarget::Registered("/w/a".into()),
-        ] {
+        for target in [LeadRunTarget::New, LeadRunTarget::Registered("/w/a".into())] {
             let refusal = refused(&db, &cfg, &run("linear:THE-1", target));
             assert!(
                 matches!(&refusal, Refused::Precondition(why) if why.contains("[autopilot]")),
@@ -601,8 +602,11 @@ mod tests {
             .unwrap_or_else(|refused| panic!("{refused:?}"));
 
         // The worktree, named without the tracker lookup.
-        let (lane_cfg, root, skip_hooks) =
-            (Arc::clone(&cfg), target.repo_root.clone(), target.skip_hooks);
+        let (lane_cfg, root, skip_hooks) = (
+            Arc::clone(&cfg),
+            target.repo_root.clone(),
+            target.skip_hooks,
+        );
         let worktree = tokio::task::spawn_blocking(move || {
             create_pipeline_lane(&lane_cfg, root, None, None, skip_hooks)
         })

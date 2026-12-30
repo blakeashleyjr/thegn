@@ -62,6 +62,7 @@ sessions without a worktree, `/bin/sh` and `vi` are used when remote launch
 details are unavailable. Any other refusal, such as a device policy, is shown
 and nothing is opened. For a service on this machine, `$SHELL` and `$EDITOR`
 apply, and `$EDITOR` may carry arguments such as `code -w`.
+
 ## Connect the terminal UI to a served daemon
 
 The terminal UI can use the same remote control API. Forward the serve port
