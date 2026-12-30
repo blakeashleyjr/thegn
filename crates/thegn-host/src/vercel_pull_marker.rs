@@ -1,6 +1,6 @@
 //! The "results not pulled" marker: one empty 0600 file per Vercel sandbox name
 //! under `$XDG_STATE_HOME/thegn/vercel/unpulled/<name>`, written when a TTY
-//! session ends and cleared by a successful `thegn env pull`.
+//! session opens (and again when it ends) and cleared by a successful `thegn env pull`.
 //!
 //! Names are validated with `admit::valid_sandbox_name` (a refused name is a
 //! no-op) and every file operation goes through the fsperm beneath-dir helpers.

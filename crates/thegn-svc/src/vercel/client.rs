@@ -199,7 +199,6 @@ pub struct LogStream {
 impl LogStream {
     /// A stream over `rx` with a reader task that has already finished: the
     /// seam the stream driver's tests use instead of a live log request.
-    #[cfg(test)]
     pub(crate) fn from_receiver(rx: tokio::sync::mpsc::Receiver<LogLine>) -> Self {
         LogStream {
             rx,
@@ -207,7 +206,8 @@ impl LogStream {
         }
     }
 
-    #[cfg(test)]
+    /// A log that has already ended: the driver's input when a shutdown
+    /// interrupted the log request of a command that is running.
     pub(crate) fn empty() -> Self {
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
         Self::from_receiver(rx)

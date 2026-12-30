@@ -1827,7 +1827,16 @@ async fn stream_retries_a_stopped_detached_command_once() {
         Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
     ]);
     let p = Arc::new(provider(&fake, ledger.path(), 2));
-    let _session = p.clone().open_stream(NAME, &stream_spec()).await.unwrap();
+    let started = std::cell::Cell::new(0);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _session = p
+        .clone()
+        .open_stream(NAME, &stream_spec(), stop, || {
+            started.set(started.get() + 1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.get(), 1, "only the command that runs is reported");
     assert_eq!(fake.count("run_detached"), 2, "{:?}", fake.calls());
     assert_eq!(fake.count("get"), 4, "{:?}", fake.calls());
 }
@@ -1845,7 +1854,12 @@ async fn stream_gives_up_after_the_second_stopped_detached_command() {
         Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
     ]);
     let p = Arc::new(provider(&fake, ledger.path(), 2));
-    let error = match p.open_stream(NAME, &stream_spec()).await {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let started = std::cell::Cell::new(false);
+    let opened = p
+        .open_stream(NAME, &stream_spec(), stop, || started.set(true))
+        .await;
+    let error = match opened {
         Ok(_) => panic!("second stopped detached command unexpectedly succeeded"),
         Err(error) => error,
     };
@@ -1854,6 +1868,24 @@ async fn stream_gives_up_after_the_second_stopped_detached_command() {
         "{error:#}"
     );
     assert_eq!(fake.count("run_detached"), 2, "{:?}", fake.calls());
+    assert!(!started.get(), "no command ever ran");
+}
+
+#[tokio::test]
+async fn a_stop_before_the_start_request_starts_no_command() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = Arc::new(provider(&fake, ledger.path(), 2));
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    let started = std::cell::Cell::new(false);
+    let opened = p
+        .open_stream(NAME, &stream_spec(), stop, || started.set(true))
+        .await;
+    assert!(opened.is_err());
+    assert_eq!(fake.count("run_detached"), 0, "{:?}", fake.calls());
+    assert!(!started.get(), "no command ever ran");
 }
 
 fn pty_spec() -> ExecSpec {

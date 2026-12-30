@@ -28,7 +28,7 @@
 - **429.** Honour `Retry-After` <= 20 s on retried operations.
 - **Reap.** Dry run by default; `--apply` needs tag proof and no ledger record.
 - **Marker.** `$XDG_STATE_HOME/thegn/vercel/unpulled/<name>`, set when a TTY
-  session ends, cleared by a successful pull.
+  session opens and again when it ends, cleared by a successful pull.
 
 ## Unverified
 

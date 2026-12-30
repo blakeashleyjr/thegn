@@ -73,9 +73,29 @@ record, that pass the tag proof, and MUST refuse on a partial listing.
 
 ### Requirement: Unpulled marker
 
-thegn SHALL write an unpulled marker when a terminal session ends and MUST
-clear it on a successful `thegn env pull` or after a confirmed sandbox deletion
+thegn SHALL write an unpulled marker when a terminal session opens and again
+when it ends, and MUST clear it on a successful `thegn env pull` or after a confirmed sandbox deletion
 through `env down`, `wt rm`, or `env reap --apply`.
+
+#### Scenario: Closing the pane keeps the marker and ends the command
+
+- **WHEN** the bridge of an open terminal session receives SIGTERM, whatever
+  `model_credentials` is
+- **THEN** the sandbox stays marked, and in stream mode the bridge sends a kill
+  for the remote command before it exits
+
+#### Scenario: A stalled request does not delay the close
+
+- **WHEN** the bridge receives SIGTERM while a stdin write or the log request
+  of a running stream-mode command is unanswered
+- **THEN** it sends the kill at once instead of waiting for that request
+
+#### Scenario: Closing the pane after a pull
+
+- **WHEN** a pull cleared the marker during the session and the bridge then
+  receives SIGTERM
+- **THEN** the sandbox is marked again before the bridge waits for the remote
+  exit
 
 #### Scenario: Pull clears it
 

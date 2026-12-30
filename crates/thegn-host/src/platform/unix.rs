@@ -2155,17 +2155,21 @@ mod desktop_child_tests {
 
 /// Compositor shutdown: on SIGTERM/SIGHUP set `flag` and pulse `waker` so the
 /// blocking `poll_input` returns and the loop exits gracefully at the top of
-/// its next iteration. Must be called inside a tokio runtime.
-pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::TerminalWaker) {
+/// its next iteration. Must be called inside a tokio runtime. The returned task
+/// ends with `true` once the signal arrived, `false` if it cannot be caught.
+pub fn install_shutdown_signal(
+    flag: Arc<AtomicBool>,
+    waker: termwiz::terminal::TerminalWaker,
+) -> tokio::task::JoinHandle<bool> {
     tokio::spawn(async move {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = match signal(SignalKind::terminate()) {
             Ok(s) => s,
-            Err(_) => return,
+            Err(_) => return false,
         };
         let mut hup = match signal(SignalKind::hangup()) {
             Ok(s) => s,
-            Err(_) => return,
+            Err(_) => return false,
         };
         tokio::select! {
             _ = term.recv() => {}
@@ -2173,7 +2177,8 @@ pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::
         }
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-    });
+        true
+    })
 }
 
 /// Register daemon termination signals synchronously, before the socket bind.
