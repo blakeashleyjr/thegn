@@ -170,11 +170,52 @@ pub fn direct_address(endpoint: &iroh::Endpoint) -> Result<iroh::EndpointAddr> {
     assemble_control_address(endpoint.addr(), &RelayPolicy::Disabled)
 }
 
+/// No configured relay answered within the startup wait. The endpoint keeps
+/// dialing its relays, so a caller may treat this as degraded, not fatal.
+#[derive(Debug)]
+pub struct RelayUnreachable {
+    relays: String,
+}
+
+impl std::fmt::Display for RelayUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Iroh control endpoint did not reach a home relay within {}s ({}); check the relay URL and network",
+            RELAY_ONLINE_TIMEOUT.as_secs(),
+            self.relays
+        )
+    }
+}
+
+impl std::error::Error for RelayUnreachable {}
+
 /// The address a client needs under `policy`: endpoint id, concrete direct IPs
 /// and, in relay modes, the home relay URL. With [`RelayPolicy::Disabled`]
 /// this is [`direct_address`]. In relay modes it waits (bounded) for the
-/// endpoint to reach a home relay; the direct IP list may then be empty.
+/// endpoint to reach a home relay and fails with [`RelayUnreachable`] when
+/// none answers in time; the direct IP list may be empty.
 pub async fn control_address(
+    endpoint: &iroh::Endpoint,
+    policy: &RelayPolicy,
+) -> Result<iroh::EndpointAddr> {
+    match tokio::time::timeout(
+        RELAY_ONLINE_TIMEOUT,
+        control_address_when_online(endpoint, policy),
+    )
+    .await
+    {
+        Ok(address) => address,
+        Err(_) => Err(RelayUnreachable {
+            relays: policy.describe_relays(),
+        }
+        .into()),
+    }
+}
+
+/// [`control_address`] without the time limit: in relay modes it resolves only
+/// once the endpoint reaches a home relay, however long that takes.
+pub async fn control_address_when_online(
     endpoint: &iroh::Endpoint,
     policy: &RelayPolicy,
 ) -> Result<iroh::EndpointAddr> {
@@ -184,27 +225,18 @@ pub async fn control_address(
         // Never call `online()` here: with relays disabled it would never return.
         return direct_address(endpoint);
     }
-    let wait = async {
-        endpoint.online().await;
-        // The home relay status can flip to connected a moment before the
-        // relay URL is reflected in `addr()`; follow the watcher until it is.
-        let mut watcher = endpoint.watch_addr();
-        loop {
-            let addr = watcher.get();
-            if addr.relay_urls().next().is_some() {
-                return addr;
-            }
-            if watcher.updated().await.is_err() {
-                return endpoint.addr();
-            }
+    endpoint.online().await;
+    // The home relay status can flip to connected a moment before the
+    // relay URL is reflected in `addr()`; follow the watcher until it is.
+    let mut watcher = endpoint.watch_addr();
+    let addr = loop {
+        let addr = watcher.get();
+        if addr.relay_urls().next().is_some() {
+            break addr;
         }
-    };
-    let Ok(addr) = tokio::time::timeout(RELAY_ONLINE_TIMEOUT, wait).await else {
-        anyhow::bail!(
-            "Iroh control endpoint did not reach a home relay within {}s ({}); check the relay URL and network",
-            RELAY_ONLINE_TIMEOUT.as_secs(),
-            policy.describe_relays()
-        );
+        if watcher.updated().await.is_err() {
+            break endpoint.addr();
+        }
     };
     assemble_control_address(addr, policy)
 }

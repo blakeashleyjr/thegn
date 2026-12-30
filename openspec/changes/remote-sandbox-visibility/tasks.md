@@ -39,6 +39,8 @@
       event, through the notifications producer).
 - [x] 3.4 Restart cause from provider facts: idle sleep (API status cold
       between samples), lifetime expiry, provider recycle.
+- [x] 3.5 SSH hosts are sampled, a filling disk raises one alert per crossing,
+      and doctor flags a builder below its disk floor (THE-4668).
 
 ## 4. Sidebar
 
@@ -65,8 +67,8 @@
 ## 7. Journal, logs, processes, cost
 
 - [ ] 7.1 `remote_events` state-DB table (schema bump, v118, landed with 3.1; the
-      sampler feeds `restart`, `oom_kill`, `lifetime`) fed by provision
-      steps, exec sessions, sampler events, checkpoints, env up/down, pulls.
+      sampler feeds `restart`, `oom_kill`, `disk_pressure`, `lifetime`) fed by
+      provision steps, exec sessions, sampler events, checkpoints, env up/down, pulls.
 - [ ] 7.2 Latest provisioning and job logs one key away from the row / popup.
 - [ ] 7.3 Top processes by CPU / memory and `thegn job` attempts in the
       probe (bounded `ps` output).

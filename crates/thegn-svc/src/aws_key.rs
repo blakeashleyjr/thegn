@@ -105,9 +105,10 @@ pub(crate) struct MetadataEndpoints {
     pub(crate) ecs: String,
 }
 
-/// Fetch seal key material from AWS using the process environment.
+/// Fetch seal key material from AWS using the process environment and any
+/// credential handed over outside it.
 pub fn fetch_key(request: &AwsKeyRequest) -> Result<Vec<u8>> {
-    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let env = |name: &str| thegn_core::secret_env::var(name).filter(|v| !v.trim().is_empty());
     let endpoints = MetadataEndpoints {
         imds: IMDS_BASE.to_owned(),
         ecs: ECS_BASE.to_owned(),

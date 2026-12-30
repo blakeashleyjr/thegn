@@ -123,6 +123,11 @@ fn operation(
             client_message = Some(json!({"$ref": format!("#/components/schemas/{request}")}));
         } else if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
             let required = schema.get("required").and_then(Value::as_array);
+            // serde_json's map order depends on the `preserve_order` feature,
+            // which another crate in the build can turn on. `parameters` is an
+            // array, so sort by name to keep the document the same either way.
+            let mut properties: Vec<_> = properties.iter().collect();
+            properties.sort_unstable_by(|a, b| a.0.cmp(b.0));
             for (name, prop) in properties {
                 parameters.push(json!({"name": name, "in": "query", "required": required.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(name.as_str()))), "schema": prop}));
             }

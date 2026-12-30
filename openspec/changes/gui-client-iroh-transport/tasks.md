@@ -28,3 +28,5 @@
       relay-only Iroh (`--features iroh-test-relay`); implemented, awaiting
       central run.
 - [ ] Central verification: `just check-wasm` and the full gate.
+- [x] Add a tokenless `iroh_transport::pair` that redeems an invitation, and
+      keep `IrohTransport::new` strict about empty tokens (THE-4734).

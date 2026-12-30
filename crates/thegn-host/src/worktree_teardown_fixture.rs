@@ -18,6 +18,10 @@ thread_local! {
     static PROVIDER_OVERRIDE: RefCell<Option<ProviderOverride>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    static DESTROY_HOOK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
 pub(crate) struct ProviderTeardownOverride {
     previous: Option<ProviderOverride>,
     calls: Rc<Cell<usize>>,
@@ -43,6 +47,13 @@ impl ProviderTeardownOverride {
         Self { previous, calls }
     }
 
+    /// Run `hook` at the point where the provider destroy would start.
+    pub(crate) fn on_destroy(&self, hook: impl Fn() + 'static) {
+        DESTROY_HOOK.with(|slot| {
+            slot.replace(Some(Rc::new(hook)));
+        });
+    }
+
     pub(crate) fn destroy_calls(&self) -> usize {
         self.calls.get()
     }
@@ -50,9 +61,19 @@ impl ProviderTeardownOverride {
 
 impl Drop for ProviderTeardownOverride {
     fn drop(&mut self) {
+        DESTROY_HOOK.with(|slot| {
+            slot.replace(None);
+        });
         PROVIDER_OVERRIDE.with(|slot| {
             slot.replace(self.previous.take());
         });
+    }
+}
+
+pub(super) fn run_destroy_hook() {
+    let hook = DESTROY_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

@@ -61,7 +61,6 @@ use thegn_svc::control::http::{
     IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, PairReply, PrQueueQuery,
     ResizeBody, SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
 };
-use thegn_svc::control::http_ci::CiLogsQuery;
 
 fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
     // One root object whose properties are the wire types, so a single file

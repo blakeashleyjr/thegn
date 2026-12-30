@@ -129,7 +129,8 @@ pub(in crate::monitor) fn disk(
 }
 
 /// The worktrees-lane heading: count plus the grand `target/` reclaimable total,
-/// which is the number that answers "how much can I get back".
+/// which is the number that answers "how much can I get back". Rows on another
+/// machine are listed but free nothing here, so the total leaves them out.
 fn worktrees_heading(rows: &[DiskWtRow]) -> Section {
     if rows.is_empty() {
         return heading(
@@ -150,6 +151,7 @@ fn worktrees_heading(rows: &[DiskWtRow]) -> Section {
 
 pub(super) fn worktrees_reclaimable(rows: &[DiskWtRow]) -> u64 {
     rows.iter()
+        .filter(|row| !row.remote)
         .fold(0_u64, |total, row| total.saturating_add(row.target_bytes))
 }
 
@@ -213,9 +215,17 @@ impl MonitorOverlay {
             self.status = Some("worktrees panel hidden: unzoom or enlarge to clean".into());
             return MonitorOutcome::Pending;
         }
-        let Some(path) = self.disk_rows.get(self.sel).map(|r| r.path.clone()) else {
+        let Some(row) = self.disk_rows.get(self.sel) else {
             return MonitorOutcome::Pending;
         };
+        if row.remote {
+            self.status = Some(format!(
+                "cannot clean {} from here: its target/ is on another host",
+                row.name
+            ));
+            return MonitorOutcome::Pending;
+        }
+        let path = row.path.clone();
         let label = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())

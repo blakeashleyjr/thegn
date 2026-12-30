@@ -1573,6 +1573,29 @@ fn rejection_detail_keeps_ssh_destination_key_and_redacts_value() {
 }
 
 #[test]
+fn rejection_detail_names_relay_url_index_and_reason_without_the_url() {
+    let env = TestEnv::default();
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [\"http://canary.example.com\"]\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("invalid relay URL detail");
+    assert!(
+        detail.contains("serve.iroh.relay_urls[0] must use https"),
+        "{detail}"
+    );
+    assert!(!detail.contains("canary"), "{detail}");
+}
+
+#[test]
 fn rejection_detail_names_semantically_invalid_client_scope_override() {
     let clean = TestEnv::default();
     let overrides = ["client.scope.media=both".to_string()];

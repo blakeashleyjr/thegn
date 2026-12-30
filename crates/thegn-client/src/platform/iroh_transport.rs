@@ -18,8 +18,9 @@
 //! A wake from suspend also redials on the next call. Address lookup is never
 //! enabled: the endpoint id and its direct addresses (and, when allowed, the
 //! relay URL) come from the caller, normally from a pairing invitation. Every
-//! request carries the bearer token: the host
-//! never treats an Iroh peer as implicit admin.
+//! request carries the bearer token: the host never treats an Iroh peer as
+//! implicit admin. The one exception is [`pair`], which redeems an invitation's
+//! code before a token exists.
 //!
 //! Requires a tokio runtime with the `net` and `time` drivers to be current
 //! when the futures are polled.
@@ -36,12 +37,13 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use thegn_proto::stream_class::{StreamClass, woke_between};
 
-use super::check_bearer_token;
 use super::native::{
     BoxIo, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RESPONSE, DEFAULT_REQUEST_TIMEOUT, exchange_over,
     ws_connection, ws_handshake, ws_request,
 };
+use super::{PairedToken, check_bearer_token, pair_via};
 use crate::error::ClientError;
+use crate::invitation::{Invitation, endpoint_addr_for};
 use crate::transport::{BoxFuture, HttpRequest, HttpResponse, Transport, WsConnection};
 use crate::transport::{WsIncoming, WsOutgoing};
 
@@ -72,7 +74,8 @@ pub enum IrohRelay {
 pub struct IrohTransport {
     addr: iroh::EndpointAddr,
     secret_key: iroh::SecretKey,
-    token: String,
+    /// `None` only on the transport [`pair`] uses for its one request.
+    token: Option<String>,
     relay: IrohRelay,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
@@ -247,6 +250,16 @@ impl IrohTransport {
             ));
         }
         check_bearer_token(&token)?;
+        Self::build(addr, Some(token), relay, secret_key)
+    }
+
+    /// A transport for `addr` with an already checked `token`, or none.
+    fn build(
+        addr: iroh::EndpointAddr,
+        token: Option<String>,
+        relay: IrohRelay,
+        secret_key: iroh::SecretKey,
+    ) -> Result<Self, ClientError> {
         check_address(&addr, relay)?;
         Ok(Self {
             addr,
@@ -332,11 +345,15 @@ impl IrohTransport {
     /// the host still answers, and close the connection only when it does not.
     /// The next call dials afresh once the connection is closed.
     fn check_liveness(&self, connection: &Connection) {
+        // Without a token this is `pair`'s single-use transport: it sends
+        // nothing but the pairing request, and closes its connection on drop.
+        let Some(token) = self.token.clone() else {
+            return;
+        };
         if connection.close_reason().is_some() {
             return;
         }
         let connection = connection.clone();
-        let token = self.token.clone();
         let timeout = self.probe_timeout;
         tokio::spawn(async move {
             if !answers(&connection, &token, timeout).await {
@@ -403,7 +420,7 @@ impl IrohTransport {
             stream.io,
             &req,
             IROH_HOST,
-            Some(&self.token),
+            self.token.as_deref(),
             self.max_response,
         )
         .await;
@@ -414,17 +431,18 @@ impl IrohTransport {
     }
 
     async fn open_ws(&self, path: String) -> Result<Box<dyn WsConnection>, ClientError> {
-        let req = ws_request(IROH_HOST, &path, Some(&self.token))?;
+        let req = ws_request(IROH_HOST, &path, self.token.as_deref())?;
         let priority = StreamClass::for_websocket_path(&path).priority();
         let mut used_connection = None;
+        let started = tokio::time::Instant::now();
         let handshake = async {
             let stream = self.open_stream(priority, &mut used_connection).await?;
             let result = ws_handshake(req, stream.io).await;
             match &result {
                 // An open WebSocket ends with its own close handshake.
-                Ok(_) => stream.reset_on_drop.store(false, Ordering::Release),
+                Ok(Ok(_)) => stream.reset_on_drop.store(false, Ordering::Release),
                 Err(ClientError::Connect(_)) => self.check_liveness(&stream.connection),
-                Err(_) => {}
+                Ok(Err(_)) | Err(_) => {}
             }
             result
         };
@@ -438,6 +456,13 @@ impl IrohTransport {
                     "timed out after {:?}",
                     self.connect_timeout
                 )));
+            }
+        };
+        let ws = match ws {
+            Ok(ws) => ws,
+            Err(refused) => {
+                let budget = self.connect_timeout.saturating_sub(started.elapsed());
+                return Err(refused.into_error(budget).await);
             }
         };
         // QUIC has its own idle timeout, but a host that stops answering
@@ -566,6 +591,34 @@ pub fn iroh_transport(
     Ok(Arc::new(IrohTransport::new(
         addr, token, relay, secret_key,
     )?))
+}
+
+/// Redeem `invitation`'s single-use code over Iroh and return the control token,
+/// whether it is `approved` yet, and the device policy it was issued with.
+///
+/// The code is the credential, so this sends `POST /v1/pair` without a bearer
+/// and nothing else. `label` names the device in `thegn pair list`. The host
+/// binds a device token to `secret_key`'s endpoint id: store the key with the
+/// token and build the [`IrohTransport`] from both. Only the invitation's own
+/// relays are dialled, and none when it names none.
+///
+/// An invalid invitation or code is refused before anything is dialled. After
+/// a timeout or a lost connection the host may already have redeemed the code,
+/// in which case a retry is refused and a new invitation is needed.
+pub async fn pair(
+    invitation: &Invitation,
+    label: &str,
+    secret_key: iroh::SecretKey,
+) -> Result<PairedToken, ClientError> {
+    let addr = endpoint_addr_for(invitation)
+        .map_err(|e| ClientError::InvalidRequest(format!("pairing invitation: {e}")))?;
+    let relay = if invitation.relay_urls.is_empty() {
+        IrohRelay::Disabled
+    } else {
+        IrohRelay::FromAddress
+    };
+    let transport = IrohTransport::build(addr, None, relay, secret_key)?;
+    pair_via(&transport, &invitation.code, label).await
 }
 
 /// Refuse an address the transport could not, or must not, dial: an
@@ -883,6 +936,66 @@ mod tests {
         assert_eq!(host.connections.lock().unwrap().len(), 2);
 
         drop(t);
+        host.task.abort();
+        host.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn pairing_sends_one_request_without_a_bearer() {
+        let host = host().await;
+        let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
+        let mut invitation = Invitation {
+            endpoint_id: addr.id.to_string(),
+            addresses: addr.ip_addrs().copied().collect(),
+            relay_urls: Vec::new(),
+            code: "tgc1_not-a-pairing-code".into(),
+            label: String::new(),
+        };
+        assert!(pair(&invitation, "phone", key()).await.is_err());
+        assert!(
+            host.connections.lock().unwrap().is_empty(),
+            "a malformed code is refused before dialling"
+        );
+
+        invitation.code = format!("tgp1_{}_{}", "a".repeat(8), "b".repeat(64));
+        // `relay_urls` is public: a disallowed relay added after parsing is
+        // refused locally, even with a direct address beside it.
+        for bad in [
+            "http://relay.example/",
+            "https://relay.example/#fragment",
+            "https://user:secret@relay.example/",
+            "https://relay.example/?token=secret",
+        ] {
+            invitation.relay_urls = vec![bad.into()];
+            assert!(
+                matches!(
+                    pair(&invitation, "phone", key()).await,
+                    Err(ClientError::InvalidRequest(m))
+                        if m.contains("relay URL at index 0") && !m.contains("secret")
+                ),
+                "{bad}"
+            );
+        }
+        assert!(
+            host.connections.lock().unwrap().is_empty(),
+            "a disallowed relay is refused before dialling"
+        );
+        invitation.relay_urls.clear();
+
+        // The fake host answers `{}`, which carries no token.
+        assert!(matches!(
+            pair(&invitation, "phone", key()).await,
+            Err(ClientError::InvalidResponse(_))
+        ));
+        let heads = host.heads.lock().unwrap().clone();
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!(heads[0].starts_with("POST /v1/pair "), "{}", heads[0]);
+        assert!(
+            !heads[0].to_ascii_lowercase().contains("authorization"),
+            "{}",
+            heads[0]
+        );
+
         host.task.abort();
         host.endpoint.close().await;
     }

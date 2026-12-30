@@ -452,6 +452,8 @@ pub mod session_migration;
 pub mod skills;
 // The value-free secret audit trail (target `thegn::secret::audit`).
 pub mod secret_audit;
+// Credentials handed over outside the environment, and the lookup by name.
+pub mod secret_env;
 // Enumerate every configured secret reference in a Config (one source for the
 // CLI, `config validate`'s plaintext warning, and doctor's presence rows).
 pub mod secret_scan;
