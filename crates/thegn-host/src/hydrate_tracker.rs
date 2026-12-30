@@ -502,7 +502,7 @@ pub(crate) enum RefreshSite {
 )]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RefreshSummary {
-    /// Accounts whose list call returned (fully).
+    /// Accounts whose list call returned every row this pass asked for.
     pub(crate) accounts_ok: usize,
     /// Accounts that failed or returned a partial list.
     pub(crate) accounts_failed: usize,
@@ -529,8 +529,10 @@ impl RefreshSummary {
 /// the same answer to every repo that shares the account.
 #[derive(Clone, Debug)]
 pub(crate) enum ListOutcome {
+    /// Every matching row, or the full `max_issues` window this pass asked for.
     Ok(Vec<thegn_core::issue::Issue>),
-    /// A bounded listing stopped early; never cached as complete.
+    /// The provider or transport stopped the listing early; never cached as
+    /// complete.
     Partial {
         issues: Vec<thegn_core::issue::Issue>,
         reason: &'static str,
@@ -548,6 +550,13 @@ impl ListOutcome {
     ) -> Self {
         match result {
             Ok(issues) => Self::Ok(issues),
+            // The refresh chose this limit. The diffs only walk the new rows,
+            // so an id that fell outside the window raises nothing.
+            Err(thegn_svc::issue::IssueError::PartialList { issues, reason })
+                if reason == thegn_svc::issue::LIST_LIMIT_REASON =>
+            {
+                Self::Ok(issues)
+            }
             Err(thegn_svc::issue::IssueError::PartialList { issues, reason }) => {
                 Self::Partial { issues, reason }
             }
@@ -1433,6 +1442,10 @@ fn provider_scope_names(provider: &str) -> Vec<String> {
         None => vec![provider.to_owned()],
     }
 }
+
+#[cfg(test)]
+#[path = "hydrate_tracker_tests.rs"]
+mod window_tests;
 
 #[cfg(test)]
 mod tests {

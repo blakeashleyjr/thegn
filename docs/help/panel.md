@@ -532,7 +532,8 @@ When issue numbers are shared across tracker accounts, each row shows its
 account in parentheses, including in My Work and the palette. If a tracker
 listing stops early, an amber `partial results: <accounts> — ...` line names
 the accounts and says whether the last complete list, partial list or cached
-rows are shown.
+rows are shown. A list that only reached `[issues] max_issues` is not partial:
+it refreshes normally and issue automations still fire.
 Notifications for a shared issue number name the account, and overdue notices
 for two accounts stay separate. With
 `[issues] move_on_merge` enabled, a linked issue that cannot move to Done when

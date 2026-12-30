@@ -27,6 +27,14 @@ use thegn_core::config::{IssueAccount, IssueProviderKind, IssuesConfig};
 use thegn_core::issue::{Issue, IssueDetail, IssueDraft, IssueFilter, IssuePatch, IssueRef};
 use thegn_core::seam::{ErrorClass, SeamError};
 
+/// `IssueError::PartialList` reason for a listing cut only by the caller's own
+/// `IssueFilter::limit`: the rows are the full window the caller asked for.
+/// Every other reason means the provider or the transport stopped the read.
+pub const LIST_LIMIT_REASON: &str =
+    "Linear listing caller limit reached before the result was complete";
+
+const IDENTITY_REASON: &str = "tracker rows failed identity validation";
+
 /// Four account reads bound network fan-out without serializing normal configs.
 /// `buffered` is load-bearing: unlike `buffer_unordered`, it preserves config
 /// order while reads overlap. Every backend, including the plugin bridge,
@@ -975,7 +983,7 @@ impl IssueRouter {
         if dropped {
             return Err(IssueError::PartialList {
                 issues: stamp_issues(valid, &backend.account),
-                reason: "tracker rows failed identity validation",
+                reason: IDENTITY_REASON,
             });
         }
         page.issues = stamp_issues(valid, &backend.account);
@@ -1023,7 +1031,7 @@ impl IssueRouter {
         if dropped {
             return Err(IssueError::PartialList {
                 issues: stamp_issues(valid, &backend.account),
-                reason: "tracker rows failed identity validation",
+                reason: IDENTITY_REASON,
             });
         }
         let (page, next_cursor) = legacy_page(valid, offset, limit)?;
@@ -1278,12 +1286,13 @@ impl IssueRouter {
                             )),
                             (valid, true) => Err(IssueError::PartialList {
                                 issues: stamp_issues(valid, &account),
-                                reason: "tracker rows failed identity validation",
+                                reason: IDENTITY_REASON,
                             }),
                         },
                         Err(IssueError::PartialList { issues, reason }) => {
                             // Partial rows cross the same identity boundary as
                             // complete ones: drop any that fail validation.
+                            let received = issues.len();
                             let issues = issues
                                 .into_iter()
                                 .filter(|issue| match validate_issue_identity(issue) {
@@ -1300,6 +1309,13 @@ impl IssueRouter {
                                 .collect();
 
                             let (valid, _) = validate_issues(issues, &account, provider);
+                            // A window that lost a row is not the full window
+                            // the caller asked for.
+                            let reason = if reason == LIST_LIMIT_REASON && valid.len() < received {
+                                IDENTITY_REASON
+                            } else {
+                                reason
+                            };
                             Err(IssueError::PartialList {
                                 issues: stamp_issues(valid, &account),
                                 reason,
@@ -4220,7 +4236,9 @@ mod tests {
 
     /// A partial page holding one valid row and one whose id and provider
     /// namespaces disagree.
-    struct MixedPartialBackend;
+    struct MixedPartialBackend {
+        reason: &'static str,
+    }
 
     impl IssueBackend for MixedPartialBackend {
         fn provider_id(&self) -> &str {
@@ -4238,10 +4256,11 @@ mod tests {
                 id: "github:owner/repo#2".into(),
                 ..PartialListBackend::partial_issue()
             };
+            let reason = self.reason;
             Box::pin(async move {
                 Err(IssueError::PartialList {
                     issues: vec![valid, invalid],
-                    reason: "test partial page",
+                    reason,
                 })
             })
         }
@@ -4279,7 +4298,12 @@ mod tests {
     fn per_provider_partial_rows_are_identity_validated() {
         let mut router = IssueRouter::from_config(&IssuesConfig::default());
         router
-            .push_backend("partial".into(), Box::new(MixedPartialBackend))
+            .push_backend(
+                "partial".into(),
+                Box::new(MixedPartialBackend {
+                    reason: "test partial page",
+                }),
+            )
             .unwrap();
         let runtime = create_runtime();
         let per_provider = runtime.block_on(router.list_per_provider(&IssueFilter::default()));
@@ -4294,6 +4318,28 @@ mod tests {
             .block_on(router.list_issues(&IssueFilter::default()))
             .unwrap();
         assert_eq!(best_effort.len(), 1);
+    }
+
+    /// The cache refresh stores a caller-limited window as complete, so a
+    /// window that lost a malformed row must not keep that reason.
+    #[test]
+    fn a_caller_limited_window_with_a_bad_row_reports_the_bad_row() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend(
+                "partial".into(),
+                Box::new(MixedPartialBackend {
+                    reason: LIST_LIMIT_REASON,
+                }),
+            )
+            .unwrap();
+        let runtime = create_runtime();
+        let per_provider = runtime.block_on(router.list_per_provider(&IssueFilter::default()));
+        let Err(IssueError::PartialList { issues, reason }) = &per_provider[0].2 else {
+            panic!("expected a partial listing, got {:?}", per_provider[0].2);
+        };
+        assert_eq!(issues.len(), 1);
+        assert_eq!(*reason, IDENTITY_REASON);
     }
 
     /// A by-id comment/label on an id that names no configured tracker must
