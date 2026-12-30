@@ -165,7 +165,9 @@ computed from that host's own clock.
 A remote worktree MUST NOT report the size of its local checkout as its own. Its
 size is unknown until its host has answered, and a size cached for one location
 SHALL be dropped when the recorded location changes. A remote size MUST NOT be
-subtracted from the local repository root that contains the local checkout.
+subtracted from the local repository root that contains the local checkout, and
+MUST NOT be added to totals shown for the local filesystem. The monitor's manual
+clean SHALL refuse a remote worktree with a message and keep its cached size.
 
 Before removing a remote `target/`, thegn SHALL verify that the path is
 physically inside the host's seed tree, that `target` is a real directory, that
@@ -189,8 +191,15 @@ measured or reclaimed by this pass.
 #### Scenario: The host does not answer
 
 - **WHEN** the SSH host is unreachable or the measurement exceeds its deadline
-- **THEN** nothing is reclaimed there, local scans are not delayed, and the
-  attempted worktrees are not tried again before the next interval
+- **THEN** no worktree without a completed measurement is reclaimed, local scans
+  are not delayed, and the attempted worktrees are not tried again before the
+  next interval
+
+#### Scenario: Manual clean on a remote worktree
+
+- **WHEN** the user presses `x` on a remote worktree in the monitor's Disk tab
+- **THEN** no confirmation opens, nothing is removed on either machine, and the
+  footer says the `target/` is on another host
 
 ### Requirement: Reclaim runs off the event loop and explains itself
 

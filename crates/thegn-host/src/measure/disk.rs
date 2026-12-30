@@ -755,9 +755,14 @@ fn drop_unmeasured_remote_sizes(db: &Db) -> usize {
     };
     let mut remote = remote_locations(db);
     {
-        let measured = SSH_MEASURED
+        let mut measured = SSH_MEASURED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An empty list can also mean the registry could not be read, so it
+        // forgets nothing.
+        if !remote.is_empty() {
+            measured.retain(|worktree, _| remote.iter().any(|(live, _)| live == worktree));
+        }
         remote.retain(|(worktree, location)| {
             cached.contains_key(worktree) && measured.get(worktree) != Some(location)
         });
@@ -889,12 +894,17 @@ fn ssh_round(
         let output = match run_on_ssh(&first.ssh, &ssh_measure_script(rows), SSH_MEASURE_DEADLINE) {
             Ok(output) => output,
             Err(error) => {
-                tracing::debug!(target: LOG, host = %first.ssh.host, %error, "remote disk measurement failed");
+                tracing::warn!(target: LOG, host = %first.ssh.host, %error, "remote disk measurement failed");
                 planned.push(group);
                 continue;
             }
         };
-        for (index, seen) in parse_ssh_usage(&output) {
+        let sized = parse_ssh_usage(&output);
+        if sized.is_empty() {
+            // Out of time on the host, or every checkout missing or unreadable.
+            tracing::warn!(target: LOG, host = %first.ssh.host, "remote disk measurement sized no worktree");
+        }
+        for (index, seen) in sized {
             let Some(row) = rows.get(index) else {
                 continue;
             };
@@ -1005,7 +1015,7 @@ fn run_on_ssh(
         .map_err(|error| error.to_string())
 }
 
-/// Shell functions for `ssh_measure_script`.`tg_sum` prints the newest mtime
+/// Shell functions for `ssh_measure_script`. `tg_sum` prints the newest mtime
 /// and the apparent bytes of the regular files a `find` expression selects, and
 /// fails when any of them could not be read, so a tree changing under the walk
 /// is reported as unknown. `tg_wt` prints one line per worktree: index, the
@@ -1029,27 +1039,42 @@ tg_wt() (
 )
 "#;
 
-/// One script sizing every worktree in `rows` on their shared host.
+/// One script sizing every worktree in `rows` on their shared host. Where the
+/// host has `timeout`, the work stops there shortly before the local deadline:
+/// no walk outlives the ssh client, and worktrees already sized still report.
 fn ssh_measure_script(rows: &[SshRow]) -> String {
-    let mut script = thegn_core::remote::REMOTE_PATH_PRELUDE.to_string();
-    script.push_str(SSH_MEASURE_FUNCTIONS);
+    let mut script = SSH_MEASURE_FUNCTIONS.to_string();
     for (index, row) in rows.iter().enumerate() {
         let path = thegn_core::util::sh_quote(&row.path);
         script.push_str(&format!("tg_wt {index} {path}\n"));
     }
-    script.push_str("exit 0\n");
-    script
+    format!(
+        r#"{}
+tg_script={}
+if timeout 1 true >/dev/null 2>&1; then
+  timeout {} sh -c "$tg_script"
+else
+  sh -c "$tg_script"
+fi
+exit 0
+"#,
+        thegn_core::remote::REMOTE_PATH_PRELUDE,
+        thegn_core::util::sh_quote(&script),
+        SSH_MEASURE_DEADLINE.as_secs().saturating_sub(20),
+    )
 }
 
 /// Script removing `<path>/target`. It repeats the planner's recency guard on
 /// the host and refuses while a Cargo build lock is held (where `flock`
-/// exists), because a build there is invisible from here.
+/// exists), because a build there is invisible from here. A tree it cannot read
+/// in full counts as recently used.
 fn ssh_reclaim_script(path: &str) -> String {
     format!(
-        r#"tg_wt={}
+        r#"{}
+tg_wt={}
 [ ! -L "$tg_wt" ] && cd -P -- "$tg_wt" || exit 1
 if [ -L target ] || [ ! -d target ]; then exit 0; fi
-tg_recent=$(find . -type f -mmin -{} 2>/dev/null | head -n 1)
+tg_recent=$(find . -type f -mmin -{} 2>/dev/null) || exit 0
 if [ -n "$tg_recent" ]; then exit 0; fi
 if command -v flock >/dev/null 2>&1; then
   for tg_lock in target/*/.cargo-lock target/*/*/.cargo-lock; do
@@ -1058,6 +1083,7 @@ if command -v flock >/dev/null 2>&1; then
 fi
 rm -rf -- ./target && echo TG-DISK-RECLAIMED
 "#,
+        thegn_core::remote::REMOTE_PATH_PRELUDE,
         thegn_core::util::sh_quote(path),
         thegn_core::disk_reclaim::LOW_DISK_MIN_IDLE_SECS / 60,
     )

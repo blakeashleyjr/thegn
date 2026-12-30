@@ -26,6 +26,27 @@ fn git_observed_branches_exclude_detached_and_unavailable_rows() {
     );
 }
 
+#[test]
+fn only_sizes_of_worktrees_on_another_host_are_marked_remote() {
+    use thegn_core::remote::{GitLoc, SshTarget, WorktreeLocations};
+    let ssh = SshTarget::plain("build-host-1".into(), 22, false);
+    let far = GitLoc::remote_db_string_for(&ssh, "/home/u/thegn-worktrees/repo/far-1");
+    let locations = WorktreeLocations::from_pairs([
+        ("/wt/near", ""),
+        ("/wt/far", far.as_str()),
+        ("/wt/far-unsized", far.as_str()),
+    ]);
+    let sizes = std::collections::HashMap::from([
+        ("/wt/near".to_string(), (5, 3)),
+        ("/wt/far".to_string(), (40, 30)),
+        ("/wt/unregistered".to_string(), (1, 1)),
+    ]);
+    assert_eq!(
+        super::remote_sized_worktrees(&sizes, &locations),
+        std::collections::BTreeSet::from(["/wt/far".to_string()])
+    );
+}
+
 /// Real Git fixture at the size that exposed per-registry-row subprocesses.
 /// Creating 2,000 linked worktrees is intentionally reserved for Mac perf runs.
 #[test]

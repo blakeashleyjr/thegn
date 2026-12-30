@@ -232,7 +232,8 @@ for aggregate read and write history and omits device plots that cannot fit
 inside the panel border.
 
 `disk.worktrees` lists each cached worktree's total size, reclaimable `target/`
-size, and measurement age; its title gives the total reclaimable amount. It
+size, and measurement age; its title gives the total reclaimable on this
+machine, without worktrees that live on another host. It
 does not show a time-to-full projection. Aggregate worktree bytes count nested
 in-repo checkouts once, and reclaimable bytes include each registered
 checkout's own `target/` directory. Sizes use binary units and roll into the
@@ -248,7 +249,8 @@ Opening the tab never starts a `du` walk, and a stale row shows its age rather
 than blocking on a rescan. `j`/`k` and the arrows move the highlighted
 worktree, and the panel scrolls to keep that row visible. `x` opens the existing
 clean confirmation for the highlighted row while the Worktrees panel is on
-screen. Cleaning keeps the checkout and removes only regenerable build artifacts
+screen. On a worktree that lives on another host, `x` refuses and says so,
+because that `target/` is not on this machine. Cleaning keeps the checkout and removes only regenerable build artifacts
 off the event loop; the row updates after the next measurement. Use `f`/`F` to
 move panel focus, `z` to zoom, and `Esc` to unzoom before closing the monitor.
 The Disk masthead chip expands into this tab.

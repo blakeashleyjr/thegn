@@ -2642,6 +2642,7 @@ mod tests {
 
     #[test]
     fn moving_a_worktree_drops_the_size_measured_at_its_old_location() {
+        use crate::store::WorktreeAuxStore;
         let db = Db::open_memory().unwrap();
         db.put_worktree("tab", "/repo", "/wt/r", "feat", None, None)
             .unwrap();
