@@ -1915,6 +1915,16 @@ endpoint selects the provider default and SHALL be accepted.
   preserved
 - **AND** a failed Machine inventory lookup does not authorize app deletion
 
+#### Scenario: Destroy finishes when the recorded Fly app is already gone
+
+- **WHEN** a Fly destroy finds a `ready` or `destroying` row, or a `creating`
+  row that records a successful app create, and the app GET answers 404
+- **THEN** destroy skips the Machine ownership proof and the DELETE, succeeds,
+  and retires the scoped row and custody records
+- **AND** any other app GET failure refuses the destroy and keeps the row
+- **AND** a `creating` row that has not recorded its app create is kept, because
+  that create may still be in flight
+
 ### Requirement: Fly envs are scale-to-zero, not destroy-on-idle
 
 thegn SHALL treat Fly as scale-to-zero because a stopped Fly Machine is
