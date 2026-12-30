@@ -51,6 +51,7 @@ use thegn_core::worker_api::{
     WorkerSpawnRequest, WorkerStatusReply, WorkerTranscriptReply, WorkerTranscriptRequest,
     WorkerView,
 };
+use thegn_svc::control::openapi::{OpenApiInputs, render_openapi};
 use thegn_svc::control::*;
 // Named explicitly rather than glob-imported so a collision with an existing
 // wire type is a compile error here instead of silently shadowing one.
@@ -60,12 +61,18 @@ use thegn_svc::control::http::{
     IssueRepoQuery, IssuesQuery, MergeBody, OpenWorktreeBody, PairBody, PairReply, PrQueueQuery,
     ResizeBody, SessionSearchQuery, SplitBody, StageBody, WaitBody, WorktreeQuery,
 };
+use thegn_svc::control::http_ci::CiLogsQuery;
 
-fn wire_schema() -> serde_json::Value {
+fn wire_schemas() -> (serde_json::Value, OpenApiInputs) {
     // One root object whose properties are the wire types, so a single file
     // pins the whole contract and a type removed from this list is itself a
     // visible diff. Routes are included so path/method changes surface too.
     let mut generator = schemars::generate::SchemaSettings::draft07().into_generator();
+    let mut oa_settings = schemars::generate::SchemaSettings::draft2020_12();
+    oa_settings.definitions_path = "/components/schemas".into();
+    oa_settings.meta_schema = None;
+    let mut oa_generator = oa_settings.into_generator();
+    let mut oa_types = serde_json::Map::new();
     let mut props = serde_json::Map::new();
     macro_rules! add {
         ($($t:ty),* $(,)?) => {$(
@@ -76,6 +83,8 @@ fn wire_schema() -> serde_json::Value {
                 props.insert(stringify!($t).to_string(), serde_json::to_value(s).unwrap()).is_none(),
                 concat!(stringify!($t), " is listed twice"),
             );
+            let oa_s = oa_generator.subschema_for::<$t>();
+            oa_types.insert(stringify!($t).to_string(), serde_json::to_value(oa_s).unwrap());
         )*};
     }
     add!(
@@ -125,6 +134,7 @@ fn wire_schema() -> serde_json::Value {
         LaunchOpenReq,
         LaunchOpenReply,
         CiRunsReply,
+        CiLogsQuery,
         EmptyRequest,
         CiLogsReply,
         CiControlCaps,
@@ -382,14 +392,28 @@ fn wire_schema() -> serde_json::Value {
             })
         })
         .collect();
-    serde_json::json!({
+    let oa_definitions = oa_generator.take_definitions(true);
+    let v1 = serde_json::json!({
         "$comment": "thegn control API v1 wire contract — generated; regenerate with THEGN_UPDATE_SNAPSHOTS=1 cargo test -p thegn-svc --test control_schema",
         "version": "1",
         "routes": routes,
         "public": public,
         "types": serde_json::Value::Object(props),
         "definitions": definitions,
-    })
+    });
+    let openapi_inputs = OpenApiInputs {
+        types: oa_types,
+        definitions: oa_definitions,
+    };
+    (v1, openapi_inputs)
+}
+
+fn wire_schema() -> serde_json::Value {
+    wire_schemas().0
+}
+
+fn openapi_snapshot_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api/control/openapi.json")
 }
 
 fn snapshot_path() -> std::path::PathBuf {
@@ -418,6 +442,144 @@ fn control_wire_matches_the_committed_snapshot() {
         "control wire schema drifted from docs/api/control-v1.json. \
          If the change is additive, regenerate the snapshot (THEGN_UPDATE_SNAPSHOTS=1); \
          otherwise revert the wire change."
+    );
+}
+
+#[test]
+fn openapi_matches_the_committed_snapshot() {
+    let (_, inputs) = wire_schemas();
+    let document = render_openapi(&inputs);
+    let path = openapi_snapshot_path();
+    if std::env::var_os("THEGN_UPDATE_SNAPSHOTS").is_some() {
+        let mut current = serde_json::to_string_pretty(&document).unwrap();
+        current.push('\n');
+        std::fs::write(&path, current).expect("write OpenAPI snapshot");
+        return;
+    }
+    let committed = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&committed).unwrap(),
+        document,
+        "OpenAPI snapshot drifted from the generated projection. Regenerate with THEGN_UPDATE_SNAPSHOTS=1."
+    );
+}
+
+#[test]
+fn operation_ids_are_unique_and_cover_every_route() {
+    let (_, inputs) = wire_schemas();
+    let document = render_openapi(&inputs);
+    let mut ids = Vec::new();
+    for item in document["paths"].as_object().unwrap().values() {
+        for operation in item.as_object().unwrap().values() {
+            ids.push(operation["operationId"].as_str().unwrap().to_owned());
+        }
+    }
+    let expected = routes::API_CALLS.len()
+        + 1
+        + routes::ROUTES
+            .iter()
+            .filter(|route| route.caps.is_empty())
+            .count();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), expected);
+}
+
+#[test]
+fn every_ref_resolves_in_components() {
+    fn walk(value: &serde_json::Value, document: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(reference) = object.get("$ref").and_then(serde_json::Value::as_str) {
+                    assert!(
+                        !reference.contains("definitions") && !reference.contains("$defs"),
+                        "leaked schema ref: {reference}"
+                    );
+                    if let Some(pointer) = reference.strip_prefix("#/") {
+                        assert!(
+                            document.pointer(&format!("/{pointer}")).is_some(),
+                            "unresolved ref: {reference}"
+                        );
+                    }
+                }
+                for child in object.values() {
+                    walk(child, document);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    walk(child, document);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (_, inputs) = wire_schemas();
+    let document = render_openapi(&inputs);
+    walk(&document, &document);
+}
+
+#[test]
+fn error_envelope_is_a_shared_component() {
+    let (_, inputs) = wire_schemas();
+    let document = render_openapi(&inputs);
+    let body = &document["components"]["schemas"]["ErrorBody"];
+    for name in ["error", "code", "retryable", "retry_after_ms"] {
+        assert!(
+            body["properties"].get(name).is_some(),
+            "missing ErrorBody.{name}"
+        );
+    }
+    let required = body["required"].as_array().unwrap();
+    assert!(required.iter().any(|value| value == "error"));
+    assert!(required.iter().any(|value| value == "code"));
+    assert!(!required.iter().any(|value| value == "retry_after_ms"));
+    for (path, item) in document["paths"].as_object().unwrap() {
+        for operation in item.as_object().unwrap().values() {
+            if !["health", "pair"].contains(&operation["operationId"].as_str().unwrap()) {
+                assert_eq!(
+                    operation["responses"]["default"]["$ref"], "#/components/responses/Error",
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn openapi_projects_ci_logs_query_and_websocket_message() {
+    let (_, inputs) = wire_schemas();
+    let document = render_openapi(&inputs);
+    let views = &document["paths"]["/v1/views"]["get"];
+    assert_eq!(
+        views["x-thegn-client-message"],
+        serde_json::json!({"$ref": "#/components/schemas/ViewCommand"})
+    );
+    assert!(!views["parameters"].to_string().contains("ViewCommand"));
+
+    let ci_logs = &document["paths"]["/v1/ci/logs"]["get"]["parameters"];
+    let names = ci_logs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|parameter| parameter["name"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["job", "run", "tail_lines", "worktree"]);
+}
+
+#[test]
+fn open_routes_are_unauthenticated_and_others_require_bearer() {
+    let (_, inputs) = wire_schemas();
+    let document = render_openapi(&inputs);
+    for path in ["/health", "/pair", "/v1/pair"] {
+        let item = &document["paths"][path];
+        let operation = item.as_object().unwrap().values().next().unwrap();
+        assert_eq!(operation["security"], serde_json::json!([]));
+    }
+    assert_eq!(
+        document["security"],
+        serde_json::json!([{"bearerAuth": []}])
     );
 }
 

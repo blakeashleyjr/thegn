@@ -64,6 +64,9 @@ pub(crate) fn spawn_launch_sweep(
     refresh_tx: tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
     waker: TerminalWaker,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     tokio::task::spawn_blocking(move || {
         use thegn_core::store::WorkspaceStore;
 

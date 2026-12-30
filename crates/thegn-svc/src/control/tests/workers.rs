@@ -42,6 +42,23 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
     // The fake leaves `workers_call` at `Unimplemented`: authorized = 501.
     let authorized = StatusCode::NOT_IMPLEMENTED;
     let id = serde_json::json!({ "id": format!("wk-{}", "a".repeat(32)) });
+    // The smallest body each route's typed request accepts.
+    let body = |path: &str| {
+        let mut body = id.clone();
+        match path {
+            "/v1/workers/list" => body = serde_json::json!({}),
+            "/v1/workers/spawn" => {
+                body = serde_json::json!({ "env": "cloud", "worktree": "/w", "prompt": "p" });
+            }
+            "/v1/workers/send" => body["message"] = "m".into(),
+            "/v1/workers/approve" => {
+                body["request_id"] = "r1".into();
+                body["allow"] = true.into();
+            }
+            _ => {}
+        }
+        body
+    };
     for (path, under, enough) in [
         ("/v1/workers/list", None, &read),
         ("/v1/workers/status", None, &read),
@@ -54,28 +71,38 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
     ] {
         if let Some(under) = under {
             assert_eq!(
-                post_json(&r, path, under, id.clone()).await.0,
+                post_json(&r, path, under, body(path)).await.0,
                 StatusCode::FORBIDDEN,
                 "{path} under-scoped"
             );
         }
         assert_eq!(
-            post_json(&r, path, enough, id.clone()).await.0,
+            post_json(&r, path, enough, body(path)).await.0,
             authorized,
             "{path}"
         );
     }
     assert_eq!(
-        post_json(&r, "/v1/workers/approve", &write, id.clone())
-            .await
-            .0,
+        post_json(
+            &r,
+            "/v1/workers/approve",
+            &write,
+            body("/v1/workers/approve")
+        )
+        .await
+        .0,
         StatusCode::FORBIDDEN,
         "write scope cannot grant an approval"
     );
     assert_eq!(
-        post_json(&r, "/v1/workers/approve", &admin, id.clone())
-            .await
-            .0,
+        post_json(
+            &r,
+            "/v1/workers/approve",
+            &admin,
+            body("/v1/workers/approve")
+        )
+        .await
+        .0,
         authorized,
         "operator scope reaches the approval boundary"
     );
@@ -94,7 +121,7 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
         "/v1/workers/cancel",
     ] {
         assert_eq!(
-            post_json(&r, path, &lead, id.clone()).await.0,
+            post_json(&r, path, &lead, body(path)).await.0,
             authorized,
             "{path} for the Lead"
         );
@@ -134,7 +161,11 @@ async fn refused_worker_approval_is_audited_as_no_scope_never_ok() {
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
     let write = token(&r, "write");
-    let id = serde_json::json!({ "id": format!("wk-{}", "a".repeat(32)) });
+    let id = serde_json::json!({
+        "id": format!("wk-{}", "a".repeat(32)),
+        "request_id": "r1",
+        "allow": true,
+    });
     assert_eq!(
         post_json(&r, "/v1/workers/approve", &write, id.clone())
             .await

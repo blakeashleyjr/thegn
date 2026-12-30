@@ -468,7 +468,10 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
 - **Help** (`F1`, `?` in the sidebar, leader `?`): the TUI's own
   `docs/help/*.md`, embedded in the desktop client (`surfaces/help_pages.rs`; a test
   keeps the list equal to the directory), searchable, with links, history and a
-  keybindings page generated from the keymap in force. The browser bundle embeds a
+  keybindings page generated from the keymap in force. The pages name the TUI's
+  default chords; each is shown as this client's binding for the same action, or
+  marked `(palette)` when it has none and `(terminal UI only)` when the action is
+  not in this client. The browser bundle embeds a
   12 KB core (welcome, how to use the help, getting started, the command palette)
   and fetches the rest (`help-pages.txt`, built next to the wasm by `web/build.sh`,
   about 0.59 MB, 0.22 MB gzipped) the first time the help is opened: the header
@@ -701,7 +704,7 @@ built. Not done: clipboard copy/paste and text selection, IME preedit
 display, DPI-aware cursor-blink (there is no
 blink), sidebar virtualisation (all rows are one list; fine to a few hundred),
 terminal scrollback is line-wise (not pixel-smooth), tab overflow is reachable
-only through the palette, battery detection,
+only through the palette, battery detection off Linux,
 `extended_keys` (Shift+Enter sends Enter), a view-model stream (lists are
 re-fetched on feed hints).
 
@@ -788,8 +791,9 @@ canvas calls `preventDefault` on key events.
 - **Down-clocking.** PowerSaver, battery, or an unfocused window cap
   output-driven frames at 30 Hz; an occluded or minimised (0×0) window
   presents nothing and keeps its damage for when it is visible again.
-  TODO: battery detection (UPower / IOPowerSources / `navigator.getBattery`)
-  — the seam is `FramePacer::set_on_battery`.
+  Battery is detected on Linux (UPower, or `/sys/class/power_supply`).
+  TODO: IOPowerSources on macOS, `navigator.getBattery` on web — the seam is
+  `FramePacer::set_on_battery`.
 
 Per-platform seams (TODO, not implemented in this cut):
 
