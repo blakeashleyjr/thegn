@@ -15494,13 +15494,8 @@ async fn event_loop<T: Terminal>(
             // review source is updated.
             let review_for_diff_view = next_model.panel.review_snapshot.clone();
             let review_status_for_diff_view = next_model.panel.review_snapshot_status.clone();
-            // Now-playing is loop-owned (the media watcher pushes it); hydration
-            // never carries it. Seed it across the swap BEFORE the equality
-            // checks below, or every hydration wipes the badge (it flashes back
-            // on the next media push) and the `Some` vs `None` panel diff defeats
-            // both the idle guard and the hunk-preview cache on every tick.
-            next_model.panel.media = model.panel.media.take();
-            // Loop-owned watcher health follows its now-playing snapshot.
+            // Loop-owned watcher health follows the now-playing snapshot that
+            // `settle_hydration` carries below.
             next_model.media_stale = model.media_stale;
             // Same contract for AI-account usage: loop-owned (the `usage` view
             // topic pushes it), so hydration must carry it or the badge blanks
@@ -15547,13 +15542,17 @@ async fn event_loop<T: Terminal>(
             // carries any render-affecting change; if not, we still apply it
             // (keeping the model fresh + seeding the switch cache) but skip the
             // repaint, so an untouched session sits at ~0% CPU.
-            let model_changed = !model.hydration_eq(&next_model);
+            // This also seeds the loop-owned panel fields hydration never
+            // fills, so it runs after every other edit to `next_model.panel`.
+            let crate::model_eq::HydrationDelta {
+                model_changed,
+                panel_changed,
+            } = next_model.settle_hydration(&model, &active_tab_path(&session), &mut panel_ui);
             // Fresh git data invalidates the inline hunk previews (the 2s
             // safety tick sends identical panels, so only real changes
             // clear); the selected row's preview is refetched immediately so
             // an open preview never sticks on stale content.
-            if next_model.panel != model.panel {
-                panel_ui.clear_hunks();
+            if panel_changed {
                 hunk_inflight.clear();
                 if let Some(path) = panel_ui.git.staging.as_ref().map(|s| s.path.clone())
                     && let Some(untracked) = gitui::staging_refetch(
@@ -15647,18 +15646,8 @@ async fn event_loop<T: Terminal>(
             // full path.
             let prev_rows = (!model_changed && sb.creating.is_empty())
                 .then(|| std::mem::take(&mut model.sidebar_rows));
-            // These three panel fields are LOOP-owned and NOT populated by
-            // hydration (`build_model` never touches them — verified), so the
-            // fresh model carries empty defaults and the swap would wipe them
-            // every ~2s tick (audit run.rs:8755): the named-task last-run record
-            // + its `running` spinner (Tasks section), the task-extracted Problems
-            // entries, and the streamed structured Logs ring. Carry them over.
-            // (LSP diags are re-merged from `lsp_diags` below; `merge_into`
-            // retains the non-`lsp:` task entries we preserve here.)
-            let task_last_runs = std::mem::take(&mut model.panel.task_last_runs);
-            let log_lines_structured = std::mem::take(&mut model.panel.log_lines_structured);
-            let log_first_seq = model.panel.log_first_seq;
-            let task_diagnostics = std::mem::take(&mut model.panel.diagnostics);
+            // Kept to detect LSP rows that change in the post-swap re-merge.
+            let prev_diagnostics = std::mem::take(&mut model.panel.diagnostics);
             // Optimistic sidebar regroup/reorder carry-over: the reorder/file
             // handlers mutate `sidebar_db_worktrees`/`sidebar_db_folders` on
             // the gesture's frame and defer the DB write off-loop. A hydration
@@ -15808,10 +15797,6 @@ async fn event_loop<T: Terminal>(
             model.load_context = load_context;
             model.pool = pool;
             model.sidebar_window_titles = window_titles;
-            model.panel.task_last_runs = task_last_runs;
-            model.panel.log_lines_structured = log_lines_structured;
-            model.panel.log_first_seq = log_first_seq;
-            model.panel.diagnostics = task_diagnostics;
             if let Some((wts, folders, terms, workspaces)) = optimistic_lists {
                 model.sidebar_db_worktrees = wts;
                 model.sidebar_db_folders = folders;
@@ -15932,6 +15917,9 @@ async fn event_loop<T: Terminal>(
                 lsp_diags.set_resource_counts(Some(resource_counts));
             }
             lsp_diags.merge_into(&swapped_root, &mut model.panel.diagnostics);
+            // The server health rows refreshed just above are not part of the
+            // hydration comparison, so a change in them repaints here.
+            dirty |= model.panel.diagnostics != prev_diagnostics;
             lsp_visible.rebuilt(&swapped_root);
             // Shares live on the supervisor (loop-local), not in hydration; a
             // fresh model wouldn't carry them — re-apply for the active worktree.

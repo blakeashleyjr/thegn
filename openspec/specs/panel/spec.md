@@ -453,6 +453,11 @@ unavailable.
 - **WHEN** panel data is refreshed
 - **THEN** the work runs off-loop and wakes the loop only when new data is ready
 
+#### Scenario: Refresh leaves the panel unchanged
+
+- **WHEN** a refresh returns the same panel data while task runs, logs, diagnostics, symbols, a repo map, or now-playing media are present
+- **THEN** those entries are kept and the refresh causes no repaint and no hunk preview refetch
+
 #### Scenario: Read panel Git data in a provider worktree
 
 - **WHEN** a provider worktree has a connected bridge that supports acknowledged cancellable reads

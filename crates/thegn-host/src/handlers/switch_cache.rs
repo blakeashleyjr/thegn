@@ -251,7 +251,7 @@ pub(crate) fn drain_prefetch_results(
         let PrefetchResult {
             path,
             generation,
-            panel,
+            mut panel,
             loc,
             disk,
             successful,
@@ -287,9 +287,9 @@ pub(crate) fn drain_prefetch_results(
         // prefetch, so the launch-dir worktree's panel can't paint onto it.
         let is_active = path == crate::hydrate::active_slice_key(session);
         // A fast-fill for the worktree the user just cold-switched to (still
-        // active + pending) paints the live frame: preserve loop-owned
-        // now-playing media and re-merge this worktree's LSP diags (the fresh
-        // panel carries only git/db diags), mirroring the full model swap.
+        // active + pending) paints the live frame: preserve the loop-owned
+        // fields (a repo map can finish loading before this fill lands) and
+        // re-merge this worktree's LSP diags, mirroring the full model swap.
         let paints = current_generation && is_active && model.panel_pending;
         let slice = cache.entry(path).or_default();
         slice.disk = disk;
@@ -304,14 +304,11 @@ pub(crate) fn drain_prefetch_results(
         }
         slice.panel = panel.clone();
         slice.loc = loc.clone();
-        let media = model.panel.media.take();
+        let root = crate::hydrate::active_tab_path(session);
+        panel.carry_loop_owned_from(&model.panel, &root);
         model.panel = panel;
-        model.panel.media = media;
         if !lsp.is_empty() {
-            lsp.merge_into(
-                &crate::hydrate::active_tab_path(session),
-                &mut model.panel.diagnostics,
-            );
+            lsp.merge_into(&root, &mut model.panel.diagnostics);
         }
         // The chips too: `WorktreeSlice::clear` blanked them on the cold
         // switch, and the full hydration that would refill them is the slow
@@ -611,6 +608,48 @@ mod tests {
         assert_eq!(model.loc.as_ref().map(|r| r.total_code), Some(7));
         assert_eq!(model.active_worktree_disk, Some(64));
         assert!(!model.panel_pending);
+    }
+
+    /// Regression (THE-4810): the `map` action can finish while a cold switch
+    /// is still waiting for its fast-fill, which then erased the loaded map.
+    #[test]
+    fn active_fast_fill_keeps_a_repo_map_loaded_while_pending() {
+        use crate::session::{GroupKind, Session, WorktreeGroup};
+        let session = Session {
+            id: "/tmp/app".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app")],
+            active: 0,
+        };
+        // The map's worktree, and whether the fill for /tmp/app keeps it.
+        for (map_root, kept) in [("/tmp/app", true), ("/tmp/app-feat", false)] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut model = FrameModel::default();
+            WorktreeSlice::clear(&mut model);
+            model.panel.media = Some(Default::default());
+            model.panel.repo_map = Some(std::sync::Arc::new(thegn_core::repo_map::RepoMap::new(
+                Vec::new(),
+                false,
+            )));
+            model.panel.repo_map_worktree = map_root.into();
+            model.panel.repo_map_budget = 40;
+
+            tx.send(prefetched("/tmp/app", None, "main")).unwrap();
+            assert!(drain_prefetch_results(
+                &mut rx,
+                &mut std::collections::HashMap::new(),
+                &mut crate::handlers::prefetch_policy::PrefetchInflight::new(),
+                &mut model,
+                &session,
+                &crate::lsp::LspDiagnostics::default(),
+                &mut crate::perf::LoopPerf::default(),
+            ));
+            assert_eq!(model.panel.branch, "main", "the fill still lands");
+            assert!(!model.panel_pending);
+            assert!(model.panel.media.is_some());
+            assert_eq!(model.panel.repo_map.is_some(), kept, "{map_root}");
+            assert_eq!(model.panel.repo_map_worktree == map_root, kept);
+            assert_eq!(model.panel.repo_map_budget == 40, kept);
+        }
     }
 
     #[test]
