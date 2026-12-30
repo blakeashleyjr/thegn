@@ -69,6 +69,16 @@ Each catalog row ends with a six-cell swatch strip (bg0, panel, accent, focus,
 green, red) painted from that theme's own palette. The strip is dropped when the
 catalog column is too narrow to fit a name beside it.
 
+## Desktop and browser clients
+
+The graphical clients follow the daemon's `[theme]`: the preset or user theme,
+with your `[theme.colors]` and `[theme.hues]` overrides. Saving the config file
+restyles a running client. A theme you pick in the client's own settings, or
+pass with `--theme`, takes precedence for that client. To follow the daemon
+again, remove the top-level `theme` key from the client's `gui.toml` and restart
+it. Editing a user theme file alone shows in the client after the next config
+save. See [[native-client]].
+
 ## Mouse
 
 Mouse clicks use the same popup rectangle as painting. Click a catalog row to

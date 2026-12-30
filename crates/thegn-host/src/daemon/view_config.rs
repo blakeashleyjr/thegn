@@ -48,7 +48,8 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher as _};
-use thegn_core::config::Config;
+use thegn_core::config::{Config, PaletteConfig};
+use thegn_core::theme_user::UserTheme;
 use thegn_core::view::TopicId;
 
 use super::service::DaemonService;
@@ -60,8 +61,16 @@ const DEBOUNCE: Duration = Duration::from_millis(200);
 /// The reloaded configuration of each service in this process, by daemon id.
 /// Absent until a reload has been applied (the service's own snapshot is then
 /// current). One entry per service ever reloaded; a process runs one.
-static LIVE: LazyLock<Mutex<HashMap<String, Arc<Config>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A service's reloaded configuration and its `config` projection generation.
+struct Live {
+    config: Arc<Config>,
+    generation: u64,
+}
+
+/// The projection generation of a service that has applied no reload.
+const FIRST_GENERATION: u64 = 1;
 
 /// Services whose watcher has been started (at most once each).
 static WATCHING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -130,11 +139,18 @@ fn reconfigure_schedulers(previous: &Config, next: &Arc<Config>) {
 
 /// The configuration the view producers of `svc` read right now.
 pub(crate) fn current(svc: &DaemonService) -> Arc<Config> {
+    current_with_generation(svc).0
+}
+
+/// [`current`] and the projection generation it belongs to.
+pub(crate) fn current_with_generation(svc: &DaemonService) -> (Arc<Config>, u64) {
     LIVE.lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&svc.daemon_id)
-        .cloned()
-        .unwrap_or_else(|| svc.config.clone())
+        .map_or_else(
+            || (svc.config.clone(), FIRST_GENERATION),
+            |live| (Arc::clone(&live.config), live.generation),
+        )
 }
 
 /// Whether `a` and `b` differ, compared through their serialized form (the
@@ -151,6 +167,8 @@ pub(crate) fn changed_topics(old: &Config, new: &Config) -> Vec<TopicId> {
     let mut changed = Vec::new();
     if keybind_projection(old, &[]) != keybind_projection(new, &[])
         || workspace_keybind_projection(old) != workspace_keybind_projection(new)
+        || theme_section(old, &[]) != theme_section(new, &[])
+        || ui_section(old) != ui_section(new)
     {
         changed.push(TopicId::Config);
     }
@@ -169,6 +187,110 @@ pub(crate) fn changed_topics(old: &Config, new: &Config) -> Vec<TopicId> {
         changed.push(TopicId::Usage);
     }
     changed
+}
+
+/// The whole body of the read-only `config` topic.
+pub(crate) fn config_projection(
+    config: &Config,
+    worktrees: &[(String, std::path::PathBuf, String)],
+    user_themes: &[UserTheme],
+    generation: u64,
+) -> thegn_proto::view::ConfigView {
+    thegn_proto::view::ConfigView {
+        generation,
+        theme: theme_section(config, user_themes),
+        ui: ui_section(config),
+        ..keybind_projection(config, worktrees)
+    }
+}
+
+/// `[theme]` resolved to the colors the terminal UI draws with. Pure.
+fn theme_section(config: &Config, users: &[UserTheme]) -> thegn_proto::view::ConfigThemeView {
+    use thegn_core::theme_identity::{ThemeCatalog, builtin_named};
+    let selected = config.theme.preset.as_str();
+    // A preset in its canonical spelling, so a client finds it among its own; a
+    // user theme by its name, which the config may select by ID instead.
+    let name = builtin_named(selected)
+        .or_else(|| {
+            ThemeCatalog::new(users)
+                .resolve_user(selected)
+                .ok()
+                .flatten()
+                .map(|theme| theme.meta.name.as_str())
+        })
+        .unwrap_or(selected);
+    thegn_proto::view::ConfigThemeView::from_palette(
+        name,
+        &config.palette_with_user_themes(selected, users),
+    )
+}
+
+/// The presentation settings a client may follow. Pure.
+fn ui_section(config: &Config) -> thegn_proto::view::ConfigUiView {
+    use thegn_proto::view as wire;
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    // Destructured in full: a new `[palette]` key must be considered here.
+    let PaletteConfig {
+        content_max_results,
+        file_max_results,
+        symbol_max_results,
+        content_search_hidden,
+        atuin_history,
+    } = &config.palette;
+    wire::ConfigUiView {
+        version: wire::CONFIG_SECTION_VERSION,
+        input: wire::ConfigInputView {
+            copy_on_select: config.clipboard.copy_on_select,
+            allow_pane_writes: config.clipboard.allow_pane_writes,
+            word_separators: config.clipboard.word_separators.clone(),
+        },
+        toast: wire::ConfigToastView {
+            stats_alerts: config.stats.alerts.toast,
+        },
+        palette: wire::ConfigPaletteView {
+            content_max_results: count(*content_max_results),
+            file_max_results: count(*file_max_results),
+            symbol_max_results: count(*symbol_max_results),
+            content_search_hidden: *content_search_hidden,
+            atuin_history: *atuin_history,
+        },
+        density: wire::ConfigDensityView {
+            pane_padding: config.theme.pane_padding,
+        },
+        motion: wire::ConfigMotionView {
+            mascot: config.theme.mascot_motion.to_string(),
+        },
+    }
+}
+
+/// The user themes `config` may select. Empty for a built-in preset, which
+/// reads no file.
+pub(crate) async fn user_themes(config: &Config) -> Vec<UserTheme> {
+    let preset = config.theme.preset.clone();
+    if thegn_core::theme_identity::is_builtin(&preset) {
+        return Vec::new();
+    }
+    let scan = tokio::task::spawn_blocking(move || {
+        let dir = thegn_core::util::thegn_config_dir().join("themes");
+        // The scan creates a missing directory; building a view must not.
+        if !dir.is_dir() {
+            return (Vec::new(), Vec::new());
+        }
+        crate::theme_store::scan_dir(&dir, Some(&preset))
+    })
+    .await;
+    match scan {
+        Ok((themes, warnings)) => {
+            for warning in warnings {
+                tracing::debug!(target: "thegn::views", "{warning}");
+            }
+            themes
+        }
+        Err(error) => {
+            tracing::warn!(target: "thegn::views", %error, "user theme scan failed");
+            Vec::new()
+        }
+    }
 }
 
 /// The full normal keybinding projection used by the read-only config topic.
@@ -221,6 +343,7 @@ pub(crate) fn keybind_projection(
         keybinds: merged,
         keybind_layers,
         worktree_keybind_layers,
+        ..Default::default()
     }
 }
 
@@ -255,9 +378,20 @@ pub(crate) fn apply(svc: &DaemonService, next: Arc<Config>) -> Vec<TopicId> {
     let previous = current(svc);
     let calendar_changed = calendar_config_changed(&previous, &next);
     let changed = changed_topics(&previous, &next);
-    LIVE.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(svc.daemon_id.clone(), Arc::clone(&next));
+    {
+        let mut live = LIVE.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = live
+            .get(&svc.daemon_id)
+            .map_or(FIRST_GENERATION, |entry| entry.generation)
+            + u64::from(changed.contains(&TopicId::Config));
+        live.insert(
+            svc.daemon_id.clone(),
+            Live {
+                config: Arc::clone(&next),
+                generation,
+            },
+        );
+    }
     if follows_schedulers(svc) {
         reconfigure_schedulers(&previous, &next);
     }

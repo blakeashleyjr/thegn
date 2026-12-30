@@ -377,6 +377,109 @@ impl Default for Palette {
 }
 
 impl Palette {
+    /// Every slot with its token name: the one list both directions of the
+    /// token map use. Destructured in full, so a new slot cannot be left out.
+    fn slots_mut(&mut self) -> Vec<(&'static str, &mut String)> {
+        let Palette {
+            bg0,
+            bg1,
+            panel,
+            panel_alt,
+            panel2,
+            raise,
+            border,
+            focus,
+            text,
+            dim,
+            faint,
+            ghost,
+            accent,
+            ghost2,
+            ghost3,
+            shadow_bg,
+            shadow_fg,
+            chip_fg,
+            activity_active,
+            activity_waiting,
+            activity_done,
+            hues,
+            heat,
+        } = self;
+        let Hues {
+            teal,
+            magenta,
+            purple,
+            green,
+            amber,
+            red,
+            blue,
+            orange,
+        } = hues;
+        let [heat0, heat1, heat2, heat3, heat4] = heat;
+        vec![
+            ("bg0", bg0),
+            ("bg1", bg1),
+            ("panel", panel),
+            ("panel_alt", panel_alt),
+            ("panel2", panel2),
+            ("raise", raise),
+            ("border", border),
+            ("focus", focus),
+            ("text", text),
+            ("dim", dim),
+            ("faint", faint),
+            ("ghost", ghost),
+            ("accent", accent),
+            ("ghost2", ghost2),
+            ("ghost3", ghost3),
+            ("shadow_bg", shadow_bg),
+            ("shadow_fg", shadow_fg),
+            ("chip_fg", chip_fg),
+            ("activity_active", activity_active),
+            ("activity_waiting", activity_waiting),
+            ("activity_done", activity_done),
+            ("teal", teal),
+            ("magenta", magenta),
+            ("purple", purple),
+            ("green", green),
+            ("amber", amber),
+            ("red", red),
+            ("blue", blue),
+            ("orange", orange),
+            ("heat0", heat0),
+            ("heat1", heat1),
+            ("heat2", heat2),
+            ("heat3", heat3),
+            ("heat4", heat4),
+        ]
+    }
+
+    /// Every color by token name, as `R;G;B` fragments. Names follow the
+    /// `[theme.colors]` and `[theme.hues]` keys; the heat ramp is `heat0` to
+    /// `heat4`.
+    pub fn tokens(&self) -> std::collections::BTreeMap<String, String> {
+        let mut palette = self.clone();
+        palette
+            .slots_mut()
+            .into_iter()
+            .map(|(name, slot)| (name.to_owned(), std::mem::take(slot)))
+            .collect()
+    }
+
+    /// This palette with the colors `tokens` names. Unknown names and values
+    /// that are not `R;G;B` are ignored.
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: &std::collections::BTreeMap<String, String>) -> Palette {
+        for (name, slot) in self.slots_mut() {
+            if let Some(value) = tokens.get(name)
+                && parse_rgb_fragment(value).is_some()
+            {
+                slot.clone_from(value);
+            }
+        }
+        self
+    }
+
     /// The palette fragment (`R;G;B`) of a named catalog color.
     pub fn style_token(&self, name: StyleName) -> &str {
         match name.token() {

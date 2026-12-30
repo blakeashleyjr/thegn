@@ -738,6 +738,11 @@ pub struct App {
     /// Help, settings, the key-binding viewer, toasts, the inbox and the
     /// status-bar widgets' bodies (see [`crate::surfaces`]).
     pub surfaces: crate::surfaces::Surfaces,
+    /// This run was started with an explicit theme (`--theme`, or the page's
+    /// `theme` parameter), which outranks the daemon's.
+    pub theme_pinned: bool,
+    /// The daemon's theme, before the high-contrast derivation.
+    daemon_theme: Option<Theme>,
     /// The shell detected a touch-capable input device (web only).
     pub touch_device: bool,
     /// Whether Ctrl is latched by the touch accessory row.
@@ -901,6 +906,8 @@ impl App {
             blink_on: true,
             blink_due: None,
             surfaces: crate::surfaces::Surfaces::default(),
+            theme_pinned: false,
+            daemon_theme: None,
             touch_device: false,
             touch_control: false,
         }
@@ -2433,7 +2440,10 @@ impl App {
                 }
             }
             Topic::Status => self.input_bars(),
-            Topic::Config => self.refresh_keymap_from_config(),
+            Topic::Config => {
+                self.refresh_keymap_from_config();
+                self.refresh_theme_from_config();
+            }
             Topic::Panel { worktree, section } => {
                 if *section == crate::net::PanelSection::Review {
                     self.on_review_topic(worktree);
@@ -2501,6 +2511,7 @@ impl App {
     fn on_view_gone(&mut self, topic: &Topic) {
         if matches!(topic, Topic::Config) {
             self.refresh_keymap_from_config();
+            self.refresh_theme_from_config();
         }
         self.on_widget_view_gone(topic);
         if matches!(topic, Topic::Pipeline | Topic::Shares) {

@@ -1531,6 +1531,122 @@ pub struct StatusView {
     pub truncated: bool,
 }
 
+/// The version of the [`ConfigView`] sections this build writes and reads.
+///
+/// Within a version a section only gains fields. No field ever changes its
+/// type: that would make the whole body undecodable for an older client. A
+/// change of meaning raises the section's version, and a client treats a
+/// version it does not know as "not served".
+pub const CONFIG_SECTION_VERSION: u32 = 1;
+
+/// The daemon's resolved `[theme]`: the preset or user theme with
+/// `[theme.colors]`, `[theme.hues]`, `accent` and `focus_border` applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigThemeView {
+    /// [`CONFIG_SECTION_VERSION`]; 0 when the daemon does not send the section.
+    pub version: u32,
+    /// The selected preset or user theme name.
+    pub preset: String,
+    /// Every palette color as `R;G;B`, by token name (see
+    /// [`crate::theme::Palette::tokens`]).
+    pub tokens: BTreeMap<String, String>,
+}
+
+impl ConfigThemeView {
+    /// The section for `palette`, selected as `preset`.
+    pub fn from_palette(preset: &str, palette: &crate::theme::Palette) -> Self {
+        Self {
+            version: CONFIG_SECTION_VERSION,
+            preset: preset.to_owned(),
+            tokens: palette.tokens(),
+        }
+    }
+
+    /// The palette the section describes, or `None` when the daemon sent no
+    /// theme this build understands. A missing or malformed token keeps the
+    /// named preset's color (the default palette's for a user theme).
+    pub fn palette(&self) -> Option<crate::theme::Palette> {
+        if self.version != CONFIG_SECTION_VERSION {
+            return None;
+        }
+        let mut base = crate::theme::preset(&self.preset).unwrap_or_default();
+        crate::theme::extend_palette(&mut base);
+        Some(base.with_tokens(&self.tokens))
+    }
+}
+
+/// Selection and clipboard behavior, from `[clipboard]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigInputView {
+    pub copy_on_select: bool,
+    /// The terminal UI's OSC 52 consent. It covers that seat only: a client
+    /// must not enable its own clipboard writes from it.
+    pub allow_pane_writes: bool,
+    pub word_separators: String,
+}
+
+/// Which optional events raise a toast.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigToastView {
+    /// `[stats.alerts] toast`.
+    pub stats_alerts: bool,
+}
+
+/// Search Everywhere limits and sources, from `[palette]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigPaletteView {
+    pub content_max_results: u64,
+    pub file_max_results: u64,
+    pub symbol_max_results: u64,
+    pub content_search_hidden: bool,
+    pub atuin_history: bool,
+}
+
+/// Spacing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigDensityView {
+    /// `[theme] pane_padding`: cells on each side of a pane's content.
+    pub pane_padding: u16,
+}
+
+/// Animation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigMotionView {
+    /// `[theme] mascot_motion`: `blink` or `still`.
+    pub mascot: String,
+}
+
+/// The presentation settings a client may follow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigUiView {
+    /// [`CONFIG_SECTION_VERSION`]; 0 when the daemon does not send the section.
+    pub version: u32,
+    pub input: ConfigInputView,
+    pub toast: ConfigToastView,
+    pub palette: ConfigPaletteView,
+    pub density: ConfigDensityView,
+    pub motion: ConfigMotionView,
+}
+
+/// Reserved for the bar and panel layout. Version 0 until it carries any.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ConfigLayoutView {
+    pub version: u32,
+}
+
+/// The client-relevant projection of the daemon's effective configuration:
+/// normal action-to-chord bindings plus versioned sections. Each body replaces
+/// the previous projection, so omitted actions return to the client's fallback
+/// bindings.
+
 /// One self-throttled maintenance pass (provider reaper, DB maintenance) in the daemon process.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1545,7 +1661,8 @@ pub struct MaintenancePassView {
 
 /// Full normal action-to-chord projection from the daemon's effective
 /// configuration. Each body replaces the previous projection, so omitted
-/// actions return to the client's fallback bindings.
+/// actions return to the client's fallback bindings, while its versioned
+/// sections carry presentation settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ConfigView {
@@ -1559,6 +1676,13 @@ pub struct ConfigView {
     #[serde(default)]
     pub worktree_keybind_layers:
         std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
+    /// Rises by one with every reload of the daemon's own configuration that
+    /// changed this projection. Starts at 1 and restarts with the daemon; 0 on
+    /// older daemons.
+    pub generation: u64,
+    pub theme: ConfigThemeView,
+    pub ui: ConfigUiView,
+    pub layout: ConfigLayoutView,
 }
 
 // --- fitting a body into one frame ----------------------------------------------------
@@ -2400,6 +2524,9 @@ mod tests {
             panic!("config topic was not typed")
         };
         assert_eq!(config.keybinds["toggle-sidebar"], "Ctrl Alt s");
+        // An older daemon sends no section and no generation.
+        assert_eq!((config.generation, config.ui.version), (0, 0));
+        assert_eq!(config.theme.palette(), None);
         let calendar = ViewData::parse(
             &TopicId::Calendar { year: 2026, month: 3 },
             br#"{"year":2026,"month":3,"grid_start":"2026-02-22","days":[{"date":"2026-02-22","events":[{"uid":"event","reminders":[{"minutes_before":5}]}]}],"clocks":[{"label":"local","zone":"UTC","is_home":true}]}"#,
@@ -2414,6 +2541,34 @@ mod tests {
             5
         );
         assert_eq!(calendar.clocks[0].zone, "UTC");
+    }
+
+    #[test]
+    fn config_theme_round_trips_and_tolerates_other_versions() {
+        let mut palette = crate::theme::preset("nord").unwrap();
+        crate::theme::extend_palette(&mut palette);
+        palette.accent = "1;2;3".into();
+        let mut view = ConfigView {
+            theme: ConfigThemeView::from_palette("nord", &palette),
+            ..Default::default()
+        };
+        let body = serde_json::to_vec(&view).unwrap();
+        let back: ConfigView = serde_json::from_slice(&body).unwrap();
+        assert_eq!(back.theme.palette(), Some(palette.clone()));
+
+        // A missing, malformed or unknown token costs that token only.
+        view.theme.tokens.remove("bg0");
+        view.theme.tokens.insert("text".into(), "red".into());
+        view.theme.tokens.insert("later".into(), "1;1;1".into());
+        assert_eq!(view.theme.palette(), Some(palette));
+
+        // A newer daemon's extra fields and section versions are not errors.
+        let newer: ConfigView = serde_json::from_str(
+            r#"{"keybinds":{"a":"b"},"theme":{"version":99,"x":1},"layout":{"version":1,"bars":[]},"new":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(newer.keybinds["a"], "b");
+        assert_eq!(newer.theme.palette(), None);
     }
 
     #[test]

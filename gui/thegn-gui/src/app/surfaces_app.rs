@@ -410,6 +410,61 @@ impl App {
         self.damage.chrome = true;
     }
 
+    /// This seat chose its own theme, so the daemon's is not followed.
+    fn theme_is_local(&self) -> bool {
+        self.theme_pinned || self.surfaces.prefs.theme.is_some()
+    }
+
+    /// Follow the daemon's `[theme]` when it changed, unless this seat chose
+    /// its own. A daemon that sends none leaves the client's default theme.
+    /// An unchanged theme is left alone, so a theme cycled to for this run
+    /// survives a reload that touched something else.
+    pub(super) fn refresh_theme_from_config(&mut self) {
+        let next = self
+            .store
+            .config_theme()
+            .map(|theme| Theme::from_palette(&theme.name, &theme.palette));
+        if next == self.daemon_theme {
+            return;
+        }
+        let name = next
+            .as_ref()
+            .map_or_else(|| Theme::default().name, |theme| theme.name.clone());
+        self.daemon_theme = next;
+        if self.theme_is_local() {
+            return;
+        }
+        let Some(mut theme) = self.resolve_theme(&name) else {
+            return;
+        };
+        if self.surfaces.prefs.high_contrast {
+            theme = theme.high_contrast();
+        }
+        match &mut self.surfaces.overlay {
+            // The draft stays on screen; closing puts the new theme in force.
+            Some(Overlay::ThemeBuilder(builder)) => {
+                builder.original = theme;
+                return;
+            }
+            Some(Overlay::Settings(settings)) => {
+                // Previewing the new theme's own name is no reason to wait:
+                // closing would see nothing to restore and lose its overrides.
+                let previewing = self.theme.name != settings.committed && self.theme.name != name;
+                settings.committed.clone_from(&name);
+                if previewing {
+                    return;
+                }
+                if let Some(at) = settings.themes.iter().position(|t| t.name == name) {
+                    settings.theme_sel = at;
+                }
+                settings.rev += 1;
+            }
+            _ => {}
+        }
+        self.theme = theme;
+        self.geometry();
+    }
+
     /// The store took a newer body of a widget topic.
     pub(super) fn on_widget_view(&mut self) {
         let next = WidgetBodies {
@@ -870,9 +925,14 @@ impl App {
 
     // ---- settings -----------------------------------------------------------
 
-    /// A built-in preset or a custom theme of the settings, by name.
+    /// A built-in preset or a custom theme of the settings, by name. While this
+    /// seat follows the daemon, the daemon's theme answers to its own name with
+    /// its overrides (it may also be a user theme only the daemon has).
     pub fn resolve_theme(&self, name: &str) -> Option<Theme> {
-        Theme::resolve(name, &self.surfaces.prefs.themes)
+        match &self.daemon_theme {
+            Some(theme) if theme.name == name && !self.theme_is_local() => Some(theme.clone()),
+            _ => Theme::resolve(name, &self.surfaces.prefs.themes),
+        }
     }
 
     /// Every theme name the palette and the theme cycle offer: the presets,
@@ -910,8 +970,10 @@ impl App {
         };
         match change {
             Change::Theme(name) => {
+                // Recorded first: from here the name means this seat's own
+                // theme, not the daemon's version of it.
+                self.surfaces.prefs.theme = Some(name.clone());
                 self.set_theme_named(&name);
-                self.surfaces.prefs.theme = Some(name);
             }
             Change::FontPx(px) => {
                 self.set_mono_px(px, fx);

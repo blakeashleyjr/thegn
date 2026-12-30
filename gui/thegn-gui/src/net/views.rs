@@ -200,14 +200,26 @@ pub enum ViewBody {
     Malformed,
 }
 
+/// The daemon's resolved `[theme]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonTheme {
+    /// The preset or user theme it selected.
+    pub name: String,
+    /// Its colours, overrides applied. Boxed to keep [`ViewBody`] small.
+    pub palette: Box<thegn_proto::theme::Palette>,
+}
+
 /// Normal daemon keybinds, retaining precedence layers when sent by a current
-/// daemon and the flattened map for older daemon compatibility.
+/// daemon and the flattened map for older daemon compatibility, and the
+/// daemon's theme.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigData {
     pub keybinds: std::collections::BTreeMap<String, String>,
     pub keybind_layers: Vec<std::collections::BTreeMap<String, String>>,
     pub worktree_keybind_layers:
         std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
+    /// `None` from a daemon that sends no theme this build understands.
+    pub theme: Option<DaemonTheme>,
 }
 
 /// Notification rows and their authoritative unread total.

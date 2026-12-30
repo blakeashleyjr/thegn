@@ -356,6 +356,7 @@ fn daemon_config_replaces_and_removes_bindings_through_focused_input() {
                     })
                     .unwrap_or_default(),
                 worktree_keybind_layers: Default::default(),
+                theme: None,
             }),
         })
     };
@@ -405,6 +406,106 @@ fn daemon_config_replaces_and_removes_bindings_through_focused_input() {
     );
 }
 
+/// A daemon config body whose theme is a preset with its accent overridden.
+fn daemon_theme(rev: u64, theme: Option<(&str, &str)>) -> UiEvent {
+    UiEvent::Net(NetEvent::View {
+        topic: Topic::Config,
+        epoch: 1,
+        rev,
+        stale: None,
+        stale_since_ms: None,
+        body: ViewBody::Config(crate::net::ConfigData {
+            theme: theme.map(|(name, accent)| {
+                let mut palette = thegn_proto::theme::preset(name).unwrap();
+                thegn_proto::theme::extend_palette(&mut palette);
+                palette.accent = accent.into();
+                crate::net::DaemonTheme {
+                    name: name.into(),
+                    palette: Box::new(palette),
+                }
+            }),
+            ..Default::default()
+        }),
+    })
+}
+
+#[test]
+fn a_daemon_theme_edit_restyles_the_running_app_without_a_saved_setting() {
+    let mut a = app();
+    let fx = a.update(daemon_theme(1, Some(("nord", "1;2;3"))));
+    let accent = thegn_gfx::Rgba::rgb8(1, 2, 3);
+    assert_eq!((a.theme.name.as_str(), a.theme.accent), ("nord", accent));
+    assert_eq!(a.theme.bg0, Theme::preset("nord").unwrap().bg0);
+    assert!(persisted(&fx).is_empty());
+    assert!(a.prefs().theme.is_none());
+
+    // The overrides survive high contrast being switched on and off.
+    a.apply_change(Change::HighContrast(true), &mut Vec::new());
+    a.apply_change(Change::HighContrast(false), &mut Vec::new());
+    assert_eq!(a.theme.accent, accent);
+
+    // A theme cycled to for this run survives a body with the same theme.
+    act(&mut a, UiAction::SetTheme("dracula".into()));
+    a.update(daemon_theme(2, Some(("nord", "1;2;3"))));
+    assert_eq!(a.theme.name, "dracula");
+    // A new edit wins, and a daemon with no theme gives the default back.
+    a.update(daemon_theme(3, Some(("nord", "4;5;6"))));
+    assert_eq!(a.theme.accent, thegn_gfx::Rgba::rgb8(4, 5, 6));
+    a.update(daemon_theme(4, None));
+    assert_eq!(a.theme, Theme::default());
+}
+
+#[test]
+fn a_theme_this_seat_chose_outranks_the_daemons() {
+    let mut a = app();
+    a.update(daemon_theme(1, Some(("nord", "1;2;3"))));
+    // Choosing the daemon's preset by name means the built-in one.
+    a.apply_change(Change::Theme("nord".into()), &mut Vec::new());
+    assert_eq!(a.theme, Theme::preset("nord").unwrap());
+    a.update(daemon_theme(2, Some(("dracula", "1;2;3"))));
+    assert_eq!(a.theme, Theme::preset("nord").unwrap());
+
+    let mut pinned = app();
+    pinned.theme_pinned = true;
+    let before = pinned.theme.clone();
+    pinned.update(daemon_theme(1, Some(("nord", "1;2;3"))));
+    assert_eq!(pinned.theme, before);
+}
+
+#[test]
+fn a_daemon_theme_arriving_under_a_preview_shows_when_the_preview_ends() {
+    let mut a = app();
+    act(&mut a, UiAction::OpenSettings);
+    key(&mut a, Key::Down, Mods::NONE);
+    let preview = a.theme.name.clone();
+    assert_ne!(preview, "prism");
+    a.update(daemon_theme(1, Some(("nord", "1;2;3"))));
+    assert_eq!(a.theme.name, preview, "the preview stays on screen");
+    a.close_overlay();
+    assert_eq!(a.theme.accent, thegn_gfx::Rgba::rgb8(1, 2, 3));
+
+    act(&mut a, UiAction::ThemeBuilderOpen);
+    a.update(daemon_theme(2, Some(("dracula", "4;5;6"))));
+    a.close_overlay();
+    assert_eq!(
+        (a.theme.name.as_str(), a.theme.accent),
+        ("dracula", thegn_gfx::Rgba::rgb8(4, 5, 6))
+    );
+
+    // The daemon switches to the very theme being previewed: its overrides
+    // show at once and stay when the settings close.
+    act(&mut a, UiAction::OpenSettings);
+    key(&mut a, Key::Up, Mods::NONE);
+    assert_eq!(a.theme, Theme::preset("nord").unwrap());
+    a.update(daemon_theme(3, Some(("nord", "7;8;9"))));
+    assert_eq!(a.theme.accent, thegn_gfx::Rgba::rgb8(7, 8, 9));
+    a.close_overlay();
+    assert_eq!(
+        (a.theme.name.as_str(), a.theme.accent),
+        ("nord", thegn_gfx::Rgba::rgb8(7, 8, 9))
+    );
+}
+
 #[test]
 fn daemon_layers_keep_global_precedence_for_equivalent_chords() {
     let mut a = app();
@@ -428,6 +529,7 @@ fn daemon_layers_keep_global_precedence_for_equivalent_chords() {
                 )]),
             ],
             worktree_keybind_layers: Default::default(),
+            theme: None,
         }),
     }));
     let panel_before = a.panel_visible;
@@ -476,6 +578,7 @@ fn focused_worktree_switches_workspace_keybind_layers() {
                 keybinds: Default::default(),
                 keybind_layers: Vec::new(),
                 worktree_keybind_layers: per_worktree.clone(),
+                theme: None,
             }),
         })
     };
@@ -547,6 +650,7 @@ fn selected_workspace_config_refresh_is_generation_ordered_for_native_keys() {
                         vec![inherited.clone(), bind("Ctrl Alt F11")],
                     ),
                 ]),
+                theme: None,
             }),
         })
     };
@@ -632,6 +736,7 @@ fn removing_daemon_binding_restores_the_shipped_focused_binding() {
                     })
                     .unwrap_or_default(),
                 worktree_keybind_layers: Default::default(),
+                theme: None,
             }),
         })
     };
@@ -668,6 +773,7 @@ fn daemon_config_refreshes_the_open_keymap_labels() {
                     chord.into(),
                 )])],
                 worktree_keybind_layers: Default::default(),
+                theme: None,
             }),
         })
     };
@@ -704,6 +810,7 @@ fn removing_daemon_binding_restores_the_gui_preference_fallback() {
                 "Ctrl Alt s".to_owned(),
             )])],
             worktree_keybind_layers: Default::default(),
+            theme: None,
         }),
     }));
     key(&mut a, Key::Char('l'), Mods::CTRL | Mods::ALT);
@@ -752,6 +859,7 @@ fn config_keymap_refresh_clears_a_canceled_sequence_hint() {
                 "Ctrl Alt F9".to_owned(),
             )])],
             worktree_keybind_layers: Default::default(),
+            theme: None,
         }),
     }));
     assert!(a.pending_keys().is_none());

@@ -64,7 +64,9 @@ pub use keymodes::KeyModeScan;
 pub use pending::{MAX_PENDING_INPUT, Pending, PendingQueue};
 pub use sidebar::{RenameTarget, SidebarCmd, SidebarOp};
 pub use view::{Meta, PaneView, merge_damage};
-pub use views::{ConfigData, PanelPart, PanelSection, Publisher, StatusSummary, Topic, ViewBody};
+pub use views::{
+    ConfigData, DaemonTheme, PanelPart, PanelSection, Publisher, StatusSummary, Topic, ViewBody,
+};
 
 /// One pane's terminal. The **parser side** (the driver, on the net thread)
 /// owns it: it feeds bytes, and after a batch calls [`Self::publish`], which
