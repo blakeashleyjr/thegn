@@ -131,6 +131,13 @@ operation.
 - **THEN** resolution is refused with a path-resolution diagnostic and does
   not claim that the reference's leaf path itself is a symlink
 
+#### Scenario: A managed file secret that was never stored is not found
+
+- **WHEN** a managed `file:` reference has neither a token file nor an identity
+  sidecar
+- **THEN** resolution reports not-found, so first use of an identity can create it
+- **AND** a token file that exists without its sidecar is still denied
+
 #### Scenario: A timed-out keyring read remains explicitly uncertain
 
 - **WHEN** a keyring read starts but does not return before its deadline

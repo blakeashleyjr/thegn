@@ -127,9 +127,16 @@ an existing config file. The Fly recipe SHALL supply a seed that sets
 
 #### Scenario: Empty volume with the Fly seed
 
-- **WHEN** the container starts with an empty `/data` volume and the Fly seed
+- **WHEN** the container starts with an empty `/data` volume and the Fly seed,
+  and its relay is reachable
 - **THEN** `/health` and `/ready` answer 200 on port 8080
 - **AND** startup prints the Iroh control peer in relay mode
+
+#### Scenario: Fly seed while the relay is unreachable
+
+- **WHEN** the container starts with the Fly seed and no relay is reachable
+- **THEN** the server stays up, `/health` answers 200 and `/ready` answers 503
+- **AND** it prints the invitation command once a relay connects
 
 #### Scenario: Restart over an edited config
 

@@ -464,9 +464,18 @@ podman stop --time 10 "$owned_container" >/dev/null
 
 # The Fly recipe's seed on an empty volume must give its health checks and its
 # clients a listener, and must never replace a config that already exists. The
-# seed's relay listener needs outbound network access to an Iroh relay.
+# smoke gates releases, so it must not depend on public relays: it boots the seed
+# with the direct listener in place of the relay one. The recipe test asserts the
+# relay settings, and the live Fly acceptance run covers the relay itself.
 fly_channel="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("packaging/fly-server/fly.toml").read_text())["env"]["THEGN_CHANNEL"])')"
-seed="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("packaging/fly-server/fly.toml").read_text())["env"]["THEGN_CONFIG_SEED"], end="")')"
+seed="$(python3 -c '
+import pathlib, sys, tomllib
+seed = tomllib.loads(pathlib.Path("packaging/fly-server/fly.toml").read_text())["env"]["THEGN_CONFIG_SEED"]
+relay = "listen = \"relay\""
+if seed.count(relay) != 1:
+    sys.exit("the Fly seed no longer selects the relay listener")
+print(seed.replace(relay, "listen = \"direct\""), end="")
+')"
 seed_config="$seed_data/.config/thegn/config.toml"
 
 wait_probes() {
@@ -496,9 +505,9 @@ podman run --detach --name "$seed_container" \
 wait_ready "$seed_container" "seeded server did not print its endpoint before the timeout"
 wait_probes
 podman logs "$seed_container" >"$logs" 2>&1
-grep -Eq 'Iroh control peer: .* \(relay mode\)' "$logs" || {
+grep -q 'direct Iroh control peer: ' "$logs" || {
   cat "$logs" >&2
-  echo "seeded server did not start its Iroh relay listener" >&2
+  echo "seeded server did not start its Iroh listener" >&2
   exit 1
 }
 podman exec "$seed_container" thegn-admin session list --json >/dev/null || {

@@ -116,9 +116,12 @@ branches default to the `tgd/` prefix unless `branch_prefix` is set.
 The seed selects n0's public relays (`relay = "n0"`). They are third-party
 servers that see connection metadata (IP addresses, timing, volume) but not
 content. To use [your own relay](../packaging/iroh-relay/README.md), set
-`relay = "custom"` and `relay_urls` in the seed before the first boot. The server
-exits at startup if it cannot reach a relay within five seconds, and `/ready`
-fails while the relay is disconnected.
+`relay = "custom"` and `relay_urls` in the seed before the first boot.
+
+A relay outage does not stop the server. If no relay is reachable at startup, it
+warns and keeps running: `/health` answers 200 and `/ready` answers 503 until a
+relay connects. It prints the peer ID, relay URL and invitation command only once
+that happens.
 
 A volume seeded by an earlier recipe keeps its config. After you deploy this
 recipe, turn the listener on from a root shell in the server, then restart it:
@@ -191,28 +194,42 @@ The client needs a thegn build with Iroh support, which the release and Nix
 packages have. It can run the stable channel and be on any network with outbound
 HTTPS.
 
+If the app has more than one Machine, add `--machine <machine-id>` to every
+`fly logs`, `fly ssh console` and `fly ssh sftp get` command below, cleanup
+included, and use the same ID each time. The peer ID belongs to one Machine, and
+the invitation file and the pairing are on that Machine's volume.
+
 1. On your machine, find the invitation command the server printed when it last
-   started. It carries the server's peer ID and relay URL:
+   connected to its relay. It carries the server's peer ID and relay URL:
 
    ```sh
    fly logs --app thegn-server --no-tail | grep 'create a protected direct invitation'
    ```
 
-   If the line has already left the log buffer, restart the machine and run it
-   again.
+   If the line is missing, check readiness with
+   `fly checks list --app thegn-server` before you restart anything. A healthy
+   server whose `/ready` check is failing may still be waiting for its relay, and
+   prints the line by itself once it connects. If `/ready` passes and the line has
+   left the log buffer, restart the Machine and run the command again.
 
 2. In a root shell on the server (`fly ssh console --app thegn-server`), run the
-   `pair direct new` command from that line. It has this form:
+   `pair direct new` command from that line, with `--scope` changed to `read`:
 
    ```sh
    thegn-admin pair direct new --endpoint-id <peer-id> --relay-url <relay-url> \
-     --scope read,write,git,exec --label desktop --ttl-mins 10 \
+     --scope read --label desktop --ttl-mins 10 \
      --out /data/tmp/desktop.invite
    ```
 
-   Reduce `--scope` if the client needs less. The printed command also lists the
-   machine's own addresses with `--address`; you can leave those out. The file
-   must not exist yet, so remove one left by an earlier attempt.
+   `read` is enough to check the connection, and it already shows the contents of
+   every terminal. The printed command asks for `read,write,git,exec`. Add a
+   scope only when you want what it grants: `write` types into sessions, `git`
+   changes repositories, and `exec` runs configured commands. To drive the server
+   from `thegn --connect`, use all four.
+
+   The printed command also lists the machine's own addresses with `--address`;
+   you can leave those out. The file must not exist yet, so remove one left by an
+   earlier attempt.
 
 3. On your machine, fetch the invitation within its ten-minute lifetime. It holds
    a one-time code, and `redeem` refuses a file that other users can read:
@@ -222,23 +239,27 @@ HTTPS.
    chmod 600 desktop.invite
    ```
 
-4. Redeem it under a profile name of your choice, here `fly`, and check the
-   connection:
+4. Choose a profile name, here `fly`. On a client without an OS keyring, such as
+   a headless Linux host, `redeem` cannot create the profile's key, so store one
+   first. Run this once, for a new profile only: running it again replaces the
+   key that the profile's tokens are bound to.
+
+   ```sh
+   head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n' | thegn secret set iroh-client-fly
+   ```
+
+   Then redeem the invitation and check the connection:
 
    ```sh
    thegn pair direct redeem fly --invitation-file desktop.invite
    thegn pair direct me fly
    ```
 
-   On a client without an OS keyring, such as a headless Linux host, `redeem`
-   cannot create the profile's key. Store one first:
+   `me` prints the peer, the pairing ID, the granted scopes and the path in use.
+   Open the server's sessions with `thegn --connect peer:fly`.
 
-   ```sh
-   head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n' | thegn secret set iroh-client-fly
-   ```
-
-   `me` prints the peer, the granted scopes and the path in use. Open the server's
-   sessions with `thegn --connect peer:fly`.
+   To change the scopes later, pair again under the same name, then revoke the
+   old pairing on the server with `thegn-admin pair revoke <pairing-id>`.
 
 5. Delete both copies of the invitation:
 

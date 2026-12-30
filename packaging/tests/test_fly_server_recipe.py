@@ -52,6 +52,8 @@ class FlyServerRecipeTests(unittest.TestCase):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for step in ("pair direct new", "fly ssh sftp get", "pair direct redeem", "pair direct me"):
             self.assertIn(step, runbook)
+        # The documented grant for the connection check is read only.
+        self.assertIn("--scope read --label desktop", runbook)
         self.assertNotIn("TS_AUTHKEY", runbook)
 
 
