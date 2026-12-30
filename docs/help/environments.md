@@ -395,10 +395,11 @@ Sprites is paid, thegn is strict about what it creates and deletes.
   `thegn-hold-<16 hex>` with a 5 minute expiry, refreshes it every 60 seconds,
   deletes it when the command exits, and stops at a ceiling: `max_lifetime_secs`
   when set, else 4 hours (`--hold` is capped at 24 hours). Ctrl-C stops the
-  command too. Interactive panes get no hold, so an idle open pane does not
-  bill. After a crash the worst case is the ceiling plus 5 minutes. If `curl` or
-  the socket is missing in the VM, one line is printed and the command runs
-  unheld.
+  command too. Interactive panes get no hold. Whether an open, idle exec (a
+  pane or the resident bridge) keeps a sprite awake, and so bills, is
+  unverified. After a crash the worst case is the ceiling plus 5 minutes. If
+  `curl` or the socket is missing in the VM, one line is printed and the command
+  runs unheld.
 - **Background work does not survive its exec session.** A process a plain
   `sprite-exec` (or `agent run`) starts with `nohup … &` or `setsid` is not
   guaranteed to outlive that session: Sprites can stop it when the session
