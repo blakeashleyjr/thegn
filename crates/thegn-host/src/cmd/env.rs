@@ -4557,7 +4557,10 @@ mod restore_guard_tests {
         )
         .unwrap_err();
         assert!(!sent);
-        assert!(error.to_string().contains("nothing was restored"), "{error}");
+        assert!(
+            error.to_string().contains("nothing was restored"),
+            "{error}"
+        );
     }
 
     #[test]

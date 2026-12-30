@@ -1898,9 +1898,7 @@ pub(crate) fn pull_before_destroy_with(
         }),
         Err(error) => match ops.sandbox_listed(worktree) {
             Some(false) => Ok(BeforeDestroy::Gone),
-            Some(true) => Err(error.context(format!(
-                "pull {worktree} from its sandbox"
-            ))),
+            Some(true) => Err(error.context(format!("pull {worktree} from its sandbox"))),
             None => Ok(BeforeDestroy::Uncertain(format!(
                 "could not prove whether {worktree}'s sandbox is present after the pull failed ({error:#})"
             ))),
