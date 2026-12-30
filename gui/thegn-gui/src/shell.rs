@@ -578,7 +578,7 @@ pub struct Shell {
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
     ))]
     a11y_native: Option<crate::a11y::native::NativeA11y>,
-    /// The painted model changed since the accessibility tree was built.
+    /// When the accessibility tree must be rebuilt; pane output is throttled.
     #[cfg(any(
         target_arch = "wasm32",
         all(
@@ -586,7 +586,7 @@ pub struct Shell {
             not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
         )
     ))]
-    a11y_dirty: bool,
+    a11y_sync: A11ySync,
 }
 
 /// What the shell last told the window about text input.
@@ -619,6 +619,92 @@ impl TitleCache {
 
 /// Facts refresh at most this often, and only on frames that happen anyway.
 const FACTS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Pane-output accessibility rebuilds happen at most this often.
+#[cfg(any(
+    test,
+    target_arch = "wasm32",
+    all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    )
+))]
+const A11Y_PANES_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// When the accessibility tree must be rebuilt. Chrome, focus, layout,
+/// bar and sidebar changes rebuild on the next sync; pane output alone
+/// rebuilds at most every A11Y_PANES_EVERY, with a trailing rebuild at
+/// deadline so the last output is never left stale.
+#[cfg(any(
+    test,
+    target_arch = "wasm32",
+    all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    )
+))]
+#[derive(Debug, Default)]
+struct A11ySync {
+    urgent: bool,
+    panes: bool,
+    built_at: Option<Instant>,
+}
+
+#[cfg(any(
+    test,
+    target_arch = "wasm32",
+    all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    )
+))]
+impl A11ySync {
+    fn dirty() -> Self {
+        Self {
+            urgent: true,
+            ..Self::default()
+        }
+    }
+
+    fn force(&mut self) {
+        self.urgent = true;
+    }
+
+    /// Fold one damage record in.
+    fn mark(&mut self, damage: &thegn_ui_core::render_plan::Damage) {
+        self.urgent |= damage.full
+            || damage.chrome
+            || damage.switch
+            || damage.bars
+            || damage.statusbar
+            || damage.sidebar;
+        self.panes |= !damage.panes.is_empty();
+    }
+
+    /// When a throttled pane rebuild becomes due; `None` when nothing waits
+    /// or the next sync rebuilds anyway.
+    fn deadline(&self) -> Option<Instant> {
+        if self.urgent || !self.panes {
+            return None;
+        }
+        self.built_at.map(|built_at| built_at + A11Y_PANES_EVERY)
+    }
+
+    /// Whether to rebuild now; a `true` answer records the build.
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.urgent
+            || (self.panes
+                && self
+                    .built_at
+                    .is_none_or(|built_at| now.duration_since(built_at) >= A11Y_PANES_EVERY));
+        if due {
+            self.urgent = false;
+            self.panes = false;
+            self.built_at = Some(now);
+        }
+        due
+    }
+}
 
 /// First-run eligibility is consumed only by a successfully presented frame.
 #[cfg(not(target_arch = "wasm32"))]
@@ -868,7 +954,7 @@ impl Shell {
                     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
                 )
             ))]
-            a11y_dirty: true,
+            a11y_sync: A11ySync::dirty(),
         }
     }
 
@@ -1538,13 +1624,7 @@ impl Shell {
             )
         ))]
         {
-            self.a11y_dirty |= d.full
-                || d.chrome
-                || d.switch
-                || !d.panes.is_empty()
-                || d.bars
-                || d.statusbar
-                || d.sidebar;
+            self.a11y_sync.mark(&d);
         }
         self.core.merge(d, urgent);
         self.core.overlays = self.app.overlays();
@@ -1678,11 +1758,10 @@ impl Shell {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn sync_a11y(&mut self) {
-        if !self.a11y_dirty {
+    fn sync_a11y(&mut self, now: Instant) {
+        if !self.a11y_sync.take_due(now) {
             return;
         }
-        self.a11y_dirty = false;
         let hit_map = self.app.hit_map();
         let map = hit_map.lock().clone();
         let next = crate::a11y::Tree::from_app(&self.app, &map);
@@ -1703,8 +1782,8 @@ impl Shell {
         feature = "a11y",
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
     ))]
-    fn sync_a11y(&mut self) {
-        let dirty = std::mem::take(&mut self.a11y_dirty);
+    fn sync_a11y(&mut self, now: Instant) {
+        let dirty = self.a11y_sync.take_due(now);
         let Some(native) = self
             .a11y_native
             .as_mut()
@@ -1738,8 +1817,8 @@ impl Shell {
                     gfx.view.set_a11y_names(true);
                 }
                 self.core.geometry();
-                self.a11y_dirty = true;
-                self.sync_a11y();
+                self.a11y_sync.force();
+                self.sync_a11y(Instant::now());
             }
             A11yEvent::ActionRequested(request) => {
                 let map = self.app.hit_map().lock().clone();
@@ -2655,7 +2734,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                         ))
                     )
                 ))]
-                self.sync_a11y();
+                self.sync_a11y(now);
             }
             _ => {}
         }
@@ -2680,6 +2759,20 @@ impl ApplicationHandler<UserEvent> for Shell {
                 event_loop,
             );
         }
+        #[cfg(any(
+            target_arch = "wasm32",
+            all(
+                feature = "a11y",
+                not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            )
+        ))]
+        if self
+            .a11y_sync
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.sync_a11y(now);
+        }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let touch_due = {
             let at_ms = now
@@ -2699,6 +2792,14 @@ impl ApplicationHandler<UserEvent> for Shell {
         let deadlines = vec![
             self.app.next_deadline(),
             self.clip.deadline(),
+            #[cfg(any(
+                target_arch = "wasm32",
+                all(
+                    feature = "a11y",
+                    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+                )
+            ))]
+            self.a11y_sync.deadline(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch_due,
         ];
@@ -3322,5 +3423,70 @@ mod cast_export_tests {
         assert_eq!(replay.size_at(1500), (100, 30));
         assert_eq!(replay.frame_at(2000), Some(vec!["second frame".into()]));
         std::fs::remove_dir_all(dir).expect("remove isolated export destination");
+    }
+}
+
+#[cfg(test)]
+mod a11y_sync_tests {
+    use super::{A11Y_PANES_EVERY, A11ySync};
+    use std::time::Duration;
+    use thegn_gfx::pacing::Instant;
+    use thegn_ui_core::{PaneId, render_plan::Damage};
+
+    fn pane_damage() -> Damage {
+        Damage {
+            panes: [PaneId::MAX].into_iter().collect(),
+            ..Damage::default()
+        }
+    }
+
+    #[test]
+    fn hundred_pane_frames_in_250ms_build_at_most_twice() {
+        let t0 = Instant::now();
+        let mut sync = A11ySync::default();
+        let mut builds = 0;
+        for frame in 0_u64..100 {
+            sync.mark(&pane_damage());
+            if sync.take_due(t0 + Duration::from_millis(frame * 2)) {
+                builds += 1;
+            }
+        }
+
+        assert_eq!(sync.deadline(), Some(t0 + A11Y_PANES_EVERY));
+        if sync.take_due(t0 + A11Y_PANES_EVERY) {
+            builds += 1;
+        }
+        assert_eq!(
+            builds, 2,
+            "the first and trailing pane rebuilds both happen"
+        );
+        assert!(sync.deadline().is_none());
+    }
+
+    #[test]
+    fn focus_change_rebuilds_immediately() {
+        let t0 = Instant::now();
+        let mut sync = A11ySync::default();
+        sync.mark(&pane_damage());
+        assert!(sync.take_due(t0));
+
+        sync.mark(&pane_damage());
+        sync.mark(&Damage {
+            chrome: true,
+            ..Damage::default()
+        });
+        assert!(sync.take_due(t0 + Duration::from_millis(1)));
+        assert!(sync.deadline().is_none());
+    }
+
+    #[test]
+    fn idle_has_no_deadline_and_initial_dirty_state_builds_once() {
+        let mut sync = A11ySync::default();
+        assert!(sync.deadline().is_none());
+        assert!(!sync.take_due(Instant::now()));
+
+        let mut initial = A11ySync::dirty();
+        assert!(initial.take_due(Instant::now()));
+        assert!(!initial.take_due(Instant::now()));
     }
 }
