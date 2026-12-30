@@ -250,7 +250,8 @@ struct PauseOutcome {
     /// sessions were to be killed, it could read the roster and every kill
     /// succeeded.
     halted: bool,
-    /// The pause flag is set (by the daemon or by the local fallback).
+    /// The pause flag is known to be set (by the daemon or by the local
+    /// fallback). False after a failed remote halt, which cannot confirm it.
     flag_set: bool,
     /// Session ids the daemon reports killed.
     killed: Vec<String>,
@@ -328,6 +329,18 @@ fn outcome_from_failure(
     }
 }
 
+/// Outcome after a failed halt on a remote server; `error` is what
+/// `remote_halt_error` built, so it names the server.
+fn remote_failure_outcome(kind: HaltFailureKind, error: &anyhow::Error) -> PauseOutcome {
+    PauseOutcome {
+        halted: false,
+        flag_set: false,
+        killed: Vec::new(),
+        failure: Some(kind.as_str()),
+        error: Some(error.to_string()),
+    }
+}
+
 /// The process exit code an outcome stands for.
 fn pause_exit_code(outcome: &PauseOutcome) -> i32 {
     if outcome.halted {
@@ -391,7 +404,11 @@ pub(crate) fn pause(args: PauseArgs) -> Result<()> {
         Err(error) => (classify_halt_failure(&error, true), error),
     };
     if remote.is_some() {
-        return Err(remote_halt_error(kind, &server, &error));
+        let error = remote_halt_error(kind, &server, &error);
+        if args.json {
+            super::emit_json(&remote_failure_outcome(kind, &error))?;
+        }
+        return Err(error);
     }
     // Still set the flag so the UI-process runtime and every executor
     // refuse from here on.
@@ -1879,6 +1896,27 @@ mod tests {
         assert!(remote_lanes(cut).is_err());
         let (lanes, truncated) = remote_lanes(PipelineView::default()).unwrap();
         assert!(lanes.is_empty() && !truncated);
+    }
+
+    #[test]
+    fn a_failed_remote_halt_never_reports_the_flag_as_set() {
+        for kind in [
+            HaltFailureKind::ConnectionFailed,
+            HaltFailureKind::DaemonResponse,
+            HaltFailureKind::OutcomeUnknown,
+        ] {
+            let error = remote_halt_error(kind, "build-host-1:7", &anyhow::anyhow!("down"));
+            let outcome = remote_failure_outcome(kind, &error);
+            assert_eq!(pause_exit_code(&outcome), super::super::EXIT_ERROR);
+            let json = serde_json::to_value(&outcome).unwrap();
+            assert_eq!(json["halted"], false);
+            assert_eq!(json["flag_set"], false);
+            assert_eq!(json["failure"], kind.as_str());
+            assert!(
+                json["error"].as_str().unwrap().contains("build-host-1:7"),
+                "{json}"
+            );
+        }
     }
 
     #[test]

@@ -402,7 +402,8 @@ selects (or `THEGN_CONTROL_ADDR` with its token; see [[native-client]]), else on
 this machine, and print which one as `server:`. With a remote server selected,
 every section of `status` comes from that server and the local pause flag is
 never touched. If the server cannot be reached or refuses, the command fails and
-exits non-zero.
+exits non-zero. `pause --json` then prints `flag_set` as false, meaning not
+confirmed, and `error` names the server.
 
 On a remote server `pause` and `resume` need an admin token. `status` needs the
 `lead` topic grant, which no scope includes, not even admin. For a token that can
