@@ -12,3 +12,6 @@
 - [x] Unit tests: module-matrix snapshot, quiet zone, width refusal,
       `--out` optional with `--qr`, typical relay invitation fits 80 columns
       with realistic `tgp1_` fixture and round-trips through `Invitation::parse`.
+- [x] Print the unrestricted-token warning with the QR and cover it with a
+      process test (`tests/pair_direct_qr_process.rs`, run by
+      `just check-features`).

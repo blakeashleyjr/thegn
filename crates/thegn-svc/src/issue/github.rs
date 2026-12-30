@@ -56,6 +56,10 @@ impl GitHubIssuesBackend {
     /// Run `gh` on the bounded blocking runner (deadline, byte caps, process
     /// group kill, concurrency bound); errors are classified and redacted.
     async fn gh(&self, args: &[&str]) -> Result<String, IssueError> {
+        thegn_core::remote_tripwire::note(
+            thegn_core::remote_tripwire::Forbidden::Forge,
+            std::panic::Location::caller(),
+        );
         let mut cmd = match &self.program {
             Some(p) => Command::new(p),
             None => Command::new("gh"),
@@ -289,6 +293,10 @@ async fn worktree_remote_host_with_ssh(
                 probe_host_resolved = true;
             }
         }
+        thegn_core::remote_tripwire::note(
+            thegn_core::remote_tripwire::Forbidden::Forge,
+            std::panic::Location::caller(),
+        );
         let mut cmd = match gh_program {
             Some(program) => Command::new(program),
             None => Command::new("gh"),

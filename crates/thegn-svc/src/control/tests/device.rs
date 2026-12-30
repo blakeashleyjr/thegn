@@ -287,7 +287,7 @@ async fn device_overview_only_shows_allowed_worktrees() {
     let (status, reply) = device_post_overview(
         &r,
         &token,
-        serde_json::json!({ "workspace": ["ignored", "malformed"], "limit": 1 }),
+        serde_json::json!({ "workspace": "/other-repo", "limit": 1 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -992,7 +992,9 @@ async fn device_token_from_other_iroh_peer_is_401() {
             "GET /v1/me HTTP/1.1\r\nHost: thegn-daemon\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         );
         send.write_all(request.as_bytes()).await.unwrap();
-        send.finish().unwrap();
+        // Do not finish `send` yet: the server does not allow HTTP half-close,
+        // so an early EOF can abort the request before it is answered.
+        // `Connection: close` ends the read.
         let response = recv.read_to_end(64 * 1024).await.unwrap();
         let response = String::from_utf8(response).unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -1218,10 +1220,14 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
             "?query=x"
         } else if path.ends_with("/ci/logs") {
             "?run=1&job=1"
+        } else if path.ends_with("/v1/pr_queue") {
+            "?repo=/r"
         } else if path.ends_with("/calendar/events") {
             "?from=2026-01-01&to=2026-01-02"
         } else if path.ends_with("/env/status")
             || path.ends_with("/git/status")
+            || path.ends_with("/git/diff")
+            || path.ends_with("/v1/bindings")
             || path.ends_with("/merge/list")
             || path.ends_with("/sandbox-profile")
         {
@@ -1232,7 +1238,7 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
     }
 
     fn sweep_body(path: &str) -> &'static str {
-        if path.ends_with("/sessions/wait") {
+        if path.ends_with("/wait") {
             r#"{"condition":{"kind":"exited"},"timeout_ms":1000}"#
         } else if path.ends_with("/sessions/fork") {
             r#"{"session":"s1"}"#
@@ -1256,12 +1262,35 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
             r#"{"rule":"r","event":{}}"#
         } else if path.ends_with("/tools/run") {
             r#"{"name":"n"}"#
+        } else if path.ends_with("/placement/inspect") {
+            r#"{"worktree":"/w"}"#
+        } else if path.ends_with("/actions/invoke") {
+            r#"{"id":"a"}"#
+        } else if path.ends_with("/launch/open") {
+            r#"{"id":"l","worktree":"/w","rows":24,"cols":80}"#
+        } else if path.ends_with("/git/unstage") {
+            r#"{"worktree":"/w","paths":["f"]}"#
+        } else if path.ends_with("/git/discard") {
+            r#"{"worktree":"/w","files":[],"confirm":"c"}"#
+        } else if path.ends_with("/git/stage-lines") {
+            r#"{"worktree":"/w","path":"f","target":"unstaged","diff_id":"d","hunks":[]}"#
+        } else if path.ends_with("/search/query") {
+            r#"{"worktree":"/w","query":"q"}"#
+        } else if path.ends_with("/search/replace") {
+            r#"{"worktree":"/w","query":"q","replacement":"r"}"#
+        } else if path.ends_with("/ci/rerun") {
+            r#"{"worktree":"/w","run_id":"1","scope":"all"}"#
+        } else if path.ends_with("/ci/cancel") {
+            r#"{"worktree":"/w","run_id":"1"}"#
+        } else if path.ends_with("/ci/trigger") {
+            r#"{"worktree":"/w","workflow":"ci"}"#
         } else {
             default_body(path)
         }
     }
 
     let r = rig(false);
+    place(&r, "s1", Some("/work"), true);
     let policy = DevicePolicy::phone_default(["/work"]);
     let policy_json = policy.to_json().unwrap();
     let token = device_token_with_scopes(
@@ -1459,6 +1488,7 @@ async fn device_me_includes_policy_summary() {
             .into_iter()
             .collect(),
         worktrees: vec!["/w/a/".into(), "/w/b".into()],
+        workspaces: Vec::new(),
         max_input_bytes: 1_500,
         input_agent_panes_only: false,
     };
@@ -1481,6 +1511,7 @@ async fn device_me_includes_policy_summary() {
         body["device"]["worktrees"],
         serde_json::json!(["/w/a/", "/w/b"])
     );
+    assert_eq!(body["device"]["workspaces"], serde_json::json!([]));
     assert_eq!(body["device"]["max_input_bytes"], policy.max_input_bytes);
     assert_eq!(
         body["device"]["input_agent_panes_only"],
@@ -1500,6 +1531,7 @@ async fn device_me_includes_policy_summary() {
             "input_agent_panes_only",
             "kind",
             "max_input_bytes",
+            "workspaces",
             "worktrees",
         ]
     );
@@ -1627,11 +1659,9 @@ async fn stream_liveness_checks_hold_legacy_devices_to_the_hard_cap() {
     let capped = mint_at(now - 90_000);
 
     assert!(crate::control::http::pairing_is_live(&r.state, &fresh).await);
-    assert!(crate::control::http::pairing_is_live_after_lag(&r.state, &fresh).await);
-    assert!(!crate::control::http::pairing_is_live(&r.state, &capped).await);
     assert!(
-        !crate::control::http::pairing_is_live_after_lag(&r.state, &capped).await,
-        "the lagged re-check must apply the hard cap too"
+        !crate::control::http::pairing_is_live(&r.state, &capped).await,
+        "the one-shot re-check must apply the hard cap"
     );
     assert!(crate::control::stream_guard::still_authorised(
         &r.state.store,
@@ -1722,13 +1752,26 @@ async fn ordinary_me_reply_is_unchanged() {
     assert_eq!(keys, vec!["label", "pairing_id", "scopes"]);
 }
 
+fn pending_approval(id: i64, worktree: &str, description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "issue_id": "local:fixture",
+        "stage": "code",
+        "commit_sha": "0123456789abcdef",
+        "worktree": worktree,
+        "requested_at": 1,
+        "notification_id": id,
+        "message": "approve?",
+        "description": description,
+    })
+}
+
 #[tokio::test]
 async fn device_approvals_list_is_filtered() {
     let r = rig(false);
     *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
-        {"notification_id":1,"worktree":"/work"},
-        {"notification_id":2,"worktree":"/other"},
-        {"notification_id":3,"worktree":""}
+        pending_approval(1, "/work", ""),
+        pending_approval(2, "/other", ""),
+        pending_approval(3, "", "")
     ]);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .with_approvals()
@@ -1754,9 +1797,8 @@ async fn device_answer_outside_allowlist_is_403() {
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
-    *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
-        {"notification_id":2,"worktree":"/other"}
-    ]);
+    *r.api.approvals_pending.lock().unwrap() =
+        serde_json::json!([pending_approval(2, "/other", "Verified change summary")]);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .with_approvals()
         .to_json()
@@ -1858,9 +1900,8 @@ async fn device_answer_is_audited() {
     let captured = audit_capture::Captured::default();
     let _guard = audit_capture::install(&captured);
     let r = rig(false);
-    *r.api.approvals_pending.lock().unwrap() = serde_json::json!([
-        {"notification_id":9,"worktree":"/work","description":"Verified change summary"}
-    ]);
+    *r.api.approvals_pending.lock().unwrap() =
+        serde_json::json!([pending_approval(9, "/work", "Verified change summary")]);
     let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
         .with_approvals()
         .to_json()
@@ -1938,4 +1979,74 @@ async fn approvals_redeem_refuses_token_callers_but_not_implicit_local_admin() {
         call(&local, "POST", "/v1/approvals/redeem", None).await,
         StatusCode::NOT_IMPLEMENTED
     );
+}
+
+#[tokio::test]
+async fn device_snapshot_in_workspace_worktree_created_after_pairing_is_ok() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/repo/wt-new"), false);
+
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s1", "snapshot"]);
+}
+
+#[tokio::test]
+async fn device_snapshot_in_other_workspace_is_403() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/other", "/other/wt", "b", None, None)
+        .unwrap();
+    place(&r, "s1", Some("/other/wt"), false);
+
+    let response =
+        device_call_response(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: crate::control::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.starts_with("device-policy: "));
+}
+
+#[tokio::test]
+async fn device_sessions_list_includes_workspace_worktree() {
+    use thegn_core::store::WorkspaceStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .with_workspaces(["/repo"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    r.db.lock()
+        .unwrap()
+        .put_worktree("t", "/repo", "/repo/wt-new", "b", None, None)
+        .unwrap();
+    *r.api.sessions.lock().unwrap() = vec![device_session("s1", Some("/repo/wt-new"))];
+
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["sessions"][0]["id"], "s1");
 }

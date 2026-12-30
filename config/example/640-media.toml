@@ -1,0 +1,82 @@
+# ── Media player control (optional) ────────────────────────────────────────
+# Drive your music/media player from thegn: play/pause, next/previous,
+# shuffle, loop, volume, and a playlist/player picker — plus a now-playing
+# statusbar badge and panel section. The shell never depends on this; it is
+# strictly additive.
+#
+# `backend = "auto"` (the default) picks the right backend for your OS:
+#   • Linux   → MPRIS (org.mpris.MediaPlayer2) — native zbus, falling back to the
+#               `playerctl` CLI. Controls Spotify, mpv (mpris plugin), ncspot,
+#               spotify-player, musikcube, moc, VLC, cmus, … (install `playerctl`
+#               if zbus can't reach your session bus).
+#   • Windows → SMTC (System Media Transport Controls) — whatever app owns the
+#               system media session (Spotify, browsers, Groove, …).
+#   • macOS   → AppleScript via `osascript` — Music.app + Spotify.
+# Force a specific backend with `mpris` / `smtc` / `applescript`, or `mpv` to
+# drive a single mpv instance over its JSON IPC socket (see [media.mpv]).
+# `spotify` and `jellyfin` are reserved. Spotify desktop/spotifyd control is
+# already available through MPRIS on Linux, SMTC on Windows, and AppleScript on
+# macOS; the reserved Spotify kind does not read credentials or use the network.
+# A backend selected on the wrong OS is simply inert.
+#
+# Only the selected backend's sub-table is consulted. On by default; it degrades
+# to inert (no badge, no panel section, no watcher) wherever no supported player
+# is reachable. Set enabled = false to remove the badge, the panel section, and
+# make every media-* keybind inert — zero idle cost.
+[media]
+enabled = true
+# auto | none | mpris | mpv | mpd | smtc | applescript | spotify | jellyfin
+# "auto" composes EVERY source reachable on this OS and shows whatever is actually
+# playing — on Linux that's MPRIS (browsers/Spotify/VLC/mpv-with-mpv-mpris) + native
+# MPD (mpd/mpc/rmpc/ncmpcpp, no mpd-mpris bridge needed) + a live mpv IPC socket, all
+# at once. Windows uses SMTC (every app), macOS the MediaRemote adapter → AppleScript.
+backend = "auto"
+# Preferred players (name tails) when several are playing at once; the first match
+# wins across all sources. Empty = pick whatever is actively playing, else the first.
+players_priority = []        # e.g. ["mpd", "spotify", "mpv"]
+# Reserved single "media key" action (each transport op already has its own
+# bindable action id: media-play-pause, media-next, …).
+default_action = "play_pause"  # play_pause | next | previous | volume_up | volume_down
+# Volume step (0.0–1.0) for media-volume-up / media-volume-down.
+volume_step = 0.05
+# Seek step (seconds) for media-seek-forward / media-seek-back. Video uses the
+# larger step, matching the coarser skipping people expect from a video player.
+seek_step_secs = 10
+seek_step_video_secs = 30
+# Render cover art in the docked Now-Playing panel (Alt-m) when the backend exposes it
+# and the terminal supports kitty/sixel graphics; otherwise a block-glyph mosaic.
+show_art = true
+# Open/focus the docked System ▸ Media panel when the statusbar media badge is clicked.
+# (The compatibility key retains its historical name.)
+overlay_on_badge_click = true
+# Fallback poll cadence (seconds) for backends WITHOUT a push stream (a live mpv
+# IPC socket / playerctl). Native MPRIS (D-Bus signals), native MPD (`idle`),
+# SMTC session events, and the MediaRemote `stream` are all push, so this never
+# fires for them (the ~0%-idle contract holds).
+poll_interval_secs = 3
+
+# [media.mpv]   # backend = "mpv" (or auto, when the socket exists): launch mpv
+# socket = "/tmp/mpvsocket"    # with --input-ipc-server=<socket>
+
+# [media.mpd]   # native MPD — picks up mpd/mpc/rmpc/ncmpcpp with no mpd-mpris bridge.
+# socket = "127.0.0.1:6600"    # host:port, or an absolute path to MPD's unix socket.
+                               # $MPD_HOST / $MPD_PORT override when left at default.
+# password = "file:~/.config/thegn/secrets/media-mpd.token" # keyring:, env:, file: refs; bare literals remain supported but are warned/migratable
+
+# ── Experimental Lead meta agent ([lead]) ───────────────────────────────────
+# A hosted agent CLI in a global tab that drives thegn through a scoped MCP
+# surface. Absent = no Lead. Dev channel; stable keeps it only with preview = true.
+# [lead]
+# agent = "claude"                  # required: an [[agents]] entry name
+# account = "work"                  # NOT supported yet: refused at launch; the Lead logs in once (thegn lead login)
+# scopes = ["read", "write"]        # MCP scopes, clamped by [mcp.serve]; admin and exec are refused
+# mcp_profile = "lead"              # [mcp_proxy.profiles] entry exposing the Lead's own MCP servers
+# skill = "lead"                    # skill seeded into the notes dir
+# notes_dir = "~/.local/state/thegn/lead"  # the Lead's only writable directory (default $XDG_STATE_HOME/thegn/lead)
+# network = "isolated"             # private netns with the host's restricted HTTP proxy
+# Legacy network = "host" is refused because it exposes host loopback and abstract sockets.
+# macos_keychain = true              # macOS only: allow login-keychain access in the Lead Seatbelt sandbox
+# token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
+# outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
+# preview = false                   # written by the in-app setup flow: keeps [lead] active on the stable channel (preview)
+

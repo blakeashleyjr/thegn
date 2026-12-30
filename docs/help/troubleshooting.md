@@ -80,9 +80,11 @@ its previous process or scrollback.
 **Do this:** Relaunch the UI to reattach a live daemon-backed pane if the
 daemon and saved session survive. A fallback may say “could not reattach a
 saved pane session”; it opens a fresh pane without the previous process or
-scrollback. Use **Quit and kill** when you intend to end the sessions. To run
-panes in-process for one run, set `THEGN_NO_DAEMON=1`; `[daemon] enabled =
-false` disables it in config. Crash reports are stored under
+scrollback. “Saved session unreachable; reconnecting…” means the daemon did not
+answer, for example because the machine is offline: thegn keeps the saved
+session and tries again, without opening a fresh shell. Use **Quit and kill**
+when you intend to end the sessions. To run panes in-process for one run, set
+`THEGN_NO_DAEMON=1`; `[daemon] enabled = false` disables it in config. Crash reports are stored under
 `$XDG_STATE_HOME/thegn/crash` and listed by `thegn doctor`. After a crash or
 forced kill, the restored active tab may be one switch stale; see the Known
 limitations help page.
