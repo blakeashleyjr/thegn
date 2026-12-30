@@ -133,7 +133,9 @@ impl Db {
         // SQLITE_BUSY_SNAPSHOT instead of waiting for the busy handler.
         self.transaction_immediate(|db| {
             let accounts = {
-                let mut stmt = db.conn().prepare("SELECT account FROM inbox_account_state")?;
+                let mut stmt = db
+                    .conn()
+                    .prepare("SELECT account FROM inbox_account_state")?;
                 let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<String>>>()?
             };

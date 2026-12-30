@@ -1067,8 +1067,16 @@ pub const CATALOG: &[Slot] = &[
     slot("config set", "key", SourceKind::ConfigKey),
     // --- capability --------------------------------------------------------
     slot("api call", "cap", SourceKind::Capability),
-    slot("creds show", "name", SourceKind::Reserved(Reserved::Freeform)),
-    slot("creds audit", "since", SourceKind::Reserved(Reserved::Freeform)),
+    slot(
+        "creds show",
+        "name",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "creds audit",
+        "since",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     // --- embedded skill ---------------------------------------------------
     slot("skills show", "name", SourceKind::Skill),
     // Keep aligned with `thegn_svc::voice_models::MODELS`; core cannot depend
@@ -1099,6 +1107,35 @@ pub const CATALOG: &[Slot] = &[
     // View topic names are a small closed registry (`usage`, `weather`, ...);
     // like `views tail --topic` there is no shell-side source for them yet.
     slot("pair new", "allow_topics", SourceKind::Structural),
+    slot("pair new", "preset", SourceKind::Structural),
+    slot("pair phone", "worktree", SourceKind::Worktree),
+    slot("pair phone", "workspace", SourceKind::Repo),
+    slot(
+        "pair phone",
+        "label",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "pair phone",
+        "ttl_mins",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "pair phone",
+        "endpoint_id",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "pair phone",
+        "addresses",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "pair phone",
+        "relay_urls",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("pair phone", "out", SourceKind::Structural),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),

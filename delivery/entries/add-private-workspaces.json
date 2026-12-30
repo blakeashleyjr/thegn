@@ -1,0 +1,12 @@
+{
+  "change": "add-private-workspaces",
+  "lifecycle": "proposed",
+  "disposition": "strategic-unstarted",
+  "owners": [
+    {
+      "issue": "THE-2080",
+      "project": "Sandbox & Remote 00: Shared contracts"
+    }
+  ],
+  "summary": "Private-workspace (private-copy) contract for the programme; authored in W0, implemented by WS11-P3 items."
+}

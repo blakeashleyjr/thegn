@@ -570,9 +570,7 @@ pub(crate) async fn connect_with_identity(
     if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
         let client = ControlClient::new(addr);
         if client.health().await.is_err() {
-            anyhow::bail!(
-                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
-            );
+            return Err(control_addr_unreachable(client.addr()));
         }
         return Ok((client, None));
     }
@@ -587,6 +585,69 @@ pub(crate) async fn connect_with_identity(
         .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
     crate::daemon::client::verify_local_daemon_with_identity(ControlClient::new(addr), &scopes)
         .await
+}
+
+/// Start the pane daemon, or find the live one, and verify it. The reason a
+/// start failed goes to stderr on one terminal-safe line; the returned error
+/// carries only fixed wording.
+pub(crate) async fn start_daemon(cfg: &Config) -> Result<ControlClient> {
+    match crate::daemon::client::ensure_daemon(&cfg.daemon).await {
+        Ok(client) => {
+            crate::daemon::client::verify_local_daemon(client, &crate::daemon::scope_aliases())
+                .await
+        }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            thegn_core::msg::warn(&thegn_core::terminal_text::display_text(&reason));
+            Err(crate::public_refusal(
+                "the pane daemon could not be started; check `thegn daemon status`",
+            ))
+        }
+    }
+}
+
+/// Why `connect_or_start` must not start a daemon, or `None` when it may. From
+/// inside a sandbox an unreachable socket says nothing about the host's daemon,
+/// and a daemon spawned there would be confined with it.
+fn start_blocked(enabled: bool, opted_out: bool, in_sandbox: bool) -> Option<String> {
+    let hint = crate::daemon::client::START_HINT;
+    if in_sandbox {
+        Some("a sandbox cannot start the host's daemon; run this on the host".to_string())
+    } else if !enabled {
+        Some(format!(
+            "`[daemon] enabled` is false; set it to true, or {hint}"
+        ))
+    } else if opted_out {
+        Some(format!("THEGN_NO_DAEMON is set; unset it, or {hint}"))
+    } else {
+        None
+    }
+}
+
+/// `connect`, starting the daemon when none is running. Only a plain
+/// "no daemon" answer leads to a start: a foreign, wrong-channel or explicitly
+/// addressed daemon keeps its own error. `ensure_daemon` then refuses to spawn
+/// unless its scan proves nothing is listening.
+pub(crate) async fn connect_or_start(cfg: &Config) -> Result<ControlClient> {
+    let error = match connect(cfg).await {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if !crate::daemon::client::is_no_daemon_error(&error) {
+        return Err(error);
+    }
+    if let Some(reason) = start_blocked(
+        cfg.daemon.enabled,
+        std::env::var_os("THEGN_NO_DAEMON").is_some(),
+        std::env::var_os("THEGN_SANDBOX").is_some(),
+    ) {
+        return Err(crate::public_refusal(format!(
+            "no thegn pane daemon is running, and this command did not start one: {reason}"
+        )));
+    }
+    let client = start_daemon(cfg).await?;
+    thegn_core::msg::info("no pane daemon was running; started one");
+    Ok(client)
 }
 
 /// MCP uses the same daemon discovery contract without opening the state DB
@@ -634,9 +695,7 @@ pub(crate) async fn connect_routed(
     let client = ControlClient::new(addr);
     if explicit_control_addr {
         if client.health().await.is_err() {
-            anyhow::bail!(
-                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
-            );
+            return Err(control_addr_unreachable(client.addr()));
         }
         return Ok(client);
     }
@@ -652,6 +711,65 @@ pub(crate) fn env_control_addr(get: &dyn Fn(&str) -> Option<String>) -> Option<C
     let addr = nonempty("THEGN_CONTROL_ADDR")?;
     let token = nonempty("THEGN_CONTROL_TOKEN")?;
     Some(ControlAddr::Tcp { addr, token })
+}
+
+/// The display label of the daemon at `addr` when it is not provably the one
+/// serving this process's state directory; `None` for this host's own daemon.
+///
+/// A TCP address is ours only when it is the Lead listener our daemon
+/// published. Loopback alone proves nothing: it is also what an SSH tunnel to
+/// another host looks like.
+pub(crate) fn remote_daemon_label(addr: &ControlAddr) -> Option<String> {
+    match addr {
+        ControlAddr::Unix(_) => None,
+        ControlAddr::Tcp { addr, .. } => {
+            let published =
+                crate::lead::mcp::read_published_addr(&thegn_core::util::xdg_state_home()).ok();
+            let given = addr.trim().parse::<std::net::SocketAddr>().ok();
+            let own = given.is_some() && given == published;
+            (!own).then(|| display_cell(addr))
+        }
+        _ => Some("the selected address".to_string()),
+    }
+}
+
+/// `remote_daemon_label` for the `THEGN_CONTROL_ADDR` selection, if any.
+pub(crate) fn env_remote_daemon() -> Option<String> {
+    env_control_addr(&|k| std::env::var(k).ok())
+        .as_ref()
+        .and_then(remote_daemon_label)
+}
+
+/// Refuse `flags` on a run opened on the remote daemon `remote`: they act on
+/// this host's state directory, which that daemon never reads. A dispatch row
+/// id minted here could even name an unrelated row there.
+pub(crate) fn remote_daemon_refusal(flags: &[&str], remote: &str) -> anyhow::Error {
+    let flags = flags.join(", ");
+    crate::public_refusal(format!(
+        "{flags} cannot be used with the remote daemon at {remote}: it would act on this host's thegn state, not that daemon's. Run the command on the daemon's host, or drop {flags}"
+    ))
+}
+
+/// Refuse `--track` when `client` reaches a remote daemon.
+fn refuse_remote_track(client: &ControlClient, track: Option<&str>) -> Result<()> {
+    if track.is_some()
+        && let Some(remote) = remote_daemon_label(client.addr())
+    {
+        return Err(remote_daemon_refusal(&["--track"], &remote));
+    }
+    Ok(())
+}
+
+/// The error for an explicit control address that does not answer. Only our
+/// own published listener is described as the Lead's. `cmd::mcp` recognises
+/// both texts by their shared prefix.
+fn control_addr_unreachable(addr: &ControlAddr) -> anyhow::Error {
+    crate::public_refusal(match remote_daemon_label(addr) {
+        None => "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)".to_string(),
+        Some(remote) => format!(
+            "THEGN_CONTROL_ADDR is set but the daemon at {remote} is unreachable (check the address, any tunnel to it, and that the daemon is running)"
+        ),
+    })
 }
 
 /// Explicit scoped peer selected for this compositor process. The credential
@@ -926,6 +1044,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                 (Some(name), Some(owner), None) => LeadProof::Lease { name, owner },
                 _ => LeadProof::Unbound,
             };
+            // Before provisioning, so a refused open has no side effects.
+            refuse_remote_track(&client, track.as_deref())?;
             // A headless open (`--headless`, a prompted open — headless by the
             // daemon's default — or a stage dispatch, always headless) onto an
             // unprovisioned provider worktree: provision it here first. Only the
@@ -1561,6 +1681,106 @@ pub(crate) async fn open_plain(
     client: &ControlClient,
     open: PlainOpen<'_>,
 ) -> Result<(thegn_svc::control::SessionInfo, Option<i64>)> {
+    let (mut spec, wt, agent, track, supersede) = plain_open_spec(cfg, client, open)?;
+    // Claim the issue before spawning. The database transaction makes a
+    // concurrent same-issue launch observe this reservation and refuse. Keep
+    // this connection through the open, publication and any compensation so a
+    // reopen failure can never strand the opened session.
+    let tracked = match track {
+        Some(track_issue) => {
+            let db = Db::open()?;
+            let admission =
+                crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent, supersede)?;
+            for old in &admission.superseded {
+                thegn_core::msg::warn(&format!(
+                    "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
+                ));
+            }
+            Some((db, admission.id))
+        }
+        None => None,
+    };
+    if let Some((_, row_id)) = &tracked {
+        // The daemon owns the session and must publish its epoch in the same
+        // write as the session binding. The CLI's follow-up only advances the
+        // already-bound reservation to running.
+        spec.env.push((
+            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
+            row_id.to_string(),
+        ));
+    }
+    // THE-4063: a tracked launch draws on the same lane budget as automation
+    // and the Lead. A refusal closes the reservation before anything opens.
+    let budget_run = match &tracked {
+        Some((db, row_id)) => crate::cmd::session_track::admit_track(
+            db,
+            thegn_core::automation_budget::Budgets::from_config(&cfg.effective_automations()),
+            *row_id,
+            thegn_core::util::now_ms(),
+        )?,
+        None => None,
+    };
+    let opened = client.open(&spec).await;
+    if let (Some((db, _)), Some(run)) = (&tracked, budget_run) {
+        crate::cmd::session_track::finish_track_run(db, run, opened.as_ref().err());
+    }
+    let info = match opened {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some((db, row_id)) = &tracked {
+                match crate::cmd::session_track::fail_reservation(
+                    db,
+                    *row_id,
+                    "daemon refused to open the reserved tracked session",
+                ) {
+                    Ok(()) => return Err(error),
+                    Err(cleanup) => {
+                        return Err(error.context(format!(
+                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
+                        )));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some((db, row_id)) = &tracked {
+        publish_tracked_open(db, client, *row_id, &info.id).await?;
+    }
+    // Preserve the daemon's returned identity before consulting its roster.
+    // Native opens can briefly be absent from that snapshot; for tracked runs
+    // the durable dispatch row prevents a retry from opening duplicate work.
+    confirm_opened(client, &info.id).await?;
+    Ok((info, tracked.map(|(_, row_id)| row_id)))
+}
+
+/// Open a plain session with no dispatch tracking and return the daemon's
+/// identity for it *before* the roster confirmation ([`confirm_opened`]), so a
+/// caller that publishes the identity itself (`agent run`'s quota retry) can do
+/// so as soon as the daemon has it, and still owns the session if the
+/// confirmation then fails. `open.track` is ignored.
+pub(crate) async fn open_plain_unconfirmed(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'_>,
+) -> Result<thegn_svc::control::SessionInfo> {
+    let (spec, ..) = plain_open_spec(cfg, client, open)?;
+    client.open(&spec).await
+}
+
+/// The daemon `OpenSpec` of a plain open, plus the resolved worktree path, the
+/// resolved agent and the `track` issue the caller may reserve.
+fn plain_open_spec<'a>(
+    cfg: &Config,
+    client: &ControlClient,
+    open: PlainOpen<'a>,
+) -> Result<(
+    thegn_svc::control::OpenSpec,
+    String,
+    String,
+    Option<&'a str>,
+    bool,
+)> {
     use thegn_svc::control::{AgentLaunch, OpenSpec};
     let PlainOpen {
         agent,
@@ -1577,6 +1797,9 @@ pub(crate) async fn open_plain(
         permissions,
         widen_permissions,
     } = open;
+    // Every caller's backstop: a row reserved below lives in this host's DB, so
+    // its id must never reach another daemon.
+    refuse_remote_track(client, track)?;
     let agent = resolve_open_agent(cfg, agent, stage.as_deref())?;
     // Resolve the worktree to an absolute path (the agent launches
     // here; the daemon resolves the sandbox/env from it).
@@ -1587,7 +1810,7 @@ pub(crate) async fn open_plain(
     // read and rendered), so the private-/tmp warning sees what the
     // agent will see (THE-1979).
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
-    let mut spec = OpenSpec {
+    let spec = OpenSpec {
         automation_origin: None,
         secret_env_file_path: None,
         program: None,
@@ -1625,66 +1848,7 @@ pub(crate) async fn open_plain(
         already_capped: false,
         pane_request_id: None,
     };
-    // Claim the issue before spawning. The database transaction makes a
-    // concurrent same-issue launch observe this reservation and refuse. Keep
-    // this connection through the open, publication and any compensation so a
-    // reopen failure can never strand the opened session.
-    let tracked = match track {
-        Some(track_issue) => {
-            let db = Db::open()?;
-            let admission = crate::cmd::session_track::reserve_track(
-                &db,
-                track_issue,
-                &wt,
-                &agent,
-                supersede,
-            )?;
-            for old in &admission.superseded {
-                thegn_core::msg::warn(&format!(
-                    "superseded dispatch {old}; its worker session (if any) was not stopped (`session close` it yourself)"
-                ));
-            }
-            Some((db, admission.id))
-        }
-        None => None,
-    };
-    if let Some((_, row_id)) = &tracked {
-        // The daemon owns the session and must publish its epoch in the same
-        // write as the session binding. The CLI's follow-up only advances the
-        // already-bound reservation to running.
-        spec.env.push((
-            thegn_core::issue::DISPATCH_ROW_ENV.to_owned(),
-            row_id.to_string(),
-        ));
-    }
-    let info = match client.open(&spec).await {
-        Ok(info) => info,
-        Err(error) => {
-            if let Some((db, row_id)) = &tracked {
-                match crate::cmd::session_track::fail_reservation(
-                    db,
-                    *row_id,
-                    "daemon refused to open the reserved tracked session",
-                ) {
-                    Ok(()) => return Err(error),
-                    Err(cleanup) => {
-                        return Err(error.context(format!(
-                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
-                        )));
-                    }
-                }
-            }
-            return Err(error);
-        }
-    };
-    if let Some((db, row_id)) = &tracked {
-        publish_tracked_open(db, client, *row_id, &info.id).await?;
-    }
-    // Preserve the daemon's returned identity before consulting its roster.
-    // Native opens can briefly be absent from that snapshot; for tracked runs
-    // the durable dispatch row prevents a retry from opening duplicate work.
-    confirm_opened(client, &info.id).await?;
-    Ok((info, tracked.map(|(_, row_id)| row_id)))
+    Ok((spec, wt, agent, track, supersede))
 }
 
 /// The `session open` refusals that are answerable before `connect` — both are
@@ -1862,7 +2026,9 @@ fn resolve_lookup(
     match res {
         Ok(issue) => {
             let snap = want_snapshot.then(|| thegn_core::issue_snapshot::render(&issue));
-            let thegn_core::issue::Issue { title, body, url, .. } = issue;
+            let thegn_core::issue::Issue {
+                title, body, url, ..
+            } = issue;
             let facts = IssueFacts {
                 number,
                 title,
@@ -3455,7 +3621,7 @@ impl std::fmt::Display for SessionRequestError {
 impl std::error::Error for SessionRequestError {}
 
 /// Refuse an id the daemon does not list (live or tombstone).
-async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
+pub(crate) async fn confirm_opened(client: &ControlClient, id: &str) -> Result<()> {
     if client.sessions().await?.iter().any(|info| info.id == id) {
         return Ok(());
     }
@@ -5409,13 +5575,14 @@ mod terminal_safe_output_tests {
             "nested": { "rows": ["one", "two"], "ok": true },
         });
         let warmup = serde_json::to_string_pretty(&value).unwrap();
-        assert!(warmup.lines().count() > 1, "fixture must exercise pretty layout");
-        let (baseline, base) = crate::proc_workload_alloc::measure(|| {
-            serde_json::to_string_pretty(&value).unwrap()
-        });
-        let (rendered, counts) = crate::proc_workload_alloc::measure(|| {
-            terminal_safe_pretty_json(&value).unwrap()
-        });
+        assert!(
+            warmup.lines().count() > 1,
+            "fixture must exercise pretty layout"
+        );
+        let (baseline, base) =
+            crate::proc_workload_alloc::measure(|| serde_json::to_string_pretty(&value).unwrap());
+        let (rendered, counts) =
+            crate::proc_workload_alloc::measure(|| terminal_safe_pretty_json(&value).unwrap());
         assert_eq!(rendered, baseline);
         assert_eq!(counts.allocation_calls, base.allocation_calls);
         assert_eq!(counts.realloc_calls, base.realloc_calls);
@@ -5577,8 +5744,51 @@ mod issue_snapshot_tests {
 }
 
 #[cfg(test)]
+mod start_blocked_tests {
+    use super::{connect_or_start, start_blocked};
+
+    #[test]
+    fn a_daemon_start_is_blocked_with_the_reason_and_the_way_out() {
+        assert_eq!(start_blocked(true, false, false), None);
+        let disabled = start_blocked(false, false, false).unwrap();
+        assert!(
+            disabled.contains("`[daemon] enabled` is false"),
+            "{disabled}"
+        );
+        assert!(disabled.contains("`thegn daemon start`"), "{disabled}");
+        let opted_out = start_blocked(true, true, false).unwrap();
+        assert!(opted_out.contains("THEGN_NO_DAEMON"), "{opted_out}");
+        // Inside a sandbox the host's daemon may be alive, whatever config says.
+        let sandboxed = start_blocked(true, false, true).unwrap();
+        assert!(sandboxed.contains("on the host"), "{sandboxed}");
+    }
+
+    /// Goes through the real no-daemon answer, so a reworded message that
+    /// `is_no_daemon_error` no longer recognizes fails here.
+    #[test]
+    fn a_disabled_daemon_is_refused_with_the_reason() {
+        // Empty values mean "none", so a run inside a thegn pane or sandbox does
+        // not reach a live service.
+        let _state = crate::testenv::IsolatedState::with_env(&[
+            ("THEGN_CONTROL_SOCKET", ""),
+            ("THEGN_CONTROL_ADDR", ""),
+        ]);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.daemon.enabled = false;
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(connect_or_start(&cfg));
+        let Err(error) = result else {
+            panic!("a disabled daemon must not be started");
+        };
+        let message = error.to_string();
+        assert!(message.contains("did not start one"), "{message}");
+    }
+}
+
+#[cfg(test)]
 mod env_control_addr_tests {
-    use super::env_control_addr;
+    use super::{control_addr_unreachable, env_control_addr, remote_daemon_label};
     use thegn_svc::control::client::ControlAddr;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -5617,6 +5827,37 @@ mod env_control_addr_tests {
             .is_none()
         );
         assert!(env_control_addr(&env(&[])).is_none());
+    }
+
+    /// Only the published Lead listener is this host's daemon; any other
+    /// address, another loopback port included, is remote and named as such.
+    #[test]
+    fn only_the_published_listener_is_the_local_daemon() {
+        let _state = crate::testenv::IsolatedState::new();
+        let tcp = |addr: &str| ControlAddr::Tcp {
+            addr: addr.to_string(),
+            token: "t".into(),
+        };
+        let own = tcp("127.0.0.1:4242");
+        assert!(remote_daemon_label(&own).is_some(), "nothing published yet");
+        crate::lead::mcp::write_control_addr(
+            &thegn_core::util::xdg_state_home(),
+            "127.0.0.1:4242".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(remote_daemon_label(&own), None);
+        assert_eq!(
+            remote_daemon_label(&ControlAddr::Unix("/run/thegn.sock".into())),
+            None
+        );
+        for remote in ["127.0.0.1:4243", "example-host:4242"] {
+            assert_eq!(remote_daemon_label(&tcp(remote)).as_deref(), Some(remote));
+            let error = control_addr_unreachable(&tcp(remote)).to_string();
+            assert!(error.contains(remote), "{error}");
+            assert!(!error.contains("Lead"), "{error}");
+        }
+        let error = control_addr_unreachable(&own).to_string();
+        assert!(error.contains("Lead listener is unreachable"), "{error}");
     }
 }
 
@@ -6545,6 +6786,8 @@ mod hunt2_host_36_tests {
         let (_temp, wt) = git_worktree();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // The address is this state dir's own daemon, so tracking is allowed.
+        crate::lead::mcp::write_control_addr(&thegn_core::util::xdg_state_home(), addr).unwrap();
         let server = tokio::spawn(async move {
             let mut lines = Vec::new();
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -6580,8 +6823,8 @@ mod hunt2_host_36_tests {
             }
             lines
         });
-        let client = ControlClient::new(ControlAddr::HttpOrigin {
-            origin: format!("http://{addr}"),
+        let client = ControlClient::new(ControlAddr::Tcp {
+            addr: addr.to_string(),
             token: "test-token".into(),
         });
         let cfg = Config::default();
@@ -6620,7 +6863,6 @@ mod hunt2_host_36_tests {
         );
     }
 }
-
 
 #[cfg(test)]
 mod perf_host_36_tests {

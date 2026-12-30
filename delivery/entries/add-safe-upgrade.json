@@ -1,0 +1,9 @@
+{
+  "change": "add-safe-upgrade",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [],
+  "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
+  "summary": "Explain a stale daemon that blocks a schema migration, offer a safe restart, and back up the database before every forward migration.",
+  "archive_path": "openspec/changes/archive/2026-12-02-add-safe-upgrade/"
+}

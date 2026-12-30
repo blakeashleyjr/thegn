@@ -108,7 +108,8 @@ impl Machine {
         (path, branch)
     }
 
-    fn prune(&self, channel: &str) -> serde_json::Value {
+    /// Prune, and return one record per worktree followed by the summary.
+    fn prune(&self, channel: &str) -> Vec<serde_json::Value> {
         let args = [
             "wt",
             "prune",
@@ -117,18 +118,25 @@ impl Machine {
             "--delete-branch",
             "--json",
         ];
-        serde_json::from_str(&self.ok(channel, &args)).unwrap()
+        self.ok(channel, &args)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 }
 
-fn reason_for<'a>(report: &'a serde_json::Value, path: &Path) -> &'a str {
-    report["skipped"]
-        .as_array()
-        .unwrap()
+fn removed(records: &[serde_json::Value]) -> u64 {
+    let summary = records.last().unwrap();
+    assert_eq!(summary["type"], "summary", "{records:?}");
+    summary["removed"].as_u64().unwrap()
+}
+
+fn kept_reason<'a>(records: &'a [serde_json::Value], path: &Path) -> &'a str {
+    records
         .iter()
-        .find(|item| item["path"].as_str() == path.to_str())
-        .and_then(|item| item["reason"].as_str())
-        .unwrap_or_else(|| panic!("{} not skipped: {report}", path.display()))
+        .find(|row| row["action"] == "keep" && row["path"].as_str() == path.to_str())
+        .and_then(|row| row["reason"].as_str())
+        .unwrap_or_else(|| panic!("{} not kept: {records:?}", path.display()))
 }
 
 #[test]
@@ -140,8 +148,8 @@ fn prune_leaves_the_other_instances_worktree_and_branch() {
     assert!(dev_branch.starts_with("tgd/"), "{dev_branch}");
 
     let report = machine.prune("stable");
-    assert_eq!(report["removed"], 1, "{report}");
-    let reason = reason_for(&report, &dev_lane);
+    assert_eq!(removed(&report), 1, "{report:?}");
+    let reason = kept_reason(&report, &dev_lane);
     assert!(reason.starts_with("owned by dev"), "{reason}");
     assert!(!stable_lane.exists() && !machine.has_branch(&stable_branch));
     assert!(dev_lane.is_dir() && machine.has_branch(&dev_branch));
@@ -156,7 +164,7 @@ fn prune_leaves_the_other_instances_worktree_and_branch() {
     assert!(dev_lane.is_dir() && machine.has_branch(&dev_branch));
 
     // The owner still prunes its own.
-    assert_eq!(machine.prune("dev")["removed"], 1);
+    assert_eq!(removed(&machine.prune("dev")), 1);
     assert!(!dev_lane.exists() && !machine.has_branch(&dev_branch));
 }
 
@@ -169,8 +177,8 @@ fn claim_moves_a_worktree_between_instances() {
     machine.ok("stable", &["wt", "claim", lane.to_str().unwrap()]);
 
     let report = machine.prune("dev");
-    assert!(reason_for(&report, &lane).starts_with("owned by stable"));
+    assert!(kept_reason(&report, &lane).starts_with("owned by stable"));
     assert!(lane.is_dir() && machine.has_branch(&branch));
-    assert_eq!(machine.prune("stable")["removed"], 2);
+    assert_eq!(removed(&machine.prune("stable")), 2);
     assert!(!lane.exists());
 }

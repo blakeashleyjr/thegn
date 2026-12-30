@@ -258,23 +258,20 @@ fn mount_inside_control_dir_with(
     let mut canonical_hosts: Vec<Option<Option<PathBuf>>> = vec![None; mounts.len()];
     control_dirs.iter().find_map(|control_dir| {
         let canonical_control = canonicalize_with_missing_tail_with(control_dir, canonicalize);
-        mounts
-            .iter()
-            .enumerate()
-            .find_map(|(index, (host, dest))| {
-                if canonical_hosts[index].is_none() {
-                    canonical_hosts[index] = Some(canonicalize(host).ok());
-                }
-                let canonical_host = canonical_hosts[index].as_ref().and_then(Option::as_ref);
-                let strictly_inside = match (canonical_control.as_ref(), canonical_host) {
-                    (Some(control), Some(host)) => host != control && host.starts_with(control),
-                    _ => host.starts_with(control_dir.as_path()) && *host != control_dir.as_path(),
-                };
-                strictly_inside.then(|| ControlExposure {
-                    control_dir: control_dir.clone(),
-                    visible_through: (*dest).to_path_buf(),
-                })
+        mounts.iter().enumerate().find_map(|(index, (host, dest))| {
+            if canonical_hosts[index].is_none() {
+                canonical_hosts[index] = Some(canonicalize(host).ok());
+            }
+            let canonical_host = canonical_hosts[index].as_ref().and_then(Option::as_ref);
+            let strictly_inside = match (canonical_control.as_ref(), canonical_host) {
+                (Some(control), Some(host)) => host != control && host.starts_with(control),
+                _ => host.starts_with(control_dir.as_path()) && *host != control_dir.as_path(),
+            };
+            strictly_inside.then(|| ControlExposure {
+                control_dir: control_dir.clone(),
+                visible_through: (*dest).to_path_buf(),
             })
+        })
     })
 }
 

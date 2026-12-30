@@ -1144,11 +1144,11 @@ mod tests {
         let km = Keymap::new();
         assert_eq!(
             hints(&km, &UiAction::OpenPalette, false, 2).as_deref(),
-            Some("Ctrl+Shift+P · Ctrl+K")
+            Some("Ctrl+Shift+P · Ctrl+Space")
         );
         assert_eq!(
             hints(&km, &UiAction::OpenPalette, true, 2).as_deref(),
-            Some("F1 · Alt+P")
+            Some("Alt+P · Ctrl+Shift+Space P")
         );
         assert_eq!(
             hints(&km, &UiAction::SplitRight, true, 1).as_deref(),
@@ -1221,7 +1221,10 @@ mod tests {
 
             let pin_id = format!("summon-pin-{n}");
             assert_eq!(UiAction::from_id(&pin_id), Some(UiAction::SummonPin(n)));
-            assert_eq!(UiAction::SummonPin(n).id().as_deref(), Some(pin_id.as_str()));
+            assert_eq!(
+                UiAction::SummonPin(n).id().as_deref(),
+                Some(pin_id.as_str())
+            );
         }
         assert_eq!(
             UiAction::from_id("summon-workspace-3"),
@@ -1233,7 +1236,7 @@ mod tests {
         assert_eq!(UiAction::from_id("summon-pin-0"), None);
         assert_eq!(UiAction::from_id("summon-pin-10"), None);
         assert_eq!(UiAction::SummonWorktree(1).tui_id(), None);
-        assert_eq!(super::tui::implemented().len(), 136);
+        assert_eq!(super::tui::implemented().len(), 137);
     }
 
     #[test]
@@ -1255,12 +1258,18 @@ mod tests {
 
     #[test]
     fn copy_selection_keeps_its_legacy_gui_id_as_a_read_alias() {
-        assert_eq!(UiAction::from_id("copy-selection"), Some(UiAction::CopySelection));
+        assert_eq!(
+            UiAction::from_id("copy-selection"),
+            Some(UiAction::CopySelection)
+        );
         assert_eq!(
             UiAction::from_id("gui-copy-selection"),
             Some(UiAction::CopySelection)
         );
-        assert_eq!(UiAction::CopySelection.id().as_deref(), Some("copy-selection"));
+        assert_eq!(
+            UiAction::CopySelection.id().as_deref(),
+            Some("copy-selection")
+        );
     }
 
     /// The TUI's `search-global` is cross-pane SCROLLBACK search; the GUI's

@@ -19,31 +19,46 @@ usage() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --image) image="${2:-}"; shift 2 ;;
-    --region) region="${2:-}"; shift 2 ;;
-    --volume-id) volume_id="${2:-}"; shift 2 ;;
-    --kms-key) kms_key="${2:-}"; shift 2 ;;
-    --secret-id) secret_id="${2:-}"; shift 2 ;;
-    -h|--help) usage ;;
-    *) echo "unknown argument: $1" >&2; usage ;;
+  --image)
+    image="${2:-}"; shift 2
+    ;;
+  --region)
+    region="${2:-}"; shift 2
+    ;;
+  --volume-id)
+    volume_id="${2:-}"; shift 2
+    ;;
+  --kms-key)
+    kms_key="${2:-}"; shift 2
+    ;;
+  --secret-id)
+    secret_id="${2:-}"; shift 2
+    ;;
+  -h | --help) usage ;;
+  *)
+    echo "unknown argument: $1" >&2
+    usage
+    ;;
   esac
 done
 
-fail() { echo "render-user-data: $*" >&2; exit 2; }
+fail() {
+  echo "render-user-data: $*" >&2; exit 2
+}
 [ -n "$image" ] || fail "--image is required (registry/repo:vX.Y.Z)"
-if [[ ! "$image" =~ ^[A-Za-z0-9._/-]+(:v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?|@sha256:[0-9a-f]{64})$ ]]; then
+if [[ ! $image =~ ^[A-Za-z0-9._/-]+(:v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?|@sha256:[0-9a-f]{64})$ ]]; then
   fail "--image must carry a release tag (:vX.Y.Z) or a sha256 digest"
 fi
-[[ "$region" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || fail "--region must be an AWS region name"
-[[ "$volume_id" =~ ^vol-[0-9a-f]{8,17}$ ]] || fail "--volume-id must be an EBS volume id"
+[[ $region =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || fail "--region must be an AWS region name"
+[[ $volume_id =~ ^vol-[0-9a-f]{8,17}$ ]] || fail "--volume-id must be an EBS volume id"
 if [ -n "$kms_key" ] && [ -n "$secret_id" ]; then
   fail "choose one of --kms-key or --secret-id"
 fi
 if [ -n "$kms_key" ]; then
-  [[ "$kms_key" =~ ^[A-Za-z0-9:/_-]+$ ]] || fail "--kms-key has unexpected characters"
+  [[ $kms_key =~ ^[A-Za-z0-9:/_-]+$ ]] || fail "--kms-key has unexpected characters"
   key_source="aws-kms:/data/seal.key.kms"
 elif [ -n "$secret_id" ]; then
-  [[ "$secret_id" =~ ^[A-Za-z0-9:/_+=.@-]+$ ]] || fail "--secret-id has unexpected characters"
+  [[ $secret_id =~ ^[A-Za-z0-9:/_+=.@-]+$ ]] || fail "--secret-id has unexpected characters"
   key_source="aws-secretsmanager:$secret_id"
 else
   fail "one of --kms-key or --secret-id is required"

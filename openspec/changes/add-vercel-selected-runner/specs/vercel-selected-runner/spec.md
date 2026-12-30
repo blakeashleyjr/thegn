@@ -66,7 +66,16 @@ that changes state. A live attempt MUST become cancelled or indeterminate and
 MUST NOT be rerun. A non-terminal row younger than its staleness age (deadline
 plus transfer budget, kill budget and a clock margin) MUST be refused, and every
 recovery write MUST be a compare-and-swap under the ledger lock that leaves a
-changed row as it is.
+changed row as it is. Every other ledger write MUST take the same lock, and
+waiting for it MUST be bounded: a holder that keeps it past the bound is a
+retryable error.
+
+#### Scenario: An owner's ledger write waits for a recovery holding the lock
+
+- **WHEN** a running attempt publishes its row while a recovery holds the ledger
+  lock between reading the row and writing it
+- **THEN** the owner's write waits and lands after the recovery's, never between
+  the recovery's check and its write
 
 #### Scenario: Recovery under another team is refused
 

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3057",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "bound-client-runtime-workers"
+  ]
+}

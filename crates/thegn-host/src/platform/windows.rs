@@ -338,6 +338,13 @@ pub fn terminate_pid(pid: u32) {
     }
 }
 
+/// Terminate a child the calling test still owns. The result is best effort.
+#[cfg(test)]
+pub(crate) fn kill_test_child(pid: u32) -> bool {
+    terminate_pid(pid);
+    true
+}
+
 /// Create a fresh file for the recordings tee. Windows has no unix mode bits;
 /// the per-profile state dir already sits under the user's profile, so this is
 /// a plain create for now (ACL tightening is later hardening).
@@ -1660,7 +1667,7 @@ pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::
 }
 
 /// Register daemon console-control events synchronously before the pipe bind.
-pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Send {
+pub fn register_shutdown_signal() -> impl std::future::Future<Output = &'static str> + Send {
     let events = (
         tokio::signal::windows::ctrl_c(),
         tokio::signal::windows::ctrl_close(),
@@ -1669,12 +1676,12 @@ pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Sen
     async move {
         if let (Ok(mut ctrl_c), Ok(mut close), Ok(mut shut)) = events {
             tokio::select! {
-                _ = ctrl_c.recv() => {}
-                _ = close.recv() => {}
-                _ = shut.recv() => {}
+                _ = ctrl_c.recv() => "sigint",
+                _ = close.recv() => "sigterm",
+                _ = shut.recv() => "sigterm",
             }
         } else {
-            std::future::pending::<()>().await;
+            std::future::pending::<&'static str>().await
         }
     }
 }

@@ -1,0 +1,13 @@
+{
+  "change": "repair-resident-plugin-lifecycle",
+  "archive_path": "openspec/changes/archive/2026-10-22-repair-resident-plugin-lifecycle/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-154",
+      "project": "Plugin UI Platform"
+    }
+  ],
+  "summary": "Bound resident I/O and retain lifecycle custody; native platform and full descendant-containment acceptance remain open."
+}

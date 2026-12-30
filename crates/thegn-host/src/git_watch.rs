@@ -156,11 +156,7 @@ pub(crate) fn is_remote_ref_path(p: &std::path::Path) -> bool {
 pub(crate) fn is_head_move_path(p: &std::path::Path) -> bool {
     let tail = below_dot_git(p);
     let name = tail.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    name == "HEAD"
-        && in_dot_git(p)
-        && !tail
-            .components()
-            .any(|c| c.as_os_str() == "logs")
+    name == "HEAD" && in_dot_git(p) && !tail.components().any(|c| c.as_os_str() == "logs")
 }
 
 /// A path in the form the fs-watcher will report it in.
@@ -563,6 +559,9 @@ pub(crate) fn spawn_main_checkout_heal(
     refresh_tx: tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: TerminalWaker,
 ) {
+    if crate::remote_mode::active() {
+        return;
+    }
     tokio::task::spawn_blocking(move || {
         // off-loop: inside spawn_blocking
         let Some(common_parent) = thegn_core::util::git_out_path(
@@ -744,7 +743,14 @@ mod tests {
             Path::new("/repo"),
             ignore::gitignore::Gitignore::empty(),
         );
-        for name in ["refs", "logs", "rebase-merge", "packed-refs", "HEAD", "feat"] {
+        for name in [
+            "refs",
+            "logs",
+            "rebase-merge",
+            "packed-refs",
+            "HEAD",
+            "feat",
+        ] {
             let at = |rel: &str| PathBuf::from(format!("/repo/.git/worktrees/{name}/{rel}"));
             let rel = |rel: &str| git_state_relative_path(&at(rel), &roots);
             assert!(!is_git_state_path(&at("index")), "{name}");

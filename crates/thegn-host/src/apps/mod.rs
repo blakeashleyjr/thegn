@@ -262,9 +262,7 @@ impl AppHost {
     /// True when `descriptors` would leave every slot binding untouched.
     fn plugins_unchanged(&self, descriptors: &[plugin::AppTabDescriptor]) -> bool {
         for slot in &self.slots {
-            if slot.id.starts_with("plugin:")
-                && !descriptors.iter().any(|d| d.id == slot.id)
-            {
+            if slot.id.starts_with("plugin:") && !descriptors.iter().any(|d| d.id == slot.id) {
                 return false;
             }
         }

@@ -19,6 +19,8 @@ EXTRA_SECTIONS = EXTRA_PATH.read_text(encoding="utf-8")
 # Each is the licence/repository of the previous version's manifest; the
 # builder run (`just third-party-notices` with cargo metadata) replaces it.
 LOCK_FALLBACKS = {}
+# Path-vendored crates: like workspace members, they have no `source` in Cargo.lock.
+VENDORED_CRATES = tuple(sorted(path.parent.name for path in (ROOT / "vendor").glob("*/Cargo.toml")))
 HEADER_PARAGRAPHS = (
     "thegn is dual licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` and `LICENSE-APACHE`).",
     "It is built from the Rust crates and the non-Cargo components listed below. The licence of each crate is the SPDX expression its own manifest declares; the full licence text ships with that crate's source.",
@@ -80,7 +82,7 @@ def _registry_dirs():
     return sorted((cargo_home / "registry" / "src").glob("*/"))
 
 
-def lock_packages(lock_text, registry_dirs, workspace_vendored=("termwiz",)):
+def lock_packages(lock_text, registry_dirs, workspace_vendored=VENDORED_CRATES):
     """Build package records from Cargo.lock text and cached crate manifests.
 
     Registry crates take their licence and repository from the extracted
@@ -223,7 +225,9 @@ def main(argv):
     else:
         try:
             result = subprocess.run(
-                ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
+                # Without --all-features, crates behind optional features (such as
+                # `iroh`, which the release archives enable) would be left out.
+                ["cargo", "metadata", "--format-version", "1", "--all-features", "--locked", "--offline"],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,

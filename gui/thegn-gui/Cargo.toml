@@ -62,6 +62,10 @@ arboard = { version = "3", default-features = false, features = [
   "wayland-data-control",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Battery probe (UPower on the system bus). Same spec as the root workspace.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 # Android launches this library through NativeActivity. Winit disables this
 # backend by default, so make the activity entry point an explicit target

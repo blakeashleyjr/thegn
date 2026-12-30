@@ -382,6 +382,9 @@ pub struct PublishedDiagnostics {
 pub enum LspError {
     /// No server is configured / installed for the language.
     NotAvailable,
+    /// The worktree lives off this host (ssh or provider). Local servers are not
+    /// started for it; server-hosted LSP is THE-3716.
+    RemoteWorktree,
     /// The server process failed to spawn.
     Spawn(String),
     /// No response arrived before the deadline.
@@ -400,6 +403,7 @@ impl std::fmt::Display for LspError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LspError::NotAvailable => write!(f, "no language server available"),
+            LspError::RemoteWorktree => write!(f, "no language server for remote worktrees"),
             LspError::Spawn(e) => write!(f, "language server spawn failed: {e}"),
             LspError::Timeout => write!(f, "language server request timed out"),
             LspError::Protocol(e) => write!(f, "language server protocol error: {e}"),
@@ -1053,10 +1057,8 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                         }
                     } else if key_is(key, 1, b"method") {
                         env.has_method = true;
-                        env.publishes_diagnostics = json_str_eq(
-                            &input[start..end],
-                            b"textDocument/publishDiagnostics",
-                        );
+                        env.publishes_diagnostics =
+                            json_str_eq(&input[start..end], b"textDocument/publishDiagnostics");
                     } else if in_params && key_is(key, 2, b"uri") {
                         env.params_uri = (end < input.len()
                             && (!escaped || unescape_solidus(&input[start..end]).is_some()))
@@ -1245,9 +1247,7 @@ pub fn path_to_uri_os(path: &Path) -> String {
     let bytes = path.as_os_str().as_encoded_bytes();
     if bytes.len() > limits::MAX_IDENTITY_BYTES
         || bytes.iter().any(|byte| *byte < 0x20 || *byte == 0x7f)
-        || String::from_utf8_lossy(bytes)
-            .chars()
-            .any(char::is_control)
+        || String::from_utf8_lossy(bytes).chars().any(char::is_control)
     {
         return String::new();
     }
@@ -1432,9 +1432,7 @@ fn valid_decoded_path(path: &[u8]) -> bool {
     {
         return false;
     }
-    !String::from_utf8_lossy(path)
-        .chars()
-        .any(char::is_control)
+    !String::from_utf8_lossy(path).chars().any(char::is_control)
 }
 
 fn windows_drive_path(path: &str) -> Option<String> {

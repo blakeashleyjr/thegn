@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2332",
+  "project": "Thegn hosted execution — pools and recovery",
+  "changes": [
+    "add-sqlite-attempt-recovery"
+  ]
+}

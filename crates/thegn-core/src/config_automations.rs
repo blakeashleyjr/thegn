@@ -29,11 +29,11 @@ fn default_max_concurrent() -> usize {
 }
 
 fn default_max_concurrent_lanes() -> u32 {
-    2
+    40
 }
 
 fn default_max_spawns_per_day() -> u32 {
-    12
+    200
 }
 
 fn default_queue_capacity() -> usize {
@@ -63,12 +63,14 @@ pub struct AutomationsConfig {
     pub enabled: bool,
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
-    /// Most automation-started lanes active at once (distinct issues with an
-    /// active dispatch row carrying an `automation_rule`). `0` = none (6e).
+    /// Most lanes active at once, whichever launcher started them (automation,
+    /// the Lead or a tracked `agent run`). `0` = automation and the Lead start
+    /// none; the operator's own launches are then not limited.
     #[serde(default = "default_max_concurrent_lanes")]
     #[schemars(range(max = 64))]
     pub max_concurrent_lanes: u32,
-    /// Most automation spawns in a rolling 24 h window. `0` = none (6e).
+    /// Most new lanes and sessions in a rolling 24 h window. A lane's later
+    /// stages are not counted. `0` works as in `max_concurrent_lanes`.
     #[serde(default = "default_max_spawns_per_day")]
     #[schemars(range(max = 1000))]
     pub max_spawns_per_day: u32,
@@ -817,11 +819,14 @@ urgency = "alert"
     #[test]
     fn budget_defaults_ranges_and_overlay() {
         let cfg = AutomationsConfig::default();
-        assert_eq!((cfg.max_concurrent_lanes, cfg.max_spawns_per_day), (2, 12));
+        assert_eq!(
+            (cfg.max_concurrent_lanes, cfg.max_spawns_per_day),
+            (40, 200)
+        );
         let parsed: AutomationsConfig = toml::from_str("enabled = true").unwrap();
         assert_eq!(
             (parsed.max_concurrent_lanes, parsed.max_spawns_per_day),
-            (2, 12)
+            (40, 200)
         );
         let mut zero = valid();
         zero.max_concurrent_lanes = 0;

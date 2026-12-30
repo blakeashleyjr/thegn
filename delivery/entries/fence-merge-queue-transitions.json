@@ -1,0 +1,12 @@
+{
+  "change": "fence-merge-queue-transitions",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-229",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "Specify a typed, versioned and ownership-fenced merge-queue transition contract across mutation surfaces."
+}

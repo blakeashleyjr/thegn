@@ -1,0 +1,12 @@
+{
+  "change": "defer-usage-token-rollup",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-2810",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Defer startup transcript scans and isolate perf usage measurements; incremental caching, scan yielding, and Mac verification remain open."
+}

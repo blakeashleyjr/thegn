@@ -1,0 +1,13 @@
+{
+  "change": "bound-shared-framed-protocols",
+  "archive_path": "openspec/changes/archive/2026-10-21-bound-shared-framed-protocols/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-310",
+      "project": "Alpha Reliability & State Compatibility"
+    }
+  ],
+  "summary": "Bound and amortize shared framed decoding and close failed transports coherently."
+}

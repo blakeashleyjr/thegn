@@ -1855,7 +1855,7 @@ mod tests {
     #[test]
     fn matching_native_fork_preserves_source_command_and_fresh_launch_context() {
         let worktree = tempfile::tempdir().expect("isolated worktree");
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut c = cfg();
         c.sandbox.enabled = false;
         let mut env = std::collections::BTreeMap::new();
@@ -2367,7 +2367,7 @@ mod tests {
     #[test]
     fn stage_digest_launch_bound_open_without_digest_is_refused() {
         let worktree = tempfile::tempdir().expect("isolated worktree");
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open_memory().expect("in-memory db");
         let mut config = cfg();
         config.sandbox.enabled = false;
@@ -2403,7 +2403,7 @@ mod tests {
     #[test]
     fn stage_digest_plain_layered_open_without_launch_id_still_resolves() {
         let worktree = tempfile::tempdir().expect("isolated worktree");
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open_memory().expect("in-memory db");
         let mut config = cfg();
         config.sandbox.enabled = false;
@@ -2438,7 +2438,7 @@ mod tests {
     #[test]
     fn launch_command_over_the_limit_is_refused_before_launch() {
         let worktree = tempfile::tempdir().expect("isolated worktree");
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open_memory().expect("in-memory db");
         let worktree_path = worktree.path().to_string_lossy().into_owned();
         db.put_workspace(&worktree_path, "test", "dir")
@@ -2538,7 +2538,7 @@ mod tests {
     #[test]
     fn launch_command_with_a_small_prompt_still_resolves() {
         let worktree = tempfile::tempdir().expect("isolated worktree");
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open_memory().expect("in-memory db");
         let worktree_path = worktree.path().to_string_lossy().into_owned();
         db.put_workspace(&worktree_path, "test", "dir")
@@ -2607,7 +2607,7 @@ mod tests {
     #[test]
     fn only_the_assigned_native_id_reaches_the_harness() {
         let worktree = tempfile::tempdir().expect("isolated worktree");
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let db = Db::open_memory().expect("in-memory db");
         let worktree_path = worktree.path().to_string_lossy().into_owned();
         db.put_workspace(&worktree_path, "test", "dir")
@@ -2767,7 +2767,7 @@ mod tests {
 
     #[test]
     fn headless_prompt_file_launch_persists_an_owner_only_file_and_no_env_copy() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let worktree = prompt_file_worktree();
         let prompt = "SECRET-PROMPT-THE-1986".to_string();
         let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt.clone());
@@ -2827,10 +2827,13 @@ mod tests {
         // A prompt transported in the file never appears as an argv word, so
         // it must not gain the argv option guard's leading space, even at the
         // exact payload-size boundary where one extra byte is refused.
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let prompts = [
             "- task".to_string(),
-            format!("-{}", "x".repeat(crate::agent_run::MAX_AGENT_PAYLOAD_BYTES - 1)),
+            format!(
+                "-{}",
+                "x".repeat(crate::agent_run::MAX_AGENT_PAYLOAD_BYTES - 1)
+            ),
         ];
         for prompt in prompts {
             assert!(prompt.starts_with('-'));
@@ -2857,7 +2860,7 @@ mod tests {
 
     #[test]
     fn oversized_payload_is_refused_before_any_prompt_file_write() {
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let worktree = prompt_file_worktree();
         let prompt = "x".repeat(2 * 1024 * 1024);
         let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt);
@@ -2913,7 +2916,7 @@ mod tests {
         // A fork does not render the prompt into argv, so the THEGN_PROMPT
         // copy is the only place a large (under-budget) prompt lands.
         let worktree = tempfile::tempdir().expect("isolated worktree");
-        let _state = crate::testenv::IsolatedState::new();
+        let _state = crate::daemon::support::IsolatedState::new();
         let mut c = cfg();
         c.sandbox.enabled = false;
         c.agents.push(thegn_core::config::NamedCommand {

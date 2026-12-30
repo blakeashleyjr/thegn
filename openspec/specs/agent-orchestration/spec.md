@@ -606,7 +606,7 @@ evidence for a run MUST be bounded in both line count and line length.
 #### Scenario: A Mix compile failure is a build break
 
 - **WHEN** an `elixir` validation run prints Mix's `== Compilation error in
-  file` banner or a top-level `** (CompileError)`, `** (SyntaxError)`, or
+file` banner or a top-level `** (CompileError)`, `** (SyntaxError)`, or
   `** (TokenMissingError)` at the start of a line
 - **THEN** the run is classified as a build break, even when a test runner also
   prints failure output, and its stored evidence keeps the compiler diagnostic

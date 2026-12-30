@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2293",
+  "project": "Runtime Security & Host Architecture",
+  "changes": [
+    "gate-proxy-fidelity-policy"
+  ]
+}

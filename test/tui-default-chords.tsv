@@ -1,0 +1,146 @@
+# Generated from thegn-host ACTION_SPECS.default_chords + SUMMON_*_MOD (keymap_specs.rs tests).
+# Do not edit: run THEGN_BLESS=1 cargo nextest run -p thegn-host tui_default_chords_tsv
+# One row per (TUI default chord, action id): chord<TAB>id. Read by gui/thegn-gui keymap parity_tests.
+Alt a	attention-next
+Ctrl Alt Shift b	break-pane-to-tab
+Alt x	close
+Alt X	close-worktree
+Ctrl Alt c	copy-pane
+Ctrl Alt Shift c	copy-selection
+Ctrl Shift c	copy-selection
+Ctrl Alt t	cycle-theme
+Alt e	editor
+Alt r	enter-replay
+Ctrl Alt f	files-drawer
+Ctrl Down	focus-down
+Ctrl j	focus-down
+Ctrl Left	focus-left
+Ctrl h	focus-left
+Alt .	focus-panel
+Ctrl Right	focus-right
+Ctrl l	focus-right
+Alt s	focus-sidebar
+Ctrl Up	focus-up
+Ctrl k	focus-up
+Ctrl Alt ]	grow-strip
+F1	help
+Alt i	jump-lead
+Ctrl Alt l	launch-menu
+Alt g	lazygit
+Alt I	lead-approvals
+Alt Shift R	mark-all-read
+Alt m ]	media-chapter-next
+Alt m [	media-chapter-prev
+Alt m v	media-fullscreen
+Alt m r	media-loop-cycle
+Alt m n	media-next
+Alt m enter	media-open-panel
+Alt m m	media-play-pause
+Alt m p	media-previous
+Alt m ,	media-seek-back
+Alt m .	media-seek-forward
+Alt m o	media-select-player
+Alt m l	media-select-playlist
+Alt m s	media-shuffle-toggle
+Alt m j	media-volume-down
+Alt m k	media-volume-up
+Ctrl Alt e	mode-emacs
+Ctrl Alt n	mode-normal
+Ctrl Alt v	mode-vim-normal
+Ctrl Alt Down	move-item-down
+Ctrl Alt Up	move-item-up
+Ctrl Alt Shift Right	move-pane-to-next-tab
+Ctrl Alt Shift Left	move-pane-to-prev-tab
+Shift Alt Left	move-tab-left
+Shift Alt Right	move-tab-right
+Alt Down	nav-down
+Alt Left	nav-left
+Alt Right	nav-right
+Alt Up	nav-up
+Alt p	new-pane
+Alt W	new-project
+Alt t	new-tab
+Alt T	new-terminal
+Alt w	new-worktree
+Shift Alt Down	next-project
+Ctrl Alt d	notify-dnd-toggle
+Ctrl Alt m	notify-mode-cycle
+Alt d	open-calendar
+Ctrl Alt M	open-monitor
+Alt b	open-pipeline-board
+Alt u	open-usage
+Ctrl Space	palette
+F2	plugin-app-drafts
+F3	plugin-app-requests
+Shift Alt Up	prev-project
+Ctrl Alt P	promote-pin
+Ctrl q	quit
+Ctrl Shift l	redraw
+Ctrl Shift Down	resize-down
+Ctrl Shift Left	resize-left
+Ctrl Shift Right	resize-right
+Ctrl Shift Up	resize-up
+Alt [	rotate-split-ccw
+Alt ]	rotate-split-cw
+PageDown	scroll-down
+Shift PageDown	scroll-down
+PageUp	scroll-up
+Shift PageUp	scroll-up
+Ctrl /	search-global
+Ctrl Alt /	search-pane
+Ctrl Shift h	search-replace-open
+Alt Shift S	share-worktree-port
+Alt /	show-diff
+Ctrl Alt [	shrink-strip
+Ctrl Alt ,	sidebar-narrower
+Ctrl Alt .	sidebar-wider
+Alt n	split-down
+Alt N	split-right
+Ctrl Alt 1	summon-pin-1
+Ctrl Alt 2	summon-pin-2
+Ctrl Alt 3	summon-pin-3
+Ctrl Alt 4	summon-pin-4
+Ctrl Alt 5	summon-pin-5
+Ctrl Alt 6	summon-pin-6
+Ctrl Alt 7	summon-pin-7
+Ctrl Alt 8	summon-pin-8
+Ctrl Alt 9	summon-pin-9
+Ctrl 1	summon-project-1
+Ctrl 2	summon-project-2
+Ctrl 3	summon-project-3
+Ctrl 4	summon-project-4
+Ctrl 5	summon-project-5
+Ctrl 6	summon-project-6
+Ctrl 7	summon-project-7
+Ctrl 8	summon-project-8
+Ctrl 9	summon-project-9
+Alt 1	summon-worktree-1
+Alt 2	summon-worktree-2
+Alt 3	summon-worktree-3
+Alt 4	summon-worktree-4
+Alt 5	summon-worktree-5
+Alt 6	summon-worktree-6
+Alt 7	summon-worktree-7
+Alt 8	summon-worktree-8
+Alt 9	summon-worktree-9
+Alt J	swap-pane-down
+Alt H	swap-pane-left
+Alt L	swap-pane-right
+Alt K	swap-pane-up
+Alt f	switch-font
+Alt o	switch-project
+Ctrl Alt y	sync-panes
+Ctrl Alt Shift t	theme-builder-open
+Ctrl Alt o	toggle-corner
+Ctrl g	toggle-key-lock
+Ctrl Alt i	toggle-notifications
+Ctrl Alt p	toggle-panel
+Ctrl Alt r	toggle-recorder
+Alt `	toggle-region
+Ctrl Alt s	toggle-sidebar
+Ctrl Alt b	toggle-strip
+Ctrl Alt U	unpin
+Alt V	voice-cancel
+Alt v	voice-toggle
+Alt y	yazi
+Ctrl Alt z	zoom

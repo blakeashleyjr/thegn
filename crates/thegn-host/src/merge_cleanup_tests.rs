@@ -774,11 +774,7 @@ fn clean_index_between_the_stage_and_tagged_output_limits_stays_admissible() {
     let fixture = Fixture::new();
     let empty = fixture._dir.path().join("empty-blob-source");
     std::fs::write(&empty, b"").unwrap();
-    let blob = text(
-        &fixture.wt,
-        &["hash-object", "-w", empty.to_str().unwrap()],
-    )
-    .unwrap();
+    let blob = text(&fixture.wt, &["hash-object", "-w", empty.to_str().unwrap()]).unwrap();
     let mut index_info = String::new();
     for n in 0..33_000 {
         let name = format!("f{n:08}.rs");
@@ -791,6 +787,8 @@ fn clean_index_between_the_stage_and_tagged_output_limits_stays_admissible() {
         Some(index_info),
     )
     .unwrap();
+    // Staged but uncommitted files are not clean.
+    setup_git(&fixture.wt, &["commit", "-q", "-m", "many files"]);
     TEST_GIT_CALLS.with(|calls| calls.borrow_mut().clear());
     clean(&fixture.wt).unwrap();
     let index_reads = TEST_GIT_CALLS.with(|calls| {

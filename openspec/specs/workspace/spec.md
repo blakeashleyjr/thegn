@@ -278,6 +278,52 @@ underlying OS or Git error in the status message and worker warning.
 - **THEN** the worktree remains registered and its files stay in place
 - **AND** the failure status and worker warning include the OS error text
 
+### Requirement: A remote connection never mutates this machine's worktrees
+
+While the terminal UI is connected to a remote service (`--connect`,
+`THEGN_CONNECT`, or the `THEGN_CONTROL_ADDR` alias), a confirmed worktree
+delete SHALL be sent to that service as `worktrees.remove`. No worktree, project
+or merge-queue action in the UI may remove a directory, run a destroy hook, or
+forget a worktree row on the UI's own machine. The following SHALL be refused
+with a message that says the action is not available on a remote connection,
+before any local work starts:
+
+- closing, renaming or creating a worktree, and forgetting a gone one;
+- removing a project;
+- adding, retrying, removing, clearing, landing, integrating and draining
+  merge-queue entries;
+- sweeping merged worktrees.
+
+The startup sweep of expired merged worktrees SHALL NOT run on a remote
+connection.
+
+#### Scenario: The same path exists on both machines
+
+- **WHEN** the user confirms deleting a worktree on a remote connection and a
+  directory with the same path exists on the UI's machine
+- **THEN** the service receives the delete, and the local directory and its
+  registry row are unchanged
+
+#### Scenario: The service refuses the delete
+
+- **WHEN** the service refuses the delete, for example because the worktree
+  has uncommitted changes and the delete was not forced
+- **THEN** the worktree row returns and the status shows the service's reason
+
+#### Scenario: Close is refused on a remote connection
+
+- **WHEN** the user picks close or keep files for a worktree on a remote
+  connection
+- **THEN** the status says closing is not available on a remote connection and
+  no registry row changes
+
+#### Scenario: Merge-queue changes are refused on a remote connection
+
+- **WHEN** the user sweeps merged worktrees, or lands, integrates, drains or
+  edits the merge queue, on a remote connection
+- **THEN** the UI says the action is not available on a remote connection, and
+  no fold, sweep or queue change starts on the UI's machine
+
 ### Requirement: Forgetting a registered workspace by path is deliberate
 
 The offline `thegn repo forget` command SHALL resolve a nested path to a

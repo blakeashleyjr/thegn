@@ -359,7 +359,8 @@ fn example_config_documents_every_section_and_key() {
     assert!(
         missing_sections.is_empty() && missing_keys.is_empty(),
         "config/config.toml.example is missing documentation for \
-         {} section(s) and {} key(s).\n\
+         {} section(s) and {} key(s) \
+         (edit config/example/*.toml, then run `just config-example`).\n\
          Add each below (a commented `# key = default` with a one-line doc \
          comment is fine), or allowlist it in {} with a justification.\n\n\
          missing sections ('*' = any name):\n  {}\n\n\

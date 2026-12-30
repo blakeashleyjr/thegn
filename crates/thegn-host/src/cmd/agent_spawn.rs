@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thegn_core::config::{Config, EnvProviderKind};
 use thegn_core::db::Db;
-use thegn_core::issue::AgentDispatchStatus;
+use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef};
 use thegn_core::pipeline_report::display_cell;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
@@ -57,6 +57,9 @@ pub(crate) struct RunArgs {
 struct ModelCredentialsRequired {
     agent: String,
     env: String,
+    /// Whether `model_credentials = "upload"` would log this agent in on this
+    /// provider (Vercel uploads only claude and codex logins).
+    upload_supported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,16 +82,37 @@ impl std::error::Error for SshAgentExecutableMissing {}
 
 impl std::fmt::Display for ModelCredentialsRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { agent, env, .. } = self;
         write!(
             f,
-            concat!(
-                "agent run: {} credentials are not forwarded to remote env {}; the headless agent ",
-                "would start logged out. Set model_credentials = \"upload\" in ",
-                "[env.{}.provider] to forward them (security: agent login files and model API ",
-                "keys become available in the remote sandbox); set login_homes.{} = ",
-                "\"/path/to/dedicated/home\" alongside upload to use a dedicated account"
-            ),
-            self.agent, self.env, self.env, self.agent
+            "agent run: {agent} credentials are not forwarded to remote env {env}; the headless \
+             agent would start logged out. "
+        )?;
+        if self.upload_supported {
+            write!(
+                f,
+                "Set model_credentials = \"upload\" in [env.{env}.provider] to forward them \
+                 (security: agent login files and model API keys become available in the remote \
+                 sandbox)"
+            )?;
+            // `login_homes` takes claude and codex only.
+            if thegn_core::vercel::creds::login_files(agent).is_some() {
+                write!(
+                    f,
+                    "; set login_homes.{agent} = \"/path/to/dedicated/home\" alongside upload to \
+                     use a dedicated account"
+                )?;
+            }
+        } else {
+            f.write_str(
+                "This provider's model_credentials = \"upload\" carries only claude and codex \
+                 logins",
+            )?;
+        }
+        f.write_str(
+            ". Or supply a model API key through the env of an active [bundle.<name>] (security: \
+             the key becomes available in the remote sandbox), or set model_credentials = \
+             \"none\" explicitly to launch without credentials",
         )
     }
 }
@@ -104,29 +128,66 @@ impl ModelCredentialsRequired {
     }
 }
 
-/// Refuse a headless launch of `agent` (a harness id) into a Sprites env whose
-/// `model_credentials` is omitted, unless the project remembered "forward"
-/// (`consent`, from [`thegn_core::model_credential_consent::load`]): that
-/// answer uploads the credentials exactly like an explicit `"upload"`.
+/// The registered harness for a harness id or the `claude-code` alias.
+fn login_harness(agent: &str) -> Option<&'static dyn thegn_core::harness::Harness> {
+    thegn_core::harness::harness(match agent.trim() {
+        "claude-code" => "claude",
+        id => id,
+    })
+}
+
+/// Whether `harness` gets a login or model key from `provider`'s effective
+/// model grant. A remembered `Forward` answer counts for Sprites only: no other
+/// provider reads it.
+fn model_login_granted(
+    harness: &str,
+    provider: &thegn_core::config::EnvProviderConfig,
+    consent: Option<thegn_core::model_credential_consent::Consent>,
+) -> bool {
+    use thegn_core::config::ModelCredentials;
+    let kind = EnvProviderKind::of(&provider.provider);
+    let explicit = provider.model_credentials_is_explicit();
+    let mode = if kind == EnvProviderKind::Sprites
+        && !explicit
+        && consent == Some(thegn_core::model_credential_consent::Consent::Forward)
+    {
+        ModelCredentials::Upload
+    } else {
+        provider.model_credentials
+    };
+    if kind == EnvProviderKind::Vercel {
+        // `model_grant` is empty for Vercel: `vercel-exec` uploads the login
+        // itself when the session opens.
+        return mode == ModelCredentials::Upload
+            && thegn_core::vercel::creds::login_files(harness).is_some();
+    }
+    let grant = thegn_core::provider_credentials::model_grant(kind, mode, explicit);
+    grant.login_files || grant.env_keys
+}
+
+/// Refuse a headless launch of `agent` (a harness id) into a provider env whose
+/// effective model grant leaves it logged out. An explicit
+/// `model_credentials = "none"` is the user's choice and is never refused; an
+/// unregistered harness is not known to need a login. `consent` is the
+/// project's remembered answer
+/// ([`thegn_core::model_credential_consent::load`]).
 fn model_credentials_required(
     env: &str,
     agent: &str,
     provider: &thegn_core::config::EnvProviderConfig,
     consent: Option<thegn_core::model_credential_consent::Consent>,
 ) -> Option<ModelCredentialsRequired> {
-    let agent = match agent.trim() {
-        "claude" | "claude-code" => "claude",
-        "codex" => "codex",
-        _ => return None,
-    };
-    let kind = EnvProviderKind::of(&provider.provider);
-    (kind == EnvProviderKind::Sprites
-        && provider.model_credentials == thegn_core::config::ModelCredentials::None
-        && !provider.model_credentials_is_explicit()
-        && consent != Some(thegn_core::model_credential_consent::Consent::Forward))
-    .then(|| ModelCredentialsRequired {
-        agent: agent.to_string(),
+    let harness = login_harness(agent).filter(|harness| harness.needs_login())?;
+    let explicit_none = provider.model_credentials_is_explicit()
+        && provider.model_credentials == thegn_core::config::ModelCredentials::None;
+    if explicit_none || model_login_granted(harness.id(), provider, consent) {
+        return None;
+    }
+    Some(ModelCredentialsRequired {
+        agent: harness.id().to_string(),
         env: env.to_string(),
+        upload_supported: EnvProviderKind::of(&provider.provider) != EnvProviderKind::Vercel
+            || thegn_core::vercel::creds::login_files(harness.id()).is_some(),
     })
 }
 
@@ -185,6 +246,44 @@ where
     }
 }
 
+/// What the CLI preflights say about a quota-retry backend.
+#[derive(Debug, PartialEq, Eq)]
+enum RetryCli {
+    Ready,
+    /// The provider probe missed the CLI. It runs without the launch
+    /// environment or sandbox init script, so this never blocks the retry.
+    Warn(String),
+    /// The SSH host does not have the CLI.
+    Refuse(String),
+}
+
+/// Open a quota retry: wait for the credential gate, then preflight the CLI of
+/// the backend it cleared. A refusal preserves the first session's result.
+async fn retry_cli_gate(
+    current_backend: &str,
+    credential_gate: impl std::future::Future<Output = Option<String>>,
+    preflight: impl FnOnce(&str) -> RetryCli + Send + 'static,
+) -> Option<String> {
+    let next_backend = credential_gate.await?;
+    let candidate = next_backend.clone();
+    let outcome = tokio::task::spawn_blocking(move || preflight(&candidate))
+        .await
+        .unwrap_or(RetryCli::Ready);
+    match outcome {
+        RetryCli::Ready => Some(next_backend),
+        RetryCli::Warn(warning) => {
+            thegn_core::msg::warn(&warning);
+            Some(next_backend)
+        }
+        RetryCli::Refuse(reason) => {
+            thegn_core::msg::warn(&format!(
+                "agent run: quota limit on backend {current_backend}; not retrying on {next_backend}: {reason}"
+            ));
+            None
+        }
+    }
+}
+
 /// The per-project model-credential answer remembered for `wt`'s project and
 /// `provider`. A failed read is logged and treated as no answer, so the
 /// refusal stands (fail closed).
@@ -203,9 +302,37 @@ fn remembered_consent(
     }
 }
 
-/// The Sprites credential refusal for launching `harness` into `wt`, after
-/// consulting the project's remembered answer. Blocking (DB reads): call off
-/// the async runtime.
+/// Whether an active env bundle hands `harness` a model key. Bundle env is
+/// exported inside a remote sandbox whatever `model_credentials` says, unlike
+/// `[[agents]].env` and the model proxy, which stay on the host. A
+/// `[secrets.resolvers]` value counts as supplied without running the resolver.
+fn bundle_supplies_login(cfg: &Config, db: &Db, wt: &str, harness: &str) -> bool {
+    let Some(harness) = login_harness(harness) else {
+        return false;
+    };
+    let slug = crate::agent::repo_slug(db, &repo_root_of(db, wt));
+    let composed = thegn_core::bundle::compose(cfg, db, wt, slug.as_deref(), None);
+    let resolver_backed = |value: &str| {
+        value
+            .trim()
+            .split_once(':')
+            .is_some_and(|(scheme, _)| cfg.secrets.resolvers.contains_key(scheme))
+    };
+    composed
+        .overrides
+        .iter()
+        .any(|(key, _)| harness.accepts_login_env(key))
+        || composed
+            .authorized
+            .iter()
+            .filter_map(|name| cfg.bundle.get(name))
+            .flat_map(|bundle| bundle.env.iter())
+            .any(|(key, value)| harness.accepts_login_env(key) && resolver_backed(value))
+}
+
+/// The logged-out refusal for launching `harness` into `wt`, after consulting
+/// the project's remembered answer and the active env bundles. Blocking (DB
+/// reads): call off the async runtime.
 fn credential_refusal_blocking(
     cfg: &Config,
     wt: &str,
@@ -217,22 +344,24 @@ fn credential_refusal_blocking(
     let Some(env_cfg) = cfg.env.get(&env_name) else {
         return Ok(None);
     };
-    if model_credentials_required(&env_name, harness, &env_cfg.provider, None).is_none() {
+    let provider = &env_cfg.provider;
+    let Some(refusal) = model_credentials_required(&env_name, harness, provider, None) else {
         return Ok(None);
-    }
-    let consent = match Db::open() {
-        Ok(db) => remembered_consent(&db, wt, &env_cfg.provider.provider),
+    };
+    let db = match Db::open() {
+        Ok(db) => db,
         Err(error) => {
             tracing::warn!(%error, "model credential consent read failed; refusing");
-            None
+            return Ok(Some(refusal));
         }
     };
-    Ok(model_credentials_required(
-        &env_name,
-        harness,
-        &env_cfg.provider,
-        consent,
-    ))
+    let consent = remembered_consent(&db, wt, &provider.provider);
+    if model_credentials_required(&env_name, harness, provider, consent).is_none()
+        || bundle_supplies_login(cfg, &db, wt, harness)
+    {
+        return Ok(None);
+    }
+    Ok(Some(refusal))
 }
 
 async fn credential_refusal(
@@ -273,7 +402,7 @@ impl WaitStatus {
         }
     }
 
-    fn exit_code(self) -> Option<i32> {
+    pub(crate) fn exit_code(self) -> Option<i32> {
         match self {
             WaitStatus::Exited(code) => code,
             WaitStatus::Timeout => None,
@@ -340,7 +469,7 @@ fn snapshot_history(bytes: &[u8]) -> Option<&[u8]> {
 /// Refusal evidence comes from retained launch history when available. The
 /// displayed tail still uses the full repaint, but classification sees rows
 /// before the snapshot's clear-and-home sequence in their original order.
-fn refusal_evidence(raw: &[u8]) -> String {
+pub(crate) fn refusal_evidence(raw: &[u8]) -> String {
     snapshot_history(raw).map_or_else(|| strip_ansi(raw), strip_ansi)
 }
 
@@ -586,6 +715,8 @@ fn safe_bare_word(value: &str) -> bool {
 }
 
 /// The configured agent's executable when it is safe to use in `command -v`.
+/// Kept alongside `effective_agent_program`, which also handles backend pins.
+#[cfg(test)]
 pub(crate) fn agent_program(cfg: &Config, agent: &str) -> Option<String> {
     if agent.is_empty() || agent == "__shell__" {
         return None;
@@ -649,7 +780,12 @@ fn ssh_cli_preflight_error(
     })
 }
 
+/// The executable an `agent run` launch starts, following the selected
+/// backend's harness, when it is safe to use in `command -v`.
 fn effective_agent_program(cfg: &Config, agent: &str, backend: Option<&str>) -> Option<String> {
+    if agent.is_empty() || agent == "__shell__" {
+        return None;
+    }
     let command = if let Some(backend_name) = backend {
         let role = cfg.agents.iter().find(|role| role.name == agent)?;
         let backend = role
@@ -664,6 +800,10 @@ fn effective_agent_program(cfg: &Config, agent: &str, backend: Option<&str>) -> 
             .ok()?
             .command
     };
+    // A blank command names no program; do not probe the role name instead.
+    if command.trim().is_empty() {
+        return None;
+    }
     let program = crate::pane::agent_program_name(&command, agent);
     safe_bare_word(&program).then_some(program)
 }
@@ -709,9 +849,72 @@ fn wait_failure_json(error: &anyhow::Error) -> serde_json::Value {
     })
 }
 
-fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<String> {
-    let program = agent_program(cfg, agent)?;
-    let (env, sandbox) = match crate::provision_gate::provider_target(cfg, wt) {
+fn agent_cli_preflight_blocking(
+    cfg: &Config,
+    wt: &str,
+    agent: &str,
+    backend: Option<&str>,
+) -> Option<String> {
+    agent_cli_preflight_with(
+        cfg,
+        wt,
+        agent,
+        backend,
+        || crate::provision_gate::provider_target(cfg, wt),
+        |env, sandbox, argv| provider_probe(cfg, env, sandbox, argv),
+    )
+}
+
+/// Run a preflight probe in a provider sandbox; `None` when no provider can.
+fn provider_probe(
+    cfg: &Config,
+    env: &str,
+    sandbox: &str,
+    argv: &[String],
+) -> Option<Result<(i32, String)>> {
+    let envc = cfg.env.get(env)?;
+    let provider = crate::agent::provider_for_named(&envc.provider, sandbox)?;
+    Some(crate::agent::block_on_provider(|| async {
+        provider
+            .run_exec_within(sandbox, argv, None, &[], Duration::from_secs(60))
+            .await
+    }))
+}
+
+/// Both CLI preflights for a quota-retry backend, with their outside effects
+/// injected: `ssh` is the SSH preflight for a backend, and `target` and `exec`
+/// are those of `agent_cli_preflight_with`.
+fn retry_cli_preflight_with(
+    cfg: &Config,
+    wt: &str,
+    agent: &str,
+    backend: &str,
+    ssh: impl FnOnce(&str) -> Option<SshAgentExecutableMissing>,
+    target: impl FnOnce() -> Result<Option<(String, String)>>,
+    exec: impl FnOnce(&str, &str, &[String]) -> Option<Result<(i32, String)>>,
+) -> RetryCli {
+    if let Some(error) = ssh(backend) {
+        return RetryCli::Refuse(error.to_string());
+    }
+    match agent_cli_preflight_with(cfg, wt, agent, Some(backend), target, exec) {
+        Some(warning) => RetryCli::Warn(warning),
+        None => RetryCli::Ready,
+    }
+}
+
+/// The provider preflight with its two outside effects injected: `target`
+/// resolves the worktree's `(env, sandbox)`, and `exec` runs the probe argv
+/// there (`None` when no provider can run it).
+fn agent_cli_preflight_with(
+    cfg: &Config,
+    wt: &str,
+    agent: &str,
+    backend: Option<&str>,
+    target: impl FnOnce() -> Result<Option<(String, String)>>,
+    exec: impl FnOnce(&str, &str, &[String]) -> Option<Result<(i32, String)>>,
+) -> Option<String> {
+    let program = effective_agent_program(cfg, agent, backend)?;
+    let (env, sandbox) = match target() {
         Ok(Some(target)) => target,
         Ok(None) => return None,
         Err(error) => {
@@ -723,19 +926,7 @@ fn agent_cli_preflight_blocking(cfg: &Config, wt: &str, agent: &str) -> Option<S
             return None;
         }
     };
-    let envc = cfg.env.get(&env)?;
-    let provider = crate::agent::provider_for_named(&envc.provider, &sandbox)?;
-    let result = crate::agent::block_on_provider(|| async {
-        provider
-            .run_exec_within(
-                &sandbox,
-                &cli_check_argv(&program),
-                None,
-                &[],
-                Duration::from_secs(60),
-            )
-            .await
-    });
+    let result = exec(&env, &sandbox, &cli_check_argv(&program))?;
     match cli_check_outcome(result) {
         CliCheck::Missing => Some(cli_missing_warning(&program, &sandbox, &env, wt)),
         CliCheck::Unknown(reason) => {
@@ -1005,6 +1196,24 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     if prompt.trim().is_empty() {
         anyhow::bail!("agent run needs a task: give a non-empty --prompt or --brief-file");
     }
+    // A remote daemon has its own dispatch rows, env selections and sandboxes,
+    // so the steps that use this host's copies are refused or skipped for it.
+    let remote = crate::cmd::session::env_remote_daemon();
+    if let Some(remote) = remote.as_deref() {
+        let flags = remote_refused_flags(track.is_some(), env.is_some(), pull);
+        if !flags.is_empty() {
+            let refusal = crate::cmd::session::remote_daemon_refusal(&flags, remote);
+            if json {
+                crate::cmd::emit_json(&remote_refusal_json(&refusal))?;
+            }
+            return Err(refusal);
+        }
+        msg::info(&format!(
+            "agent run: using the remote daemon at {remote}; it selects the environment, and this host provisions and stops nothing"
+        ));
+    }
+    // The machine to stop is looked up in this host's state, too.
+    let keep_running = keep_running || remote.is_some();
     let pinned_backend = backend.clone();
     let mut backend = {
         let (cfg, agent) = (cfg.clone(), agent.clone());
@@ -1030,7 +1239,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         .into_owned();
     // Pin the env before provisioning, so provisioning and the open both see
     // it. Off the runtime: the stable-daemon probe blocks on its own runtime.
-    let pin_result = {
+    let pin_result = if remote.is_some() {
+        Ok(None)
+    } else {
         let cfg = cfg.clone();
         let wt = wt.clone();
         tokio::task::spawn_blocking(move || pin_env_blocking(&cfg, &wt, env.as_deref()))
@@ -1043,15 +1254,16 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         Err(error) if json => return emit_wait_failure(true, &error),
         Err(error) => return Err(error),
     };
-    if let Some(error) =
-        credential_refusal(cfg, &wt, run_harness(cfg, &agent, backend.as_deref())).await?
+    if remote.is_none()
+        && let Some(error) =
+            credential_refusal(cfg, &wt, run_harness(cfg, &agent, backend.as_deref())).await?
     {
         if json {
             crate::cmd::emit_json(&error.json())?;
         }
         return Err(error.into());
     }
-    let client = match crate::cmd::session::connect(cfg).await {
+    let client = match crate::cmd::session::connect_or_start(cfg).await {
         Ok(c) => c,
         Err(e) => {
             if json {
@@ -1062,13 +1274,20 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     };
     let selected_env = match pinned.clone() {
         Some(env) => env,
+        // Not known here: the remote daemon resolves it.
+        None if remote.is_some() => String::new(),
         None => match resolved_env_for_run(cfg, &wt).await {
             Ok(env) => env,
             Err(error) => return emit_wait_failure(json, &error),
         },
     };
     let mut fallback_notice: Option<(String, String, String)> = None;
-    let provision = match crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await {
+    let provisioned = if remote.is_some() {
+        Ok(crate::cmd::env::HeadlessProvision::None)
+    } else {
+        crate::cmd::env::provision_for_headless_open(cfg, wt.clone()).await
+    };
+    let provision = match provisioned {
         Ok(provision) => provision,
         Err(error) => {
             let failed_env = selected_env.clone();
@@ -1116,7 +1335,9 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             }
         }
     };
-    let ssh_cli_error = {
+    let ssh_cli_error = if remote.is_some() {
+        None
+    } else {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
         let backend = backend.clone();
         tokio::task::spawn_blocking(move || {
@@ -1136,11 +1357,16 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Err(error.into());
     }
-    let warn = {
+    let warn = if remote.is_some() {
+        None
+    } else {
         let (cfg, wt, agent) = (cfg.clone(), wt.clone(), agent.clone());
-        tokio::task::spawn_blocking(move || agent_cli_preflight_blocking(&cfg, &wt, &agent))
-            .await
-            .unwrap_or(None)
+        let backend = backend.clone();
+        tokio::task::spawn_blocking(move || {
+            agent_cli_preflight_blocking(&cfg, &wt, &agent, backend.as_deref())
+        })
+        .await
+        .unwrap_or(None)
     };
     if let Some(w) = warn {
         thegn_core::msg::warn(&w);
@@ -1188,7 +1414,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(error);
         }
     };
-    let dispatch_run = match row {
+    let mut dispatch_run = match row {
         Some(row) => Db::open()?.dispatch_run_ref(row)?,
         None => None,
     };
@@ -1243,7 +1469,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         return Ok(crate::cmd::EXIT_OK);
     }
-    let tracked_session = info.id.clone();
+    let mut tracked_session = info.id.clone();
     let mut observed = match observe_until_exit(
         &client,
         &info.id,
@@ -1301,33 +1527,85 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             })
             .await
             .map_err(|e| anyhow::anyhow!("agent failover selection task failed: {e}"))??;
-            // The retry may start a different harness (pi → claude): run the
-            // Sprites credential refusal for it, and skip the retry rather
-            // than start it logged out.
+            // The retry may start a different harness (pi → claude): check
+            // whether its credentials will be available, then preflight its
+            // CLI before retrying. Remote daemons own their credentials and
+            // skip this host-local refusal check.
             let next = match next {
                 Some(next_backend) => {
                     let next_harness = run_harness(cfg, &agent, Some(&next_backend));
-                    quota_retry_gate(
+                    let (probe_cfg, probe_wt, probe_agent) =
+                        (cfg.clone(), wt.clone(), agent.clone());
+                    retry_cli_gate(
                         current,
-                        next_backend.clone(),
-                        current_harness,
-                        observed.0,
-                        &output_tail(&observed.1),
-                        pinned_backend.is_some(),
-                        credential_refusal(cfg, &wt, next_harness),
+                        quota_retry_gate(
+                            current,
+                            next_backend.clone(),
+                            current_harness,
+                            observed.0,
+                            &output_tail(&observed.1),
+                            pinned_backend.is_some(),
+                            async {
+                                if remote.is_some() {
+                                    Ok(None)
+                                } else {
+                                    credential_refusal(cfg, &wt, next_harness).await
+                                }
+                            },
+                        ),
+                        move |candidate| {
+                            retry_cli_preflight_with(
+                                &probe_cfg,
+                                &probe_wt,
+                                &probe_agent,
+                                candidate,
+                                |backend| {
+                                    ssh_agent_cli_preflight_blocking(
+                                        &probe_cfg,
+                                        &probe_wt,
+                                        &probe_agent,
+                                        Some(backend),
+                                    )
+                                },
+                                || crate::provision_gate::provider_target(&probe_cfg, &probe_wt),
+                                |env, sandbox, argv| provider_probe(&probe_cfg, env, sandbox, argv),
+                            )
+                        },
                     )
                     .await
                 }
                 None => None,
             };
-            if let Some(next_backend) = next {
+            // A tracked row must follow the retry (THE-4115): reserve it before
+            // the open, fenced on the first run, so neither the reaper nor the
+            // close below reads the retry through the first session's exit.
+            let next = match (next, row) {
+                (Some(next_backend), Some(row)) => {
+                    let first = tracked_session.clone();
+                    match with_blocking_db(move |db| reserve_quota_retry(db, row, &first)).await {
+                        Ok(Some(run)) => Some((next_backend, Some(run))),
+                        Ok(None) => {
+                            thegn_core::msg::warn(&format!(
+                                "agent run: dispatch {row} has a newer verdict; not retrying on {next_backend}"
+                            ));
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, row, "could not reserve the dispatch row; skipping the quota retry");
+                            None
+                        }
+                    }
+                }
+                (next, _) => next.map(|next_backend| (next_backend, None)),
+            };
+            if let Some((next_backend, reserved)) = next {
                 thegn_core::msg::info(&format!(
                     "agent run: quota limit on backend {current}; retrying once on {next_backend}"
                 ));
-                let retry_open = crate::cmd::session::open_plain(
+                let mut launcher = ClientRetryLauncher {
                     cfg,
-                    &client,
-                    crate::cmd::session::PlainOpen {
+                    client: &client,
+                    open: Some(crate::cmd::session::PlainOpen {
                         agent: Some(agent.clone()),
                         backend: Some(next_backend.clone()),
                         resume: None,
@@ -1341,13 +1619,17 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                         supersede: false,
                         permissions: Vec::new(),
                         widen_permissions: false,
-                    },
-                )
-                .await;
-                let (retry_info, _) = match retry_open {
-                    Ok(opened) => opened,
+                    }),
+                };
+                let retry = match start_quota_retry(&mut launcher, reserved, &next_backend).await {
+                    Ok(retry) => retry,
                     Err(error) => return emit_wait_failure(json, &error),
                 };
+                tracked_session = retry.tracked_session;
+                if retry.dispatch_run.is_some() {
+                    dispatch_run = retry.dispatch_run;
+                }
+                let retry_info = retry.info;
                 info = retry_info;
                 backend = Some(next_backend);
                 provider_sandbox = provider_sandbox_summary(&info);
@@ -1552,6 +1834,25 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     Ok(process_code)
 }
 
+/// The given `agent run` flags that act on this host's state directory, so
+/// they cannot apply to a run on a remote daemon.
+fn remote_refused_flags(track: bool, env: bool, pull: bool) -> Vec<&'static str> {
+    [(track, "--track"), (env, "--env"), (pull, "--pull")]
+        .into_iter()
+        .filter_map(|(given, flag)| given.then_some(flag))
+        .collect()
+}
+
+fn remote_refusal_json(refusal: &anyhow::Error) -> serde_json::Value {
+    serde_json::json!({
+        "status": "refused",
+        "refused": {
+            "reason": "remote_daemon",
+            "message": refusal.to_string(),
+        },
+    })
+}
+
 fn add_pane_refusal_json(obj: &mut serde_json::Value, refusal: Option<&str>) {
     if let (Some(refusal), Some(map)) = (refusal, obj.as_object_mut()) {
         map.insert("error".to_string(), serde_json::json!("pane_refused"));
@@ -1750,10 +2051,211 @@ pub(crate) fn close_tracked_row(
         Some(&tracked_exit_note(code)),
     )?;
     Ok(if closed {
+        // Persist the exit this run observed against the exact run it closed,
+        // so `agent result --row` can still recover it once the daemon's
+        // tombstone is gone (a fast retry may have exited before anything
+        // else stamped it). The stamp is fenced on session and generation: a
+        // replacement published since matches nothing and keeps its own
+        // evidence. The row is already closed, so a stamp failure only costs
+        // that recovery and never the verdict.
+        if let Err(error) = db.stamp_dispatch_exit(&run, code.map(i64::from)) {
+            tracing::warn!(%error, row, "could not persist the observed exit on the closed dispatch row");
+        }
         TrackedClose::Closed(target)
     } else {
         TrackedClose::Kept(kept_status(db, row)?)
     })
+}
+
+/// Reserve a tracked row for an `agent run --wait` quota retry, fenced on the
+/// first run (THE-4115): `running` → `spawning`, with the dead session and its
+/// exit evidence cleared and the next `run_gen` taken in the same write. The
+/// reaper's running pass skips `spawning` rows, `dispatch wait --row` and
+/// `agent result --row` find no session to follow, and the daemon holds an
+/// exit that races the publication back instead of attributing it to the dead
+/// run. Returns the reservation's run reference — the only fence the
+/// publication (`Db::publish_dispatch_reserved_run`) and `settle_quota_retry`
+/// accept. `None` when the row is missing, was
+/// republished to another session, or its status moved (a newer verdict).
+/// Blocking.
+pub(crate) fn reserve_quota_retry(
+    db: &Db,
+    row: i64,
+    first_session: &str,
+) -> Result<Option<DispatchRunRef>> {
+    let Some(run) = db.dispatch_run_ref(row)? else {
+        return Ok(None);
+    };
+    if run.session_id.as_str() != first_session {
+        return Ok(None);
+    }
+    db.reserve_dispatch_run_for_retry(
+        &run,
+        "agent run --wait: quota limit; retrying on another backend",
+    )
+}
+
+/// Settle a reservation whose retry never ran: `spawning` → `failed`, fenced
+/// on the reserved run. Blocking.
+pub(crate) fn settle_quota_retry(db: &Db, run: &DispatchRunRef, note: &str) -> Result<bool> {
+    db.compare_and_set_dispatch_status_run(
+        run,
+        AgentDispatchStatus::Spawning,
+        AgentDispatchStatus::Failed,
+        Some(note),
+    )
+}
+
+/// [`settle_quota_retry`] off the async task, best effort: the caller is
+/// already reporting the failure that stopped the retry.
+async fn release_quota_retry(run: DispatchRunRef, note: String) {
+    let row = run.id;
+    if let Err(error) = with_blocking_db(move |db| settle_quota_retry(db, &run, &note)).await {
+        tracing::warn!(%error, row, "could not settle the dispatch row after a failed quota retry");
+    }
+}
+
+/// The three daemon interactions of a quota retry's open, behind a seam so the
+/// reserve → open → publish orchestration can be driven without a daemon.
+trait QuotaRetryLauncher {
+    /// Open the replacement session; returns the daemon's identity for it.
+    async fn open(&mut self) -> Result<thegn_svc::control::SessionInfo>;
+    /// Confirm the daemon lists the opened session.
+    async fn confirm(&mut self, session: &str) -> Result<()>;
+    /// Stop a session this retry opened but could not publish.
+    async fn kill(&mut self, session: &str) -> Result<()>;
+}
+
+/// The daemon-backed launcher `agent run` uses.
+struct ClientRetryLauncher<'a> {
+    cfg: &'a Config,
+    client: &'a ControlClient,
+    open: Option<crate::cmd::session::PlainOpen<'static>>,
+}
+
+impl QuotaRetryLauncher for ClientRetryLauncher<'_> {
+    async fn open(&mut self) -> Result<thegn_svc::control::SessionInfo> {
+        let open = self
+            .open
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("the quota retry was already opened"))?;
+        crate::cmd::session::open_plain_unconfirmed(self.cfg, self.client, open).await
+    }
+
+    async fn confirm(&mut self, session: &str) -> Result<()> {
+        crate::cmd::session::confirm_opened(self.client, session).await
+    }
+
+    async fn kill(&mut self, session: &str) -> Result<()> {
+        self.client.kill(session).await
+    }
+}
+
+/// A started quota retry: the replacement session and, for a tracked row, the
+/// exact run published for it.
+struct QuotaRetryRun {
+    info: thegn_svc::control::SessionInfo,
+    /// The session the row's close follows (the replacement, never the dead
+    /// first session).
+    tracked_session: String,
+    /// The published run, as returned by the publication itself; `None` for
+    /// an untracked run.
+    dispatch_run: Option<DispatchRunRef>,
+}
+
+/// Open the quota retry's replacement session and publish it on the reserved
+/// row the moment the daemon returns its identity, before the roster
+/// confirmation. A failed open settles the reservation; a publication that
+/// loses (the reservation moved, or the write failed) stops the replacement
+/// and reports what the teardown actually did, leaving the session id on the
+/// row's notes when the teardown fails so it can be recovered. A confirmation
+/// failure after a successful publication keeps the tracked identity and
+/// names the session in the error.
+async fn start_quota_retry<L: QuotaRetryLauncher>(
+    launcher: &mut L,
+    reserved: Option<DispatchRunRef>,
+    next_backend: &str,
+) -> Result<QuotaRetryRun> {
+    let info = match launcher.open().await {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some(run) = reserved {
+                let note =
+                    format!("agent run --wait: quota retry on {next_backend} could not start");
+                release_quota_retry(run, note).await;
+            }
+            return Err(error);
+        }
+    };
+    let mut dispatch_run = None;
+    if let Some(reserved) = reserved {
+        let (fence, session) = (reserved.clone(), info.id.clone());
+        let published =
+            with_blocking_db(move |db| db.publish_dispatch_reserved_run(&fence, &session)).await;
+        match published {
+            Ok(Some(run)) => dispatch_run = Some(run),
+            lost => return Err(abandon_quota_retry(launcher, &reserved, &info.id, lost).await),
+        }
+    }
+    launcher.confirm(&info.id).await?;
+    Ok(QuotaRetryRun {
+        tracked_session: info.id.clone(),
+        info,
+        dispatch_run,
+    })
+}
+
+/// The publication lost: stop the replacement session, record the outcome on
+/// the row and build the error naming what happened to the session.
+async fn abandon_quota_retry<L: QuotaRetryLauncher>(
+    launcher: &mut L,
+    reserved: &DispatchRunRef,
+    session: &str,
+    lost: Result<Option<DispatchRunRef>>,
+) -> anyhow::Error {
+    let row = reserved.id;
+    let shown = display_cell(session);
+    let teardown = match launcher.kill(session).await {
+        Ok(()) => format!("the retry session {shown} was stopped"),
+        Err(error) => {
+            tracing::warn!(%error, session = %shown, "could not stop the unpublished quota retry session");
+            format!(
+                "stopping the retry session {shown} failed ({error:#}); it may still be running: \
+                 stop it with `thegn session close {shown}`"
+            )
+        }
+    };
+    let note = format!("agent run --wait: quota retry session could not be published; {teardown}");
+    let (fence, text) = (reserved.clone(), note);
+    let recorded = with_blocking_db(move |db| {
+        // A reservation we still own is closed failed; a row that moved keeps
+        // its own state and only gains the note.
+        if !settle_quota_retry(db, &fence, &text)? {
+            db.append_dispatch_note(fence.id, &text)?;
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(%error, row, "could not record the abandoned quota retry on the dispatch row");
+    }
+    match lost {
+        Err(error) => error.context(format!(
+            "dispatch {row} could not be published to the quota retry session; {teardown}"
+        )),
+        Ok(_) => {
+            anyhow::anyhow!("dispatch {row} changed while the quota retry was opening; {teardown}")
+        }
+    }
+}
+
+/// Run `f` against the state database on the blocking pool.
+async fn with_blocking_db<T: Send + 'static>(
+    f: impl FnOnce(&Db) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || f(&Db::open()?))
+        .await
+        .map_err(|e| anyhow::anyhow!("agent run dispatch task failed: {e}"))?
 }
 
 /// The status a preserved row reads now (best effort — `Unknown` when it
@@ -1892,9 +2394,8 @@ pub(crate) fn park_target_blocking(
 ) -> Result<()> {
     let StopTarget { provider, name, .. } = target;
     if !pulled {
-        crate::provider_git::pull_back_if_provider(cfg, wt).map_err(|e| {
-            anyhow::anyhow!("left running: the pull before the stop failed: {e:#}")
-        })?;
+        crate::provider_git::pull_back_if_provider(cfg, wt)
+            .map_err(|e| anyhow::anyhow!("left running: the pull before the stop failed: {e:#}"))?;
     }
     let Some(api) = crate::provider_factory::provider_for_named(&provider, &name) else {
         anyhow::bail!(
@@ -2245,18 +2746,65 @@ async fn first_output(client: &ControlClient, session: &str) -> Result<Vec<u8>, 
     }
 }
 
+/// The session and run `agent result --row` follows: whatever the row
+/// currently names. A row with no session (a reservation whose launch is still
+/// opening) has nothing to follow yet. Blocking (roster read).
+fn row_result_target(db: &Db, row: i64) -> Result<(String, DispatchRunRef)> {
+    let run = db
+        .dispatch_run_ref(row)?
+        .ok_or_else(|| anyhow::anyhow!("no dispatch row {row}"))?;
+    if run.session_id.is_empty() {
+        anyhow::bail!("dispatch {row} has no session");
+    }
+    Ok((run.session_id.clone(), run))
+}
+
+/// Fold the tracked row's durable evidence into a roster `status`: while the
+/// row still names `run` and `session`, its exit stamp outranks the roster
+/// (the daemon's tombstone may be gone). `None` evidence when the row moved to
+/// another run. Blocking (roster read).
+fn dispatch_run_evidence(
+    db: &Db,
+    run: &DispatchRunRef,
+    session: &str,
+    status: ResultStatus,
+) -> Result<(ResultStatus, Option<serde_json::Value>)> {
+    let current_run = db.dispatch_run_ref(run.id)?;
+    let dispatch = db.get_dispatch(run.id)?;
+    if current_run.as_ref() != Some(run)
+        || !dispatch
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.session_id.as_deref() == Some(session))
+    {
+        return Ok((status, None));
+    }
+    let mut status = status;
+    if let Some(dispatch) = dispatch.as_ref()
+        && dispatch.exited_at_ms.is_some()
+    {
+        status = ResultStatus::Exited(dispatch.exit_code.and_then(|code| i32::try_from(code).ok()));
+    }
+    Ok((
+        status,
+        Some(serde_json::json!({
+            "row": run.id,
+            "issue": run.issue_id,
+            "session": run.session_id,
+            "run_generation": run.run_gen,
+            "status": dispatch.as_ref().map(|row| row.status.as_str()),
+            "exit_code": dispatch.as_ref().and_then(|row| row.exit_code),
+            "exited_at_ms": dispatch.as_ref().and_then(|row| row.exited_at_ms),
+        })),
+    ))
+}
+
 async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
     let ResultArgs { row, session, json } = args;
     let db = Db::open()?;
     let (session, tracked_run) = match (row, session) {
         (Some(row), _) => {
-            let run = db
-                .dispatch_run_ref(row)?
-                .ok_or_else(|| anyhow::anyhow!("no dispatch row {row}"))?;
-            if run.session_id.is_empty() {
-                anyhow::bail!("dispatch {row} has no session");
-            }
-            (run.session_id.clone(), Some(run))
+            let (session, run) = row_result_target(&db, row)?;
+            (session, Some(run))
         }
         (None, Some(session)) => {
             let matching = db
@@ -2290,35 +2838,13 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
             Some(format!("daemon roster lookup failed: {error:#}")),
         ),
     };
-    let dispatch_evidence = if let Some(run) = tracked_run.as_ref() {
-        let current_run = db.dispatch_run_ref(run.id)?;
-        let dispatch = db.get_dispatch(run.id)?;
-        if current_run.as_ref() == Some(run)
-            && dispatch
-                .as_ref()
-                .is_some_and(|dispatch| dispatch.session_id.as_deref() == Some(session.as_str()))
-        {
-            if let Some(dispatch) = dispatch.as_ref()
-                && dispatch.exited_at_ms.is_some()
-            {
-                status = ResultStatus::Exited(
-                    dispatch.exit_code.and_then(|code| i32::try_from(code).ok()),
-                );
-            }
-            Some(serde_json::json!({
-                "row": run.id,
-                "issue": run.issue_id,
-                "session": run.session_id,
-                "run_generation": run.run_gen,
-                "status": dispatch.as_ref().map(|row| row.status.as_str()),
-                "exit_code": dispatch.as_ref().and_then(|row| row.exit_code),
-                "exited_at_ms": dispatch.as_ref().and_then(|row| row.exited_at_ms),
-            }))
-        } else {
-            None
+    let dispatch_evidence = match tracked_run.as_ref() {
+        Some(run) => {
+            let (resolved, evidence) = dispatch_run_evidence(&db, run, &session, status)?;
+            status = resolved;
+            evidence
         }
-    } else {
-        None
+        None => None,
     };
     let (tail, tail_note) = if status == ResultStatus::Unknown {
         (
@@ -2474,19 +3000,20 @@ fn exited_session_observation(
 mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY,
-        STOP_AFTER_EXIT_SCOPE, TAIL_BYTES,
-        TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_program,
-        claim_stop_after_exit, cli_check_argv, cli_check_outcome, cli_missing_warning,
-        close_result, close_tracked_row,
-        credential_refusal, credential_refusal_blocking, effective_agent_program,
+        QuotaRetryLauncher, ResultStatus, RetryCli, STOP_AFTER_EXIT_SCOPE, TAIL_BYTES, TAIL_LINES,
+        TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_cli_preflight_with,
+        agent_program, claim_stop_after_exit, cli_check_argv, cli_check_outcome,
+        cli_missing_warning, close_result, close_tracked_row, credential_refusal,
+        credential_refusal_blocking, dispatch_run_evidence, effective_agent_program,
         emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
         local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
         pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
-        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop, pull_result,
-        quota_retry_gate, refusal_evidence, remembered_consent, run_harness,
-        sandbox_launch_warning, should_record_stop_after_exit,
-        should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status, wait_deadline, wait_failure_json,
+        project_wait_result_warning, provider_sandbox_summary, pull_completed_for_stop,
+        pull_result, quota_retry_gate, refusal_evidence, remembered_consent, reserve_quota_retry,
+        retry_cli_gate, retry_cli_preflight_with, row_result_target, run_harness,
+        sandbox_launch_warning, settle_quota_retry, should_record_stop_after_exit,
+        should_stop_after_run, ssh_cli_preflight_error, start_quota_retry, status_from_sessions,
+        stop_result, strip_ansi, tail_lines, tracked_exit_status, wait_deadline, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2567,7 +3094,105 @@ mod tests {
         assert!(model_credentials_required("remote", "claude", &provider, None).is_none());
         provider.provider = "sprites".into();
         provider.model_credentials_explicit = false;
-        assert!(model_credentials_required("remote", "pi", &provider, None).is_none());
+        assert!(model_credentials_required("remote", "pi", &provider, None).is_some());
+    }
+
+    // THE-4639: provider kind x harness x mode x consent. `Some(upload)` is a
+    // refusal, carrying whether the message may suggest `upload`.
+    #[test]
+    fn logged_out_refusal_table() {
+        use thegn_core::model_credential_consent::Consent;
+        const FORWARD: Option<Consent> = Some(Consent::Forward);
+        const NEVER: Option<Consent> = Some(Consent::Never);
+        // The mode column: `None` is an omitted key, the others are explicit.
+        const UPLOAD: Option<ModelCredentials> = Some(ModelCredentials::Upload);
+        const NONE: Option<ModelCredentials> = Some(ModelCredentials::None);
+        for (kind, harness, mode, consent, want) in [
+            ("vercel", "claude", None, None, Some(true)),
+            ("vercel", "claude-code", None, None, Some(true)),
+            ("vercel", "codex", None, None, Some(true)),
+            ("vercel", "pi", None, None, Some(false)),
+            // Vercel never reads the remembered answer, so it lifts nothing.
+            ("vercel", "claude", None, FORWARD, Some(true)),
+            ("vercel", "claude", NONE, None, None),
+            ("vercel", "pi", NONE, None, None),
+            ("vercel", "claude", UPLOAD, None, None),
+            ("vercel", "codex", UPLOAD, None, None),
+            // The Vercel upload carries only claude and codex logins.
+            ("vercel", "pi", UPLOAD, None, Some(false)),
+            ("sprites", "claude", None, None, Some(true)),
+            ("sprites", "pi", None, None, Some(true)),
+            ("sprites", "aider", None, None, Some(true)),
+            ("sprites", "pi", None, NEVER, Some(true)),
+            ("sprites", "pi", None, FORWARD, None),
+            ("sprites", "pi", NONE, None, None),
+            ("sprites", "pi", UPLOAD, None, None),
+            // An omitted key forwards logins on every other provider.
+            ("fly", "claude", None, None, None),
+            ("fly", "claude", NONE, None, None),
+            ("machine0", "pi", None, None, None),
+            ("custom", "codex", None, None, None),
+            // A harness thegn does not know is not known to need a login.
+            ("vercel", "my-script", None, None, None),
+        ] {
+            let mut provider = EnvProviderConfig {
+                provider: kind.into(),
+                ..EnvProviderConfig::default()
+            };
+            if let Some(mode) = mode {
+                provider.model_credentials = mode;
+                provider.mark_model_credentials_explicit();
+            }
+            let refusal = model_credentials_required("remote", harness, &provider, consent);
+            assert_eq!(
+                refusal.as_ref().map(|refusal| refusal.upload_supported),
+                want,
+                "{kind} {harness} {mode:?} {consent:?}"
+            );
+            let Some(refusal) = refusal else { continue };
+            let message = refusal.to_string();
+            assert_eq!(
+                message.contains("Set model_credentials = \"upload\""),
+                refusal.upload_supported,
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("login_homes"),
+                matches!(refusal.agent.as_str(), "claude" | "codex"),
+                "{message}"
+            );
+        }
+    }
+
+    // THE-4639: a model key from an active bundle reaches the sandbox, so it
+    // lifts the refusal, but only for a harness that can use that key.
+    #[test]
+    fn active_bundle_key_lifts_the_vercel_refusal() {
+        use thegn_core::bundle::{Bind, set_active};
+        let state = IsolatedState::new();
+        let (wt, _root) = worktree_fixture(&state);
+        let cfg: Config = toml::from_str(concat!(
+            "[env.vc]\nplacement = \"provider\"\n[env.vc.provider]\nprovider = \"vercel\"\n\n",
+            "[bundle.literal.env]\nANTHROPIC_API_KEY = \"synthetic-key\"\n\n",
+            "[bundle.resolved.env]\nOPENAI_API_KEY = \"vault:model/key\"\n\n",
+            "[secrets.resolvers]\nvault = \"exit 3\"\n",
+        ))
+        .expect("config parses");
+        let db = Db::open().expect("db");
+        db.set_worktree_env(&wt, "vc").expect("bind env");
+        let refused = |harness: &str| {
+            credential_refusal_blocking(&cfg, &wt, harness)
+                .expect("check")
+                .is_some()
+        };
+        assert!(refused("claude"), "no key route: refused");
+        set_active(&db, Bind::Worktree, &wt, None, "literal").expect("bind bundle");
+        assert!(!refused("claude"));
+        assert!(!refused("pi"), "pi can use any provider key");
+        assert!(refused("codex"), "an Anthropic key does not log codex in");
+        set_active(&db, Bind::Worktree, &wt, None, "resolved").expect("bind bundle");
+        assert!(!refused("codex"), "a resolver-backed key counts unresolved");
+        assert!(refused("claude"));
     }
 
     #[test]
@@ -2678,6 +3303,147 @@ mod tests {
         );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    fn remote_run_args(worktree: &str) -> super::RunArgs {
+        super::RunArgs {
+            agent: "worker".into(),
+            backend: None,
+            worktree: worktree.into(),
+            env: None,
+            brief_file: None,
+            prompt: Some("task".into()),
+            vars: Vec::new(),
+            track: None,
+            supersede: false,
+            wait: false,
+            pull: false,
+            keep_running: false,
+            timeout_secs: 30,
+            json: true,
+        }
+    }
+
+    /// Two state dirs that each hold dispatch row 1 for a different issue: a
+    /// tracked run against the remote daemon is refused before it connects, and
+    /// neither row changes.
+    #[tokio::test]
+    async fn remote_tracked_run_is_refused_and_both_row_ones_are_unchanged() {
+        use thegn_core::store::NotificationStore;
+        let state = IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", "127.0.0.1:1"),
+            ("THEGN_CONTROL_TOKEN", "test-token"),
+        ]);
+        let worktree_path = state.root().join("remote-tracked-repo");
+        std::fs::create_dir_all(&worktree_path).expect("create repo");
+        assert!(thegn_core::util::git_ok(&worktree_path, &["init", "-q"]));
+        let worktree = worktree_path.to_string_lossy().into_owned();
+        let client_db = Db::open().expect("client database");
+        let server_db =
+            Db::open_at(&state.root().join("server").join("thegn.db")).expect("server database");
+        for (db, issue) in [(&client_db, "linear:THE-1"), (&server_db, "linear:THE-2")] {
+            let row =
+                crate::cmd::session_track::reserve_track(db, issue, &worktree, "worker", false)
+                    .expect("reserve row");
+            assert_eq!(row.id, 1);
+        }
+        let client_before = client_db.list_dispatches().expect("client rows");
+        let server_before = server_db.list_dispatches().expect("server rows");
+
+        let mut args = remote_run_args(&worktree);
+        args.track = Some("linear:THE-3".into());
+        let error = super::run_async(&Config::default(), args)
+            .await
+            .expect_err("a remote tracked run is refused");
+        assert!(
+            error.to_string().starts_with("--track cannot be used"),
+            "{error:#}"
+        );
+        assert_eq!(
+            super::remote_refusal_json(&error)["refused"]["reason"],
+            "remote_daemon"
+        );
+        assert_eq!(
+            client_db.list_dispatches().expect("client rows"),
+            client_before
+        );
+        assert_eq!(
+            server_db.list_dispatches().expect("server rows"),
+            server_before
+        );
+
+        let mut args = remote_run_args(&worktree);
+        args.env = Some("host".into());
+        args.wait = true;
+        args.pull = true;
+        let error = super::run_async(&cfg_with_envs(), args)
+            .await
+            .expect_err("remote --env and --pull are refused");
+        assert!(
+            error
+                .to_string()
+                .starts_with("--env, --pull cannot be used"),
+            "{error:#}"
+        );
+        assert_eq!(client_db.worktree_env(&worktree).expect("read env"), None);
+    }
+
+    /// A plain remote run opens the session, carries no dispatch row id, and
+    /// leaves this host's env selection alone.
+    #[tokio::test]
+    async fn plain_remote_run_sends_no_dispatch_row_and_pins_no_env() {
+        use thegn_core::store::NotificationStore;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake remote daemon");
+        let addr = listener.local_addr().expect("address").to_string();
+        let (opened, mut specs) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        let session = || {
+            serde_json::to_value(thegn_svc::control::SessionInfo {
+                id: "remote-session".into(),
+                ..Default::default()
+            })
+            .expect("session json")
+        };
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/v1/sessions",
+                axum::routing::get(move || async move {
+                    axum::Json(serde_json::json!({"sessions": [session()]}))
+                })
+                .post(
+                    move |axum::Json(spec): axum::Json<serde_json::Value>| async move {
+                        opened.send(spec).expect("record the open");
+                        axum::Json(session())
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve fake remote daemon");
+        });
+        let state = IsolatedState::with_env(&[
+            ("THEGN_CONTROL_ADDR", addr.as_str()),
+            ("THEGN_CONTROL_TOKEN", "test-token"),
+        ]);
+        let (wt, _root) = worktree_fixture(&state);
+
+        // `[env.pipeline]` is defined, so a local run would pin it.
+        let code = super::run_async(&cfg_with_envs(), remote_run_args(&wt))
+            .await
+            .expect("a plain remote run opens");
+        assert_eq!(code, crate::cmd::EXIT_OK);
+        let spec = specs.try_recv().expect("one open request");
+        assert_eq!(spec["env"], serde_json::json!([]));
+        let db = Db::open().expect("client database");
+        assert_eq!(db.worktree_env(&wt).expect("read env"), None);
+        assert!(db.list_dispatches().expect("rows").is_empty());
+        server.abort();
     }
 
     #[test]
@@ -2826,8 +3592,7 @@ mod tests {
     }
 
     // THE-3396: the quota retry opened its new backend without the Sprites
-    // refusal. The check keys on the backend's harness, so a retry from pi to
-    // claude is refused while the initial pi launch is not.
+    // refusal. The check keys on the backend's harness.
     #[tokio::test]
     async fn agent_run_retry_gate_refuses_next_harness_and_skips_check_errors() {
         let state = IsolatedState::new();
@@ -2848,7 +3613,8 @@ mod tests {
         assert!(
             credential_refusal_blocking(&cfg, &wt, &initial)
                 .expect("check")
-                .is_none()
+                .is_some_and(|refusal| refusal.agent == "pi"),
+            "pi needs a login too"
         );
         let retry = run_harness(&cfg, "coder", Some("claude-main"));
         let initial_status = WaitStatus::Exited(Some(17));
@@ -3206,7 +3972,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_run_credentials_refusal_covers_roles_backed_by_claude_or_codex() {
+    fn agent_run_credentials_refusal_uses_the_role_harness() {
         let cfg: Config = toml::from_str(
             r#"
                 [[agents]]
@@ -3252,7 +4018,8 @@ mod tests {
                 &provider,
                 None
             )
-            .is_none()
+            .is_some_and(|refusal| refusal.agent == "pi"),
+            "without a backend the role's own command decides"
         );
         assert_eq!(run_harness(&cfg, "claude", None), "claude");
     }
@@ -3299,6 +4066,39 @@ mod tests {
     }
 
     #[test]
+    fn effective_agent_program_accepts_bare_words_only() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "claude"
+                command = "claude --model sonnet"
+
+                [[agents]]
+                name = "path"
+                command = "$HOME/x"
+            "#,
+        )
+        .expect("config parses");
+        assert_eq!(
+            effective_agent_program(&cfg, "claude", None),
+            Some("claude".into())
+        );
+        assert_eq!(
+            effective_agent_program(&cfg, "path", None),
+            Some("path".into())
+        );
+        assert_eq!(effective_agent_program(&cfg, "__shell__", None), None);
+
+        let mut blank_cfg = cfg.clone();
+        blank_cfg.agents[0].command = "  ".into();
+        assert_eq!(effective_agent_program(&blank_cfg, "claude", None), None);
+
+        let mut unsafe_cfg = cfg.clone();
+        unsafe_cfg.agents[0].command = "-x".into();
+        assert_eq!(effective_agent_program(&unsafe_cfg, "claude", None), None);
+    }
+
+    #[test]
     fn agent_program_accepts_bare_words_only() {
         let cfg: Config = toml::from_str(
             r#"
@@ -3316,9 +4116,108 @@ mod tests {
         assert_eq!(agent_program(&cfg, "path"), Some("path".into()));
         assert_eq!(agent_program(&cfg, "__shell__"), None);
 
-        let mut unsafe_cfg = cfg.clone();
+        let mut unsafe_cfg = cfg;
         unsafe_cfg.agents[0].command = "-x".into();
         assert_eq!(agent_program(&unsafe_cfg, "claude"), None);
+    }
+
+    #[test]
+    fn provider_preflight_probes_selected_backend_harness() {
+        let cfg: Config = toml::from_str(
+            "[[agents]]\nname = 'worker'\ncommand = 'pi'\n\
+             [[agents.backends]]\nname = 'claude-seat'\nharness = 'claude'\n",
+        )
+        .expect("config parses");
+        for (backend, program) in [(Some("claude-seat"), "claude"), (None, "pi")] {
+            let mut probed = None;
+            let warning = agent_cli_preflight_with(
+                &cfg,
+                "/tmp/wt",
+                "worker",
+                backend,
+                || Ok(Some(("cloud".into(), "sandbox-1".into()))),
+                |_, _, argv| {
+                    probed = Some(argv.to_vec());
+                    Some(Ok((127, String::new())))
+                },
+            )
+            .expect("a missing CLI warns");
+            assert_eq!(probed, Some(cli_check_argv(program)), "{backend:?}");
+            assert!(warning.contains(&format!("`{program}`")), "{warning}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_retry_preflights_the_next_backend_after_the_credential_gate() {
+        use std::sync::{Arc, Mutex};
+        use thegn_core::placement::RuntimeProbe;
+
+        let cfg: Config = toml::from_str(
+            "[[agents]]\nname = 'worker'\ncommand = 'pi'\n\
+             [[agents.backends]]\nname = 'pi-seat'\nharness = 'pi'\n\
+             [[agents.backends]]\nname = 'claude-seat'\nharness = 'claude'\n",
+        )
+        .expect("config parses");
+        // (SSH probe answer, provider exit code, warns, retry opens)
+        for (ssh_probe, code, warns, opens) in [
+            (RuntimeProbe::Present, 0, false, true),
+            (RuntimeProbe::Present, 127, true, true),
+            (RuntimeProbe::Present, 2, false, true),
+            (RuntimeProbe::Absent, 0, false, false),
+        ] {
+            let steps = Arc::new(Mutex::new(Vec::<String>::new()));
+            let outcome = Arc::new(Mutex::new(None));
+            let (gate_steps, probe_steps) = (steps.clone(), steps.clone());
+            let (probe_outcome, cfg) = (outcome.clone(), cfg.clone());
+            let next = retry_cli_gate(
+                "pi-seat",
+                async move {
+                    gate_steps.lock().unwrap().push("credentials".into());
+                    Some("claude-seat".to_string())
+                },
+                move |candidate| {
+                    let result = retry_cli_preflight_with(
+                        &cfg,
+                        "/tmp/wt",
+                        "worker",
+                        candidate,
+                        |backend| {
+                            probe_steps.lock().unwrap().push(format!("ssh {backend}"));
+                            ssh_cli_preflight_error("claude", "devvm-arm", ssh_probe)
+                        },
+                        || Ok(Some(("cloud".into(), "sandbox-1".into()))),
+                        |_, _, argv| {
+                            probe_steps.lock().unwrap().push(argv[2].clone());
+                            Some(Ok((code, String::new())))
+                        },
+                    );
+                    let seen = (
+                        matches!(result, RetryCli::Warn(_)),
+                        matches!(result, RetryCli::Refuse(_)),
+                    );
+                    *probe_outcome.lock().unwrap() = Some(seen);
+                    result
+                },
+            )
+            .await;
+
+            assert_eq!(next, opens.then(|| "claude-seat".to_string()));
+            assert_eq!(*outcome.lock().unwrap(), Some((warns, !opens)));
+            let mut expected = vec!["credentials".to_string(), "ssh claude-seat".into()];
+            if opens {
+                expected.push(cli_check_argv("claude")[2].clone());
+            }
+            assert_eq!(*steps.lock().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_retry_refused_by_the_credential_gate_is_not_preflighted() {
+        let next = retry_cli_gate("pi-seat", async { None }, |_| {
+            panic!("preflight ran without a cleared backend")
+        })
+        .await;
+        assert_eq!(next, None);
     }
 
     #[test]
@@ -3334,8 +4233,7 @@ mod tests {
             )
         );
         assert!(argv[2].starts_with(thegn_core::remote::REMOTE_PATH_PRELUDE));
-        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE)
-            < argv[2].find("command -v"));
+        assert!(argv[2].find(thegn_core::remote::REMOTE_PATH_PRELUDE) < argv[2].find("command -v"));
     }
 
     #[test]
@@ -4329,6 +5227,434 @@ mod tests {
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
         assert_eq!(read.status, AgentDispatchStatus::Running);
+    }
+
+    /// A daemon-free [`QuotaRetryLauncher`]: while its open is "in flight" it
+    /// performs the row lookups an observer would, so a test sees what the row
+    /// advertises during the replacement open.
+    struct FakeRetryLauncher {
+        row: i64,
+        session: &'static str,
+        open_fails: bool,
+        confirm_fails: bool,
+        kill_fails: bool,
+        during_open: Option<Box<dyn FnOnce()>>,
+        killed: Vec<String>,
+        pending_checked: bool,
+    }
+
+    impl FakeRetryLauncher {
+        fn new(row: i64, session: &'static str) -> Self {
+            Self {
+                row,
+                session,
+                open_fails: false,
+                confirm_fails: false,
+                kill_fails: false,
+                during_open: None,
+                killed: Vec::new(),
+                pending_checked: false,
+            }
+        }
+    }
+
+    impl QuotaRetryLauncher for FakeRetryLauncher {
+        async fn open(&mut self) -> anyhow::Result<thegn_svc::control::SessionInfo> {
+            use thegn_core::pipeline_run::{WaitSelectError, wait_candidates};
+            use thegn_core::store::NotificationStore;
+            let db = Db::open()?;
+            let pending = row_result_target(&db, self.row)
+                .expect_err("a reserved row has no session to follow");
+            assert_eq!(
+                format!("{pending:#}"),
+                format!("dispatch {} has no session", self.row)
+            );
+            let rows = db.list_dispatches()?;
+            match wait_candidates(&rows, Some(self.row)) {
+                Err(error) => assert_eq!(error, WaitSelectError::NoSession(self.row)),
+                Ok(_) => panic!("a reserved row must not be a wait target"),
+            }
+            self.pending_checked = true;
+            if let Some(hook) = self.during_open.take() {
+                hook();
+            }
+            if self.open_fails {
+                anyhow::bail!("daemon refused the open");
+            }
+            Ok(thegn_svc::control::SessionInfo {
+                id: self.session.to_string(),
+                ..Default::default()
+            })
+        }
+
+        async fn confirm(&mut self, session: &str) -> anyhow::Result<()> {
+            if self.confirm_fails {
+                anyhow::bail!("the daemon does not list session {session}");
+            }
+            Ok(())
+        }
+
+        async fn kill(&mut self, session: &str) -> anyhow::Result<()> {
+            self.killed.push(session.to_string());
+            if self.kill_fails {
+                anyhow::bail!("daemon unreachable");
+            }
+            Ok(())
+        }
+    }
+
+    /// An isolated state db with a running tracked row bound to `session-1`
+    /// whose exit the daemon already stamped as a quota failure (exit 1).
+    fn quota_exited_row() -> (Db, i64, thegn_core::issue::DispatchRunRef) {
+        use thegn_core::issue::ExitStamp;
+        let db = Db::open().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let first = db.dispatch_run_ref(row).expect("run").expect("row");
+        assert_eq!(
+            db.stamp_dispatch_exit(&first, Some(1)).expect("stamp"),
+            ExitStamp::Stamped
+        );
+        (db, row, first)
+    }
+
+    /// What `agent result --row` reports for `row` when the daemon only still
+    /// lists the first session's tombstone.
+    fn row_result(db: &Db, row: i64) -> (String, ResultStatus, Option<serde_json::Value>) {
+        let tombstone = thegn_svc::control::SessionInfo {
+            id: "session-1".to_string(),
+            exited_at_ms: Some(1),
+            exit_code: Some(1),
+            ..Default::default()
+        };
+        let (session, run) = row_result_target(db, row).expect("row target");
+        let roster = status_from_sessions(&[tombstone], &session);
+        let (status, evidence) =
+            dispatch_run_evidence(db, &run, &session, roster).expect("row evidence");
+        (session, status, evidence)
+    }
+
+    #[tokio::test]
+    async fn quota_retry_rebinds_the_tracked_row_to_the_retry_session() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("the first run still owns the row");
+        let held = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(held.status, AgentDispatchStatus::Spawning);
+        assert!(
+            held.session_id.is_none(),
+            "the dead session is not advertised"
+        );
+        assert_eq!((held.exit_code, held.exited_at_ms), (None, None));
+
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        let retry = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .expect("retry");
+        assert!(launcher.pending_checked, "the row was inspected mid-open");
+        assert!(launcher.killed.is_empty());
+
+        // The row, the JSON identities and the close all name the retry run.
+        let published = retry.dispatch_run.clone().expect("published run");
+        assert_eq!(retry.info.id, "session-2");
+        assert_eq!(retry.tracked_session, "session-2");
+        assert_eq!(published.session_id, "session-2");
+        assert_eq!(published.run_gen, first.run_gen + 2);
+        assert_eq!(
+            db.dispatch_run_ref(row).expect("run"),
+            Some(published.clone()),
+            "the returned run is the row's run"
+        );
+        let running = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(running.status, AgentDispatchStatus::Running);
+        assert!(
+            running.artifact_path.is_none(),
+            "a plain row keeps its NULL artifact path"
+        );
+
+        assert_eq!(
+            close_tracked_row(&db, row, "session-1", Some(1)).expect("stale close"),
+            TrackedClose::Kept(AgentDispatchStatus::Running),
+            "the dead first session cannot close the row"
+        );
+        assert_eq!(
+            close_tracked_row(&db, row, &retry.tracked_session, Some(0)).expect("close"),
+            TrackedClose::Closed(AgentDispatchStatus::Done)
+        );
+
+        // `agent result --row` follows the retry and reports its exit.
+        let (session, status, evidence) = row_result(&db, row);
+        assert_eq!(session, "session-2");
+        assert_eq!(status, ResultStatus::Exited(Some(0)));
+        let evidence = evidence.expect("the row still names the retry run");
+        assert_eq!(evidence["session"], "session-2");
+        assert_eq!(evidence["run_generation"], published.run_gen);
+        assert_eq!(evidence["status"], "done");
+    }
+
+    #[tokio::test]
+    async fn quota_retry_exit_is_persisted_against_the_retry_run() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        let retry = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .expect("retry");
+        // The old exit stamp did not survive into the replacement run.
+        let fresh = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!((fresh.exit_code, fresh.exited_at_ms), (None, None));
+
+        // The retry exited before anything stamped it, and its tombstone is
+        // gone: the close is the only durable record of the exit.
+        assert_eq!(
+            close_tracked_row(&db, row, &retry.tracked_session, Some(7)).expect("close"),
+            TrackedClose::Closed(AgentDispatchStatus::Failed)
+        );
+        let closed = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(closed.exit_code, Some(7));
+        assert!(closed.exited_at_ms.is_some());
+        let (session, status, _) = row_result(&db, row);
+        assert_eq!(session, "session-2");
+        assert_eq!(status, ResultStatus::Exited(Some(7)));
+    }
+
+    #[test]
+    fn a_stale_quota_retry_publication_cannot_overwrite_a_newer_reservation() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let stale = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        // A supervisor publishes another run on the reservation, and a second
+        // quota retry reserves that run again while the first open is pending.
+        let other = db
+            .publish_dispatch_reserved_run(&stale, "session-x")
+            .expect("publish")
+            .expect("the reservation was still ours");
+        assert_eq!(other.session_id, "session-x");
+        let newer = reserve_quota_retry(&db, row, "session-x")
+            .expect("reserve")
+            .expect("second reservation");
+
+        assert!(
+            db.publish_dispatch_reserved_run(&stale, "session-2")
+                .expect("publish")
+                .is_none(),
+            "the stale open lost its reservation"
+        );
+        let held = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(held.status, AgentDispatchStatus::Spawning);
+        assert!(held.session_id.is_none());
+        assert_eq!(db.dispatch_run_ref(row).expect("run"), Some(newer.clone()));
+
+        let published = db
+            .publish_dispatch_reserved_run(&newer, "session-3")
+            .expect("publish")
+            .expect("the newer reservation publishes");
+        assert_eq!(published.session_id, "session-3");
+    }
+
+    #[tokio::test]
+    async fn quota_retry_open_failure_settles_the_reservation() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.open_fails = true;
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the open failed");
+        assert!(format!("{error:#}").contains("daemon refused the open"));
+        let read = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(read.status, AgentDispatchStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn quota_retry_publication_loss_stops_the_replacement_and_says_so() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.during_open = Some(Box::new(move || {
+            let db = Db::open().expect("db");
+            db.set_dispatch_status_checked(
+                row,
+                AgentDispatchStatus::Spawning,
+                AgentDispatchStatus::Failed,
+                None,
+            )
+            .expect("human verdict");
+        }));
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the publication lost");
+        let message = format!("{error:#}");
+        assert!(message.contains("changed while the quota retry was opening"));
+        assert!(message.contains("session-2 was stopped"), "{message}");
+        assert_eq!(launcher.killed, vec!["session-2".to_string()]);
+        let read = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(read.status, AgentDispatchStatus::Failed, "the verdict wins");
+        assert!(read.session_id.as_deref().is_none_or(str::is_empty));
+    }
+
+    #[tokio::test]
+    async fn quota_retry_reports_a_failed_teardown_and_keeps_the_session_id() {
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.kill_fails = true;
+        launcher.during_open = Some(Box::new(move || {
+            let db = Db::open().expect("db");
+            db.set_dispatch_status_checked(
+                row,
+                AgentDispatchStatus::Spawning,
+                AgentDispatchStatus::Failed,
+                None,
+            )
+            .expect("human verdict");
+        }));
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the publication lost");
+        let message = format!("{error:#}");
+        assert!(message.contains("failed"), "{message}");
+        assert!(message.contains("may still be running"), "{message}");
+        assert!(!message.contains("was stopped"), "{message}");
+        let note = db
+            .dispatch_notes(row, None, 0)
+            .expect("notes")
+            .last()
+            .expect("recovery note")
+            .text
+            .clone();
+        assert!(note.contains("session-2"), "{note}");
+        assert!(note.contains("may still be running"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn quota_retry_confirmation_failure_keeps_the_published_identity() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let (db, row, _first) = quota_exited_row();
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        let mut launcher = FakeRetryLauncher::new(row, "session-2");
+        launcher.confirm_fails = true;
+        let error = start_quota_retry(&mut launcher, Some(reserved), "backend-b")
+            .await
+            .map(|_| ())
+            .expect_err("the confirmation failed");
+        assert!(format!("{error:#}").contains("session-2"));
+        let run = db.dispatch_run_ref(row).expect("run").expect("row");
+        assert_eq!(run.session_id, "session-2", "the opened session is tracked");
+        let read = db.get_dispatch(row).expect("read").expect("row");
+        assert_eq!(read.status, AgentDispatchStatus::Running);
+        assert!(launcher.killed.is_empty());
+    }
+
+    #[test]
+    fn quota_retry_reservation_refuses_a_newer_verdict() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-2");
+        let status = || db.get_dispatch(row).expect("read").expect("row").status;
+
+        assert!(
+            reserve_quota_retry(&db, row, "session-1")
+                .expect("reserve")
+                .is_none(),
+            "the row was republished to another session"
+        );
+        assert_eq!(status(), AgentDispatchStatus::Running);
+
+        db.set_dispatch_status_checked(
+            row,
+            AgentDispatchStatus::Running,
+            AgentDispatchStatus::WaitingHuman,
+            Some("parked: transport failure"),
+        )
+        .expect("park");
+        assert!(
+            reserve_quota_retry(&db, row, "session-2")
+                .expect("reserve")
+                .is_none(),
+            "the row was parked"
+        );
+        assert_eq!(status(), AgentDispatchStatus::WaitingHuman);
+
+        assert!(
+            reserve_quota_retry(&db, 99, "session-1")
+                .expect("reserve")
+                .is_none(),
+            "the row does not exist"
+        );
+    }
+
+    #[test]
+    fn quota_retry_settles_an_unopened_reservation_as_failed() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let run = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        assert!(settle_quota_retry(&db, &run, "could not start").expect("settle"));
+        let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.status, AgentDispatchStatus::Failed);
+        assert!(
+            db.publish_dispatch_reserved_run(&run, "session-2")
+                .expect("publish")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quota_retry_publish_loses_to_a_concurrent_verdict() {
+        use thegn_core::store::NotificationStore;
+        let _state = IsolatedState::new();
+        let db = Db::open_memory().expect("db");
+        let row = running_tracked_row(&db, "session-1");
+        let reserved = reserve_quota_retry(&db, row, "session-1")
+            .expect("reserve")
+            .expect("reserved");
+        db.set_dispatch_status_checked(
+            row,
+            AgentDispatchStatus::Spawning,
+            AgentDispatchStatus::Failed,
+            None,
+        )
+        .expect("human verdict");
+        assert!(
+            db.publish_dispatch_reserved_run(&reserved, "session-2")
+                .expect("publish")
+                .is_none()
+        );
+        let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.status, AgentDispatchStatus::Failed);
+        assert!(read.session_id.as_deref().is_none_or(str::is_empty));
     }
 
     #[test]

@@ -1,0 +1,13 @@
+{
+  "change": "monitor-overview",
+  "archive_path": "openspec/changes/archive/2026-10-21-monitor-overview/",
+  "lifecycle": "archived",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-871",
+      "project": "Workspace Product & Observability"
+    }
+  ],
+  "summary": "Overview tab shipped as the first monitor tab; per-tab view wiring continues in later batches."
+}

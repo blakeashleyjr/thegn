@@ -15,6 +15,12 @@
 //! the handle-based `fsperm` atomic write (temp file, fsync, rename), so a
 //! reader never sees a torn document.
 //!
+//! A client of a remote server keeps one document per server instead, in
+//! `$XDG_STATE_HOME/thegn/clients/<daemon_id>/`. The server names itself only
+//! once its first `status` body arrives, so such a client starts from defaults,
+//! holds changes in memory, and touches no file until [`bind_remote`] tells it
+//! where they belong.
+//!
 //! ## Loop discipline
 //!
 //! The event loop never does I/O on this path. [`update`] mutates the
@@ -39,10 +45,12 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use thegn_ui_core::Waker;
 use thegn_ui_core::prefs::palette::Usage;
 use thegn_ui_core::prefs::{
     ClientPrefs, MAX_DOCUMENT_BYTES, PrefsError, PrefsStore, WriteSchedule, load_or_default,
@@ -297,9 +305,19 @@ fn lock() -> MutexGuard<'static, ClientPrefs> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The client root of the remote server this process is attached to, once the
+/// server has named itself.
+static REMOTE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set when the writer thread installed a remote client's saved document, for
+/// the loop to pick up.
+static RELOADED: AtomicBool = AtomicBool::new(false);
+
 enum Msg {
     /// The in-memory copy changed.
     Dirty,
+    /// The remote server named itself: load this client's document for it.
+    Bind(PathBuf, Arc<dyn Waker>),
     /// Write now if dirty, then acknowledge.
     Flush(SyncSender<()>),
 }
@@ -320,11 +338,44 @@ fn writer() -> &'static Sender<Msg> {
     })
 }
 
+/// The store this process writes to, or `None` for a remote client that does
+/// not know its server's id yet.
+fn live_store() -> Option<FileStore> {
+    if crate::remote_mode::active() {
+        return REMOTE_ROOT.get().cloned().map(FileStore::in_dir);
+    }
+    Some(FileStore::live())
+}
+
+/// Load the saved document from `store` over the in-memory copy. Returns
+/// whether there was one; without one the in-memory copy stands and is the
+/// first thing to save.
+fn adopt_saved(store: &FileStore) -> bool {
+    match store.load() {
+        Ok(Some(saved)) => {
+            *lock() = saved;
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            tracing::warn!(target: "thegn::prefs", %error, path = %store.path().display(), "using default client preferences");
+            if matches!(error, PrefsError::Corrupt(_) | PrefsError::TooLarge(_)) {
+                store.quarantine();
+            }
+            false
+        }
+    }
+}
+
 /// Persist the in-memory copy to the live location. Skipped under `cfg(test)`
 /// unless the directory is scratch space, so a unit test that mutates the
 /// shared copy can never write the developer's real state.
 fn write_now(warned: &mut bool) {
-    let store = FileStore::live();
+    let Some(store) = live_store() else {
+        // A remote client whose server has not named itself: binding saves
+        // whatever changed meanwhile.
+        return;
+    };
     if cfg!(test) && !store.dir.starts_with(std::env::temp_dir()) {
         return;
     }
@@ -363,6 +414,20 @@ fn write_loop(rx: &Receiver<Msg>) {
         };
         match msg {
             Some(Msg::Dirty) => schedule.mark_dirty(now_ms()),
+            Some(Msg::Bind(root, waker)) => {
+                // Set here, not by the sender: a write that came due between
+                // the two would replace the saved document before it is read.
+                let store = FileStore::in_dir(root.clone());
+                if REMOTE_ROOT.set(root).is_err() {
+                    continue;
+                }
+                if adopt_saved(&store) {
+                    RELOADED.store(true, Ordering::Release);
+                    waker.wake();
+                } else if *lock() != ClientPrefs::default() {
+                    schedule.mark_dirty(now_ms());
+                }
+            }
             Some(Msg::Flush(ack)) => {
                 if schedule.take_now() {
                     write_now(&mut warned);
@@ -390,7 +455,13 @@ fn write_loop(rx: &Receiver<Msg>) {
 /// synchronously, once, so the import cannot be lost to a crash.
 ///
 /// Never fails: an unreadable or corrupt file yields defaults and one warning.
+///
+/// A remote client starts from defaults: its document lives under the server's
+/// id, which arrives later (see [`bind_remote`]).
 pub(crate) fn init(legacy: Option<&dyn LegacyUiState>) -> ClientPrefs {
+    if crate::remote_mode::active() {
+        return ClientPrefs::default();
+    }
     init_from(&FileStore::live(), legacy)
 }
 
@@ -412,6 +483,23 @@ fn init_from(store: &FileStore, legacy: Option<&dyn LegacyUiState>) -> ClientPre
     }
     *lock() = prefs.clone();
     prefs
+}
+
+/// Keep this remote client's document in `root` from now on, and load the one
+/// saved there. The first server id of a run wins, so a server that restarts
+/// under a new id does not move the file mid-session. The read happens on the
+/// writer thread; `waker` is pulsed when [`take_reloaded`] has something.
+pub(crate) fn bind_remote(root: PathBuf, waker: Arc<dyn Waker>) {
+    if REMOTE_ROOT.get().is_none() && writer().send(Msg::Bind(root, waker)).is_err() {
+        tracing::debug!(target: "thegn::prefs", "client-preferences writer is gone");
+    }
+}
+
+/// The document [`bind_remote`] loaded, once.
+pub(crate) fn take_reloaded() -> Option<ClientPrefs> {
+    RELOADED
+        .swap(false, Ordering::Acquire)
+        .then(|| lock().clone())
 }
 
 /// A copy of the current document.
@@ -795,6 +883,43 @@ mod tests {
         let prefs = init_from(&store, None);
         assert_eq!(prefs, ClientPrefs::default());
         assert_eq!(store.load().unwrap(), None, "no import, no file");
+    }
+
+    #[test]
+    fn a_remote_client_neither_reads_nor_writes_before_its_server_is_known() {
+        reset_for_test();
+        let _state = crate::testenv::IsolatedState::new();
+        let mut local = ClientPrefs::default();
+        local.sidebar.set_key("sidebar_cols", "71");
+        FileStore::live().save(&local).unwrap();
+
+        let _remote = crate::remote_mode::set_for_test();
+        assert_eq!(init(None), ClientPrefs::default(), "not the local file");
+        assert!(live_store().is_none());
+        update(|p| {
+            p.sidebar.set_key("sidebar_cols", "33");
+        });
+        write_now(&mut false);
+        assert_eq!(FileStore::live().load().unwrap(), Some(local));
+        reset_for_test();
+    }
+
+    #[test]
+    fn adopting_a_saved_document_replaces_the_defaults_and_nothing_else() {
+        reset_for_test();
+        let (_dir, store) = scratch();
+        update(|p| {
+            p.sidebar.set_key("sidebar_cols", "33");
+        });
+        assert!(!adopt_saved(&store), "nothing saved for this server yet");
+        assert_eq!(read(|p| p.sidebar.cols), Some(33), "early changes stand");
+
+        let mut saved = ClientPrefs::default();
+        saved.sidebar.set_key("sidebar_cols", "48");
+        store.save(&saved).unwrap();
+        assert!(adopt_saved(&store));
+        assert_eq!(snapshot(), saved);
+        reset_for_test();
     }
 
     #[test]

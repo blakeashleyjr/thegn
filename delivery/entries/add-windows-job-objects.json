@@ -1,0 +1,12 @@
+{
+  "change": "add-windows-job-objects",
+  "lifecycle": "active",
+  "disposition": "verification-gated",
+  "owners": [
+    {
+      "issue": "THE-145",
+      "project": "Cross-Platform Support & Verification"
+    }
+  ],
+  "summary": "Job-object containment requires Windows CI and on-machine evidence."
+}

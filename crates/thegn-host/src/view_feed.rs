@@ -83,6 +83,11 @@ pub(crate) enum Channel {
     Chrome,
 }
 
+/// Whether `[model_proxy.budget]` alerts are on: they travel on the usage topic.
+pub(crate) fn budget_alerts_on(cfg: &Config) -> bool {
+    cfg.model_proxy.enabled && cfg.model_proxy.budget.enabled
+}
+
 /// The narrowest channel that repaints what `topic` draws. A topic with no
 /// entry is `Chrome`: correct, if not cheap, until its slice says otherwise.
 pub(crate) fn channel(topic: &TopicId) -> Channel {
@@ -110,6 +115,10 @@ pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
     // Sidebar interaction state (selection, scroll, filters, collapse marks
     // and pins) remains in the TUI.
     let mut wanted = vec![TopicId::Sidebar, TopicId::Worktrees, TopicId::Sessions];
+    if crate::remote_mode::active() {
+        // Names the server, which selects this client's own state directory.
+        wanted.push(TopicId::Status);
+    }
     if cfg.weather.is_active() {
         wanted.push(TopicId::Weather);
     }
@@ -119,7 +128,7 @@ pub(crate) fn wanted_topics(cfg: &Config) -> Vec<TopicId> {
     // The usage topic also carries the model-proxy budget alerts, which
     // the daemon builds only while the topic has a subscriber: keep it wanted
     // with usage tracking off when `[model_proxy.budget]` is on.
-    if cfg.usage.enabled || crate::daemon::view_usage::budget_alerts_on(cfg) {
+    if cfg.usage.enabled || budget_alerts_on(cfg) {
         wanted.push(TopicId::Usage);
     }
     if crate::lead::enabled(cfg) {
@@ -510,6 +519,14 @@ impl ViewFeed {
         }
         for topic in updated {
             match topic {
+                TopicId::Status => {
+                    if let Some(view) = self.cache.status().filter(|v| !v.daemon_id.is_empty()) {
+                        crate::client_prefs::bind_remote(
+                            crate::remote_mode::client_root(&view.daemon_id),
+                            self.waker.clone(),
+                        );
+                    }
+                }
                 TopicId::Weather => {
                     if apply_weather(&mut model.weather, self.cache.weather()) {
                         applied.raise(channel(&topic));
@@ -595,7 +612,9 @@ impl ViewFeed {
         }
         let lead = model.sidebar_status.lead_local.as_ref().map(|local| {
             thegn_core::lead_bar::bar_from_view(
-                self.cache.lead(), local, thegn_core::util::now_ms() / 1000,
+                self.cache.lead(),
+                local,
+                thegn_core::util::now_ms() / 1000,
             )
         });
         if model.sidebar_status.lead != lead {
@@ -752,7 +771,37 @@ fn apply_sidebar_tree_inputs(model: &mut crate::chrome::FrameModel, view: &Sideb
         model.sidebar_db_worktrees = worktrees;
         model.sidebar_db_folders = folders;
     }
+    if crate::remote_mode::active() {
+        // Hydration lists the projects of a local client. A remote one has
+        // only the stream, which names each worktree's project.
+        let projects = streamed_projects(view);
+        if model.sidebar_workspaces != projects {
+            model.sidebar_workspaces = projects;
+            return true;
+        }
+    }
     changed
+}
+
+/// The `(slug, name, kind, repo path)` project list of the streamed worktrees,
+/// in stream order. A project without a worktree is not on the wire.
+fn streamed_projects(view: &SidebarView) -> Vec<(String, String, String, String)> {
+    let mut projects: Vec<(String, String, String, String)> = Vec::new();
+    for row in &view.worktrees {
+        if !projects
+            .iter()
+            .any(|(slug, ..)| *slug == row.workspace_slug)
+        {
+            let (name, kind) = view.workspace_of(row);
+            projects.push((
+                row.workspace_slug.clone(),
+                name.to_owned(),
+                kind.to_owned(),
+                row.repo_root.clone(),
+            ));
+        }
+    }
+    projects
 }
 
 /// Use the composed sidebar rows for their rich tree data, gated by the

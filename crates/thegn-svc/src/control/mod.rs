@@ -57,6 +57,7 @@ pub mod lead_audit;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;
+pub mod openapi;
 mod promotion;
 pub mod route_docs;
 pub mod route_types;
@@ -90,19 +91,18 @@ pub use thegn_core::control_dto::{
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 pub use thegn_core::control_dto::{
+    AutomationTestReply, AutomationTestRequest, CiLogsReply, PushedNote, SessionSearchHit,
+    SessionSearchReply, ToolRunRequest, ZoneAssignReply, ZoneListReply, ZoneListReq,
+};
+pub use thegn_core::control_dto::{
     CiLogsQuery, CiRunsQuery, CiRunsReply, CommitBody, EmptyRequest, FolderAssignReq,
     GitFileStatus, GitStatusReply, IssuesQuery, MergeBody, PrQueueQuery, PrStatusReply,
-    PrStatusRow, ProfileEnvReply, ProfileServerEnv, SandboxProfileQuery,
-    SandboxProfileReply, StageBody, WorktreeCreateReq, WorktreeQuery,
+    PrStatusRow, ProfileEnvReply, ProfileServerEnv, SandboxProfileQuery, SandboxProfileReply,
+    StageBody, WorktreeCreateReq, WorktreeQuery,
 };
 pub use thegn_core::control_dto::{
     ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
     ShareStartReq, ShareStopReply, ShareStopReq,
-};
-pub use thegn_core::control_dto::{
-    AutomationTestReply, AutomationTestRequest, CiLogsReply, PushedNote,
-    SessionSearchHit, SessionSearchReply, ToolRunRequest, ZoneAssignReply, ZoneListReply,
-    ZoneListReq,
 };
 /// Typed calendar-topic bodies are re-exported with the other control wire
 /// DTOs so HTTP, CLI and thin clients share one published schema.
@@ -395,7 +395,6 @@ pub struct IssueListing {
     pub complete: bool,
     pub incomplete: Vec<IssueListGap>,
 }
-
 
 /// Extract the worktree encoded in an agent-hook notification source.
 ///

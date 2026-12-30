@@ -1,0 +1,12 @@
+{
+  "change": "harden-source-installer-desktop-exec",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-415",
+      "project": "Distribution & Release Readiness"
+    }
+  ],
+  "summary": "Ownership-aware, no-follow, transactional source installation, including the desktop Exec entry."
+}

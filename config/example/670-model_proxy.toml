@@ -1,0 +1,147 @@
+# The model proxy — an OPT-IN local endpoint that agent CLIs can point at for
+# per-mode/cost-aware model routing and automatic failover across providers and
+# runtimes. Disabled by default: with `enabled = false` (or the section absent)
+# NOTHING runs — no process launches, no thread spawns, no DB row is written, no
+# UI renders, and every queue/panel/agent launch behaves exactly as today. This
+# is NOT the stale pre-alpha `[llm_proxy]` (which is ignored with a warning);
+# resurrecting the proxy is a deliberate act under a fresh section name.
+#
+# Providers hold credentials, so `api_key` accepts ONLY a secret reference
+# (`env:VAR` or `file:PATH`) — a raw literal is refused by `thegn config
+# validate` and prevents the proxy from starting. No prompt or response content
+# is ever logged or written to the DB; only metadata (route, model, token
+# counts, cost, timings) is audited. The listen socket defaults to loopback; a
+# non-loopback bind is honored but warned about (it meters real spend).
+[model_proxy]
+enabled = false
+# Loopback default. A non-loopback listen draws a `thegn doctor` warning.
+listen = "127.0.0.1:8383"
+# Lane-ordering strategy: sequential (declared order) | load_balanced (rotating
+# first choice) | cost_aware (cheapest lane first by the price table).
+routing = "sequential"
+# Factor `[usage]` per-account headroom into ordering: deprioritize lanes past
+# the warn threshold, skip those past crit (never all — at least one stays).
+usage_aware = false
+# Enable the cross-route last-resort tier globally (a route may also opt in).
+last_resort = false
+# Upstream deadlines (seconds): first-byte budget and idle watchdog for
+# every call (streams too), plus the stream heartbeat.
+# Buffered calls stop after 300 s, streams after 1 hour.
+first_byte_timeout_secs = 45
+idle_timeout_secs = 120
+heartbeat_secs = 10
+
+# Provider registry — declare each upstream once. `kind` is the wire protocol:
+# `anthropic` (/v1/messages), `openai` (/v1/chat/completions, including local
+# OpenAI-compatible runtimes), or `azure-openai` (deployment-scoped Chat
+# Completions with a required API version). Other kinds (gemini, bedrock,
+# vertex) are reserved and excluded from routing until their adapters land.
+# [[model_proxy.providers]]
+# name = "anthropic"
+# kind = "anthropic"
+# base_url = "https://api.anthropic.com"
+# api_key = "env:ANTHROPIC_API_KEY"   # SecretRef only (env:/file:), never a literal
+# input_usd_per_mtok = 3.0            # marks the lane cost-bearing
+# output_usd_per_mtok = 15.0
+# # api_keys = ["env:KEY_A", "env:KEY_B"]  # multi-key lanes (rate/health isolated)
+# # key_strategy = "roundrobin"       # roundrobin | failover | random | weighted
+# # key_weights = [3, 1]              # weighted strategy only: per-lane weight, in
+#                                     #   the resolved key order
+# # rpm = 60                          # requests/minute for this provider's quota identity
+# # burst = 5                         # token-bucket burst above the sustained rpm
+# # inflight_cap = 0                  # in-flight requests per identity (0 = unlimited)
+# # context_limit = 0                 # known context window, tokens (0 = unknown, so
+#                                     #   the lane is never skipped on size)
+# # defaults = { temperature = 0.2 }  # request-body params merged in for keys the
+#                                     #   caller left unset (caller values always win)
+# # defaults = { max_tokens = 32768 } # output floor for upstreams with a tiny default
+#                                     #   limit (e.g. DeepSeek); applied only when the
+#                                     #   caller sent neither max_tokens nor
+#                                     #   max_completion_tokens
+# # subscription = true               # flat-rate lane: accounts every request at $0
+#
+# [[model_proxy.providers]]
+# name = "ollama"                     # a local runtime is just another lane
+# kind = "openai"
+# base_url = "http://127.0.0.1:11434/v1"
+# subscription = true
+#
+# [[model_proxy.providers]]
+# name = "azure"
+# kind = "azure-openai"
+# base_url = "https://RESOURCE.openai.azure.com" # resource endpoint, without /openai
+# api_version = "2024-10-21"
+# api_key = "env:AZURE_OPENAI_API_KEY" # SecretRef only
+
+# Route/tier table — each route is a named priority list of (provider, model)
+# backends. A client selects it by `model-proxy/<name>` or through the aliases
+# map. `auto_max_tokens` bounds the deterministic `auto` classifier.
+# [[model_proxy.routes]]
+# name = "standard"
+# auto_max_tokens = 64000
+# backends = [
+#   { provider = "anthropic", model = "claude-sonnet-4-5" },
+#   { provider = "ollama",    model = "qwen3:32b" },
+# ]
+# # strategy = "cost_aware"           # per-route override of the global routing
+# # last_resort = false
+#
+# Each backend lane is a (provider, model) pair; the inline array above is the
+# compact form of these two keys, tried in the order they are declared.
+# [[model_proxy.routes.backends]]
+# provider = "anthropic"              # must match a [[model_proxy.providers]] name
+# model = "claude-sonnet-4-5"         # upstream model id sent to that provider
+
+# Extra client model ids → routes. The reserved value "@auto" selects the
+# deterministic tier classifier (picks a tier from request features only).
+# [model_proxy.aliases]
+# "gpt-5" = "standard"
+# "auto" = "@auto"
+
+# Optional per-scope budgets. Absent/disabled ⇒ accounting only (spend is
+# recorded, never enforced). on_breach: warn (default, never blocks) | refuse |
+# downgrade. Windows roll over by advancing the anchor (0 = cumulative).
+# [model_proxy.budget]
+# enabled = false
+# on_breach = "warn"
+# window_secs = 86400
+# Per-scope ceilings for the window. The scope key is `global`, `agent:<name>`,
+# `worktree:<path>`, `workspace:<repo>` or `zone:<name>`; spend rolls up from the
+# most specific scope through every enclosing one, so an enclosing cap refuses a
+# member that is still under its own. Both ceilings are optional (absent = no cap
+# of that kind), and a lapsed window starts again at zero.
+# [model_proxy.budget.scopes.<scope>]  # e.g. [model_proxy.budget.scopes."agent:reviewer"]
+# tokens = 2000000                     # token ceiling for the window
+# cost_usd = 5.0                       # USD ceiling for the window
+
+# Example plugin specification. Keep this entire block commented: enabling a
+# copied example would execute the command below. Omitted fields use the shown
+# defaults; replace every example identifier and command with reviewed values.
+# [[plugins]]
+# id = "example-plugin"                # Stable plugin identifier (required).
+# name = "Example plugin"              # Human-readable plugin name (required).
+# version = "0.1.0"                     # Plugin version string (required).
+# api = "0.6.0"                         # Plugin API version (required).
+# capabilities = []                     # Requested capability grants; default is empty.
+# command = ["/path/to/reviewed-plugin"] # Executable argv (required); never a shell string.
+# cwd = ""                              # Working directory; default is empty (plugin directory or host cwd).
+# env = { RUST_LOG = "info" }            # Optional child environment; plain entries pass verbatim.
+#                                         # keyring:NAME, env:VAR, and file:PATH refs resolve at spawn; failure refuses the plugin.
+#                                         # Prefer refs over pasted secrets; plugin.toml refs are refused.
+#                                         # The plugin also inherits thegn's own environment.
+# timeout_secs = 30                     # Per-call wall-clock limit in seconds; default is 30.
+# scopes = []                           # host.call scope ceiling; default empty (read/write/git/merge_add/exec/admin).
+# mode = "one_shot"                     # Process mode; default is one_shot (or resident).
+# enabled = true                        # Whether the plugin may run; default is true.
+# background = false                    # Allow declared background:sync work while the app tab is hidden (resident; needs trusted_native).
+# trusted_native = false                # Required (true) for non-surface capabilities or scopes: runs as native code with full user authority; capabilities are protocol checks, not a sandbox.
+# [[plugins.contributions]]
+# id = "example-status"                 # Stable contribution identifier (required).
+# extension_point = "StatusBarSegment"  # Host extension point (required).
+# label = "Example status"              # User-facing contribution label (required).
+# surface = "statusbar"                 # Optional surface identifier; omitted by default.
+# cadence = { kind = "on_demand" }      # Update cadence; default is on_demand.
+# metadata = { source = "example" }     # Optional string metadata map; default is empty.
+# caps = {}                             # Optional capability object; {} is empty; omit for null.
+# chord = "Ctrl+Alt+x"                  # Optional default key chord; omitted by default.
+

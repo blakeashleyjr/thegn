@@ -11,7 +11,7 @@ use axum::{
 use thegn_core::control::Verb;
 
 use super::http::{ControlState, RequestAuth, authed_target};
-use super::{CiLogsQuery, CiRunsQuery};
+pub(super) use thegn_core::control_dto::{CiLogsQuery, CiRunsQuery};
 
 pub(super) async fn ci_runs(
     State(state): State<ControlState>,

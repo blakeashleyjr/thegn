@@ -98,6 +98,20 @@ remain parked for human review.
 - **THEN** it emits JSON with `status: "refused"` and a structured
   `refused.reason` of `active_dispatch`, then exits non-zero
 
+#### Scenario: A quota retry rebinds the tracked row
+
+- **WHEN** a tracked `agent run --wait` retries on another backend after a
+  quota failure
+- **THEN** the dispatch row names the retry session and a newer run generation
+- **AND** the row closes from the retry's exit
+- **AND** a row that already has a newer verdict is kept and no retry starts
+- **AND** while the retry session opens the row advertises no session, so
+  `dispatch wait --row` and `agent result --row` do not follow the dead one
+- **AND** the retry session is published on the reservation that open acquired
+  and only on it, and the row's observed exit is persisted against that run
+- **AND** a retry session that cannot be published is stopped, and the report
+  says whether the stop succeeded
+
 #### Scenario: An unverified daemon roster proves nothing
 
 - **WHEN** `dispatch reap` reaches a daemon whose state scope cannot be verified
@@ -1594,6 +1608,36 @@ preserve a more specific refusal object when one has already been selected.
 - WHEN a waited JSON run opens a session but cannot attach or recover its exit
 - THEN stdout contains exactly one `agent_run_failed` object and the command
   exits nonzero
+
+### Requirement: Agent CLI preflights follow the selected backend
+
+For a worktree on a provider sandbox, `agent run` SHALL probe the CLI of the
+selected backend's harness, or the role's own command when no backend is
+selected. A CLI missing from the provider sandbox SHALL print a warning and
+SHALL NOT block a launch. Before a quota retry, and after its credential check,
+`agent run` SHALL repeat the SSH and provider CLI preflights for the next
+backend. A CLI missing from the SSH host SHALL skip the retry with a warning and
+preserve the first session's result. A provider probe miss SHALL only warn,
+because the probe runs without the launch environment or the sandbox init
+script. An inconclusive probe SHALL NOT skip the retry.
+
+#### Scenario: Backend switches the harness
+
+- **WHEN** a role with command `pi` launches on a provider sandbox with a
+  selected `claude` backend
+- **THEN** the preflight probes `claude`, not `pi`
+
+#### Scenario: Quota retry backend has no CLI on the SSH host
+
+- **WHEN** a quota exit selects a next backend whose CLI is missing from the SSH
+  host
+- **THEN** no retry session opens and the first session's result is reported
+
+#### Scenario: Provider probe misses the retry backend's CLI
+
+- **WHEN** a quota exit selects a next backend whose CLI the provider sandbox
+  probe does not find
+- **THEN** `agent run` prints a warning and opens the retry session
 
 ### Requirement: Pipeline issue handoffs are writable in local bwrap
 

@@ -627,6 +627,8 @@ def validate_run_entrypoint(flake: str, package: str, docs: str) -> list[str]:
 
 
 LINT_CLIPPY = "cargo clippy --workspace --all-targets -- -D warnings"
+# Opt-in `--timings` (THE-4212): a build report, not a different clippy pass.
+LINT_TIMINGS = "{{_gate_cargo_timings}} "
 
 
 def validate_clippy_hook(flake: str, justfile: str) -> list[str]:
@@ -634,7 +636,7 @@ def validate_clippy_hook(flake: str, justfile: str) -> list[str]:
     problems: list[str] = []
     # A whole recipe line, so a comment quoting the command does not satisfy it.
     recipe_line = rf"^[ \t]+{re.escape(LINT_CLIPPY)}[ \t]*$"
-    if not re.search(recipe_line, justfile, re.MULTILINE):
+    if not re.search(recipe_line, justfile.replace(LINT_TIMINGS, ""), re.MULTILINE):
         problems.append(
             f"justfile lint no longer runs `{LINT_CLIPPY}`; update the clippy hook to match"
         )
@@ -738,7 +740,7 @@ def validate_texts(
         r"muslCargoArtifacts\s*=\s*muslCraneLib\.buildDepsOnly\s+muslCommonArgs\s*;", flake
     ):
         problems.append("muslCargoArtifacts no longer derives from muslCommonArgs")
-    if not re.search(r"rustMusl\s*=\s*pkgs\.rust-bin\.stable\.latest\.minimal\.override", flake):
+    if not re.search(r"rustMusl\s*=\s*rustStable\.minimal\.override", flake):
         problems.append("rustMusl is not the minimal profile")
     if not re.search(
         r"thegnMusl\s*=\s*muslCraneLib\.buildPackage\s*\(muslCommonArgs\s*//\s*\{"
@@ -936,6 +938,36 @@ def validate_release_package(release: str, package: str) -> list[str]:
     return problems
 
 
+README_RECIPE_HEADING = "### Nix / home-manager (recommended)"
+
+
+def validate_readme_release_recipe(readme: str) -> list[str]:
+    """The README home-manager recipe must call releasePackage on a flake = false archive input."""
+    section = readme.split(README_RECIPE_HEADING, 1)
+    if len(section) != 2:
+        return [f"README.md lacks the '{README_RECIPE_HEADING}' section"]
+    body = re.split(r"\n#{2,3} ", section[1], maxsplit=1)[0]
+    problems: list[str] = []
+    if "flake = false" not in body:
+        problems.append(
+            "README.md home-manager recipe: thegn-release must be a `flake = false` input"
+        )
+    if "releasePackage inputs.thegn-release" not in body:
+        problems.append(
+            "README.md home-manager recipe: package must be `releasePackage inputs.thegn-release`"
+        )
+    if "inputs.thegn-release.legacyPackages" in body:
+        problems.append(
+            "README.md home-manager recipe reads legacyPackages from thegn-release "
+            "(a non-flake archive)"
+        )
+    if "x86_64-unknown-linux-gnu.tar.gz" not in body:
+        problems.append(
+            "README.md home-manager recipe: thegn-release must point at the gnu release archive"
+        )
+    return problems
+
+
 TOOLCHAIN_CHANNEL = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -981,6 +1013,7 @@ def validate(root: Path = ROOT) -> list[str]:
     nix_problems += validate_release_package(
         (root / "nix/release-package.nix").read_text(), package
     )
+    nix_problems += validate_readme_release_recipe((root / "README.md").read_text())
     toolchain_path = root / "rust-toolchain.toml"
     toolchain_toml = toolchain_path.read_text() if toolchain_path.is_file() else None
     nix_problems += validate_rust_toolchain(
@@ -1214,7 +1247,7 @@ def fixture(version: str) -> tuple[str, str, str, str, set[str]]:
         version = cargoVersion; channel = "dev";
         bridge = if system == "x86_64-linux" then thegnMusl else null;
       };
-      rustMusl = pkgs.rust-bin.stable.latest.minimal.override { targets = [muslTarget]; };
+      rustMusl = rustStable.minimal.override { targets = [muslTarget]; };
       muslCommonArgs = { pname = "thegn-musl"; version = cargoVersion; };
       muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;
       thegnMusl = muslCraneLib.buildPackage (muslCommonArgs // {
@@ -1358,6 +1391,19 @@ def release_fixture() -> tuple[str, str, str, dict[str, str]]:
     return cargo, release_yml, release_json, templates
 
 
+def readme_recipe_fixture() -> str:
+    return (
+        f"# thegn\n\n{README_RECIPE_HEADING}\n\n"
+        "thegn-release = {\n"
+        '  url = "https://example.invalid/thegn-v1.0.0-x86_64-unknown-linux-gnu.tar.gz";\n'
+        "  flake = false;\n"
+        "};\n"
+        "package = inputs.thegn.legacyPackages.x.releasePackage inputs.thegn-release;\n"
+        "\n## Next section\n\n"
+        "other = { flake = false; };\n"
+    )
+
+
 def toolchain_fixture() -> tuple[str, str, str]:
     toolchain_toml = '[toolchain]\nchannel = "1.100.1"\nprofile = "minimal"\n'
     flake = '''
@@ -1463,6 +1509,57 @@ def self_test() -> int:
             return 1
         print(f"SELF-TEST OK: rejected {label} drift")
 
+    readme_good = readme_recipe_fixture()
+    problems = validate_readme_release_recipe(readme_good)
+    if problems:
+        print(f"SELF-TEST FAIL: good README recipe fixture rejected: {problems}")
+        return 1
+    print("SELF-TEST OK: accepted the README release-package recipe fixture")
+    old_recipe = (
+        f"{README_RECIPE_HEADING}\n\n"
+        'thegn-release.url = "github:blakeashleyjr/thegn/v1.0.0";\n'
+        "package = inputs.thegn-release.legacyPackages.x.releasePackage;\n"
+    )
+    non_flake_problem = "thegn-release must be a `flake = false` input"
+    readme_cases = (
+        (old_recipe, "README recipe with a flake release input", non_flake_problem),
+        (
+            old_recipe,
+            "README recipe reading legacyPackages from the archive",
+            "reads legacyPackages from thegn-release (a non-flake archive)",
+        ),
+        (
+            old_recipe,
+            "README recipe not calling releasePackage",
+            "package must be `releasePackage inputs.thegn-release`",
+        ),
+        (
+            old_recipe,
+            "README recipe without the gnu archive",
+            "thegn-release must point at the gnu release archive",
+        ),
+        (
+            # The next section still says `flake = false`; it must not count.
+            readme_good.replace("  flake = false;\n", "", 1),
+            "README recipe without flake = false",
+            non_flake_problem,
+        ),
+        (
+            readme_good.replace(README_RECIPE_HEADING, "### Nix", 1),
+            "README without the recipe section",
+            f"lacks the '{README_RECIPE_HEADING}' section",
+        ),
+    )
+    for readme, label, expected_problem in readme_cases:
+        problems = validate_readme_release_recipe(readme)
+        if not any(expected_problem in problem for problem in problems):
+            print(
+                f"SELF-TEST FAIL: {label} did not produce the expected problem: "
+                f"{expected_problem!r}; got {problems!r}"
+            )
+            return 1
+        print(f"SELF-TEST OK: rejected {label}")
+
     toolchain_good = toolchain_fixture()
     toolchain_problems = validate_rust_toolchain(*toolchain_good)
     if toolchain_problems:
@@ -1538,6 +1635,12 @@ def self_test() -> int:
         print(f"SELF-TEST FAIL: good clippy hook fixture rejected: {hook_problems}")
         return 1
     print("SELF-TEST OK: accepted the clippy hook fixture")
+    timed_justfile = hook_justfile.replace("-- -D", f"{LINT_TIMINGS}-- -D", 1)
+    hook_problems = validate_clippy_hook(hook_flake, timed_justfile)
+    if timed_justfile == hook_justfile or hook_problems:
+        print(f"SELF-TEST FAIL: lint with opt-in timings rejected: {hook_problems}")
+        return 1
+    print("SELF-TEST OK: accepted lint with opt-in timings")
     deny = "settings.denyWarnings = true;"
     hook_cases = (
         (
@@ -1705,7 +1808,7 @@ def self_test() -> int:
             "thegnMusl does not reuse muslCargoArtifacts",
         ),
         (
-            good[1].replace("latest.minimal.override", "latest.default.override", 1),
+            good[1].replace("rustStable.minimal.override", "rustStable.default.override", 1),
             good[2],
             "musl toolchain profile drift",
             "rustMusl is not the minimal profile",

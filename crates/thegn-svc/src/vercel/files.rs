@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use thegn_core::vercel::ustar::{TarEntry, ustar};
 
 use super::{VercelProvider, Wake};
-use crate::provider::{FileEntry, ProviderFiles};
+use crate::provider::{FileEntry, ProviderFiles, ProviderHttpStatusError};
 
 /// Body cap for one file read or write. Mirrors provider.rs's private
 /// `FILE_TRANSFER_BODY_LIMIT` (the same bound every provider's file API uses).
@@ -216,7 +216,11 @@ impl VercelProvider {
                 let session = self.session_for(id, Wake::Allow).await?;
                 self.api().fs_write_targz(&session, parent, targz).await
             }
-            Err(first) if first.downcast_ref::<super::client::FsDirMissing>().is_none() => {
+            Err(first)
+                if first
+                    .downcast_ref::<super::client::FsDirMissing>()
+                    .is_none() =>
+            {
                 Err(first)
             }
             Err(first) => {
@@ -289,7 +293,13 @@ impl VercelProvider {
             }
             Err(error) => return Err(error),
         };
-        data.ok_or_else(|| anyhow!("vercel: sandbox file not found"))
+        data.ok_or_else(|| {
+            ProviderHttpStatusError::new(
+                "vercel: sandbox file not found".to_owned(),
+                reqwest::StatusCode::NOT_FOUND,
+            )
+            .into()
+        })
     }
 }
 

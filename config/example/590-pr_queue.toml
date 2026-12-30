@@ -1,0 +1,18 @@
+# What the agent is told, per blocker kind. Empty ⇒ thegn's built-in instructions
+# (which require a `--force-with-lease` push and forbid the agent from merging,
+# closing, approving, or resolving review threads itself). A queued per-thread
+# task runs only when a user chooses `handle` in the PR-queue panel or palette.
+# Afterward thegn replies and resolves through the forge provider only when the
+# agent push is verified against the task worktree and the provider implements
+# `resolve_review_thread`; unsupported, unauthenticated, stale, or rate-limited
+# resolution stays unresolved and is parked for a human. Prose, not shell:
+# these are never quoted. Placeholders are per kind, and an unknown one is a
+# `config validate` error:
+#   ci_failure — {branch} {base} {worktree} {pr_number} {pr_url} {pr_title} {checks} {log}
+#   conflict   — as above, without {checks}/{log}
+#   review     — as above, with {threads} instead
+[pr_queue.prompts]
+ci_failure = ""               # "" ⇒ thegn's built-in red-checks instructions
+conflict = ""                 # "" ⇒ thegn's built-in behind/conflicting instructions
+review = ""                   # "" ⇒ thegn's built-in review-feedback instructions
+

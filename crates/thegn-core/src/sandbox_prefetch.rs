@@ -433,14 +433,16 @@ mod tests {
         let ready = dir.path().join("descendant-ready");
         let marker = dir.path().join("descendant-finished");
         let script = format!(
-            "sh -c 'touch \"{}\"; sleep 0.3; touch \"{}\"' & wait",
+            "sh -c 'touch \"{}\"; sleep 2.5; touch \"{}\"' & wait",
             ready.to_string_lossy(),
             marker.to_string_lossy()
         );
         let argv = vec!["sh".to_string(), "-c".to_string(), script];
-        assert!(!pull_streaming(&argv, Duration::from_millis(50)));
+        // Two nested shells must start before the deadline, so it leaves room
+        // for a loaded host. The descendant always outlives it.
+        assert!(!pull_streaming(&argv, Duration::from_secs(2)));
         assert!(ready.exists(), "the descendant started before cancellation");
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "a pull descendant survived the deadline");
     }
 
@@ -479,20 +481,23 @@ mod tests {
         // `kill -KILL -<pgid>` without `--`: dash (Debian/Ubuntu `/bin/sh`)
         // rejects `kill -- -<pgid>`, which left the stand-in's child running.
         let script = format!(
-            "setsid sh -c 'touch \"{}\"; sleep 0.5; touch \"{}\"' & child=$!; trap 'kill -KILL -$child 2>/dev/null; wait $child 2>/dev/null; exit' TERM; wait $child",
+            "setsid sh -c 'touch \"{}\"; sleep 4; touch \"{}\"' & child=$!; trap 'kill -KILL -$child 2>/dev/null; wait $child 2>/dev/null; exit' TERM; wait $child",
             ready.to_string_lossy(),
             marker.to_string_lossy()
         );
         let argv = vec!["sh".to_string(), "-c".to_string(), script];
         let started = Instant::now();
+        // Three processes must start before the deadline, so it leaves room for
+        // a loaded host. The descendant always outlives it.
         assert!(!pull_streaming_with_cancellation(
             &argv,
-            Duration::from_millis(100),
+            Duration::from_secs(2),
             true
         ));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // Waiting for the descendant instead of killing it takes at least 4 s.
+        assert!(started.elapsed() < Duration::from_secs(4));
         assert!(ready.exists(), "the separate-session descendant started");
-        std::thread::sleep(Duration::from_millis(550));
+        std::thread::sleep(Duration::from_secs(3));
         assert!(
             !marker.exists(),
             "the rootful monitor stand-in left its child running"

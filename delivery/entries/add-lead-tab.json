@@ -1,0 +1,16 @@
+{
+  "change": "add-lead-tab",
+  "lifecycle": "active",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-2173",
+      "project": "Agent & Workflow Platform"
+    },
+    {
+      "issue": "THE-2221",
+      "project": "Runtime Security & Host Architecture"
+    }
+  ],
+  "summary": "The Lead: a sandboxed supervising agent tab with a confined tool surface; shipped behind the dev channel."
+}

@@ -93,8 +93,7 @@ impl AstGrep {
         let out = run_capture(&mut cmd, AST_GREP_TIMEOUT)?;
         // Keep one sentinel beyond the retained bound so callers can tell
         // whether the parser stopped because it discarded an actual hit.
-        parse_ast_grep_json(&out, MAX_STRUCTURAL_MATCHES + 1)
-            .map_err(StructuralError::other)
+        parse_ast_grep_json(&out, MAX_STRUCTURAL_MATCHES + 1).map_err(StructuralError::other)
     }
 }
 
@@ -123,10 +122,14 @@ fn run_capture(cmd: &mut Command, timeout: Duration) -> Result<Vec<u8>, Structur
 fn map_run(run: thegn_proc::Run, timeout: Duration) -> Result<Vec<u8>, StructuralError> {
     match run.end {
         End::Spawn(error) => {
-            return Err(StructuralError::other(format!("ast-grep failed to launch: {error}")));
+            return Err(StructuralError::other(format!(
+                "ast-grep failed to launch: {error}"
+            )));
         }
         End::Supervise(error) => {
-            return Err(StructuralError::other(format!("ast-grep supervision failed: {error}")));
+            return Err(StructuralError::other(format!(
+                "ast-grep supervision failed: {error}"
+            )));
         }
         End::Cancelled => return Err(StructuralError::other("ast-grep was cancelled")),
         End::TimedOut => {
@@ -180,9 +183,9 @@ fn map_run(run: thegn_proc::Run, timeout: Duration) -> Result<Vec<u8>, Structura
         Leader::ReapFailed(error) => Err(StructuralError::other(format!(
             "ast-grep could not be reaped: {error}"
         ))),
-        Leader::Detached | Leader::NotSpawned => Err(StructuralError::other(
-            "ast-grep process was not reaped",
-        )),
+        Leader::Detached | Leader::NotSpawned => {
+            Err(StructuralError::other("ast-grep process was not reaped"))
+        }
     }
 }
 
@@ -302,19 +305,12 @@ mod tests {
     #[test]
     fn bounded_run_maps_timeout_and_output_limit() {
         let timeout = Duration::from_secs(10);
-        let timed_out = map_run(
-            run_with(End::TimedOut, Leader::NotSpawned, b""),
-            timeout,
-        )
-        .unwrap_err();
+        let timed_out =
+            map_run(run_with(End::TimedOut, Leader::NotSpawned, b""), timeout).unwrap_err();
         assert!(timed_out.message.contains("timed out after 10.000s"));
 
         let capped = map_run(
-            run_with(
-                End::OutputLimit(Which::Stdout),
-                Leader::NotSpawned,
-                b"",
-            ),
+            run_with(End::OutputLimit(Which::Stdout), Leader::NotSpawned, b""),
             timeout,
         )
         .unwrap_err();
@@ -332,8 +328,7 @@ mod tests {
 
     #[test]
     fn bounded_run_rejects_stdout_over_8_mib_through_capture() {
-        let Some(mut command) =
-            crate::platform::gate_test_shell("head -c 10000000 /dev/zero")
+        let Some(mut command) = crate::platform::gate_test_shell("head -c 10000000 /dev/zero")
         else {
             return;
         };
@@ -432,23 +427,19 @@ mod tests {
         std::fs::create_dir(&alias_dir).unwrap();
         let newgrp = shadow_dir.join("newgrp");
         std::fs::write(&newgrp, b"").unwrap();
-        crate::platform::symlink_file_for_test(
-            &cwd.join(&newgrp),
-            &shadow_dir.join("sg"),
-        )
-        .unwrap();
+        crate::platform::symlink_file_for_test(&cwd.join(&newgrp), &shadow_dir.join("sg")).unwrap();
 
         assert_eq!(resolve_binary([shadow_dir.clone()]), None);
 
         let ast_grep = alias_dir.join("ast-grep-bin");
         std::fs::write(&ast_grep, b"").unwrap();
-        crate::platform::symlink_file_for_test(
-            &cwd.join(&ast_grep),
-            &alias_dir.join("sg"),
-        )
-        .unwrap();
+        crate::platform::symlink_file_for_test(&cwd.join(&ast_grep), &alias_dir.join("sg"))
+            .unwrap();
         let expected = std::fs::canonicalize(cwd.join(&alias_dir).join("sg")).unwrap();
-        assert_eq!(resolve_binary([shadow_dir, alias_dir]), expected.to_str().map(str::to_owned));
+        assert_eq!(
+            resolve_binary([shadow_dir, alias_dir]),
+            expected.to_str().map(str::to_owned)
+        );
     }
 
     #[test]

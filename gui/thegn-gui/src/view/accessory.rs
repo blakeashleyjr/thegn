@@ -14,7 +14,7 @@ use crate::ui::zone::{BuildCx, Placement, Zone};
 #[derive(Default)]
 pub struct TouchAccessory;
 
-const KEYS: [(TouchKey, &str); 7] = [
+const KEYS: [(TouchKey, &str); 8] = [
     (TouchKey::Escape, "Esc"),
     (TouchKey::Control, "Ctrl"),
     (TouchKey::Tab, "Tab"),
@@ -22,6 +22,7 @@ const KEYS: [(TouchKey, &str); 7] = [
     (TouchKey::Down, "↓"),
     (TouchKey::Up, "↑"),
     (TouchKey::Right, "→"),
+    (TouchKey::Paste, "Paste"),
 ];
 
 fn owns(hit: Hit) -> bool {
@@ -60,7 +61,7 @@ impl Zone for TouchAccessory {
         let mut widths: Vec<f32> = KEYS
             .iter()
             .map(|(key, _)| {
-                p.px(if *key == TouchKey::Control {
+                p.px(if matches!(key, TouchKey::Control | TouchKey::Paste) {
                     size::TOUCH_MOD_W
                 } else {
                     size::TOUCH_KEY_W

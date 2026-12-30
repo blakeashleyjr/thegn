@@ -6,6 +6,20 @@ Define shared provider behavior for issue listings, reads and writes.
 
 ## Requirements
 
+### Requirement: Daemon issue operations use live issue configuration
+
+Daemon issue operations SHALL use the latest admitted configuration after a
+configuration reload, including issue accounts, credential references, and
+repo overlays. A failed reload SHALL leave the last admitted issue
+configuration in effect.
+
+#### Scenario: An edited tracker credential is used after daemon reload
+
+- **WHEN** a daemon admits a configuration reload that changes an issue
+  account's credential reference
+- **THEN** subsequent issue operations use the new reference without requiring
+  a daemon restart
+
 ### Requirement: The issues panel reflects effective repo and plugin providers
 
 The issues panel SHALL report issues as configured when the active repository's
@@ -315,6 +329,24 @@ SHALL be resolved to the provider's issue id before the create mutation.
 - **WHEN** a caller requests a label that does not exist in the configured
   Linear account
 - **THEN** creation returns an error before sending the create mutation
+
+### Requirement: Linear issues accept comments
+
+The Linear provider SHALL post comments on an issue named by its identifier and
+SHALL report the comment capability. The issue identifier and comment body SHALL
+be sent as GraphQL variables. The provider SHALL return an error when Linear
+does not confirm that the comment was created.
+
+#### Scenario: Comment on a Linear issue
+
+- **WHEN** a caller posts a comment on `linear:ABC-123`
+- **THEN** the provider creates the comment on issue `ABC-123` with the body
+  unchanged
+
+#### Scenario: Linear does not confirm the comment
+
+- **WHEN** Linear answers the comment mutation with an error or without success
+- **THEN** the caller receives an error instead of a posted confirmation
 
 ### Requirement: Router reads validate tracker identity per row and per request
 
