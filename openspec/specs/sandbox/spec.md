@@ -2363,7 +2363,15 @@ and runs it with `/bin/sh`. User data embedded in a POSIX shell script MUST NOT
 be parsed by the remote login shell on these command surfaces. Native SSH
 bridge startup and SSH-backed resident bridge argv are outside this requirement.
 The wrapper SHALL leave the SSH stdin stream available to commands that read
-input.
+input. SSH placement control commands SHALL extend PATH with the same shared
+directories as the runtime probe before running the command.
+
+#### Scenario: Container control finds the runtime the probe found
+
+- **WHEN** a remote host has podman only in a shared PATH directory such as
+  `/opt/homebrew/bin`, which its non-interactive SSH PATH lacks
+- **THEN** the runtime probe reports podman present and the following inspect
+  and run commands execute that same podman
 
 #### Scenario: Hostile git metadata stays an argument on a fish host
 
