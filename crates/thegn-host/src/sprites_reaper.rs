@@ -447,10 +447,7 @@ pub(crate) struct AccountListing<'a> {
 /// a sprite of another configured version than the account it is under: that
 /// version lists a sprite of its name, or its listing is incomplete (pure).
 /// Reason to leave the record alone, never proof that it is that version's.
-pub(crate) fn may_be_another_versions(
-    record: &VpsRecord,
-    accounts: &[AccountListing<'_>],
-) -> bool {
+pub(crate) fn may_be_another_versions(record: &VpsRecord, accounts: &[AccountListing<'_>]) -> bool {
     ledger::is_unresolved(record)
         && record.state != "disowned"
         && accounts.iter().any(|account| {
@@ -642,13 +639,7 @@ pub(crate) fn pass(
         };
         let by_name: BTreeMap<&str, &SandboxInfo> =
             rows.iter().map(|row| (row.id.as_str(), row)).collect();
-        let gone = gone_with_account(
-            &owned.recorded,
-            &by_name,
-            &views,
-            now_ms,
-            stale_create_secs,
-        );
+        let gone = gone_with_account(&owned.recorded, &by_name, &views, now_ms, stale_create_secs);
         let account_changed = gone.is_some();
         if let Some(gone) = gone {
             summary.account_changes.push(AccountChange {

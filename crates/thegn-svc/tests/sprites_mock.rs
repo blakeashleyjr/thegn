@@ -1617,10 +1617,7 @@ fn versioned_scope() -> OwnerScope {
 
 /// Write `name`'s record as a build from before the account named the API
 /// version did, and return it.
-fn write_older_record(
-    ledger: &std::path::Path,
-    name: &str,
-) -> thegn_svc::vps::registry::VpsRecord {
+fn write_older_record(ledger: &std::path::Path, name: &str) -> thegn_svc::vps::registry::VpsRecord {
     use thegn_svc::vps::registry;
     thegn_svc::sprites::ledger::adopt_at(ledger, &scope(), name, 0).unwrap();
     let mut record = registry::read_checked_at(ledger, name).unwrap().unwrap();
