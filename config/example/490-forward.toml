@@ -317,6 +317,8 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # `thegn env reap --provider sprites`; it is enforced in the background only
 # # with lifetime_reap = true (below).
 # # max_lifetime_secs = 0    # lifetime ceiling in seconds (0 = none)
+# # job_attempt_deadline_secs = 0   # job runner only; 0 = inherit [jobs] attempt_deadline_secs
+# # job_transfer_budget_secs = 0    # job runner only; 0 = inherit [jobs] transfer_budget_secs
 # # lifetime_reap = false    # opt-in: destroy sprites thegn created (or adopted
 # #                          #   with `thegn env adopt`) once older than
 # #                          #   max_lifetime_secs, in the background while a
@@ -536,7 +538,9 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # auto_provision = false
 # # max_instances = 5
 # # max_lifetime_secs = 0
-# # Org defaults to "personal"; non-personal orgs are a follow-up config addition.
+# # org = ""                       # Fly org slug; "" ⇒ "personal"
+# # graphql_url = ""               # "" ⇒ https://api.fly.io/graphql (IP allocation);
+# #                                #   set it with a custom api_base, https only
 #
 # ── machine0 VMs (MCP-native — NO `machine0` CLI binary) + NixOS ────────────
 # machine0 (https://machine0.io) is a cloud-VM platform driven entirely through
@@ -634,8 +638,10 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # max_lifetime_secs = 0                 # lifetime ceiling (0 ⇒ 24h for vercel, never
 # #                                       #   unbounded): the reaper STOPS the sandbox,
 # #                                       #   and deletes it 7 days later
+# # job_attempt_deadline_secs = 0         # job runner only; 0 = inherit [jobs] attempt_deadline_secs
+# # job_transfer_budget_secs = 0          # job runner only; 0 = inherit [jobs] transfer_budget_secs
 # # auto_provision = false                # create the sandbox on first open if missing
-# model_credentials = "none"   # none | upload (vercel: tmpfs login; sprites: forward creds; unset sprites = forward) | proxy, inject (refused)
+# model_credentials = "none"   # none | upload (vercel: tmpfs login; sprites: forward creds) | proxy, inject (refused); an explicit "none" withholds host model keys and agent logins on every provider; unset keeps the default (sprites: forward after consent; other kinds: forward)
 # interactive_host_suffixes = []   # empty = vercel.run, vercel.sh, vercel.com
 # egress = "deny"   # vercel sandbox network: deny (default) | registries (deny + crates.io, npm, PyPI, GitHub) | allow-all
 # egress_allow = []   # extra hosts for deny/registries, e.g. ["example.com", "*.cdn.example.org"]

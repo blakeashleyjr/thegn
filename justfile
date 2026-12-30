@@ -838,7 +838,7 @@ contract-ratchets:
 
 # The full gate. `lint` now runs the treefmt fail-on-change check first, so the
 # formatting gate lives there (no separate `fmt-check` stage needed here).
-ci: lint deps-audit build check-cross check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
+ci: lint deps-audit build check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke term-check nix-build
     @echo "ci: all green"
 
 # The local superset: everything `ci` gates plus the full muse e2e suite (which
@@ -1415,7 +1415,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell

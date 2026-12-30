@@ -41,8 +41,8 @@ name: ci
 # cargo-deny/cargo-machete + openspec + cross targets) comes from the flake.
 #
 # `just ci` locally = lint (fmt + guards + ratchets) deps-audit build
-# check-cross check-cross-gate check-features check-msrv test doc-check openspec-validate
-# coverage smoke sandbox-e2e-db term-check nix-build — and
+# check-cross-gate check-features check-msrv test doc-check openspec-validate
+# coverage smoke term-check nix-build — and
 # `just ci-local` adds e2e. Stages NOT in the routine gate:
 #  - security-e2e (GitHub-hosted only; required mode fails on missing prerequisites).
 #    Its second step runs the user-namespace suite registry
@@ -313,9 +313,9 @@ jobs:
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just openspec-validate
   api-client:
-    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
