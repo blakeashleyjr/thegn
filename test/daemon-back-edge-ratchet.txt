@@ -83,6 +83,9 @@ crates/thegn-host/src/daemon/record.rs
 crates/thegn-host/src/daemon/search_rows.rs
 crates/thegn-host/src/daemon/seatbelt_log.rs
 crates/thegn-host/src/daemon/service.rs
+# THE-4491 moved these existing back edges out of daemon/service.rs; this adds
+# no new edge.
+crates/thegn-host/src/daemon/service/dispatch.rs
 crates/thegn-host/src/daemon/session.rs
 crates/thegn-host/src/daemon/share_service.rs
 crates/thegn-host/src/daemon/share_service_tests.rs
