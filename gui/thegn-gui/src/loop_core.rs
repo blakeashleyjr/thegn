@@ -40,6 +40,9 @@ pub enum PresentFailure {
     Occluded,
     /// The device ran out of memory. Not recoverable by waiting.
     OutOfMemory,
+    /// The GPU device is gone (driver reset, GPU removed, `device.destroy()`);
+    /// the device, surface and every GPU resource must be recreated.
+    DeviceLost,
     /// No texture, reason not reported (the renderer's `acquire` collapses
     /// every failure to `None`): treated as a transient timeout.
     Unavailable,
@@ -50,6 +53,9 @@ pub enum PresentFailure {
 pub enum PresentOutcome {
     /// The frame is on screen.
     Presented,
+    /// The frame is on screen, but the surface reported it suboptimal:
+    /// reconfigure before the next present.
+    Suboptimal,
     /// Nothing was shown; the damage must be retried.
     Failed(PresentFailure),
 }
@@ -68,6 +74,8 @@ pub enum FailureAction {
     WaitVisible,
     /// Give up: the process cannot continue.
     Exit,
+    /// Drop the device and recreate it (see [`LoopCore::take_rebuild`]).
+    Rebuild,
 }
 
 /// The policy table for [`PresentFailure`].
@@ -81,6 +89,7 @@ pub fn failure_action(f: PresentFailure) -> FailureAction {
         }
         PresentFailure::Occluded => FailureAction::WaitVisible,
         PresentFailure::OutOfMemory => FailureAction::Exit,
+        PresentFailure::DeviceLost => FailureAction::Rebuild,
     }
 }
 
@@ -146,7 +155,8 @@ pub trait Painter {
         }
     }
     /// Reconfigure the surface (after [`PresentFailure::Outdated`] or
-    /// [`PresentFailure::Lost`]).
+    /// [`PresentFailure::Lost`], or after a [`PresentOutcome::Suboptimal`]
+    /// frame).
     fn reconfigure(&mut self) {}
 }
 
@@ -216,6 +226,8 @@ pub struct LoopCore {
     retry: Retry,
     deferral_streak: u32,
     fatal: Option<String>,
+    rebuild: bool,
+    notice: Option<String>,
 }
 
 impl LoopCore {
@@ -249,6 +261,16 @@ impl LoopCore {
     /// A fatal condition the shell must exit on (and report), once.
     pub fn take_fatal(&mut self) -> Option<String> {
         self.fatal.take()
+    }
+
+    /// Whether the shell must recreate the graphics device and resources.
+    pub fn take_rebuild(&mut self) -> bool {
+        std::mem::take(&mut self.rebuild)
+    }
+
+    /// Take a one-time notice for the user.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// Pane output arrived (paced and coalesced, not immediate).
@@ -334,7 +356,7 @@ impl LoopCore {
     /// After a failed present this never returns `Now` before the retry
     /// backoff has elapsed, however many times it is asked.
     pub fn schedule(&mut self, now: Instant) -> Pace {
-        if self.redraw_pending {
+        if self.redraw_pending || self.rebuild {
             return Pace::Idle;
         }
         let pace = self.pacer.decide(self.urgency(), now);
@@ -386,6 +408,9 @@ impl LoopCore {
     /// an expose). Runs the plan and drives the painter.
     pub fn frame(&mut self, now: Instant, painter: &mut dyn Painter) -> RenderPlan {
         self.redraw_pending = false;
+        if self.rebuild {
+            return RenderPlan::Skip;
+        }
         if self.pacer.hidden() {
             // Keep the damage; draw when visible again.
             return RenderPlan::Skip;
@@ -435,29 +460,38 @@ impl LoopCore {
             self.retry.reconfigure = false;
             painter.reconfigure();
         }
-        match painter.present_outcome() {
-            PresentOutcome::Presented => {
+        let outcome = painter.present_outcome();
+        match outcome {
+            PresentOutcome::Presented | PresentOutcome::Suboptimal => {
                 self.counters.presents += 1;
                 self.damage.clear();
                 self.urgency_input = false;
                 self.pacer.presented(now);
                 self.retry.reset();
+                // After the reset, which clears the flag.
+                self.retry.reconfigure = outcome == PresentOutcome::Suboptimal;
             }
             PresentOutcome::Failed(f) => self.present_failed(f, now),
         }
         p
     }
 
-    /// Book a failed present: keep the damage, mark the scene current (the
-    /// retry only presents), and arm the backoff.
+    /// Book a failed present, keeping its damage for a retry or rebuild.
     fn present_failed(&mut self, f: PresentFailure, now: Instant) {
         self.counters.present_failures += 1;
+        if failure_action(f) == FailureAction::Rebuild {
+            self.rebuild = true;
+            self.retry.scene_current = false;
+            self.urgency_input = false;
+            return;
+        }
         self.retry.scene_current = true;
         self.retry.failures += 1;
         // A failed frame is no longer input-urgent: whatever is drawn next
         // is paced by the backoff, never by "now".
         self.urgency_input = false;
         match failure_action(f) {
+            FailureAction::Rebuild => unreachable!("handled above"),
             FailureAction::Exit => {
                 self.fatal = Some(format!(
                     "the GPU ran out of memory presenting a frame ({f:?}); exiting"
@@ -468,7 +502,14 @@ impl LoopCore {
             FailureAction::WaitVisible => {}
         }
         if self.retry.failures > MAX_RETRIES {
-            self.retry.stalled = true;
+            if !self.retry.stalled {
+                self.notice = Some(format!(
+                    "the window stopped drawing: the GPU failed to present {} times ({f:?}); \
+                     move, resize or refocus the window to retry",
+                    self.retry.failures
+                ));
+                self.retry.stalled = true;
+            }
             log::error!(
                 "present failed {} times in a row ({f:?}); waiting for a window event",
                 self.retry.failures
@@ -494,6 +535,8 @@ mod tests {
         reconfigures: u32,
         /// While set, every present fails with this.
         fail: Option<PresentFailure>,
+        /// While set, every present succeeds but reports suboptimal.
+        suboptimal: bool,
     }
     impl Painter for Mock {
         fn rebuild_full(&mut self) {
@@ -512,7 +555,11 @@ mod tests {
                 Some(f) => PresentOutcome::Failed(f),
                 None => {
                     self.presents += 1;
-                    PresentOutcome::Presented
+                    if self.suboptimal {
+                        PresentOutcome::Suboptimal
+                    } else {
+                        PresentOutcome::Presented
+                    }
                 }
             }
         }
@@ -698,6 +745,9 @@ mod tests {
             gaps[2..].iter().all(|g| *g == Duration::from_secs(1)),
             "{gaps:?}"
         );
+        let notice = c.take_notice().expect("stall notice");
+        assert!(notice.contains("stopped drawing"));
+        assert_eq!(c.take_notice(), None, "reported once");
         // A window event lifts the stall and the frame goes out.
         m.fail = None;
         c.geometry();
@@ -705,6 +755,30 @@ mod tests {
         c.frame(end, &mut m);
         assert_eq!(c.counters().presents, 1);
         assert!(!c.pending());
+    }
+
+    #[test]
+    fn device_loss_requests_a_rebuild_not_a_stall() {
+        let mut c = core();
+        let mut m = Mock {
+            fail: Some(PresentFailure::DeviceLost),
+            ..Mock::default()
+        };
+        let now = Instant::now();
+        c.input([1]);
+        drive(&mut c, &mut m, now, Duration::from_secs(60));
+        assert!(c.take_rebuild());
+        assert!(!c.take_rebuild());
+        assert_eq!(c.take_notice(), None);
+
+        c.resume();
+        c.geometry();
+        m.fail = None;
+        let next = now + Duration::from_secs(60);
+        assert_eq!(c.schedule(next), Pace::Now);
+        c.frame(next, &mut m);
+        assert_eq!(c.counters().presents, 1);
+        assert!(m.full >= 1, "the scene must be rebuilt for the new device");
     }
 
     #[test]
@@ -790,6 +864,7 @@ mod tests {
         );
         assert_eq!(failure_action(Occluded), FailureAction::WaitVisible);
         assert_eq!(failure_action(OutOfMemory), FailureAction::Exit);
+        assert_eq!(failure_action(DeviceLost), FailureAction::Rebuild);
         assert_eq!(retry_delay(1, Timeout), Duration::from_millis(16));
         assert_eq!(
             retry_delay(1, Occluded),
@@ -819,6 +894,32 @@ mod tests {
         c.schedule(t1);
         c.frame(t1, &mut m);
         assert_eq!((m.reconfigures, c.counters().presents), (1, 1));
+    }
+
+    #[test]
+    fn a_suboptimal_present_reconfigures_once_before_the_next() {
+        let mut c = core();
+        let mut m = Mock {
+            suboptimal: true,
+            ..Mock::default()
+        };
+        let t0 = Instant::now();
+        c.input([1]);
+        c.schedule(t0);
+        c.frame(t0, &mut m);
+        assert_eq!((m.reconfigures, c.counters().presents), (0, 1));
+        assert!(!c.pending(), "the frame is on screen");
+        m.suboptimal = false;
+        let t1 = t0 + Duration::from_millis(16);
+        c.input([1]);
+        c.schedule(t1);
+        c.frame(t1, &mut m);
+        assert_eq!((m.reconfigures, c.counters().presents), (1, 2));
+        let t2 = t1 + Duration::from_millis(16);
+        c.input([1]);
+        c.schedule(t2);
+        c.frame(t2, &mut m);
+        assert_eq!((m.reconfigures, c.counters().presents), (1, 3));
     }
 
     #[test]
@@ -997,6 +1098,41 @@ mod tests {
         assert_eq!(c.schedule(t), Pace::Now);
         c.frame(t, &mut m);
         assert_eq!(m.presents, 2);
+    }
+
+    #[test]
+    fn a_stale_60hz_rate_halves_144hz_vsync_until_the_rate_is_re_read() {
+        let mut p = FramePacer::default();
+        p.set_refresh_millihertz(Some(60_000));
+        let mut c = LoopCore::new(p);
+        c.clock = FrameClock::Vsync;
+        let mut m = Mock::default();
+        let tick = Duration::from_secs_f64(1.0 / 144.0);
+        let t0 = Instant::now();
+        c.damage_panes([1]);
+        c.schedule(t0);
+        c.frame(t0, &mut m);
+        let mut now = t0;
+        let run_callbacks = |c: &mut LoopCore, m: &mut Mock, now: &mut Instant, n: u32| {
+            for _ in 0..n {
+                *now += tick;
+                c.damage_panes([1]);
+                assert_eq!(c.schedule(*now), Pace::Now);
+                c.frame(*now, m);
+            }
+        };
+        let before = m.presents;
+        run_callbacks(&mut c, &mut m, &mut now, 20);
+        assert_eq!(
+            m.presents - before,
+            10,
+            "60 Hz presents every other callback"
+        );
+        assert_eq!(c.counters().deferred, 10);
+        c.pacer.set_refresh_millihertz(Some(144_000));
+        let before = m.presents;
+        run_callbacks(&mut c, &mut m, &mut now, 20);
+        assert_eq!(m.presents - before, 20, "144 Hz presents every callback");
     }
 
     #[test]

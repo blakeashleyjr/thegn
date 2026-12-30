@@ -5,6 +5,8 @@
 //! Stub created by the b152 spine (lane 1); b152 lane 2 owns this file after it.
 
 pub(crate) mod group;
+#[cfg(test)]
+pub(crate) mod keychain;
 pub(crate) mod launch;
 pub(crate) mod login;
 pub(crate) mod mcp;
@@ -17,6 +19,21 @@ pub(crate) mod wake;
 #[allow(dead_code, reason = "consumed by later b152 lanes")]
 pub(crate) fn enabled(cfg: &thegn_core::config::Config) -> bool {
     cfg.lead.is_some()
+}
+
+/// Whether the stable channel clamp removed `[lead]` from this runtime config.
+/// Reads the admitted source generation, not the cumulative clamp record, so a
+/// reload that deletes `[lead]` stops reporting it as clamped.
+pub(crate) fn clamped_off(runtime: &thegn_core::config::Config) -> bool {
+    clamped_off_with(
+        enabled(runtime),
+        thegn_core::channel::Feature::Lead.allowed_in(crate::channel_state::current()),
+        crate::config_startup::display().is_some_and(|admitted| enabled(admitted.config())),
+    )
+}
+
+fn clamped_off_with(runtime_has_lead: bool, allowed: bool, source_has_lead: bool) -> bool {
+    !runtime_has_lead && !allowed && source_has_lead
 }
 
 /// One-line explanation shown on the sidebar when Lead cannot be launched.
@@ -41,10 +58,7 @@ fn disabled_reason_with(
     channel: thegn_core::channel::Channel,
     sandbox: impl FnOnce() -> Result<(), String>,
 ) -> Option<String> {
-    let preview = cfg.lead.as_ref().is_some_and(|lead| lead.preview);
-    if !(thegn_core::channel::Feature::Lead.allowed_in(channel)
-        || channel == thegn_core::channel::Channel::Stable && preview)
-    {
+    if !thegn_core::channel::lead_enabled(cfg, channel) {
         return Some("disabled on stable; press Alt i to set up the preview".into());
     }
     if let Err(reason) = sandbox() {
@@ -58,6 +72,31 @@ fn disabled_reason_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clamped_off_only_when_source_had_lead_and_channel_disallows() {
+        for runtime in [false, true] {
+            for allowed in [false, true] {
+                for source in [false, true] {
+                    assert_eq!(
+                        super::clamped_off_with(runtime, allowed, source),
+                        (runtime, allowed, source) == (false, false, true),
+                        "runtime={runtime} allowed={allowed} source={source}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lead_docs_do_not_force_the_dev_channel() {
+        for doc in [
+            include_str!("../../../../docs/help/lead.md"),
+            include_str!("../../../../extensions/skills/lead/SKILL.md"),
+        ] {
+            assert!(!doc.contains("THEGN_CHANNEL=dev"));
+        }
+    }
+
     #[test]
     fn sidebar_readiness_does_not_require_an_external_network_tool() {
         let reason = super::disabled_reason(&thegn_core::config::Config::default());

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-3133",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "add-relay-capable-iroh-control"
+  ]
+}

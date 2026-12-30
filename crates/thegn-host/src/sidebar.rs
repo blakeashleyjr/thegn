@@ -523,7 +523,7 @@ pub struct SidebarStatus {
     pub zones: crate::chrome::ZoneCatalog,
     /// Zone names that have no `[zone.<name>]` config policy (chip shows `!`).
     pub zones_unpoliced: std::collections::BTreeSet<String>,
-    /// The Lead indicator's facts (batch 180), gathered off-loop by `lead::status::gather`. None without `[lead]`, on stable, or under the e2e freeze. In `PartialEq`, so a change repaints (model_eq.rs:123).
+    /// The Lead indicator's facts (batch 180), gathered off-loop by `lead::status::gather_local`. None without `[lead]` or under the e2e freeze; `Disabled` when the stable channel clamped `[lead]` off. In `PartialEq`, so a change repaints (model_eq.rs:123).
     pub lead: Option<thegn_core::lead_bar::LeadBar>,
     pub lead_local: Option<thegn_core::lead_bar::LeadLocal>,
     pub git: std::collections::BTreeMap<String, GitGlyphs>,
@@ -3204,6 +3204,7 @@ mod tests {
             approvals: Some(0),
             first_request: None,
             lanes: None,
+            all_lanes: None,
             spawns: None,
             last: None,
             last_age: None,

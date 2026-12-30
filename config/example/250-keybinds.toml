@@ -1,0 +1,251 @@
+[keybinds]
+# new-worktree = "Alt w"
+# toggle-sidebar = "Alt s"
+# switch-font = "Alt f"  # opens the realtime font picker (alacritty profile)
+# attention-next = "Alt a"  # jump to the next worktree that needs you (default)
+# Multi-key sequences (a leader chord) are supported: bind a space-separated
+# sequence and a which-key popup lists the next keys after you press the prefix.
+# Use "Space"/"leader" for the space key. Sequences are safest in the modal
+# vim/emacs modes (in the default mode a bare-key prefix would be intercepted
+# before reaching the focused pane), e.g.:
+# [keybinds.vim_normal]
+# new-worktree = "Space g w"   # press Space, then g, then w
+# Sidebar navigation (global):
+#   Alt ↑/↓        move to the pane above/below; at the top/bottom pane, cycle
+#                  worktrees WITHIN the current project (in the TERMINALS
+#                  region, cycles terminals within the host). Never focuses
+#                  chrome — that is Ctrl ↑/↓.
+#   Alt ←/→        move to the pane left/right; at the pane edge, cycle tabs
+#                  within the active worktree. Never focuses chrome (Ctrl ←/→).
+#   Shift+Alt ↑/↓  switch to the previous/next *project* (a real context
+#                  switch); at the boundary it overflows into the TERMINALS
+#                  region (and its host groups) and wraps back around
+#   Alt+`          toggle between the projects and TERMINALS regions, restoring
+#                  the last item you were on in each
+#   Alt+1..9       jump straight to the worktree at that slot in visible order
+#   Ctrl+1..9      jump straight to the project at that slot in visible order
+#                  (the Alt/Ctrl digit hints are revealed on the rows while the
+#                  sidebar is focused — Alt+s — and shown in the Ctrl+K menu)
+#   Ctrl+Alt ↑/↓   *reorder* (move) the selected item: the project under the
+#                  sidebar cursor if the sidebar is focused, else the active
+#                  worktree within its project
+# Projects and worktrees keep the order you set; cycle worktree sort modes
+# with `s` while the sidebar is focused.
+# prev-project = "Shift Alt Up"
+# next-project = "Shift Alt Down"
+# toggle-region = "Alt `"          # bounce between projects and terminals
+# summon-project-1 = "Ctrl 1"      # …through summon-project-9 = "Ctrl 9"
+# summon-worktree-1 = "Alt 1"      # …through summon-worktree-9 = "Alt 9"
+# summon-pin-1 = "Ctrl Alt 1"      # …through summon-pin-9 = "Ctrl Alt 9"
+# move-item-up = "Ctrl Alt Up"     # (legacy id move-worktree-up still works)
+# move-item-down = "Ctrl Alt Down"
+
+# You can also scope rebinds to a specific mode:
+[keybinds.vim_normal]
+# focus-down = "J"
+
+[keybinds.emacs]
+# quit = "Ctrl x q"
+
+# Define your own actions — a chord bound to either a shell command (`run`) or
+# a built-in composite operation (`action` + `params`). Exactly one of `run` /
+# `action` is required. `menu = true` surfaces it in the Cmd+K palette.
+# [[actions]]
+# name = "deploy"
+# key = "Alt D"
+# run = "just deploy"
+# menu = true
+# hint = "deploy"        # short statusbar hint (defaults to `name`)
+
+# Composite actions invoke a built-in operation in-process. A shell `run`
+# launches as a detached command with terminal stdin, stdout and stderr
+# disconnected. Supported `action`s:
+#
+#   new-worktree — create a worktree non-interactively (the Alt+w wizard,
+#     headless). params: `name` (a tail, or omit/"random" for an adjective-noun
+#     name), `sandbox` (auto | podman-rootless | podman-rootful | docker |
+#     bwrap | host; default = your configured default backend), `agent`
+#     (shell | an [[agents]]/[[tools]] name; default = shell), `base` (source
+#     ref; default = configured/auto base).
+#
+#   new-pane — spawn a pane in the active tab. params: `run` (command via your
+#     shell; omit for an interactive shell), `placement` (down | right; default
+#     right), `cwd` (worktree | active; default active).
+#
+#   file-worktree — move the active worktree into a sidebar folder, creating the
+#     folder if it doesn't exist yet. params: `folder` (required, the folder
+#     name). Bind one per folder you sort into; firing again files into the same
+#     folder (no duplicates). The interactive picker is `move-worktree-to-folder`
+#     (bindable / in the palette) when you'd rather choose or name a folder.
+#     Every folder named by a file-worktree action surfaces automatically as a
+#     destination — in that picker, in the Cmd-K palette ("File into: <name>"),
+#     and in the which-key popup — even before anything has been filed there.
+#
+# A scratch worktree on bwrap with a shell, no prompts:
+# [[actions]]
+# name = "scratch-shell"
+# key = "Alt N"
+# action = "new-worktree"
+# params = { sandbox = "bwrap", agent = "shell" }
+# menu = true
+#
+# A pane tailing the dev log, split to the right:
+# [[actions]]
+# name = "logs-pane"
+# key = "Alt L"
+# action = "new-pane"
+# params = { run = "tail -f log/dev.log", placement = "right" }
+#
+# File the active worktree into a named folder (leader: Alt-m-f, then a letter):
+# [[actions]]
+# name = "File: Ready to merge"
+# key = "Alt m f r"
+# action = "file-worktree"
+# params = { folder = "Ready to merge" }
+# menu = true
+# [[actions]]
+# name = "File: PRing"
+# key = "Alt m f p"
+# action = "file-worktree"
+# params = { folder = "PRing" }
+# menu = true
+
+# Keybind profiles: a named layer selected by `profile = "<name>"` (or the
+# THEGN_PROFILE env var / --profile flag). Applied *under* [keybinds], so a
+# global rebind still wins. `default_mode` sets the host mode on launch. The
+# names `vim`/`emacs` also start in the matching mode without an explicit
+# default_mode. For the full keybinding cheatsheet, focus the panel and press 9.
+# profile = "vim"
+# [profiles.vim]
+# default_mode = "vim-normal"
+# [profiles.vim.keybinds]
+# focus-down = "j"
+
+# ── Profiles: whole-process firewall (H) ────────────────────────────────────
+# `thegn --profile work` (or THEGN_PROFILE=work) runs a NAMED profile — a
+# whole-process work/personal firewall. A named profile reroots its own world
+# under ~/.thegn/profiles/<name>/: separate state DB + logs, its own worktrees
+# dir, and profile-scoped credentials (GIT_CONFIG_GLOBAL / GH_CONFIG_DIR /
+# GNUPGHOME under the profile, forge tokens dropped so they can't cross profiles;
+# GIT_SSH_COMMAND pinned with IdentitiesOnly=yes only when profiles/<name>/ssh/id
+# exists). The DEFAULT profile keeps today's shared paths untouched — no
+# migration. A named profile also loads an optional full-config overlay from the
+# REAL config home (never rerooted) at <XDG_CONFIG_HOME>/thegn/profiles/<name>/
+# config.toml, layered below env/`--set`. Switch/launch with Ctrl+Alt+g (spawns a
+# new terminal window running thegn --profile=<name>); one advisory window per
+# profile (a second is warned-about, not refused — profile DBs are WAL-safe).
+# At startup, a named profile also unsets known credential environment families
+# from the thegn process (including model, cloud and package tokens); SSH_AUTH_SOCK
+# remains only when profiles/<name>/ssh/id exists, with GIT_SSH_COMMAND pinned to
+# that key. The profile git/gh/gnupg directories are mounted read-only in
+# sandboxes; a pane that must write them (for example `gh auth login` or GnuPG
+# signing) needs an explicit `[sandbox] mounts` grant. Startup refuses when the
+# profile state or credential directories cannot be created. Startup also
+# refuses if `ssh/id` exists but is not an owner-only (chmod 600) regular file.
+#
+# CAVEAT: the firewall is only as strong as the loosest sandbox setting —
+# `[sandbox] file_access = "all"`, `network = "host"`, or SSH agent forwarding
+# defeat credential isolation.
+#
+# Switcher order: the profile switcher (Ctrl+Alt+g) lists profiles in a
+# user-controlled order. Reorder the highlighted profile with Ctrl+Alt+↑/↓ while
+# the switcher is open; the order is saved to the shared, never-rerooted
+# ~/.config/thegn/profiles-order.json (so every profile's window agrees on it).
+# The optional seed below is used only until that sidecar exists; names in
+# neither are appended alphabetically.
+# profile_order = ["personal", "school", "work"]
+
+# ── Identities: decoupled, per-tool credentials (H/AU) ───────────────────────
+# A named identity is a REUSABLE set of per-tool credential locations that a
+# profile or a bundle references by name — each tool assignable INDEPENDENTLY
+# (mix-and-match: git from one identity, gh from another, gpg shared). Any field
+# is optional; a tool an identity leaves unset falls through to a less specific
+# layer and finally the profile-root default. Switch the active identity at the
+# focused scope from the palette ("switch identity"); it takes effect for panes
+# spawned afterward. Forge tokens are never set by an identity (they stay
+# firewalled), and an SSH key is pinned with IdentitiesOnly=yes.
+# [identities.school]
+# accounts    = { claude = "school" }     # per-provider agent account
+# [identities.school.git]
+# config  = "~/.config/git/school"        # → GIT_CONFIG_GLOBAL
+# ssh_key = "~/.ssh/id_school"            # → GIT_SSH_COMMAND -i … -o IdentitiesOnly=yes
+# [identities.school.gh]
+# config  = "~/.config/gh-school"         # → GH_CONFIG_DIR
+# [identities.school.gpg]
+# home    = "~/.gnupg"                   # → GNUPGHOME (shared)
+# [identities.school.signing]             # commit signing bound to this identity
+# format  = "ssh"                        # "openpgp" (default) or "ssh" → gpg.format
+# key     = "~/.ssh/id_school.pub"        # → user.signingKey (ssh key path, or a
+#                                        #   GPG key id for format = "openpgp")
+# # This block is parsed and validated, but is not yet applied to panes or git
+# # commands (runtime binding is tracked by THE-149). Commits follow the
+# # repository/global git signing config today.
+#
+# Reference an identity from a profile (its firewall base) or a bundle (soft,
+# per-scope; overrides the profile base, and the bundle's own env/config_dirs
+# override the referenced identity):
+# [profiles.school]
+# identity = "school"
+# [bundle.work]
+# identity = "school"
+
+# ── Credential broker ────────────────────────────────────────────────────────
+# Custody + policy for thegn-managed secret material (THE-66). Every field has a
+# safe default, so an absent [credentials] table is the tightened default posture
+# described below. Prefer SecretRefs (`keyring:<account>` / `env:VAR` /
+# `file:PATH`) for every secret field; store a value with `thegn secret set
+# <name>` (reads stdin, prints the ref) and paste the ref into the field.
+# `thegn secret list|audit` show refs + backends (never values); `thegn secret
+# migrate` rewrites legacy issue-account and GitLab CI plaintext tokens. VPN,
+# snapshot-S3, and MCP map entries resolve through the same broker but require a
+# manual ref edit. `thegn doctor` prints a Secrets section (backend probes +
+# per-ref presence), the host-key policy table, and the per-tier exposure list.
+# [credentials.ssh]
+# managed_key_scope = "per-account"      # DEFAULT (THE-66). A newly provisioned
+#                                        #   instance authorizes a key private to
+#                                        #   its provider account, so rotating or
+#                                        #   retiring that key (`thegn secret ssh
+#                                        #   rotate --account <a>`) can't affect
+#                                        #   other accounts. "shared" restores the
+#                                        #   historic single key for every managed
+#                                        #   remote (a leak of one file grants all).
+
+# Per-project overrides, keyed by repo slug (the project tab prefix). Applied
+# above [keybinds] but below a repo-root `.thegn.{toml,yaml,json}` overlay,
+# which may also carry its own [keybinds] table — the most specific layer wins.
+# The key must be the normalized slug of the repo's directory name (lowercase
+# ASCII letters/digits and single dashes: `My_Repo` -> `my-repo`). A key in any
+# other spelling, or two keys normalizing to the same slug, is a validation
+# error and the block is refused (none of it applies; that repo's merge/PR
+# queues, CI autofix and autopilot are held off) until fixed. A repo whose name
+# has no slug gets no project block. Same-named clones still share a block
+# until it is bound to the canonical repository identity (THE-515).
+# [project.my-repo.keybinds]
+# new-worktree = "Alt w"
+# [project.my-repo.ci]
+# mode = "off"                         # trusted override for [ci.autofix].mode
+
+# Per-worktree lifecycle commands for this project. These lists accumulate
+# after the global [hooks] table and before a repo-root .thegn.* [hooks] table.
+# Repo-authored entries are trust-gated and can never block an operation.
+# [project.my-repo.hooks]
+# pre_create = ["./.thegn/pre-create.sh"]
+# post_create = [{ command = "pnpm install --frozen-lockfile", wait = true,
+#                  timeout_secs = 120, on_failure = "warn" }]
+# pre_destroy = ["docker compose down"]
+# post_destroy = []
+# session_start = []
+# session_end = []
+
+# Per-program host-action overlays, keyed by the focused pane's program name.
+# These intercept *before* the active mode — useful for binding a host action
+# while a TUI like lazygit is focused.
+# [program_keybinds.lazygit]
+# palette = "Ctrl Alt k"
+
+# Per-program key-injection remaps: rewrite a chord into the program's own keys
+# (the right-hand side is sent to the pane) when it is not claimed as a host
+# action. Single keys only.
+# [program_remap.lazygit]
+# "Ctrl j" = "Enter"
+

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-518",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "bind-diagnostic-evidence-to-worktree-runs"
+  ]
+}

@@ -198,6 +198,13 @@ pub enum Action {
         /// Worktree path (a linked worktree of a registered repo).
         path: String,
     },
+    /// Record this thegn instance as the owner of its worktrees, so another
+    /// instance on the same repo never prunes or adopts them. Without a path:
+    /// every local worktree in this instance's database that has no owner yet.
+    Claim {
+        /// Worktree paths to take over, even from another instance.
+        paths: Vec<String>,
+    },
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
@@ -304,6 +311,7 @@ pub fn run_with_config(cfg: &Config, action: Action, config_path: &std::path::Pa
         Action::Clean(a) => super::disk::clean(cfg, a.worktree, a.all, a.force),
         Action::Prune(a) => super::wt_prune::run(cfg, a),
         Action::Reopen { path } => reopen(&path),
+        Action::Claim { paths } => claim(cfg, &paths),
     }
 }
 
@@ -455,7 +463,9 @@ pub(crate) fn new_core(
         None => worktree::resolve_base_checked(&root, cfg).map_err(anyhow::Error::msg)?,
     };
     if !base_has_commits(&root, &base)? {
-        anyhow::bail!("'{base}' has no commits yet — make an initial commit first");
+        return Err(crate::public_refusal(format!(
+            "'{base}' has no commits yet — make an initial commit first"
+        )));
     }
 
     let db = Db::open()?;
@@ -516,7 +526,7 @@ fn dev_env_daemon_refusal(
 ) -> Result<(), String> {
     if cli_allows && needs_dev && daemon == Some(thegn_core::channel::Channel::Stable.as_str()) {
         return Err(format!(
-            "the running daemon is on the stable channel and drops [env.{env}]; restart it with THEGN_CHANNEL=dev (thegn daemon stop, then rerun)"
+            "the running daemon is on the stable channel and drops [env.{env}]; run it from the dev instance (`thegn --instance dev`) or set channel = \"dev\" in this instance's config.toml, then restart it (thegn daemon stop, then rerun)"
         ));
     }
     Ok(())
@@ -969,11 +979,95 @@ pub(crate) fn clear_folder_if_registered(db: &Db, worktree_path: &str) -> Result
     Ok(true)
 }
 
+fn claim(cfg: &thegn_core::config::Config, paths: &[String]) -> Result<()> {
+    let owner = thegn_core::worktree_owner::InstanceOwner::current();
+    if !paths.is_empty() {
+        for path in paths {
+            let path = std::fs::canonicalize(path).with_context(|| format!("worktree {path}"))?;
+            let root = thegn_core::repo::main_worktree(&path)
+                .ok_or_else(|| anyhow::anyhow!("not a git worktree: {}", path.display()))?;
+            thegn_core::worktree_owner::claim(&root, &path, &owner, true)
+                .map_err(|reason| crate::public_refusal(msg::terminal_safe(&reason)))?;
+            outln!("claimed {}", path.display());
+        }
+        return Ok(());
+    }
+    let report = claim_registered(cfg, &Db::open()?, &owner)?;
+    for (path, reason) in &report.kept {
+        msg::warn(&format!("kept {path}: {reason}"));
+    }
+    outln!(
+        "Claimed {} worktrees for {owner}; {} already owned, {} kept",
+        report.stamped,
+        report.already_ours,
+        report.kept.len()
+    );
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct ClaimReport {
+    stamped: usize,
+    already_ours: usize,
+    /// Path and reason of each row left alone.
+    kept: Vec<(String, String)>,
+}
+
+/// Stamp every local worktree row of `db` that has no owner yet. One row that
+/// cannot be stamped never stops the rest.
+fn claim_registered(
+    cfg: &thegn_core::config::Config,
+    db: &Db,
+    owner: &thegn_core::worktree_owner::InstanceOwner,
+) -> Result<ClaimReport> {
+    use thegn_core::worktree_owner::Claim;
+    let mut report = ClaimReport::default();
+    let mut ambient_cache = std::collections::HashMap::new();
+    for row in db.worktrees()? {
+        let remote = crate::hydrate::row_is_remote_effective(
+            db,
+            cfg,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        );
+        if remote || row.repo_root.is_empty() || row.worktree == row.repo_root {
+            continue;
+        }
+        match thegn_core::worktree_owner::claim(
+            std::path::Path::new(&row.repo_root),
+            std::path::Path::new(&row.worktree),
+            owner,
+            false,
+        ) {
+            Ok(Claim::Stamped) => report.stamped += 1,
+            Ok(Claim::AlreadyOurs) => report.already_ours += 1,
+            Ok(Claim::Refused(reason)) | Err(reason) => report.kept.push((row.worktree, reason)),
+        }
+    }
+    Ok(report)
+}
+
+/// Say who owns a worktree of another thegn instance, before anything else
+/// about it is reported or asked.
+fn refuse_foreign(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    let Some(reason) = thegn_core::worktree_owner::refusal(root, path) else {
+        return Ok(());
+    };
+    let path = path.display().to_string();
+    let path = msg::terminal_safe(&path);
+    Err(crate::public_refusal(format!(
+        "{path} is {reason}. Use that instance, or run `thegn wt claim {path}` to take it over."
+    )))
+}
+
 fn reopen(path: &str) -> Result<()> {
     let path = std::fs::canonicalize(path)?;
     let root = thegn_core::repo::main_worktree(&path)
         .ok_or_else(|| anyhow::anyhow!("not a git worktree: {}", path.display()))?;
     anyhow::ensure!(root != path, "the main checkout is never closed");
+    refuse_foreign(&root, &path)?;
     let db = Db::open()?;
     anyhow::ensure!(
         db.is_known_repo(&root.to_string_lossy())?,
@@ -1836,7 +1930,16 @@ fn resolve_rm_matches<'a, 'b>(
 pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
     let (yes, discard_sandbox, legacy_force, discard_changes) =
         rm_action_policy(true, false, false, force);
-    rm_with(cfg, target, false, yes, discard_sandbox, discard_changes, legacy_force, false)
+    rm_with(
+        cfg,
+        target,
+        false,
+        yes,
+        discard_sandbox,
+        discard_changes,
+        legacy_force,
+        false,
+    )
 }
 
 /// Resolve `wt rm <target>` to a registered row by path. Rows are checked in
@@ -1894,6 +1997,11 @@ pub(super) fn rm_with(
     let target_path = std::fs::canonicalize(target)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| target.to_string());
+    // This instance's database need not list another instance's worktree.
+    let named = std::path::Path::new(&target_path);
+    if named.is_absolute() {
+        refuse_foreign(named, named)?;
+    }
     let path_match = find_registered_path_match(&rows, target, &target_path);
     // Observe live branches. A repo root git cannot read (stale rows whose repo
     // is gone) must not sink the whole command: its rows become `Unavailable`
@@ -1927,9 +2035,8 @@ pub(super) fn rm_with(
                 .push((*row).clone());
         }
     }
-    let is_remote = |row: &thegn_core::models::WorktreeRow| {
-        remote_paths.contains(row.worktree.as_str())
-    };
+    let is_remote =
+        |row: &thegn_core::models::WorktreeRow| remote_paths.contains(row.worktree.as_str());
     for (root, root_rows) in local_by_root {
         match thegn_svc::git::GitBackend::worktrees(
             &*crate::git_handle::get(),
@@ -2089,16 +2196,21 @@ pub(super) fn rm_with(
         .unwrap_or_else(|| path.clone());
     let root = std::path::PathBuf::from(&root_s);
     if root_s == path {
-        anyhow::bail!("refusing to remove the main worktree: {path}");
+        return Err(crate::public_refusal(format!(
+            "refusing to remove the main worktree: {path}"
+        )));
     }
+    refuse_foreign(&root, std::path::Path::new(&path))?;
     if !yes {
         let prompted_binding = if discard_sandbox {
             let binding = match crate::provider_git::bound_offline(cfg, &path) {
                 Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
                 Ok(crate::provider_git::OfflineBinding::Unbound) => None,
-                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
-                    "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
-                ),
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
+                    return Err(crate::public_refusal(format!(
+                        "cannot name the provider sandbox for {path}; pass --yes to confirm its discard"
+                    )));
+                }
                 Err(error) => anyhow::bail!(
                     "cannot resolve the provider sandbox for {path} ({error:#}); pass --yes to confirm its discard"
                 ),
@@ -2143,17 +2255,19 @@ pub(super) fn rm_with(
             let current = match crate::provider_git::bound_offline(cfg, &path) {
                 Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => Some(sandbox),
                 Ok(crate::provider_git::OfflineBinding::Unbound) => None,
-                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => anyhow::bail!(
-                    "provider sandbox binding changed after confirmation; refusing removal"
-                ),
+                Ok(crate::provider_git::OfflineBinding::BoundUnknown) => {
+                    return Err(crate::public_refusal(
+                        "provider sandbox binding changed after confirmation; refusing removal",
+                    ));
+                }
                 Err(error) => anyhow::bail!(
                     "cannot verify the provider sandbox binding after confirmation ({error:#}); refusing removal"
                 ),
             };
             if current != expected {
-                anyhow::bail!(
-                    "provider sandbox binding changed after confirmation; refusing removal"
-                );
+                return Err(crate::public_refusal(
+                    "provider sandbox binding changed after confirmation; refusing removal",
+                ));
             }
         }
     }
@@ -2206,9 +2320,11 @@ fn rm_unknown_branch_warning(path: &str) -> String {
     format!("branch unknown for {path}; the branch will be kept")
 }
 
-fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
+pub(crate) fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
     if !has_tty {
-        anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
+        return Err(crate::public_refusal(format!(
+            "{prompt} refusing without a TTY — pass --yes to confirm"
+        )));
     }
     Ok(())
 }
@@ -2293,7 +2409,8 @@ mod dev_env_daemon_tests {
             );
             if let Err(msg) = got {
                 assert!(msg.contains("[env.m0]"), "{msg}");
-                assert!(msg.contains("THEGN_CHANNEL=dev"), "{msg}");
+                assert!(msg.contains("--instance dev"), "{msg}");
+                assert!(!msg.contains("THEGN_CHANNEL"), "{msg}");
                 assert!(msg.contains("thegn daemon stop"), "{msg}");
             }
         }
@@ -2412,9 +2529,7 @@ mod rm_tests {
             None,
         )
         .unwrap();
-        (
-            state, base, db, Config::default(), worktree, worktree_s
-        )
+        (state, base, db, Config::default(), worktree, worktree_s)
     }
 
     #[test]
@@ -2440,11 +2555,12 @@ mod rm_tests {
             std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
             "keep me"
         );
-        assert!(db
-            .worktrees()
-            .unwrap()
-            .iter()
-            .any(|row| row.worktree == worktree_s));
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
     }
 
     #[test]
@@ -2465,11 +2581,12 @@ mod rm_tests {
         .expect("explicit local discard removes the dirty worktree");
 
         assert!(!worktree.exists());
-        assert!(db
-            .worktrees()
-            .unwrap()
-            .iter()
-            .all(|row| row.worktree != worktree_s));
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .all(|row| row.worktree != worktree_s)
+        );
     }
 
     #[test]
@@ -2501,13 +2618,15 @@ mod rm_tests {
             ),
             "; to discard local changes, retry with --discard-changes"
         );
-        assert!(rm_recovery_suffix(
-            "contains modified or untracked files, use --force to delete it",
-            true,
-            false,
-            true,
-        )
-        .is_empty());
+        assert!(
+            rm_recovery_suffix(
+                "contains modified or untracked files, use --force to delete it",
+                true,
+                false,
+                true,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2568,6 +2687,7 @@ mod rm_tests {
             .expect_err("wt rm without --force must refuse without a TTY");
         assert!(error.to_string().contains("refusing without a TTY"));
         assert!(error.to_string().contains("pass --yes to confirm"));
+        assert!(error.downcast_ref::<crate::PublicRefusal>().is_some());
     }
 
     #[test]
@@ -4348,6 +4468,72 @@ mod folder_tests {
             db.worktree_record("/repo/wt").unwrap().unwrap().folder_id,
             None
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test drives Git synchronously; no event loop runs here"
+    )]
+    fn claim_stamps_legacy_rows_and_leaves_other_instances_alone() {
+        use super::claim_registered;
+        use thegn_core::worktree_owner::{self as owner, InstanceOwner, Ownership};
+        let state = crate::testenv::IsolatedState::new();
+        let base = state.root().canonicalize().unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = thegn_core::util::git_cmd(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        git(&["commit", "--allow-empty", "-q", "-m", "init"]);
+        // Plain Git worktrees: what a thegn without owner markers left behind.
+        let db = Db::open_memory().unwrap();
+        let mut paths = Vec::new();
+        for name in ["legacy", "foreign", "gone"] {
+            let path = base.join(name);
+            let text = path.to_str().unwrap().to_owned();
+            if name != "gone" {
+                git(&["worktree", "add", "-q", "-b", name, &text]);
+            }
+            db.put_worktree(name, repo.to_str().unwrap(), &text, name, None, None)
+                .unwrap();
+            paths.push(path);
+        }
+        let ours = InstanceOwner::current();
+        let other = InstanceOwner {
+            label: "dev".into(),
+            state_dir: "/elsewhere".into(),
+        };
+        owner::claim(&repo, &paths[1], &other, false).unwrap();
+
+        let cfg = thegn_core::config::Config::default();
+        let report = claim_registered(&cfg, &db, &ours).unwrap();
+        assert_eq!((report.stamped, report.already_ours), (1, 0));
+        assert_eq!(report.kept.len(), 2, "{report:?}");
+        assert!(
+            report
+                .kept
+                .iter()
+                .any(|(_, why)| why.contains("owned by dev"))
+        );
+        assert_eq!(owner::ownership(&repo, &paths[0]), Ownership::Ours);
+        assert_eq!(owner::ownership(&repo, &paths[1]), Ownership::Other(other));
+
+        let again = claim_registered(&cfg, &db, &ours).unwrap();
+        assert_eq!((again.stamped, again.already_ours), (0, 1));
+    }
+
+    #[test]
+    fn claim_parses_with_and_without_paths() {
+        assert!(parse(&["thegn", "wt", "claim"]).is_ok());
+        assert!(parse(&["thegn", "wt", "claim", "/x", "/y"]).is_ok());
     }
 
     #[test]

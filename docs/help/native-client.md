@@ -55,6 +55,27 @@ thegn before the UI opens. A remote authentication or connection failure is
 shown in the status bar, and the UI does not start or attach to a local
 service as a fallback. Panes and the status bar both use the selected daemon.
 
+Deleting a worktree while connected deletes it on the server, never on the
+machine you are typing on. The server refuses to delete a worktree with
+uncommitted changes unless you pick **delete anyway**. If the server takes too
+long to answer, the status says it may still be deleting the worktree.
+
+These actions are not available on a remote connection yet; run them on the
+server:
+
+- closing, renaming or creating a worktree, and forgetting a gone one
+- removing a project
+- changing the merge queue: add, retry, remove, clear, land, integrate and drain
+- sweeping merged worktrees
+
+The sweep of merged worktrees that normally runs when thegn starts is skipped
+while connected. It runs the next time you start thegn without a remote
+connection.
+
+A blank `THEGN_CONNECT_TOKEN` is ignored, and an unreadable token file is reported with its path.
+Command-line verbs that talk to the running service (`thegn views tail`) honour the same `THEGN_CONNECT` and token variables.
+Pairing management (`thegn pair approve` and `revoke`) always acts on the local daemon.
+
 To connect to a direct Iroh peer saved with
 `thegn pair direct redeem NAME`, run `thegn --connect peer:NAME` (or set
 `THEGN_CONNECT=peer:NAME`). The peer's address and token come from the saved
@@ -63,9 +84,29 @@ profile, not from `THEGN_CONNECT_TOKEN`. A profile whose token reference is an
 protected file. `peer:` needs a build with the Iroh transport. If the remote
 service is too old to offer the views the UI needs (`views.v1`,
 `sidebar.v1`), the status bar names the missing feature and the thegn version
-the server needs. Mint a token with the scopes needed by the UI, for
-example `thegn pair new --scope read,write`, and revoke it with
-`thegn pair revoke ID` when it is no longer needed.
+the server needs. On the server, `thegn pair new --preset tui` mints a code
+with what the UI needs: the scopes `read,write,git,exec` and every user-level
+topic, never `admin`. `--preset` sets the scopes itself, so it refuses
+`--scope`; add a calendar month with `--allow-topic calendar:2026-03`. Revoke
+the token with `thegn pair revoke ID` when it is no longer needed.
+
+For a custom pairing, mint a token with the scopes the UI needs, for example
+`thegn pair new --scope read,write,exec`; a `read,write` token can still attach
+to sessions that are already running but cannot open a pane.
+
+A connected UI is a client only. It does not open the state database on your
+machine, run git there, or poll pull requests and CI. The sidebar and the bars
+show the server; a project appears once it has a worktree. The panel and the
+center are "not available on a remote server yet" and say so, and so does any
+action that needs a local session. The keyboard reaches help, focus, the sidebar
+and quitting; mouse and paste are ignored. Your layout is saved for each server
+in `$XDG_STATE_HOME/thegn/clients/`, under the id the server reports. A
+restarted server reports a new id, so its layout starts from the defaults again.
+The server resolves every new pane from its own config: the shell, the agent or tool command, the sandbox, the credentials and the CPU cap.
+This machine sends only the launch-menu entry, the server's worktree and the pane size, so an agent must be configured on the server to open there.
+Opening a pane needs the `exec` scope; a `read,write` token can still attach to sessions that are already running.
+If the server cannot resolve a launch without a warning, the pane shows the reason and nothing opens on this machine instead.
+Terminal tabs, the agent pane of the new-worktree wizard, presets with several panes, and panes that run a command built on this machine (such as a key binding, a log pager or the disk inspector) are not available on a remote server yet; thegn shows the reason instead.
 
 ## Pair a browser
 
@@ -149,6 +190,11 @@ pairing code's ID.
 The browser stores its token in tab-scoped session storage by default. Treat a
 pairing link as access to the sessions allowed by its scopes, and revoke a link
 that leaks with `thegn pair revoke ID`.
+
+On a touch device, a key row with Esc, Ctrl, Tab and the arrows appears while an
+interactive terminal has the focus. Tap **Ctrl**, then type a letter on the soft
+keyboard to send that Ctrl key: Ctrl then `c` sends Ctrl-C. Ctrl applies to the
+next input only; a whole word committed at once is sent as plain text.
 
 ## Use the TUI in the graphical window
 

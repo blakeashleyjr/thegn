@@ -1,0 +1,7 @@
+{
+  "issue": "THE-787",
+  "project": "Workspace Product & Observability",
+  "changes": [
+    "show-typed-branch-refs"
+  ]
+}

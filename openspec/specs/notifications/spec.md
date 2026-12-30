@@ -750,6 +750,11 @@ readable checkout.
 
 The Notifications section SHALL show an Approvals group header and `y`/`n`
 approval hints in Full view whenever an approval request is visible.
+The Lead review chord SHALL open Notifications in all-repos scope, using the
+same action as the shared Lead approvals chip. After that scope's hydration is
+accepted, the view SHALL focus the first pending approval row and enable row
+mode. Resolved requests and requests covered by a live grant SHALL not be
+selected, and an empty pending queue SHALL leave approval review disabled.
 
 #### Scenario: Lead requests approval
 
@@ -763,6 +768,14 @@ approval hints in Full view whenever an approval request is visible.
   width
 - **THEN** the list labels the Approvals group and the footer explains the `y`
   approve and `n` reject actions
+
+#### Scenario: Lead reviews pending approvals across repos
+
+- **WHEN** the user invokes the Lead review chord or selects its approvals chip
+- **THEN** both actions open Notifications in all-repos scope, wait for that
+  scope's hydration, and focus the first pending approval row with row mode on
+- **AND** when the accepted all-repos queue is empty, no row is selected for
+  approval review
 
 #### Scenario: Public notification topic cannot carry an approval nonce
 

@@ -25,10 +25,10 @@
 //!    slack and is never extended. Every claim re-reads the sandbox and checks
 //!    the controller tag and the admitted vCPU ceiling.
 //! 4. **materialize** — the authorized snapshot is written into a unique
-//!    per-attempt checkout, every file is read back and hashed, and the REAPI
-//!    root `Directory` digest of what the sandbox holds must equal the pinned
-//!    digest. Tracked edits, deletions and untracked inputs are exactly the
-//!    snapshot: a deleted file is absent from the fresh checkout.
+//!    per-attempt checkout as tar archives where possible, then every file is
+//!    hashed in the sandbox and the REAPI root `Directory` digest must equal
+//!    the pinned digest. Tracked edits, deletions and untracked inputs are
+//!    exactly the snapshot: a deleted file is absent from the fresh checkout.
 //! 5. **dispatch** — the record moves to [`AttemptState::Dispatching`] before
 //!    the detached command starts, and the sandbox and command handles are
 //!    persisted ([`AttemptState::Running`]) before a result is trusted. If that
@@ -57,18 +57,17 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thegn_cas::Digest;
-use thegn_core::fsperm::{PrivateDir, ensure_private_dir, open_private_dir, owned_by_current_user};
+use thegn_core::fsperm::PrivateDir;
 use thegn_core::vercel::admit;
 use thegn_core::vercel::api::LogLine;
+use thegn_core::vercel::ustar::TarEntry;
 use thegn_job_spec::selected::MAX_SELECTED_LOG_BYTES;
 use thegn_job_spec::{
     Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedJobResult, SelectedRunner,
@@ -76,14 +75,18 @@ use thegn_job_spec::{
 
 use super::VercelProvider;
 use super::client::WAIT_COMMAND_DEADLINE;
+use super::files::fits_tar;
 use crate::provider::{ProviderFiles, RemoteProvider, STDERR_TAIL_CAP, join_remote};
+pub use crate::selected_job::attempt::{AttemptState, Cleanup, OwnerLease};
+use crate::selected_job::attempt::{LEASE_HEARTBEAT, attempt_from_file, millis_i64, state_name};
+use crate::selected_job::ledger::{self, LedgerRecord, lock_ledger, store_error};
+pub use crate::selected_job::ledger::{ReserveRefusal, ReserveRequest};
 pub use crate::sprites::job::{
-    AttemptState, CancelToken, Cleanup, DirSnapshot, OwnerLease, ReconcileOutcome, Reconciled,
-    Resume, SnapshotContent, SnapshotSource, root_digest,
+    CancelToken, DirSnapshot, ReconcileOutcome, Reconciled, Resume, SnapshotContent,
+    SnapshotSource, root_digest,
 };
 use crate::sprites::job::{
-    LEASE_HEARTBEAT, Tail, alias_is_valid, attempt_file, attempt_from_file, bound_log,
-    checked_component, checked_rel_path, hex, millis_i64, nonce, signal_of, state_name,
+    Tail, alias_is_valid, bound_log, checked_component, checked_rel_path, hex, nonce, signal_of,
 };
 
 /// The provider name written into every record and receipt.
@@ -150,11 +153,27 @@ const WAIT_ERROR_LIMIT: u32 = 3;
 /// Files in flight at once while materializing.
 const TRANSFER_CONCURRENCY: usize = 8;
 
-/// Largest ledger record read back.
-const RECORD_LIMIT: u64 = 256 * 1024;
-
-const BINDING_FILE: &str = "binding.json";
-const RESERVE_LOCK: &str = ".reserve.lock";
+/// Raw tar bytes per `fs/write` upload chunk.
+const UPLOAD_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// Stdout budget per verify exec, below the provider's 4 MiB exec capture.
+const VERIFY_OUT_BUDGET: usize = 3 * 1024 * 1024;
+const VERIFY_BEGIN: &str = "THEGN-VERIFY-BEGIN ";
+const VERIFY_END: &str = "THEGN-VERIFY-END\n";
+/// `$1` checkout, `$2` shard index, `$3` shard count. Lists every regular file
+/// in C-locale order and prints the selected shard with mode, size and hash.
+const VERIFY_SCRIPT: &str = r#"cd -- "$1" || exit 2
+t=$(mktemp -d) || exit 3
+trap 'rm -rf -- "$t"' EXIT
+find . -type f -printf '%P\n' | LC_ALL=C sort > "$t/all" || exit 3
+sed -n "$(($2 + 1))~$3p" "$t/all" > "$t/mine" || exit 3
+printf 'THEGN-VERIFY-BEGIN %s\n' "$(wc -l < "$t/all" | tr -d ' ')"
+if [ -s "$t/mine" ]; then
+  xargs -d '\n' -a "$t/mine" stat -c '%a %s' -- > "$t/meta" || exit 4
+  xargs -d '\n' -a "$t/mine" sha256sum -- > "$t/sum" || exit 4
+  paste -d ' ' "$t/meta" "$t/sum" || exit 4
+fi
+printf 'THEGN-VERIFY-END\n'
+"#;
 
 /// How long the kill, stop and delete calls together may take before cleanup is
 /// reported pending.
@@ -165,6 +184,138 @@ const SIGKILL: i32 = 9;
 /// Written to stderr by the launcher when it could not start the recipe, so a
 /// launcher failure is never confused with a recipe that exits 125.
 pub const LAUNCH_FAILED_MARKER: &str = "thegn-job-launch-failed";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Observed {
+    path: String,
+    mode: u32,
+    size: u64,
+    hash: String,
+}
+
+fn parse_verify_output(out: &str) -> Result<(usize, Vec<Observed>)> {
+    let body = out
+        .strip_prefix(VERIFY_BEGIN)
+        .and_then(|rest| rest.strip_suffix(VERIFY_END))
+        .ok_or_else(|| anyhow!("vercel: incomplete checkout verification output"))?;
+    let (total, records) = body
+        .split_once('\n')
+        .map_or((body, ""), |(total, records)| (total, records));
+    let total = total
+        .parse::<usize>()
+        .map_err(|_| anyhow!("vercel: malformed checkout verification record"))?;
+    let mut observed = Vec::new();
+    for line in records.lines() {
+        let malformed = || anyhow!("vercel: malformed checkout verification record");
+        let mut fields = line.splitn(3, ' ');
+        let mode = fields.next().ok_or_else(malformed)?;
+        let size = fields.next().ok_or_else(malformed)?;
+        let rest = fields.next().ok_or_else(malformed)?;
+        if mode.is_empty() || mode.len() > 4 || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return Err(malformed());
+        }
+        let mode = u32::from_str_radix(mode, 8).map_err(|_| malformed())?;
+        let size = size.parse::<u64>().map_err(|_| malformed())?;
+        let (hash, path) = rest.split_once("  ").ok_or_else(malformed)?;
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || path.is_empty()
+            || path.starts_with('\\')
+        {
+            return Err(malformed());
+        }
+        observed.push(Observed {
+            path: path.to_owned(),
+            mode,
+            size,
+            hash: hash.to_owned(),
+        });
+    }
+    Ok((total, observed))
+}
+
+fn verify_shards(content: &SnapshotContent) -> usize {
+    let estimate = content
+        .files()
+        .map(|(path, _)| path.len() + 100)
+        .sum::<usize>()
+        + 64;
+    estimate.div_ceil(VERIFY_OUT_BUDGET).max(1)
+}
+
+fn check_verified<'a>(
+    content: &'a SnapshotContent,
+    checkout: &str,
+    shards: Vec<(usize, Vec<Observed>)>,
+) -> Result<Vec<(&'a str, Digest, bool)>> {
+    let mut seen = BTreeMap::new();
+    for (total, records) in shards {
+        ensure!(
+            total == content.len(),
+            "vercel: the checkout holds {total} files, the snapshot {}",
+            content.len()
+        );
+        for record in records {
+            ensure!(
+                !seen.contains_key(record.path.as_str()),
+                "vercel: malformed checkout verification record"
+            );
+            let bytes = content
+                .get(&record.path)
+                .ok_or_else(|| anyhow!("vercel: the checkout holds an unexpected file"))?;
+            let expected = Digest::of(bytes);
+            ensure!(
+                record.hash == expected.hash() && record.size == expected.size_bytes() as u64,
+                "vercel: {} did not round-trip ({} bytes written, {} bytes observed)",
+                join_remote(checkout, &record.path),
+                bytes.len(),
+                record.size
+            );
+            seen.insert(record.path, (expected, record.mode & 0o100 != 0));
+        }
+    }
+    ensure!(
+        seen.len() == content.len(),
+        "vercel: the checkout holds {} files, the snapshot {}",
+        seen.len(),
+        content.len()
+    );
+    content
+        .files()
+        .map(|(path, _)| {
+            let (digest, executable) = seen
+                .remove(path)
+                .ok_or_else(|| anyhow!("vercel: checkout verification omitted a snapshot file"))?;
+            Ok((path, digest, executable))
+        })
+        .collect()
+}
+
+fn plan_chunks<'a>(files: &[(&'a str, &'a [u8], u32)], cap: usize) -> Vec<Vec<TarEntry<'a>>> {
+    let mut chunks: Vec<Vec<TarEntry<'a>>> = Vec::new();
+    let mut used = 1024usize;
+    for (path, data, mode) in files {
+        let entry_size = 512 + data.len().next_multiple_of(512);
+        if chunks.is_empty()
+            || (chunks.last().is_some_and(|chunk| !chunk.is_empty())
+                && used.saturating_add(entry_size) > cap)
+        {
+            chunks.push(Vec::new());
+            used = 1024;
+        }
+        if let Some(chunk) = chunks.last_mut() {
+            chunk.push(TarEntry {
+                path,
+                data,
+                mode: *mode,
+            });
+        }
+        used = used.saturating_add(entry_size);
+    }
+    chunks
+}
 
 /// The launcher the recipe runs behind. Positional arguments: the checkout, the
 /// per-attempt `HOME`, then the recipe argv. It enters the checkout and `exec`s
@@ -458,296 +609,47 @@ impl AttemptRecord {
     }
 }
 
-/// Why a reservation was refused. Nothing was sent to Vercel in any case.
-#[derive(Debug)]
-pub enum ReserveRefusal {
-    /// The attempt number is already recorded.
-    Duplicate(AttemptState),
-    /// The project's spend envelope cannot cover one more attempt.
-    EnvelopeExhausted {
-        committed: u64,
-        cap: u64,
-        envelope: u64,
-    },
-    /// The ledger is pinned to another Vercel team or project.
-    IdentityMismatch { pinned: String, requested: String },
-    /// The ledger could not be read or written.
-    Store(anyhow::Error),
-}
+impl LedgerRecord for AttemptRecord {
+    const PROVIDER: &'static str = PROVIDER;
+    const LEDGER_DIR: &'static str = "vercel-jobs";
+    type Binding = BindingRecord;
 
-impl std::fmt::Display for ReserveRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Duplicate(state) => {
-                write!(f, "attempt is already recorded as {}", state_name(*state))
-            }
-            Self::EnvelopeExhausted {
-                committed,
-                cap,
-                envelope,
-            } => write!(
-                f,
-                "spend envelope exhausted ({committed} committed + {cap} cap > {envelope} micros)"
-            ),
-            Self::IdentityMismatch { pinned, requested } => write!(
-                f,
-                "this ledger is pinned to Vercel {pinned}, not {requested}; refusing to claim"
-            ),
-            Self::Store(error) => write!(f, "attempt ledger: {error:#}"),
-        }
+    fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    fn lease(&self) -> Option<&OwnerLease> {
+        self.lease.as_ref()
+    }
+
+    fn set_lease(&mut self, lease: OwnerLease) {
+        self.lease = Some(lease);
+    }
+
+    // The inherent methods win path resolution, so these do not recurse.
+    fn is_terminal(&self) -> bool {
+        AttemptRecord::is_terminal(self)
+    }
+
+    fn committed_micros(&self) -> u64 {
+        AttemptRecord::committed_micros(self)
+    }
+
+    fn cleanup(&self) -> Cleanup {
+        self.cleanup
+    }
+
+    fn mark_cleaned_in_place(&mut self) {
+        self.cleanup = Cleanup::Done;
+        self.sandbox_deleted = true;
     }
 }
 
-/// The requested reservation of one attempt.
-pub struct ReserveRequest<'a> {
-    /// An explicit attempt number, or `None` for the next free one.
-    pub attempt: Option<u64>,
-    pub recipe: Recipe,
-    pub source: &'a Digest,
-    pub checkout_root: &'a str,
-    pub deadline_ms: i64,
-    pub transfer_budget_secs: u64,
-    pub spend_cap_micros: u64,
-    pub spend_envelope_micros: u64,
-}
+/// The Vercel attempt ledger for one project
+/// (`<state home>/thegn/vercel-jobs/<project>`).
+pub type AttemptStore = ledger::AttemptStore<AttemptRecord>;
 
-/// The durable attempt ledger for one project, as a private file store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttemptStore {
-    dir: PathBuf,
-}
-
-fn store_error<T>(result: Result<T>) -> Result<T, ReserveRefusal> {
-    result.map_err(ReserveRefusal::Store)
-}
-
-/// How long [`lock_ledger`] retries a held lock before refusing. Long enough to
-/// outwait a running attempt's heartbeat or a reserve, short enough that a stuck
-/// holder is still a prompt, retryable refusal.
-const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(1);
-
-/// Take the ledger's reservation lock, retrying a held lock with a short
-/// backoff for at most [`LEDGER_LOCK_WAIT`]: a writer that keeps it longer is a
-/// retryable refusal, never an unbounded block. Callers run on blocking threads.
-fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
-    lock_ledger_with_wait(root, std::thread::sleep)
-}
-
-fn lock_ledger_with_wait(
-    root: &PrivateDir,
-    mut wait: impl FnMut(Duration),
-) -> Result<std::fs::File> {
-    let file = root
-        .open_or_create_regular_nofollow(RESERVE_LOCK)
-        .context("vercel job ledger: cannot open the ledger lock")?;
-    let started = std::time::Instant::now();
-    let mut backoff = Duration::from_millis(5);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let waited = started.elapsed();
-                if waited >= LEDGER_LOCK_WAIT {
-                    bail!("vercel job ledger: another attempt is reserving; retry");
-                }
-                wait(backoff.min(LEDGER_LOCK_WAIT - waited));
-                backoff = (backoff * 2).min(Duration::from_millis(100));
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(error).context("vercel job ledger: cannot take the ledger lock");
-            }
-        }
-    }
-}
-
-impl AttemptStore {
-    /// `<state home>/thegn/vercel-jobs/<project>`.
-    pub fn for_project(project: &str) -> Self {
-        Self {
-            dir: thegn_core::util::xdg_state_home()
-                .join("thegn")
-                .join("vercel-jobs")
-                .join(project),
-        }
-    }
-
-    /// A ledger at an explicit directory (tests, or an operator-chosen root).
-    pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Open the ledger root, optionally creating it. Absent is `None`; anything
-    /// that is not an owned real directory is an error.
-    fn open(&self, create: bool) -> Result<Option<PrivateDir>> {
-        if create {
-            ensure_private_dir(&self.dir)
-                .context("vercel job ledger: not an owned private directory")?;
-            return open_private_dir(&self.dir)
-                .map(Some)
-                .context("vercel job ledger: not an owned private directory");
-        }
-        let metadata = match std::fs::symlink_metadata(&self.dir) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("vercel job ledger: cannot stat the ledger"),
-        };
-        ensure!(
-            !metadata.file_type().is_symlink()
-                && metadata.is_dir()
-                && owned_by_current_user(&metadata),
-            "vercel job ledger: {} is not an owned real directory",
-            self.dir.display()
-        );
-        open_private_dir(&self.dir)
-            .map(Some)
-            .context("vercel job ledger: not an owned private directory")
-    }
-
-    fn read_record<T: DeserializeOwned>(&self, root: &PrivateDir, name: &str) -> Result<Option<T>> {
-        let Some(bytes) = root
-            .read_regular(name, RECORD_LIMIT)
-            .with_context(|| format!("vercel job ledger: cannot read {name}"))?
-        else {
-            return Ok(None);
-        };
-        let record = serde_json::from_slice(&bytes)
-            .with_context(|| format!("vercel job ledger: {name} is not a valid record"))?;
-        Ok(Some(record))
-    }
-
-    /// The team/project this ledger directory is pinned to.
-    pub fn binding(&self) -> Result<Option<BindingRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(None);
-        };
-        self.read_record(&root, BINDING_FILE)
-    }
-
-    /// Every attempt record, oldest first. An unreadable record is an error,
-    /// not a skip.
-    pub fn records(&self) -> Result<Vec<AttemptRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(Vec::new());
-        };
-        let mut records: Vec<AttemptRecord> = Vec::new();
-        for name in root
-            .file_names()
-            .context("vercel job ledger: cannot list")?
-        {
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if attempt_from_file(name).is_none() {
-                continue;
-            }
-            if let Some(record) = self.read_record(&root, name)? {
-                records.push(record);
-            }
-        }
-        records.sort_by_key(|record| record.attempt);
-        Ok(records)
-    }
-
-    pub fn read(&self, attempt: u64) -> Result<Option<AttemptRecord>> {
-        let Some(root) = self.open(false)? else {
-            return Ok(None);
-        };
-        self.read_record(&root, &attempt_file(attempt))
-    }
-
-    /// Publish a record atomically (tmp + fsync + rename).
-    pub fn mark(&self, record: &AttemptRecord) -> Result<()> {
-        let root = self
-            .open(true)?
-            .context("vercel job ledger: the ledger root vanished")?;
-        let bytes = serde_json::to_vec_pretty(record).context("vercel job ledger: encode")?;
-        root.write_owner_only_atomic(&attempt_file(record.attempt), &bytes)
-            .with_context(|| {
-                format!(
-                    "vercel job ledger: cannot publish attempt {}",
-                    record.attempt
-                )
-            })?;
-        Ok(())
-    }
-
-    /// Move the owner's heartbeat to `now_ms` by compare-and-swap against
-    /// `record`, under the ledger lock: the stored row must be non-terminal and
-    /// carry this run's lease; only the lease is rewritten. False means a
-    /// recovery took the row and nothing was written: the owner must stop
-    /// trusting its own state. `record.lease` is updated only on success.
-    pub fn refresh_lease(&self, record: &mut AttemptRecord, now_ms: i64) -> Result<bool> {
-        let Some(lease) = record.lease.clone() else {
-            return Ok(true);
-        };
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let Some(mut current) =
-            self.read_record::<AttemptRecord>(&root, &attempt_file(record.attempt))?
-        else {
-            return Ok(false);
-        };
-        // Ownership, not equality: the run changes other fields locally between
-        // persists. Recovery always clears or replaces the lease when it settles
-        // a row, so a changed lease or a terminal row means the run lost it.
-        if current.is_terminal() || current.lease.as_ref() != Some(&lease) {
-            return Ok(false);
-        }
-        let refreshed = lease.refreshed(now_ms);
-        current.lease = Some(refreshed.clone());
-        self.mark(&current)?;
-        record.lease = Some(refreshed);
-        Ok(true)
-    }
-
-    /// Publish `record` only when the stored row still equals `expected` (the
-    /// row as a recovery pass read it). The check and the write happen under the
-    /// ledger lock, so a recovery never overwrites what the owning run wrote in
-    /// between. False when the row changed or vanished; nothing is written.
-    pub fn mark_if_unchanged(
-        &self,
-        expected: &AttemptRecord,
-        record: &AttemptRecord,
-    ) -> Result<bool> {
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let current = self.read_record::<AttemptRecord>(&root, &attempt_file(expected.attempt))?;
-        if current.as_ref() != Some(expected) {
-            return Ok(false);
-        }
-        self.mark(record)?;
-        Ok(true)
-    }
-
-    /// Confirm the sandbox of a cancelled or indeterminate attempt is gone.
-    /// Idempotent; a record that is not pending is left alone. The re-read and
-    /// the write happen under the ledger lock.
-    pub fn mark_cleaned(&self, attempt: u64) -> Result<bool> {
-        let Some(root) = self.open(false)? else {
-            return Ok(false);
-        };
-        let _lock = lock_ledger(&root)?;
-        let Some(mut record) = self.read_record::<AttemptRecord>(&root, &attempt_file(attempt))?
-        else {
-            return Ok(false);
-        };
-        if record.cleanup != Cleanup::Pending {
-            return Ok(false);
-        }
-        record.cleanup = Cleanup::Done;
-        record.sandbox_deleted = true;
-        self.mark(&record)?;
-        Ok(true)
-    }
-
+impl ledger::AttemptStore<AttemptRecord> {
     /// What a later submission of `attempt` may do.
     pub fn resume_attempt(&self, attempt: u64) -> Result<Resume> {
         Ok(self
@@ -767,12 +669,9 @@ impl AttemptStore {
             team_id: binding.team_id().to_owned(),
             project_id: binding.project_id().to_owned(),
         };
-        match self.read_record::<BindingRecord>(root, BINDING_FILE)? {
+        match self.read_binding(root)? {
             None => {
-                let bytes =
-                    serde_json::to_vec_pretty(&intended).context("vercel job ledger: encode")?;
-                root.write_owner_only_atomic(BINDING_FILE, &bytes)
-                    .context("vercel job ledger: cannot publish the binding")?;
+                self.write_binding(root, &intended)?;
                 Ok(None)
             }
             Some(existing) if existing == intended => Ok(None),
@@ -789,7 +688,7 @@ impl AttemptStore {
     ) -> Result<AttemptRecord, ReserveRefusal> {
         let root = store_error(self.open(true))?
             .ok_or_else(|| ReserveRefusal::Store(anyhow!("the ledger root vanished")))?;
-        let _lock = store_error(lock_ledger(&root))?;
+        let _lock = store_error(lock_ledger(&root, PROVIDER))?;
         if let Some(existing) = store_error(self.pin_binding(&root, binding))? {
             return Err(ReserveRefusal::IdentityMismatch {
                 pinned: format!("{}/{}", existing.team_id, existing.project_id),
@@ -859,7 +758,7 @@ impl AttemptStore {
             error: None,
             lease: None,
         };
-        store_error(self.mark(&record))?;
+        store_error(self.write_record(&root, &record))?;
         Ok(record)
     }
 }
@@ -979,7 +878,11 @@ pub struct AttemptReceipt {
     pub cleanup: Cleanup,
     pub sandbox_deleted: bool,
     pub outputs: BTreeMap<String, String>,
+    /// Declared outputs the provider answered 404 for.
     pub outputs_missing: Vec<String>,
+    /// Declared outputs that could not be read for any reason other than a 404,
+    /// keyed by path with the read error. Their presence is unknown.
+    pub outputs_unreadable: BTreeMap<String, String>,
     pub outputs_fenced: bool,
     pub files_transferred: usize,
     pub bytes_transferred: u64,
@@ -991,6 +894,22 @@ pub struct AttemptReceipt {
     pub elapsed_ms: u64,
     pub cost_micros: Option<u64>,
     pub cost_basis: String,
+}
+
+/// The declared outputs after a proven exit, split by what the reads showed.
+#[derive(Debug, Default)]
+struct HashedOutputs {
+    outputs: BTreeMap<String, String>,
+    missing: Vec<String>,
+    unreadable: BTreeMap<String, String>,
+}
+
+/// True when the provider retained an HTTP 404 for the failed fs read.
+/// Only the typed status counts: a `404` in a message or path must never read as absent.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+        .is_some_and(|status| status.status == reqwest::StatusCode::NOT_FOUND)
 }
 
 /// What one materialization moved.
@@ -1013,7 +932,7 @@ fn attempt_argv(recipe: Recipe, checkout: &str, home: &str) -> Vec<String> {
 /// Most stderr bytes kept in a ledger row's `error`.
 const ERROR_STDERR_BYTES: usize = 1024;
 
-/// The last [`ERROR_STDERR_BYTES`] of stderr, trimmed, for the ledger row.
+/// The last `ERROR_STDERR_BYTES` of stderr, trimmed, for the ledger row.
 fn stderr_excerpt(stderr: &Tail) -> String {
     let text = stderr.render();
     let text = text.trim();
@@ -1694,7 +1613,7 @@ impl VercelSelectedRunner {
         self.unavailable(error)
     }
 
-    /// [`reject`](Self::reject) after tearing the sandbox down.
+    /// `reject` after tearing the sandbox down.
     async fn reject_and_teardown(
         &self,
         record: AttemptRecord,
@@ -1709,45 +1628,83 @@ impl VercelSelectedRunner {
         self.reject(record, error, cleanup, Some(begun)).await
     }
 
-    /// Write the authorized bytes into the attempt checkout, read every file
-    /// back and hash it, and return the REAPI root digest of what the sandbox
-    /// holds. Files go through bounded parallel writes; each read-back is hashed
-    /// and dropped, so memory holds the snapshot once.
+    /// Upload the authorized snapshot and verify the sandbox's file set and
+    /// hashes before returning its REAPI root digest.
     async fn materialize(
         &self,
         name: &str,
         checkout: &str,
         content: &SnapshotContent,
     ) -> Result<Transfer> {
+        let checkout_argv = ["mkdir", "-p", "--", checkout].map(String::from);
+        let (code, _) = self
+            .provider
+            .run_exec(name, &checkout_argv, None, &[], super::Wake::Allow)
+            .await?;
+        ensure!(
+            code == 0,
+            "vercel: cannot create the checkout (exit {code})"
+        );
+
+        let mut tar_files = Vec::new();
+        let mut other_files = Vec::new();
+        for (path, bytes) in content.files() {
+            let mode = if content.is_executable(path) {
+                0o755
+            } else {
+                0o644
+            };
+            if fits_tar(path) {
+                tar_files.push((path, bytes, mode));
+            } else {
+                other_files.push((path, bytes, mode));
+            }
+        }
+        for chunk in plan_chunks(&tar_files, UPLOAD_CHUNK_BYTES) {
+            self.provider
+                .write_tree(name, checkout, &chunk)
+                .await
+                .context("vercel: cannot upload the snapshot")?;
+        }
         let provider = &self.provider;
-        let verified: Vec<(&str, Digest, bool)> = stream::iter(content.files())
-            .map(|(path, wanted)| async move {
+        stream::iter(other_files)
+            .map(|(path, wanted, mode)| async move {
                 let remote = join_remote(checkout, path);
-                let executable = content.is_executable(path);
-                let expected = Digest::of(wanted);
-                let written = if executable {
+                let written = if mode & 0o111 != 0 {
                     provider.write_exec(name, &remote, wanted).await
                 } else {
                     provider.write(name, &remote, wanted).await
                 };
                 written.with_context(|| format!("vercel: cannot write {remote}"))?;
-                let read_back = provider
-                    .read(name, &remote)
-                    .await
-                    .with_context(|| format!("vercel: cannot verify {remote}"))?;
-                let observed = Digest::of(&read_back);
-                ensure!(
-                    observed == expected,
-                    "vercel: {remote} did not round-trip ({} bytes written, {} bytes read)",
-                    wanted.len(),
-                    read_back.len()
-                );
-                Ok::<_, anyhow::Error>((path, observed, executable))
+                Ok::<_, anyhow::Error>(())
             })
             .buffer_unordered(TRANSFER_CONCURRENCY)
-            .try_collect()
+            .try_collect::<Vec<()>>()
             .await?;
-        let transferred = verified.len();
+        let shard_count = verify_shards(content);
+        let mut shards = Vec::with_capacity(shard_count);
+        for shard in 0..shard_count {
+            let argv = [
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                VERIFY_SCRIPT.to_string(),
+                "sh".to_string(),
+                checkout.to_string(),
+                shard.to_string(),
+                shard_count.to_string(),
+            ];
+            let (code, output) = self
+                .provider
+                .run_exec(name, &argv, None, &[], super::Wake::Allow)
+                .await?;
+            ensure!(
+                code == 0,
+                "vercel: checkout verification failed (exit {code})"
+            );
+            shards.push(parse_verify_output(&output)?);
+        }
+        let verified = check_verified(content, checkout, shards)?;
+        let transferred = content.len();
         let digest = root_digest(verified)?;
         Ok(Transfer {
             digest,
@@ -1756,24 +1713,45 @@ impl VercelSelectedRunner {
         })
     }
 
-    /// Read and hash the declared outputs. Only ever called for an attempt that
-    /// proved a terminal exit.
-    async fn hash_outputs(
-        &self,
-        name: &str,
-        checkout: &str,
-    ) -> (BTreeMap<String, String>, Vec<String>) {
-        let mut outputs = BTreeMap::new();
-        let mut missing = Vec::new();
+    /// Read and hash the declared outputs after a proven exit. Only a provider
+    /// 404 counts as missing; any other read failure is retried once and then
+    /// reported as unreadable, with its error, so a transient provider fault is
+    /// never mistaken for a build that produced nothing.
+    async fn hash_outputs(&self, record: &AttemptRecord) -> HashedOutputs {
+        let mut hashed = HashedOutputs::default();
+        let home = self.binding.home(&record.key, &self.options.checkout_root);
         for path in &self.options.outputs {
-            match self.provider.read(name, &join_remote(checkout, path)).await {
+            // The launcher sets `CARGO_TARGET_DIR="$home/target"`, so a declared
+            // `target/...` output lives under the attempt's home, not the checkout.
+            let remote = if path.starts_with("target/") {
+                join_remote(&home, path)
+            } else {
+                join_remote(&record.checkout, path)
+            };
+            let mut read = self.provider.read(&record.sandbox, &remote).await;
+            if matches!(&read, Err(error) if !is_not_found(error)) {
+                read = self.provider.read(&record.sandbox, &remote).await;
+            }
+            match read {
                 Ok(bytes) => {
-                    outputs.insert(path.clone(), hex(Sha256::digest(&bytes)));
+                    hashed
+                        .outputs
+                        .insert(path.clone(), hex(Sha256::digest(&bytes)));
                 }
-                Err(_) => missing.push(path.clone()),
+                Err(error) if is_not_found(&error) => hashed.missing.push(path.clone()),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    tracing::warn!(
+                        target: "thegn::vercel::job",
+                        error = %message,
+                        output = %path,
+                        "cannot read a declared output"
+                    );
+                    hashed.unreadable.insert(path.clone(), message);
+                }
             }
         }
-        (outputs, missing)
+        hashed
     }
 
     /// Kill the recorded command (best effort; the teardown that follows is what
@@ -1859,10 +1837,10 @@ impl VercelSelectedRunner {
             SelectedCompletion::Exited(_) | SelectedCompletion::Signalled(_)
         );
         record.outputs_fenced = !matches!(completion, SelectedCompletion::Exited(_));
-        let (outputs, outputs_missing) = if record.outputs_fenced {
-            (BTreeMap::new(), Vec::new())
+        let hashed = if record.outputs_fenced {
+            HashedOutputs::default()
         } else {
-            self.hash_outputs(&record.sandbox, &record.checkout).await
+            self.hash_outputs(&record).await
         };
         // Anything short of a proven exit may still be running: stop it now
         // rather than letting it bill until the sandbox timeout.
@@ -1896,7 +1874,7 @@ impl VercelSelectedRunner {
         record.lease = None;
         // A sandbox that may still bill keeps its whole cap committed.
         record.spent_micros = if deleted { cost_micros } else { None };
-        record.outputs = outputs.clone();
+        record.outputs = hashed.outputs.clone();
         let written = match guard {
             None => self.persist(&record).await.map(|()| true),
             Some(expected) => self.persist_if_unchanged(expected, &record).await,
@@ -1936,8 +1914,9 @@ impl VercelSelectedRunner {
             signal: record.signal,
             cleanup: record.cleanup,
             sandbox_deleted: record.sandbox_deleted,
-            outputs,
-            outputs_missing,
+            outputs: hashed.outputs,
+            outputs_missing: hashed.missing,
+            outputs_unreadable: hashed.unreadable,
             outputs_fenced: record.outputs_fenced,
             files_transferred: transfer.transferred,
             bytes_transferred: transfer.bytes,
@@ -1974,7 +1953,7 @@ impl VercelSelectedRunner {
         RunnerRefusal::NotStarted(format!("{}: {error:#}", self.alias))
     }
 
-    /// [`persist`](Self::persist) guarded by [`AttemptStore::mark_if_unchanged`].
+    /// `persist` guarded by [`AttemptStore::mark_if_unchanged`].
     async fn persist_if_unchanged(
         &self,
         expected: &AttemptRecord,
@@ -2267,6 +2246,157 @@ impl SelectedRunner for VercelSelectedRunner {
 mod tests {
     use super::*;
 
+    fn snapshot(entries: &[(&str, &[u8], bool)]) -> SnapshotContent {
+        let mut content = SnapshotContent::new();
+        for (path, bytes, executable) in entries {
+            content
+                .insert_file(path, bytes.to_vec(), *executable)
+                .expect("valid snapshot file");
+        }
+        content
+    }
+
+    fn verify_line(path: &str, bytes: &[u8], mode: &str) -> String {
+        format!(
+            "{mode} {} {}  {path}",
+            bytes.len(),
+            Digest::of(bytes).hash()
+        )
+    }
+
+    #[test]
+    fn verify_output_needs_both_frames() {
+        let good = format!("{VERIFY_BEGIN}0\n{VERIFY_END}");
+        assert!(parse_verify_output(&good).is_ok());
+        assert!(parse_verify_output("0\nTHEGN-VERIFY-END\n").is_err());
+        assert!(parse_verify_output(&format!("{VERIFY_BEGIN}0\n")).is_err());
+        assert!(parse_verify_output(&good[..good.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn verify_output_parses_paths_with_spaces() {
+        let line = verify_line("a b/c.txt", b"hello", "644");
+        let out = format!("{VERIFY_BEGIN}1\n{line}\n{VERIFY_END}");
+        let (total, rows) = parse_verify_output(&out).expect("parse");
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].mode, 0o644);
+        assert_eq!(rows[0].size, 5);
+        assert_eq!(rows[0].path, "a b/c.txt");
+    }
+
+    #[test]
+    fn verify_output_refuses_escaped_and_malformed_lines() {
+        let hash = Digest::of(b"x").hash().to_owned();
+        for line in [
+            format!("\\644 1 {hash}  a"),
+            format!("644 1 {}  a", &hash[..63]),
+            format!("89x 1 {hash}  a"),
+        ] {
+            let out = format!("{VERIFY_BEGIN}1\n{line}\n{VERIFY_END}");
+            assert!(parse_verify_output(&out).is_err(), "accepted {line:?}");
+        }
+    }
+
+    #[test]
+    fn check_verified_refuses_tamper_missing_and_extra() {
+        let content = snapshot(&[("src/main.rs", b"source", false)]);
+        let good = vec![Observed {
+            path: "src/main.rs".into(),
+            mode: 0o644,
+            size: 6,
+            hash: Digest::of(b"source").hash().into(),
+        }];
+        let verified = check_verified(&content, "/co", vec![(1, good.clone())]).expect("good");
+        assert_eq!(
+            root_digest(verified).expect("root"),
+            content.digest().expect("digest")
+        );
+
+        let mut tampered = good.clone();
+        tampered[0].hash = Digest::of(b"tamper").hash().into();
+        assert!(
+            check_verified(&content, "/co", vec![(1, tampered)])
+                .unwrap_err()
+                .to_string()
+                .contains("did not round-trip")
+        );
+        assert!(check_verified(&content, "/co", vec![(0, Vec::new())]).is_err());
+        assert!(check_verified(&content, "/co", vec![(2, good.clone())]).is_err());
+        let mut extra = good;
+        extra.push(Observed {
+            path: "unexpected".into(),
+            mode: 0o644,
+            size: 0,
+            hash: Digest::of(b"").hash().into(),
+        });
+        assert!(check_verified(&content, "/co", vec![(1, extra)]).is_err());
+    }
+
+    #[test]
+    fn plan_chunks_splits_at_the_cap_and_isolates_a_big_file() {
+        let large = vec![0; 1024];
+        let files = [
+            ("a", b"x".as_slice(), 0o644),
+            ("b", b"y".as_slice(), 0o644),
+            ("big", large.as_slice(), 0o755),
+        ];
+        // The archive trailer (1024) and exactly the two one-block entries.
+        let chunks = plan_chunks(&files, 1024 + 2 * 1024);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 2);
+        assert_eq!(chunks[1].len(), 1);
+        assert_eq!(chunks[1][0].path, "big");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_script_hashes_a_real_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("space name"), b"plain").expect("file");
+        let executable = dir.path().join("run.sh");
+        std::fs::write(&executable, b"#!/bin/sh\n").expect("exec file");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("permissions");
+        std::os::unix::fs::symlink("space name", dir.path().join("link")).expect("symlink");
+        let run = |shard: usize, count: usize| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(VERIFY_SCRIPT)
+                .arg("sh")
+                .arg(dir.path())
+                .arg(shard.to_string())
+                .arg(count.to_string())
+                .output()
+                .expect("run verify script");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_verify_output(&String::from_utf8(out.stdout).expect("UTF-8 output"))
+                .expect("parse script output")
+        };
+        let (total, records) = run(0, 1);
+        assert_eq!(total, 2);
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .any(|row| row.path == "space name" && row.mode == 0o644)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|row| row.path == "run.sh" && row.mode == 0o755)
+        );
+        let left = run(0, 2);
+        let right = run(1, 2);
+        assert_eq!(left.0, 2);
+        assert_eq!(right.0, 2);
+        assert_eq!(left.1.len() + right.1.len(), 2);
+    }
+
     #[test]
     fn the_config_mirrors_the_vercel_ceiling_slack_and_default_budgets() {
         use thegn_core::config_jobs as jobs;
@@ -2293,6 +2423,25 @@ mod tests {
     }
 
     #[test]
+    fn is_not_found_only_matches_a_typed_404() {
+        assert!(is_not_found(
+            &crate::provider::ProviderHttpStatusError::new(
+                "x".to_owned(),
+                reqwest::StatusCode::NOT_FOUND,
+            )
+            .into()
+        ));
+        assert!(!is_not_found(
+            &crate::provider::ProviderHttpStatusError::new(
+                "x".to_owned(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .into()
+        ));
+        assert!(!is_not_found(&anyhow!("vercel: read file: 404 somewhere")));
+    }
+
+    #[test]
     fn the_launcher_scrubs_the_environment_and_marks_its_own_failures() {
         assert!(LAUNCH_SCRIPT.contains("env -i"));
         assert!(LAUNCH_SCRIPT.contains(LAUNCH_FAILED_MARKER));
@@ -2316,35 +2465,43 @@ mod tests {
     }
 
     #[test]
-    fn the_ledger_lock_waits_out_a_brief_holder_but_not_a_stuck_one() {
+    fn an_owner_write_waits_for_a_recovery_holding_the_ledger_lock() {
         let dir = tempfile::tempdir().unwrap();
         let store = AttemptStore::at(dir.path().join("ledger"));
+        let binding = JobBinding::new("p", "team_abc123", "prj_abc123").unwrap();
+        // Reserving publishes under the lock it already holds.
+        let read = store
+            .reserve(
+                &binding,
+                ReserveRequest {
+                    attempt: None,
+                    recipe: Recipe::CargoBuild,
+                    source: &Digest::of(b"x"),
+                    checkout_root: DEFAULT_CHECKOUT_ROOT,
+                    deadline_ms: 0,
+                    transfer_budget_secs: DEFAULT_TRANSFER_BUDGET.as_secs(),
+                    spend_cap_micros: 0,
+                    spend_envelope_micros: 0,
+                },
+            )
+            .unwrap();
+        // A recovery is inside its compare-and-swap: it holds the lock and has
+        // read the row it expects.
         let root = store.open(true).unwrap().unwrap();
-        // A heartbeat-length hold is waited out, not refused.
-        let held = lock_ledger(&root).unwrap();
-        let (retrying, observed_retry) = std::sync::mpsc::channel();
-        let waiter_store = store.clone();
-        let waiter = std::thread::spawn(move || {
-            let waiter_root = waiter_store.open(true).unwrap().unwrap();
-            lock_ledger_with_wait(&waiter_root, |duration| {
-                retrying.send(()).unwrap();
-                std::thread::sleep(duration);
-            })
-        });
-        observed_retry
-            .recv_timeout(Duration::from_secs(1))
-            .expect("the waiter observes the held lock before release");
-        drop(held);
-        let second = waiter
-            .join()
-            .unwrap()
-            .expect("the brief holder is waited out");
-        // A holder that never lets go is still a bounded, retryable refusal.
-        let started = std::time::Instant::now();
-        let error = lock_ledger(&root).expect_err("a stuck holder is refused");
-        assert!(format!("{error:#}").contains("another attempt is reserving"));
-        assert!(started.elapsed() <= LEDGER_LOCK_WAIT + Duration::from_secs(1));
-        drop(second);
+        let lock = lock_ledger(&root, PROVIDER).unwrap();
+        let mut owner = read.clone();
+        owner.state = AttemptState::Finished;
+        owner.exit = Some(0);
+        // Returns once the write is seen waiting for the lock; a write that
+        // never waits fails here.
+        let writer = {
+            let (store, owner) = (store.clone(), owner.clone());
+            ledger::contention::spawn_contending(move || store.mark(&owner))
+        };
+        assert_eq!(store.read(read.attempt).unwrap().as_ref(), Some(&read));
+        drop(lock);
+        writer.join().unwrap().unwrap();
+        assert_eq!(store.read(read.attempt).unwrap(), Some(owner));
     }
 
     #[test]

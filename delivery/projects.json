@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "projects": [
+    "Alpha Reliability & State Compatibility",
+    "Client API & Remote Access",
+    "Plugin UI Platform",
+    "Distribution & Release Readiness",
+    "Spec & Tracker Reconciliation",
+    "Agent & Workflow Platform",
+    "Workspace Product & Observability",
+    "Runtime Security & Host Architecture",
+    "Cross-Platform Support & Verification",
+    "Proposal Retirement & Cleanup",
+    "Sandbox & Remote 00: Shared contracts",
+    "Sandbox & Remote 01: Truth and fixes",
+    "Sandbox & Remote 04",
+    "Sandbox & Remote 05: macOS",
+    "Sandbox & Remote 06: Windows",
+    "Host Lifecycle & Reliability",
+    "Thegn hosted execution — pools and recovery"
+  ],
+  "issue_scope": "Reviewed active Linear delivery issues; this is the issue-side source for offline coverage."
+}

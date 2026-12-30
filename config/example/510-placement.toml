@@ -1,0 +1,102 @@
+# ── Placement engine ─────────────────────────────────────────────────────────
+# WHERE each worktree sandbox runs: Dedicated (one sandbox, exclusive host),
+# Packed (bin-packed with others onto a shared Ready [host.*] via thegn's own
+# container engine), or a freshly autoscaled Managed VPS. OFF by default — with
+# `enabled = false` every existing spawn path is byte-identical. Explicit
+# `[env.<n>] host = "..."` pins always bypass the broker (but are still
+# accounted in the capacity ledger). Decisions are pure + deterministic; ask
+# `thegn placement plan --json` why a spawn would land where.
+#
+# RESOURCE VIEW: every host — managed and independent — carries three layers:
+# the DECLARED spec (authoritative for managed hosts), the RESERVED totals
+# (Σ of live tenants' declared floors), and the latest MEASURED sample
+# (observational; display + ranking hints, never a capacity source where a
+# spec exists). `thegn placement list` renders all three.
+[placement]
+enabled = false
+# preset = "none"             # preference bundle: cost_optimized (pack hard,
+#                             #   queue on exhaustion) | latency_optimized
+#                             #   (spread, reject) | isolated (dedicated only,
+#                             #   halt) | balanced. Fills only omitted
+#                             #   preferences — anything you set explicitly,
+#                             #   including its built-in default, wins; never
+#                             #   touches constraints.
+# mode = "auto"               # auto (broker chooses; packed when trust+capacity
+#                             #   allow, else an empty host) | packed | dedicated.
+#                             #   Per-env override: `[env.<n>] placement_mode`.
+# strictest_allowed_mode = "auto"  # CONSTRAINT floor (trusted layers only):
+#                             #   requests may be stricter, never looser
+#                             #   (auto < packed < dedicated).
+# pack_strategy = "bin-pack"  # bin-pack (consolidate: most-utilized first, idle
+#                             #   hosts drain + scale down) | spread (least-
+#                             #   utilized first: latency headroom, blast radius)
+# on_exhaustion = "queue"     # queue (fall through this once; thegn nudges
+#                             #   when capacity frees — re-open to place) |
+#                             #   reject (silently use the env's non-engine
+#                             #   path) | error (halt loudly)
+# overcommit = 2.0            # cpu packing ceiling = spec × this (floors are
+#                             #   declared asks, not live usage)
+# mem_overcommit = 1.0        # memory is not compressible: default no overcommit
+# independent_safety_pct = 85 # haircut on user-owned hosts' packing ceilings
+#                             #   (their size is a claim, not a spec — see
+#                             #   [host.<n>] capacity)
+# headroom_ttl_secs = 60      # measured-sample max age before a placement
+#                             #   decision re-probes (lazy; never idle polling)
+# spillover_envs = []         # ordered SPILLOVER lane: [env.<name>] provider
+#                             #   envs (e.g. a sprites env) tried when the
+#                             #   owned pool + autoscale are exhausted. Health-
+#                             #   tracked (429 cools down honoring the vendor,
+#                             #   402 parks until the ledger clears, create
+#                             #   failures escalate) with implicit fail-back;
+#                             #   budget-gated; sticky per worktree. Global/
+#                             #   profile config only — a repo overlay cannot
+#                             #   name spillover targets.
+# max_monthly_spend = 0.0     # USD/month cap for the COMPUTE ledger's global
+#                             #   scope (0 = uncapped). Breach pauses PAID
+#                             #   lanes (autoscale + spillover) per
+#                             #   on_exhaustion; packing onto already-paid
+#                             #   hosts keeps serving.
+# [placement.price]           # hourly USD rates for the compute ledger
+# "hetzner:cx33" = 0.0154     #   autoscaled hosts ("provider:size", fallback
+# "hetzner" = 0.008           #   "provider"); unpriced resources meter at $0
+#                             #   with a one-time warning
+# [placement.fleet_budget.fly] # hourly burn budget for one provider's sandboxes,
+#                             #   keyed by the env provider name (fly, sprites,
+#                             #   vercel, daytona, hetzner, digitalocean, machine0) and
+#                             #   compared to the `thegn fleet cost` estimate
+# warn_hourly = 0.0           #   USD/h at which the masthead fleet badge turns
+#                             #   amber and `fleet cost` prints a budget line
+#                             #   (0 = off)
+# max_hourly = 0.0            #   USD/h at which a NEW sandbox on this provider
+#                             #   is refused (resume/reuse never is; 0 = off).
+#                             #   With a cap set, provisioning reads the fleet
+#                             #   first and refuses if it cannot read it.
+# [placement.default_resources] # fallback ask when an env declares none
+# cpu = "1"                   #   cpu floor ("2", "0.5", "500m")
+# memory = "2g"               #   memory floor ("4g", "512m", bare = MiB)
+# cpu_max = ""                #   optional container --cpus limit (see
+# memory_max = ""             #   [env.<n>.resources] cpu_max/memory_max)
+# [placement.autoscale]       # create Managed VPS hosts on pool exhaustion.
+# enabled = false             #   Enabling this IS the create+install consent for
+#                             #   engine-created hosts (thegn owns those boxes).
+# max_hosts = 3               #   ceiling on engine-created hosts (0 ⇒ default 3)
+# min_hosts = 0               #   floor kept alive by scale-down (warm capacity)
+# scale_down_idle_secs = 900  #   a Managed host with zero tenants this long is
+#                             #   destroyed (a parked pool spare counts as a
+#                             #   tenant, so it keeps its host warm on purpose)
+# cooldown_secs = 60          #   base cooldown after a lane's create failure
+#                             #   (escalates per consecutive failure)
+# [[placement.autoscale.managed]] # ORDERED failover lanes (first viable wins;
+# provider = "hetzner"        #   a failed lane cools down and the next spawn
+# region = "fsn1"             #   tries the next lane; fail-back on expiry)
+# size = "cx33"               #   vendor plan — the lane's identity (cx33 =
+# cpu = "4"                   #   4 vCPU / 8 GB; declared spec, authoritative for
+# memory = "8g"               #   the capacity index from create time)
+# max = 2                     #   per-lane ceiling (0 ⇒ 1)
+# [[placement.autoscale.managed]] # a second lane: spill to DigitalOcean when the
+# provider = "digitalocean"   #   Hetzner lane is capped or failing
+# region = "nyc3"
+# size = "s-4vcpu-8gb"
+# cpu = "4"
+# memory = "8g"
+# max = 2

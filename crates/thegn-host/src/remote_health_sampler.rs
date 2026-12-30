@@ -62,8 +62,7 @@ pub(crate) fn cadence(attached: bool) -> Duration {
 /// state is not proof: the sampler never risks waking a sandbox.
 pub(crate) fn probe_allowed(state: Option<&str>) -> bool {
     state.is_some_and(|state| {
-        !fleet_cost::is_stopped_state(Some(state))
-            && !state.trim().eq_ignore_ascii_case("stopping")
+        !fleet_cost::is_stopped_state(Some(state)) && !state.trim().eq_ignore_ascii_case("stopping")
     })
 }
 
@@ -372,7 +371,8 @@ pub fn tick(cfg: &Config) {
     }) {
         return;
     }
-    static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
+    static GATE: crate::reaper_policy::ReaperGate =
+        crate::reaper_policy::ReaperGate::new("remote_health");
     // Hydration only runs inside an attached client.
     let attached = true;
     let Some(token) = GATE.try_begin(cadence(attached)) else {
@@ -589,19 +589,21 @@ mod tests {
         ));
 
         assert_eq!(
-            visit(&db, &fake, &mut schedule, &target("failed"), true, NOW + 30_000),
+            visit(
+                &db,
+                &fake,
+                &mut schedule,
+                &target("failed"),
+                true,
+                NOW + 30_000
+            ),
             Visit::Skipped
         );
         assert_eq!(*fake.calls.borrow(), 1);
 
-        let Visit::Sampled(events) = visit(
-            &db,
-            &fake,
-            &mut schedule,
-            &running,
-            true,
-            NOW + 300_000,
-        ) else {
+        let Visit::Sampled(events) =
+            visit(&db, &fake, &mut schedule, &running, true, NOW + 300_000)
+        else {
             panic!("expected a sample");
         };
         assert_eq!(
@@ -635,14 +637,9 @@ mod tests {
         );
         assert_eq!(*fake.calls.borrow(), 1);
 
-        let Visit::Sampled(events) = visit(
-            &db,
-            &fake,
-            &mut schedule,
-            &running,
-            true,
-            NOW + 300_000,
-        ) else {
+        let Visit::Sampled(events) =
+            visit(&db, &fake, &mut schedule, &running, true, NOW + 300_000)
+        else {
             panic!("expected a sample");
         };
         assert!(matches!(

@@ -61,7 +61,13 @@ fn a_remote_peer_without_the_view_features_is_refused_with_the_server_version() 
     assert!(local.contains("restart the daemon"), "{local}");
     let remote = feature_refusal(&views_missing, TransportKind::Remote).unwrap();
     assert!(!remote.contains("restart the daemon"), "{remote}");
-    assert!(remote.contains("upgrade thegn on the server"), "{remote}");
+    assert!(
+        remote.contains(&format!(
+            "needs thegn >= {}",
+            crate::control_handle::VIEW_FEATURE_SERVER_VERSION
+        )),
+        "{remote}"
+    );
 
     assert_eq!(feature_refusal(&Skew::Ok, TransportKind::Remote), None);
 }
@@ -204,17 +210,17 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
     row.visible = false;
     let mut rows = vec![row];
     let body = SidebarView {
+        workspaces: Vec::new(),
         worktrees: vec![SidebarWorktreeView {
             id: "wt_0000000000000000".into(),
             path: "/repo/feat".into(),
+            workspace: None,
             workspace_slug: "app".into(),
             workspace_name: "repo".into(),
             workspace_kind: "repo".into(),
             tab_name: "app/a".into(),
             repo_root: "/repo".into(),
             branch: "feat".into(),
-            position: 7,
-            created_at: 12,
             location: String::new(),
             env_name: Some("dev".into()),
             sandbox_backend: Some("bwrap".into()),
@@ -224,6 +230,7 @@ fn sidebar_fold_is_narrow_idempotent_and_last_good() {
             dirty: 2,
             ahead: 3,
             behind: 4,
+            git_pending: false,
             pr: Some(thegn_core::view::SidebarPrView {
                 number: 22,
                 state: "OPEN".into(),
@@ -412,14 +419,13 @@ fn sidebar_worktree(path: &str, branch: &str) -> SidebarWorktreeView {
     SidebarWorktreeView {
         id: path.into(),
         path: path.into(),
+        workspace: None,
         workspace_slug: "app".into(),
         workspace_name: "repo".into(),
         workspace_kind: "repo".into(),
         tab_name: format!("app/{branch}"),
         repo_root: "/repo".into(),
         branch: branch.into(),
-        position: 0,
-        created_at: 0,
         location: String::new(),
         env_name: None,
         sandbox_backend: None,
@@ -429,6 +435,7 @@ fn sidebar_worktree(path: &str, branch: &str) -> SidebarWorktreeView {
         dirty: 0,
         ahead: 0,
         behind: 0,
+        git_pending: false,
         pr: None,
         ci: None,
         tier: None,
@@ -922,4 +929,107 @@ async fn a_usage_gather_reaches_the_loop_through_the_stream() {
     // Dropping the topic releases the connection, as for every widget.
     feed.set_wanted(Vec::new());
     assert!(matches!(feed.link, Link::Idle));
+}
+#[test]
+fn a_remote_client_lists_projects_from_the_stream_alone() {
+    let streamed = SidebarView {
+        worktrees: vec![
+            sidebar_worktree("/repo/a", "a"),
+            sidebar_worktree("/repo/b", "b"),
+        ],
+        ..SidebarView::default()
+    };
+    // A local client keeps the project list its own hydration built.
+    let mut local = crate::chrome::FrameModel::default();
+    assert!(apply_sidebar_tree_inputs(&mut local, &streamed));
+    assert!(local.sidebar_workspaces.is_empty());
+
+    let _remote = crate::remote_mode::set_for_test();
+    let mut model = crate::chrome::FrameModel::default();
+    assert!(apply_sidebar_tree_inputs(&mut model, &streamed));
+    assert_eq!(
+        model.sidebar_workspaces,
+        vec![("app".into(), "repo".into(), "repo".into(), "/repo".into())],
+        "one project for its two worktrees"
+    );
+    assert!(
+        !apply_sidebar_tree_inputs(&mut model, &streamed),
+        "the same body again is no change"
+    );
+}
+
+#[test]
+fn only_a_remote_client_asks_the_server_for_its_name() {
+    assert!(!wanted_topics(&bare_cfg()).contains(&TopicId::Status));
+    let _remote = crate::remote_mode::set_for_test();
+    assert!(wanted_topics(&bare_cfg()).contains(&TopicId::Status));
+}
+#[test]
+fn only_a_remote_tui_wants_the_service_hosts_containers() {
+    assert!(!is_remote_origin(None, None));
+    assert!(!is_remote_origin(Some("  "), Some("")));
+    assert!(is_remote_origin(Some("build-host-1:8484"), None));
+    assert!(is_remote_origin(None, Some("https://build-host-1")));
+
+    let base = wanted_topics(&bare_cfg());
+    // Locally the container ticker lists this machine, which is the service
+    // host: no topic, so nothing is listed twice.
+    assert!(!wanted_for(base.clone(), false).contains(&TopicId::Containers));
+    let remote = wanted_for(base, true);
+    assert!(remote.contains(&TopicId::Containers));
+    // Idempotent: a reload that re-derives the set does not duplicate it.
+    assert_eq!(wanted_for(remote.clone(), true), remote);
+}
+
+fn container_item(name: &str, status: &str, ours: bool) -> thegn_core::view::ContainerViewItem {
+    thegn_core::view::ContainerViewItem {
+        name: name.into(),
+        image: "img:1".into(),
+        status: status.into(),
+        ours,
+        backend: "podman".into(),
+    }
+}
+
+#[test]
+fn a_containers_body_replaces_the_listing_and_tracks_active_health() {
+    let mut model = crate::chrome::FrameModel {
+        active_container_name: "thegn-active".into(),
+        ..Default::default()
+    };
+    let view = thegn_core::view::ContainersView {
+        items: vec![
+            container_item("thegn-active", "Up 2 minutes", true),
+            container_item("postgres-dev", "Up 1 hour", false),
+        ],
+        truncated: false,
+    };
+    assert!(apply_containers(&mut model, &view, "default"));
+    assert!(model.containers_listed);
+    let names: Vec<_> = model.containers.iter().map(|c| c.name.as_str()).collect();
+    // Ownership is re-stamped against this TUI's registry (no worktree
+    // here, so nothing is owned) and the rows re-sorted the way the local
+    // listing is.
+    assert_eq!(names, ["postgres-dev", "thegn-active"]);
+    assert!(model.containers.iter().all(|c| !c.ours));
+    assert_eq!(
+        model.container_health,
+        crate::chrome::ContainerHealth::Healthy
+    );
+    // An identical redelivery repaints nothing.
+    assert!(!apply_containers(&mut model, &view, "default"));
+
+    let degraded = thegn_core::view::ContainersView {
+        items: vec![container_item("thegn-active", "Exited (1) 3s ago", true)],
+        truncated: false,
+    };
+    assert!(apply_containers(&mut model, &degraded, "default"));
+    assert!(matches!(
+        model.container_health,
+        crate::chrome::ContainerHealth::Degraded(_)
+    ));
+    // An empty host is a listing, not "never listed".
+    let empty = thegn_core::view::ContainersView::default();
+    assert!(apply_containers(&mut model, &empty, "default"));
+    assert!(model.containers.is_empty() && model.containers_listed);
 }

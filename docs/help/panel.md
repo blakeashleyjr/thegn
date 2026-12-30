@@ -49,8 +49,9 @@ When the panel is narrow the tab strip compacts its labels first (`gt wk sy
 hp`, then `g w s h`) and only then hides tabs, marking the hidden ones with a
 trailing `+`. The active tab and `work` are never hidden.
 
-With `[lead]` configured, a pinned Lead footer takes up to 3 rows at the bottom
-of the panel at every width; see [[lead]].
+With `[lead]` configured, even when a stable build has it switched off, a pinned
+Lead footer takes up to 3 rows at the bottom of the panel at every width; see
+[[lead]].
 
 When the section list leaves blank rows, a dim **Layout keys** block sits at
 the bottom of the panel, just above the Lead footer (the Lead keeps priority).
@@ -630,7 +631,8 @@ is never treated as a path.
 The outline targets the focused editor pane's file when it was opened from
 thegn, otherwise a changed file you pick with `f`, otherwise the file
 picker. Language server first, tree-sitter fallback. `r` opens references;
-Esc returns to the outline. With no language server, references say so;
+Esc returns to the outline. With no language server, references say so, and
+remote worktrees say `no language server for remote worktrees`;
 `h` reports when hover is off. A language server for a worktree you are not
 in that sits unused for 30 minutes is stopped and restarts on next use. When
 the worktree's language server is overloaded, outline and hover say
@@ -654,6 +656,13 @@ and `Esc` returns to the per-file outline.
 {{keys:symbols}}
 
 ## The system tab, section by section
+
+When thegn is attached to a remote service (`--connect` or `THEGN_CONNECT`),
+**sandbox** lists the service host's containers and **usage** shows the
+service's accounts. Every other system section still shows the machine you
+are typing on and carries a dim `seat` label. On a remote service the sandbox
+section's stop, restart and logs keys are refused, because they would run
+the container engine on your own machine.
 
 ### notifications
 

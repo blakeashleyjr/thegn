@@ -353,6 +353,10 @@ jobs:
               "archive": archive,
           }, sort_keys=True) + "\n")
           PY
+      # The smoke resolves the same flake output, so it loads the archive staged
+      # above. A failure stops the job before the upload retains anything.
+      - name: Smoke the server image
+        run: bash test/server-image-smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-image-${{ needs.admit.outputs.tag }}
@@ -767,6 +771,22 @@ jobs:
             echo "::error::rustc is not the pinned $channel"
             exit 1
           fi
+      # The package job copies the notices verbatim; refuse a release whose
+      # committed notices no longer match Cargo.lock. This runs `cargo metadata`
+      # after a fetch, not --from-lock: that mode reads licences from extracted
+      # registry sources, which a fresh runner does not have.
+      - name: Check third-party notices are current
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          status=0
+          python3 -B scripts/third_party_notices.py --check || status=$?
+          if [ "$status" -eq 1 ]; then
+            echo "::error::THIRD_PARTY_NOTICES.md is stale against Cargo.lock at the admitted commit (run: just third-party-notices and commit)"
+          elif [ "$status" -ne 0 ]; then
+            echo "::error::third-party notices check failed to run (exit $status): metadata or I/O error, not drift"
+          fi
+          exit "$status"
       - name: Build thegn
         env:
           THEGN_RELEASE_BUILD: "1"
@@ -860,7 +880,6 @@ jobs:
             | tar -xf -
       - uses: ./.github/actions/ci-setup
         with:
-          nix-token: ${{ secrets.NIX_GITHUB_TOKEN }}
           cache-lane: release-package
       - name: Resolve release tag
         env:

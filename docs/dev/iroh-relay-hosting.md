@@ -86,15 +86,15 @@ is planned and does not exist yet.
 
 ### Placement
 
-| Aspect                      | (a) VPS with public IP and DNS name                     | (b) Home host with port-forward and DDNS  | (c) Home host behind Tailscale Funnel                       |
-| --------------------------- | ------------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------- |
-| TLS certificate             | Let's Encrypt on the VPS (`cert_mode = "LetsEncrypt"`) | Let's Encrypt on the home host via DDNS  | HTTPS terminates on the home node's `tailscaled` using its automatic certificate. Raw TCP passes TLS through; TLS-terminated TCP ends TLS at Funnel. |
-| UDP 7842 for QUIC discovery | Yes                                                     | Yes, if the router forwards UDP          | No. Funnel listens on TCP 443, 8443 or 10000, not UDP.      |
-| Monthly cost                | About US$4-6 for a small VPS (_approximate, unverified_) | No extra cost beyond DDNS (_unverified_) | No extra cost on Tailscale's free plan (_unverified_)       |
-| Exposure                    | The VPS's public relay DNS and listener. Direct connections expose peer addresses. | The home IP is public in DNS. Direct connections expose peer addresses. | Home IP stays private from public relay DNS/listener. Direct connections expose peer addresses; Tailscale sees Funnel metadata. |
-| What the relay sees         | Endpoint ids, client IPs, timing, byte volume. Never content. | Same | Same, plus Tailscale sees connection metadata. |
-| If relay process is down    | Relay path fails. Direct paths still work.              | Relay path fails. Direct paths still work. | Relay path fails. Direct paths still work.                  |
-| If home endpoint is down    | The relay cannot route clients to an offline endpoint.  | The endpoint is unreachable.             | The endpoint or Funnel is unreachable.                      |
+| Aspect                      | (a) VPS with public IP and DNS name                                                | (b) Home host with port-forward and DDNS                                | (c) Home host behind Tailscale Funnel                                                                                                                |
+| --------------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TLS certificate             | Let's Encrypt on the VPS (`cert_mode = "LetsEncrypt"`)                             | Let's Encrypt on the home host via DDNS                                 | HTTPS terminates on the home node's `tailscaled` using its automatic certificate. Raw TCP passes TLS through; TLS-terminated TCP ends TLS at Funnel. |
+| UDP 7842 for QUIC discovery | Yes                                                                                | Yes, if the router forwards UDP                                         | No. Funnel listens on TCP 443, 8443 or 10000, not UDP.                                                                                               |
+| Monthly cost                | About US$4-6 for a small VPS (_approximate, unverified_)                           | No extra cost beyond DDNS (_unverified_)                                | No extra cost on Tailscale's free plan (_unverified_)                                                                                                |
+| Exposure                    | The VPS's public relay DNS and listener. Direct connections expose peer addresses. | The home IP is public in DNS. Direct connections expose peer addresses. | Home IP stays private from public relay DNS/listener. Direct connections expose peer addresses; Tailscale sees Funnel metadata.                      |
+| What the relay sees         | Endpoint ids, client IPs, timing, byte volume. Never content.                      | Same                                                                    | Same, plus Tailscale sees connection metadata.                                                                                                       |
+| If relay process is down    | Relay path fails. Direct paths still work.                                         | Relay path fails. Direct paths still work.                              | Relay path fails. Direct paths still work.                                                                                                           |
+| If home endpoint is down    | The relay cannot route clients to an offline endpoint.                             | The endpoint is unreachable.                                            | The endpoint or Funnel is unreachable.                                                                                                               |
 
 Funnel's [requirements and limitations](https://tailscale.com/docs/features/tailscale-funnel#requirements-and-limitations)
 list its public ports. The [Funnel CLI reference](https://tailscale.com/docs/reference/tailscale-cli/funnel)
@@ -161,12 +161,12 @@ Notes on the fields:
 
 ### Firewall
 
-| Port | Protocol | Purpose                                               | Open to                    |
-| ---- | -------- | ----------------------------------------------------- | -------------------------- |
-| 80   | TCP      | HTTP captive portal                                      | Anyone                     |
+| Port | Protocol | Purpose                                                 | Open to                    |
+| ---- | -------- | ------------------------------------------------------- | -------------------------- |
+| 80   | TCP      | HTTP captive portal                                     | Anyone                     |
 | 443  | TCP      | Relay over HTTPS and TLS-ALPN-01 certificate validation | Anyone                     |
-| 7842 | UDP      | QUIC address discovery (`DEFAULT_RELAY_QUIC_PORT`)       | Anyone                     |
-| 9090 | TCP      | Metrics                                                  | Nobody (bind to localhost) |
+| 7842 | UDP      | QUIC address discovery (`DEFAULT_RELAY_QUIC_PORT`)      | Anyone                     |
+| 9090 | TCP      | Metrics                                                 | Nobody (bind to localhost) |
 
 The built-in [ACME integration](https://github.com/n0-computer/tokio-rustls-acme)
 uses TLS-ALPN-01 on the TLS listener. Port 80 serves the captive portal in TLS mode.

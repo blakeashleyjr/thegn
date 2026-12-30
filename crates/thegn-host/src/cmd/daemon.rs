@@ -1,6 +1,7 @@
-//! `thegn daemon stop` — stop every verified pane daemon known to this state
-//! directory. The daemon itself is run by the hidden bare `thegn daemon`
-//! (spawned lazily by the first attach / `thegn serve`).
+//! `thegn daemon start|status|restart|stop` — control the pane daemon of this
+//! state directory. `stop` covers every verified daemon known to it. The daemon
+//! itself is run by the hidden bare `thegn daemon` (spawned by `start`, by
+//! `thegn agent run`, or lazily by the first attach).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -11,6 +12,7 @@ use anyhow::{Result, anyhow};
 use clap::Subcommand;
 use thegn_core::config::Config;
 use thegn_core::outln;
+use thegn_core::store::{ControlStore, DaemonRow};
 use thegn_svc::control::client::{ControlAddr, ControlClient};
 
 #[derive(Debug, Default, PartialEq)]
@@ -23,13 +25,41 @@ struct Classified {
 
 #[derive(Subcommand, Clone)]
 pub enum DaemonAction {
+    /// Start the pane daemon in the background, unless one is already running.
+    Start,
+    /// Show the running daemon's pid, version, uptime, sessions and last
+    /// recorded exit. Exits 1 when none is running.
+    Status,
+    /// Stop the pane daemon and start it again (admin). Ends every session it
+    /// hosts, so it asks first when any are live.
+    Restart {
+        /// Do not ask before ending live sessions.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Stop every verified pane daemon for this state directory (admin).
     Stop,
 }
 
 pub fn run(cfg: &Config, action: DaemonAction) -> Result<()> {
     match action {
+        DaemonAction::Start => start(cfg),
+        DaemonAction::Status => status(cfg),
+        DaemonAction::Restart { yes } => restart(cfg, yes),
         DaemonAction::Stop => stop(cfg),
+    }
+}
+
+pub fn run_or_serve(
+    cfg: &Config,
+    socket: Option<PathBuf>,
+    action: Option<DaemonAction>,
+) -> Result<()> {
+    match action {
+        // A daemon verb drives the control socket; bare
+        // `thegn daemon [--socket]` runs the daemon.
+        Some(action) => run(cfg, action),
+        None => crate::daemon::run_blocking(cfg, socket),
     }
 }
 
@@ -253,13 +283,238 @@ fn open_for_discovery_with(
     }
 }
 
-fn stop(cfg: &Config) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
+/// What discovery found: the verified daemons of this state directory, and a
+/// label for everything that could not be checked.
+struct Found {
+    ours: Vec<PathBuf>,
+    unknown: Vec<String>,
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()?)
+}
+
+fn total_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + crate::daemon::service::SHUTDOWN_TOTAL_DEADLINE
+}
+
+fn stop(cfg: &Config) -> Result<()> {
+    let rt = runtime()?;
+    let deadline = total_deadline();
+    let found = discover(&rt, cfg, deadline);
+    if found.ours.is_empty() && found.unknown.is_empty() {
+        outln!("no thegn pane daemon is running");
+        return Ok(());
+    }
+    shutdown(&rt, found, deadline)
+}
+
+fn start(cfg: &Config) -> Result<()> {
+    runtime()?.block_on(async {
+        let running = crate::daemon::client::connect_daemon(&cfg.daemon)
+            .await
+            .is_some();
+        let client = super::session::start_daemon(cfg).await?;
+        let label = crate::daemon::client::socket_label(&client);
+        let prefix = if running {
+            "already running"
+        } else {
+            "started"
+        };
+        outln!("{}", status_line(prefix, &label));
+        Ok(())
+    })
+}
+
+fn status(cfg: &Config) -> Result<()> {
+    let rt = runtime()?;
+    let found = discover(&rt, cfg, total_deadline());
+    // The registry only adds detail; a daemon that answers is reported anyway.
+    let rows = registry_rows();
+    let last_exit = match &rows {
+        Ok(rows) => last_exit_line(rows, crate::platform::pid_alive),
+        Err(_) => "unknown (the daemon registry could not be read)".to_string(),
+    };
+    let rows = rows.unwrap_or_default();
+    for path in &found.ours {
+        let live = rt.block_on(live_sessions(std::slice::from_ref(path)));
+        let row = live_row(&rows, path, crate::platform::pid_alive);
+        for line in status_lines(path, row, live, &last_exit, crate::daemon::now_ms()) {
+            outln!("{line}");
+        }
+    }
+    if !found.ours.is_empty() {
+        return Ok(());
+    }
+    if !found.unknown.is_empty() {
+        return Err(crate::public_refusal(
+            "could not tell whether a pane daemon is running; what could not be checked is listed above",
+        ));
+    }
+    outln!("last exit: {last_exit}");
+    Err(crate::daemon::client::no_daemon_error())
+}
+
+fn restart(cfg: &Config, yes: bool) -> Result<()> {
+    if crate::daemon::hosted_control_socket(
+        std::env::var("THEGN_SESSION_ID").ok().as_deref(),
+        std::env::var("THEGN_CONTROL_SOCKET").ok().as_deref(),
+    )
+    .is_some()
+    {
+        // Stopping the daemon ends this very session before the start could run.
+        return Err(crate::public_refusal(
+            "this terminal is hosted by the pane daemon and would end with it; run `thegn daemon restart` from a terminal outside thegn",
+        ));
+    }
+    let rt = runtime()?;
+    let found = discover(&rt, cfg, total_deadline());
+    if !found.unknown.is_empty() {
+        return Err(crate::public_refusal(
+            "nothing was restarted: what is listed above could not be checked, and a new daemon will not start beside it",
+        ));
+    }
+    if !found.ours.is_empty() {
+        if serves_clients(&registry_rows()?, &found.ours) {
+            return Err(crate::public_refusal(
+                "the running daemon was started by `thegn serve`; restart that command instead, or its remote listener would be lost",
+            ));
+        }
+        let live = rt.block_on(live_sessions(&found.ours));
+        if !yes && let Some(prompt) = restart_prompt(live) {
+            super::wt::require_rm_confirmation_tty(
+                std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                &prompt,
+            )?;
+            if !super::confirm(&prompt) {
+                outln!("aborted");
+                return Ok(());
+            }
+        }
+        shutdown(&rt, found, total_deadline())?;
+    }
+    drop(rt);
+    start(cfg)
+}
+
+/// The question to ask before ending `live` sessions; `None` when there are
+/// none. A roster that could not be read (`live` is `None`) is asked about too.
+fn restart_prompt(live: Option<usize>) -> Option<String> {
+    match live {
+        Some(0) => None,
+        Some(count) => Some(format!(
+            "restarting the pane daemon ends {count} live session(s). Continue?"
+        )),
+        None => Some(
+            "restarting the pane daemon ends every session it hosts (they could not be counted). Continue?"
+                .to_string(),
+        ),
+    }
+}
+
+/// Live sessions across `daemons`, or `None` when any roster is unavailable.
+async fn live_sessions(daemons: &[PathBuf]) -> Option<usize> {
+    let mut live = 0;
+    for path in daemons {
+        let client = ControlClient::new(ControlAddr::Unix(path.clone()));
+        let sessions = client.sessions().await.ok()?;
+        live += sessions
+            .iter()
+            .filter(|session| session.exited_at_ms.is_none())
+            .count();
+    }
+    Some(live)
+}
+
+/// Newest registry rows to read per scope.
+const REGISTRY_ROWS: usize = 32;
+
+fn registry_rows() -> Result<Vec<DaemonRow>> {
+    let db = open_for_discovery()?;
+    let mut rows = Vec::new();
+    for scope in crate::daemon::scope_aliases() {
+        rows.extend(db.daemons_in_scope_newest(&scope, REGISTRY_ROWS)?);
+    }
+    Ok(rows)
+}
+
+/// The registry row of the live daemon at `path`.
+fn live_row<'a>(
+    rows: &'a [DaemonRow],
+    path: &std::path::Path,
+    pid_alive: impl Fn(i64) -> bool,
+) -> Option<&'a DaemonRow> {
+    let endpoint = thegn_svc::ipc::IpcEndpoint::for_socket_path(path).display();
+    rows.iter()
+        .find(|row| row.endpoint == endpoint && pid_alive(row.pid))
+}
+
+/// Whether any of `daemons` is a `thegn serve`, which registers a TCP address.
+fn serves_clients(rows: &[DaemonRow], daemons: &[PathBuf]) -> bool {
+    daemons.iter().any(|path| {
+        live_row(rows, path, crate::platform::pid_alive).is_some_and(|row| row.tcp_addr.is_some())
+    })
+}
+
+/// The last exit the registry can prove. A clean exit deletes its row, so a row
+/// whose process is gone is a daemon that died without cleaning up; the next
+/// daemon to start sweeps it.
+fn last_exit_line(rows: &[DaemonRow], pid_alive: impl Fn(i64) -> bool) -> String {
+    match rows
+        .iter()
+        .filter(|row| !pid_alive(row.pid))
+        .max_by_key(|row| row.heartbeat_at)
+    {
+        Some(row) => format!(
+            "pid {} died without a clean shutdown (last heartbeat {} ago)",
+            row.pid,
+            thegn_core::usage::fmt_age_ago(row.heartbeat_at / 1000, crate::daemon::now_ms() / 1000)
+        ),
+        None => "no unclean exit recorded".to_string(),
+    }
+}
+
+fn status_lines(
+    path: &std::path::Path,
+    row: Option<&DaemonRow>,
+    live: Option<usize>,
+    last_exit: &str,
+    now_ms: i64,
+) -> Vec<String> {
+    let unknown = || "unknown".to_string();
+    let version = row.map_or_else(unknown, |row| {
+        single_line(
+            row.version
+                .strip_suffix(crate::daemon::SESSION_MIGRATION_FENCE_VERSION_SUFFIX)
+                .unwrap_or(&row.version),
+        )
+    });
+    let uptime = row.map_or_else(unknown, |row| {
+        let secs = now_ms.saturating_sub(row.started_at) / 1000;
+        crate::detail::status_modal::fmt_uptime(u64::try_from(secs).unwrap_or(0))
+    });
+    let pid = row.map_or_else(unknown, |row| row.pid.to_string());
+    let sessions = live.map_or_else(unknown, |live| format!("{live} live"));
+    vec![
+        status_line("running", &path.display().to_string()),
+        format!("  pid:       {pid}"),
+        format!("  version:   {version}"),
+        format!("  uptime:    {uptime}"),
+        format!("  sessions:  {sessions}"),
+        format!("  last exit: {last_exit}"),
+    ]
+}
+
+/// Find and verify this state directory's daemons, printing one line for each
+/// endpoint that is foreign or could not be checked.
+fn discover(
+    rt: &tokio::runtime::Runtime,
+    cfg: &Config,
+    stop_deadline: tokio::time::Instant,
+) -> Found {
     rt.block_on(async {
-        let stop_deadline =
-            tokio::time::Instant::now() + crate::daemon::service::SHUTDOWN_TOTAL_DEADLINE;
         let scopes = crate::daemon::scope_aliases();
         let registry = match probe_before_deadline(
             stop_deadline,
@@ -304,7 +559,7 @@ fn stop(cfg: &Config) -> Result<()> {
                 unknown.push("listener registry".to_string());
             }
             Some(None) => {
-                outln!("unknown: listener registry not read before the stop deadline");
+                outln!("unknown: listener registry not read before the deadline");
                 unknown.push("listener registry".to_string());
             }
             None => {}
@@ -352,19 +607,22 @@ fn stop(cfg: &Config) -> Result<()> {
             let label = single_line(&crate::daemon::client::socket_label(&client));
             outln!(
                 "{}",
-                peer_line(
-                    "unknown",
-                    &label,
-                    "stop deadline reached before it was checked"
-                )
+                peer_line("unknown", &label, "deadline reached before it was checked")
             );
             unknown.push(label);
         }
-        if ours.is_empty() && unknown.is_empty() {
-            outln!("no thegn pane daemon is running");
-            return Ok(());
-        }
+        Found { ours, unknown }
+    })
+}
 
+/// Shut down every verified daemon in `found` and report each one.
+fn shutdown(
+    rt: &tokio::runtime::Runtime,
+    found: Found,
+    stop_deadline: tokio::time::Instant,
+) -> Result<()> {
+    let Found { ours, unknown } = found;
+    rt.block_on(async {
         let results = shutdown_ours(
             &ours,
             stop_deadline,
@@ -459,15 +717,71 @@ async fn probe_before_deadline<F: Future>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Classified, ShutdownResult, classify_targets, peer_line, probe_before_deadline,
-        shutdown_failures, shutdown_ours, shutdown_request_outcome, single_line, status_line,
-        still_live, stop_targets, stop_verdict, wait_until_stopped,
+        Classified, ShutdownResult, classify_targets, last_exit_line, live_row, peer_line,
+        probe_before_deadline, restart_prompt, shutdown_failures, shutdown_ours,
+        shutdown_request_outcome, single_line, status_line, status_lines, still_live, stop_targets,
+        stop_verdict, wait_until_stopped,
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use thegn_core::config::{Config, DaemonConfig};
+
+    fn row(pid: i64, endpoint: &str, heartbeat_at: i64) -> thegn_core::store::DaemonRow {
+        thegn_core::store::DaemonRow {
+            daemon_id: format!("d{pid}"),
+            pid,
+            scope: "scope".into(),
+            endpoint: endpoint.into(),
+            tcp_addr: None,
+            control_origin: None,
+            hostname: "example-host".into(),
+            version: format!(
+                "1.2.3{}",
+                crate::daemon::SESSION_MIGRATION_FENCE_VERSION_SUFFIX
+            ),
+            started_at: 1_000,
+            heartbeat_at,
+        }
+    }
+
+    #[test]
+    fn restart_asks_only_when_sessions_would_or_might_end() {
+        assert_eq!(restart_prompt(Some(0)), None);
+        assert!(restart_prompt(Some(2)).unwrap().contains("2 live session"));
+        assert!(restart_prompt(None).unwrap().contains("every session"));
+    }
+
+    #[test]
+    fn status_reports_the_live_row_and_the_last_unclean_exit() {
+        let path = PathBuf::from("/run/thegn/d.sock");
+        let endpoint = thegn_svc::ipc::IpcEndpoint::for_socket_path(&path).display();
+        // The dead row is newer: it must not be mistaken for the live daemon.
+        let rows = [row(7, &endpoint, 9_000), row(8, &endpoint, 5_000)];
+        let alive = |pid: i64| pid == 8;
+        let last_exit = last_exit_line(&rows, alive);
+        assert!(last_exit.starts_with("pid 7 died"), "{last_exit}");
+        assert_eq!(
+            last_exit_line(&rows[1..], alive),
+            "no unclean exit recorded"
+        );
+
+        let found = live_row(&rows, &path, alive);
+        let text = status_lines(&path, found, Some(3), &last_exit, 62_000).join("\n");
+        for part in [
+            "running /run/thegn/d.sock",
+            "pid:       8",
+            "version:   1.2.3\n",
+            "uptime:    1m 1s",
+            "sessions:  3 live",
+            "last exit: pid 7",
+        ] {
+            assert!(text.contains(part), "{part:?} missing from {text}");
+        }
+        let bare = status_lines(&path, None, None, "none", 0).join("\n");
+        assert!(bare.contains("pid:       unknown") && bare.contains("sessions:  unknown"));
+    }
 
     #[test]
     fn stop_status_lines_neutralize_text_reported_by_the_listener() {

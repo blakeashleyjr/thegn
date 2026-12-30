@@ -336,6 +336,30 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual("${{ needs.admit.outputs.sha }}", steps[source_index]["with"]["ref"])
                 self.assertIn("gh-retry.sh", steps[stage_index]["run"])
 
+    def test_server_image_smoke_gates_artifact_retention(self) -> None:
+        steps = read_workflow("release.yml")["jobs"]["server-image"]["steps"]
+        build_index = next(
+            index for index, step in enumerate(steps) if step.get("name") == "Build versioned OCI archive"
+        )
+        smoke_indexes = [
+            index
+            for index, step in enumerate(steps)
+            if step.get("run", "").strip() == "bash test/server-image-smoke.sh"
+        ]
+        upload_indexes = [
+            index
+            for index, step in enumerate(steps)
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        self.assertEqual(1, len(smoke_indexes))
+        self.assertEqual(1, len(upload_indexes))
+        self.assertLess(build_index, smoke_indexes[0])
+        self.assertLess(smoke_indexes[0], upload_indexes[0])
+        # A failing smoke stops the upload only while neither step opts out.
+        for index in (smoke_indexes[0], upload_indexes[0]):
+            self.assertNotIn("continue-on-error", steps[index])
+            self.assertNotIn("if", steps[index])
+
     def test_external_publication_uses_trusted_workflow_checkout(self) -> None:
         workflow = read_workflow("release.yml")
         for job_name in ("publish-homebrew", "publish-aur", "aur-srcinfo"):
@@ -632,6 +656,18 @@ class WorkflowPolicyTests(unittest.TestCase):
         job = read_workflow("release.yml")["jobs"]["publish-homebrew"]
         self.assertFalse(any(step.get("uses") == "./.github/actions/ci-setup" for step in job["steps"]))
         self.assertNotIn("NIX_GITHUB_TOKEN", yaml.safe_dump(job))
+
+    def test_no_workflow_or_setup_action_handles_the_nix_token(self) -> None:
+        workflows = ROOT / ".github" / "workflows"
+        for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("secrets.NIX_GITHUB_TOKEN", text)
+                self.assertNotIn("nix-token:", text)
+        action_path = ROOT / ".github" / "actions" / "ci-setup" / "action.yml"
+        action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+        self.assertNotIn("nix-token", action.get("inputs", {}))
+        self.assertNotIn("access-tokens", yaml.safe_dump(action))
 
     def test_committed_known_hosts_match_published_fingerprints(self) -> None:
         known_hosts = ROOT / ".github" / "known_hosts"
@@ -3448,6 +3484,45 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertIn(content, script)
         self.assertNotIn("${{", script)
 
+    def test_release_checks_third_party_notices_freshness_before_upload(self) -> None:
+        jobs = read_workflow("release.yml")["jobs"]
+        steps = jobs["completions"]["steps"]
+        names = [step.get("name") for step in steps]
+        name = "Check third-party notices are current"
+        self.assertIn(name, names)
+        toolchain = names.index("Install the pinned Rust toolchain (rust-toolchain.toml)")
+        self.assertGreater(names.index(name), toolchain)
+        self.assertLess(names.index(name), names.index("Build thegn"))
+        step = steps[names.index(name)]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        script = step["run"]
+        for content in ("cargo fetch --locked", "scripts/third_party_notices.py --check"):
+            with self.subTest(content=content):
+                self.assertIn(content, script)
+        # --from-lock needs extracted registry sources, absent on a fresh runner.
+        self.assertNotIn("--from-lock", script)
+        self.assertNotIn("${{", script)
+        checkout = next(
+            step for step in steps if step.get("uses", "").startswith("actions/checkout@")
+        )
+        self.assertEqual("${{ needs.admit.outputs.sha }}", checkout["with"]["ref"])
+        # Upload waits for completions, so stale notices stop the train first.
+        self.assertIn("completions", jobs["upload"]["needs"])
+
+    def test_nightly_deps_audit_checks_third_party_notices(self) -> None:
+        steps = read_workflow("ci.yml")["jobs"]["deps-audit"]["steps"]
+        runs = [step.get("run", "") for step in steps]
+        checks = [
+            index for index, run in enumerate(runs) if "just third-party-notices-check" in run
+        ]
+        self.assertEqual(1, len(checks))
+        self.assertIn("cargo fetch --locked", runs[checks[0]])
+        self.assertNotIn("if", steps[checks[0]])
+        self.assertNotIn("continue-on-error", steps[checks[0]])
+        self.assertLess(checks[0], runs.index("nix develop --command just deps-audit"))
+        self.assertFalse(any("--from-lock" in run for run in runs))
+
     def test_sha256sums_step_rehearsal(self) -> None:
         if shutil.which("bash") is None or shutil.which("sha256sum") is None:
             self.skipTest("bash and sha256sum are required for the SHA256SUMS rehearsal")
@@ -3710,6 +3785,20 @@ class WorkflowPolicyTests(unittest.TestCase):
                         with self.subTest(job=job_name, step=step.get("name"), line=line):
                             self.assertIsNone(pattern.search(line), f"metadata interpreter: {line}")
 
+
+    def test_ci_concurrency_cancels_only_pull_request_runs(self) -> None:
+        # THE-4125: the nightly schedule must not cancel the extras=true
+        # workflow_dispatch candidate gate that release admission requires.
+        concurrency = read_workflow("ci.yml")["concurrency"]
+        self.assertEqual(
+            "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+            concurrency["group"],
+        )
+        self.assertEqual(
+            "${{ github.event_name == 'pull_request' }}",
+            concurrency["cancel-in-progress"],
+        )
+        self.assertIsNot(True, concurrency["cancel-in-progress"])
 
     def test_ci_validates_the_fly_server_recipe(self) -> None:
         steps = read_workflow("ci.yml")["jobs"]["lint"]["steps"]

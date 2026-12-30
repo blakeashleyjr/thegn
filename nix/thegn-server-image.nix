@@ -15,20 +15,49 @@
   gid = "1000";
   runtimeDir = "/run/user/${uid}";
 
+  # mosh-server refuses to start without a UTF-8 native locale. Build only the
+  # locales the image needs: the full glibcLocales archive is far larger.
+  locales = pkgs.glibcLocales.override {
+    allLocales = false;
+    locales = ["C.UTF-8/UTF-8" "en_US.UTF-8/UTF-8"];
+  };
+
   bridgeAlias = pkgs.runCommand "thegn-server-bridge-alias" {} ''
     mkdir -p $out/bin
     ln -s ${thegnMusl}/bin/thegn $out/bin/thegn-musl
   '';
 
-  adminWrapper = pkgs.writeShellScriptBin "thegn-admin" ''
-    # Run admin verbs as the server user against the serve daemon's state and socket.
-    if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
-      exec ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
-        XDG_RUNTIME_DIR=${runtimeDir} ${thegn}/bin/thegn "$@"
-    fi
-    exec ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} ${pkgs.coreutils}/bin/env \
-      HOME=/data XDG_STATE_HOME=/data XDG_RUNTIME_DIR=${runtimeDir} \
-      ${thegn}/bin/thegn "$@"
+  # Run `command` with the caller's arguments as the server user, against the
+  # serve daemon's state and socket. A root shell drops to the server user first,
+  # so nothing it writes under /data is root-owned.
+  adminScript = name: command:
+    pkgs.writeShellScriptBin name ''
+      set -- ${pkgs.coreutils}/bin/env HOME=/data XDG_STATE_HOME=/data \
+        XDG_RUNTIME_DIR=${runtimeDir} ${command} "$@"
+      if [ "$(${pkgs.coreutils}/bin/id -u)" = ${uid} ]; then
+        exec "$@"
+      fi
+      exec ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} "$@"
+    '';
+
+  adminWrapper = adminScript "thegn-admin" "${thegn}/bin/thegn";
+
+  # For everything that is not a thegn verb: git, gh, and editing the config.
+  # Arguments go to the shell, so `-c 'command'` runs one command.
+  adminShell = adminScript "thegn-admin-shell" "/bin/sh";
+
+  # Runs as the server user, so the file and its directories belong to uid
+  # ${uid}. An existing config (even a dangling symlink) is never touched; the
+  # temporary file keeps an interrupted first boot from leaving a partial one.
+  seedConfig = pkgs.writeShellScript "thegn-server-seed-config" ''
+    set -eu
+    dir=/data/.config/thegn
+    config="$dir/config.toml"
+    if [ -e "$config" ] || [ -L "$config" ]; then exit 0; fi
+    umask 077
+    ${pkgs.coreutils}/bin/mkdir -p "$dir"
+    printf '%s\n' "$THEGN_CONFIG_SEED" >"$config.seed"
+    ${pkgs.coreutils}/bin/mv -n -- "$config.seed" "$config"
   '';
 
   runtimeEnv = pkgs.buildEnv {
@@ -37,6 +66,7 @@
       thegn
       bridgeAlias
       adminWrapper
+      adminShell
       pkgs.git
       pkgs.gh
       pkgs.openssh
@@ -44,6 +74,10 @@
       pkgs.tini
       pkgs.su-exec
       pkgs.coreutils
+      pkgs.mosh
+      pkgs.ncurses
+      pkgs.procps
+      (pkgs.lib.getBin pkgs.sqlite)
     ];
     pathsToLink = ["/bin" "/share"];
   };
@@ -83,6 +117,14 @@
       rm -f -- "$sock"
     done
     export HOME=/data
+    # A host may supply a first-boot server config as TOML text.
+    if [ -n "''${THEGN_CONFIG_SEED:-}" ]; then
+      if ! ${pkgs.su-exec}/bin/su-exec ${uid}:${gid} ${seedConfig}; then
+        echo "thegn-server: cannot seed /data/.config/thegn/config.toml; fix its ownership" >&2
+        exit 1
+      fi
+      unset THEGN_CONFIG_SEED
+    fi
     export XDG_STATE_HOME=/data
     export XDG_RUNTIME_DIR="$runtime_dir"
     export THEGN_ADMIN_WRAPPER=/bin/thegn-admin
@@ -119,6 +161,10 @@ in
         "THEGN_ADMIN_WRAPPER=/bin/thegn-admin"
         "PATH=/bin:/usr/bin"
         "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        "LANG=C.UTF-8"
+        "LOCALE_ARCHIVE=${locales}/lib/locale/locale-archive"
+        # ncurses has no `xterm-ghostty` entry, so Ghostty's own comes first.
+        "TERMINFO_DIRS=${pkgs.ghostty.terminfo}/share/terminfo:/share/terminfo"
       ];
       Labels = {
         "thegn.managed" = "true";

@@ -83,6 +83,19 @@ export E2E_RESULTS="$(pwd)/e2e-results"
 rm -rf "$E2E_RESULTS"
 '''
 
+# Snapshot-diff arguments for the e2e recipes (interpolate after `_e2e_env`: it
+# needs `$_tmp`). Baselines are committed for Linux only. On darwin, record
+# throwaway baselines into the temp dir so nothing is ever diffed (semantic
+# asserts and the log guard still run); elsewhere a missing baseline is a failure.
+_e2e_snap := '''
+if [ "$(uname -s)" = Darwin ]; then
+    echo "e2e: no darwin baselines yet — snapshot diffs skipped; semantic asserts and the log guard still run" >&2
+    E2E_SNAP_ARGS=(--update-snapshots --snapshots-dir "$_tmp/snapshots")
+else
+    E2E_SNAP_ARGS=(--ci --snapshots-dir test/muse/snapshots)
+fi
+'''
+
 # Resolve the binary once for every Muse recipe. By default, build and use the
 # active Cargo target directory; a native gate can pass an existing binary with
 # THEGN_E2E_BINARY and avoid a second build.
@@ -137,8 +150,9 @@ quick pkg="":
 # macOS coverage is every crate that builds WITHOUT a darwin cross C toolchain
 # (there isn't one here): the C-free leaves plus tg-kit. The C-dependent
 # `thegn-core`/`-svc`/`-host` use ring or bundled sqlite, and `thegn-jobs` /
-# `thegn-lease` also bundle sqlite. The opt-in `macos` CI job covers the host;
-# see the on-device checklist in CONTRIBUTING for what CI cannot prove.
+# `thegn-lease` also bundle sqlite. `check-host-cross` (part of `release-gate`)
+# covers the host on a Mac; see the on-device checklist in CONTRIBUTING for what
+# a typecheck cannot prove.
 #
 # Windows checks the WHOLE workspace (the native-Windows port): windows-gnu
 # shares `cfg(windows)` with -msvc, so this catches any newly ungated unix API
@@ -149,12 +163,19 @@ quick pkg="":
 # graphical and Android clients (`check-wasm`, `check-android`).
 #
 # EACH LEG SKIPS LOUDLY when its toolchain is absent rather than failing, so the
-# recipe (and therefore `just ci`) is runnable on a Mac, where there is no mingw
-# cross-cc. On CI every leg is present, so nothing is silently skipped there.
+# recipe (and therefore `just ci`) is runnable in a shell without the cross
+# toolchains. THEGN_CROSS_STRICT=1 turns a skipped or partial macOS/Windows leg
+# into a failure; CI sets it, so nothing is silently skipped there.
 check-cross:
     #!/usr/bin/env bash
     set -euo pipefail
     rustlib="$(rustc --print sysroot)/lib/rustlib"
+    strict_fail() {
+      if [ "${THEGN_CROSS_STRICT:-}" = 1 ]; then
+        echo "check-cross: FAIL — THEGN_CROSS_STRICT=1 does not allow that gap." >&2
+        exit 1
+      fi
+    }
     # The C-dep-free leaves: no build script compiles C for the target, so these
     # typecheck against any target with rust-std, no cross cc required. In
     # particular, -jobs and -lease are omitted because rusqlite bundles sqlite.
@@ -167,22 +188,34 @@ check-cross:
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin
       done
+      # Only the leaves above were checked. thegn-host needs an Apple SDK, so
+      # complete coverage means a Mac ran `check-host-cross`; strict mode will
+      # not call the leaves a pass unless the caller says that happened.
+      if [ "$(uname -s)" != Darwin ] && [[ " ${THEGN_CROSS_COVERED_ELSEWHERE:-} " != *" aarch64-apple-darwin "* ]]; then
+        echo "check-cross: aarch64-apple-darwin — leaves only." >&2
+        echo "  NOT covered: thegn-host (name it in THEGN_CROSS_COVERED_ELSEWHERE once 'check-host-cross' ran on a Mac)." >&2
+        strict_fail
+      fi
     else
       echo "check-cross: SKIP aarch64-apple-darwin — no rust-std for that target." >&2
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
+      strict_fail
     fi
     if [ ! -d "$rustlib/x86_64-pc-windows-gnu" ]; then
       echo "check-cross: SKIP x86_64-pc-windows-gnu — no rust-std for that target." >&2
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
+      strict_fail
     elif [ -n "${CC_x86_64_pc_windows_gnu:-}" ]; then
       cargo check --workspace --target x86_64-pc-windows-gnu
     else
-      # No mingw-w64 cross cc — expected off Linux, where flake.nix gates it.
+      # No mingw-w64 cross cc — expected outside the default dev shell (the lean
+      # `.#ci` shell and a bare rustup toolchain have none).
       # Partial cover beats none: the leaves still typecheck, so a Windows break
       # in the per-OS media/metrics code stays visible from a Mac. Say plainly
       # what is NOT covered rather than reporting a silent pass.
       echo "check-cross: x86_64-pc-windows-gnu — no mingw-w64 cross cc; checking leaves only." >&2
       echo "  NOT covered: thegn-core, thegn-svc, thegn-host (need a cross cc)." >&2
+      strict_fail
       for crate in $leaves; do
         cargo check -p "$crate" --target x86_64-pc-windows-gnu
       done
@@ -192,6 +225,47 @@ check-cross:
     just check-wasm
     # The Android leg: the crates the Android client links (see `check-android`).
     just check-android
+
+# `check-cross` in gate mode plus the host typecheck: a missing toolchain, or a
+# Darwin leg that checked only the leaves, fails instead of passing partially.
+# `just check-cross` stays the partial developer recipe.
+check-cross-gate:
+    THEGN_CROSS_STRICT=1 just check-cross
+    just check-host-cross
+
+# Typecheck thegn-host (and through it -core/-svc) for macOS and Windows, so a
+# cfg(target_os = "macos") or cfg(windows) arm cannot land uncompiled (THE-4084;
+# the alpha.179 FromRawFd break). Part of `release-gate`. A target this host has
+# no toolchain for FAILS; a caller that checks it in another job names it in
+# THEGN_CROSS_COVERED_ELSEWHERE (space-separated target triples).
+#
+# The darwin leg runs on a Mac only: ring and bundled sqlite need an Apple SDK,
+# so Linux cannot run it. It names `--target aarch64-apple-darwin` explicitly, so
+# an Intel Mac or a configured `build.target` cannot check some other target.
+check-host-cross:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    covered=" ${THEGN_CROSS_COVERED_ELSEWHERE:-} "
+    missing=()
+    if [ "$(uname -s)" = Darwin ]; then
+      cargo check --locked -p thegn-host --all-targets --target aarch64-apple-darwin
+    elif [[ "$covered" == *" aarch64-apple-darwin "* ]]; then
+      echo "check-host-cross: aarch64-apple-darwin covered elsewhere (THEGN_CROSS_COVERED_ELSEWHERE)." >&2
+    else
+      missing+=("aarch64-apple-darwin: no darwin cross C toolchain on $(uname -s); run the gate on the Mac")
+    fi
+    if [ -n "${CC_x86_64_pc_windows_gnu:-}" ]; then
+      cargo check --locked -p thegn-host --all-targets --target x86_64-pc-windows-gnu
+    elif [[ "$covered" == *" x86_64-pc-windows-gnu "* ]]; then
+      echo "check-host-cross: x86_64-pc-windows-gnu covered elsewhere (THEGN_CROSS_COVERED_ELSEWHERE)." >&2
+    else
+      missing+=("x86_64-pc-windows-gnu: CC_x86_64_pc_windows_gnu is unset; run inside 'nix develop'")
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+      echo "check-host-cross: FAIL — thegn-host was not typechecked for:" >&2
+      printf '  %s\n' "${missing[@]}" >&2
+      exit 1
+    fi
 
 # Typecheck the crates the Android client links for aarch64-linux-android
 # (THE-3212). Check only: no NDK, because thegn-client's WebSocket is TLS-free
@@ -431,6 +505,7 @@ ratchet-update:
     RATCHET_UPDATE=1 bash test/ratchet.sh element 'draw_text\(' crates/thegn-host/src ':!crates/thegn-host/src/logotype.rs' ':!crates/thegn-host/src/loading/screen.rs' ':!crates/thegn-host/src/chrome_tests.rs'
     RATCHET_UPDATE=1 bash test/ratchet.sh api-bypass '{{api_bypass_pat}}' {{api_bypass_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh daemon-import '{{daemon_import_pat}}' {{daemon_import_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh daemon-back-edge '{{daemon_back_edge_pat}}' {{daemon_back_edge_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh daemon-view-timer 'tokio::time::(interval|sleep)|time::(interval|sleep)|tokio::spawn' crates/thegn-host/src/daemon/view*.rs ':!crates/thegn-host/src/daemon/views.rs' ':!*_tests.rs' ':!*/tests.rs'
     RATCHET_UPDATE=1 bash test/ratchet.sh frontend-db '{{frontend_db_pat}}' {{frontend_db_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh frontend-git '{{frontend_git_pat}}' {{frontend_git_paths}}
@@ -442,7 +517,7 @@ ratchet-update:
     RATCHET_UPDATE=1 RATCHET_EXEMPT='{{policy_const_exempt}}' bash test/ratchet.sh --count policy-const '{{policy_const_pat}}' {{policy_const_paths}}
     bash test/policy-floors.sh --update crates gui
     RATCHET_UPDATE=1 bash test/ratchet.sh i18n-literal 'jump|type to filter|matches|dismiss|offline|VIM NORMAL|VIM INSERT|NORMAL|EMACS|LOC|New terminal|New folder|Move to folder' crates/thegn-host/src/chrome.rs crates/thegn-host/src/statusbar_left.rs crates/thegn-host/src/statusbar_badges.rs crates/thegn-host/src/run.rs crates/thegn-host/src/handlers/status_line.rs crates/thegn-host/src/palette.rs crates/thegn-host/src/keymap_specs.rs
-    THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test env_overlay_coverage
+    cargo test -p thegn-core --test env_overlay_coverage
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test fsperm_path_write_ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core surface_gaps_ratchet_update -- --ignored
     python3 -B test/dup_crates_guard.py --update
@@ -672,6 +747,19 @@ openspec-setup:
 openspec-validate:
     OPENSPEC_TELEMETRY=0 DO_NOT_TRACK=1 openspec validate --all --strict
 
+# Network-backed nightly/dispatch validation of the published control API client.
+api-client-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=target/api-client-ts
+    rm -rf "$out"
+    mkdir -p "$out"
+    nix shell --inputs-from . nixpkgs#check-jsonschema nixpkgs#openapi-generator-cli nixpkgs#typescript -c bash -c '\
+      check-jsonschema --schemafile docs/api/control/oas-3.1.schema.json docs/api/control/openapi.json && \
+      openapi-generator-cli generate -i docs/api/control/openapi.json -g typescript-fetch -o "'"$out"'" \
+        --additional-properties=supportsES6=true,typescriptThreePlus=true && \
+      tsc -p scripts/api-client/tsconfig.json'
+
 # Offline delivery truth: schema + every active OpenSpec directory + lifecycle,
 # Linear/project ownership, stale archive links, live-count prose, and the public
 # plugin/control contract projections. The fixture pass deliberately removes
@@ -726,7 +814,9 @@ agent-metrics csv:
 # These generated/runtime ratchets deliberately name their owning capability on
 # failure. They are also selected by the full workspace test below, but keeping
 # this focused preflight explicit prevents a future test-layout change from
-# silently removing contract drift detection from the normal gate.
+# silently removing contract drift detection from the normal gate. The filters
+# are `--workspace` so they reuse the `just test` build: `-p` would resolve
+# different features and recompile core and its dependents.
 contract-ratchets:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -740,33 +830,37 @@ contract-ratchets:
       fi
     }
     run_gate "plugin API schema and accepted extension points" "plugin-api / align-plugin-v03-contract" \
-      cargo nextest run -p thegn-core -E 'binary(/plugin_api_wire/)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-core) & binary(/plugin_api_wire/)'
     run_gate "control v1 generated schema" "control-plane / audit-remote-surface-map" \
-      cargo nextest run -p thegn-svc -E 'binary(/control_schema/)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-svc) & binary(/control_schema/)'
     run_gate "cross-client surface-gap ledger" "capability-catalog / audit-remote-surface-map" \
-      cargo nextest run -p thegn-core -E 'test(ratchet_pins_surface_gaps)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-proto) & test(ratchet_pins_surface_gaps)'
 
 # The full gate. `lint` now runs the treefmt fail-on-change check first, so the
 # formatting gate lives there (no separate `fmt-check` stage needed here).
-ci: lint deps-audit build check-cross check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
+ci: lint deps-audit build check-cross check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
     @echo "ci: all green"
 
-# The local superset: everything `ci` gates plus the muse e2e suite, which is
-# opt-in in CI (`[ci-e2e]`) until its timeout is fixed and baselines are
-# re-recorded — so `ci` itself stays green-able on a clean checkout.
+# The local superset: everything `ci` gates plus the full muse e2e suite (which
+# CI also runs, sharded). On darwin the e2e leg skips snapshot diffs.
 ci-local: ci e2e
     @echo "ci-local: all green"
 
 # Shared integration and pre-tag gate. Without a candidate, build one from this
 # checkout; pre-tag callers supply the release-configured candidate they built.
+# Pre-tag callers also run `serve-tcp-release` (THE-3001), the release-profile
+# process test. Batch and merge-queue callers skip it (THE-4246).
 [positional-arguments]
 release-gate *args:
     #!/usr/bin/env bash
     set -euo pipefail
     candidate="${1:-}"
+    pre_tag=0
     if [ -z "$candidate" ]; then
       CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked -p thegn-host --bin thegn --features iroh
       candidate=target/release/thegn
+    else
+      pre_tag=1
     fi
     candidate="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.getcwd()))' "$candidate")"
     case "$candidate" in
@@ -776,7 +870,11 @@ release-gate *args:
     cargo clippy --locked -p thegn-host --no-default-features --features iroh --all-targets -- -D warnings
     cargo clippy --locked -p thegn-host --features iroh --all-targets -- -D warnings
     cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
+    just check-host-cross
     just _test-shell
+    if [ "$pre_tag" = 1 ]; then
+      just serve-tcp-release
+    fi
     just smoke
     just release-smoke "$candidate"
 
@@ -790,10 +888,11 @@ check-features:
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
-    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(control::iroh_session::tests::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
     cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
-    cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
+    cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process --test pair_direct_qr_process
+    cargo nextest run -p thegn-host --features iroh --test remote_tui_outage_process
     cargo check -p tg-kit --features standalone
 
 # Offline conformance for `thegn plugin preview` and the embedded app-tab PTY conformance (build the host first: `cargo build -p thegn-host`). Not part of `ci`.
@@ -868,17 +967,28 @@ deps-audit:
 # HOME, the XDG dirs, and git config into a throwaway temp dir (cleaned on exit),
 # so warm/shared envs can neither change behavior nor leak test state. Each spec
 # additionally isolates XDG_STATE_HOME per case via `case_tmp_env`.
-e2e:
+e2e *specs:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
+    # Optional spec files (CI shards the suite); default is every spec.
+    set -- {{specs}}
+    [ $# -gt 0 ] || set -- test/muse/specs/*.yaml
+    for spec in "$@"; do
+        case "$spec" in
+            test/muse/specs/*.yaml) ;;
+            *) echo "expected a spec under test/muse/specs/: $spec" >&2; exit 2 ;;
+        esac
+        [ -f "$spec" ] || { echo "Muse spec not found: $spec" >&2; exit 2; }
+    done
     # muse takes spec FILES (a bare directory is "Is a directory" — os error 21).
     # One worker: the stress specs fire resize/chord storms whose timing is
     # the point; a second compositor competing for the CPU turned those into
     # load-dependent flakes (and masked a real race, tasks.md 748). ~8 min.
-    PATH="$E2E_BIN_DIR:$PATH" muse run test/muse/specs/*.yaml \
+    PATH="$E2E_BIN_DIR:$PATH" muse run "$@" \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # Run one assertion-only Muse spec with the same isolated environment. This is
 # useful for platform checks whose new spec intentionally has no snapshots.
@@ -886,6 +996,7 @@ e2e-spec spec:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
     spec="{{spec}}"
     case "$spec" in
         test/muse/specs/*.yaml) ;;
@@ -894,14 +1005,18 @@ e2e-spec spec:
     [ -f "$spec" ] || { echo "Muse spec not found: $spec" >&2; exit 2; }
     PATH="$E2E_BIN_DIR:$PATH" muse run "$spec" \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # Re-record the snapshot baselines (after an intentional UI change). Review the
-# diff under test/muse/snapshots/ before committing it.
+# diff under test/muse/snapshots/ before committing it. Records `__<os>` baselines
+# for the host OS only: run on Linux for the committed set.
 e2e-update:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    if [ "$(uname -s)" = Darwin ]; then
+        echo "e2e-update: WARNING — recording __macos baselines into the repo; the committed set is Linux-only, do not commit them" >&2
+    fi
     PATH="$E2E_BIN_DIR:$PATH" muse run test/muse/specs/*.yaml \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
         --update-snapshots --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
@@ -911,10 +1026,11 @@ e2e-glitch:
     #!/usr/bin/env bash
     {{_e2e_binary}}
     {{_e2e_env}}
+    {{_e2e_snap}}
     PATH="$E2E_BIN_DIR:$PATH" muse run \
         test/muse/specs/1[89]-*.yaml test/muse/specs/2[0-8]-*.yaml \
         --reporter pretty --workers 1 --deadline-ms 20000 --case-timeout-ms 180000 \
-        --ci --snapshots-dir test/muse/snapshots --artifacts "$E2E_RESULTS"
+        "${E2E_SNAP_ARGS[@]}" --artifacts "$E2E_RESULTS"
 
 # (e2e/stress/perf harnesses drove the old zellij CLI's worktree-creation
 # commands headlessly; worktree/workspace/pin creation is now an interactive
@@ -961,6 +1077,12 @@ api_bypass_paths := "crates/thegn-host/src ':!crates/thegn-host/src/daemon' ':!c
 # test/daemon-import-ratchet.txt.
 daemon_import_pat := '(crate|super)::daemon\b'
 daemon_import_paths := "crates/thegn-host/src ':!crates/thegn-host/src/daemon' ':!crates/thegn-host/src/control_handle*' ':!*_tests.rs' ':!*/tests.rs' ':!*fixture*' ':!crates/thegn-host/src/testenv.rs' ':!crates/thegn-host/src/testkit'"
+
+# The `daemon-back-edge` ratchet: daemon/ files that reach back into the rest of the
+# host crate (`crate::<non-daemon>`). Must reach zero before daemon/ can become its
+# own crate. Rule and burn-down in test/daemon-back-edge-ratchet.txt.
+daemon_back_edge_pat := '(^|[^A-Za-z0-9_])crate::([^d]|d[^a]|da[^e]|dae[^m]|daem[^o]|daemo[^n]|daemon[A-Za-z0-9_])'
+daemon_back_edge_paths := "crates/thegn-host/src/daemon"
 
 # Thin frontends use the control API for state, git and providers. These typed
 # scans separate DB access from git/provider access; daemon-import above already
@@ -1029,6 +1151,8 @@ policy_const_paths := "crates/thegn-host/src gui/thegn-gui/src crates/thegn-svc/
 ratchets:
     python3 -B test/reqwest-provider-ratchet.py
     python3 -B test/treefmt-cache-guard.py
+    # config/config.toml.example must match its fragments in config/example/.
+    python3 -B scripts/gen_config_example.py --check
     bash test/blocking-handler-ratchet.sh
     bash test/client-caps-boundary-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
@@ -1085,6 +1209,9 @@ ratchets:
     # `crate::daemon::` import outside the service and the handle (see
     # test/daemon-import-ratchet.txt).
     bash test/ratchet.sh daemon-import '{{daemon_import_pat}}' {{daemon_import_paths}}
+    # The service does not reach back into host modules: no new file with a
+    # `crate::<non-daemon>` path under daemon/ (see test/daemon-back-edge-ratchet.txt).
+    bash test/ratchet.sh daemon-back-edge '{{daemon_back_edge_pat}}' {{daemon_back_edge_paths}}
     # View builders never poll on their own; timed refresh is registry-pacer owned.
     bash test/ratchet.sh daemon-view-timer 'tokio::time::(interval|sleep)|time::(interval|sleep)|tokio::spawn' crates/thegn-host/src/daemon/view*.rs ':!crates/thegn-host/src/daemon/views.rs' ':!*_tests.rs' ':!*/tests.rs'
     # Frontend isolation: typed state DB/git gates, GUI direct-I/O and pure
@@ -1139,14 +1266,10 @@ ratchets:
 # Rust-side platform/host-key/surface/completion/help checks and therefore
 # compiles their test targets. Keep the cheap source-only target suitable for
 # merge-fold inner loops; use this target when claiming all architecture
-# ratchets have passed.
+# ratchets have passed. One `--workspace` run, so it reuses the `just test`
+# build instead of re-resolving features per `-p` crate.
 ratchets-all: ratchets
-    cargo nextest run -p thegn-core -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-svc -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-host -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-media -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
+    cargo nextest run --workspace --no-tests=fail -E 'test(/ratchet/)'
 
 # No-compile tier (THE-4257): source ratchets, OpenSpec, formatting, lockfile
 # freshness. `delivery-check` is deliberately absent (calendar-dependent, see the
@@ -1292,7 +1415,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -1341,6 +1464,8 @@ test: _test-shell
 
 # THE-3001: CARGO_BIN_EXE_thegn follows the test profile, so this explicit
 # release-profile invocation proves the process test launches the release CLI.
+# Run only by `release-gate` when a pre-tag candidate is supplied, not by
+# `just test` (THE-4246).
 serve-tcp-release:
     cargo nextest run --release -p thegn-host --test serve_tcp_process -E 'test(cli_serve_tcp_pairs_and_requires_a_token)'
 
@@ -1378,10 +1503,13 @@ mobile-remote host="" step="" *args:
     scripts/mobile-remote.sh "$@"
 
 # Static guard for the androidenv mobile shell (THE-3128): NDK r28+, scoped
-# licence/unfree, README versions match flake.nix. No nix, no network.
+# licence/unfree, README versions match flake.nix. Also checks that the mobile
+# spike lockfile matches the root Cargo.lock (THE-4399). No nix, no network.
 test-mobile-tools:
     python3 -B test/mobile/androidenv_shell_test.py
     python3 -B test/mobile/androidenv_shell_test.py --selftest
+    python3 -B test/mobile/spike_lock_parity_test.py
+    python3 -B test/mobile/spike_lock_parity_test.py --selftest
     bash test/mobile/step-selftest.sh
 
 # Hermetic evidence-runner checks and the opt-in macOS OCI runtime capture.
@@ -1523,8 +1651,9 @@ release-smoke binary:
     esac
 
 # Sandbox integration tests: require podman (or docker) to be available.
-# Set PODMAN_E2E_FORCE=1 to assert it must pass (CI with podman).
-# Without the env var the recipe just reports "podman not found, skipping."
+# They run under `cargo test`, not nextest: nextest forces THEGN_SANDBOX_BACKEND=none
+# (.config/nextest.toml). Without PODMAN_E2E_FORCE=1 every podman test skips (UNSUPPORTED).
+# The recipes set it when podman is found; set it yourself to make them fail when podman is missing.
 sandbox-e2e: build
     @if command -v podman >/dev/null 2>&1; then \
       echo "sandbox-e2e: podman found, running integration tests"; \
@@ -1536,9 +1665,11 @@ sandbox-e2e: build
     fi
 
 
-# DB audit trail — Tier 1, no podman; always runs in CI.
+# DB audit trail — Tier 1, no podman. Only the CI `sandbox-e2e` job calls this
+# (`just test` already runs these tests in the workspace suite); `--workspace`
+# keeps the same feature resolution as that run.
 sandbox-e2e-db:
-    cargo test -p thegn-core --lib -- db::tests::container_events
+    cargo nextest run --workspace --no-tests=fail -E 'package(thegn-core) & test(/db::tests::container_events/)'
 
 # Full podman-backed suite (Tier 2). Discovers podman and exits cleanly if absent.
 sandbox-e2e-full: build
@@ -1550,7 +1681,8 @@ sandbox-e2e-full: build
         --test sandbox_health \
         --test sandbox_network_policy \
         --test sandbox_audit \
-        --test sandbox_profile; \
+        --test sandbox_profile \
+        --test devcontainer_e2e; \
     elif [ "${PODMAN_E2E_FORCE:-}" = "1" ]; then \
       echo "sandbox-e2e-full: PODMAN_E2E_FORCE=1 but podman not found"; exit 1; \
     else \
@@ -1628,46 +1760,11 @@ start name="dev": build
 # Alias for `start`.
 attach: start
 
-# Like `start`, but every invocation spins up a FRESH, randomly-named sandbox
-# ($HOME/.thegn-clean-<rand>/{state,run}) so it never touches the daily DB or
-# any other `just start`/install instance. Nothing is reattached (unique name),
-# so you always get a clean db + work area. Ephemeral by design — the dirs are
-# left on disk for post-mortem; sweep them with `just install-clean-sweep`.
-# Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
-install-clean: build
-    #!/usr/bin/env bash
-    set -euo pipefail
-    rand="$(od -An -N6 -tx1 /dev/urandom | tr -d ' ')"
-    root="$HOME/.thegn-clean-$rand"; state="$root/state"; run="$root/run"
-    mkdir -p "$state" "$run"
-    echo "install-clean: fresh sandbox at $root (XDG_STATE_HOME=$state)" >&2
-    exec env \
-      "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
-      "XDG_STATE_HOME=$state" \
-      "THEGN_STATE_DIR=$state" \
-      "THEGN_NO_MIGRATE=1" \
-      "{{bin}}"
-
-# Remove every ephemeral `just install-clean` sandbox ($HOME/.thegn-clean-*).
-install-clean-sweep:
-    rm -rf "$HOME"/.thegn-clean-*; echo "swept $HOME/.thegn-clean-*"
 # Install the latest published release (or `just clean-install-check --tag TAG`)
 # into clean podman containers (ubuntu, debian, fedora, musl) and smoke-test it.
 clean-install-check *args:
     bash test/clean-install-check.sh {{args}}
 
-# Like `start`, but in the dev release channel (experimental subsystems enabled)
-# via the runtime override — no separate binary needed. `just start-dev name=x`.
-# Do not override XDG_RUNTIME_DIR: masks and the control-socket guard key off the env runtime dir.
-start-dev name="dev": build
-    state="$HOME/.thegn-{{name}}/state"; run="$HOME/.thegn-{{name}}/run"; pidfile="$run/thegn.pid"; mkdir -p "$state" "$run"; \
-      . "$PWD/test/lib/instance.sh"; INST_STATE="$state" inst_restart "$pidfile" $$ || exit 1; exec env \
-      "THEGN_ALACRITTY_CONFIG=$PWD/config/alacritty.toml" \
-      "XDG_STATE_HOME=$state" \
-      "THEGN_STATE_DIR=$state" \
-      "THEGN_NO_MIGRATE=1" \
-      "THEGN_CHANNEL=dev" \
-      "{{bin}}"
 # Start the DEV instance with the DEBUG build and its own state (~/.thegn-devel-debug): a debug build refuses the dev instance's root, which `just live` runs. The first launch writes ~/.config/thegn-dev/overlay.toml with instance keys (dev ports shifted, secrets not copied) over the shared stable config. See `thegn help two-instances`.
 devel: build
     exec env THEGN_DEVEL_BIN="{{bin}}" "$PWD/scripts/devel-launch.sh" --debug
@@ -2015,7 +2112,7 @@ test-the429:
 test-the3201:
     python3 -B test/the3201_pre_push_guard.py
 
-# Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --locked --offline`
+# Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --all-features --locked --offline`
 # (commit the result; the release workflow copies it into the release assets).
 third-party-notices:
     python3 -B scripts/third_party_notices.py
@@ -2027,13 +2124,22 @@ third-party-notices-from-lock:
     python3 -B scripts/third_party_notices.py --from-lock
 
 # Fail when THIRD_PARTY_NOTICES.md is stale against Cargo.lock (needs cargo and a warm
-# registry cache; not part of `just test`).
+# registry cache). Not part of `just test`; the nightly deps-audit job runs it, and the
+# release workflow's completions job runs the same check on the admitted commit.
 third-party-notices-check:
     python3 -B scripts/third_party_notices.py --check
 
 # Hermetic test for the notices generator; pure Python, no Cargo.
 test-third-party-notices:
     python3 -B test/third_party_notices_test.py
+
+# Regenerate config/config.toml.example from config/example/*.toml (commit both).
+config-example:
+    python3 -B scripts/gen_config_example.py
+
+# Hermetic test for the config example generator; pure Python.
+test-config-example:
+    python3 -B test/gen_config_example_test.py
 
 # Install/update the native thegn host onto your PATH (standalone, non-Nix):
 # builds release artifacts, installs `tg` as the dedicated alacritty launcher,

@@ -21,9 +21,9 @@
 # and related confinement, egress, plugin, preset, and escalation features are
 # experimental. `thegn doctor` lists each feature's channel status.
 # To enable the experimental subsystems, run the dev build (`nix run .#dev`,
-# installed as `thegn-dev`) or set THEGN_CHANNEL=dev for one run. It prints the
-# resolved channel and which features it allows. There is no config
-# key for the channel — it is a property of the binary/env, not the config file.
+# installed as `thegn-dev`), the dev instance (`just live`), or set the root
+# `channel` key below. `thegn doctor` prints the resolved channel and which
+# features it allows. THEGN_CHANNEL cannot override an installed instance.
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
 # Nothing here is a config key — these are the four things that bite on macOS
@@ -69,10 +69,17 @@ repo_scan_depth = 5
 # Base ref for new worktrees: "auto" = current branch, else the repo default.
 base_branch = "auto"
 window_margin = 0
+# The dev instance (THEGN_CHANNEL=dev) defaults to "tgd/".
 branch_prefix = "tg/"
 # Optional sidebar folder for headlessly created worktrees (`wt new`).
 # An explicit `wt new --folder` takes precedence; omit this to leave them unfiled.
 # default_folder = "Agents"
+
+# Release channel of this instance: "stable" | "dev". Omit it for the default
+# (the stable instance runs stable, the dev instance runs dev). Read only from
+# this file, at startup: profile overlays, --config, --set and .thegn.toml do
+# not change the channel, and a THEGN_CHANNEL that disagrees is ignored.
+# channel = "dev"
 
 # Picker UI: "auto" | "gum" | "fzf" | "select"
 picker = "auto"
@@ -94,9 +101,11 @@ auto_suspend_secs = 300
 
 # ── Overriding any setting at runtime ─────────────────────────────────────────
 # Precedence (low → high): built-in defaults < this file < THEGN_* env vars
-#   < CLI flags. Override any key for one run with THEGN_<SECTION>_<KEY>, e.g.
-#     THEGN_PICKER=fzf        THEGN_SANDBOX_BACKEND=docker
-#     THEGN_LOG_LEVEL=debug   THEGN_PR_TTL=10
+#   < CLI flags. Override a key for one run with THEGN__SECTION__KEY, e.g.
+#     THEGN__PICKER=fzf       THEGN__LOG__LEVEL=debug
+#     THEGN__PR__TTL_SECS=10  THEGN__THEME__ACCENT=cyan
+# Trust, credential, isolation and spending keys are refused there: use this
+# file or --set. Older names such as THEGN_SANDBOX_BACKEND still work.
 # `thegn config show` prints the effective merged config; `thegn config
 # get <dotted.key>` prints one value; `thegn config validate` checks it.
 
@@ -1382,9 +1391,10 @@ command = "claude"
 # Optional per-entry keys ([[agents]] and [[tools]] share the same shape):
 # provider = "claude"   # account-switching / provisioning kind; inferred from the
 #                       #   command's program basename when omitted
-# resume = false        # on session resurrection, resume this agent's most recent
+# resume = true         # on session resurrection, resume this agent's most recent
 #                       #   harness session instead of launching cold (when its
-#                       #   harness supports resume; falls back to cold if none found)
+#                       #   harness supports resume; falls back to cold if none found;
+#                       #   the built-in claude entry sets this, entries you add default to false)
 # hints = [{ key = "Ctrl o", label = "open" }]  # statusbar hint overrides shown
 #                                               #   while this program is focused
 # route_via_proxy = false  # send this command's model traffic through the local
@@ -1588,7 +1598,6 @@ command = "aider --model sonnet"
 
 # [mcp_proxy]                       # hub tuning (inert until a server opts in)
 # enabled             = true        # master switch
-# health_interval_secs = 30         # upstream health-check cadence (0 = off)
 # failure_threshold   = 3           # consecutive failures before the breaker opens
 # cooldown_secs       = 30          # open→half-open probe delay
 # request_timeout_secs = 30         # per-call timeout counted against the breaker
@@ -1755,10 +1764,8 @@ command = "git diff"
 # resolver scheme and thegn runs the command at launch (off-loop, never
 # persisted; a failure degrades to skipping the key):
 # [secrets]
-# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
-#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
-# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
 # key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key, or keychain:ACCOUNT (macOS login Keychain); seals the managed file store
+#   servers: systemd-creds:NAME, aws-secretsmanager:SECRET_ID or aws-kms:PATH (read once at startup)
 # [secrets.resolvers]
 # pass = "pass show {ref}"        # value "pass:work/anthropic" → runs `pass show work/anthropic`
 # op   = "op read {value}"        # {value} = the full "op://vault/item/field"
@@ -2322,8 +2329,10 @@ max_concurrent = 2          # bounded off-loop actions (1..16)
 queue_capacity = 64         # pending action plans before overflow drops (1..1024)
 action_timeout_secs = 300   # per-action deadline (1..3600)
 audit_retention_per_rule = 200 # newest audit rows retained per rule (1..10000)
-max_concurrent_lanes = 2    # automation-started lanes active at once (0..64; 0 = none)
-max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = none)
+# One lane budget for every launcher: automation, the Lead and tracked
+# `thegn agent run --track`. 0 stops automation and the Lead, not the operator.
+max_concurrent_lanes = 40   # lanes active at once (0..64)
+max_spawns_per_day = 200    # new lanes and sessions per rolling 24 h (0..1000); later stages are free
 
 # One rule is exactly one normalized event (`when`) and one catalog action
 # (`then.cap`). Rules run in file order. Unknown events/caps/params, duplicate or
@@ -2428,8 +2437,8 @@ max_spawns_per_day = 12     # automation spawns per rolling 24 h (0..1000; 0 = n
 # queue_capacity = 64
 # action_timeout_secs = 300
 # audit_retention_per_rule = 200
-# max_concurrent_lanes = 2
-# max_spawns_per_day = 12
+# max_concurrent_lanes = 40
+# max_spawns_per_day = 200
 # [[profiles.work.automations.rules]]
 # name = "profile-rule"
 # enabled = true
@@ -3315,9 +3324,8 @@ inject_devshell = false
 # chain itself names `host` (the default floor still refuses a host launch):
 #   warn   — open the pane on the host and show a banner (legacy explicit policy).
 #   prompt — currently behaves like warn (the picker layer may offer choices).
-#   fail   — worktree panes: refuse that pane with a halt modal. (Terminal tabs
-#            and queue agent handoffs still use the older behaviour and exit
-#            thegn — known debt.)
+#   fail   — refuse that pane or command with an error; a later backend_chain
+#            entry that works is still used.
 on_missing = "warn"
 
 # ── Failover when the SELECTED environment can't be brought up ─────────────────
@@ -4376,7 +4384,9 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # # auto_provision = false
 # # max_instances = 5
 # # max_lifetime_secs = 0
-# # Org defaults to "personal"; non-personal orgs are a follow-up config addition.
+# # org = ""                       # Fly org slug; "" ⇒ "personal"
+# # graphql_url = ""               # "" ⇒ https://api.fly.io/graphql (IP allocation);
+# #                                #   set it with a custom api_base, https only
 #
 # ── machine0 VMs (MCP-native — NO `machine0` CLI binary) + NixOS ────────────
 # machine0 (https://machine0.io) is a cloud-VM platform driven entirely through
@@ -4575,6 +4585,12 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # always keeps the VM). Per-env control: `[env.<name>.provider] hibernate`.
 # hibernate_after_secs = 3600 # idle seconds before an eligible sandbox
 #                             #   hibernates; 0 ⇒ off globally
+# reaper_interval_secs = 300  # seconds between provider reaper passes (worker, VPS,
+#                             #   Vercel, Sprites, Fly) and the daemon maintenance tick;
+#                             #   floor 60. The `status` view lists each pass's last/next run.
+# stale_create_secs = 3600    # a `creating` record older than this is a crashed create and
+#                             #   is reaped, for every provider; floor 600
+# hibernate_retry_secs = 1800 # wait this long before retrying a failed hibernate; floor 60
 # [lifecycle.pool]            # WARM SPARE POOL: keep N pre-provisioned, unclaimed
 # size = 0                    #   sandboxes ready per (repo, env) so the NEXT worktree
 #                             #   CLAIMS one instantly (bind + branch checkout) instead
@@ -4932,9 +4948,8 @@ exclude = []        # path-safe skill names to withhold, e.g. ["mq"]
 # sorts THE-N values numerically. Registry JSON renders with two-space indent,
 # preserving object member order and ending in one newline.
 [merge.strategies]
-"delivery/*.json" = "json-array-union"
-"delivery/index.json" = { strategy = "json-array-union", array_path = "entries", identity_key = "change", sort_key = "change" }
-"delivery/issues.json" = { strategy = "json-array-union", array_path = "issues", identity_key = "issue", sort_key = "issue", sort_order = "issue-number" }
+# Illustrative registry path and fields for JSON array-union configuration.
+"registry/index.json" = { strategy = "json-array-union", array_path = "entries", identity_key = "id", sort_key = "id" }
 "CHANGELOG.md" = "union"
 
 # Native Windows rejects headless agent handoffs before any queue attempt;
@@ -5486,6 +5501,9 @@ poll_interval_secs = 3
 # macos_keychain = true              # macOS only: allow login-keychain access in the Lead Seatbelt sandbox
 # token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
 # outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
+# coder = "codex"                   # [[agents]] entry the Lead opens to write code (default: the "code"/"coder" pipeline stage's agent)
+# reviewer = "claude"               # [[agents]] entry the Lead opens to review (default: the "review"/"reviewer" pipeline stage's agent)
+# base = "main"                     # branch lanes start from and are reviewed against (default: each repo's default branch)
 # preview = false                   # written by the in-app setup flow: keeps [lead] active on the stable channel (preview)
 
 # ── Voice mode (stable, opt-in) ─────────────────────────────────────────────
@@ -5607,7 +5625,7 @@ history_days = 14
 # [[usage.accounts]]
 # name = "codex-pipeline"
 # provider = "codex"
-# dir = "~/.superzej/codex-pipeline"
+# dir = "~/.codex-pipeline"
 
 # Warn as an account approaches its limit. Same knob vocabulary as
 # [stats.alerts] — sustain/repeat/clear_margin/notify_clear mean exactly what
@@ -5649,13 +5667,17 @@ notify_clear = false
 # validate` and prevents the proxy from starting. No prompt or response content
 # is ever logged or written to the DB; only metadata (route, model, token
 # counts, cost, timings) is audited. The listen socket defaults to loopback; a
-# non-loopback bind is honored but warned about (it meters real spend).
+# non-loopback bind is refused unless `allow_non_loopback = true` (it meters real
+# spend).
 [model_proxy]
 enabled = false
-# Loopback default. A non-loopback listen draws a `thegn doctor` warning.
+# Loopback default. A non-loopback listen fails validation without the opt-in below.
 listen = "127.0.0.1:8383"
+# Permit a non-loopback listen (refused otherwise). /metrics, /resolved and /stats
+# still require the host token; inference still requires attribution keys.
+allow_non_loopback = false
 # Lane-ordering strategy: sequential (declared order) | load_balanced (rotating
-# first choice) | cost_aware (cheapest lane first by the price table).
+# first choice) | cost_aware (priced lanes first; lanes with unknown cost last).
 routing = "sequential"
 # Factor `[usage]` per-account headroom into ordering: deprioritize lanes past
 # the warn threshold, skip those past crit (never all — at least one stays).
@@ -5679,8 +5701,11 @@ heartbeat_secs = 10
 # kind = "anthropic"
 # base_url = "https://api.anthropic.com"
 # api_key = "env:ANTHROPIC_API_KEY"   # SecretRef only (env:/file:), never a literal
-# input_usd_per_mtok = 3.0            # marks the lane cost-bearing
+# input_usd_per_mtok = 3.0            # input rate; marks the lane cost-bearing
 # output_usd_per_mtok = 15.0
+# A lane with neither rates nor subscription = true records unknown cost and is
+#   tried last by cost_aware. Refuse/downgrade cost caps require
+#   input_usd_per_mtok on every routed non-subscription lane.
 # # api_keys = ["env:KEY_A", "env:KEY_B"]  # multi-key lanes (rate/health isolated)
 # # key_strategy = "roundrobin"       # roundrobin | failover | random | weighted
 # # key_weights = [3, 1]              # weighted strategy only: per-lane weight, in
@@ -5743,6 +5768,8 @@ heartbeat_secs = 10
 # enabled = false
 # on_breach = "warn"
 # window_secs = 86400
+# Cost-based refuse/downgrade enforcement needs an input rate on every routed
+#   non-subscription lane; warn and tokens-only caps do not require rates.
 # Per-scope ceilings for the window. The scope key is `global`, `agent:<name>`,
 # `worktree:<path>`, `workspace:<repo>` or `zone:<name>`; spend rolls up from the
 # most specific scope through every enclosing one, so an enclosing cap refuses a

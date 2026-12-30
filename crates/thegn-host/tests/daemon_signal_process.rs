@@ -150,7 +150,10 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
     let bind_deadline = Instant::now() + BIND_TIMEOUT;
     while !socket.exists() && Instant::now() < bind_deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            panic!("daemon exited before binding {} ({status})", socket.display());
+            panic!(
+                "daemon exited before binding {} ({status})",
+                socket.display()
+            );
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -205,7 +208,10 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
         {
             break (id.to_owned(), pid);
         }
-        assert!(Instant::now() < session_deadline, "session did not become live");
+        assert!(
+            Instant::now() < session_deadline,
+            "session did not become live"
+        );
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(!session_id.is_empty(), "live session has a stable id");
@@ -215,8 +221,8 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
     use thegn_core::store::ControlStore as _;
     assert_eq!(db.daemons().expect("daemon registry rows").len(), 1);
 
-    let mut sse = std::os::unix::net::UnixStream::connect(&socket)
-        .expect("connect local SSE client");
+    let mut sse =
+        std::os::unix::net::UnixStream::connect(&socket).expect("connect local SSE client");
     sse.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("bound SSE response-header read");
     sse.write_all(
@@ -267,10 +273,109 @@ fn sigterm_with_stalled_sse_reader_reaps_session_and_cleans_daemon_state() {
     );
     assert!(!socket.exists(), "daemon socket file must be removed");
     assert!(
-        db.daemons().expect("daemon registry rows after shutdown").is_empty(),
+        db.daemons()
+            .expect("daemon registry rows after shutdown")
+            .is_empty(),
         "daemon registry row must be retired"
     );
+    let records = lifecycle_records(root.path());
+    assert!(
+        records.iter().any(|r| r["event"] == "start"),
+        "no start record: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r["event"] == "exit" && r["reason"] == "sigterm"),
+        "no sigterm exit record: {records:?}"
+    );
     drop(sse);
+}
+
+/// The daemon's lifecycle record lines under an isolated state root.
+#[cfg(unix)]
+fn lifecycle_records(root: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(root.join("state/thegn/daemon-lifecycle.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "process regression test owns, kills and reaps both daemon children"
+)]
+#[test]
+fn a_killed_daemon_is_recorded_as_vanished_by_the_next_start() {
+    if !thegn_core::testenv::require_or_skip("Unix sockets and SIGKILL", cfg!(unix)) {
+        return;
+    }
+    use thegn_core::store::ControlStore as _;
+
+    let root = tempfile::Builder::new()
+        .prefix("tgds")
+        .tempdir_in("/tmp")
+        .expect("create short isolated daemon root");
+    let runtime = root.path().join("runtime");
+    std::fs::create_dir(&runtime).expect("create isolated runtime directory");
+    let socket = runtime.join("d.sock");
+    let spawn = || {
+        Command::new(env!("CARGO_BIN_EXE_thegn"))
+            .env_clear()
+            .current_dir(root.path())
+            .envs(state_env_all(root.path()))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("TMPDIR", root.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args(["daemon", "--socket"])
+            .arg(&socket)
+            .spawn()
+            .expect("spawn isolated daemon")
+    };
+    // Poll while the daemon is alive; kill and reap it before failing.
+    let wait_for = |child: &mut Child, what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + BIND_TIMEOUT;
+        while !ready() {
+            let exited = child.try_wait().ok().flatten();
+            if exited.is_some() || Instant::now() >= deadline {
+                child.kill().expect("kill stuck daemon");
+                let _status = child.wait().expect("reap stuck daemon");
+                panic!("daemon never {what} (exited: {exited:?})");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let db_path = root.path().join("state/thegn/thegn.db");
+    // The socket is bound after the daemon has opened (and migrated) its DB.
+    let registered = || {
+        socket.exists()
+            && thegn_core::db::Db::open_at(&db_path)
+                .ok()
+                .and_then(|db| db.daemons().ok())
+                .is_some_and(|rows| !rows.is_empty())
+    };
+    let mut first = spawn();
+    wait_for(&mut first, "registered", &registered);
+    let first_pid = u64::from(first.id());
+    first.kill().expect("SIGKILL the first daemon");
+    // Reaped before the restart: a zombie pid can still read as alive.
+    let _status = first.wait().expect("reap the killed daemon");
+
+    let mut second = spawn();
+    let vanished = || {
+        lifecycle_records(root.path())
+            .iter()
+            .any(|r| r["event"] == "vanished" && r["pid"].as_u64() == Some(first_pid))
+    };
+    wait_for(&mut second, "recorded the vanished daemon", &vanished);
+    second.kill().expect("stop the second daemon");
+    let _status = second.wait().expect("reap the second daemon");
 }
 
 #[cfg(unix)]

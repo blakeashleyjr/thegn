@@ -110,7 +110,7 @@ t "Click a session" @508.0,374.0 #9da2b2ff
 t "watch it (observer)" @632.0,374.0 #9da2b2ff
 t "+ / Ctrl+Shift+N · Ctrl+Shift+T" @392.0,400.0 #9da2b2ff
 t "new shell in the selected worktree" @632.0,400.0 #9da2b2ff
-t "Ctrl+Shift+P · Ctrl+K" @464.0,426.0 #9da2b2ff
+t "Ctrl+Shift+P · Ctrl+Space" @464.0,426.0 #9da2b2ff
 t "command palette" @632.0,426.0 #9da2b2ff
 t "Ctrl+Shift+E · Alt+\\" @471.0,452.0 #9da2b2ff
 t "split right" @632.0,452.0 #9da2b2ff

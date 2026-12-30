@@ -389,6 +389,15 @@ fn capture_hosts_from_store(
     read_only_state: bool,
 ) -> HostLayer {
     use thegn_core::store::HostStore;
+    if crate::remote_mode::active() {
+        // A remote client launches nothing here, so this machine's stored
+        // hosts are irrelevant; reading them would open the state database.
+        return HostLayer::Admitted(
+            thegn_core::host_definition_snapshot::HostDefinitionsSnapshot::empty(
+                thegn_core::db::SCHEMA_VERSION,
+            ),
+        );
+    }
     let db_admission_t0 = std::time::Instant::now();
     if install_policy
         && let Err(error) = thegn_core::db::install_migration_policy(&cfg.database, actor)
@@ -712,6 +721,7 @@ fn failure_category(
         CaptureFailure::SourceAt(_, _) => E::Unreadable,
         CaptureFailure::Input(_) => E::EnvironmentInvalid,
         CaptureFailure::State(_) => E::HostInvalid,
+        CaptureFailure::WorktreeStore(_) => E::SemanticInvalid,
     }
 }
 

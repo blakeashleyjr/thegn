@@ -821,6 +821,10 @@ pub struct FrameModel {
     /// The ssh transport of the active worktree's placement, when it has one:
     /// the input a private browser-preview forward is built from.
     pub active_preview_ssh: Option<thegn_core::placement::SshPlacement>,
+    /// The TUI talks to a remote service (`--connect` / `THEGN_CONNECT`). The
+    /// System tab then labels the sections that still show this seat's own
+    /// data (`Section::system_locality`); set by the view feed.
+    pub view_remote: bool,
     /// Running containers (thegn-owned first) for the SANDBOXES section.
     pub containers: Vec<thegn_core::sandbox::ContainerInfo>,
     /// False until the container worker has delivered a first listing. The
@@ -1028,6 +1032,7 @@ pub const INLINE_CHORD_IDS: &[&str] = &[
     "palette",
     "toggle-key-lock",
     "jump-lead",
+    "lead-approvals",
     // The panel's "Layout keys" hint block (`panel::layout_hints::ROWS`).
     "split-right",
     "swap-pane-left",
@@ -3335,6 +3340,10 @@ pub fn draw_panel(
     if rect.rows == 0 || rect.cols == 0 {
         return;
     }
+    if let Some(text) = crate::remote_mode::placeholder(crate::element::Zone::Panel) {
+        crate::remote_mode::draw_placeholder(surface, rect, &text);
+        return;
+    }
     if model.panel_pending {
         // Cold-switch skeleton: dim placeholder bars while hydration is in
         // flight (static — no animation, so no timer wakes).
@@ -3476,7 +3485,13 @@ fn lead_foot(model: &FrameModel, rect: Rect) -> crate::panel::lead_bar::LeadFoot
         .lead
         .as_ref()
         .map(|bar| {
-            crate::panel::lead_bar::footer(bar, rect.cols, rect.rows, model.chord("jump-lead"))
+            crate::panel::lead_bar::footer(
+                bar,
+                rect.cols,
+                rect.rows,
+                model.chord("jump-lead"),
+                model.chord("lead-approvals"),
+            )
         })
         .unwrap_or_default()
 }
@@ -3589,10 +3604,9 @@ pub(crate) fn panel_wheel_route(
     if ui.open.is_git_family() {
         let col = panel_column_at(model, ui, rect, x, y);
         let body = panel_body_rect(model, rect);
-        let has_detail_scroll = crate::panel::sections::scroll_extent(
-            ui.open, model, ui, body.cols, body.rows,
-        )
-        .is_some_and(|ext| !ext.owns_nav);
+        let has_detail_scroll =
+            crate::panel::sections::scroll_extent(ui.open, model, ui, body.cols, body.rows)
+                .is_some_and(|ext| !ext.owns_nav);
         return PanelWheelRoute::Git(ui.git.wheel_route(col, has_detail_scroll));
     }
     PanelWheelRoute::Legacy
@@ -4216,6 +4230,8 @@ pub fn render_panes<'a>(
                 col(S::Panel),
             );
         }
+    } else if let Some(text) = crate::remote_mode::placeholder(crate::element::Zone::Center) {
+        crate::remote_mode::draw_placeholder(surface, chrome.center, &text);
     } else {
         crate::logotype::draw_splash(surface, chrome.center, model);
     }

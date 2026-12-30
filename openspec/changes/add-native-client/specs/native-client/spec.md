@@ -247,6 +247,35 @@ method SHALL be delivered as committed text.
 - **THEN** the client sends one paste message and the daemon wraps the text in
   the bracketed-paste markers
 
+### Requirement: Held keys autorepeat except on confirmations
+
+The graphical client SHALL deliver a held key's autorepeats like any other
+press, so terminal panes and text fields receive every one. An autorepeat MUST
+NOT answer a question that a single press answers: the pairing question, a
+dialog's button, toggle or choice, a Connections access control, a pull request
+link, or the replacement confirmation.
+An autorepeat of Escape MUST NOT cancel a dialog, the pairing question, a pending
+access-control confirmation or the replacement confirmation.
+The question SHALL stay open, unchanged, until a fresh press answers it.
+
+#### Scenario: A key held over a terminal pane
+
+- **WHEN** the user holds Backspace while a terminal pane is focused
+- **THEN** the press and each autorepeat send input to the attached program
+
+#### Scenario: Enter held on a Connections access control
+
+- **WHEN** the user holds Enter on an access control
+- **THEN** the first press shows the confirmation and its autorepeats neither
+  apply nor withdraw it
+- **AND** a second, separate press of Enter applies it once
+
+#### Scenario: Escape held over a question
+
+- **WHEN** an autorepeat of Escape reaches a pending confirmation
+- **THEN** the confirmation stays open
+- **AND** a fresh press of Escape cancels it
+
 ### Requirement: The graphical client supports editor input modes
 
 The graphical client SHALL support Normal, Vim normal, Vim insert and Emacs
@@ -291,6 +320,25 @@ they run in an interactive pane and are not sent to its program.
 - **THEN** the pane's visible screen is copied to the clipboard
 - **AND** the chord is not sent to the PTY
 
+### Requirement: The Android shell uses the system clipboard
+
+On Android the graphical client SHALL read and write the operating system's
+clipboard for paste and copy, off the event loop. The touch accessory row SHALL
+offer a Paste key that behaves as the ordinary paste action. A read or write
+that fails SHALL be reported to the user as a notice.
+
+#### Scenario: Paste text copied in another app
+
+- **WHEN** the user copies text in another app, returns to an interactive pane
+  and taps Paste in the accessory row
+- **THEN** the text is pasted into the focused pane
+- **AND** it is bracketed when the pane's program enabled bracketed paste
+
+#### Scenario: Copy a pane selection to another app
+
+- **WHEN** the user copies a pane selection
+- **THEN** the text is on the system clipboard and pastes into another app
+
 ### Requirement: The GUI selects and persists a local monospace family
 
 The GUI SHALL offer locally discovered monospace families through the
@@ -329,8 +377,9 @@ scope and a daemon of a different version as ordinary states. On reconnect it
 MUST resynchronize panes from a fresh snapshot and views from fresh topic
 snapshots. It MUST refuse a non-loopback plaintext origin and say why.
 The shared client MUST replay only sequenced typed input whose original age is
-within the input TTL, using the same sequence so the daemon applies it at most
-once. Paste and resize messages MUST remain transient across reconnects.
+within the input TTL measured by a clock that advances while the machine is
+suspended, using the same sequence so the daemon applies it at most once. Paste
+and resize messages MUST remain transient across reconnects.
 Expired typed input MUST be reported as discarded, and input whose application
 cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
 may be retried only when the daemon advertises `idempotency.v1`, using one key
@@ -359,6 +408,13 @@ for that logical operation; unkeyed mutations MUST NOT be retried.
 - **WHEN** typed input is older than the TTL before the connection returns
 - **THEN** the client discards it and tells the user that typed input was lost
 
+#### Scenario: Input expires while the client is suspended
+
+- **WHEN** the client resumes after typed input has been queued or sent without
+  acknowledgement for longer than the input TTL
+- **THEN** the client discards that input instead of replaying it and reports
+  that typed input was lost
+
 #### Scenario: Paste and resize cross a reconnect
 
 - **WHEN** paste or resize is queued as a connection is lost
@@ -385,7 +441,7 @@ lines as text.
 
 ### Qualification status: THE-2496
 
-The native GUI's Apple-silicon qualification on `ws-mac-1` is unverified. The
+The native GUI's Apple-silicon qualification on `build-host-1` is unverified. The
 native-host operator must complete task 9.3 in `tasks.md` and record the build
 revision, isolated-daemon setup, screenshots, individual results, failures and
 unresolved cases in the issue handoff before this qualification is considered
@@ -436,3 +492,30 @@ attachments.
 - **WHEN** a frontend hides and reopens the worktree drawer
 - **THEN** the drawer keeps its selected occupant and daemon pane session
 - **AND** keyboard focus remains local to the frontend that moved focus
+
+### Requirement: The Android client survives a second activity
+
+The Android client SHALL stop its shell and let Android complete the destroy
+when its activity is destroyed. An activity that starts in a process whose
+shell has stopped SHALL be restarted in a new process. An activity SHALL NOT
+end the process while another activity's shell is running in it, and a repeated
+launch SHALL reuse the running activity. Starting the entry point in a process
+that already has a logger SHALL NOT panic. Orientation, screen size, smallest
+screen size, screen layout, density, font and locale changes SHALL be handled
+without recreating the activity.
+
+#### Scenario: Android destroys the activity in the background
+
+- **WHEN** the user leaves the app, Android destroys its activity, and the user
+  opens the app again
+- **THEN** the app starts in a new process and shows its window
+
+#### Scenario: The app is launched while it is running
+
+- **WHEN** the launcher or another app starts the activity again
+- **THEN** the running activity comes to the front and keeps its state
+
+#### Scenario: The app enters split screen
+
+- **WHEN** the user moves the app into split screen
+- **THEN** the same activity resizes and keeps its state

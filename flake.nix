@@ -225,7 +225,7 @@
       # The dev release channel (`nix build .#dev`): same source, built with the
       # host `dev` Cargo feature so experimental subsystems (remotes, AI/proxy,
       # placement, non-GitHub trackers) are enabled instead of clamped off. Installs as `thegn-dev`/`tg-dev`, so it coexists with a stable
-      # install. `THEGN_CHANNEL=stable` still forces either binary to stable.
+      # install. `THEGN_CHANNEL=stable` still forces this binary to stable.
       # On x86_64-linux the wrapper points THEGN_BRIDGE_BINARY at the musl
       # bridge (`thegnMusl`), the provider bridge this channel enables;
       # elsewhere there is no bridge build.
@@ -346,48 +346,44 @@
       # PATH wrapping — the bridge only speaks the stdio protocol on stdin/stdout).
       muslTarget = "x86_64-unknown-linux-musl";
       muslCross = pkgs.pkgsCross.musl64;
-      rustMusl = rustStable.default.override {
+      # Keep the bridge toolchain minimal while matching the pinned Rust
+      # channel used by the rest of this flake.
+      rustMusl = rustStable.minimal.override {
         targets = [muslTarget];
       };
-      muslRustPlatform = pkgs.makeRustPlatform {
-        cargo = rustMusl;
-        rustc = rustMusl;
-      };
+      # Crane keeps musl dependencies in their own derivation, so crate edits
+      # reuse them instead of recompiling the full dependency tree.
+      muslCraneLib = (crane.mkLib pkgs).overrideToolchain rustMusl;
       muslCc = "${muslCross.stdenv.cc}/bin/${muslCross.stdenv.cc.targetPrefix}cc";
-      thegnMusl = muslRustPlatform.buildRustPackage {
+      # Keep compilation inputs identical for deps and package so Cargo can
+      # reuse the dependency artifacts.
+      muslCommonArgs = {
+        src = thegnSrc;
         pname = "thegn-musl";
         version = cargoVersion;
-        src = thegnSrc;
-        cargoLock.lockFile = ./Cargo.lock;
-        # Force the musl target explicitly (env-only CARGO_BUILD_TARGET was being
-        # overridden by buildRustPackage → a glibc host binary that can't run in a
-        # bare microVM). `+crt-static` makes it fully static (no ld-musl loader
-        # needed in the sandbox). Install from the cross target dir, not target/release.
-        # musl cannot link ALSA/whisper.cpp: build without the default voice feature.
-        cargoBuildFlags = ["-p" "thegn-host" "--bin" "thegn" "--no-default-features" "--target" muslTarget];
+        CARGO_BUILD_TARGET = muslTarget;
+        cargoExtraArgs = "-p thegn-host --bin thegn --no-default-features --target ${muslTarget}";
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
-        # Nix's pkg-config setup can request system SQLite even though the
-        # workspace enables rusqlite's bundled feature. Force libsqlite3-sys
-        # to compile its bundled copy for both host and musl build scripts.
-        # cargoUseSystemLibs resets this in preConfigureHooks, so set it again
-        # in preBuild, which the Cargo hook runs immediately before Cargo.
-        preBuild = ''
-          export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
-        '';
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCc;
         CC_x86_64_unknown_linux_musl = muslCc;
+        LIBSQLITE3_SYS_USE_PKG_CONFIG = "0";
         nativeBuildInputs = [muslCross.stdenv.cc];
         doCheck = false;
-        installPhase = ''
-          runHook preInstall
-          mkdir -p $out/bin
-          cp target/${muslTarget}/release/thegn $out/bin/thegn
-          install -Dm644 ${thegnSrc}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
-          install -Dm644 ${thegnSrc}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
-          runHook postInstall
-        '';
-        meta.license = with pkgs.lib.licenses; [mit asl20];
       };
+      muslCargoArtifacts = muslCraneLib.buildDepsOnly muslCommonArgs;
+      thegnMusl = muslCraneLib.buildPackage (muslCommonArgs
+        // {
+          version = cargoVersion;
+          cargoArtifacts = muslCargoArtifacts;
+          # Install from the cross target dir, not target/release.
+          installPhaseCommand = ''
+            mkdir -p $out/bin
+            cp target/${muslTarget}/release/thegn $out/bin/thegn
+            install -Dm644 ${thegnSrc}/LICENSE-MIT $out/share/licenses/thegn-musl/LICENSE-MIT
+            install -Dm644 ${thegnSrc}/LICENSE-APACHE $out/share/licenses/thegn-musl/LICENSE-APACHE
+          '';
+          meta.license = with pkgs.lib.licenses; [mit asl20];
+        });
 
       # Host-neutral Linux server image. The server image is x86_64 because its
       # bundled static worker (`thegn-musl`) targets x86_64 Linux.
@@ -399,10 +395,12 @@
       thegnWeb = pkgs.callPackage ./nix/thegn-web.nix {
         inherit rustToolchain;
         wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_130;
-        src = import ./nix/gui-source.nix {
-          inherit (pkgs) lib;
-          withWeb = true;
-        } ./.;
+        src =
+          import ./nix/gui-source.nix {
+            inherit (pkgs) lib;
+            withWeb = true;
+          }
+          ./.;
         version = cargoVersion;
       };
 
@@ -454,7 +452,11 @@
       # the moment it moved to a runner without devenv (`704eee77`). There is now
       # one shell, so there is nothing left to keep in sync.
       #
-      # The last two lines are what LINKING (not checking) for windows-gnu
+      # The compilers are exported on every system: `just release-gate` runs on a
+      # Mac too, and `just check-host-cross` there needs them to typecheck
+      # thegn-host for Windows. cache.nixos.org carries the aarch64-darwin build.
+      #
+      # The Linux-only lines are what LINKING (not checking) for windows-gnu
       # needs, i.e. `cargo test --target x86_64-pc-windows-gnu` /
       # `just test-windows-wine`; `cargo check` never reaches either step:
       #   - the `windows-*` crates use raw-dylib, and rustc builds those import
@@ -463,14 +465,17 @@
       #     prefixed, so PATH-prepending them shadows nothing native.
       #   - Rust's windows-gnu std links `-l:libpthread.a` (winpthreads), which
       #     the nixpkgs mingw cc does not put on its search path.
-      mingwCrossEnv = pkgs.lib.optionalString pkgs.stdenv.isLinux ''
-        export CC_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
-        export CXX_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-c++"
-        export AR_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-ar"
-        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
-        export PATH="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin:$PATH"
-        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib"
-      '';
+      mingwCrossEnv =
+        ''
+          export CC_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
+          export CXX_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-c++"
+          export AR_x86_64_pc_windows_gnu="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-ar"
+        ''
+        + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-cc"
+          export PATH="${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin:$PATH"
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${pkgs.pkgsCross.mingwW64.windows.pthreads}/lib"
+        '';
 
       # ── git hooks ────────────────────────────────────────────────────────────
       # The tiered local gate. Generates the pre-commit config in the Nix store
@@ -558,6 +563,15 @@
             # (unfetched registry entry) right after a dependency is added.
             # `just lint` / CI run plain `cargo clippy`, so match them.
             settings.offline = false;
+            # Same pass as `just lint` (`cargo clippy --workspace --all-targets
+            # -- -D warnings`). Without --all-targets the hook checked lib/bin
+            # only, so dev-dep feature unification (e.g. thegn-host's tokio
+            # test-util) gave it a different feature set from lint's: its
+            # artifacts could not be reused, and it missed test-cfg breakage.
+            # The module's denyWarnings default is false; lint denies.
+            # test/nix_metadata_test.py pins both (THE-4345).
+            settings.extraArgs = "--workspace --all-targets";
+            settings.denyWarnings = true;
           };
           shellcheck.enable = true;
           yamllint.enable = true;
@@ -975,6 +989,7 @@
               test "$(${thegnMusl}/bin/thegn --version)" = "thegn ${cargoVersion}"
               test -f ${thegnMusl}/share/licenses/thegn-musl/LICENSE-MIT
               test -f ${thegnMusl}/share/licenses/thegn-musl/LICENSE-APACHE
+              ${pkgs.file}/bin/file -b ${thegnMusl}/bin/thegn | grep -q 'static'
               grep -q 'THEGN_BRIDGE_BINARY' ${thegnDev}/bin/thegn-dev
               grep -q '${thegnMusl}/bin/thegn' ${thegnDev}/bin/thegn-dev
             ''}
@@ -1054,10 +1069,12 @@
         # THEGN_DEVSHELL=sandbox) has a real login shell — the pane's shell probe
         # finds it instead of dropping to a bare `/bin/sh`.
         packages = [rustToolchain pkgs.just pkgs.zsh pkgs.gdu thegnDebug];
-        shellHook = devShellHook + ''
-          echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
-          echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
-        '';
+        shellHook =
+          devShellHook
+          + ''
+            echo "thegn sandbox shell (lean: rust + just). Need a tool? Ephemeral:"
+            echo "  nix shell nixpkgs#<tool>   |   persistent: nix profile install nixpkgs#<tool>"
+          '';
       };
 
       # Lean shell for the macOS build/test and release flood gates.
@@ -1093,7 +1110,7 @@
         {
           name = "thegn-mobile";
           packages =
-            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
+            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just pkgs.gradle_8]
             ++ pkgs.lib.optionals androidSupported [androidSdk];
         }
         // pkgs.lib.optionalAttrs androidSupported {

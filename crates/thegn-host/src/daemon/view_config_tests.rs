@@ -14,7 +14,7 @@ use thegn_core::view::{MetricsView, TopicId};
 
 use super::*;
 use crate::daemon::in_process::InProcessSeed;
-use crate::testenv::IsolatedState;
+use crate::daemon::support::IsolatedState;
 
 fn target(url: &str) -> MetricsTarget {
     MetricsTarget {

@@ -1,0 +1,7 @@
+{
+  "issue": "THE-2457",
+  "project": "Spec & Tracker Reconciliation",
+  "changes": [
+    "verify-stage-worker-containment"
+  ]
+}

@@ -79,7 +79,9 @@ forward) and prefers `$THEGN_GUI`, then `thegn-gui` on `PATH`, then `nix run`.
 Window and GPU problems: `RUST_LOG=info thegn-gui --demo` logs the adapter and
 backend it picked; `WGPU_BACKEND=vulkan|gl` forces one;
 `THEGN_GUI_ALLOW_SOFTWARE=1` permits a software rasteriser (lavapipe) when there
-is no GPU.
+is no GPU. Device loss recreates the renderer on the same window; logs include
+`GPU device lost`, `GPU recovery failed`, `GPU out of memory`, and sampled
+`wgpu error #n` lines, while a stalled present shows a retry notice.
 
 ## Run
 
@@ -335,14 +337,15 @@ the TUI has the same action (`palette`, `toggle-sidebar`, `split-right`,
 `toggle-key-lock`, …) so one keymap drives both frontends; GUI-only actions
 are `gui-…`. Conflicts (same chord twice, a chord that is also a sequence
 prefix) are reported by `Keymap::conflicts`; `App::help()` returns the
-bindings grouped by context for the palette / a future F1 overlay.
+bindings grouped by context for the palette and F1 help overlay.
 
 **Who gets the key.** The focused thing decides.
 
 - _Interactive pane_ — the program owns the keyboard. Only **reserved** chords
   reach the app: the Ctrl+Shift family (no terminal sends them), the leader and
   its sequences, Cmd chords (macOS; Cmd is never sent to a program), Ctrl+Tab,
-  Ctrl+PageUp/Down, Shift+PageUp/Down, Shift+Insert. Alt+letter/digit/arrows,
+  Ctrl+PageUp/Down, Shift+PageUp/Down, Shift+Insert, and the explicit Ctrl+Alt
+  app chords. Alt+letter/digit/arrows,
   F-keys, Ctrl+K and Ctrl+-/=/0 **go to the program** (readline's Alt+B/W,
   tmux, htop's F1…) unless `Keymap::app_first` is set. A binding the user sets
   themselves is reserved. Bare-key user sequences (`g g`) never apply here.
@@ -357,17 +360,22 @@ bindings grouped by context for the palette / a future F1 overlay.
 
 | keys                                                                          | action                                                                                                            |
 | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Ctrl+Shift+P · Ctrl+K · F1 · Alt+P · leader p                                 | command palette (fuzzy; Enter runs, Esc closes)                                                                   |
-| Ctrl+Shift+N / T · Alt+N · leader n                                           | new shell in the selected worktree (new tab)                                                                      |
+| Ctrl+Shift+P · Ctrl+Space · Alt+P · leader p                                  | command palette (fuzzy; Enter runs, Esc closes)                                                                   |
+| Ctrl+Shift+N / T · Alt+T · leader n                                           | new shell in the selected worktree (new tab)                                                                      |
 | Ctrl+Shift+E · Alt+\\ · leader e / Ctrl+Shift+O · Alt+- · leader o            | split right / split down                                                                                          |
-| Ctrl+Shift+W · Alt+W · leader w · leader x (tab)                              | close pane (detach) / close tab                                                                                   |
+| Ctrl+Shift+W · Alt+x · leader w · leader x (tab)                              | close pane (detach) / close tab                                                                                   |
+| Alt+X                                                                         | close worktree                                                                                                    |
 | Ctrl+Shift+B · Alt+B · leader b / Ctrl+Shift+G · Alt+G · leader g             | toggle sidebar / right panel                                                                                      |
-| Alt+1 … Alt+9 · leader 1 … 9                                                  | switch to tab n                                                                                                   |
+| Alt+1 … Alt+9 · leader 1 … 9                                                  | summon worktree n / switch to tab n                                                                               |
 | Ctrl+Shift+F · leader f                                                       | focus sidebar (↑↓/j k move, Enter attaches or folds, ←/→ fold, n or + new shell, Esc/Tab back)                    |
 | Ctrl+Tab · Ctrl+PageDown · leader ] / Ctrl+Shift+Tab · Ctrl+PageUp · leader [ | next / previous tab                                                                                               |
 | Alt+←↑→↓ · leader h j k l / arrows                                            | focus pane in that direction                                                                                      |
-| Ctrl+Shift+I · Alt+I · leader i                                               | toggle observer ↔ interactive                                                                                     |
-| Ctrl+Shift+L · F2 · leader u                                                  | cycle latency mode                                                                                                |
+| Ctrl+Shift+I · leader i                                                       | toggle observer ↔ interactive                                                                                     |
+| leader u                                                                      | cycle latency mode                                                                                                |
+| Ctrl+Shift+L                                                                  | redraw                                                                                                            |
+| Alt+W                                                                         | new worktree                                                                                                      |
+| F1 · leader ?                                                                 | help                                                                                                              |
+| Ctrl+Shift+H                                                                  | Search & Replace                                                                                                  |
 | Ctrl+Shift+R · leader r                                                       | refresh lists                                                                                                     |
 | Ctrl+Shift+Q · leader q                                                       | quit                                                                                                              |
 | leader t                                                                      | next theme                                                                                                        |
@@ -380,6 +388,9 @@ bindings grouped by context for the palette / a future F1 overlay.
 | Ctrl+Shift+Home / End                                                         | scroll to the oldest line / the live tail                                                                         |
 | Ctrl+Shift+= / - / 0 · Ctrl+= / - / 0 (observer, sidebar) · leader = / \_ / 0 | terminal font zoom in / out / reset                                                                               |
 | Esc (in an observer pane)                                                     | focus sidebar                                                                                                     |
+
+GUI defaults follow the TUI defaults except for the rows allow-listed in
+`src/actions/keymap/parity_tests.rs`.
 
 **Terminal features** (`src/term_grid.rs`, `src/app/{selection,search,links,scroll,blink}.rs`).
 The grid is painted from the pane's published snapshot with every attribute
@@ -455,10 +466,13 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   the browser. "App keys first" makes F1 and the other chords the app shares with
   terminal programs win over the program; the masthead shows an `APP KEYS` chip
   while it is on.
-- **Help** (`Ctrl+Shift+H`, `?` in the sidebar, leader `?`): the TUI's own
+- **Help** (`F1`, `?` in the sidebar, leader `?`): the TUI's own
   `docs/help/*.md`, embedded in the desktop client (`surfaces/help_pages.rs`; a test
   keeps the list equal to the directory), searchable, with links, history and a
-  keybindings page generated from the keymap in force. The browser bundle embeds a
+  keybindings page generated from the keymap in force. The pages name the TUI's
+  default chords; each is shown as this client's binding for the same action, or
+  marked `(palette)` when it has none and `(terminal UI only)` when the action is
+  not in this client. The browser bundle embeds a
   12 KB core (welcome, how to use the help, getting started, the command palette)
   and fetches the rest (`help-pages.txt`, built next to the wasm by `web/build.sh`,
   about 0.59 MB, 0.22 MB gzipped) the first time the help is opened: the header
@@ -544,7 +558,7 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   the one timer (the next minute change, or sooner a zone change) exists only
   while the calendar is open. A window too small for the month shows the selected
   week, its agenda and the clocks instead.
-- **Pipeline board and shares** (`open-pipeline-board`, `Ctrl+Alt+B`; `open-shares`):
+- **Pipeline board and shares** (`open-pipeline-board`, leader `B`; `open-shares`):
   read only, event-driven bodies with no clock in them. A run's elapsed time is
   the client's arithmetic on `dispatched_at_ms`, shown only for runs still going;
   the single deadline (`surfaces::pipeline::next_tick_ms`) exists only while the
@@ -595,11 +609,14 @@ decisions; painting is `view/surface.rs` and `view/toasts.rs`).
   (`SidebarDetail`: per-worktree dirty / ahead / behind, PR, CI, tier, pin,
   folder in manual order, plus folders and template names), a `base` and
   `template` on `worktrees.create`, and `POST /v1/sidebar/ops` carrying
-  `remove_worktree`, `rename`, `pin`, `move`, `add_project` and `remove_project`
+  `remove_worktree`, `rename`, `move`, `add_project` and `remove_project`
   (`net/sidebar.rs` has the exact bodies). Without the feature an action says
   which verb it needs and sends nothing, the row menu shows the entry disabled
   with its reason, and the sidebar notes that badges are not available.
   `--demo` plays a daemon that has all of it.
+- **Pins** are this seat's own: `pinned_worktrees` in `gui.toml` (or
+  `localStorage`), never sent to the daemon.
+  They work on any daemon.
 
 ## TUI mode
 
@@ -688,7 +705,7 @@ built. Not done: clipboard copy/paste and text selection, IME preedit
 display, DPI-aware cursor-blink (there is no
 blink), sidebar virtualisation (all rows are one list; fine to a few hundred),
 terminal scrollback is line-wise (not pixel-smooth), tab overflow is reachable
-only through the palette, battery detection,
+only through the palette, battery detection off Linux,
 `extended_keys` (Shift+Enter sends Enter), a view-model stream (lists are
 re-fetched on feed hints).
 
@@ -775,8 +792,9 @@ canvas calls `preventDefault` on key events.
 - **Down-clocking.** PowerSaver, battery, or an unfocused window cap
   output-driven frames at 30 Hz; an occluded or minimised (0×0) window
   presents nothing and keeps its damage for when it is visible again.
-  TODO: battery detection (UPower / IOPowerSources / `navigator.getBattery`)
-  — the seam is `FramePacer::set_on_battery`.
+  Battery is detected on Linux (UPower, or `/sys/class/power_supply`).
+  TODO: IOPowerSources on macOS, `navigator.getBattery` on web — the seam is
+  `FramePacer::set_on_battery`.
 
 Per-platform seams (TODO, not implemented in this cut):
 

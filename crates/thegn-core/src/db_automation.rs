@@ -320,20 +320,15 @@ impl AutomationStore for Db {
         now_ms: i64,
     ) -> Result<crate::automation_budget::BudgetUsage> {
         let conn = self.conn();
-        // A lane is active while its status says so OR while its session has
-        // not exited: a Lead can `dispatches.set_status` a row to done while
-        // the worker is still running, and that must not free a lane slot.
-        let active: i64 = conn.query_row(
+        let (active, all): (i64, i64) = conn.query_row(
             &format!(
-                "SELECT COUNT(DISTINCT issue_id) FROM agent_dispatches \
-                 WHERE automation_rule IS NOT NULL \
-                   AND (status IN ({}) \
-                        OR (session_id IS NOT NULL AND session_id <> '' \
-                            AND exited_at_ms IS NULL))",
-                sql_list(&ACTIVE_DISPATCH_TOKENS)
+                "SELECT COUNT(DISTINCT CASE WHEN {LANE_ROW} THEN issue_id END), \
+                        COUNT(CASE WHEN session_id IS NOT NULL AND session_id <> '' THEN 1 END) \
+                 FROM agent_dispatches WHERE {}",
+                occupied_dispatch_sql()
             ),
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         // An issue-autopilot run holds a lane until it reaches a terminal
         // state (THE-2196; `AutopilotState::is_terminal`, pinned by a test).
@@ -347,43 +342,41 @@ impl AutomationStore for Db {
         )?;
         let since_secs = (now_ms / 1000).saturating_sub(DAY_SECS);
         // A `pipeline.start` or `autopilot.run` still in flight (`started`) is
-        // about to open a lane with no dispatch or autopilot row yet: it holds
-        // a lane slot. Like `automation_run_in_flight`, a started row older
-        // than IN_FLIGHT_WINDOW_SECS is a crash orphan and no longer holds a
-        // lane (it still counts as a spawn below for the full 24 h).
+        // about to open a lane with no dispatch or autopilot row yet, and a
+        // Lead's first open of a lane has no session yet: each holds a lane
+        // slot. Like `automation_run_in_flight`, a started row older than
+        // IN_FLIGHT_WINDOW_SECS is a crash orphan and no longer holds a lane
+        // (it still counts as a spawn below for the full 24 h).
         let in_flight_since = (now_ms / 1000).saturating_sub(IN_FLIGHT_WINDOW_SECS);
         let lanes_in_flight: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM automation_runs \
-                 WHERE action_cap IN ('pipeline.start','autopilot.run') AND outcome = 'started' \
-                   AND NOT {PROPOSE_ONLY} AND started_at > ?1"
+                 WHERE (action_cap IN ('pipeline.start','autopilot.run') \
+                        OR rule_id = 'lead:manual') \
+                   AND outcome = 'started' AND NOT {PROPOSE_ONLY} \
+                   AND NOT {LEAD_NEXT_STAGE} AND started_at > ?1"
             ),
             params![in_flight_since],
             |row| row.get(0),
         )?;
         // automation_runs.started_at is unix seconds (see `now()` callers and
-        // the six-hour IN_FLIGHT_WINDOW_SECS); agent_dispatches is ms. Runs
-        // still in flight (`started`) count as well as succeeded ones, so
-        // several rules on one event (or concurrent events) cannot each see
-        // the same free slot and together spawn past the limit. `failed` and
-        // `timed_out` runs count too: a spawning action that timed out (or
-        // failed after its side effect) may still have started a session.
+        // the six-hour IN_FLIGHT_WINDOW_SECS). Runs still in flight
+        // (`started`) count as well as succeeded ones, so several rules on one
+        // event (or concurrent events) cannot each see the same free slot and
+        // together spawn past the limit. `failed` and `timed_out` runs count
+        // too: a spawning action that timed out (or failed after its side
+        // effect) may still have started a session. A later stage of a lane is
+        // not a spawn, whether the executor or a Lead opened it: the lane's
+        // own start already is one (THE-4063).
         let runs: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM automation_runs \
                  WHERE action_cap IN ({}) \
                    AND outcome IN ('started','succeeded','failed','timed_out') \
-                   AND NOT {PROPOSE_ONLY} AND started_at >= ?1",
+                   AND NOT {PROPOSE_ONLY} AND NOT {LEAD_NEXT_STAGE} AND started_at >= ?1",
                 sql_list(&SPAWN_CAPS)
             ),
             params![since_secs],
-            |row| row.get(0),
-        )?;
-        let advanced: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_dispatches \
-             WHERE automation_rule IS NOT NULL AND parent_id IS NOT NULL \
-               AND dispatched_at_ms >= ?1",
-            params![now_ms.saturating_sub(DAY_MS)],
             |row| row.get(0),
         )?;
         let clamp = |n: i64| u32::try_from(n.max(0)).unwrap_or(u32::MAX);
@@ -393,7 +386,8 @@ impl AutomationStore for Db {
                     .saturating_add(lanes_in_flight)
                     .saturating_add(autopilot),
             ),
-            spawns_24h: clamp(runs.saturating_add(advanced)),
+            all_lanes: clamp(all),
+            spawns_24h: clamp(runs),
         })
     }
 
@@ -438,8 +432,7 @@ impl AutomationStore for Db {
                    AND outcome <> 'started' \
                    AND NOT (action_cap IN ({}) \
                             AND outcome IN ('started','succeeded','failed','timed_out') \
-                            AND NOT (action_cap = 'pipeline.start' \
-                                     AND COALESCE(autonomy,'') = 'propose') \
+                            AND NOT {PROPOSE_ONLY} AND NOT {LEAD_NEXT_STAGE} \
                             AND started_at >= CAST(strftime('%s','now') AS INTEGER) - ?4)",
                 sql_list(&SPAWN_CAPS)
             ))?;
@@ -476,6 +469,24 @@ struct RuleLedgers {
 }
 
 impl Db {
+    /// Whether dispatch row `id` is a later stage of a lane that already ran:
+    /// an earlier row of the same issue, in the same worktree or as its
+    /// parent, was bound to a session. Only the daemon and the launch path
+    /// bind sessions (a Lead's `dispatches.put` cannot name one), so recording
+    /// rows alone never makes an open look like a next stage. A missing row
+    /// continues nothing.
+    pub fn dispatch_continues_lane(&self, id: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_dispatches cur \
+               JOIN agent_dispatches prev ON prev.issue_id = cur.issue_id \
+                AND prev.id < cur.id \
+                AND (prev.worktree_path = cur.worktree_path OR prev.id = cur.parent_id) \
+             WHERE cur.id = ?1 AND COALESCE(prev.session_id,'') <> '')",
+            params![id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Take the single headless Lead turn slot for `caller` (that turn's own
     /// `lead:wake/<run_id>` label) until `now_ms + ttl_ms`. One atomic
     /// statement, so it is exclusive across every process sharing this
@@ -777,16 +788,38 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRunRow> {
     })
 }
 
-/// The dispatch statuses [`crate::issue::AgentDispatchStatus::is_active`]
-/// holds, as stored tokens. Pinned against `is_active` by a test.
-pub(crate) const ACTIVE_DISPATCH_TOKENS: [&str; 5] =
-    ["queued", "spawning", "running", "waiting_human", "pr_open"];
+/// The dispatch statuses [`crate::issue::AgentDispatchStatus::holds_slot`]
+/// holds, as stored tokens. Pinned against `holds_slot` by a test.
+const SLOT_DISPATCH_TOKENS: [&str; 3] = ["queued", "spawning", "running"];
+
+/// [`crate::issue::AgentDispatch::occupies_lane`] as a SQL predicate over
+/// `agent_dispatches`. Pinned against it by a test.
+fn occupied_dispatch_sql() -> String {
+    format!(
+        "(status IN ({}) AND exit_code IS NULL AND exited_at_ms IS NULL)",
+        sql_list(&SLOT_DISPATCH_TOKENS)
+    )
+}
 
 /// SQL predicate for the one run shape that is not a spawn: a
 /// `pipeline.start` at `propose` stores a proposal and starts nothing. Every
 /// other spawn cap (`sessions.open`, `lead.wake`, `autopilot.run`) ignores the
 /// autonomy ceiling and spawns at `propose` too, so it must still count.
 const PROPOSE_ONLY: &str = "(action_cap = 'pipeline.start' AND COALESCE(autonomy,'') = 'propose')";
+
+/// SQL predicate for the run a Lead's manual open of a lane's later stage
+/// records: audited, but neither a spawn nor a new lane (THE-4063). The
+/// `lead:manual` rule id is reserved, so no rule can produce this shape.
+const LEAD_NEXT_STAGE: &str = "(rule_id = 'lead:manual' AND trigger_kind = 'lead_next_stage')";
+
+/// SQL predicate over an occupied `agent_dispatches` row that holds a budgeted
+/// lane, whichever launcher started it. A manual row still queued without a
+/// session is only recorded work, and an autopilot worker's row is counted
+/// through its `autopilot_runs` row instead.
+const LANE_ROW: &str = "(automation_rule IS NOT NULL \
+     OR ((status <> 'queued' OR COALESCE(session_id,'') <> '') \
+         AND NOT EXISTS (SELECT 1 FROM autopilot_runs a \
+                         WHERE a.dispatch_id = agent_dispatches.id)))";
 
 /// The automation actions whose succeeded runs count as spawns (6e). A Lead
 /// manual open is recorded as `sessions.open` (`rule_id = "lead:manual"`);
@@ -802,7 +835,6 @@ const SPAWN_CAPS: [&str; 4] = [
 /// (`is_terminal`). Pinned against `is_terminal` by a test.
 pub(crate) const AUTOPILOT_TERMINAL_STATES: [&str; 3] = ["needs_human", "done", "stopped"];
 
-const DAY_MS: i64 = 86_400_000;
 const DAY_SECS: i64 = 86_400;
 
 fn sql_list(items: &[&str]) -> String {
@@ -1035,29 +1067,6 @@ mod tests {
         assert_eq!(usage.spawns_24h, 3, "all but the proposed pipeline.start");
     }
 
-    #[test]
-    fn active_dispatch_tokens_match_is_active() {
-        use crate::issue::AgentDispatchStatus as S;
-        let all = [
-            S::Queued,
-            S::Spawning,
-            S::Running,
-            S::WaitingHuman,
-            S::PrOpen,
-            S::Merged,
-            S::Abandoned,
-            S::Done,
-            S::Failed,
-            S::Unknown,
-        ];
-        let active: Vec<&str> = all
-            .into_iter()
-            .filter(|s| s.is_active())
-            .map(|s| s.as_str())
-            .collect();
-        assert_eq!(active, super::ACTIVE_DISPATCH_TOKENS);
-    }
-
     fn budget_dispatch(
         db: &Db,
         issue: &str,
@@ -1098,7 +1107,8 @@ mod tests {
             db.automation_budget_usage(now_ms).unwrap(),
             crate::automation_budget::BudgetUsage::default()
         );
-        // Lanes: two rows of THE-1 count once; a manual row and a done row do not.
+        // Lanes: two rows of THE-1 count once, a manual row counts and a done
+        // row does not.
         let root = budget_dispatch(
             &db,
             "THE-1",
@@ -1107,6 +1117,12 @@ mod tests {
             None,
             now_ms - 5 * 86_400_000,
         );
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET session_id='auto-1' WHERE id=?1",
+                params![root],
+            )
+            .unwrap();
         budget_dispatch(
             &db,
             "THE-1",
@@ -1115,7 +1131,7 @@ mod tests {
             Some(root),
             now_ms - 1_000,
         );
-        budget_dispatch(
+        let second = budget_dispatch(
             &db,
             "THE-2",
             "queued",
@@ -1123,17 +1139,20 @@ mod tests {
             None,
             now_ms - 3 * 86_400_000,
         );
-        budget_dispatch(&db, "THE-3", "running", None, None, now_ms);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET session_id='auto-2' WHERE id=?1",
+                params![second],
+            )
+            .unwrap();
+        let manual = budget_dispatch(&db, "THE-3", "running", None, None, now_ms);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET session_id='manual-1' WHERE id=?1",
+                params![manual],
+            )
+            .unwrap();
         budget_dispatch(&db, "THE-4", "done", Some("r"), Some(root), now_ms - 2_000);
-        // An advance older than 24 h is out of the window.
-        budget_dispatch(
-            &db,
-            "THE-5",
-            "failed",
-            Some("r"),
-            Some(root),
-            now_ms - 86_400_001,
-        );
         // Runs: succeeded, failed and timed-out spawns in the window count
         // (a failed or timed-out spawn may still have started a session);
         // propose, other caps and old runs do not.
@@ -1177,14 +1196,51 @@ mod tests {
             counted += usize::from(counts);
         }
         let usage = db.automation_budget_usage(now_ms).unwrap();
-        assert_eq!(usage.active_lanes, 2, "THE-1 and THE-2");
-        // 6 counted runs + 2 parent-linked advances inside 24 h.
+        assert_eq!(usage.active_lanes, 3, "THE-1, THE-2 and the manual THE-3");
+        assert_eq!(usage.all_lanes, 3, "THE-1, THE-2 and the manual THE-3");
+        // The two parent-linked advances inside 24 h are not spawns.
         assert_eq!(counted, 6);
-        assert_eq!(usage.spawns_24h, 8);
+        assert_eq!(usage.spawns_24h, 6);
+    }
+
+    /// One lane draws one spawn, however many later stages it runs.
+    #[test]
+    fn budget_usage_does_not_count_stage_advances_as_spawns() {
+        use crate::automation_budget::{Budgets, SpawnKind, check};
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let mut start = run("r", "lane-start", now - 120);
+        start.action_cap = "pipeline.start".into();
+        start.autonomy = Some("review".into());
+        let id = db.start_automation_run(&start).unwrap();
+        db.finish_automation_run(id, "succeeded", None, None, now - 110)
+            .unwrap();
+        let at = now_ms - 1_000;
+        let coder = budget_dispatch(&db, "THE-1", "done", Some("r"), None, at);
+        let review = budget_dispatch(&db, "THE-1", "done", Some("r"), Some(coder), at);
+        budget_dispatch(&db, "THE-1", "running", Some("r"), Some(review), at);
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 1);
+        assert_eq!(usage.spawns_24h, 1, "only the lane's start");
+        // With the day's spawns used up the lane still advances, while a new
+        // lane is refused naming the key.
+        let one_a_day = Budgets {
+            max_concurrent_lanes: 2,
+            max_spawns_per_day: 1,
+        };
+        assert_eq!(check(&one_a_day, &usage, SpawnKind::NextStage), Ok(()));
+        let refusal = check(&one_a_day, &usage, SpawnKind::NewLane)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("[automations] max_spawns_per_day"),
+            "{refusal}"
+        );
     }
 
     #[test]
-    fn budget_usage_counts_in_flight_runs_and_unexited_sessions() {
+    fn budget_usage_counts_in_flight_runs() {
         let db = Db::open_memory().unwrap();
         let now_ms: i64 = 10 * 86_400_000;
         let now = now_ms / 1000;
@@ -1202,25 +1258,236 @@ mod tests {
             r.autonomy = autonomy.map(str::to_string);
             db.start_automation_run(&r).unwrap();
         }
-        // A roster row marked done whose session has not exited is active.
-        let id = budget_dispatch(&db, "THE-9", "done", Some("r"), None, now_ms - 1_000);
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 2, "both in-flight lanes");
+        assert_eq!(usage.all_lanes, 0, "no dispatch row yet");
+        assert_eq!(usage.spawns_24h, 3, "pipeline, autopilot and session runs");
+    }
+
+    #[test]
+    fn budget_usage_keeps_manual_sessions_visible_beside_reservations() {
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let now = now_ms / 1000;
+        let manual = budget_dispatch(&db, "THE-88", "running", None, None, now_ms);
         db.conn()
             .execute(
-                "UPDATE agent_dispatches SET session_id='s9', exited_at_ms=NULL WHERE id=?1",
+                "UPDATE agent_dispatches SET session_id='manual-session' WHERE id=?1",
+                params![manual],
+            )
+            .unwrap();
+        let mut reservation = run("r", "inflight-with-manual", now - 30);
+        reservation.action_cap = "pipeline.start".into();
+        reservation.autonomy = Some("review".into());
+        db.start_automation_run(&reservation).unwrap();
+
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        assert_eq!(usage.active_lanes, 2, "reservation and manual session");
+        assert_eq!(usage.all_lanes, 1, "manual session stays visible");
+    }
+
+    /// Lane counts `(active_lanes, all_lanes)` of a DB holding one row.
+    fn lanes_of_one_row(status: &str, rule: Option<&str>, stamps: &str) -> (u32, u32) {
+        let db = Db::open_memory().unwrap();
+        let now_ms: i64 = 10 * 86_400_000;
+        let id = budget_dispatch(&db, "THE-9", status, rule, None, now_ms - 1_000);
+        db.conn()
+            .execute(
+                &format!("UPDATE agent_dispatches SET {stamps} WHERE id=?1"),
                 params![id],
             )
             .unwrap();
-        // The same shape with an exited session is not.
-        let gone = budget_dispatch(&db, "THE-10", "done", Some("r"), None, now_ms - 1_000);
+        let usage = db.automation_budget_usage(now_ms).unwrap();
+        (usage.active_lanes, usage.all_lanes)
+    }
+
+    /// Regression (THE-4047): a row left by a dead daemon held a slot after it
+    /// was marked done, because its session never got an exit stamp.
+    #[test]
+    fn budget_usage_ignores_done_row_with_unstamped_session() {
+        for status in ["done", "abandoned"] {
+            assert_eq!(
+                lanes_of_one_row(status, Some("r"), "session_id='s1'"),
+                (0, 0),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn budget_usage_counts_agent_run_row_as_a_lane() {
+        assert_eq!(lanes_of_one_row("running", None, "session_id='s2'"), (1, 1));
+        // A reservation holds its lane before the session is bound; a row that
+        // is only recorded does not.
+        assert_eq!(
+            lanes_of_one_row("spawning", None, "session_id=NULL"),
+            (1, 0)
+        );
+        assert_eq!(lanes_of_one_row("queued", None, "session_id=NULL"), (0, 0));
+    }
+
+    /// An autopilot worker's dispatch row and its run are one lane.
+    #[test]
+    fn budget_usage_counts_an_autopilot_worker_once() {
+        let db = Db::open_memory().unwrap();
+        let row = budget_dispatch(&db, "THE-1", "running", None, None, 1_000);
         db.conn()
             .execute(
-                "UPDATE agent_dispatches SET session_id='s10', exited_at_ms=?1 WHERE id=?2",
-                params![now_ms - 500, gone],
+                "INSERT INTO autopilot_runs(provider,account,issue_id,repo_root,state,\
+                 dispatch_id,created_at,updated_at) \
+                 VALUES('linear','work','THE-1','/repo','working',?1,1,1)",
+                params![row],
             )
             .unwrap();
-        let usage = db.automation_budget_usage(now_ms).unwrap();
-        assert_eq!(usage.active_lanes, 3, "THE-9 plus both in-flight lanes");
-        assert_eq!(usage.spawns_24h, 3, "pipeline, autopilot and session runs");
+        assert_eq!(db.automation_budget_usage(10_000).unwrap().active_lanes, 1);
+    }
+
+    #[test]
+    fn dispatch_continues_lane_needs_an_earlier_session_of_the_same_issue() {
+        let db = Db::open_memory().unwrap();
+        let set = |id: i64, stamps: &str| {
+            db.conn()
+                .execute(
+                    &format!("UPDATE agent_dispatches SET {stamps} WHERE id=?1"),
+                    params![id],
+                )
+                .unwrap();
+        };
+        let coder = budget_dispatch(&db, "THE-1", "queued", None, None, 1_000);
+        assert!(!db.dispatch_continues_lane(coder).unwrap(), "first open");
+        // A recorded parent that never ran proves nothing.
+        let review = budget_dispatch(&db, "THE-1", "queued", None, Some(coder), 1_000);
+        assert!(!db.dispatch_continues_lane(review).unwrap());
+        set(coder, "session_id='s1', status='done'");
+        assert!(db.dispatch_continues_lane(review).unwrap());
+        // Another worktree is the same lane only through its parent.
+        set(review, "worktree_path='/wt/other'");
+        assert!(db.dispatch_continues_lane(review).unwrap());
+        set(review, "parent_id=NULL");
+        assert!(!db.dispatch_continues_lane(review).unwrap());
+        // Naming another issue's row as parent buys nothing.
+        let other = budget_dispatch(&db, "THE-2", "queued", None, Some(coder), 1_000);
+        assert!(!db.dispatch_continues_lane(other).unwrap());
+        assert!(!db.dispatch_continues_lane(9_999).unwrap());
+    }
+
+    #[test]
+    fn budget_usage_counts_each_occupied_session_and_ignores_missing_ids() {
+        let db = Db::open_memory().unwrap();
+        for (rule, session) in [
+            (Some("r"), Some("session-a")),
+            (Some("r"), Some("session-b")),
+            (None, None),
+            (None, Some("")),
+        ] {
+            let id = budget_dispatch(&db, "THE-77", "running", rule, None, 10_000);
+            db.conn()
+                .execute(
+                    "UPDATE agent_dispatches SET session_id=?1 WHERE id=?2",
+                    params![session, id],
+                )
+                .unwrap();
+        }
+        let usage = db.automation_budget_usage(10_000).unwrap();
+        assert_eq!(usage.active_lanes, 1, "admission still deduplicates issues");
+        assert_eq!(usage.all_lanes, 2, "two occupied sessions on one issue");
+    }
+
+    #[test]
+    fn budget_usage_does_not_count_parked_rows() {
+        for status in ["waiting_human", "pr_open"] {
+            assert_eq!(
+                lanes_of_one_row(status, Some("r"), "session_id='s3'"),
+                (0, 0),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn budget_usage_frees_a_positively_exited_running_row() {
+        assert_eq!(
+            lanes_of_one_row("running", Some("r"), "session_id='s4'"),
+            (1, 1)
+        );
+        for stamp in ["exited_at_ms=5", "exit_code=0"] {
+            assert_eq!(
+                lanes_of_one_row("running", Some("r"), &format!("session_id='s4', {stamp}")),
+                (0, 0),
+                "{stamp}"
+            );
+        }
+    }
+
+    const ALL_DISPATCH_STATUSES: [crate::issue::AgentDispatchStatus; 13] = {
+        use crate::issue::AgentDispatchStatus as S;
+        [
+            S::Queued,
+            S::Spawning,
+            S::Running,
+            S::WaitingHuman,
+            S::PrOpen,
+            S::Merged,
+            S::Landed,
+            S::Superseded,
+            S::Abandoned,
+            S::Keep,
+            S::Done,
+            S::Failed,
+            S::Unknown,
+        ]
+    };
+
+    #[test]
+    fn slot_dispatch_tokens_match_holds_slot() {
+        let slots: Vec<&str> = ALL_DISPATCH_STATUSES
+            .into_iter()
+            .filter(|s| s.holds_slot())
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(slots, super::SLOT_DISPATCH_TOKENS);
+    }
+
+    #[test]
+    fn occupancy_sql_matches_occupies_lane() {
+        use crate::store::NotificationStore;
+        let db = Db::open_memory().unwrap();
+        let mut occupied = 0;
+        for status in ALL_DISPATCH_STATUSES {
+            for stamp in ["exit_code=NULL", "exit_code=0", "exited_at_ms=5"] {
+                let issue = format!("{}-{stamp}", status.as_str());
+                let id = budget_dispatch(&db, &issue, status.as_str(), None, None, 1_000);
+                db.conn()
+                    .execute(
+                        &format!(
+                            "UPDATE agent_dispatches SET {stamp}, \
+                             session_id='test-session' WHERE id=?1"
+                        ),
+                        params![id],
+                    )
+                    .unwrap();
+                let in_sql: bool = db
+                    .conn()
+                    .query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM agent_dispatches WHERE id=?1 AND {}",
+                            super::occupied_dispatch_sql()
+                        ),
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let row = db.get_dispatch(id).unwrap().unwrap();
+                assert_eq!(in_sql, row.occupies_lane(), "{issue}");
+                occupied += u32::from(in_sql);
+            }
+        }
+        // The meter and admission read the same rule through one function.
+        assert_eq!(occupied, 3);
+        assert_eq!(
+            db.automation_budget_usage(10_000).unwrap().all_lanes,
+            occupied
+        );
     }
 
     #[test]
@@ -1439,7 +1706,9 @@ mod tests {
         let id = db.start_automation_run(&spawned).unwrap();
         db.finish_automation_run(id, "succeeded", None, None, now - 100)
             .unwrap();
-        let newest = db.start_automation_run(&run("r", "newest", now - 10)).unwrap();
+        let newest = db
+            .start_automation_run(&run("r", "newest", now - 10))
+            .unwrap();
         db.finish_automation_run(newest, "succeeded", None, None, now - 10)
             .unwrap();
 

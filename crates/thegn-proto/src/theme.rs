@@ -242,8 +242,6 @@ impl StyleName {
     }
 }
 
-
-
 impl Hue {
     pub const ALL: [Hue; 8] = [
         Hue::Teal,

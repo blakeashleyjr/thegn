@@ -285,7 +285,8 @@ mod db_open_memo;
 /// v147: index remote_events.at_ms so the global age trim is an indexed range delete
 /// instead of a full journal scan on every append (HUNT2-perf-core-38).
 /// v148: agent_dispatches.daemon_epoch, the boot epoch of the daemon hosting a run (THE-4042).
-pub const SCHEMA_VERSION: i64 = 148;
+/// v149: lead_events, the Lead control-call log behind `thegn lead log` (THE-4058).
+pub const SCHEMA_VERSION: i64 = 149;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -919,7 +920,9 @@ fn validate_schema_operation(
 /// version before the new DB handle can escape. An error simply drops/unlocks
 /// the guard; no partially initialized `Db` is returned.
 struct MigrationGuard {
-    slot: MutexGuard<'static, Option<MigrationLease>>,
+    /// `None` in a process that installed no migration policy: it takes the
+    /// lease only to create the schema and keeps nothing afterwards.
+    slot: Option<MutexGuard<'static, Option<MigrationLease>>>,
     database: PathBuf,
     file: Option<std::fs::File>,
 }
@@ -946,10 +949,12 @@ impl MigrationGuard {
             }
             .into());
         }
-        *self.slot = Some(MigrationLease {
-            database: self.database.clone(),
-            file,
-        });
+        if let Some(slot) = self.slot.as_mut() {
+            **slot = Some(MigrationLease {
+                database: self.database.clone(),
+                file,
+            });
+        }
         Ok(())
     }
 }
@@ -968,6 +973,34 @@ struct SchemaAccess {
     _migration: Option<MigrationGuard>,
 }
 
+/// Create the shared schema from a process that installed no migration policy.
+///
+/// Creation spans many statements and `user_version` is stamped last, so two
+/// first openers that both read version 0 must not run it together: the loser
+/// would find the winner's tables under version 0 and refuse the database as
+/// unstamped. The same bootstrap lease the policy path uses orders them.
+fn bootstrap_without_policy(conn: &Connection, database: &Path) -> Result<SchemaAccess> {
+    let file = open_schema_lock(database)?;
+    if let BootstrapLease::Joined(version) =
+        wait_for_bootstrap_lease(&file, conn, database, SCHEMA_BOOTSTRAP_WAIT)?
+    {
+        return Ok(SchemaAccess {
+            version,
+            _migration: None,
+        });
+    }
+    // Another opener may have finished between our first read and the lease.
+    let version = query_user_version(conn)?;
+    Ok(SchemaAccess {
+        version,
+        _migration: (version == 0).then(|| MigrationGuard {
+            slot: None,
+            database: database.to_path_buf(),
+            file: Some(file),
+        }),
+    })
+}
+
 /// Join the process-lifetime shared schema lease, or (only when authorized)
 /// take its exclusive side for a pending migration. Re-read `user_version`
 /// after the lock is held to close the check/lock race.
@@ -984,6 +1017,9 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
                 required: SCHEMA_VERSION,
             }
             .into());
+        }
+        if initial == 0 {
+            return bootstrap_without_policy(conn, database);
         }
         return Ok(SchemaAccess {
             version: initial,
@@ -1085,7 +1121,7 @@ fn prepare_schema_access(conn: &Connection, database: &Path, initial: i64) -> Re
     Ok(SchemaAccess {
         version: observed,
         _migration: Some(MigrationGuard {
-            slot,
+            slot: Some(slot),
             database: database.to_path_buf(),
             file: Some(file),
         }),
@@ -1296,6 +1332,7 @@ impl Db {
     /// which lets daemon workers release the service mutex before resolution.
     /// A read-only handle yields a read-only peer with the same immutable or
     /// WAL-aware mode.
+    #[track_caller]
     pub fn open_peer(&self) -> Result<Db> {
         if let Some(uri) = &self.memory_uri {
             let conn = Connection::open_with_flags(
@@ -1317,8 +1354,7 @@ impl Db {
                 } else {
                     Self::open_read_only_wal_at(&path)?
                 };
-                return peer
-                    .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
+                return peer.ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
             }
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
@@ -1328,7 +1364,9 @@ impl Db {
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
+    #[track_caller]
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         refuse_real_state_write(path)?;
         // Only a missing file is absence. A directory, a dangling link or a
         // path that cannot be inspected is an error, not an empty store.
@@ -1977,6 +2015,7 @@ fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
 impl Db {
     #[track_caller]
     pub fn open() -> Result<Db> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         // Timed for the loop-thread open counter (THE-179). Only opens on the
         // render/input thread are recorded — those are the ones that can freeze
         // a frame, since SQLite's `busy_timeout` here is 5 SECONDS. Off the loop
@@ -2028,18 +2067,21 @@ impl Db {
         // so a short CLI never leaves a second SQLite connection open at exit.
         // (A full init also prunes inline; the overlap on the first open after
         // a migration is an idempotent no-op.)
-        static PRUNE_ONCE: std::sync::Once = std::sync::Once::new();
+        // Every handle reports the process's count: a command's own handle is
+        // rarely the first, since loading the configuration opens one before.
+        static PRUNED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         if db.schema_mismatch.is_none() {
-            let mut pruned_notifications = 0;
-            PRUNE_ONCE.call_once(|| {
-                pruned_notifications = db.startup_prune();
+            let pruned_notifications = *PRUNED.get_or_init(|| {
+                let pruned = db.startup_pruned_notifications + db.startup_prune();
                 if SEMANTIC_SWEEP_PATH.set(path.clone()).is_err() {
                     tracing::debug!("semantic sweep database path was already recorded");
                 }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 maybe_start_semantic_sweep();
+                pruned
             });
-            db.startup_pruned_notifications += pruned_notifications;
+            db.startup_pruned_notifications =
+                db.startup_pruned_notifications.max(pruned_notifications);
         }
         Ok(db)
     }
@@ -2064,16 +2106,19 @@ impl Db {
     /// (dir creation + on-disk connection + migration) without mutating the
     /// process-global `XDG_STATE_HOME`. Used by tests and by host integration
     /// tests across the workspace, hence `pub`.
+    #[track_caller]
     pub fn open_at(path: &std::path::Path) -> Result<Db> {
         Self::open_at_with_busy_timeout(path, std::time::Duration::from_millis(5000))
     }
 
     /// Open a file-backed database with a caller-bounded SQLite busy timeout.
     /// This is used by deadline-sensitive background work such as lease renewal.
+    #[track_caller]
     pub fn open_at_with_busy_timeout(
         path: &std::path::Path,
         busy_timeout: std::time::Duration,
     ) -> Result<Db> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         refuse_real_state_write(path)?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
@@ -2129,10 +2174,12 @@ impl Db {
 
     /// Explicit-path form of [`Self::open_compatible`], used by the
     /// compatibility matrix and by callers operating on a named state file.
+    #[track_caller]
     pub fn open_compatible_at(
         path: &std::path::Path,
         operation: SchemaOperation,
     ) -> Result<Option<CompatibleDb>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             refuse_real_state_write(path)?;
         }
@@ -2213,7 +2260,9 @@ impl Db {
     /// Unlike [`Self::open_read_only_at`], this may use existing WAL/SHM
     /// sidecars so a real migration preflight sees the latest target rows. It
     /// still performs no schema initialization, migration, or startup prune.
+    #[track_caller]
     pub fn open_read_only_wal_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
@@ -2244,7 +2293,9 @@ impl Db {
     /// whose dry-run contract is strictly read-only. An absent file is
     /// represented as `None` so callers can inspect an empty, not-yet-created
     /// target without manufacturing a database.
+    #[track_caller]
     pub fn open_read_only_at(path: &std::path::Path) -> Result<Option<Db>> {
+        crate::db_open_stats::note_attempt(std::panic::Location::caller());
         if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
@@ -2329,12 +2380,14 @@ impl Db {
     }
 
     /// Read-only counterpart to [`Db::open`] for dry-run command paths.
+    #[track_caller]
     pub fn open_read_only() -> Result<Option<Db>> {
         Self::open_read_only_at(&db_path())
     }
 
     /// Read the current state DB without creating, migrating, pruning, or
     /// changing its journal mode.
+    #[track_caller]
     pub fn open_read_only_current() -> Result<Option<Db>> {
         Self::open_read_only_current_at(&db_path())
     }
@@ -2468,7 +2521,8 @@ impl Db {
             && ver == SCHEMA_VERSION
             && shared_path.is_some()
         {
-            let schema_cookie: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            let schema_cookie: i64 =
+                conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
             shared_path.and_then(|path| {
                 db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
             })
@@ -2660,6 +2714,7 @@ impl Db {
                     crate::db_control::verify_control_idempotency_schema(&conn)?;
                     crate::db_migrate::verify_v147_schema(&conn)?;
                     crate::db_migrate::verify_v148_schema(&conn)?;
+                    crate::db_lead_events::verify_v149_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3442,6 +3497,7 @@ impl Db {
         crate::db_control::migrate_control_idempotency(&conn)?;
         crate::db_migrate::migrate_v147(&conn)?;
         crate::db_migrate::migrate_v148(&conn)?;
+        crate::db_lead_events::migrate_v149(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3583,6 +3639,7 @@ impl Db {
             crate::db_control::verify_control_idempotency_schema(&conn)?;
             crate::db_migrate::verify_v147_schema(&conn)?;
             crate::db_migrate::verify_v148_schema(&conn)?;
+            crate::db_lead_events::verify_v149_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3666,7 +3723,7 @@ impl Db {
         }
     }
 
-    /// Expired read notifications deleted by this handle's startup prune.
+    /// Expired read notifications deleted by this process's startup prune.
     pub fn startup_pruned_notifications(&self) -> usize {
         self.startup_pruned_notifications
     }

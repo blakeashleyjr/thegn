@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use thegn_gfx::pacing::Instant;
 use thegn_gfx::{
     AcquireFailure, CosmicText, FramePacer, FrameRecorder, FrameWork, GlyphAtlas, Gpu, GpuOptions,
-    LatencyMode, Renderer, Scene, SoftwarePolicy, SurfaceTarget, Visibility, wgpu,
+    LatencyMode, RenderTarget, Renderer, Scene, SoftwarePolicy, SurfaceTarget, Visibility, wgpu,
 };
 use thegn_ui_core::{PaneId, Waker};
 use winit::application::ApplicationHandler;
@@ -40,6 +40,7 @@ mod config;
 #[cfg(not(target_arch = "wasm32"))]
 mod files;
 mod outbound;
+mod power;
 // Streams the desktop asciicast to disk: file I/O belongs to the shell.
 #[cfg(not(target_arch = "wasm32"))]
 mod recorder;
@@ -178,6 +179,8 @@ pub enum UserEvent {
     Wake,
     /// Browser: asynchronous GPU setup finished.
     GfxReady,
+    /// The machine went onto or off battery power (Linux: UPower or sysfs).
+    OnBattery(bool),
     /// Browser DOM composition events from the hidden mobile/IME input.
     #[cfg(target_arch = "wasm32")]
     ImePreedit { session: u64, text: String },
@@ -383,7 +386,10 @@ impl Painter for FramePainter<'_> {
     }
 
     fn present(&mut self) -> bool {
-        self.present_outcome() == PresentOutcome::Presented
+        matches!(
+            self.present_outcome(),
+            PresentOutcome::Presented | PresentOutcome::Suboptimal
+        )
     }
 
     fn reconfigure(&mut self) {
@@ -395,6 +401,12 @@ impl Painter for FramePainter<'_> {
 
     fn present_outcome(&mut self) -> PresentOutcome {
         let g = &mut *self.gfx;
+        if g.gpu.health.is_lost() {
+            return PresentOutcome::Failed(PresentFailure::DeviceLost);
+        }
+        if g.gpu.health.take_oom() {
+            return PresentOutcome::Failed(PresentFailure::OutOfMemory);
+        }
         let start = g.frame_start.take().unwrap_or_else(Instant::now);
         let size = g.surface.size();
         let prep = g.renderer.prepare(&g.gpu, &mut g.scene, &mut g.atlas, size);
@@ -416,6 +428,10 @@ impl Painter for FramePainter<'_> {
                 });
             }
         };
+        // The texture, not the config, decides the viewport: they differ while
+        // the surface is catching up with a scale or output change.
+        g.renderer.set_viewport(&g.gpu, frame.size());
+        let suboptimal = frame.suboptimal();
         let mut enc = g
             .gpu
             .device
@@ -467,7 +483,11 @@ impl Painter for FramePainter<'_> {
             log::info!(target: "thegn::gui::frame", "{:?}", g.recorder.summary());
             g.recorder = FrameRecorder::new(true);
         }
-        PresentOutcome::Presented
+        if suboptimal {
+            PresentOutcome::Suboptimal
+        } else {
+            PresentOutcome::Presented
+        }
     }
 }
 
@@ -535,9 +555,11 @@ pub struct Shell {
     keys: keys::ChordGate,
     /// The one clipboard read that may be in flight, with its deadline.
     clip: ClipboardGate,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     clip_thread: Option<clipboard::ClipThread>,
     ime: ImeState,
+    /// The title last sent to the window; `set_title` runs only when it changes.
+    window_title: TitleCache,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     touch: crate::platform_touch::TouchRecognizer,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -559,7 +581,7 @@ pub struct Shell {
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
     ))]
     a11y_native: Option<crate::a11y::native::NativeA11y>,
-    /// The painted model changed since the accessibility tree was built.
+    /// When the accessibility tree must be rebuilt; pane output is throttled.
     #[cfg(any(
         target_arch = "wasm32",
         all(
@@ -567,7 +589,7 @@ pub struct Shell {
             not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
         )
     ))]
-    a11y_dirty: bool,
+    a11y_sync: A11ySync,
 }
 
 /// What the shell last told the window about text input.
@@ -577,8 +599,115 @@ struct ImeState {
     area: Option<(f32, f32, f32, f32)>,
 }
 
+/// The window title last sent to the platform. Setting a title costs a
+/// platform call (`xdg_toplevel.set_title`, an X11 property write,
+/// `document.title`), and `apply` runs on every event, so only a changed title
+/// is sent.
+#[derive(Debug, Default)]
+struct TitleCache {
+    last: Option<String>,
+}
+
+impl TitleCache {
+    /// Remember `title` and return it when it differs from the last one sent;
+    /// `None` when the window already shows it.
+    fn take_if_changed(&mut self, title: String) -> Option<&str> {
+        if self.last.as_deref() == Some(title.as_str()) {
+            return None;
+        }
+        self.last = Some(title);
+        self.last.as_deref()
+    }
+}
+
 /// Facts refresh at most this often, and only on frames that happen anyway.
 const FACTS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Pane-output accessibility rebuilds happen at most this often.
+#[cfg(any(
+    test,
+    target_arch = "wasm32",
+    all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    )
+))]
+const A11Y_PANES_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// When the accessibility tree must be rebuilt. Chrome, focus, layout,
+/// bar and sidebar changes rebuild on the next sync; pane output alone
+/// rebuilds at most every A11Y_PANES_EVERY, with a trailing rebuild at
+/// deadline so the last output is never left stale.
+#[cfg(any(
+    test,
+    target_arch = "wasm32",
+    all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    )
+))]
+#[derive(Debug, Default)]
+struct A11ySync {
+    urgent: bool,
+    panes: bool,
+    built_at: Option<Instant>,
+}
+
+#[cfg(any(
+    test,
+    target_arch = "wasm32",
+    all(
+        feature = "a11y",
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    )
+))]
+impl A11ySync {
+    fn dirty() -> Self {
+        Self {
+            urgent: true,
+            ..Self::default()
+        }
+    }
+
+    fn force(&mut self) {
+        self.urgent = true;
+    }
+
+    /// Fold one damage record in.
+    fn mark(&mut self, damage: &thegn_ui_core::render_plan::Damage) {
+        self.urgent |= damage.full
+            || damage.chrome
+            || damage.switch
+            || damage.bars
+            || damage.statusbar
+            || damage.sidebar;
+        self.panes |= !damage.panes.is_empty();
+    }
+
+    /// When a throttled pane rebuild becomes due; `None` when nothing waits
+    /// or the next sync rebuilds anyway.
+    fn deadline(&self) -> Option<Instant> {
+        if self.urgent || !self.panes {
+            return None;
+        }
+        self.built_at.map(|built_at| built_at + A11Y_PANES_EVERY)
+    }
+
+    /// Whether to rebuild now; a `true` answer records the build.
+    fn take_due(&mut self, now: Instant) -> bool {
+        let due = self.urgent
+            || (self.panes
+                && self
+                    .built_at
+                    .is_none_or(|built_at| now.duration_since(built_at) >= A11Y_PANES_EVERY));
+        if due {
+            self.urgent = false;
+            self.panes = false;
+            self.built_at = Some(now);
+        }
+        due
+    }
+}
 
 /// First-run eligibility is consumed only by a successfully presented frame.
 #[cfg(not(target_arch = "wasm32"))]
@@ -743,7 +872,7 @@ impl Shell {
         });
         #[cfg(target_arch = "wasm32")]
         let web_ime = crate::web_ime::HiddenInput::new(proxy.clone()).ok();
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         let clip_thread = match clipboard::ClipThread::spawn(proxy.clone()) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -753,6 +882,8 @@ impl Shell {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let media_tx = spawn_media_worker(proxy.clone());
+        #[cfg(target_os = "linux")]
+        power::spawn_battery_probe(proxy.clone());
         Self {
             core: LoopCore::new(FramePacer::new(opts.latency)),
             opts,
@@ -793,9 +924,10 @@ impl Shell {
             facts_at: None,
             keys,
             clip: ClipboardGate::default(),
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             clip_thread,
             ime: ImeState::default(),
+            window_title: TitleCache::default(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch: crate::platform_touch::TouchRecognizer::default(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -828,7 +960,7 @@ impl Shell {
                     not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
                 )
             ))]
-            a11y_dirty: true,
+            a11y_sync: A11ySync::dirty(),
         }
     }
 
@@ -908,19 +1040,104 @@ impl Shell {
             self.a11y_native = Some(crate::a11y::native::NativeA11y::new(adapter));
             window.set_visible(true);
         }
+        let gfx = self.build_gfx(window, event_loop)?;
+        self.install_gpu_waker(&gfx);
+        self.gfx_ready(gfx);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_gfx(
+        &self,
+        window: Arc<Window>,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<Gfx, Box<dyn std::error::Error>> {
         let instance = Gpu::instance_for_display(event_loop.owned_display_handle());
         let surface = thegn_gfx::create_surface(&instance, window.clone())?;
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface), self.gpu_options()))?;
         log::info!("adapter: {}", gpu.describe());
-        let gfx = finish_gfx(
+        Ok(finish_gfx(
             window,
             gpu,
             surface,
             self.core.pacer.mode(),
             &self.app.theme,
-        )?;
-        self.gfx_ready(gfx);
-        Ok(())
+        )?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn install_gpu_waker(&self, gfx: &Gfx) {
+        let waker = self.waker.clone();
+        gfx.gpu.health.set_waker(Box::new(move || waker.wake()));
+    }
+
+    fn recover_gpu(&mut self, event_loop: &ActiveEventLoop) {
+        let lost = self.gfx.as_ref().is_some_and(|g| g.gpu.health.is_lost());
+        if !(self.core.take_rebuild() || lost) {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.gfx = None;
+            crate::web::fatal("the GPU device was lost; reload the page");
+            event_loop.exit();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(old) = self.gfx.take() else {
+                return;
+            };
+            let reason = old
+                .gpu
+                .health
+                .lost_reason()
+                .unwrap_or_else(|| "device loss requested".into());
+            log::warn!("GPU device lost ({reason}); recreating the renderer");
+            let Gfx {
+                window,
+                gpu,
+                surface,
+                renderer,
+                text,
+                atlas: _atlas,
+                scene: _scene,
+                view: _view,
+                recorder: _recorder,
+                cast_recorder,
+                recording_notice,
+                frame_start: _frame_start,
+                backend: _backend,
+                cold_frames: _cold_frames,
+                cold_max: _cold_max,
+                last: _last,
+            } = old;
+            drop(surface);
+            drop(renderer);
+            drop(_atlas);
+            drop(gpu);
+            match self.build_gfx(window, event_loop) {
+                Ok(mut new) => {
+                    new.text = text;
+                    new.cast_recorder = cast_recorder;
+                    if new.cast_recorder.is_some() {
+                        new.view.set_recording_capture(true);
+                    }
+                    new.recording_notice = recording_notice;
+                    self.install_gpu_waker(&new);
+                    self.gfx_ready(new);
+                    self.core.resume();
+                    self.core.geometry();
+                    self.update(
+                        UiEvent::Notice("the GPU was reset; the renderer was recreated".into()),
+                        event_loop,
+                    );
+                }
+                Err(error) => {
+                    log::error!("GPU recovery failed: {error}");
+                    event_loop.exit();
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1007,6 +1224,8 @@ impl Shell {
         // mobile window starts with IME disabled even when the app focus did
         // not change while its old surface was suspended.
         self.ime = ImeState::default();
+        // A new window does not carry the old window's title either.
+        self.window_title = TitleCache::default();
         self.gfx = Some(gfx);
         for ev in [
             UiEvent::ScaleFactor(scale),
@@ -1227,18 +1446,22 @@ impl Shell {
     }
 
     fn refresh_rate(&mut self) {
-        if let Some(g) = &self.gfx {
-            let mhz = g
-                .window
-                .current_monitor()
-                .and_then(|m| m.refresh_rate_millihertz());
-            self.core.pacer.set_refresh_millihertz(mhz);
-        }
+        let Some(g) = &self.gfx else { return };
+        // Keep the last known rate while no output is attached to the window.
+        let Some(m) = g.window.current_monitor() else {
+            return;
+        };
+        self.core
+            .pacer
+            .set_refresh_millihertz(m.refresh_rate_millihertz());
     }
 
+    /// Re-reads the current monitor's refresh rate. Wayland sends no `Moved`
+    /// event, so this is how a window moved to another output learns its rate.
     /// `upcoming`: frames about to be presented, counted in (the status bar
     /// built for a frame includes that frame).
     fn refresh_facts(&mut self, upcoming: u64) -> bool {
+        self.refresh_rate();
         let Some(g) = &mut self.gfx else { return false };
         let s = g.recorder.summary();
         let c = self.core.counters();
@@ -1411,13 +1634,7 @@ impl Shell {
             )
         ))]
         {
-            self.a11y_dirty |= d.full
-                || d.chrome
-                || d.switch
-                || !d.panes.is_empty()
-                || d.bars
-                || d.statusbar
-                || d.sidebar;
+            self.a11y_sync.mark(&d);
         }
         self.core.merge(d, urgent);
         self.core.overlays = self.app.overlays();
@@ -1537,22 +1754,24 @@ impl Shell {
         self.apply(fx, event_loop);
     }
 
-    fn sync_window_title(&self) {
+    /// Show the focused pane's title on the window, sending it only on a change.
+    fn sync_window_title(&mut self) {
         let Some(gfx) = &self.gfx else { return };
         let title = self
             .app
             .focused()
             .map(|pane| format!("{} — thegn", pane.display_title()))
             .unwrap_or_else(|| "thegn".to_string());
-        gfx.window.set_title(&title);
+        if let Some(title) = self.window_title.take_if_changed(title) {
+            gfx.window.set_title(title);
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn sync_a11y(&mut self) {
-        if !self.a11y_dirty {
+    fn sync_a11y(&mut self, now: Instant) {
+        if !self.a11y_sync.take_due(now) {
             return;
         }
-        self.a11y_dirty = false;
         let hit_map = self.app.hit_map();
         let map = hit_map.lock().clone();
         let next = crate::a11y::Tree::from_app(&self.app, &map);
@@ -1573,8 +1792,8 @@ impl Shell {
         feature = "a11y",
         not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
     ))]
-    fn sync_a11y(&mut self) {
-        let dirty = std::mem::take(&mut self.a11y_dirty);
+    fn sync_a11y(&mut self, now: Instant) {
+        let dirty = self.a11y_sync.take_due(now);
         let Some(native) = self
             .a11y_native
             .as_mut()
@@ -1608,8 +1827,8 @@ impl Shell {
                     gfx.view.set_a11y_names(true);
                 }
                 self.core.geometry();
-                self.a11y_dirty = true;
-                self.sync_a11y();
+                self.a11y_sync.force();
+                self.sync_a11y(Instant::now());
             }
             A11yEvent::ActionRequested(request) => {
                 let map = self.app.hit_map().lock().clone();
@@ -1676,7 +1895,7 @@ impl Shell {
                 return;
             }
         };
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         match &self.clip_thread {
             Some(t) => t.read(id),
             None => {
@@ -1699,7 +1918,7 @@ impl Shell {
             });
             let _ = event_loop;
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(target_os = "ios")]
         {
             self.clip.finish(id);
             let fx = self
@@ -1816,7 +2035,7 @@ impl Shell {
 
     /// Set the system clipboard (a user copy or an allowed OSC 52 store).
     fn write_clipboard(&mut self, text: String) {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         {
             // The worker posts the outcome notice; a missing or dead worker
             // is an error the user must see, not a silent drop.
@@ -1841,7 +2060,7 @@ impl Shell {
                 let _ = proxy.send_event(UserEvent::Notice(clipboard::write_notice(result, chars)));
             });
         }
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(target_os = "ios")]
         {
             let _ = text;
             self.app.notice = Some("copy: clipboard unavailable".into());
@@ -1857,8 +2076,8 @@ impl Shell {
     }
 
     fn flush_key(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(k) = self.keys.flush() {
-            self.update(UiEvent::Key(k), event_loop);
+        if let Some(ev) = self.keys.flush_event() {
+            self.update(ev, event_loop);
         }
     }
 
@@ -2147,6 +2366,7 @@ impl ApplicationHandler<UserEvent> for Shell {
             self.app.set_mods(self.keys.mods());
             let _ = self.app.update(UiEvent::Focused(false));
             self.ime = ImeState::default();
+            self.window_title = TitleCache::default();
             self.core.pacer.set_visibility(Visibility::Hidden);
             self.window_requested = false;
             self.was_suspended = true;
@@ -2183,6 +2403,8 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.update(UiEvent::MediaSnapshot(result), event_loop)
             }
             UserEvent::HelpPages(result) => self.update(UiEvent::HelpPages(result), event_loop),
+            // `about_to_wait` re-reads the pacer's deadline; no redraw needed.
+            UserEvent::OnBattery(on) => self.core.pacer.set_on_battery(on),
             #[cfg(target_arch = "wasm32")]
             UserEvent::ImePreedit { session, text }
                 if self.web_ime.as_ref().is_some_and(|input| {
@@ -2318,6 +2540,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                 if let Some(g) = &mut self.gfx {
                     g.surface.resize(&g.gpu, size.width, size.height);
                 }
+                self.refresh_rate();
                 self.update(
                     UiEvent::Resized {
                         width: size.width,
@@ -2390,10 +2613,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                 self.update(UiEvent::Focused(focused), event_loop);
             }
             WindowEvent::ModifiersChanged(m) => {
-                let ready = self.keys.on_modifiers(keys::mods(m.state()));
+                let ready = self.keys.modifiers_event(keys::mods(m.state()));
                 self.app.set_mods(self.keys.mods());
-                if let Some(k) = ready {
-                    self.update(UiEvent::Key(k), event_loop);
+                if let Some(ev) = ready {
+                    self.update(ev, event_loop);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -2402,8 +2625,8 @@ impl ApplicationHandler<UserEvent> for Shell {
                     // program answering this key: drawn at once.
                     self.core.key_pressed(Instant::now());
                 }
-                if let Some(k) = keys::gate_key(&mut self.keys, &event) {
-                    self.update(UiEvent::Key(k), event_loop);
+                if let Some(ev) = keys::gate_key(&mut self.keys, &event) {
+                    self.update(ev, event_loop);
                 }
                 self.app.set_mods(self.keys.mods());
             }
@@ -2475,6 +2698,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                     event_loop.exit();
                     return;
                 }
+                if let Some(notice) = self.core.take_notice() {
+                    self.update(UiEvent::Notice(notice), event_loop);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if take_setup_marker_after_present(
                     &mut self.setup_marker_pending,
@@ -2521,7 +2747,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                         ))
                     )
                 ))]
-                self.sync_a11y();
+                self.sync_a11y(now);
             }
             _ => {}
         }
@@ -2529,6 +2755,7 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.flush_key(event_loop);
+        self.recover_gpu(event_loop);
         if self.gfx.is_none() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
@@ -2544,6 +2771,20 @@ impl ApplicationHandler<UserEvent> for Shell {
                 UiEvent::Notice("paste: the clipboard did not answer in time".into()),
                 event_loop,
             );
+        }
+        #[cfg(any(
+            target_arch = "wasm32",
+            all(
+                feature = "a11y",
+                not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            )
+        ))]
+        if self
+            .a11y_sync
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.sync_a11y(now);
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let touch_due = {
@@ -2564,6 +2805,14 @@ impl ApplicationHandler<UserEvent> for Shell {
         let deadlines = vec![
             self.app.next_deadline(),
             self.clip.deadline(),
+            #[cfg(any(
+                target_arch = "wasm32",
+                all(
+                    feature = "a11y",
+                    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+                )
+            ))]
+            self.a11y_sync.deadline(),
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             touch_due,
         ];
@@ -3016,20 +3265,50 @@ pub fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
 /// Build and run the native Android shell with the `AndroidApp` supplied by
 /// the platform activity. Android requires this handle before winit creates
 /// its event loop.
+///
+/// Returns when the shell asks to exit or `activity_destroyed` reports that
+/// the activity is gone. winit 0.30 drops Android's destroy event, and until
+/// this returns Android's UI thread stays blocked in `onDestroy`, so the loop
+/// is pumped by hand and the activity checked after every pump.
 #[cfg(target_os = "android")]
 pub fn run_android(
     opts: Options,
     app: winit::platform::android::activity::AndroidApp,
+    activity_destroyed: impl Fn() -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::mobile::{Stop, drive};
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 
+    // Without it the clipboard worker answers "clipboard unavailable".
+    if let Err(e) = clipboard::android::init(app.vm_as_ptr(), app.activity_as_ptr()) {
+        log::error!("could not reach the Android clipboard: {e}");
+    }
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     builder.with_android_app(app);
-    let event_loop = builder.build()?;
+    let mut event_loop = builder.build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut shell = Shell::new(opts, event_loop.create_proxy());
-    event_loop.run_app(&mut shell)?;
-    Ok(())
+    let stop = drive(
+        &mut shell,
+        // With no timeout this blocks exactly as `run_app` does.
+        |shell| match event_loop.pump_app_events(None, shell) {
+            PumpStatus::Exit(code) => Some(code),
+            PumpStatus::Continue => None,
+        },
+        // Android takes the window away before it destroys the activity, so
+        // there is nothing to check while a surface is live.
+        |shell| shell.gfx.is_none() && activity_destroyed(),
+    );
+    match stop {
+        Stop::Exit(0) => Ok(()),
+        Stop::Exit(code) => Err(format!("event loop exit code {code}").into()),
+        Stop::Destroyed => {
+            log::info!("Android activity destroyed; stopping the shell");
+            shell.shutdown();
+            Ok(())
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3044,6 +3323,37 @@ mod setup_marker_tests {
         assert!(take_setup_marker_after_present(&mut pending, 0, 1));
         assert!(!pending, "the first successful frame consumes the marker");
         assert!(!take_setup_marker_after_present(&mut pending, 1, 1));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod title_cache_tests {
+    use super::TitleCache;
+
+    #[test]
+    fn identical_titles_are_sent_once() {
+        let mut cache = TitleCache::default();
+        let sent = (0..100)
+            .filter(|_| cache.take_if_changed("a — thegn".into()).is_some())
+            .count();
+        assert_eq!(sent, 1, "100 events with one title make one set_title");
+    }
+
+    #[test]
+    fn a_changed_title_is_sent_and_a_return_is_sent_again() {
+        let mut cache = TitleCache::default();
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
+        assert_eq!(cache.take_if_changed("b".into()), Some("b"));
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
+        assert_eq!(cache.take_if_changed("a".into()), None);
+    }
+
+    #[test]
+    fn a_reset_cache_resends_the_title() {
+        let mut cache = TitleCache::default();
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
+        cache = TitleCache::default();
+        assert_eq!(cache.take_if_changed("a".into()), Some("a"));
     }
 }
 
@@ -3126,5 +3436,70 @@ mod cast_export_tests {
         assert_eq!(replay.size_at(1500), (100, 30));
         assert_eq!(replay.frame_at(2000), Some(vec!["second frame".into()]));
         std::fs::remove_dir_all(dir).expect("remove isolated export destination");
+    }
+}
+
+#[cfg(test)]
+mod a11y_sync_tests {
+    use super::{A11Y_PANES_EVERY, A11ySync};
+    use std::time::Duration;
+    use thegn_gfx::pacing::Instant;
+    use thegn_ui_core::{PaneId, render_plan::Damage};
+
+    fn pane_damage() -> Damage {
+        Damage {
+            panes: [PaneId::MAX].into_iter().collect(),
+            ..Damage::default()
+        }
+    }
+
+    #[test]
+    fn hundred_pane_frames_in_250ms_build_at_most_twice() {
+        let t0 = Instant::now();
+        let mut sync = A11ySync::default();
+        let mut builds = 0;
+        for frame in 0_u64..100 {
+            sync.mark(&pane_damage());
+            if sync.take_due(t0 + Duration::from_millis(frame * 2)) {
+                builds += 1;
+            }
+        }
+
+        assert_eq!(sync.deadline(), Some(t0 + A11Y_PANES_EVERY));
+        if sync.take_due(t0 + A11Y_PANES_EVERY) {
+            builds += 1;
+        }
+        assert_eq!(
+            builds, 2,
+            "the first and trailing pane rebuilds both happen"
+        );
+        assert!(sync.deadline().is_none());
+    }
+
+    #[test]
+    fn focus_change_rebuilds_immediately() {
+        let t0 = Instant::now();
+        let mut sync = A11ySync::default();
+        sync.mark(&pane_damage());
+        assert!(sync.take_due(t0));
+
+        sync.mark(&pane_damage());
+        sync.mark(&Damage {
+            chrome: true,
+            ..Damage::default()
+        });
+        assert!(sync.take_due(t0 + Duration::from_millis(1)));
+        assert!(sync.deadline().is_none());
+    }
+
+    #[test]
+    fn idle_has_no_deadline_and_initial_dirty_state_builds_once() {
+        let mut sync = A11ySync::default();
+        assert!(sync.deadline().is_none());
+        assert!(!sync.take_due(Instant::now()));
+
+        let mut initial = A11ySync::dirty();
+        assert!(initial.take_due(Instant::now()));
+        assert!(!initial.take_due(Instant::now()));
     }
 }

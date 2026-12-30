@@ -449,7 +449,7 @@ never from a repo overlay, and a change needs a restart.
 `[ui] confirm_quit = true` (default) makes `Ctrl-q` ask before the UI closes.
 The prompt defaults to Confirm. Press `Ctrl-q` again or `y` to confirm; `Down`
 or `j` selects Cancel, and `Enter` accepts the highlighted row. `n`, `q`,
-`Esc`, `Ctrl-c` or `Ctrl-g` cancels. Daemon-backed panes survive a quit either
+`Esc`, `Ctrl+c` or `Ctrl+g` cancels. Daemon-backed panes survive a quit either
 way. Set it to `false` to quit at once. A change applies the next time you
 press `Ctrl-q` (no restart needed).
 
@@ -612,6 +612,7 @@ harness = "claude"            # the launch shape: claude | codex | pi | aider
 model = "claude-opus-5"       # → `claude --model claude-opus-5` on every launch
 env = { CLAUDE_CONFIG_DIR = "file:~/.thegn/accounts/review" }   # pin an account
 permissions = ["Read", "Edit", "Bash", "Grep", "Glob"]        # headless allow-list
+resume = true                 # reopen the newest session after a restart
 
 # Optional ordered alternatives for this role. Existing entries with no
 # `backends` continue to use the single harness/account above.
@@ -646,6 +647,15 @@ continue to use the stage's configured single-backend fields.
 - **`model`** is appended through the harness's own flag (`--model`, `-m`).
   A model on a harness thegn has no flag for fails `thegn config validate` —
   it is never silently dropped.
+- **`resume`** — when a worktree's agent comes back after a daemon restart or
+  reboot, resume the newest session the harness recorded for that worktree
+  (`claude --resume <id>`, `codex resume <id>`) instead of starting a new
+  conversation. The built-in `claude` entry and agents written by the welcome
+  tour turn it on. An entry you write yourself is off unless you set
+  `resume = true`. It applies only to harnesses that can resume a session by
+  id (claude, codex); pi, aider and other commands always start fresh. If no
+  session for the worktree is found, or the stored id looks unsafe, the agent
+  starts fresh.
 - **`env`** is applied last, so it wins over the composed identity env. Values
   expand `env:VAR` and `file:PATH`; never write a raw secret here. A `file:`
   reference follows symlinks and checks the resolved target: it must be a
@@ -835,8 +845,9 @@ lists them as unavailable with the reason.
 ## Layers, env vars, unknown keys
 
 Settings resolve in a fixed order: built-in defaults → your `config.toml` →
-the active profile overlay → `THEGN_<SECTION>_<KEY>` environment variables →
-`--set key=value` on the command line. A repo's selected `.thegn.*` overlays
+the active profile overlay → older `THEGN_<SECTION>_<KEY>` environment
+variables → `THEGN__SECTION__KEY` environment variables → `--set key=value` on
+the command line. A repo's selected `.thegn.*` overlays
 `[sandbox]`, `[keybinds]`, `[notifications]`, `[issues]`, the `env` selector,
 and trust-gated `[hooks]`; a metrics table is recognized for the existing
 refusal diagnostic.
@@ -916,12 +927,31 @@ never blocks the launch. Bundle names and inheritance references
 are validated before secret resolvers or HOME preparation; aliases, cycles,
 unknown parents, and cross-zone inheritance are rejected.
 
-Env overrides exist for the knobs a CI job or launcher would flip —
-`THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND`, `THEGN_THEME_COLOR`,
-`THEGN_LOG_LEVEL`, … (`thegn config explain <key>` shows whether an env var
-set it). Not every key has one; the full list is the `env_overlay` table in
-the source, and a new key either gets a knob or is deliberately recorded as
-not having one.
+Any ordinary config key can be set from the environment as
+`THEGN__SECTION__KEY`. Two underscores separate the parts of the key, so
+`THEGN__THEME__ACCENT=cyan` sets `theme.accent` and
+`THEGN__STATS__ALERTS__ENABLED=false` sets `stats.alerts.enabled`. The value
+has the same form as with `--set`; write a list as `["a", "b"]`. An empty
+variable counts as unset. A value that does not fit the key stops the launch,
+and the message names the variable but not its value.
+
+Keys that decide trust, isolation or spending, or that hold credentials, cannot
+be set this way, because a repository's shell could set them without you seeing
+it. thegn ignores a `THEGN__…` variable for one of these: use the config file or
+`--set`. They are `[client]`, `[credentials]`, `[hooks]`, `[inbox]`, `[lead]`,
+`[merge_queue]`, `[model_proxy]`, `[pipeline]`, `[placement]`, `[pr_queue]`,
+`[privacy]`, `[sandbox]`, `[secrets]`, `[serve]`, `[share]`, `[voice]`,
+`[workers]`, `[workflow]`, `[autopilot]`, `[automations]`, the lists of agents,
+tools, accounts, actions, commands, forges, pins, plugins, presets, tasks and
+worktree templates, and single keys such as `jobs.runner`. Entries you name
+yourself, such as `[env.<name>]`, also need the file or `--set`.
+
+About 90 older names, such as `THEGN_BASE_BRANCH`, `THEGN_SANDBOX_BACKEND` and
+`THEGN_LOG_LEVEL`, keep working. If both forms set the same key, the generic
+`THEGN__SECTION__KEY` form wins, except for `update.check`: the legacy
+`THEGN_UPDATE_CHECK` value remains authoritative when supplied. `thegn config
+explain <key>` shows whether the environment set a key, and
+[[environment-variables]] lists every variable thegn reads or sets.
 
 Unknown keys depend on where they are. In a **security-relevant** table they
 refuse the launch, because "ignored" there can mean a policy you wrote is
@@ -1178,10 +1208,14 @@ refused except for a loopback host (`localhost`, `127.0.0.0/8`, or `[::1]`),
 since the endpoint receives the provider API token. An empty endpoint selects
 the provider default and is accepted. Only those four providers run this
 check.
+Fly also accepts `org` (organization slug, default `personal`) and
+`graphql_url` (the GraphQL endpoint for IP allocation, default
+`https://api.fly.io/graphql`).
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep
-it from drifting from the shipped example.
+it from drifting from the shipped example. The `THEGN_*` variables are listed in
+[[environment-variables]].
 
 ## Built-in floors
 
@@ -1192,6 +1226,8 @@ build you are running.
 
 <!-- policy-floors:begin (generated by test/policy-floors.sh; do not edit) -->
 
-- None yet: no constant carries a `// floor:` tag.
+- `HIBERNATE_RETRY_FLOOR_SECS` = `60` (`crates/thegn-core/src/config_env_tables.rs`): retrying a failed hibernate faster than this re-runs a 10-minute capture back to back
+- `REAPER_INTERVAL_FLOOR_SECS` = `60` (`crates/thegn-core/src/config_env_tables.rs`): a faster reaper tick hammers provider list APIs and the cross-process lease
+- `STALE_CREATE_FLOOR_SECS` = `600` (`crates/thegn-core/src/config_env_tables.rs`): below this a VPS create still in flight is judged crashed and its record or machine reaped
 
 <!-- policy-floors:end -->

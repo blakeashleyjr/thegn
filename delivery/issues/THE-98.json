@@ -1,0 +1,7 @@
+{
+  "issue": "THE-98",
+  "project": "Client API & Remote Access",
+  "changes": [
+    "audit-remote-surface-map"
+  ]
+}

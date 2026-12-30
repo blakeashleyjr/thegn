@@ -11,13 +11,23 @@ set -euo pipefail
 instance_id="" region=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --instance-id) instance_id="${2:-}"; shift 2 ;;
-    --region) region="${2:-}"; shift 2 ;;
-    *) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  --instance-id)
+    instance_id="${2:-}"; shift 2
+    ;;
+  --region)
+    region="${2:-}"; shift 2
+    ;;
+  *)
+    sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2
+    ;;
   esac
 done
-[[ "$instance_id" =~ ^i-[0-9a-f]{8,17}$ ]] || { echo "smoke: --instance-id is required" >&2; exit 2; }
-[[ "$region" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || { echo "smoke: --region is required" >&2; exit 2; }
+[[ $instance_id =~ ^i-[0-9a-f]{8,17}$ ]] || {
+  echo "smoke: --instance-id is required" >&2; exit 2
+}
+[[ $region =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || {
+  echo "smoke: --region is required" >&2; exit 2
+}
 
 # Runs on the instance as root. Each check names itself before it runs so the
 # first failure is the last line printed.
@@ -57,7 +67,7 @@ for _ in $(seq 1 60); do
   sleep 3
   status="$(aws ssm get-command-invocation --region "$region" --command-id "$command_id" \
     --instance-id "$instance_id" --query Status --output text 2>/dev/null || echo Pending)"
-  case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+  case "$status" in Pending | InProgress | Delayed) continue ;; *) break ;; esac
 done
 
 aws ssm get-command-invocation --region "$region" --command-id "$command_id" \

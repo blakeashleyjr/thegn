@@ -3621,12 +3621,7 @@ mod tests {
 
         let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
         foreign.dotenv = true;
-        let (db, cfg) = zoned_setup(
-            &[("foreign", foreign)],
-            "/repo",
-            &wt_s,
-            Some("clientB"),
-        );
+        let (db, cfg) = zoned_setup(&[("foreign", foreign)], "/repo", &wt_s, Some("clientB"));
         set_active(&db, Bind::Worktree, &wt_s, Some("repo"), "foreign").unwrap();
         let content = std::fs::read_to_string(wt.join(".env")).unwrap();
         allow_dotenv(&db, &wt.join(".env").to_string_lossy(), &content).unwrap();
@@ -3642,12 +3637,7 @@ mod tests {
         // The same allow-listed .env folds once an authorized bundle opts in.
         let mut visible = bundle_with_env(&[]);
         visible.dotenv = true;
-        let (db, cfg) = zoned_setup(
-            &[("visible", visible)],
-            "/repo",
-            &wt_s,
-            Some("clientB"),
-        );
+        let (db, cfg) = zoned_setup(&[("visible", visible)], "/repo", &wt_s, Some("clientB"));
         set_active(&db, Bind::Worktree, &wt_s, Some("repo"), "visible").unwrap();
         allow_dotenv(&db, &wt.join(".env").to_string_lossy(), &content).unwrap();
         let resolved = compose(&cfg, &db, &wt_s, Some("repo"), None);

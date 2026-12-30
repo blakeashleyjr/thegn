@@ -1,8 +1,8 @@
 //! Bounded database maintenance on the existing background disk worker.
 //!
-//! Only the UI runs this: [`run_round`] is reachable solely from
-//! `measure::disk::spawn_scan`, a background worker that never runs on the
-//! event loop. The daemon never calls any of it. Two UIs never both maintain:
+//! [`run_round`] is reachable solely from `measure::disk::spawn_scan`, a
+//! background worker that never runs on the event loop; the UI and the daemon's
+//! `server_maintenance` tick both start that scan. Two processes never both maintain:
 //! a pass runs under the exclusive `$XDG_STATE_HOME/thegn/locks/db-maintain.lock`,
 //! which `thegn db vacuum` also takes.
 
@@ -133,6 +133,9 @@ pub(crate) fn install_notice(
 
 /// Arm maintenance; the first pass waits [`FIRST_PASS_DELAY`] from here.
 pub(crate) fn arm_after_first_frame() {
+    if crate::remote_mode::active() {
+        return;
+    }
     STATE.arm(mono_now_ms());
 }
 
@@ -263,7 +266,9 @@ fn run_round_with(
         tracing::debug!(target: "thegn::db", "another thegn holds the maintenance lock; deferring");
         return false;
     };
+    crate::maintenance_status::record_start("db_maintain", PASS_INTERVAL);
     run_pass(db, state, now_ms, room(), busy);
+    crate::maintenance_status::record_end("db_maintain");
     true
 }
 

@@ -1,13 +1,15 @@
 //! axum HTTP surface. Endpoints mirror the pre-alpha proxy: the OpenAI
 //! `/v1/chat/completions` (streaming + non-streaming), the Anthropic
 //! `/v1/messages` (+ `count_tokens`), plus `/v1/models`, `/healthz`, `/metrics`,
-//! `/resolved`, and `/stats`.
+//! `/resolved`, and `/stats`. `/metrics`, `/resolved`, and `/stats` require the
+//! host usage-push token.
 
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -19,22 +21,27 @@ use thegn_core::store::ModelProxyStore;
 
 use crate::budget::{BudgetVerdict, UsagePushRefusal, check_budget, resolve_identity};
 use crate::model::Route;
-use crate::router::{StreamOutcome, Surface, route_nonstreaming, route_streaming};
+use crate::router::{ChainFailure, StreamOutcome, Surface, route_nonstreaming, route_streaming};
 use crate::shared::{now_ms, now_unix};
 use crate::state::SharedState;
 
 /// Builds the axum router with all endpoints bound to `state`.
 pub fn app(state: SharedState) -> Router {
+    // These expose routing, health, and spend for every caller, and a sandbox
+    // can reach the listener, so only the host may read them.
+    let host_only_routes = Router::new()
+        .route("/metrics", get(metrics))
+        .route("/resolved", get(resolved))
+        .route("/stats", get(stats))
+        .route_layer(axum::middleware::from_fn(host_only));
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/models", get(models))
         .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics))
-        .route("/resolved", get(resolved))
-        .route("/stats", get(stats))
         .route("/usage", post(push_usage))
+        .merge(host_only_routes)
         .with_state(state)
 }
 
@@ -72,10 +79,12 @@ mod request_parse_probe {
     }
 }
 
-fn parse_json(body: &[u8]) -> Value {
+const INVALID_JSON: &str = "request body is not valid JSON";
+
+fn parse_json(body: &[u8]) -> Option<Value> {
     #[cfg(test)]
     request_parse_probe::record();
-    serde_json::from_slice::<Value>(body).unwrap_or(Value::Null)
+    serde_json::from_slice::<Value>(body).ok()
 }
 
 fn model_of(parsed: &Value) -> String {
@@ -128,6 +137,18 @@ fn json_response(status: u16, body: Vec<u8>) -> Response {
         .unwrap()
 }
 
+/// Renders an exhausted chain with its own status and, when a cooled lane has a
+/// known probe time, a `Retry-After`.
+fn failure_response(failure: &ChainFailure, body: Vec<u8>) -> Response {
+    let mut response = json_response(failure.status, body);
+    if let Some(secs) = failure.retry_after_secs {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    }
+    response
+}
+
 fn error_json(status: u16, message: &str, kind: &str) -> Response {
     let body = json!({"error": {"message": message, "type": kind}});
     json_response(status, serde_json::to_vec(&body).unwrap_or_default())
@@ -156,17 +177,13 @@ async fn chat_completions(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
-    let parsed = parse_json(&body);
+    let Some(parsed) = parse_json(&body) else {
+        return error_json(400, INVALID_JSON, "invalid_request_error");
+    };
     let model = model_of(&parsed);
     let streaming = wants_stream(&parsed);
-    let Some(route) = resolve_route(
-        &state,
-        &model,
-        &headers,
-        &parsed,
-        body.len(),
-        streaming,
-    ) else {
+    let Some(route) = resolve_route(&state, &model, &headers, &parsed, body.len(), streaming)
+    else {
         return error_json(400, "no route for model", "invalid_request");
     };
 
@@ -183,11 +200,14 @@ async fn chat_completions(
         .await
         {
             StreamOutcome::Body(b) => sse_response(b),
-            StreamOutcome::Failed => error_json(503, "all backends failed", "proxy_error"),
+            StreamOutcome::Failed(f) => failure_response(&f, f.openai_body()),
         }
     } else {
         let r = route_nonstreaming(&state, &identity, "openai", route, &body, downgrade).await;
-        json_response(r.status, r.body)
+        match &r.failure {
+            Some(f) => failure_response(f, r.body),
+            None => json_response(r.status, r.body),
+        }
     }
 }
 
@@ -205,7 +225,9 @@ async fn anthropic_messages(
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
-    let parsed_raw = parse_json(&body);
+    let Some(parsed_raw) = parse_json(&body) else {
+        return anthropic_error(400, INVALID_JSON);
+    };
     let streaming = wants_stream(&parsed_raw);
     let mut openai_req = match translate::anthropic_to_openai(&body) {
         Ok(v) => v,
@@ -216,14 +238,8 @@ async fn anthropic_messages(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let Some(route) = resolve_route(
-        &state,
-        &model,
-        &headers,
-        &parsed_raw,
-        body.len(),
-        streaming,
-    ) else {
+    let Some(route) = resolve_route(&state, &model, &headers, &parsed_raw, body.len(), streaming)
+    else {
         return anthropic_error(400, "no route for model");
     };
 
@@ -242,7 +258,7 @@ async fn anthropic_messages(
         .await
         {
             StreamOutcome::Body(b) => sse_response(b),
-            StreamOutcome::Failed => anthropic_error(503, "all backends failed"),
+            StreamOutcome::Failed(f) => failure_response(&f, f.anthropic_body()),
         };
     }
 
@@ -256,8 +272,11 @@ async fn anthropic_messages(
         downgrade,
     )
     .await;
+    if let Some(f) = &r.failure {
+        return failure_response(f, f.anthropic_body());
+    }
     if !(200..300).contains(&r.status) {
-        return anthropic_error(r.status, "all backends failed");
+        return anthropic_error(r.status, "upstream error");
     }
     let completion: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
     let resp = openai_completion_to_anthropic(&completion, &model);
@@ -393,24 +412,42 @@ async fn resolved(State(state): State<SharedState>) -> Response {
     )
 }
 
+/// Admits only the host usage-push token. A missing or invalid credential is a
+/// 401; a valid agent attribution key is a 403 with `forbidden` as the message.
+// The refusal is the response itself, returned to the caller unchanged.
+#[allow(clippy::result_large_err)]
+fn require_host_token(headers: &HeaderMap, forbidden: &str) -> Result<(), Response> {
+    match crate::budget::authorize_usage_push(virtual_key(headers).as_deref()) {
+        Ok(()) => Ok(()),
+        Err(UsagePushRefusal::Unauthenticated(reason)) => {
+            Err(error_json(401, reason, "authentication_error"))
+        }
+        Err(UsagePushRefusal::NotHost) => Err(error_json(403, forbidden, "permission_error")),
+    }
+}
+
+/// Middleware for the read routes that only the host may call.
+async fn host_only(request: Request, next: Next) -> Response {
+    match require_host_token(
+        request.headers(),
+        "this endpoint accepts only the host usage push token",
+    ) {
+        Ok(()) => next.run(request).await,
+        Err(refusal) => refusal,
+    }
+}
+
 /// Receives a `[usage]` headroom snapshot from the shell (the proxy never fetches
 /// quota itself); feeds usage-aware lane ordering. The push replaces the whole
 /// snapshot that orders lanes for every caller, so it requires the host-only
 /// usage-push token. An inference virtual key is refused: each routed agent
 /// holds one, and none of them may steer the others' lane ordering.
 async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
-    match crate::budget::authorize_usage_push(virtual_key(&headers).as_deref()) {
-        Ok(()) => {}
-        Err(UsagePushRefusal::Unauthenticated(reason)) => {
-            return error_json(401, reason, "authentication_error");
-        }
-        Err(UsagePushRefusal::NotHost) => {
-            return error_json(
-                403,
-                "usage snapshots accept only the host usage push token",
-                "permission_error",
-            );
-        }
+    if let Err(refusal) = require_host_token(
+        &headers,
+        "usage snapshots accept only the host usage push token",
+    ) {
+        return refusal;
     }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
@@ -592,7 +629,8 @@ mod tests {
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
         let escaped_counter_backend = "provider\\\"quoted\\\\name\\nnext";
-        let escaped_gauge_ident = "provider\\\"quoted\\\\name\\nnext:model";
+        // The identity escapes the provider's backslash, the label both again.
+        let escaped_gauge_ident = "provider\\\"quoted\\\\\\\\name\\nnext:model";
         assert!(body.contains(&format!(
             "model_proxy_backend_attempts_total{{backend=\"{escaped_counter_backend}\",outcome=\"network_error\"}} 1"
         )));
@@ -727,13 +765,13 @@ mod tests {
         // Yield so the handler polls and reaches the blocked database read.
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let _ = release_tx.send(());
+        let released = release_tx.send(()).is_ok();
         holder.join().unwrap();
 
         let response = stats_task.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
-            !auto_released.load(Ordering::SeqCst),
+            released && !auto_released.load(Ordering::SeqCst),
             "stats blocked the async runtime while its DB read waited"
         );
     }
@@ -746,6 +784,17 @@ mod tests {
     }
 
     async fn mock_upstream() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        mock_upstream_status(
+            200,
+            r#"{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        )
+        .await
+    }
+
+    async fn mock_upstream_status(
+        status: u16,
+        body: &'static str,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -783,9 +832,8 @@ mod tests {
                         assert!(read > 0, "upstream request ended before its body");
                         request.extend_from_slice(&chunk[..read]);
                     }
-                    let body = r#"{"id":"chatcmpl-test","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -831,6 +879,42 @@ mod tests {
         credential: Option<String>,
         setup: RefusalSetup,
     ) -> StatusCode {
+        let body = if endpoint == "/v1/messages" {
+            json!({"model":"standard","max_tokens":16,"messages":[{"role":"user","content":"hello"}]})
+        } else {
+            json!({"model":"standard","messages":[{"role":"user","content":"hello"}]})
+        };
+        let raw = serde_json::to_vec(&body).unwrap();
+        send_raw(upstream, endpoint, credential, setup, raw).await.0
+    }
+
+    /// Posts `raw` with a valid credential and no refusal set up.
+    async fn post_raw(
+        upstream: &str,
+        endpoint: &str,
+        raw: &[u8],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let key = test_key(
+            crate::budget::TEST_ATTRIBUTION_SECRET,
+            crate::shared::now_ms() + 60_000,
+        );
+        send_raw(
+            upstream,
+            endpoint,
+            Some(key),
+            RefusalSetup::None,
+            raw.to_vec(),
+        )
+        .await
+    }
+
+    async fn send_raw(
+        upstream: &str,
+        endpoint: &str,
+        credential: Option<String>,
+        setup: RefusalSetup,
+        request_body: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
         let dir = Builder::new()
             .prefix("thegn-proxy-test-")
             .tempdir()
@@ -918,15 +1002,12 @@ mod tests {
                 request.bearer_auth(key)
             };
         }
-        let body = if endpoint == "/v1/messages" {
-            json!({"model":"standard","max_tokens":16,"messages":[{"role":"user","content":"hello"}]})
-        } else {
-            json!({"model":"standard","messages":[{"role":"user","content":"hello"}]})
-        };
-        let response = request.json(&body).send().await.unwrap();
+        let response = request.body(request_body).send().await.unwrap();
         let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.bytes().await.unwrap().to_vec();
         service.abort();
-        status
+        (status, headers, body)
     }
 
     #[tokio::test]
@@ -973,19 +1054,70 @@ mod tests {
         let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
         for endpoint in ["/v1/chat/completions", "/v1/messages"] {
             super::request_parse_probe::take();
-            let status = request_status(
-                &upstream,
-                endpoint,
-                Some(valid.clone()),
-                RefusalSetup::None,
-            )
-            .await;
+            let status =
+                request_status(&upstream, endpoint, Some(valid.clone()), RefusalSetup::None).await;
             assert_eq!(status, StatusCode::OK, "{endpoint}");
             assert_eq!(
                 super::request_parse_probe::take(),
                 1,
                 "{endpoint} should parse the request body once"
             );
+        }
+        upstream_task.abort();
+    }
+
+    const MESSAGE: &[u8] =
+        br#"{"model":"standard","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}"#;
+    const STREAMED_MESSAGE: &[u8] = br#"{"model":"standard","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+
+    #[tokio::test]
+    async fn non_json_body_is_rejected_400_before_any_upstream() {
+        let (upstream, accepted, upstream_task) = mock_upstream().await;
+        for endpoint in ["/v1/chat/completions", "/v1/messages"] {
+            let (status, _, body) = post_raw(&upstream, endpoint, b"not json{").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["message"], INVALID_JSON, "{endpoint}");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn anthropic_surface_keeps_upstream_400_message() {
+        let (upstream, _, upstream_task) = mock_upstream_status(
+            400,
+            r#"{"error":{"message":"bad tool","type":"invalid_request_error"}}"#,
+        )
+        .await;
+        for request in [MESSAGE, STREAMED_MESSAGE] {
+            let (status, headers, body) = post_raw(&upstream, "/v1/messages", request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!headers.contains_key(header::RETRY_AFTER));
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["type"], "error");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("bad tool"), "{message}");
+        }
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn exhausted_503_sets_retry_after_header_on_both_surfaces() {
+        let (upstream, _, upstream_task) = mock_upstream_status(429, "{}").await;
+        for endpoint in ["/v1/chat/completions", "/v1/messages"] {
+            for request in [MESSAGE, STREAMED_MESSAGE] {
+                let (status, headers, body) = post_raw(&upstream, endpoint, request).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{endpoint}");
+                let secs: u64 = headers[header::RETRY_AFTER]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(secs >= 1);
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["lanes"][0]["status"], 429, "{endpoint}");
+            }
         }
         upstream_task.abort();
     }
@@ -1062,6 +1194,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn read_routes_require_the_host_usage_push_token() {
+        use crate::budget::TEST_ATTRIBUTION_SECRET;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = bare_state();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(state)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        let expiry = crate::shared::now_ms() + 60_000;
+        for path in ["/metrics", "/resolved", "/stats"] {
+            for (key, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (
+                    Some(test_key(b"another-test-secret", expiry)),
+                    StatusCode::UNAUTHORIZED,
+                ),
+                (
+                    Some(test_key(TEST_ATTRIBUTION_SECRET, expiry)),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    Some(attribution::usage_push_token(TEST_ATTRIBUTION_SECRET)),
+                    StatusCode::OK,
+                ),
+            ] {
+                let mut request = client.get(format!("http://{address}{path}"));
+                if let Some(key) = &key {
+                    request = request.bearer_auth(key);
+                }
+                let response = request.send().await.unwrap();
+                assert_eq!(response.status(), expected, "{path} with {key:?}");
+            }
+        }
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn open_routes_need_no_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = bare_state();
+        let service = tokio::spawn(async move {
+            axum::serve(listener, app(state)).await.unwrap();
+        });
+        let client = thegn_svc::reqwest_client();
+        for path in ["/healthz", "/v1/models"] {
+            let response = client
+                .get(format!("http://{address}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
         service.abort();
     }
 

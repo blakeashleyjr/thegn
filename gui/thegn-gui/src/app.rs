@@ -106,6 +106,9 @@ pub enum UiEvent {
     TouchDevice(bool),
     /// A key press.
     Key(KeyInput),
+    /// A held key's autorepeat. Handled as a press, except that it never
+    /// answers a question a single press is for.
+    KeyRepeat(KeyInput),
     /// Committed IME text.
     Ime(String),
     /// The IME's composition changed; empty `text` ends it. `cursor` is a
@@ -1645,7 +1648,8 @@ impl App {
                     self.damage.chrome = true;
                 }
             }
-            UiEvent::Key(k) => self.on_key(k, &mut fx),
+            UiEvent::Key(k) => self.on_key(k, false, &mut fx),
+            UiEvent::KeyRepeat(k) => self.on_key(k, true, &mut fx),
             UiEvent::Ime(text) => self.on_ime_commit(text, &mut fx),
             UiEvent::ImePreedit { text, cursor } => self.on_preedit(text, cursor),
             UiEvent::PointerMoved { x, y } => self.on_move(x, y, &mut fx),
@@ -1900,6 +1904,7 @@ impl App {
             collapsed: &self.collapsed,
             detail: self.sb.detail.as_ref(),
             filter: self.sb.filter.text(),
+            pins: &self.surfaces.prefs.pinned_worktrees,
         };
         self.rows = build_sidebar_with(&self.worktrees, &self.sessions, &self.activity, opts);
         self.rebuild_sidebar_geometry();
@@ -3022,8 +3027,16 @@ impl App {
             UiAction::BreakPaneToTab => self.break_pane_to_tab(fx),
             UiAction::NextWorktree => self.step_worktree(true, fx),
             UiAction::PrevWorktree => self.step_worktree(false, fx),
+            UiAction::SummonWorktree(n) => self.summon_worktree(n, fx),
             UiAction::NextProject => self.step_project(true, fx),
             UiAction::PrevProject => self.step_project(false, fx),
+            UiAction::SummonProject(n) => self.summon_project(n, fx),
+            UiAction::SummonPin(n) => self.summon_pin(n, fx),
+            UiAction::Composite(actions) => {
+                for action in actions {
+                    self.dispatch(action, fx);
+                }
+            }
             UiAction::SwitchProject => self.open_palette_with(self.project_actions()),
             UiAction::GoProject(root) => {
                 let first = self
@@ -3664,6 +3677,13 @@ impl App {
                     bytes: bytes.clone(),
                 }
             }));
+            if !paste
+                && let Some(p) = self.panes.get(&id)
+                && p.term.predict_input(&bytes)
+            {
+                self.damage.panes.insert(id);
+                self.urgent = true;
+            }
         }
         if sent_any {
             self.blink_restart();

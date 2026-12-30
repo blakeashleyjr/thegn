@@ -1,0 +1,65 @@
+# Git write-operation knobs for the panel's lazygit-style features
+# (line staging, interactive rebase, cherry-pick, bisect, undo, …).
+[git]
+backend = "auto"       # read engine: auto (gix-native, CLI fallback) | gix | cli
+                       # (every read via the git binary). Writes are always CLI.
+submodules = "auto"    # initialize recursively only when .gitmodules exists;
+                       # off disables lifecycle work and recursive state reads
+override_gpg = false   # true => history rewrites pass -c commit.gpgSign=false
+                       # -c tag.gpgSign=false, so a gpg passphrase prompt can
+                       # never hang a background operation
+merge_guard = true     # offer a pre-merge-commit hook (thegn asks once per repo before
+                       # touching its hooks; the answer is remembered in
+                       # <git-dir>/thegn-merge-guard; a non-interactive start never
+                       # installs it). The hook refuses `git merge`
+                       # in the canonical checkout from inside a sandbox (where
+                       # its FS view can be incoherent and corrupt the merge);
+                       # points at `thegn integrate`. No-op outside a sandbox or
+                       # in linked worktrees. Escape hatch: THEGN_MERGE_GUARD_OFF=1
+                       # Coexists with a pre-commit framework: if prek/pre-commit
+                       # owns the pre-merge-commit slot, the guard installs at
+                       # pre-merge-commit.legacy (which their shim already runs)
+                       # rather than displacing it — both then gate the merge.
+auto_fetch = true      # poll the remote in the background (`git fetch --prune`,
+                       # never a merge) so the ↓N badge on each sidebar row — and
+                       # ⇣N in the panel header — stays current without a manual
+                       # fetch. Ambient only: no notification, no toast. Skipped
+                       # while offline
+auto_fetch_interval_secs = 300      # periodic cadence; 0 = only fetch on startup
+                                    # and on switching worktrees. Clamped to >= 30
+auto_fetch_min_interval_secs = 60   # floor between two background fetches of the
+                                    # same repo, whatever triggered them
+auto_fetch_notify = false           # opt in to ALSO get an inbox entry (kind
+                                    # `upstream_behind`) when a fetch finds new
+                                    # upstream commits. Off by default — the badge
+                                    # is the surface. For a transient toast on top,
+                                    # see the [[notifications.rules]] example below
+structural_diff = "off"  # how the READ-ONLY diff surfaces (the Alt+/ full-screen
+                         # DiffView and `thegn wt diff --structural`) render:
+                         #   off    internal unified view (the default)
+                         #   auto   structural (difftastic) WHEN difft resolves
+                         #          via [managed_tools.difft] path or PATH, else internal
+                         #   difft  always structural in the modal; falls back to
+                         #          internal with a notice on modal tool failure
+                         # The CLI `thegn wt diff --structural` forces structural
+                         # mode even when this setting is `off`. If the CLI resolves
+                         # difft but it fails, the command returns an error; only a
+                         # missing/unresolved tool falls back to internal output.
+                         # Structural output is NEVER fed to `git apply`: every
+                         # STAGEABLE diff keeps `--no-ext-diff` regardless of this.
+                         # NB: the default `[[tools]]` seed includes
+                         # diff = "git diff", which normally makes the native modal
+                         # unreachable; setting this key routes the native
+                         # (structural) modal AHEAD of that tool — an explicit
+                         # opt-in wins over the seeded default. Resolve difft via
+                         # [managed_tools.difft] path or PATH; managed downloads
+                         # are unavailable until THE-182 supplies a reviewed pin.
+                         # See `thegn doctor`.
+                         # Also `THEGN_GIT_STRUCTURAL_DIFF`.
+auto_fetch_colocated = false  # also run background auto_fetch in repos colocated
+                              # with jujutsu (a `.jj/` beside `.git/`). Off by
+                              # default: jj's docs warn a background `git fetch`
+                              # can interleave badly with jj's auto-snapshot, so
+                              # thegn stays out of a colocated repo's way. Read
+                              # operations and the jj badge are unaffected.
+

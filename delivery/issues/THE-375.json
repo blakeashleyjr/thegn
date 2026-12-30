@@ -1,0 +1,7 @@
+{
+  "issue": "THE-375",
+  "project": "Alpha Reliability & State Compatibility",
+  "changes": [
+    "truthful-git-panel-hydration"
+  ]
+}

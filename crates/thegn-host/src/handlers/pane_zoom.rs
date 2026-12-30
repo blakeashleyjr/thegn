@@ -36,6 +36,8 @@ pub(crate) fn compute_chrome(
     want_sidebar: bool,
     want_panel: bool,
     panel_forced: bool,
+    // The narrow-screen sidebar overlay is open (`SidebarState::overlay`).
+    sidebar_forced: bool,
     panel_width: layout::PanelWidth,
     sidebar_cols: usize,
     zoom: Option<Zone>,
@@ -62,6 +64,7 @@ pub(crate) fn compute_chrome(
             false,
             false,
             false,
+            false,
             layout::PanelWidth::Normal,
             sidebar_cols,
             false,
@@ -74,18 +77,21 @@ pub(crate) fn compute_chrome(
         // Sidebar / panel zoom: the zone takes (nearly) the whole width; a
         // 1-col center keeps the pane math alive.
         Some(Zone::Sidebar) => {
-            let mut l = layout::compute_full(
+            let mut l = layout::compute_full_bars(
                 cols,
                 rows,
                 true,
                 false,
                 false,
+                sidebar_forced,
                 layout::PanelWidth::Normal,
                 sidebar_cols,
                 false,
                 0.0,
                 0,
                 false,
+                true,
+                true,
             );
             let w = cols.saturating_sub(2).max(1);
             if let Some(sb) = l.sidebar.as_mut() {
@@ -136,18 +142,21 @@ pub(crate) fn compute_chrome(
         | Some(Zone::Statusbar)
         | Some(Zone::Drawer)
         | Some(Zone::Corner)
-        | None => layout::compute_full(
+        | None => layout::compute_full_bars(
             cols,
             rows,
             want_sidebar,
             want_panel,
             panel_forced,
+            sidebar_forced,
             panel_width,
             sidebar_cols,
             strip,
             supervisor.strip_ratio(),
             drawer_rows,
             drawer_full_width,
+            true,
+            true,
         ),
     }
 }
@@ -332,6 +341,7 @@ mod tests {
                     0,
                     true,
                     true,
+                    false,
                     false,
                     layout::PanelWidth::Normal,
                     20,
@@ -581,6 +591,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             crate::layout::PanelWidth::Normal,
             32,
             false,
@@ -590,7 +601,10 @@ mod tests {
             true,
             true,
         );
-        assert_eq!((tiled_chrome.center.cols, tiled_chrome.center.rows), (47, 56));
+        assert_eq!(
+            (tiled_chrome.center.cols, tiled_chrome.center.rows),
+            (47, 56)
+        );
         assert_eq!(
             (fullscreen_chrome.center.cols, fullscreen_chrome.center.rows),
             (80, 56)
@@ -674,9 +688,8 @@ mod tests {
 
     #[test]
     fn activating_a_stack_bar_focuses_that_pane() {
-        let mut session = crate::session_handle::LocalSession::new(
-            crate::session::Session::default(),
-        );
+        let mut session =
+            crate::session_handle::LocalSession::new(crate::session::Session::default());
         let mut g =
             crate::session::WorktreeGroup::new("main", crate::session::GroupKind::Home, "/tmp/x");
         let tab = &mut g.tabs[0];
@@ -725,12 +738,11 @@ mod tests {
                     };
                     group.tabs[0].focused_pane = 1;
                     group.tabs[0].grow = initial;
-                    let mut session = crate::session_handle::LocalSession::new(
-                        crate::session::Session {
+                    let mut session =
+                        crate::session_handle::LocalSession::new(crate::session::Session {
                             worktrees: vec![group],
                             ..Default::default()
-                        },
-                    );
+                        });
                     let mut f = focus(Zone::Center);
                     let geometry = nav_layout(session.active_tab(), center_rect());
                     // Alt first resolves to the directional focus action; Ctrl

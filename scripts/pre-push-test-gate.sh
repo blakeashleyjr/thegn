@@ -26,7 +26,7 @@ if ((status != 0)); then
     echo "failed tests:" >&2
     while IFS= read -r test_name; do
       echo "  $test_name" >&2
-    done <<< "$failed_tests"
+    done <<<"$failed_tests"
   else
     echo "failed test names were not recognized; inspect the full log above" >&2
   fi

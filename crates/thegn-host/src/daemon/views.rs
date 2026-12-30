@@ -58,12 +58,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use thegn_core::control_wire::EventFrame;
-use thegn_core::store::AutomationStore;
+use thegn_core::store::{AutomationStore, LeadEventStore};
 use thegn_core::view::{
     CiRunView, CiView, FEATURE_CALENDAR_V1, FEATURE_VIEWS_V1, GitFileView, GitStatusView,
     MAX_TOPICS_PER_CONNECTION, PanelSection, PrView, Section, SessionsView, SidebarFolderView,
-    SidebarPrView, SidebarView, SidebarWorktreeView, StatusView, TopicId, VIEW_SCHEMA, ViewReply,
-    WorktreesView, encode_fitting,
+    SidebarPrView, SidebarView, SidebarWorkspaceView, SidebarWorktreeView, StatusView, TopicId,
+    VIEW_SCHEMA, ViewReply, WorktreesView, encode_fitting,
 };
 use thegn_svc::control::{ControlApi as _, ControlError, ViewControl, ViewSubscription};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -100,6 +100,7 @@ pub(crate) type GlyphFacts = (u32, u32, u32);
 struct GlyphCache {
     entries: HashMap<String, (u64, GlyphFacts)>,
     generations: HashMap<String, u64>,
+    inflight: std::collections::HashSet<String>,
 }
 
 /// Refusal notices a subscription may have waiting at once.
@@ -351,6 +352,20 @@ pub(crate) const REGISTRY: &[TopicSpec] = &[
         feed: None,
         time_driven: false,
         user_level: true,
+    },
+    // The service host's containers: one engine listing per build on the
+    // blocking pool, re-listed every 5 s while subscribed. Workspace data
+    // (it describes the service host), so not user-level.
+    TopicSpec {
+        kind: "containers",
+        pacing: Pacing {
+            debounce: Duration::from_millis(100),
+            min_interval: Duration::from_secs(2),
+            max_wait: Duration::from_secs(5),
+        },
+        feed: None,
+        time_driven: true,
+        user_level: false,
     },
     TopicSpec {
         kind: "lead",
@@ -911,10 +926,12 @@ impl ViewHub {
         let live: std::collections::HashSet<String> = roster.into_iter().map(path_key).collect();
         glyphs.entries.retain(|path, _| live.contains(path));
         glyphs.generations.retain(|path, _| live.contains(path));
+        glyphs.inflight.retain(|path| live.contains(path));
     }
 
     /// Store observations only when no invalidation arrived during their Git
     /// read, and return the observations that remain current.
+    #[cfg(test)]
     pub(crate) fn store_glyph_facts_if_current<'a>(
         &self,
         fresh: impl IntoIterator<Item = (String, u64, GlyphFacts)>,
@@ -933,7 +950,50 @@ impl ViewHub {
         let live: std::collections::HashSet<String> = roster.into_iter().map(path_key).collect();
         glyphs.entries.retain(|path, _| live.contains(path));
         glyphs.generations.retain(|path, _| live.contains(path));
+        glyphs.inflight.retain(|path| live.contains(path));
         accepted
+    }
+
+    /// Claim `path` for a background glyph read; false if one is already in flight.
+    pub(crate) fn claim_glyph_read(&self, path: &str) -> bool {
+        self.inner
+            .glyphs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .inflight
+            .insert(path_key(path))
+    }
+
+    /// Store one background read if no invalidation arrived since `generation`
+    /// was taken, and always release the in-flight claim. `None` only releases it.
+    pub(crate) fn finish_glyph_read(
+        &self,
+        path: &str,
+        generation: u64,
+        facts: Option<GlyphFacts>,
+    ) -> bool {
+        let key = path_key(path);
+        let mut glyphs = self.inner.glyphs.lock().unwrap_or_else(|p| p.into_inner());
+        glyphs.inflight.remove(&key);
+        if glyphs.generations.get(&key).copied().unwrap_or_default() != generation {
+            return false;
+        }
+        let Some(facts) = facts else { return false };
+        glyphs.entries.insert(key, (generation, facts));
+        true
+    }
+
+    /// Worktree paths with a subscribed panel or panel-section topic.
+    pub(crate) fn focused_worktrees(&self) -> std::collections::HashSet<String> {
+        let topics = self.inner.lock();
+        topics
+            .keys()
+            .filter_map(|topic| match topic {
+                TopicId::Panel(path) => Some(path.clone()),
+                TopicId::PanelSection { .. } => self.inner.worktree_path(topic),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Ask a topic to rebuild (no-op when nobody subscribes to it). A poke of a
@@ -1980,6 +2040,7 @@ pub(crate) fn features() -> Vec<String> {
         FEATURE_CALENDAR_V1.to_owned(),
         thegn_core::view::FEATURE_PIPELINE_V1.to_owned(),
         thegn_core::view::FEATURE_SHARES_V1.to_owned(),
+        thegn_core::view::FEATURE_CONTAINERS_V1.to_owned(),
         thegn_core::view::FEATURE_PLUGINS_V1.to_owned(),
         thegn_core::features::FEATURE_OBSERVER_READONLY.to_owned(),
         thegn_core::features::FEATURE_INPUT_ACK_V1.to_owned(),
@@ -2083,6 +2144,7 @@ impl TopicBuilder for ServiceBuilder {
                         accepting: svc.accepting.load(Ordering::Acquire),
                         proto: thegn_core::control_wire::PROTO_VERSION,
                         features: features(),
+                        maintenance: crate::maintenance_status::snapshot(),
                         truncated: false,
                     })
                 }
@@ -2137,6 +2199,7 @@ impl TopicBuilder for ServiceBuilder {
                     super::view_db_watch::ensure_watching(&svc).await;
                     super::view_shares::build(&svc).await
                 }
+                TopicId::Containers => super::view_containers::build(&svc).await,
                 TopicId::Lead => {
                     let cfg = super::view_config::current(&svc);
                     let now_ms = thegn_core::util::now_ms();
@@ -2164,14 +2227,16 @@ impl TopicBuilder for ServiceBuilder {
                             let runs = db
                                 .lead_automation_runs(20, now_secs)
                                 .map_err(|error| format!("{error:#}"));
-                            Ok((paused, usage, pending, runs))
+                            let events = db.lead_events(0, 1).map_err(|error| format!("{error:#}"));
+                            Ok((paused, usage, pending, runs, events))
                         })
                         .await;
-                    let (paused, usage, pending, runs) = match fetched {
+                    let (paused, usage, pending, runs, events) = match fetched {
                         Ok(facts) => facts,
                         Err(error) => {
                             let error = format!("{error}");
                             (
+                                Err(error.clone()),
                                 Err(error.clone()),
                                 Err(error.clone()),
                                 Err(error.clone()),
@@ -2196,25 +2261,28 @@ impl TopicBuilder for ServiceBuilder {
                         thegn_core::lead_bar::in_flight_until(rows, run_bound_secs, now_secs)
                             .is_some_and(|until| until > now_secs)
                     });
-                    fitted(thegn_core::lead_bar::status_view(thegn_core::lead_bar::LeadFacts {
-                        configured: crate::lead::enabled(&cfg),
-                        login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
-                        listener: crate::lead::enabled(&cfg),
-                        paused,
-                        limits,
-                        automation_lanes: usage
-                            .as_ref()
-                            .map(|usage| usage.active_lanes)
-                            .map_err(|error| error.clone()),
-                        usage,
-                        pending,
-                        runs,
-                        tab_sessions,
-                        headless_running,
-                        run_bound_secs,
-                        token_ttl_secs: ttl_secs,
-                        now_secs,
-                    }))
+                    fitted(thegn_core::lead_bar::status_view(
+                        thegn_core::lead_bar::LeadFacts {
+                            configured: crate::lead::enabled(&cfg),
+                            login: cfg.lead.as_ref().is_some_and(|lead| lead.account.is_some()),
+                            listener: crate::lead::enabled(&cfg),
+                            paused,
+                            limits,
+                            automation_lanes: usage
+                                .as_ref()
+                                .map(|usage| usage.active_lanes)
+                                .map_err(|error| error.clone()),
+                            usage,
+                            pending,
+                            runs,
+                            events,
+                            tab_sessions,
+                            headless_running,
+                            run_bound_secs,
+                            token_ttl_secs: ttl_secs,
+                            now_secs,
+                        },
+                    ))
                 }
                 TopicId::Plugins => super::view_plugins::build(&svc).await,
                 TopicId::Panel(path) => build_panel(&svc, path, PanelSection::Git).await,
@@ -2239,15 +2307,14 @@ impl TopicBuilder for ServiceBuilder {
             TopicId::Metrics => {
                 super::view_metrics::next_refresh(&super::view_config::current(&svc).metrics)
             }
-            TopicId::Usage => {
-                super::view_usage::next_refresh(&super::view_config::current(&svc))
-            }
+            TopicId::Usage => super::view_usage::next_refresh(&super::view_config::current(&svc)),
             TopicId::Notifications | TopicId::Config => None,
             TopicId::Calendar { .. } => Some(Duration::from_secs(60)),
             TopicId::Lead => Some(Duration::from_secs(15)),
             // Pipeline and shares have no clock: they are poked by writes
             // (`view_db_watch`), never by a timer.
             TopicId::Pipeline | TopicId::Shares => None,
+            TopicId::Containers => Some(super::view_containers::REFRESH),
             TopicId::Plugins => Some(super::view_plugins::LIVENESS_REFRESH),
             TopicId::PanelSection {
                 section: PanelSection::Pr,
@@ -2304,36 +2371,43 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
             Some(facts) => {
                 git_facts.insert(row.worktree.clone(), facts);
             }
-            None => missing.push((row.clone(), svc.views.glyph_generation(&row.worktree))),
+            None => missing.push(row.clone()),
         }
     }
-    if !missing.is_empty() {
-        let generations: HashMap<String, u64> = missing
-            .iter()
-            .map(|(row, generation)| (row.worktree.clone(), *generation))
-            .collect();
-        let rows_to_read = missing.into_iter().map(|(row, _)| row).collect();
-        let read = match tokio::task::spawn_blocking(move || read_glyph_facts(rows_to_read)).await {
-            Ok(read) => read,
-            Err(error) => {
-                return build_failed(
-                    &TopicId::Sidebar,
-                    &ControlError::Internal(anyhow::anyhow!("sidebar git task: {error}")),
-                );
-            }
-        };
-        let current = svc.views.store_glyph_facts_if_current(
-            read.iter().filter_map(|(path, facts)| {
-                generations
-                    .get(path)
-                    .map(|generation| (path.clone(), *generation, *facts))
-            }),
-            rows.iter().map(|row| row.worktree.as_str()),
-        );
-        git_facts.extend(current);
-    } else {
-        svc.views
-            .store_glyph_facts([], rows.iter().map(|row| row.worktree.as_str()));
+    svc.views
+        .store_glyph_facts([], rows.iter().map(|row| row.worktree.as_str()));
+    let focused_paths = svc.views.focused_worktrees();
+    let focused_roots = rows
+        .iter()
+        .filter(|row| focused_paths.contains(&row.worktree))
+        .map(|row| row.repo_root.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let session_paths = svc
+        .sessions
+        .lock()
+        .await
+        .values()
+        .filter_map(|entry| entry.meta.worktree.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let claimed = missing
+        .into_iter()
+        .filter(|row| svc.views.claim_glyph_read(&row.worktree))
+        .collect::<Vec<_>>();
+    let claimed = glyph_read_order(claimed, &focused_roots, &session_paths);
+    if !claimed.is_empty() {
+        // best-effort: detached glyph reads cache results and poke the sidebar as they land.
+        let _reader = tokio::spawn(read_glyphs_in_background(
+            svc.views.clone(),
+            crate::git_handle::get(),
+            claimed
+                .into_iter()
+                .map(|row| {
+                    let generation = svc.views.glyph_generation(&row.worktree);
+                    (row, generation)
+                })
+                .collect(),
+            GLYPH_READ_WORKERS,
+        ));
     }
     let rows_for_observation = rows.clone();
     let branch_observations = match tokio::task::spawn_blocking(move || {
@@ -2383,6 +2457,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
     });
     let repo_roots: std::collections::BTreeSet<String> =
         rows.iter().map(|row| row.repo_root.clone()).collect();
+    let workspaces = sidebar_workspaces(&repo_roots, &workspace_labels);
     let folders = match svc
         .with_db(move |db| {
             let mut folders = Vec::new();
@@ -2459,20 +2534,16 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         worktrees.push(SidebarWorktreeView {
             id,
             path: row.worktree.clone(),
+            workspace: workspace_index(&workspaces, &row.repo_root),
             workspace_slug: row
                 .tab_name
                 .split_once('/')
                 .map(|(slug, _)| slug)
                 .unwrap_or_default()
                 .to_owned(),
-            workspace_name: workspace_labels
-                .get(&row.repo_root)
-                .map(|(name, _)| name.clone())
-                .unwrap_or_else(|| row.repo_root.clone()),
-            workspace_kind: workspace_labels
-                .get(&row.repo_root)
-                .map(|(_, kind)| kind.clone())
-                .unwrap_or_else(|| "repo".into()),
+            // Carried once per workspace by `workspaces`.
+            workspace_name: String::new(),
+            workspace_kind: String::new(),
             tab_name: row.tab_name.clone(),
             repo_root: row.repo_root.clone(),
             branch: branch_observations
@@ -2480,8 +2551,6 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
                 .and_then(|observation| observation.display_branch(&row.branch))
                 .unwrap_or("")
                 .to_owned(),
-            position: row.position,
-            created_at: row.created_at,
             location: row.location.clone(),
             env_name: row.env_name.clone(),
             // The sidebar displays what the last launch actually entered,
@@ -2493,6 +2562,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
             dirty,
             ahead,
             behind,
+            git_pending: !git_facts.contains_key(&row.worktree),
             pr,
             ci,
             tier: None,
@@ -2515,6 +2585,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         })
         .collect();
     fitted(SidebarView {
+        workspaces,
         worktrees,
         folders,
         templates,
@@ -2522,32 +2593,145 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
     })
 }
 
-/// Read dirty/ahead/behind for each of `rows`, serially, on a blocking
-/// thread. A remote worktree with no bridge reads as clean rather than waking
-/// a suspended sandbox.
-fn read_glyph_facts(rows: Vec<thegn_core::models::WorktreeRow>) -> HashMap<String, GlyphFacts> {
-    let git = crate::git_handle::get();
-    rows.into_iter()
-        .map(|row| {
-            let loc = thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location));
-            let facts = if loc.is_remote() && thegn_svc::bridge::for_loc(&loc).is_none() {
-                (0, 0, 0)
-            } else {
-                let reads = git.glyph_reads(&loc);
-                let dirty = reads.dirty.map(u32::from).unwrap_or(0);
-                let (ahead, behind) = reads
-                    .ahead_behind
-                    .unwrap_or_default()
-                    .unwrap_or((0, 0));
-                (
-                    dirty,
-                    u32::try_from(ahead).unwrap_or(u32::MAX),
-                    u32::try_from(behind).unwrap_or(u32::MAX),
-                )
-            };
-            (row.worktree, facts)
+/// The sidebar's workspace table, sorted by root. A root with no registry row
+/// is labelled by its path.
+fn sidebar_workspaces(
+    repo_roots: &std::collections::BTreeSet<String>,
+    labels: &HashMap<String, (String, String)>,
+) -> Vec<SidebarWorkspaceView> {
+    repo_roots
+        .iter()
+        .map(|root| {
+            let (name, kind) = labels
+                .get(root)
+                .cloned()
+                .unwrap_or_else(|| (root.clone(), "repo".into()));
+            SidebarWorkspaceView {
+                repo_root: root.clone(),
+                name,
+                kind,
+            }
         })
         .collect()
+}
+
+/// Where `repo_root` sits in a table built by `sidebar_workspaces`, which keeps
+/// it sorted by root.
+fn workspace_index(workspaces: &[SidebarWorkspaceView], repo_root: &str) -> Option<u32> {
+    let index = workspaces
+        .binary_search_by(|workspace| workspace.repo_root.as_str().cmp(repo_root))
+        .ok()?;
+    u32::try_from(index).ok()
+}
+
+const GLYPH_READ_WORKERS: usize = 4;
+
+fn glyph_read_order(
+    mut rows: Vec<thegn_core::models::WorktreeRow>,
+    focused_roots: &std::collections::HashSet<String>,
+    session_paths: &std::collections::HashSet<String>,
+) -> Vec<thegn_core::models::WorktreeRow> {
+    // Subscribed panel roots are the active-workspace proxy; session worktrees follow.
+    rows.sort_by_cached_key(|row| {
+        let priority = if focused_roots.contains(&row.repo_root) {
+            0
+        } else if session_paths.contains(&row.worktree) {
+            1
+        } else {
+            2
+        };
+        (
+            priority,
+            row.repo_root.clone(),
+            row.position,
+            row.worktree.clone(),
+        )
+    });
+    rows
+}
+
+/// Read dirty/ahead/behind on a bounded set of blocking threads. Each result
+/// is stored and published independently so the sidebar can fill in gradually.
+pub(crate) async fn read_glyphs_in_background(
+    hub: ViewHub,
+    git: Arc<dyn thegn_svc::git::GitBackend>,
+    queue: Vec<(thegn_core::models::WorktreeRow, u64)>,
+    workers: usize,
+) {
+    use std::collections::VecDeque;
+    let queue = Arc::new(Mutex::new(VecDeque::from(queue)));
+    let count = workers.min(queue.lock().unwrap_or_else(|p| p.into_inner()).len());
+    let mut handles = Vec::with_capacity(count);
+    for _ in 0..count {
+        let queue = queue.clone();
+        let hub = hub.clone();
+        let git = git.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            loop {
+                let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
+                let Some((row, generation)) = next else { break };
+                let mut guard = GlyphReadGuard::new(hub.clone(), row.worktree.clone(), generation);
+                let facts = read_one_glyph(&*git, &row);
+                hub.finish_glyph_read(&row.worktree, generation, Some(facts));
+                guard.disarm();
+                hub.poke(&TopicId::Sidebar);
+            }
+        }));
+    }
+    for handle in handles {
+        if let Err(error) = handle.await {
+            tracing::warn!(target: "thegn::views", %error, "sidebar glyph worker failed");
+        }
+    }
+}
+
+struct GlyphReadGuard {
+    hub: ViewHub,
+    path: String,
+    generation: u64,
+    armed: bool,
+}
+
+impl GlyphReadGuard {
+    fn new(hub: ViewHub, path: String, generation: u64) -> Self {
+        Self {
+            hub,
+            path,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GlyphReadGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.hub
+                .finish_glyph_read(&self.path, self.generation, None);
+        }
+    }
+}
+
+fn read_one_glyph(
+    git: &dyn thegn_svc::git::GitBackend,
+    row: &thegn_core::models::WorktreeRow,
+) -> GlyphFacts {
+    let loc = thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location));
+    if loc.is_remote() && thegn_svc::bridge::for_loc(&loc).is_none() {
+        return (0, 0, 0);
+    }
+    let reads = git.glyph_reads(&loc);
+    let dirty = reads.dirty.map(u32::from).unwrap_or(0);
+    let (ahead, behind) = reads.ahead_behind.unwrap_or_default().unwrap_or((0, 0));
+    (
+        dirty,
+        u32::try_from(ahead).unwrap_or(u32::MAX),
+        u32::try_from(behind).unwrap_or(u32::MAX),
+    )
 }
 
 fn build_failed(topic: &TopicId, error: &ControlError) -> Built {
