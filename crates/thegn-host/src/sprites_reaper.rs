@@ -15,6 +15,10 @@
 //!   adoption), whose sprite is listed
 //!   with status `cold` or `warm` is destroyed through
 //!   `SpritesProvider::destroy` (which proves ownership again itself);
+//! - that destroy, and the lease renewal of a `running` sprite, first read the
+//!   sprite's creation marker: a sprite another controller took over is marked
+//!   `disowned` and left alone. An unreadable marker also keeps the sprite, and
+//!   the next try waits `MARKER_RETRY_AFTER`, since each read can wake it;
 //! - a `running` one is skipped and warned about once per sprite per process;
 //! - a `creating` record past `[lifecycle] stale_create_secs` whose sprite is absent, and a
 //!   `ready` record over 60 s old whose sprite is absent, are removed (the
@@ -30,7 +34,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use thegn_core::config::{Config, EnvConfig, PlacementMode};
-use thegn_svc::provider::{InventoryReport, Provider, RemoteProvider, SandboxInfo};
+use thegn_svc::provider::{
+    InventoryReport, Provider, RemoteProvider, SandboxInfo, SpriteMarkerUnreadable,
+};
 use thegn_svc::sprites::ledger::{self, LEDGER_PROVIDER, OwnerScope};
 use thegn_svc::vps::registry::{self, VpsRecord};
 
@@ -39,6 +45,23 @@ const KIND: &str = "sprites";
 /// committed after the listing was taken).
 // mechanism: covers the race between the listing and a concurrent create's ledger write
 const ORPHAN_GRACE_SECS: i64 = 60;
+
+/// How long a pass leaves a sprite alone after its creation marker could not be
+/// read.
+// mechanism: every try can wake a cold sprite, so retrying each tick would keep it billed
+const MARKER_RETRY_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Sprites (account, name) whose marker could not be read, and when.
+static MARKER_UNREADABLE: Mutex<BTreeMap<(String, String), Instant>> = Mutex::new(BTreeMap::new());
+
+/// Whether `sprite`'s marker was unreadable less than `MARKER_RETRY_AFTER` ago.
+fn marker_backoff(sprite: &(String, String), now: Instant) -> bool {
+    let mut seen = MARKER_UNREADABLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    seen.retain(|_, at| now.saturating_duration_since(*at) < MARKER_RETRY_AFTER);
+    seen.contains_key(sprite)
+}
 
 /// Reaper tick interval from `[lifecycle] reaper_interval_secs` (floored).
 pub(crate) fn tick_interval(cfg: &Config) -> Duration {
@@ -169,9 +192,11 @@ pub(crate) trait ReapApi {
     fn scope(&self) -> Option<OwnerScope>;
     /// The account's sprites, every page.
     fn listing(&self) -> Listing;
-    /// `SpritesProvider::destroy`: its own ownership proof, then DELETE.
+    /// `SpritesProvider::destroy`: its own ownership proof (ledger, then the
+    /// creation marker), then DELETE.
     fn destroy(&self, name: &str) -> Result<()>;
-    /// Refreshes a listed running sprite's marker after rechecking ownership.
+    /// Refreshes a listed running sprite's marker after rechecking the ledger
+    /// and that the marker names no other controller.
     fn renew_marker(&self, name: &str) -> Result<()>;
 }
 
@@ -534,11 +559,24 @@ pub(crate) fn pass(
                         );
                         summary.kept.push((record.name.clone(), holder));
                     } else {
+                        let sprite = (account.scope.account.clone(), record.name.clone());
+                        if marker_backoff(&sprite, Instant::now()) {
+                            continue;
+                        }
                         match account.api.destroy(&record.name) {
                             Ok(()) => summary.destroyed.push(record.name.clone()),
-                            Err(error) => summary
-                                .failed
-                                .push((record.name.clone(), format!("{error:#}"))),
+                            Err(error) => {
+                                if error.downcast_ref::<SpriteMarkerUnreadable>().is_some() {
+                                    MARKER_UNREADABLE
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(sprite, Instant::now());
+                                }
+                                tracing::warn!(target: "thegn::provider", sprite = %record.name, error = %format!("{error:#}"), "sprites reaper: not destroyed");
+                                summary
+                                    .failed
+                                    .push((record.name.clone(), format!("{error:#}")));
+                            }
                         }
                     }
                 }
@@ -848,6 +886,13 @@ mod tests {
         }
         fn destroy(&self, name: &str) -> Result<()> {
             self.destroys.lock().unwrap().push(name.to_string());
+            if name.starts_with("sx-unreadable") {
+                return Err(SpriteMarkerUnreadable {
+                    sprite: name.into(),
+                    reason: "test".into(),
+                }
+                .into());
+            }
             if let Some(Listing::Complete(rows)) = self.listing.lock().unwrap().as_mut() {
                 rows.retain(|row| row.id != name);
             }
@@ -937,6 +982,28 @@ mod tests {
         assert!(registry::read_checked("sx-foreign").unwrap().is_some());
         assert!(registry::read_checked("sx-young").unwrap().is_some());
         assert!(summary.info_line().is_some());
+    }
+
+    #[test]
+    fn unreadable_marker_is_not_retried_every_pass() {
+        let _state = crate::testenv::IsolatedState::new();
+        let name = "sx-unreadable-backoff";
+        write(name, "ready", NOW_S - 7200, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row(name, Some("cold"))]));
+        let envs = [reap_env("sx", &fake, true, 3600)];
+        let first = pass(&envs, &BoundSet::default(), NOW_MS);
+        assert_eq!(first.failed.len(), 1);
+        let second = pass(&envs, &BoundSet::default(), NOW_MS);
+        assert_eq!(second, Summary::default());
+        assert_eq!(fake.destroys.lock().unwrap().len(), 1, "one wake");
+        assert!(registry::read_checked(name).unwrap().is_some());
+
+        let sprite = (scope().account, name.to_string());
+        assert!(marker_backoff(&sprite, Instant::now()));
+        assert!(!marker_backoff(
+            &sprite,
+            Instant::now() + MARKER_RETRY_AFTER
+        ));
     }
 
     #[test]

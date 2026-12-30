@@ -698,6 +698,7 @@ mod tests {
             load1_milli: 2500,
             load1_available: true,
             disk_free_bytes: 1,
+            disk_free_available: true,
             containers_running: 0,
         }
     }

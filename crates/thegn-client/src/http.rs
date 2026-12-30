@@ -136,8 +136,16 @@ fn parse_response(raw: &[u8]) -> Result<(HttpResponse, bool), ClientError> {
 }
 
 #[cfg(not(target_arch = "wasm32"))] // byte-stream framing: the browser uses fetch
-fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, ClientError> {
+fn decode_chunked(rest: &[u8]) -> Result<Vec<u8>, ClientError> {
     let mut body = Vec::new();
+    read_chunks(rest, &mut body)?;
+    Ok(body)
+}
+
+/// Append the chunks in `rest` to `body`. On an error `body` holds what could
+/// be decoded before it, including the start of a truncated chunk.
+#[cfg(not(target_arch = "wasm32"))] // byte-stream framing: the browser uses fetch
+fn read_chunks(mut rest: &[u8], body: &mut Vec<u8>) -> Result<(), ClientError> {
     loop {
         let eol = rest
             .windows(2)
@@ -150,14 +158,29 @@ fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, ClientError> {
             .map_err(|_| invalid(format!("bad chunk size {size_text:?}")))?;
         rest = &rest[eol + 2..];
         if size == 0 {
-            return Ok(body);
+            return Ok(());
         }
-        let end = size
-            .checked_add(2)
-            .filter(|&end| end <= rest.len())
-            .ok_or_else(|| invalid("chunk truncated"))?;
+        let Some(end) = size.checked_add(2).filter(|&end| end <= rest.len()) else {
+            body.extend_from_slice(&rest[..size.min(rest.len())]);
+            return Err(invalid("chunk truncated"));
+        };
         body.extend_from_slice(&rest[..size]);
         rest = &rest[end..];
+    }
+}
+
+/// The body decoded from the bytes received so far, and whether it is
+/// complete. Without a length or chunked framing only EOF completes it.
+#[cfg(not(target_arch = "wasm32"))] // byte-stream framing: the browser uses fetch
+pub(crate) fn partial_body(raw: &[u8], length: Option<usize>, chunked: bool) -> (Vec<u8>, bool) {
+    if chunked {
+        let mut body = Vec::new();
+        let complete = read_chunks(raw, &mut body).is_ok();
+        (body, complete)
+    } else if let Some(length) = length {
+        (raw[..length.min(raw.len())].to_vec(), raw.len() >= length)
+    } else {
+        (raw.to_vec(), false)
     }
 }
 
@@ -305,6 +328,27 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_partial_body_says_whether_it_is_complete() {
+        let part = |raw: &[u8], length, chunked| {
+            let (body, complete) = partial_body(raw, length, chunked);
+            (String::from_utf8(body).unwrap(), complete)
+        };
+        assert_eq!(part(b"hi", Some(4), false), ("hi".into(), false));
+        assert_eq!(part(b"hiyaEXTRA", Some(4), false), ("hiya".into(), true));
+        assert_eq!(part(b"", Some(0), false), (String::new(), true));
+        assert_eq!(part(b"hi", None, false), ("hi".into(), false));
+        assert_eq!(
+            part(b"2\r\nhi\r\n4\r\ny", None, true),
+            ("hiy".into(), false)
+        );
+        assert_eq!(
+            part(b"2\r\nhi\r\n0\r\n\r\n", None, true),
+            ("hi".into(), true)
+        );
     }
 
     #[test]

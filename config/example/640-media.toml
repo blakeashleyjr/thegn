@@ -78,5 +78,8 @@ poll_interval_secs = 3
 # macos_keychain = true              # macOS only: allow login-keychain access in the Lead Seatbelt sandbox
 # token_ttl_secs = 43200            # Lead token lifetime (300..604800); slides on use, capped at 7 days from minting
 # outward_allow = []                # outward caps ("issues.comment", "issues.update") allowed without a per-call owner approval
+# coder = "codex"                   # [[agents]] entry the Lead opens to write code (default: the "code"/"coder" pipeline stage's agent)
+# reviewer = "claude"               # [[agents]] entry the Lead opens to review (default: the "review"/"reviewer" pipeline stage's agent)
+# base = "main"                     # branch lanes start from and are reviewed against (default: each repo's default branch)
 # preview = false                   # written by the in-app setup flow: keeps [lead] active on the stable channel (preview)
 

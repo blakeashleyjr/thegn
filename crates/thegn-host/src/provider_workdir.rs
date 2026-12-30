@@ -48,6 +48,17 @@ fn private_state_dir(sub: &str) -> std::io::Result<thegn_core::fsperm::PrivateDi
     thegn_core::fsperm::ensure_private_dir_beneath(&anchor, &Path::new("provider").join(sub))
 }
 
+/// Records of the automatic close checkpoints, one file per sandbox (see
+/// `crate::agent_teardown::auto_checkpoint`).
+pub(crate) fn auto_checkpoints_dir() -> PathBuf {
+    state_root().join("auto-checkpoints")
+}
+
+/// `auto_checkpoints_dir`, created owner-only.
+pub(crate) fn private_auto_checkpoints_dir() -> std::io::Result<thegn_core::fsperm::PrivateDir> {
+    private_state_dir("auto-checkpoints")
+}
+
 fn cache_file(id: &str) -> PathBuf {
     // The sandbox id is already a filesystem-safe token (repo/worktree tokens +
     // a path-hash), so use it verbatim.
@@ -193,8 +204,16 @@ pub fn is_provisioned_locally_read_only(id: &str) -> bool {
 /// stale legacy marker can't be re-promoted. The cached sandbox `$HOME` (new
 /// and legacy) goes too: a sandbox recreated under the same id may boot a
 /// different image (ubuntu → nixos), so the old home would point every workdir
-/// lookup at a non-existent dir until the next provision re-probed.
+/// lookup at a non-existent dir until the next provision re-probed. The
+/// automatic-checkpoint record goes as well: a recreated sandbox can reuse ids.
 pub fn clear_provisioned(id: &str) {
+    let checkpoints = auto_checkpoints_dir();
+    if checkpoints.is_dir()
+        && let Err(error) =
+            thegn_core::fsperm::open_private_dir(&checkpoints).and_then(|dir| dir.remove_file(id))
+    {
+        tracing::debug!(target: "thegn::provider", %id, %error, "could not clear the automatic checkpoint record");
+    }
     // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     let _ = thegn_core::fsperm::open_private_dir(&provisioned_dir())
         .and_then(|dir| dir.remove_file(id));

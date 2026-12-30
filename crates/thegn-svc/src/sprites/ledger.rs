@@ -13,18 +13,30 @@
 //! rewrites another provider's record.
 //!
 //! A create whose outcome could not be attributed (a 409 after an ambiguous
-//! attempt, the sprite older than the attempt) is kept as an `ambiguous`
-//! record: it never proves a sprite ours, and `thegn env adopt` upgrades it.
+//! attempt, the sprite older than the attempt), or that succeeded without
+//! confirming the requested backend, is kept as an `ambiguous` record: it never
+//! proves a sprite ours, and `thegn env adopt` upgrades it.
 //!
 //! [`adopt`] is the one exception to "only a record written before the create
 //! proves a sprite": adoption is the only way a sprite not created by this host
 //! becomes provable; it needs an explicit, confirmed user action
 //! (`thegn env adopt`, which asks the user to type the sprite's name).
+//!
+//! A record outlives a takeover: another controller that adopts the sprite
+//! cannot touch this ledger. The provider therefore checks the creation marker
+//! before a destroy or a marker write, and [`mark_taken_over_at`] turns the
+//! stale record into a `disowned` one.
+//!
+//! What that check needs to know about a record is a tag in its `intent_id`
+//! (free once a create has settled): a pending [`handover`], a sprite this
+//! host really created ([`is_new_create`]), or a takeover that reattach may
+//! reverse.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use super::marker::Handover;
 use crate::vps::registry::{self, IntentGuard, ReserveError, ReserveScope, VpsRecord};
 
 /// The ledger `provider` value for sprites records.
@@ -33,6 +45,28 @@ pub const LEDGER_PROVIDER: &str = "sprites";
 /// A create intent whose outcome could not be attributed: never proves
 /// ownership; `thegn env adopt` upgrades it.
 pub const AMBIGUOUS_STATE: &str = "ambiguous";
+
+/// The `intent_id` tags of settled records.
+const TAG_ADOPTED: &str = "handover:adopted";
+const TAG_RESTORED: &str = "handover:restored:";
+const TAG_NEW_CREATE: &str = "new-create";
+const TAG_TAKEN_OVER: &str = "taken-over";
+
+/// The handover `record` still has to stamp on the sprite, if any.
+pub fn handover(record: &VpsRecord) -> Option<Handover> {
+    let tag = record.intent_id.as_deref()?;
+    if tag == TAG_ADOPTED {
+        return Some(Handover::Adopted(record.created_at));
+    }
+    let at = tag.strip_prefix(TAG_RESTORED)?;
+    at.parse().ok().map(Handover::Restored)
+}
+
+/// Whether `record` is for a sprite this host's own create made, as opposed to
+/// one it adopted or found already there.
+pub fn is_new_create(record: &VpsRecord) -> bool {
+    record.intent_id.as_deref() == Some(TAG_NEW_CREATE)
+}
 
 /// Who may create and destroy: this host's controller id and the provider
 /// account fingerprint.
@@ -254,7 +288,8 @@ pub fn adopt(scope: &OwnerScope, name: &str, cap: usize) -> Result<AdoptOutcome>
 /// - a record for another provider, controller or account → refused;
 /// - a sprites record under `scope` → [`AdoptOutcome::AlreadyOurs`] (no write);
 /// - no record → a `ready` record with `created_at = now` (the lifetime counts
-///   from adoption), reserved under the sprites cap.
+///   from adoption), reserved under the sprites cap. It carries a pending
+///   [`handover`] until the provider stamps the sprite's marker.
 ///
 /// The decision and the write are one step under the ledger lock (taken once,
 /// in [`registry::reserve_checked_at`], with one strict read of the existing
@@ -271,7 +306,8 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
         bail!("sprites: no owner scope; refusing to adopt {name}");
     }
     let cap = if cap == 0 { usize::MAX } else { cap };
-    let adopted = record(scope, name, "ready", thegn_core::util::now());
+    let mut adopted = record(scope, name, "ready", thegn_core::util::now());
+    adopted.intent_id = Some(TAG_ADOPTED.into());
     // An unresolved ambiguous create is upgraded in place, under the lock; it
     // already counts toward the cap, so no cap check runs.
     let mut upgraded = false;
@@ -331,6 +367,123 @@ pub fn adopt_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Resul
     }
 }
 
+/// Our own tombstone, written by [`mark_taken_over_at`] and not by a user's
+/// `thegn env disown`.
+fn taken_over_ours(record: &VpsRecord, scope: &OwnerScope) -> bool {
+    record.state == "disowned"
+        && record.intent_id.as_deref() == Some(TAG_TAKEN_OVER)
+        && in_scope(
+            &VpsRecord {
+                state: "ready".into(),
+                ..record.clone()
+            },
+            scope,
+        )
+}
+
+/// First half of an automatic adoption: record `name` under the sprites cap as
+/// non-proving ([`AMBIGUOUS_STATE`]) until its marker is stamped, so a failed
+/// stamp leaves nothing that could be used or destroyed, and a retry resumes
+/// here. With `take_back`, a sprite another controller had taken over from us
+/// may be recorded again; one the user disowned never is.
+pub fn begin_adoption_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    name: &str,
+    cap: usize,
+    take_back: bool,
+) -> Result<()> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if scope.owner.is_empty() || scope.account.is_empty() {
+        bail!("sprites: no owner scope; refusing to adopt {name}");
+    }
+    let cap = if cap == 0 { usize::MAX } else { cap };
+    let mut resumed = false;
+    let reserved = registry::reserve_checked_at(
+        dir,
+        &record(scope, name, AMBIGUOUS_STATE, thegn_core::util::now()),
+        cap,
+        ReserveScope::Provider(LEDGER_PROVIDER),
+        |existing| {
+            if take_back && taken_over_ours(existing, scope) {
+                return Ok(());
+            }
+            resumed = ambiguous_ours(existing, scope) || in_scope(existing, scope);
+            bail!("sprites: {name} already has a ledger record; refusing to rewrite it")
+        },
+    );
+    if resumed {
+        return Ok(());
+    }
+    reserved.map_err(|error| reserve_error(name, error))
+}
+
+/// Second half of an automatic adoption, once the marker names us: the record
+/// becomes `ready`, its lifetime counting from now.
+pub fn finish_adoption_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
+    registry::update_locked_at(dir, name, |existing| match existing {
+        Some(existing) if ambiguous_ours(&existing, scope) => {
+            Ok(Some(record(scope, name, "ready", thegn_core::util::now())))
+        }
+        Some(existing) if in_scope(&existing, scope) => Ok(None),
+        _ => bail!("sprites: the ledger record for {name} changed; left alone"),
+    })
+    .with_context(|| format!("sprites: cannot record the adoption of {name}"))
+}
+
+/// Replace the tag of exactly `expected`, refusing if it changed meanwhile.
+fn retag_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    expected: &VpsRecord,
+    tag: Option<String>,
+) -> Result<VpsRecord> {
+    let updated = VpsRecord {
+        intent_id: tag,
+        ..expected.clone()
+    };
+    registry::update_locked_at(dir, &expected.name, |existing| match existing {
+        Some(existing) if existing == *expected && in_scope(&existing, scope) => {
+            Ok(Some(updated.clone()))
+        }
+        _ => bail!(
+            "sprites: the ledger record for {} changed; left alone",
+            expected.name
+        ),
+    })?;
+    Ok(updated)
+}
+
+/// Note, before a checkpoint restore, that the marker it puts back may name an
+/// earlier owner. Returns the updated record. An unstamped explicit adoption
+/// already says so and is kept.
+pub fn begin_restore_at(dir: &Path, scope: &OwnerScope, expected: &VpsRecord) -> Result<VpsRecord> {
+    if matches!(handover(expected), Some(Handover::Adopted(_))) {
+        return Ok(expected.clone());
+    }
+    let tag = format!("{TAG_RESTORED}{}", thegn_core::util::now());
+    retag_at(dir, scope, expected, Some(tag))
+}
+
+/// Undo [`begin_restore_at`] after the provider refused the restore: `noted`
+/// gets the tag of `before` back.
+pub fn undo_restore_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    noted: &VpsRecord,
+    before: &VpsRecord,
+) -> Result<()> {
+    retag_at(dir, scope, noted, before.intent_id.clone()).map(|_| ())
+}
+
+/// Drop the pending [`handover`] of `expected`: its marker names us now.
+pub fn settle_handover_at(dir: &Path, scope: &OwnerScope, expected: &VpsRecord) -> Result<()> {
+    if handover(expected).is_none() {
+        return Ok(());
+    }
+    retag_at(dir, scope, expected, None).map(|_| ())
+}
+
 /// Whether [`adopt`] could adopt `name`, decided before any confirmation:
 /// `Ok(true)` = already recorded under `scope` (adopt is a no-op),
 /// `Ok(false)` = no record (adopt would write one), `Err` = adopt would refuse
@@ -384,14 +537,22 @@ pub fn commit(scope: &OwnerScope, name: &str) -> Result<()> {
 /// the intent's `created_at`); an absent record (forgotten meanwhile) or one
 /// held by another controller, account or provider is refused.
 pub fn commit_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
+    commit_tagged_at(dir, scope, name, None)
+}
+
+/// [`commit_at`] for a sprite the create request itself made (not one it found
+/// already there): the record also satisfies [`is_new_create`].
+pub fn commit_new_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
+    commit_tagged_at(dir, scope, name, Some(TAG_NEW_CREATE))
+}
+
+fn commit_tagged_at(dir: &Path, scope: &OwnerScope, name: &str, tag: Option<&str>) -> Result<()> {
     registry::checked_name(name).context("sprites: invalid sprite name")?;
     registry::update_locked_at(dir, name, |existing| match existing {
-        Some(existing) if in_scope(&existing, scope) => Ok(Some(record(
-            scope,
-            name,
-            "ready",
-            existing.created_at,
-        ))),
+        Some(existing) if in_scope(&existing, scope) => Ok(Some(VpsRecord {
+            intent_id: tag.map(str::to_string),
+            ..record(scope, name, "ready", existing.created_at)
+        })),
         Some(existing) if existing.provider != LEDGER_PROVIDER => bail!(
             "sprites: {name} is recorded by another provider ({}); refusing to mark it ready",
             existing.provider
@@ -495,13 +656,17 @@ pub fn disown_at(dir: &Path, name: &str, owner: &str) -> Result<()> {
         if existing.owner != owner {
             bail!("sprites: {name} is recorded by another controller; left alone");
         }
-        if existing.state == "disowned" {
+        // After a takeover the user's own disown still counts: it stops
+        // reattach from taking the sprite back.
+        let taken_over = existing.intent_id.as_deref() == Some(TAG_TAKEN_OVER);
+        if existing.state == "disowned" && !taken_over {
             bail!("sprites: {name} is already disowned");
         }
-        if existing.state != "ready" {
+        if existing.state != "ready" && existing.state != "disowned" {
             bail!("sprites: {name} is not ready; refusing to disown an unresolved create");
         }
         found = true;
+        existing.intent_id = None;
         existing.state = "disowned".into();
         existing.instance_id.clear();
         Ok(Some(existing))
@@ -511,6 +676,24 @@ pub fn disown_at(dir: &Path, name: &str, owner: &str) -> Result<()> {
         bail!("sprites: no ledger record for {name}; refusing to disown an unknown sprite");
     }
     Ok(())
+}
+
+/// Turn `expected` into a `disowned` tombstone because the sprite's creation
+/// marker names another controller that took it over. Only that exact record is
+/// rewritten, under the ledger lock: one replaced since it was read (a new
+/// adoption) is left alone.
+pub fn mark_taken_over_at(dir: &Path, scope: &OwnerScope, expected: &VpsRecord) -> Result<()> {
+    registry::update_locked_at(dir, &expected.name, |existing| {
+        Ok(existing
+            .filter(|existing| existing == expected && in_scope(existing, scope))
+            .map(|existing| VpsRecord {
+                state: "disowned".into(),
+                instance_id: String::new(),
+                intent_id: Some(TAG_TAKEN_OVER.into()),
+                ..existing
+            }))
+    })
+    .with_context(|| format!("sprites: cannot disown {} in the ledger", expected.name))
 }
 
 /// The reaper's removal: [`forget_at`], additionally refusing unless the
@@ -892,6 +1075,115 @@ mod tests {
         );
         let error = disown_at(dir.path(), "sx-unknown", "ctl-a").unwrap_err();
         assert!(format!("{error:#}").contains("unknown sprite"), "{error:#}");
+    }
+
+    #[test]
+    fn taken_over_record_is_disowned_and_can_be_taken_back() {
+        let (_state, dir) = ledger();
+        adopt_at(dir.path(), &scope(), "sx-a", 0).unwrap();
+        let read = || {
+            registry::read_checked_at(dir.path(), "sx-a")
+                .unwrap()
+                .unwrap()
+        };
+        let seen = read();
+
+        // A record that changed since it was read is left alone.
+        let stale = VpsRecord {
+            created_at: seen.created_at - 1,
+            ..seen.clone()
+        };
+        mark_taken_over_at(dir.path(), &scope(), &stale).unwrap();
+        assert_eq!(read(), seen);
+
+        mark_taken_over_at(dir.path(), &scope(), &seen).unwrap();
+        assert_eq!(read().state, "disowned");
+        prove_owned_at(dir.path(), &scope(), "sx-a", &[]).unwrap_err();
+
+        // Only the controller that holds the tombstone may take it back, and
+        // only when asked to.
+        let begin = |by: &OwnerScope, take_back: bool| {
+            begin_adoption_at(dir.path(), by, "sx-a", 0, take_back)
+        };
+        begin(&other_owner(), true).unwrap_err();
+        begin(&other_account(), true).unwrap_err();
+        begin(&scope(), false).unwrap_err();
+        begin(&scope(), true).unwrap();
+        // Not ours until the marker is stamped; a retry resumes.
+        prove_owned_at(dir.path(), &scope(), "sx-a", &[]).unwrap_err();
+        begin(&scope(), false).unwrap();
+        finish_adoption_at(dir.path(), &scope(), "sx-a").unwrap();
+        prove_owned_at(dir.path(), &scope(), "sx-a", &[]).unwrap();
+        assert_eq!(handover(&read()), None);
+    }
+
+    #[test]
+    fn explicit_disown_is_never_taken_back() {
+        let (_state, dir) = ledger();
+        let begin = |name: &str| begin_adoption_at(dir.path(), &scope(), name, 0, true);
+        let read = |name: &str| {
+            registry::read_checked_at(dir.path(), name)
+                .unwrap()
+                .unwrap()
+        };
+        adopt_at(dir.path(), &scope(), "sx-a", 0).unwrap();
+        disown_at(dir.path(), "sx-a", "ctl-a").unwrap();
+        begin("sx-a").unwrap_err();
+        assert_eq!(read("sx-a").state, "disowned");
+        disown_at(dir.path(), "sx-a", "ctl-a").unwrap_err();
+
+        // Disowning after a takeover makes it final too.
+        adopt_at(dir.path(), &scope(), "sx-b", 0).unwrap();
+        mark_taken_over_at(dir.path(), &scope(), &read("sx-b")).unwrap();
+        disown_at(dir.path(), "sx-b", "ctl-a").unwrap();
+        begin("sx-b").unwrap_err();
+    }
+
+    #[test]
+    fn record_tags_follow_adoption_restore_and_create() {
+        let (_state, dir) = ledger();
+        let read = |name: &str| {
+            registry::read_checked_at(dir.path(), name)
+                .unwrap()
+                .unwrap()
+        };
+        adopt_at(dir.path(), &scope(), "sx-a", 0).unwrap();
+        let adopted = read("sx-a");
+        assert_eq!(
+            handover(&adopted),
+            Some(Handover::Adopted(adopted.created_at))
+        );
+        assert_eq!(
+            begin_restore_at(dir.path(), &scope(), &adopted).unwrap(),
+            adopted,
+            "a restore keeps a pending adoption"
+        );
+        settle_handover_at(dir.path(), &scope(), &adopted).unwrap();
+        let settled = read("sx-a");
+        assert_eq!(handover(&settled), None);
+        settle_handover_at(dir.path(), &scope(), &adopted)
+            .expect_err("the record changed since it was read");
+        let restoring = begin_restore_at(dir.path(), &scope(), &settled).unwrap();
+        assert_eq!(read("sx-a"), restoring);
+        assert!(matches!(
+            handover(&restoring),
+            Some(Handover::Restored(at)) if at >= settled.created_at
+        ));
+        undo_restore_at(dir.path(), &scope(), &restoring, &settled).unwrap();
+        assert_eq!(read("sx-a"), settled);
+
+        for (name, new) in [("sx-new", true), ("sx-found", false)] {
+            reserve_at(dir.path(), &scope(), name, 0)
+                .unwrap()
+                .preserve();
+            assert!(!is_new_create(&read(name)));
+            if new {
+                commit_new_at(dir.path(), &scope(), name).unwrap();
+            } else {
+                commit_at(dir.path(), &scope(), name).unwrap();
+            }
+            assert_eq!(is_new_create(&read(name)), new);
+        }
     }
 
     #[test]

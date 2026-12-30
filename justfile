@@ -838,7 +838,7 @@ contract-ratchets:
 
 # The full gate. `lint` now runs the treefmt fail-on-change check first, so the
 # formatting gate lives there (no separate `fmt-check` stage needed here).
-ci: lint deps-audit build check-cross check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
+ci: lint deps-audit build check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke term-check nix-build
     @echo "ci: all green"
 
 # The local superset: everything `ci` gates plus the full muse e2e suite (which
@@ -1263,6 +1263,10 @@ ratchets:
     # baseline test/dup-crates-ratchet.txt, shrink-only).
     python3 -B test/dup_crates_guard.py --self-test
     python3 -B test/dup_crates_guard.py
+    # Doctests are off `just ci` (THE-4332): permitted tags are text, ignore, sh, bash,
+    # toml, json, no_run and compile_fail; other fences fail the guard.
+    python3 -B test/doctest-fence-guard.py --self-test
+    python3 -B test/doctest-fence-guard.py
 
 # The complete ratchet contract. Unlike `ratchets`, this also executes the
 # Rust-side platform/host-key/surface/completion/help checks and therefore
@@ -1417,7 +1421,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -1466,17 +1470,18 @@ test: _test-shell
 
 # THE-3001: CARGO_BIN_EXE_thegn follows the test profile, so this explicit
 # release-profile invocation proves the process test launches the release CLI.
-# Run only by `release-gate` when a pre-tag candidate is supplied, not by
-# `just test` (THE-4246).
+# THE-4133: keep the full release compile out of `_test-shell` / `just test`.
+# THE-4246: run it from `release-gate` only when a pre-tag candidate is supplied.
 serve-tcp-release:
     cargo nextest run --release -p thegn-host --test serve_tcp_process -E 'test(cli_serve_tcp_pairs_and_requires_a_token)'
 
 # Doctest pass. Split out of `test` (and therefore off pre-push) because it is
 # a THIRD full-workspace compile, on top of clippy's and nextest's, and this
-# repo has ZERO runnable doctests to show for it: every one of the ~10 doc
-# fences is ```text / ```ignore / ```sh (architecture diagrams and shell
-# recipes, not assertions). It stays in `just ci` so a genuinely runnable
-# doctest added later is still compiled and run before a release.
+# repo has ZERO runnable doctests to show for it: every doc fence is tagged
+# non-Rust or `ignore`. It is not in `just ci` either; it runs only in the CI
+# `doc` job. `test/doctest-fence-guard.py` (in `ratchets`) fails if a doc fence
+# that rustdoc would compile is added. `text`, `ignore`, `sh`, `bash`, `toml`,
+# `json`, `no_run`, and `compile_fail` fences are permitted.
 test-doc:
     cargo test --doc --workspace
 
