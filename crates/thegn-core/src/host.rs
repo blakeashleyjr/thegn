@@ -421,8 +421,7 @@ impl HostCaps {
             }
         }
         let package_manager = kv.get("PKGMGR").and_then(|p| PackageManager::parse(p));
-        let can_install_runtime =
-            package_manager.is_some_and(PackageManager::can_install_runtime);
+        let can_install_runtime = package_manager.is_some_and(PackageManager::can_install_runtime);
         Ok(HostCaps {
             arch,
             os,
