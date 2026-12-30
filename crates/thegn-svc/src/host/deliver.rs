@@ -884,6 +884,18 @@ fn rsync_append(
     supervise_rsync_command(&mut command, total, progress, STALL_LIMIT)
 }
 
+/// The `--rsync-path` value: how the remote host starts the rsync server. rsync
+/// reaches it over its own ssh command, outside `control_shell_argv`, so this
+/// repeats the probe's lookup (`sh -l`, then the shared PATH prelude). Profile
+/// output goes to stderr so it cannot corrupt the protocol on stdout. The
+/// remote login shell parses this, so it stays single-quoted words.
+fn remote_rsync_path() -> String {
+    format!(
+        r#"/bin/sh -c 'exec sh -lc "$0" rsync "$@" 3>&1 1>&2' '{}exec rsync "$@" 1>&3 3>&-'"#,
+        thegn_core::remote::REMOTE_PATH_PRELUDE
+    )
+}
+
 /// The rsync invocation, pinned to the C locale. rsync groups the
 /// `--info=progress2` byte counter with the locale's separator (`1.234.567`
 /// where the decimal point is a comma); the progress reader only understands
@@ -897,6 +909,8 @@ fn rsync_command(ssh_cmd: &str, tar: &Path, remote: &str) -> std::process::Comma
         .arg("--partial")
         .arg("--inplace")
         .arg("--info=progress2")
+        .arg("--rsync-path")
+        .arg(remote_rsync_path())
         .arg("-e")
         .arg(ssh_cmd)
         .arg(tar)
@@ -1234,6 +1248,44 @@ mod tests {
         assert_eq!(locale, Some(std::ffi::OsStr::new("C")));
         // A localized counter is exactly what the reader cannot follow.
         assert_eq!(parse_rsync_progress(b"1,234,567"), Some(1_234_567));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rsync_server_launch_finds_an_rsync_only_the_prelude_reaches() {
+        // Regression: the probe found such an rsync, but the transfer started
+        // the server with ssh's own PATH and could not.
+        let home = tempfile::tempdir().expect("remote home");
+        let bin = home.path().join(".cargo/bin");
+        std::fs::create_dir_all(&bin).expect("create fake bin");
+        let rsync = bin.join("rsync");
+        std::fs::write(&rsync, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").expect("write fake rsync");
+        thegn_core::fsperm::make_executable_for_test(&rsync).expect("make fake rsync executable");
+        std::fs::write(home.path().join(".profile"), "echo profile-noise\n")
+            .expect("write profile");
+
+        let command = rsync_command("ssh", Path::new("/tmp/image.tar"), "build-host-1:x.partial");
+        let mut args = command.get_args();
+        args.find(|arg| *arg == std::ffi::OsStr::new("--rsync-path"))
+            .expect("--rsync-path is passed");
+        let rsync_path = args
+            .next()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("--rsync-path value");
+        // What the remote login shell receives: the value, then the server args.
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{rsync_path} --server 'a b'"))
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run the remote launch");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "--server\na b\n");
     }
 
     #[cfg(unix)]

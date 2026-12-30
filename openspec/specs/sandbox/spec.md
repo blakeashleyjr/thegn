@@ -2196,6 +2196,8 @@ with a fresh probe MUST perform zero transfers and zero installs.
 - **THEN** the probe, headroom and later provisioning commands search that
   directory after the host's own PATH and find the runtime, while commands on
   the local machine keep the local PATH unchanged
+- **AND** an rsync transfer starts the remote rsync server through the same
+  lookup, so a reported rsync can also be launched
 
 ### Requirement: Concurrent provisioning of one host is single-flight
 
