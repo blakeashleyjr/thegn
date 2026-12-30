@@ -41,6 +41,14 @@ plaintext connections to non-loopback addresses unless
 `--allow-plaintext-remote` is set. Use that opt-in only on a trusted private
 network. See [[daemon-and-sessions]] for serving, pairing scopes, and approval.
 
+With `--connect` or `--forwarded-socket`, new terminals do not use this
+machine's `$SHELL` or `$EDITOR`, whose paths may not exist on the server. The
+server picks its own shell and its own `editor` tool. `/bin/sh` and `vi` are
+used when it cannot: an older server, no worktree, a token without the exec
+scope, or no `editor` tool in the server's config. For a service on
+this machine, `$SHELL` and `$EDITOR` apply, and `$EDITOR` may carry arguments,
+such as `code -w`.
+
 ## Connect the terminal UI to a served daemon
 
 The terminal UI can use the same remote control API. Forward the serve port

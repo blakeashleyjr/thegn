@@ -72,6 +72,7 @@ mod git;
 mod launch;
 mod notifications;
 mod policy;
+mod programs;
 mod search;
 mod session_actions;
 mod sidebar;
@@ -81,6 +82,8 @@ mod widgets;
 use policy::{
     Batch, ConnInput, ConnTracker, FailedPane, LagTracker, Verdict, earliest, plan_reconcile,
 };
+use programs::Program;
+pub use programs::Programs;
 
 /// How long a detach may take before the task gives up on it.
 const DETACH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -123,8 +126,8 @@ struct Ctx {
     refresh: mpsc::UnboundedSender<()>,
     /// Attach tasks still running (shutdown waits for their detaches).
     active: Cell<usize>,
-    /// argv for a new shell session.
-    shell: Vec<String>,
+    /// What a new shell or tool session runs.
+    programs: Programs,
     /// Where the sidebar, masthead and panel data come from.
     chrome: views::Chrome,
     /// The daemon's greeting lists `session-program-tui`: it can start the TUI
@@ -133,6 +136,9 @@ struct Ctx {
     program_tui: Cell<bool>,
     /// HTTP daemon greeting confirmed keyed mutation support.
     idempotency_v1: Cell<bool>,
+    /// The daemon's greeting lists `launch.v1`: it can choose a shell and
+    /// an editor itself. Unset until the first greeting, which selects the plain `argv` open.
+    launch_v1: Cell<bool>,
 }
 
 /// A stream's open, or a transport error after [`OPEN_STREAM_TIMEOUT`].
@@ -442,38 +448,13 @@ async fn yield_now() {
     .await;
 }
 
-/// The argv a new shell session runs: `$SHELL` where the GUI runs (the
-/// unix-socket daemon is on the same host), else `/bin/sh`.
-pub fn default_shell() -> Vec<String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(s) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) {
-        return vec![s.to_string_lossy().into_owned()];
-    }
-    vec!["/bin/sh".to_string()]
-}
-
-/// The argv a tool tab runs: lazygit by name, the editor from `$EDITOR`.
-fn tool_argv(tool: ToolKind) -> Vec<String> {
-    match tool {
-        ToolKind::Lazygit => vec!["lazygit".to_string()],
-        ToolKind::Yazi => vec!["yazi".to_string()],
-        ToolKind::Editor => {
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(e) = std::env::var_os("EDITOR").filter(|e| !e.is_empty()) {
-                return vec![e.to_string_lossy().into_owned()];
-            }
-            vec!["vi".to_string()]
-        }
-    }
-}
-
 /// Run the live driver until [`NetCmd::Shutdown`] (or the command channel
 /// closes).
 pub async fn run(
     client: Client,
     mut cmds: mpsc::UnboundedReceiver<NetCmd>,
     sink: NetSink,
-    shell: Vec<String>,
+    programs: Programs,
 ) {
     let (refresh_tx, refresh_rx) = mpsc::unbounded();
     let ctx = Rc::new(Ctx {
@@ -484,10 +465,11 @@ pub async fn run(
         next_gen: Cell::new(0),
         refresh: refresh_tx,
         active: Cell::new(0),
-        shell,
+        programs,
         chrome: views::Chrome::new(),
         program_tui: Cell::new(false),
         idempotency_v1: Cell::new(false),
+        launch_v1: Cell::new(false),
     });
     spawn(Box::pin(refresh_loop(ctx.clone(), refresh_rx)));
     let (stop_events, events_stop) = oneshot::channel();
@@ -858,11 +840,9 @@ async fn events_loop(ctx: Rc<Ctx>, mut stop: oneshot::Receiver<()>) {
                             .set(h.supports(thegn_proto::features::FEATURE_IDEMPOTENCY_V1));
                         ctx.sink
                             .send(NetEvent::Features(DaemonFeatures::from_hello(&h.features)));
-                        ctx.sink.send(NetEvent::LaunchFeature(
-                            h.features
-                                .iter()
-                                .any(|f| f == thegn_proto::features::FEATURE_LAUNCH_V1),
-                        ));
+                        let launch = h.supports(thegn_proto::features::FEATURE_LAUNCH_V1);
+                        ctx.launch_v1.set(launch);
+                        ctx.sink.send(NetEvent::LaunchFeature(launch));
                         ctx.sink.send(NetEvent::Hello { server: h.server });
                         // Events in a reconnect gap are lost: the chrome feed
                         // re-lists (poll) or follows its own greeting (stream).
@@ -954,34 +934,26 @@ async fn open_task(
     mut cancel: oneshot::Receiver<()>,
 ) {
     ctx.status(pane, PaneStatus::Connecting);
-    let spec = match kind {
-        OpenKind::Shell => OpenSpec {
-            argv: ctx.shell.clone(),
-            cwd: worktree.clone(),
-            rows,
-            cols,
-            worktree,
-            ..Default::default()
-        },
-        OpenKind::Tui => crate::app::tui_mode::launch_spec(rows, cols, ctx.program_tui.get()),
-        OpenKind::Tool(tool) => OpenSpec {
-            argv: tool_argv(tool),
-            cwd: worktree.clone(),
-            rows,
-            cols,
-            worktree,
-            ..Default::default()
-        },
+    let open = async {
+        let what = match kind {
+            OpenKind::Shell => Program::Shell,
+            OpenKind::Tool(tool) => Program::Tool(tool),
+            OpenKind::Tui => {
+                let spec = crate::app::tui_mode::launch_spec(rows, cols, ctx.program_tui.get());
+                return open_session(&ctx, &spec).await.map(|info| info.id);
+            }
+        };
+        programs::open(&ctx, what, worktree, rows, cols).await
     };
-    let opened = match or_stop(open_session(&ctx, &spec), &mut cancel).await {
+    let opened = match or_stop(open, &mut cancel).await {
         None => return,
         Some(r) => r,
     };
     match opened {
-        Ok(info) => {
+        Ok(session) => {
             ctx.sink.send(NetEvent::PaneSession {
                 pane,
-                session: info.id.clone(),
+                session: session.clone(),
             });
             ctx.request_refresh();
             attach_body(
@@ -989,7 +961,7 @@ async fn open_task(
                 pane,
                 generation,
                 &term,
-                &info.id,
+                &session,
                 true,
                 rows,
                 cols,
@@ -1019,17 +991,8 @@ async fn open_drawer(
     cols: u16,
     tool: ToolKind,
 ) {
-    let spec = OpenSpec {
-        argv: tool_argv(tool),
-        cwd: Some(worktree.clone()),
-        rows,
-        cols,
-        worktree: Some(worktree),
-        ..Default::default()
-    };
-    let result = open_session(&ctx, &spec)
+    let result = programs::open(&ctx, Program::Tool(tool), Some(worktree), rows, cols)
         .await
-        .map(|info| info.id)
         .map_err(|e| describe(&e));
     if result.is_ok() {
         ctx.request_refresh();

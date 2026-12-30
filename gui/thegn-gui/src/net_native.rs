@@ -3,6 +3,7 @@
 //! thread only ever sends commands down an unbounded channel and drains
 //! events when woken.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
@@ -23,6 +24,10 @@ pub enum NetKind {
     Live {
         /// Socket path.
         socket: PathBuf,
+        /// The socket is forwarded from another machine
+        /// (`--forwarded-socket`), so the daemon does not share this one's
+        /// programs.
+        forwarded: bool,
     },
     /// A `thegn serve` daemon over the network (`--connect`).
     Remote {
@@ -34,6 +39,20 @@ pub enum NetKind {
         /// The user passed `--allow-plaintext-remote`.
         allow_plaintext_remote: bool,
     },
+}
+
+impl NetKind {
+    /// What new sessions run on this daemon. `env` (this machine's
+    /// environment) is asked only when the daemon runs here too: a `--connect`
+    /// origin may be an SSH forward even when its address is loopback.
+    pub(crate) fn programs(&self, env: impl Fn(&str) -> Option<OsString>) -> live::Programs {
+        match self {
+            Self::Live {
+                forwarded: false, ..
+            } => live::Programs::local(env),
+            Self::Demo | Self::Live { .. } | Self::Remote { .. } => live::Programs::remote(),
+        }
+    }
 }
 
 /// How long shutdown waits for the net thread (every pane detaching) before
@@ -81,6 +100,7 @@ impl NetThread {
                     }
                 };
                 let local = tokio::task::LocalSet::new();
+                let programs = kind.programs(|name| std::env::var_os(name));
                 match kind {
                     NetKind::Demo => local.block_on(&rt, demo::run(rx, sink)),
                     NetKind::Remote {
@@ -96,26 +116,20 @@ impl NetThread {
                         {
                             Ok(c) => {
                                 let client = c.with_reconnect(ReconnectPolicy::default());
-                                local.block_on(
-                                    &rt,
-                                    live::run(client, rx, sink, live::default_shell()),
-                                );
+                                local.block_on(&rt, live::run(client, rx, sink, programs));
                             }
                             Err(e) => sink
                                 .send(NetEvent::Conn(ConnState::Failed(format!("{origin}: {e}")))),
                         }
                     }
-                    NetKind::Live { socket } => {
+                    NetKind::Live { socket, .. } => {
                         match crate::cli::local_endpoint(&socket)
                             .map_err(thegn_client::ClientError::Connect)
                             .and_then(Client::connect)
                         {
                             Ok(c) => {
                                 let client = c.with_reconnect(ReconnectPolicy::default());
-                                local.block_on(
-                                    &rt,
-                                    live::run(client, rx, sink, live::default_shell()),
-                                );
+                                local.block_on(&rt, live::run(client, rx, sink, programs));
                             }
                             Err(e) => sink.send(NetEvent::Conn(ConnState::Failed(format!(
                                 "{}: {e}",

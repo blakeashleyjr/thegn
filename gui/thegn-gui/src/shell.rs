@@ -83,6 +83,9 @@ pub struct Options {
     /// The daemon's control socket (desktop live mode).
     #[cfg(not(target_arch = "wasm32"))]
     pub socket: Option<std::path::PathBuf>,
+    /// `socket` is forwarded from another machine (`--forwarded-socket`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub socket_forwarded: bool,
     /// Desktop: a `thegn serve` daemon over the network (`--connect`).
     #[cfg(not(target_arch = "wasm32"))]
     pub remote: Option<RemoteTarget>,
@@ -1410,7 +1413,10 @@ impl Shell {
                 token: r.token.clone(),
                 allow_plaintext_remote: r.allow_plaintext_remote,
             },
-            (None, Some(s), false) => NetKind::Live { socket: s.clone() },
+            (None, Some(s), false) => NetKind::Live {
+                socket: s.clone(),
+                forwarded: self.opts.socket_forwarded,
+            },
             _ => NetKind::Demo,
         };
         match NetThread::spawn(kind, sink) {
@@ -3130,7 +3136,7 @@ async fn web_live(
     if standing == TokenStanding::AwaitingApproval {
         await_approval(&client, &sink, &web.origin).await;
     }
-    crate::live::run(client, cmds, sink, crate::live::default_shell()).await;
+    crate::live::run(client, cmds, sink, crate::live::Programs::remote()).await;
 }
 
 /// Poll with jittered backoff until the daemon accepts the token. A 401 while

@@ -370,6 +370,30 @@ bundled fallback.
 - **THEN** the picker still offers DejaVu Sans Mono
 - **AND** the picker identifies DejaVu Sans Mono as the bundled option
 
+### Requirement: New sessions use programs the daemon's machine has
+
+The graphical client SHALL read `$SHELL` and `$EDITOR` from its own environment
+only when the daemon is reached over a local socket. For `--connect`, a
+forwarded socket and the browser it MUST NOT send either value. It SHALL ask
+such a daemon for its own programs (`launch.open` ids `shell` and
+`tool:editor`) when the daemon advertises `launch.v1` and the session has a
+worktree, and SHALL open `/bin/sh` or `vi` otherwise, when the token may not
+launch, or when the daemon has no `editor` tool. Any other launch failure MUST
+be reported, not retried as a plain open. A local
+`$EDITOR` SHALL be split into arguments by shell quoting rules, without
+expansion.
+
+#### Scenario: The client's shell does not exist on the server
+
+- **WHEN** a client with `SHELL` and `EDITOR` set opens a shell or an editor
+  over `--connect` or a forwarded socket
+- **THEN** no request carries either path
+
+#### Scenario: A local editor with arguments
+
+- **WHEN** `EDITOR` is `code -w` and the daemon is on a local socket
+- **THEN** the editor session's argv is `code` and `-w`
+
 ### Requirement: The graphical client survives disconnection and skew
 
 The graphical client SHALL treat a lost connection, an expired token, a denied

@@ -37,6 +37,7 @@ fn main() {
     let mut net = NetThread::spawn(
         NetKind::Live {
             socket: socket.into(),
+            forwarded: false,
         },
         sink,
     )

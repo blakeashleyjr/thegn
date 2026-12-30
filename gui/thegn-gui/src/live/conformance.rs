@@ -73,6 +73,10 @@ struct State {
     view_revs: HashMap<String, u64>,
     git_calls: Vec<String>,
     launch_requests: Vec<thegn_proto::control_dto::LaunchOpenReq>,
+    /// The argv of every `sessions.open`, in order.
+    open_argvs: Vec<Vec<String>>,
+    /// Advertise `launch.v1`.
+    launch: bool,
     /// One scripted answer per matching request, consumed in order.
     faults: Vec<Fault>,
     /// Every HTTP request seen: method, route, and the deadline the client
@@ -301,6 +305,7 @@ impl Daemon {
                 let spec: thegn_proto::control_dto::OpenSpec =
                     serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
                 st.opened += 1;
+                st.open_argvs.push(spec.argv.clone());
                 let info = SessionInfo {
                     id: format!("live-{}", st.opened),
                     worktree: spec.worktree.clone(),
@@ -409,9 +414,9 @@ impl Daemon {
 
     fn ws(&self, path: &str) -> Box<dyn WsConnection> {
         let (tx, rx) = mpsc::unbounded();
-        let (views, sidebar) = {
+        let (views, sidebar, launch) = {
             let state = self.0.lock().unwrap();
-            (state.views, state.sidebar)
+            (state.views, state.sidebar, state.launch)
         };
         let mut features = vec![thegn_proto::features::FEATURE_OBSERVER_READONLY.to_string()];
         if views {
@@ -419,6 +424,9 @@ impl Daemon {
         }
         if sidebar {
             features.push(thegn_proto::features::FEATURE_SIDEBAR_V1.into());
+        }
+        if launch {
+            features.push(thegn_proto::features::FEATURE_LAUNCH_V1.into());
         }
         let hello = EventFrame::Hello(Hello {
             proto: PROTO_VERSION,
@@ -946,7 +954,8 @@ fn live_milestones(kind: Daemons) -> (Vec<&'static str>, Daemon, Vec<NetEvent>) 
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         out = scenario(&h).await;
         // The live driver also tells the app what the daemon is.
         {
@@ -990,6 +999,7 @@ fn assert_live_scenario(m: &[&'static str], daemon: &Daemon) {
     assert!(!opened.3, "the opened shell attaches interactively");
 }
 
+mod programs;
 mod robust;
 
 #[test]
@@ -1331,7 +1341,8 @@ fn launch_reply_keeps_its_id_even_before_the_sessions_topic_lists_it() {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.until("initial sessions", |trace| {
             trace.iter().any(|e| is_view(e, &Topic::Sessions))
         })
@@ -1393,7 +1404,8 @@ fn live_git_diff_and_mutation_requests_match_the_daemon_routes() {
         let daemon = scripted(Daemons::Old);
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(daemon.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.until("connection", |t| {
             t.iter()
                 .any(|e| matches!(e, NetEvent::Conn(crate::net::ConnState::Connected)))
@@ -1501,7 +1513,8 @@ fn chrome_trace(kind: Daemons) -> Vec<NetEvent> {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(daemon)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         chrome_only(&h, false).await;
         h.settle().await;
         trace = h.trace.borrow().clone();
@@ -1518,7 +1531,8 @@ fn chrome_widget_trace(kind: Daemons, pr_unavailable: bool) -> Vec<NetEvent> {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         chrome_only(&h, true).await;
         h.until("sidebar snapshot", |trace| {
             trace.iter().any(|event| is_view(event, &Topic::Sidebar))
@@ -1723,7 +1737,8 @@ fn a_lost_view_frame_is_repaired_by_a_resubscribe_and_stale_data_never_wins() {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.until("the first roster", |t| {
             t.iter().any(|e| is_view(e, &Topic::Sessions))
         })
@@ -1776,7 +1791,8 @@ fn a_gap_in_the_output_resyncs_keeps_scrollback_and_says_so() {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let term = PaneTerm::new(4, 20);
         h.send(NetCmd::Open {
             pane: 1,
@@ -1914,7 +1930,8 @@ fn a_reconnecting_attach_sends_each_keystroke_once_and_no_resize_of_its_own() {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let term = PaneTerm::new(4, 20);
         open_shell(&h, &term, 4, 20);
         h.until("attached", |t| attached_count(t) == 1).await;
@@ -2006,7 +2023,8 @@ fn an_unknown_frame_or_view_topic_does_not_end_a_pane_or_the_view_stream() {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.until("the roster", |t| {
             t.iter().any(|e| is_view(e, &Topic::Sessions))
         })
@@ -2104,7 +2122,8 @@ fn a_reconnected_view_stream_resubscribes_only_what_the_app_still_follows() {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d.clone())));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.until("the roster", |t| {
             t.iter().any(|e| is_view(e, &Topic::Sessions))
         })
@@ -2280,7 +2299,8 @@ fn the_driver_always_answers_a_drawer_open_even_when_the_pane_is_detached_at_onc
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         h.send(NetCmd::OpenDrawer {
             token: 7,
             worktree: "/home/demo/code/thegn/merry-stream".into(),
@@ -2310,7 +2330,8 @@ fn hiding_the_drawer_while_its_open_is_in_flight_ends_the_session_it_started() {
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let mut app = drawer_scene(&h).await;
         let launched = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
         assert_eq!(launched.len(), 1, "one launch is in flight");
@@ -2336,7 +2357,8 @@ fn a_late_answer_from_the_previous_occupant_is_killed_and_the_current_launch_is_
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let mut app = drawer_scene(&h).await;
         let first = toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
         assert_eq!(first[0].1, ToolKind::Yazi);
@@ -2367,7 +2389,8 @@ fn every_kill_names_a_session_this_clients_own_launch_returned_and_a_double_kill
     run_local(async {
         let (h, crx, sink) = harness();
         let client = Client::new(Arc::new(Scripted(d)));
-        let driver = tokio::task::spawn_local(live::run(client, crx, sink, vec!["/bin/sh".into()]));
+        let driver =
+            tokio::task::spawn_local(live::run(client, crx, sink, live::Programs::remote()));
         let mut app = drawer_scene(&h).await;
         toggle_to_launch(&mut app, &h, UiAction::ToggleFilesDrawer).await;
         let fx = app.update(UiEvent::Action(UiAction::ToggleFilesDrawer));

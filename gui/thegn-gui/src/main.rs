@@ -134,6 +134,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .demo
             .then(|| "Demo mode: fake data, no daemon.".to_string()),
         socket,
+        // An inherited pane socket belongs to a daemon on this machine.
+        socket_forwarded: args.forwarded_socket.is_some(),
         remote,
         session: args.session,
         interactive: args.interactive,
