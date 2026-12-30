@@ -2838,11 +2838,8 @@ fn connect_worktree_bridge(
         // For a managed provider, install and verify the resident bridge before
         // tunneling or connecting; a failed or unverified install skips both.
         let bridge = if matches!(env.placement, thegn_core::placement::Placement::Provider(_)) {
-            let Some(bin) = crate::bridge_sup::bridge_binary_path() else {
-                return;
-            };
             let Some(bridge) =
-                crate::agent::ensure_remote_bridge(&cfg, &wt.to_string_lossy(), &env.name, &bin)
+                crate::agent::ensure_remote_bridge(&cfg, &wt.to_string_lossy(), &env.name)
             else {
                 return;
             };

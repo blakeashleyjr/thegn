@@ -332,7 +332,7 @@ pub const REGISTRY: &[EnvVar] = &[
     var("THEGN_BLESS", Test, "Set to 1 to rewrite the expected frames of the host frame tests."),
     var("THEGN_BRANCH", Child, "Branch of the worktree the process belongs to."),
     var("THEGN_BRANCH_PREFIX", Overlay, "Sets `branch_prefix`."),
-    var("THEGN_BRIDGE_BINARY", Public, "Path of the static thegn binary pushed into remote environments."),
+    var("THEGN_BRIDGE_BINARY", Public, "Path of the static thegn binary pushed into remote environments; used only where its CPU matches."),
     var("THEGN_BRIDGE_EXEC_DEADLINE_SECS", Public, "Deadline in seconds for one command run through the remote bridge (default 90)."),
     var("THEGN_BRIDGE_READ_TIMEOUT_SECS", Public, "Timeout in seconds for a remote bridge read (default 20)."),
     var("THEGN_BRIDGE_TIMEOUT_SECS", Public, "Timeout in seconds for a remote bridge request (default 120)."),

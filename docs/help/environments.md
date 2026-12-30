@@ -14,7 +14,10 @@ Part of [[sandboxing]]. Named environments, worktree toolchains, lifecycle hooks
 
 Sprites use a static `thegn-musl` resident bridge. Release archives and
 Homebrew ship it next to `thegn`, and the host finds it automatically; set
-`THEGN_BRIDGE_BINARY` to override. The bridge is uploaded on demand into a
+`THEGN_BRIDGE_BINARY` to override. The shipped bridge is x86_64. For an ARM
+machine, put a static arm64 build next to `thegn` as `thegn-musl-arm64`;
+without one, thegn logs a warning, pushes nothing and runs git per operation.
+The bridge is uploaded on demand into a
 digest-addressed path and checked before it runs, so a fresh sprite needs no
 manual preinstall. See [[sprites]] for setup, token handling, sync, recovery,
 reaping and resource limits. Vercel does not install a resident binary:

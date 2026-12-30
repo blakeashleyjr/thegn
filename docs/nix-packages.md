@@ -520,6 +520,11 @@ without a resident bridge. `thegn doctor` reports `artifact none` and says
 provider connects run without a resident bridge, with a hint to set
 `THEGN_BRIDGE_BINARY` or install `thegn-musl` beside `thegn`.
 
+Before a push the host runs `uname -m` in the sandbox and uses only a bridge
+built for that CPU: `THEGN_BRIDGE_BINARY`, then `thegn-musl-amd64` or
+`thegn-musl-arm64` beside `thegn`, then `thegn-musl`. With no match it logs a
+warning and pushes nothing. No arm64 bridge is shipped yet.
+
 The dev package uses the explicit environment-variable reference to the Nix
 store path of the bridge. The default package uses the adjacent binary. These
 can share a profile without colliding at `bin/thegn-musl`.
